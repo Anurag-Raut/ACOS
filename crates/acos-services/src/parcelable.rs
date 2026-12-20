@@ -4344,6 +4344,56 @@ pub struct ClipShape {
     pub has_uri: bool,
     /// The first item has an `Intent`.
     pub has_intent: bool,
+    /// The first item's text (`None` when it carries no text).
+    pub text: Option<String>,
+    /// The first item's HTML text (`None` when it carries no HTML).
+    pub html: Option<String>,
+    /// The first item's `Uri` string (`None` when it carries no `Uri`).
+    pub uri: Option<String>,
+}
+
+/// Write a one-item `android.content.ClipData` payload (`writeToParcel` order,
+/// no `writeTypedObject` presence marker).
+pub fn write_clip_data(
+    parcel: &mut Parcel,
+    label: Option<&str>,
+    mime_type: &str,
+    text: Option<&str>,
+    html: Option<&str>,
+    uri: Option<&str>,
+) -> Result<()> {
+    write_field(
+        FieldOp::CharSequence,
+        parcel,
+        &Value::Str(label.map(str::to_string)),
+    )?;
+    parcel.write_int32(1);
+    parcel.write_string16(mime_type)?;
+    write_bundle(parcel, None)?;
+    parcel.write_int64(0);
+    parcel.write_bool(false);
+    parcel.write_int32(1);
+    write_bundle(parcel, Some(&crate::value::Bundle::new()))?;
+    parcel.write_int32(0);
+    parcel.write_int32(1);
+    write_field(
+        FieldOp::CharSequence,
+        parcel,
+        &Value::Str(text.map(str::to_string)),
+    )?;
+    parcel.write_string8_opt(html)?;
+    parcel.write_int32(0);
+    match uri {
+        Some(uri) => {
+            parcel.write_int32(1);
+            parcel.write_int32(URI_TYPE_STRING);
+            parcel.write_string8(uri)?;
+        }
+        None => parcel.write_int32(0),
+    }
+    parcel.write_int32(0);
+    parcel.write_int32(0);
+    Ok(())
 }
 
 /// [`skip_clip_data`] for the clipboard: the same reader, but an item that
@@ -4411,7 +4461,7 @@ fn read_clip_data(parcel: &mut Parcel, allow_payloads: bool) -> Result<ClipShape
         // `TextUtils.writeToParcel(item.mText, dest, flags)`: the same
         // `CharSequence` shape the parcelable codec already decodes.
         let text = read_field(FieldOp::CharSequence, parcel)?;
-        let _html = parcel.read_string8()?;
+        let html = parcel.read_string8()?;
         // The item's four `writeTypedObject` slots on this image (image dex
         // `ClipData.writeToParcel`: `mIntent`, `mUri`, `mActivityInfo`,
         // `mTextLinks` — there is no `IntentSender` slot, unlike the AOSP
@@ -4426,15 +4476,15 @@ fn read_clip_data(parcel: &mut Parcel, allow_payloads: bool) -> Result<ClipShape
             read_intent_at(parcel, 0)?;
         }
         let has_uri = parcel.read_int32()? != 0;
-        if has_uri {
+        let uri = if has_uri {
             if !allow_payloads {
                 return Err(unsupported_shape("non-null item payload"));
             }
             let uri_type = parcel.read_int32()?;
             match uri_type {
-                URI_TYPE_NULL => {}
+                URI_TYPE_NULL => None,
                 URI_TYPE_STRING | URI_TYPE_OPAQUE | URI_TYPE_HIERARCHICAL => {
-                    let _ = parcel.read_string8()?;
+                    parcel.read_string8()?
                 }
                 other => {
                     return Err(ServiceError::BadRequest {
@@ -4444,16 +4494,27 @@ fn read_clip_data(parcel: &mut Parcel, allow_payloads: bool) -> Result<ClipShape
                     })
                 }
             }
-        }
+        } else {
+            None
+        };
         for _ in 0..2 {
             if parcel.read_int32()? != 0 {
                 return Err(unsupported_shape("non-null item payload"));
             }
         }
         if index == 0 {
-            shape.has_text = matches!(text, Value::Str(Some(ref t)) if !t.is_empty());
+            shape.text = match text {
+                Value::Str(text) => text,
+                _ => None,
+            };
+            shape.has_text = shape
+                .text
+                .as_deref()
+                .is_some_and(|text| !text.is_empty());
             shape.has_uri = has_uri;
             shape.has_intent = has_intent;
+            shape.html = html;
+            shape.uri = uri;
         }
     }
     Ok(shape)

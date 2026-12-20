@@ -1152,7 +1152,7 @@ pub struct SessionNetArgs {
     /// Session id label (default `s_cli`).
     #[arg(long, default_value = "s_cli")]
     pub session: String,
-    /// `status`, `offline`, `online`, `delay` or `hostport`.
+    /// `status`, `offline`, `online`, `delay`, `speed` or `hostport`.
     #[arg(default_value = "status", value_name = "ACTION")]
     pub action: String,
     /// Delay: one-way latency in milliseconds.
@@ -1164,6 +1164,15 @@ pub struct SessionNetArgs {
     /// Delay: packet loss percentage.
     #[arg(long = "loss-pct")]
     pub loss_pct: Option<u32>,
+    /// Speed: downlink cap in kbps (0 clears the downlink cap).
+    #[arg(long = "down-kbps")]
+    pub down_kbps: Option<u32>,
+    /// Speed: uplink cap in kbps (0 clears the uplink cap).
+    #[arg(long = "up-kbps")]
+    pub up_kbps: Option<u32>,
+    /// Speed: named preset (`gsm`, `edge`, `umts`, `hsdpa`, `lte`, `full`).
+    #[arg(long)]
+    pub preset: Option<String>,
     /// Host-port: the host port to open for this session.
     #[arg(long)]
     pub port: Option<u16>,
@@ -1254,7 +1263,7 @@ pub enum SessionCommand {
     Scroll(SessionSwipeArgs),
     /// Press a key code.
     Key(SessionKeyArgs),
-    /// Control the session's network (`offline`, `online`, `status`, `delay`, `hostport`).
+    /// Control the session's network (`offline`, `online`, `status`, `delay`, `speed`, `hostport`).
     Net(SessionNetArgs),
     /// Type text into the focused editor (real InputConnection.commitText path).
     Text(SessionTextArgs),
@@ -1663,13 +1672,13 @@ fn cli_allowed_roots() -> Vec<PathBuf> {
 fn session_net(args: SessionNetArgs) -> ExitCode {
     if !matches!(
         args.action.as_str(),
-        "status" | "offline" | "online" | "delay" | "hostport"
+        "status" | "offline" | "online" | "delay" | "speed" | "hostport"
     ) {
         let envelope = fail(
             &new_request_id(),
             ErrorCode::InvalidArgument,
             format!(
-                "unknown net action {:?}; use status, offline, online, delay or hostport",
+                "unknown net action {:?}; use status, offline, online, delay, speed or hostport",
                 args.action
             ),
             json!({"field": "action", "value": args.action}),
@@ -1688,6 +1697,15 @@ fn session_net(args: SessionNetArgs) -> ExitCode {
     }
     if let Some(loss_pct) = args.loss_pct {
         daemon_args["loss_pct"] = json!(loss_pct);
+    }
+    if let Some(down_kbps) = args.down_kbps {
+        daemon_args["down_kbps"] = json!(down_kbps);
+    }
+    if let Some(up_kbps) = args.up_kbps {
+        daemon_args["up_kbps"] = json!(up_kbps);
+    }
+    if let Some(preset) = args.preset {
+        daemon_args["preset"] = json!(preset);
     }
     if let Some(port) = args.port {
         daemon_args["port"] = json!(port);

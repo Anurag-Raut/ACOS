@@ -567,6 +567,8 @@ acos session long-press --id longclick --duration-ms 700 --json
 acos session key back --settle content --json          # names or numeric codes (67 = DEL)
 acos session net offline --session s_cli --json
 acos session net status --session s_cli --json
+acos session net speed --session s_cli --preset edge --json
+acos session net speed --session s_cli --down-kbps 512 --up-kbps 256 --json
 acos type --text "Ada" --json                     # focused editor only
 acos logs --tag AcosCounter --min-priority I --json
 acos session list --json
@@ -705,7 +707,8 @@ A step is a **one-key map**. Valid keys:
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
 | `set_theme` | `theme: light\|dark` — sets Android night mode (`Configuration.uiMode`) live through the same `ActivityThread` configuration-change path as `rotate`: an Activity that declares `android:configChanges="uiMode"` gets `onConfigurationChanged`; one that does not is recreated with state restored. All non-finishing activities in the process are updated. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND` (no system night setting). To launch already dark, set the scenario's top-level `theme: dark` (or `acos_launch {theme}` / `acos launch --theme dark`). |
-| `set_locale` / `set_density` | `locale` / `density_dpi` — unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`) |
+| `set_locale` | `locale` (BCP-47-ish, e.g. `fr-FR`, `ar-EG`, `pt_BR`; underscores normalize to `-`) — live display locale on ART: updates `LocaleList` and `userSetLocale`, resolves app resources by locale qualifier, sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED` through the real `ActivityThread` configuration path. Activities declaring `android:configChanges="locale\|layoutDirection"` get `onConfigurationChanged`; others relaunch with state restored. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. Also `service_ctl: {module: ui, op: set_locale, args: {locale: fr-FR}}`. |
+| `set_density` | `density_dpi` (72..1000) — live display density on ART: updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, density-dependent dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp` and `screenLayout`. Activities declaring `android:configChanges="density\|screenSize\|smallestScreenSize\|screenLayout"` get `onConfigurationChanged`; others relaunch with state restored. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. Also `service_ctl: {module: ui, op: set_density, args: {density_dpi: 320}}`. |
 | `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` — sets the per-session guest wall clock and/or time zone on ART through `system.time` (`real`, hot): attaches the module live when detached, applies `set_timezone {tz}` when given, then `set_time {timestamp_ms}`; guest-side failure refuses the step (`GUEST_TIME_FAILED`, `INVALID_ARGUMENT`). See the time-zone and guest-clock note below. |
 | `service_ctl` | `module`, `op` (`attach`/`detach`/a module control op), optional `profile`+`config` (attach), `args` (control arguments), `expect` (a JSON subset the reply must contain — this is what makes the op an assertion) |
 | `dev_server` | `op` (`start`\|`edit`\|`wait_serves`\|`fast_refresh`\|`reload`\|`dev_menu`\|`stop`) — drives a run-owned host Metro server for a React Native dev loop (`needs_env: [pasta, metro]`); `start` copies `project`, opens the relay host-loopback opt-in (`expose_to_guest`, default `true`), optionally writes the app's `debug_http_host = localhost:<port>` before the guest boots (`debug_http_host: true`, must precede `launch`), and waits for `/status`; `edit` edits only the copy; `fast_refresh` (default) waits for Metro to serve the edit for `/hot` delivery; `reload` sends best-effort `POST /reload`; `dev_menu` opens the RN dev menu without a shake (Metro `/message` broadcast `devMenu`; fails when no React Native app is connected, or when the peer probe could not tell); `stop` terminates Metro and deletes the copy (also enforced automatically on every exit path, failure, or timeout) |
@@ -1310,6 +1313,27 @@ session's artifacts (`<artifacts>/screenshots/`), so it is reachable from any cw
 On a placeholder frame (window exists, app content never mounted) the answer is
 `NO_FRESH_FRAME`, never a splash PNG presented as the app.
 
+### Clipboard (`core` controls)
+
+`core` owns `IClipboard` (`crates/acos-services/src/clipboard.rs`). An app's
+copy and paste use the framework's own `ClipData` bytes, and the agent controls
+read and write the same store through `acos_service_ctl` or scenario
+`service_ctl`:
+
+| op | args | effect |
+|---|---|---|
+| `clipboard_set` | `{text}` or `{uri}` or `{html}` (`html` may also take `text`); optional `label` | store one clip with MIME type `text/plain`, `text/uri-list` or `text/html`; `set: true` and `listeners_notified` are returned |
+| `clipboard_get` | none | read the stored clip: `present`, `label`, `mime_types`, `item_count`, `has_text`/`has_uri`/`has_intent`, `text`, `html`, `uri`, `source` (null when absent) |
+| `clipboard_clear` | none | clear the clip; returns `present: false`, `cleared`, `listeners_notified`; listeners are told only when a clip was present |
+
+The module reply `value` carries the result. Agent-set clips have source
+`dev.acos.agent`. `clipboard_set` refuses missing or empty content, non-string
+values, unknown fields, and `uri` mixed with `text` or `html`
+(`SERVICE_MODULE_REJECTED`). Registered `IOnPrimaryClipChangedListener`s get
+real oneway `onPrimaryClipChanged()` binder callbacks after a set, or after a
+clear that removed a clip. Scenario: `scenarios/clipboard-controls.yaml`;
+negative twin: `scenarios/negative/clipboard-controls-wrong.yaml`.
+
 ### Accessibility services and overlays (`accessibility`)
 
 The `accessibility` module is `off` by default and costs nothing then: the app's
@@ -1750,12 +1774,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   first). (`rust-vm` does not support `rotate` and returns `UNSUPPORTED_BACKEND`.)
 * **Dark theme on ART.** `acos_launch {theme:"light"|"dark"}` / `acos launch --theme dark` / a scenario's top-level `theme: dark` set `Configuration.uiMode` before the first frame, so `-night` resources and day/night themes are dark from the first frame. Change it live with `acos_service_ctl {module:"ui", op:"set_theme", args:{"theme":"dark"|"light"}}` (CLI: `acos session ctl --module ui --op set_theme --args '{"theme":"dark"}'`) or scenario `set_theme` / `service_ctl: {module: ui, op: set_theme}`. `UiModeManager.getNightMode()`/`setNightMode()` answer the same state (`MODE_NIGHT_NO=1`, `MODE_NIGHT_YES=2`; auto/custom schedules are unsupported; an invalid mode raises `IllegalArgumentException`); the Binder `setNightMode()` updates manager and WMS state but does not push a live configuration change to already-running activities, so use the `ui` control op or `set_theme` for live delivery. Activities declaring `android:configChanges="uiMode"` get `onConfigurationChanged`; others are relaunched with saved state via `ActivityRelaunchItem`, as AOSP does, and all non-finishing activities in the process are updated. Live theme is refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND`.
 * **WebView CSS color-scheme is not changed by ACOS theme control.** If the `webview` module is attached, the host-shared Chromium broker has no theme channel: `prefers-color-scheme` keeps the broker default. Theme replies and `acos verify` verdicts for a dark request carry `webview_css_color_scheme: "unchanged"` and an explicit `fidelity_note`; Android framework resources (`-night`) and `uiMode` are changed, WebView CSS is not.
-* **Other environment steps (`set_locale`, `set_density`) are unsupported on ART.**
-  `set_locale`, `set_density`, and the `EnvironmentChange`-based `set_network` /
-  `set_permission` scenario steps return `UNSUPPORTED_BACKEND`
-  (`capability: environment`). Drive network and permissions on ART through
-  `service_ctl` / `acos_service_ctl` / `acos_net` (`network`,
-  `system.permissions`); locale and density overrides are not implemented on ART.
+* **Locale and density on ART.** Change the live display locale with `acos_service_ctl {module:"ui", op:"set_locale", args:{"locale":"fr-FR"}}` (CLI: `acos session ctl --module ui --op set_locale --args '{"locale":"fr-FR"}'`) or scenario `set_locale` / `service_ctl: {module: ui, op: set_locale}`. The locale is BCP-47-ish (`fr-FR`, `ar-EG`, `zh-Hans-CN`; `_` normalizes to `-`). The change updates `Configuration`'s `LocaleList` and `userSetLocale` through the real `ActivityThread` configuration-change path, resolves resources by locale qualifier (e.g. `values-fr`), sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED`. Activities declaring `android:configChanges="locale|layoutDirection"` get `onConfigurationChanged`; others relaunch with saved state. The live reply carries `locale`, `layout_direction` (`0` ltr, `1` rtl), `broadcast_action` and `receivers`. Launches always start at the default locale (`en-US`); there is no launch-time locale option. Change the live display density with `acos_service_ctl {module:"ui", op:"set_density", args:{"density_dpi":320}}` (CLI: `acos session ctl --module ui --op set_density --args '{"density_dpi":320}'`) or scenario `set_density` / `service_ctl: {module: ui, op: set_density}`: `density_dpi` is `72..=1000`, updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp`, `screenLayout` and the density-derived status-bar strip. Activities declaring `android:configChanges="density|screenSize|smallestScreenSize|screenLayout"` get `onConfigurationChanged`; others relaunch with saved state. Live locale and density are refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `ui` also exposes `rotate` (`args: {"rotation": 0|90|180|270}`) and `set_theme` (`args: {"theme": "dark"|"light"}`).
 * **Guest time zone and wall clock on ART (`system.time`).** The optional
   `system.time` module (`off` by default, `real`, hot attach, 0 MiB and 0 ms
   when unused) provides `status`, `set_timezone {tz}` and `set_time {timestamp_ms}
@@ -1775,6 +1794,11 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   broadcast and returns the applied state; a second control while pending is
   refused, a guest failure or timeout aborts without applying state, and
   detaching clears pending state while keeping applied time zone and offset.
+* **Other environment steps (`set_network`, `set_permission`) remain unsupported on ART.**
+  `set_network` and `set_permission` return `UNSUPPORTED_BACKEND`
+  (`capability: environment`). Drive network and permissions on ART through
+  `service_ctl` / `acos_service_ctl` / `acos_net` (`network`,
+  `system.permissions`).
 * **App types, one row per route.** Same APK, same engine, same verdict rules:
 
   | app type | MCP session tools (`acos_launch` -> `acos_verify`) | CLI `acos launch/observe/verify --engine art` | notes |
@@ -1888,7 +1912,13 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   a module does not serve are either a tombstone that answers
   `UNSUPPORTED_ANDROID_API` naming the module and the attach call, or Android's
   real missing path (`null`) where AOSP builds working behaviour out of it — see
-  [`../MODULES.md`](../MODULES.md). With the `network` module off the session is
+  [`../MODULES.md`](../MODULES.md). With `network: real`, `acos_net`,
+  `acos_service_ctl {module: "network", op: ...}`, and `acos-netd` expose the hot
+  controls `offline`, `online`, `delay {ms, jitter_ms, loss_pct}`, `speed
+  {down_kbps, up_kbps}` or `{preset: gsm|edge|umts|hsdpa|lte|full}`, `hostport`,
+  and `status`; `speed` caps both directions with `tc tbf` on the session veth
+  (downlink on the relay veth, uplink on the session peer), and `0/0` or `full`
+  clears the caps. With the `network` module off the session is
   an airplane-mode device: apps holding `INTERNET` get a private netns with only
   `lo` up (127.0.0.1/::1, `localhost` and `InetAddress.getLocalHost` work;
   non-loopback connects fail with `ENETUNREACH` and DNS with

@@ -1,0 +1,28 @@
+version: 1
+name: negative-emu-config-stale-wrong
+description: >-
+  Change the live locale to fr-FR and assert the stale English resource text;
+  the run must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/emu-config-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+steps:
+  - launch: {activity: dev.acos.fixtures.emuconfigprobe/.MainActivity, clear_state: true}
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "loc=en-US res=Hello dir=ltr/ltr"}
+      timeout_ms: 10000
+  - set_locale:
+      locale: fr-FR
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "loc=fr-FR res=Bonjour"}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: label}
+      text: {contains: "res=Hello"}

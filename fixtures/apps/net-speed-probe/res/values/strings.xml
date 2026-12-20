@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Net Speed Probe</string>
+    <string name="title">Net Speed Probe</string>
+    <string name="run">Run</string>
+    <string name="idle">idle</string>
+    <string name="running">running</string>
+    <string name="done">done</string>
+    <string name="pending">pending</string>
+</resources>

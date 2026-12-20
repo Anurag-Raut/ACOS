@@ -18,18 +18,24 @@ import android.widget.Button;
 import android.widget.TextView;
 
 /**
- * Framework-only FCM registration probe. Binds the synthetic GMS REGISTER
- * service, requires the exact component and IMessenger descriptor in
- * onServiceConnected, and sends one two-way {@code what=1} token request from
- * that callback. Refresh repeats the request; Delete sends a delete request.
+ * Framework-only FCM registration and push probe. Binds the synthetic GMS
+ * REGISTER service, requires the exact component and IMessenger descriptor in
+ * onServiceConnected, sends one two-way {@code what=1} token request from that
+ * callback, and sends a same-UID control broadcast for the three RECEIVE
+ * receivers. Refresh repeats the token request; Delete sends a delete request.
  */
 public class MainActivity extends Activity {
     private static final String TAG = "AcosGmsFcm";
     private static final String GMS_PACKAGE = "com.google.android.gms";
     private static final String REGISTER_ACTION = "com.google.android.c2dm.intent.REGISTER";
+    private static final String RECEIVE_ACTION = "com.google.android.c2dm.intent.RECEIVE";
     private static final String FCM_SERVICE = "com.google.android.gms.fcm.AcosFcmService";
     private static final String MESSENGER_DESCRIPTOR = "android.os.IMessenger";
     private static final int CONNECT_TIMEOUT_MS = 20000;
+
+    private static volatile MainActivity instance;
+    private static volatile Messenger receiverServiceMessenger;
+    private static volatile Messenger receiverReplyMessenger;
 
     private final StringBuilder out = new StringBuilder();
     private TextView report;
@@ -68,10 +74,55 @@ public class MainActivity extends Activity {
         }
     };
 
-    private void line(String text) {
+    static void emitLine(String text) {
         Log.i(TAG, text);
+        MainActivity current = instance;
+        if (current != null) {
+            current.appendLine(text);
+        }
+    }
+
+    private synchronized void appendLine(String text) {
         out.append(text).append('\n');
-        report.setText(out.toString());
+        if (report != null) {
+            report.setText(out.toString());
+        }
+    }
+
+    private void line(String text) {
+        emitLine(text);
+    }
+
+    static void sendAckRequestsFromReceiver(String packageName, String messageId) {
+        Messenger service = receiverServiceMessenger;
+        Messenger reply = receiverReplyMessenger;
+        if (service == null || reply == null) {
+            emitLine("ack.skip id=" + messageId);
+            return;
+        }
+        sendAckRequest(service, reply, packageName, messageId, 201);
+        sendAckRequest(service, reply, packageName, messageId, 202);
+    }
+
+    private static void sendAckRequest(Messenger service, Messenger reply, String packageName,
+            String messageId, int requestId) {
+        Bundle request = new Bundle();
+        request.putString("google.message_id", messageId);
+        Bundle envelope = new Bundle();
+        envelope.putBoolean("oneWay", true);
+        envelope.putString("pkg", packageName);
+        envelope.putBundle("data", request);
+        Message message = Message.obtain();
+        message.what = 2;
+        message.arg1 = requestId;
+        message.replyTo = reply;
+        message.setData(envelope);
+        try {
+            emitLine("ack.send req=" + requestId + " id=" + messageId);
+            service.send(message);
+        } catch (RemoteException e) {
+            emitLine("ack.error req=" + requestId + " error=" + e.getClass().getSimpleName());
+        }
     }
 
     private void handleConnected(ComponentName name, IBinder service) {
@@ -95,6 +146,7 @@ public class MainActivity extends Activity {
             return;
         }
         serviceMessenger = new Messenger(service);
+        receiverServiceMessenger = serviceMessenger;
         sendTokenRequest(false);
     }
 
@@ -130,6 +182,11 @@ public class MainActivity extends Activity {
     private void onReply(Message message) {
         int requestId = message.arg1;
         Bundle envelope = message.getData();
+        if (message.what == 2) {
+            boolean ack = envelope != null && envelope.getBoolean("ack", false);
+            line("ack req=" + requestId + " ack=" + ack);
+            return;
+        }
         if (envelope != null && envelope.getBoolean("unsupported", false)) {
             line("reply req=" + requestId + " unsupported=true");
             return;
@@ -164,6 +221,8 @@ public class MainActivity extends Activity {
                 onReply(message);
             }
         });
+        receiverReplyMessenger = replyMessenger;
+        instance = this;
         ((Button) findViewById(R.id.refresh)).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View view) {
@@ -176,6 +235,9 @@ public class MainActivity extends Activity {
                 sendTokenRequest(true);
             }
         });
+        Intent control = new Intent(RECEIVE_ACTION);
+        control.setPackage(getPackageName());
+        sendBroadcast(control);
         Intent intent = new Intent(REGISTER_ACTION);
         intent.setPackage(GMS_PACKAGE);
         bound = bindService(intent, connection, Context.BIND_AUTO_CREATE);
@@ -185,6 +247,9 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (instance == this) {
+            instance = null;
+        }
         handler.removeCallbacksAndMessages(null);
         if (bound) {
             unbindService(connection);

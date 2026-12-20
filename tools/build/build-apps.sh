@@ -319,7 +319,7 @@ for app in counter tree-cap widget-gallery todo-list multi-activity two-activity
            hw-bitmap-probe thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
            notif-perm-probe permissioncontroller perm-probe systemui \
            launcher settings settings-probe launch-extras-probe jobs-probe crash-button \
-           theme-probe theme-config-probe prefs-seed; do
+           theme-probe theme-config-probe emu-config-probe prefs-seed; do
     build_apk "$app"
 done
 
@@ -429,6 +429,7 @@ build_apk touch-probe
 # https://example.com; the status code (or the exception class) goes into a
 # TextView, plus the ConnectivityManager report.
 build_apk net-check
+build_apk net-speed-probe
 build_apk net-loopback-probe
 build_apk net-no-internet-probe
 build_apk battery-off-probe

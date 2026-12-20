@@ -106,7 +106,7 @@ fn the_manifest_declares_the_real_arm_only() {
 fn a_detached_module_refuses_its_controls() {
     let mut module = NetworkModule::new();
     let mut host = acos_services::ServiceHost::new();
-    for op in ["status", "offline", "online", "delay", "hostport"] {
+    for op in ["status", "offline", "online", "delay", "speed", "hostport"] {
         match module.control(&mut host, op, &json!({})) {
             Err(acos_services::ServiceError::ModuleRejected { detail, .. }) => {
                 assert!(detail.contains("off"), "{op}: {detail}");

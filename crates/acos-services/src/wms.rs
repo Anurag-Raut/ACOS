@@ -448,6 +448,26 @@ impl WmsState {
         self.wm.display
     }
 
+    /// EMU: change the live display density (`wm density`). Same pixel frame,
+    /// new `densityDpi`/`density`, density-derived config status-bar strip and
+    /// `DisplayFacts::density_dpi`.
+    pub fn set_density(&mut self, density_dpi: u32) -> DisplaySpec {
+        let display = self.wm.display.with_density(density_dpi);
+        self.wm.display = display;
+        self.facts.density_dpi = display.density_dpi as i32;
+        display
+    }
+
+    /// EMU: set (or clear) the live display locale (`wm set-locale`).
+    pub fn set_locale(&mut self, locale: Option<String>) {
+        self.wm.set_locale(locale);
+    }
+
+    #[must_use]
+    pub fn locale(&self) -> Option<&str> {
+        self.wm.locale()
+    }
+
     /// Set or update the multi-window bounds and windowing mode of `task_id`
     /// (`docs/MULTIWINDOW_PLAN.md` §4.1).
     pub fn set_task_bounds(
@@ -1550,5 +1570,41 @@ mod tests {
         assert_eq!(st.current_animator_scale(), 1.0);
         assert!(st.has_navigation_bar(0));
         assert!(st.is_in_touch_mode(0));
+    }
+
+    #[test]
+    fn live_locale_and_density_update_display_state() {
+        let mut st = WmsState::new_with_insets(InsetsMode::Carve);
+        assert_eq!(st.locale(), None);
+        assert_eq!(st.display().density_dpi, 420);
+        assert_eq!(st.facts.density_dpi, 420);
+
+        let dense = st.set_density(320);
+        assert_eq!(dense.density_dpi, 320);
+        assert_eq!(st.display().density_dpi, 320);
+        assert_eq!(st.facts.density_dpi, 320);
+        let cfg = st.wm.merged_configuration();
+        assert_eq!(cfg.global.density_dpi, 320);
+        assert_eq!(cfg.global.screen_width_dp, 540);
+        assert_eq!(cfg.global.screen_height_dp, 1200);
+
+        st.set_density(420);
+        assert_eq!(st.display().density_dpi, 420);
+        assert_eq!(st.facts.density_dpi, 420);
+        assert_eq!(st.wm.merged_configuration().global.density_dpi, 420);
+
+        st.set_locale(Some("ar-EG".to_string()));
+        assert_eq!(st.locale(), Some("ar-EG"));
+        let cfg = st.wm.merged_configuration();
+        assert_eq!(cfg.global.locale_list.as_deref(), Some("ar-EG"));
+        assert!(cfg.global.user_set_locale);
+        assert_eq!(cfg.global.screen_layout & 0xc0, 0x80, "RTL layout direction");
+
+        st.set_locale(None);
+        assert_eq!(st.locale(), None);
+        let cfg = st.wm.merged_configuration();
+        assert_eq!(cfg.global.locale_list.as_deref(), Some("en-US"));
+        assert!(!cfg.global.user_set_locale);
+        assert_eq!(cfg.global.screen_layout, REFERENCE_SCREEN_LAYOUT);
     }
 }

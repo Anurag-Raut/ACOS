@@ -1034,25 +1034,293 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - The probe sends requests through real framework `Messenger.send(Message)` (`Message.obtain()`, `message.replyTo = replyMessenger`, `message.setData(envelope)`). The host consumes the API 34 `sendingUid` plus `workSourceUid` layout, ignores both for authorization, and rejects any trailing bytes after `workSourceUid`. Replies encode a null strong-binder `replyTo` and are consumed by framework Messenger/Handler handlers.
 - `cargo fmt` was not run per worktree rules.
 
+## EMU-D · `v0100/emu-netspeed`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/emu-netspeed` from `origin/release/0.10.0` (`0283733c2`) |
+| Rust tests | netd/netd-ctl `4 + 0 + 1 + 11 + 1 + 17 passed`; services `2 + 5 passed`; MCP `1 + 4 + 14 + 4 passed`; CLI `13 passed, 1 pre-existing ignored`; 0 failed |
+| New test functions | 2 (`speed_caps_are_per_session_and_compose_with_delay`, `speed_caps_downlink_and_uplink_then_clears`); 4 existing tests extended (net_ctl parser/ranges, net_ctl_parity, network_module detached ops, cli_parity) |
+| Scenarios | Final release pair `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 false_pass=0 expectation_mismatch=0`; positive `PASS`, negative `FAIL(pinned)` / `ASSERTION_FAILED` |
+| Docs and layout | `docs/MODULES.md` regenerated; `docs/MCP.md` regenerated unchanged; `check-layout: ok`; `git diff --check` clean |
+
+### Changes
+
+- `crates/acos-netd-ctl/src/net_ctl.rs`: Added `speed` to `acos_net` with `{down_kbps, up_kbps}` and `{preset}` plus presets `gsm 14/14`, `edge 236/118`, `umts 384/128`, `hsdpa 14400/348`, `lte 50000/25000`, and `full 0/0`. Explicit caps range `0..=10000000` kbps and `0/0` clears. Presets reject explicit kbps and unknown names. Updated the closed schema, action keys, and parser tests.
+- `crates/acos-netd-ctl/src/proto.rs`, `client.rs`, `lib.rs`: Added `Request::Speed`, `SessionInfo` `delay_jitter_ms`, `down_kbps`, `up_kbps` fields with serde defaults, and `Client::speed`.
+- `crates/acos-netd/src/plan.rs`: Added `tbf` argument builder and downlink/uplink shaping rules. Downlink uses `tc qdisc replace dev acosvN root handle 1: tbf` on the relay veth; active delay/loss becomes a `netem` child at `parent 1:1`. Uplink uses `nsenter -t <pid> -n -- tc qdisc replace dev acossN root handle 1: tbf`. TBF `burst = max(rate_bytes/50, 1600)` and `limit = max(burst*4, 256 KiB)` avoid burst tail drops.
+- `crates/acos-netd/src/supervisor.rs`: Added `set_shaping`, `set_speed`, per-session cap state, delay and speed composition, rollback on failure, and qdisc removal at detach. Clearing speed keeps active delay and vice versa. `delay_jitter_ms` now reflects the active jitter.
+- `crates/acos-services/src/modules/network.rs`: Added the sixth module control op `speed`, forwarded to `acos-netd`; updated descriptions and feature links.
+- `crates/acos-cli/src/session.rs`: Added `acos session net speed --down-kbps/--up-kbps/--preset`.
+- `crates/acos-mcp/src/descriptors.rs`, `help.rs`: Updated the `acos_net` schema description and module help. No new MCP tool was added.
+- `fixtures/apps/net-speed-probe/` and `tools/build/build-apps.sh`: Added a framework-only probe that runs real HTTPS GET/POST transfers (`speed.cloudflare.com` 128 KiB down/up), reports `run=N down_kbps=X up_kbps=Y`, bands `slow <= 640`, `fast >= 1024`, and logs each run.
+- `scenarios/net-speed.yaml` and `scenarios/negative/net-speed-wrong.yaml`: Added the positive scenario (`edge` preset produces slow transfer, then `full` removes caps and the same process measures fast) and its negative twin (asserts `fast` under `edge`, must fail `ASSERTION_FAILED`).
+- `docs/AGENT_GUIDE.md`, `docs/explorer/explorer.html`: Documented `speed` controls and `tbf`/`netem` composition.
+
+### Tests Added
+
+- `crates/acos-netd/tests/plan_rules.rs`: `speed_caps_are_per_session_and_compose_with_delay` covers downlink/uplink rules, per-session isolation, `netem` child composition, clear rule, and `Request::Speed` wire round-trip.
+- `crates/acos-netd/tests/speed_shaping.rs`: `speed_caps_downlink_and_uplink_then_clears` starts a real relay and session netns, applies a cap, measures real curl transfers in both directions, verifies the cap holds and is removed after clear, and verifies delay and speed compose without losing either control.
+- Extended existing tests: `crates/acos-netd-ctl/src/net_ctl.rs` parser/range/preset/key-ownership tests; `crates/acos-mcp/tests/net_ctl_parity.rs` advertised positive and negative arguments; `crates/acos-services/tests/network_module.rs` detached `speed` refusal; `crates/acos-cli/tests/cli_parity.rs` speed forwarding for preset and explicit kbps.
+- Scenarios: one positive (`scenarios/net-speed.yaml`) and one pinned negative (`scenarios/negative/net-speed-wrong.yaml`).
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-netd-ctl -p acos-netd --lib --tests` | `4 + 0 + 1 + 11 + 1 + 17 passed; 0 failed; 0 ignored` (the 1-test `speed_shaping` integration ran 9s) |
+| `cargo test -p acos-services --test network_module --test modules_doc` | `2 + 5 passed; 0 failed; 0 ignored` |
+| `ACOS_BIN=<abs>/.cache/target/release/acos cargo test -p acos-mcp --test net_ctl_parity --test docs --test guide --test documentation_args` | `1 + 4 + 14 + 4 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-cli --test cli_parity` | `13 passed; 1 ignored` (pre-existing `from_file_secret...`); 0 failed |
+| `cargo build --release -p acos-cli -p acos-mcp -p acos-art -p acos-webview -p acos-netd` | Release build succeeded |
+| `tools/art-runtime/run-exclusive.sh --task emu-netspeed -- tools/verify/workability.sh --tier 2 --profile release --no-build --only net-speed` | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T050447Z.json` |
+| `tools/verify/check-layout.sh` and `git diff --check` | `check-layout: ok`; clean |
+
+Selected real-ART scenarios (`fidelity=art-reference`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/net-speed.yaml` | `pass` | `PASS`: `edge` caps make run 1 slow in both bands; `full` clears both and run 2 in the same guest process measures fast; ordered `NetSpeed` logs match both runs |
+| `scenarios/negative/net-speed-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)`: expected text exactly `fast`, got `slow` under the active `edge` cap |
+
+### Metric Note
+
+- Default sessions pay no new process, no at-launch work, and no shaping commands. With no `speed` call, the added session fields stay zero and `set_delay` emits the same default rules as before. The only observable default change is three zero-valued fields (`delay_jitter_ms`, `down_kbps`, `up_kbps`) in `SessionInfo`/status JSON; `delay_jitter_ms` makes existing delay state complete.
+
+### Skipped / Notes
+
+- `docs/MCP.md` was regenerated and had no diff because the tool table only names tools and no tool was added.
+- The probe depends on the external `speed.cloudflare.com` endpoints; the scenario declares `needs_env: [pasta]` and uses generous timeouts.
+- `cargo fmt` was not run per worktree rules.
+- Building fixtures wrote only gitignored `fixtures/build/` output; no binaries or run output are committed.
+
+## EMU-B · `v0100/emu-clipboard`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/emu-clipboard` from `origin/release/0.10.0` (`629501fab`) |
+| Rust tests | services `478 lib + 7 clipboard_wire + 5 clipboard_controls + 42 module_kit + 2 modules_doc passed`; MCP `1 docs + 14 guide + 4 documentation_args passed`; 0 failed |
+| New test functions | 7 (`the_clip_writer_matches_the_framework_text_layout`, `the_clip_writer_round_trips_html_and_uri_shapes`, and 5 `clipboard_controls_*` tests); existing clipboard wire tests extended for `text`/`html`/`uri` facts |
+| Scenarios | Final release pair `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 false_pass=0 expectation_mismatch=0`; positive `PASS`, negative `FAIL(pinned)` / `ASSERTION_FAILED` |
+| Docs and layout | `docs/MODULES.md` regenerated; `docs/MCP.md` regenerated unchanged; `docs/AGENT_GUIDE.md` and `docs/explorer/explorer.html` updated; `check-layout: ok`; `git diff --check` clean |
+
+### Changes
+
+- `crates/acos-services/src/parcelable.rs`: Added `ClipShape` fields `text`, `html`, `uri` and captured them while decoding the first clip item. Added `write_clip_data` to emit the API 34 one-item `ClipData.writeToParcel` layout for text, HTML, and URI clips.
+- `crates/acos-services/src/clipboard.rs`: Added `ClipFacts` `text`/`html`/`uri`, `AGENT_SOURCE` (`dev.acos.agent`), `primary_clip_changed_delivery`, argument validation, agent clip encoding with parse-back verification, `clipboard_set`/`clipboard_get`/`clipboard_clear` handlers, and `primary_clip_changed_delivery` deliveries queued on the host. Agent clips use the writer; app clips remain stored verbatim.
+- `crates/acos-services/src/core_module.rs`: Added `clipboard_set`, `clipboard_get`, and `clipboard_clear` to `core` controls and routed them to the clipboard handler. No new module, process, or MCP tool was added.
+- `crates/acos-services/tests/clipboard_wire.rs`: Added two writer tests and extended fact assertions for `text`, `html`, and `uri`.
+- `crates/acos-services/tests/clipboard_controls.rs`: Added five integration tests covering set/get/listener delivery, text/HTML/URI encoding, argument rejection, clear notification rules, and reading an app-set clip.
+- `crates/acos-mcp/src/descriptors.rs`, `crates/acos-mcp/src/help.rs`, `docs/AGENT_GUIDE.md`: Documented the `core` clipboard controls and reply fields.
+- `docs/MODULES.md`, `docs/MCP.md`, `docs/explorer/explorer.html`: Regenerated module and tool docs; added clipboard control concept, source reference, and glossary term.
+- `scenarios/clipboard-controls.yaml`, `scenarios/negative/clipboard-controls-wrong.yaml`: Added the positive real-ART scenario and its pinned negative twin using the existing `clip-probe` fixture.
+
+### Tests Added
+
+- `crates/acos-services/tests/clipboard_wire.rs`: `the_clip_writer_matches_the_framework_text_layout` and `the_clip_writer_round_trips_html_and_uri_shapes` verify exact text bytes against the framework layout and parse-back for HTML/URI shapes.
+- `crates/acos-services/tests/clipboard_controls.rs`: `clipboard_controls_set_get_and_notify_listeners`, `clipboard_controls_set_encodes_text_html_and_uri`, `clipboard_controls_reject_invalid_arguments`, `clipboard_controls_clear_notifies_only_when_a_clip_existed`, and `clipboard_get_reports_the_clip_an_app_put_in_the_store`.
+- Scenarios: one positive (`scenarios/clipboard-controls.yaml`) and one pinned negative (`scenarios/negative/clipboard-controls-wrong.yaml`).
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --lib` | `478 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test clipboard_wire --test clipboard_controls --test modules_doc --test module_kit` | `7 + 5 + 2 + 42 passed; 0 failed; 0 ignored` |
+| `ACOS_BIN=<abs>/.cache/target/release/acos cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 14 + 4 passed; 0 failed; 0 ignored` |
+| `cargo build --release -p acos-cli -p acos-mcp -p acos-art` | Release build succeeded |
+| `ACOS_BUILD_ONLY=clip-probe tools/build/build-apps.sh` | Built `fixtures/build/apps/clip-probe.apk` |
+| `tools/art-runtime/run-exclusive.sh --task emu-clipboard -- tools/verify/workability.sh --tier 2 --profile release --no-build --only clipboard-controls` | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T053101Z.json` |
+| `tools/verify/check-layout.sh` and `git diff --check` | `check-layout: ok`; clean |
+
+Selected real-ART scenarios (`fidelity=art-reference`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/clipboard-controls.yaml` | `pass` | `PASS`: agent `clipboard_set` text reached the app listener (`CLIPCHANGED n=1`) and Paste; app `Copy` (`proof-one`, label `acos`) was read by `clipboard_get`; HTML+text set reached listener (`n=3`) and Paste; `clipboard_clear` fired the listener (`n=4`, `none`) and `clipboard_get` returned empty; ordered `clipprobe` logs matched |
+| `scenarios/negative/clipboard-controls-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)`: expected status text containing `PASTED items=1 text=not-from-agent`, got `PASTED items=1 text=from-agent` |
+
+### Metric Note
+
+- Default sessions pay no new process, no at-launch work, and no new allocation. `core` attach already creates the shared clipboard state through `clipboard::shared()`; the new control handlers run only when an agent explicitly calls a `core` clipboard op. Decoding `ClipShape` now keeps the existing `text`/`html`/`uri` strings when a clip is read, without extra work for sessions that never touch the clipboard.
+
+### Skipped / Notes
+
+- No new MCP tool or CLI subcommand was added: controls use existing `acos_service_ctl`, `acos session ctl`, and scenario `service_ctl`.
+- `docs/MCP.md` was regenerated and had no diff because no tool was added.
+- The existing `clip-probe` fixture was reused unchanged; no new fixture app was needed.
+- `cargo fmt` was not run per worktree rules.
+- Building fixtures wrote only gitignored `fixtures/build/` output; no binaries or run output are committed.
+
+## EMU-A · `v0100/emu-config`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/emu-config` from `origin/release/0.10.0` (`0283733c2`) |
+| Scope | Live `ui` controls for rotation, locale, and density on real ART, with scenario steps `set_locale`, `set_density`, `rotate`, and `service_ctl` |
+| Files changed | `crates/acos-wm/src/{display,wms}.rs`, `crates/acos-services/src/wms.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-art/src/launch.rs`, `crates/acos-cli/src/engine/art.rs`, `crates/acos-protocol/src/scenario.rs`, `crates/acos-mcp/src/{descriptors,help}.rs`, `fixtures/apps/emu-config-probe/`, `tools/build/build-apps.sh`, `scenarios/emu-config-probe.yaml`, `scenarios/negative/emu-config-stale-wrong.yaml`, `docs/{AGENT_GUIDE,AGENT_API}.md`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
+| New tests | 3 Rust unit tests (`acos-wm` merged configuration/locale/density, `acos-services` WMS live state, `acos-protocol` `ui` scenario allowlist) plus real-ART pass/negative scenario pair |
+| Lib tests | `acos-wm` 89 passed; `acos-services` 479 passed; `acos-protocol` 143 passed; `acos-mcp` 112 passed; `acos-art` 288 passed / 1 ignored; `acos-cli --bin acos` 424 passed |
+| Doc/contract tests | `acos-mcp` `docs + guide + documentation_args` 1 + 4 + 14 passed; `modules_doc` 2 passed |
+| Release build | Release binaries built (`acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`) |
+| Scenarios | `emu-config-probe.yaml` passed (`fidelity=art-reference`); `negative/emu-config-stale-wrong.yaml` failed pinned with `ASSERTION_FAILED`; existing `theme-service-ctl`, `theme-config-probe`, and `rot1-rotate` passed |
+| Metrics | Default sessions pay nothing: 0 new processes, 0 at-launch work/allocations; launch-time host config and guest default config byte-identical; estimated ≤48 B fixed struct footprint, 0 MiB heap and 0 ms startup regression (unmeasured; default path untouched) |
+| Docs and layout | `docs/MODULES.md` and `docs/MCP.md` regenerated (no diff); `check-layout: ok`; `git diff --check` clean |
+
+### Changes
+
+- `crates/acos-wm/src/display.rs`: `DisplaySpec::with_density` keeps the pixel frame and updates `density_dpi`/`density` and the density-derived rotated status-bar strip.
+- `crates/acos-wm/src/wms.rs`: Added `normalize_locale` (BCP-47-ish, `_` to `-`), `locale_is_rtl`, `screen_layout_for_dp_with_dir`, locale-aware merged configuration helpers, and `WindowManager::set_locale`/`locale`. Locale None preserves the frozen reference merged configuration; locale Some sets `LocaleList`, `user_set_locale`, RTL layout direction, and recomputes density-dependent dp/layout fields. Relayout already carries the live locale/density into each window's merged configuration.
+- `crates/acos-services/src/wms.rs`: Added `WmsState::set_density`, `set_locale`, and `locale`; density updates the display spec and `DisplayFacts::density_dpi`, locale updates `WindowManager` state.
+- `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`: Added guest live `LOCALE`/`DENSITY` stdin handling. Locale updates `LocaleList`, hidden `userSetLocale`, app resources, layout direction, and dispatches configuration changes through real `ActivityThread` (`handleConfigurationChanged` or `ActivityRelaunchItem` per manifest `configChanges`); density updates default density, `DisplayManager` cache, hidden `compat*Dp`, dp/display fields, and `screenLayout`. Initial guest display configuration derives layout from dp but still honors `ACOSLAUNCH_SCREEN_LAYOUT`, keeping existing custom-display launches unchanged.
+- `crates/acos-art/src/launch.rs`: Interactive serve handles `set_locale` and `set_density`: validates arguments, refuses a foreground secondary process with `UNSUPPORTED_ANDROID_API`, updates host WMS state, waits for a fresh probe, rolls back on write/timeout/guest-exit failures, and returns fresh tree/frame evidence. `set_locale` broadcasts `ACTION_LOCALE_CHANGED` through the AMS broadcast path (`locale_changed`) and returns `layout_direction`, `broadcast_action`, and `receivers`.
+- `crates/acos-cli/src/engine/art.rs`: `ui` service_ctl supports `set_theme`, `rotate`, `set_locale`, `set_density`; added `ArtSession::set_locale`/`set_density` and wired `EnvironmentChange::Locale`/`Density` to the same live configuration path.
+- `crates/acos-protocol/src/scenario.rs`: Extended the session-control allowlist for `ui` ops to `set_theme|rotate|set_locale|set_density`.
+- `fixtures/apps/emu-config-probe/`: Added a framework-only fixture (`values-fr`, `values-ar`, dimension probe, `supportsRtl`, `configChanges`, dynamic `ACTION_LOCALE_CHANGED` receiver) that reports locale, resource text, layout direction, screen layout, density metrics, dimensions, orientation, and callback/broadcast counts. Added to `tools/build/build-apps.sh`.
+- `scenarios/emu-config-probe.yaml` and `scenarios/negative/emu-config-stale-wrong.yaml`: Added the passing real-ART scenario (locale/resources/RTL/broadcast, density, rotation, logs, no-crash) and its failing twin asserting stale English text after `set_locale: fr-FR`.
+- `crates/acos-mcp/src/descriptors.rs` and `crates/acos-mcp/src/help.rs`: Documented the four live `ui` controls and reply fields. Updated `docs/AGENT_GUIDE.md`, `docs/AGENT_API.md`, and `docs/explorer/explorer.html` to replace stale unsupported-on-ART claims for locale/density while keeping `set_time`, `set_network`, and `set_permission` unsupported.
+
+### Tests Added
+
+- `acos-wm`: `locale_and_density_update_merged_configuration` (normalization, RTL layout bits, density-derived merged config, status-bar strip, `WindowManager` locale change).
+- `acos-services`: `live_locale_and_density_update_display_state` (`WmsState` density/facts/merged config and locale state, including reset to reference layout).
+- `acos-protocol`: `emu_ui_controls_need_no_attached_module` (four `ui` ops need no attached module, unknown `ui` op still refused, `set_locale`/`set_density` scenario parse/validation and bad-density rejection).
+- Real ART scenarios: `scenarios/emu-config-probe.yaml` (18 steps) and `scenarios/negative/emu-config-stale-wrong.yaml` (5 steps).
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `tools/guard/guarded.sh --mem 12G --time 900 -- ... cargo test -p acos-wm --lib` | `89 passed; 0 failed; 0 ignored` |
+| `... cargo test -p acos-services --lib` | `479 passed; 0 failed; 0 ignored` |
+| `... cargo test -p acos-protocol --lib` | `143 passed; 0 failed; 0 ignored` |
+| `... cargo test -p acos-mcp --lib` | `112 passed; 0 failed; 0 ignored` |
+| `... cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 4 + 14 passed; 0 failed; 0 ignored` |
+| `... cargo test -p acos-services --test modules_doc` | `2 passed; 0 failed; 0 ignored` |
+| `... cargo test -p acos-art --lib` | `288 passed; 0 failed; 1 ignored` |
+| `... cargo test -p acos-cli --bin acos` | `424 passed; 0 failed; 0 ignored` |
+| `cargo run -p acos-services --example gen-modules-docs` and `cargo run -p acos-mcp --example gen-tools-docs` | Regenerated; `docs/MODULES.md` and `docs/MCP.md` tool table byte-identical |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Succeeded |
+| `tools/art-runtime/run-exclusive.sh --task emu-config -- ... acos verify --scenario scenarios/emu-config-probe.yaml --json` | `status=pass`, `fidelity=art-reference`, 18/18 steps pass, `wall_ms=3652`, `peak_rss_bytes=19566592` |
+| `... acos verify --scenario scenarios/negative/emu-config-stale-wrong.yaml --json` | `status=fail`, `fidelity=art-reference`, `ASSERTION_FAILED` at step 4 (`expected text containing "res=Hello", got ... "loc=fr-FR res=Bonjour ..."`) |
+| Existing regression scenarios (`theme-service-ctl`, `theme-config-probe`, `rot1-rotate`) | All `status=pass`, `fidelity=art-reference` |
+
+### Skipped / Notes
+
+- No launch-time locale option is added (existing decision); launches still start at `en-US`.
+- `set_time`, `set_network`, and `set_permission` remain unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`); `set_time` is still `UNSUPPORTED_BACKEND`. `theme: system` remains unsupported.
+- Live locale/density are refused (`UNSUPPORTED_ANDROID_API`) while a secondary process is in the foreground; locale broadcast is returned with the receiver count from the session's AMS.
+- No new MCP tool or schema was added; `ui` controls use the existing `acos_service_ctl` surface.
+- Explorer JSON and extracted JS syntax validated (`node --check`); no `cargo fmt` was run per worktree rules; no PR opened.
+
+## G3 · `v0100/gms-push`
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/gms-push` from `origin/release/0.10.0` (`0283733c2`) |
+| Scope | Scripted GMS data-only `push`, pending `what=2` ack tracking, protected receiver fixture proof, four ART scenarios |
+| Files changed | `crates/acos-services/src/{ams.rs,ams_tests.rs,atms.rs,host.rs,modules/gms.rs}`, `crates/acos-services/tests/gms_module.rs`, `docs/MODULES.md`, `fixtures/apps/gms-fcm-probe/`, `scenarios/gms-fcm-push.yaml`, `scenarios/negative/{gms-fcm-push-wrong,gms-fcm-protected-wrong,gms-fcm-off}.yaml`, `results/handoff/V0100/REPORT.md` |
+| New tests | 1 lib unit test, 11 integration tests in `gms_module` (45 total in the file) |
+| Lib tests | `modules::gms` 7 passed; 0 failed; 0 ignored (472 filtered out) |
+| Integration tests | `gms_module` 45 passed; `module_kit` 42 passed; `modules_doc` 2 passed; 0 failed; 0 ignored |
+| Release build | Release binaries built (`acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`) |
+| Fixture build | `gms-fcm-probe.apk`, `gms-probe.apk`, `counter.apk` and `hello-views.apk` built |
+| Scenarios | `scenario:gms-*,scenario:negative/gms-*`: `total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T055251Z.json` |
+| Docs and layout | MCP docs `1 + 4 + 14 = 19` passed; `modules_doc` 2 passed; `check-layout: ok`; `git diff --check` clean |
+
+### Changes
+
+- `crates/acos-services/src/modules/gms.rs`: Added scripted-only `push {data, from?, message_id?}` with a closed schema, nonempty string map validation, 4096 UTF-8 byte data cap (key plus value bytes), 256 byte `from`/`message_id` caps, reserved key rejection (`google.*`, `gcm.*`, `message_id`, `from`, `message_type`, `collapse_key`, `rawData`, `wrapped_intent`, `pending_intent`), encoded-intent probe before dispatch, default `from=acos-scripted`, generated distinct `acos-msg-<n>` IDs, duplicate pending ID and 64-entry capacity rejection before dispatch, and primary-package/PMS-UID/live-SEND checks. Push returns `{matched,package,message_id}` and increments `pushes` only after dispatch; pending IDs are recorded with target UID/package/process tag before reply and only when a delivery is queued.
+- `crates/acos-services/src/{host.rs,atms.rs,ams.rs}`: Added the strict host broadcast path used by `push` through P1 `BroadcastSender` identity. It queues only newly matched dynamic/manifest receivers, requires a guest-tagged binder plus an attached matching process for each counted target, encodes only successful deliveries, and returns target receipts for pending-ack tracking. Added receiver owner package/UID metadata and a process-death hook that clears pending ack state on target death. Existing host broadcast behavior is unchanged.
+- `crates/acos-services/src/modules/gms.rs`: Added scripted `what=2` ack handling. It validates `oneWay=true`, caller ownership, envelope and nested `google.message_id`, atomically consumes a matching pending ID once, returns top-level `{ack:true}`, returns top-level `{ack:false}` for missing/unknown/wrong-caller/replayed IDs, and counts rejected acks. Stub and `what=3/4/5`/unknown remain top-level `unsupported`; detach resets pending state and reattach rejects the stale connection.
+- `fixtures/apps/gms-fcm-probe/`: Added a normal fixture permission, an exported SEND receiver, a private receiver and an exported receiver requiring the fixture permission the synthetic GMS UID lacks, all with the same RECEIVE filter. The activity sends a same-UID control broadcast first; receivers count control and push separately and log the message ID, sorted payload, and receiver counts. The allowed receiver sends two `what=2` acks from its receiver path and logs both replies. Existing token requests 101-103 and G2b lines remain intact.
+- `scenarios/gms-fcm-push.yaml`, `scenarios/negative/gms-fcm-push-wrong.yaml`, `scenarios/negative/gms-fcm-protected-wrong.yaml`, `scenarios/negative/gms-fcm-off.yaml`: Added the positive push proof, wrong-payload twin, protected-private-receiver negative proof, and off-profile push rejection.
+- `docs/MODULES.md`: Regenerated with `gen-modules-docs`; the `gms` summary and control table now include push and ack replies.
+
+### Tests Added
+
+Lib test in `crates/acos-services/src/modules/gms.rs`:
+
+- `push_args_validate_schema_caps_reserved_keys_and_generated_ids`
+
+Integration tests in `crates/acos-services/tests/gms_module.rs`:
+
+- `push_rejects_malformed_args_before_dispatch_and_accepts_exact_caps`
+- `push_delivers_one_protected_manifest_receiver_and_denies_private_and_missing_grant`
+- `push_private_only_and_no_process_targets_queue_nothing_and_leave_no_pending_ack`
+- `push_requires_primary_package_live_send_grant_and_current_module_uid`
+- `push_is_rejected_on_stub_and_off_without_dispatch_or_counters`
+- `push_skips_unrelated_queue_traffic_and_dynamic_receivers_need_guest_binder_and_process`
+- `push_generates_distinct_ids_and_defaults_across_reattachments`
+- `pending_ack_capacity_rejects_overflow_before_dispatch_then_accepts_after_consume`
+- `ack_accepts_matching_pending_id_once_and_rejects_invalid_frames`
+- `stale_node_is_rejected_after_reattach_and_detach_clears_pending_ack_state`
+- `target_death_clears_pending_ack_state_for_service_and_objects_paths`
+
+The delivery integration test asserts exactly one queued target and two denials (private and missing-grant).
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --lib modules::gms` | `7 passed; 0 failed; 0 ignored; 472 filtered out` |
+| `cargo test -p acos-services --test gms_module` | `45 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test module_kit` | `42 passed; 0 failed; 0 ignored` |
+| `cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md` | Regenerated; `modules_doc` `2 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 4 + 14 = 19 passed; 0 failed; 0 ignored` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Build succeeded |
+| `ACOS_APP_ONLY="gms-fcm-probe gms-probe counter hello-views" tools/build/build-apps.sh` | Built fixtures and prerequisites |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only 'scenario:gms-*,scenario:negative/gms-*'` | `total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T055251Z.json` |
+| `tools/verify/check-layout.sh` and `git diff --check` | `check-layout: ok`; clean |
+
+Selected real-ART scenarios (`fidelity=art-reference`):
+
+| Scenario | Expected | Result |
+|---|---|---|
+| `scenarios/gms-fcm-push.yaml` | `pass` | `pass`: control for all three receivers, push `id=push-msg-1 from=test-sender data=alpha=one,beta=two exported=1 private=0 missing_grant=0`, `ack req=201 ack=true`, `ack req=202 ack=false`, status `pushes=1 pending_acks=0 rejected_acks=1` |
+| `scenarios/negative/gms-fcm-push-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` (`ASSERTION_FAILED`): same delivery and acks, wrong payload expectation rejected |
+| `scenarios/negative/gms-fcm-protected-wrong.yaml` | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` (`ASSERTION_FAILED`): allowed delivery proved, expected private delivery absent |
+| `scenarios/negative/gms-fcm-off.yaml` | `non_pass` (`INVALID_ARGUMENT`) | `FAIL(pinned)` (`INVALID_ARGUMENT`): push rejected by off module, no push delivery line in artifacts |
+| `scenarios/gms-fcm-token.yaml` (G2b control) | `pass` | `pass` |
+| `scenarios/negative/gms-fcm-token-wrong.yaml` (G2b control) | `fail` (`ASSERTION_FAILED`) | `FAIL(pinned)` (`ASSERTION_FAILED`) |
+| `scenarios/gms-absent.yaml` / `scenarios/negative/gms-absent-wrong.yaml` (controls) | `pass` / `fail` (`ASSERTION_FAILED`) | `pass` / `FAIL(pinned)` (`ASSERTION_FAILED`) |
+
+### Skipped / Notes
+
+- No G3 items skipped.
+- No signature spoofing, real FCM connection, system sender wrapper, or app cold-start for push is added.
+- Push is data-only and does not start a process; private and permission-denied receivers contribute zero; a push with no queued delivery records no pending ack ID.
+- G4 verdict-label, guide and prompt work remains a separate slice.
+- `cargo fmt` was not run per worktree rules.
+
 ## EMU-C · `v0100/emu-time`
 
 ### Summary
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/emu-time` from `0283733c22bede75f85ddaae9ed7ec486423fb54` |
+| Branch | `v0100/emu-time` from `0283733c22bede75f85ddaae9ed7ec486423fb54`; merged `origin/release/0.10.0` at `62318f1a4` |
 | Scope | `system.time` module: per-session time zone and `CLOCK_REALTIME` offset on ART, exposed through `acos_service_ctl`, `acos session ctl`, scenario `service_ctl`, and scenario `set_time` |
 | Files changed | `crates/acos-services/src/modules/time.rs` (new), `crates/acos-services/src/{host,module,registry,alarm_manager}.rs`, `crates/acos-services/tests/{time_module.rs,module_kit.rs}`, `crates/acos-protocol/src/{lib,scenario}.rs`, `crates/acos-art/src/{launch,lib,probe_line_tests,backsettle_tests}.rs`, `crates/acos-art/shim/{artshim.c,render_shim.c}`, `crates/acos-art/guest/java/dev/acos/art/{LaunchMain,RenderNat}.java`, `crates/acos-cli/src/{engine/art,failure}.rs`, `fixtures/apps/time-probe/`, `tools/build/build-apps.sh`, `scenarios/emu-time.yaml`, `scenarios/negative/emu-time-wrong.yaml`, `docs/{MODULES,AGENT_GUIDE,AGENT_API}.md`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
 | New tests | 13: 3 protocol unit tests, 1 alarm unit test, 7 `time_module` integration tests, 1 `module_kit` conformance row, 1 ART probe ack test |
-| Protocol lib | `145 passed; 0 failed; 0 ignored` |
-| Services lib | `479 passed; 0 failed; 0 ignored` |
-| Services integration | `time_module 7`, `module_kit 43`, `modules_doc 2` passed; `0 failed` |
+| Protocol lib | `146 passed; 0 failed; 0 ignored` |
+| Services lib | `481 passed; 0 failed; 0 ignored` |
+| Services integration | `time_module 7`, `module_kit 43`, `modules_doc 2`, `clipboard_controls 5` passed; `0 failed` |
 | ART lib | `289 passed; 0 failed; 1 ignored` |
-| CLI failure tests | `13 passed; 0 failed; 0 ignored` |
+| CLI binary tests | `424 passed; 0 failed; 0 ignored` (`cargo test -p acos-cli --bin acos`) |
+| WM lib tests | `89 passed; 0 failed; 0 ignored` |
 | MCP docs tests | `docs 1 + documentation_args 4 + guide 14 = 19 passed; 0 failed` |
 | Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` passed |
 | Fixture build | `time-probe.apk` built with `ACOS_APP_ONLY=time-probe tools/build/build-apps.sh` |
-| Scenarios | Fresh release pair `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T060138Z.json` |
+| Scenarios | Fresh release four-scenario run `total=4 passed=2 pinned_failed=2 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T060743Z.json` |
 | Docs and layout | `docs/MODULES.md` regenerated with `system.time` (35 modules: `core` + 34 attachable); `docs/MCP.md` table unchanged; `check-layout: ok`; `git diff --check` clean |
 
 ### Changes
@@ -1072,6 +1340,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - `fixtures/apps/time-probe/` and `tools/build/build-apps.sh`: Added a probe app and build hook. The probe reports `TimeZone.getDefault()`, local formatted date, `auto_time`/`auto_time_zone`, dynamic receiver counts and order, clock jump count, and Java/native clock agreement including monotonic stability.
 - `scenarios/emu-time.yaml` and `scenarios/negative/emu-time-wrong.yaml`: Added the positive scenario and pinned-fail negative twin. The positive proves initial `tz=GMT`/`auto_tz=1 auto_t=1`/no receivers, then `set_time` to `2035-06-15T12:34:56Z` in `Asia/Tokyo` delivers `TZ,TIME`, sets `auto_tz=0 auto_t=0`, and shows `2035-06-15 21:34`. Then `service_ctl set_time {timestamp_ms: 2209086245000}` delivers a second `TIME` and shows `2040-01-02 12:04`; Java, native realtime, and monotonic checks remain true. The negative changes only the final expected time zone and fails `ASSERTION_FAILED`.
 - `docs/MODULES.md`, `docs/AGENT_GUIDE.md`, `docs/AGENT_API.md`, and `docs/explorer/explorer.html`: Regenerated module docs and documented `system.time`, `set_time`, `service_ctl`, broadcast behavior, settings, realtime-only scope, and vDSO/direct-syscall limits. Updated the explorer module count and glossary.
+- Merge resolution (`origin/release/0.10.0` at `62318f1a4`): Kept both EMU-A `Locale`/`Density` and EMU-C `Time` arms in `crates/acos-cli/src/engine/art.rs`. Combined locale, density, and time documentation; kept both detailed notes and left only `set_network`/`set_permission` unsupported on ART. Regenerated `docs/MODULES.md` for gms push and `system.time`. Merged `docs/explorer/explorer.html` JSON with EMU-A/clipboard text plus `system.time` and zero literal `</script>` inside app-data. Preserved all release report sections and appended this EMU-C section.
 
 ### Tests Added
 
@@ -1109,16 +1378,17 @@ Existing tests extended: `sandbox_argv_hardens_before_first_mount` asserts the c
 
 | Command | Result |
 |---|---|
-| `cargo test -p acos-protocol --lib` | `145 passed; 0 failed; 0 ignored` |
-| `cargo test -p acos-services --lib` | `479 passed; 0 failed; 0 ignored` |
-| `cargo test -p acos-services --test time_module --test module_kit --test modules_doc` | `7 + 43 + 2 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-protocol --lib` | `146 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --lib` | `481 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test time_module --test module_kit --test modules_doc --test clipboard_controls` | `7 + 43 + 2 + 5 passed; 0 failed; 0 ignored` |
 | `cargo test -p acos-art --lib` | `289 passed; 0 failed; 1 ignored` |
-| `cargo test -p acos-cli --bin acos failure::tests` | `13 passed; 0 failed; 0 ignored` |
-| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 14 + 4 = 19 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-cli --bin acos` | `424 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-wm --lib` | `89 passed; 0 failed; 0 ignored` |
+| `ACOS_BIN=<abs>/.cache/target/release/acos cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 14 + 4 = 19 passed; 0 failed; 0 ignored` |
 | `cargo run -q -p acos-services --example gen-modules-docs > docs/MODULES.md` and `cargo test -p acos-services --test modules_doc` | Regenerated; `2 passed; 0 failed; 0 ignored` |
 | Release build (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Clean build succeeded |
 | `ACOS_APP_ONLY=time-probe tools/build/build-apps.sh` | Built `fixtures/build/apps/time-probe.apk` |
-| `tools/verify/workability.sh --tier 2 --profile release --no-build --only 'scenario:emu-time,scenario:negative/emu-time-wrong'` | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T060138Z.json` |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only 'scenario:emu-time,scenario:negative/emu-time-wrong,scenario:emu-config-probe,scenario:negative/emu-config-stale-wrong'` | `total=4 passed=2 pinned_failed=2 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261220T060743Z.json` |
 | `tools/verify/check-layout.sh` and `git diff --check` | `check-layout: ok`; clean |
 
 Selected real-ART scenarios (`fidelity=art-reference`):
@@ -1127,6 +1397,8 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 |---|---|---|
 | `scenarios/emu-time.yaml` | `pass` | `pass` (`wall_ms=892`): initial `auto_tz=1 auto_t=1 tz_rx=0 time_rx=0 order=none jumps=0`; after `set_time` `tz=Asia/Tokyo date=2035-06-15 21:34 auto_tz=0 auto_t=0 tz_rx=1 time_rx=1 order=TZ,TIME jumps=1`; after `service_ctl` `date=2040-01-02 12:04 time_rx=2 order=TZ,TIME,TIME jumps=2`; `java_ok=true native_ok=true mono_ok=true` |
 | `scenarios/negative/emu-time-wrong.yaml` | `FAIL(pinned)` `ASSERTION_FAILED` | `FAIL(pinned)` (`wall_ms=893`): expected `tz=America/New_York`, got `tz=Asia/Tokyo ...` after the same successful controls |
+| `scenarios/emu-config-probe.yaml` | `pass` | `pass`: merged EMU-A scenario passed with locale, density, RTL, broadcast, and rotation checks after the merge |
+| `scenarios/negative/emu-config-stale-wrong.yaml` | `FAIL(pinned)` `ASSERTION_FAILED` | `FAIL(pinned)`: expected `res=Hello`, got `res=Bonjour` after `fr-FR` locale change |
 
 ### Metric Note
 

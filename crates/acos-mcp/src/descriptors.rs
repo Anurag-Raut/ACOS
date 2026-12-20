@@ -544,14 +544,16 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         // `tests/net_ctl_parity.rs`).
         acos_netd::net_ctl::NET_CTL_TOOL => (
             "Control the network of a session you hold: the relay state, this session's \
-             own connectivity (`offline`/`online`), latency/loss shaping (`delay`, on this \
-             session's veth only) and the explicit host-loopback opt-in (`hostport`, e.g. \
-             Metro's ws://localhost:8081). It is the MCP face of the CLI's `acos_net` verb: \
-             same name, same arguments, closed schema. Needs the session to have the network \
-             module on; a session without a relay netns answers `networked:false` (status) \
-             and a dead relay is `NETWORK_UNAVAILABLE`, never a silent offline. Common \
-             errors: SESSION_NOT_FOUND, NETWORK_UNAVAILABLE, INVALID_ARGUMENT (unknown \
-             argument, unknown action, port out of range).",
+             own connectivity (`offline`/`online`), latency/loss shaping (`delay`) and \
+             throughput caps (`speed` with `down_kbps`/`up_kbps` or a named preset, on \
+             this session's veth only), and the explicit host-loopback opt-in \
+             (`hostport`, e.g. Metro's ws://localhost:8081). It is the MCP face of the \
+             CLI's `acos_net` verb: same name, same arguments, closed schema. Needs the \
+             session to have the network module on; a session without a relay netns \
+             answers `networked:false` (status) and a dead relay is `NETWORK_UNAVAILABLE`, \
+             never a silent offline. Common errors: SESSION_NOT_FOUND, NETWORK_UNAVAILABLE, \
+             INVALID_ARGUMENT (unknown argument, unknown action, unknown preset, port out \
+             of range).",
             acos_netd::net_ctl::net_ctl_schema(),
         ),
         "acos_launch" => (
@@ -1249,10 +1251,14 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `hw.biometric`, ...), `op` is the module's own control operation (`open_url`, \
              `pick_file`, `last`, `list`, `result`, `clear`, `calls`, `reset`, `sms`, \
              `call_state`, `scan`, `auth`, ...) and `args` is that op's object. The built-in \
-             `module: ui` has `op: set_theme` with `args: {\"theme\": \"dark\"|\"light\"}` for \
-             a live Android `uiMode` change; when the `webview` module is attached the reply \
-             carries an explicit fidelity note that WebView CSS `prefers-color-scheme` is not \
-             changed. For `intents`: \
+             `module: ui` controls the live display: `op: set_theme` (`args: {\"theme\": \
+             \"dark\"|\"light\"}`) for a live Android `uiMode` change; when the `webview` \
+             module is attached the reply carries an explicit fidelity note that WebView CSS \
+             `prefers-color-scheme` is not changed; `op: rotate` (`args: {\"rotation\": \
+             0|90|180|270}`); `op: set_locale` (`args: {\"locale\": \"fr-FR\"}`) updates the \
+             locale/layout direction and broadcasts `ACTION_LOCALE_CHANGED` (reply carries \
+             `layout_direction`, `broadcast_action`, `receivers`); `op: set_density` (`args: \
+             {\"density_dpi\": 72..1000}`) updates density and display metrics. For `intents`: \
              `open_url` (`{url, package?, mime_type?, flags?}`) resolves and delivers an \
              `ACTION_VIEW` deep link / App Link (when unmatched, `error.code` is \
              `INVALID_ARGUMENT` and clients should check `error.details.art_code` for \
@@ -1271,7 +1277,12 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `modules_summary` (use `acos_services` for the full 28-module catalog): a refused or \
              unknown op is a structured error, never a silent success. `intents` is a core service \
              and answers without attaching. A detached scripted module says so (`attach` it \
-             first with `acos_services`). METRO5: `module: react_native` \
+             first with `acos_services`). The `core` module exposes the clipboard controls \
+             `clipboard_set` (`{text|uri|html, label?}` — also accepts `text` with `html`), \
+             `clipboard_get` (stored clip facts: label, MIME types, text, html, uri, source) and \
+             `clipboard_clear`; they use the real in-memory `IClipboard` store and deliver \
+             `IOnPrimaryClipChangedListener.onPrimaryClipChanged()` to registered apps. \
+             METRO5: `module: react_native` \
              is the session's React Native dev-loop control (no attach): `op: reload` broadcasts \
              `<package>.RELOAD_APP_ACTION` (zero receivers is `UNSUPPORTED_RN`), `op: dev_menu` \
              sends `KEYCODE_MENU` (the dev menu without a shake); `args: {metro_port}` also sends \

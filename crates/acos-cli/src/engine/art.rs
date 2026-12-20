@@ -439,6 +439,8 @@ pub struct ArtSession {
     /// evidence.
     animations: &'static str,
     theme: &'static str,
+    /// Live display locale set through `ui.set_locale`; `None` is the launch default.
+    locale: Option<String>,
     display_override: Option<acos_services::display::DisplayOverride>,
     /// MPROC1: the extra APKs this session installed beside the launched one,
     /// as the caller named them. Launch-time: a live session cannot gain a
@@ -2708,6 +2710,7 @@ impl ArtSession {
             insets,
             animations,
             theme,
+            locale: None,
             display_override,
             extra_apks: extra_apks.to_vec(),
             idle_kill_seconds,
@@ -3351,6 +3354,12 @@ impl ArtSession {
         self.theme
     }
 
+    /// The live display locale set through `ui.set_locale`, if any.
+    #[must_use]
+    pub fn locale(&self) -> Option<&str> {
+        self.locale.as_deref()
+    }
+
     pub fn display_override(&self) -> Option<acos_services::display::DisplayOverride> {
         self.display_override
     }
@@ -3367,25 +3376,144 @@ impl ArtSession {
         op: &str,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, BackendError> {
-        if op != "set_theme" {
+        match op {
+            "set_theme" => {
+                let theme = args
+                    .get("theme")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| BackendError::Failed {
+                        code: acos_protocol::ErrorCode::InvalidArgument,
+                        detail: "ui.set_theme needs `args: {\"theme\": \"dark\"|\"light\"}`"
+                            .to_string(),
+                    })?;
+                let mut reply = self.set_theme(theme)?;
+                if let Some(object) = reply.as_object_mut() {
+                    object.insert("module".into(), serde_json::json!("ui"));
+                    object.insert("op".into(), serde_json::json!("set_theme"));
+                    object.remove("tree");
+                }
+                Ok(reply)
+            }
+            "rotate" => {
+                let degrees = args
+                    .get("rotation")
+                    .and_then(|value| value.as_u64())
+                    .ok_or_else(|| BackendError::Failed {
+                        code: acos_protocol::ErrorCode::InvalidArgument,
+                        detail: "ui.rotate needs `args: {\"rotation\": 0|90|180|270}`".to_string(),
+                    })?;
+                let quarter = match degrees {
+                    0 => 0u8,
+                    90 => 1,
+                    180 => 2,
+                    270 => 3,
+                    other => {
+                        return Err(BackendError::Failed {
+                            code: acos_protocol::ErrorCode::InvalidArgument,
+                            detail: format!(
+                                "ui.rotate rotation must be 0, 90, 180 or 270 degrees (got {other})"
+                            ),
+                        })
+                    }
+                };
+                self.rotate(quarter)?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "module": "ui",
+                    "op": "rotate",
+                    "rotation": degrees,
+                    "width": self.width,
+                    "height": self.height,
+                }))
+            }
+            "set_locale" => {
+                let locale = args
+                    .get("locale")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| BackendError::Failed {
+                        code: acos_protocol::ErrorCode::InvalidArgument,
+                        detail: "ui.set_locale needs `args: {\"locale\": \"fr-FR\"}`".to_string(),
+                    })?;
+                let mut reply = self.set_locale(locale)?;
+                if let Some(object) = reply.as_object_mut() {
+                    object.insert("module".into(), serde_json::json!("ui"));
+                    object.insert("op".into(), serde_json::json!("set_locale"));
+                    object.remove("tree");
+                }
+                Ok(reply)
+            }
+            "set_density" => {
+                let density = args
+                    .get("density_dpi")
+                    .and_then(|value| value.as_u64())
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| BackendError::Failed {
+                        code: acos_protocol::ErrorCode::InvalidArgument,
+                        detail:
+                            "ui.set_density needs `args: {\"density_dpi\": 72..1000}`".to_string(),
+                    })?;
+                let mut reply = self.set_density(density)?;
+                if let Some(object) = reply.as_object_mut() {
+                    object.insert("module".into(), serde_json::json!("ui"));
+                    object.insert("op".into(), serde_json::json!("set_density"));
+                    object.remove("tree");
+                }
+                Ok(reply)
+            }
+            other => Err(BackendError::Failed {
+                code: acos_protocol::ErrorCode::InvalidArgument,
+                detail: format!(
+                    "ui control op {other:?} does not exist (ops: set_theme, rotate, set_locale, set_density)"
+                ),
+            }),
+        }
+    }
+
+    /// Update the live display locale through the same ART configuration path
+    /// as `ui.set_theme`, then bind a fresh tree.
+    pub fn set_locale(&mut self, locale: &str) -> Result<serde_json::Value, BackendError> {
+        let normalized = acos_wm::wms::normalize_locale(locale.trim()).ok_or_else(|| {
+            BackendError::Failed {
+                code: acos_protocol::ErrorCode::InvalidArgument,
+                detail: format!(
+                    "locale must be a BCP-47-ish tag such as fr-FR or ar-EG (got {locale:?})"
+                ),
+            }
+        })?;
+        let reply = self.command(serde_json::json!({
+            "cmd": "set_locale",
+            "locale": normalized,
+        }))?;
+        self.locale = Some(normalized);
+        let settle = if self.settle_mode == "fast" {
+            "fast"
+        } else {
+            "strict"
+        };
+        self.request_tree_with(settle, true)?;
+        Ok(reply)
+    }
+
+    /// Update the live display density (`densityDpi`) through the ART
+    /// configuration path, then bind a fresh tree.
+    pub fn set_density(&mut self, density_dpi: u32) -> Result<serde_json::Value, BackendError> {
+        if !(72..=1000).contains(&density_dpi) {
             return Err(BackendError::Failed {
                 code: acos_protocol::ErrorCode::InvalidArgument,
-                detail: format!("ui control op {op:?} does not exist (ops: set_theme)"),
+                detail: format!("density_dpi must be in 72..=1000 (got {density_dpi})"),
             });
         }
-        let theme = args
-            .get("theme")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| BackendError::Failed {
-                code: acos_protocol::ErrorCode::InvalidArgument,
-                detail: "ui.set_theme needs `args: {\"theme\": \"dark\"|\"light\"}`".to_string(),
-            })?;
-        let mut reply = self.set_theme(theme)?;
-        if let Some(object) = reply.as_object_mut() {
-            object.insert("module".into(), serde_json::json!("ui"));
-            object.insert("op".into(), serde_json::json!("set_theme"));
-            object.remove("tree");
-        }
+        let reply = self.command(serde_json::json!({
+            "cmd": "set_density",
+            "density_dpi": density_dpi,
+        }))?;
+        self.density = density_dpi;
+        let settle = if self.settle_mode == "fast" {
+            "fast"
+        } else {
+            "strict"
+        };
+        self.request_tree_with(settle, true)?;
         Ok(reply)
     }
 
@@ -6563,6 +6691,8 @@ impl SessionBackend for ArtSession {
                 }))?;
                 Ok(())
             }
+            EnvironmentChange::Locale(setup) => self.set_locale(&setup.locale).map(|_| ()),
+            EnvironmentChange::Density(setup) => self.set_density(setup.density_dpi).map(|_| ()),
             _ => Err(BackendError::unsupported(
                 "environment",
                 format!(

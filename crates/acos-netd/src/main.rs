@@ -9,6 +9,7 @@
 //! acos-netd detach NAME            remove veth, rules, guest
 //! acos-netd offline NAME | online NAME
 //! acos-netd delay NAME --ms N [--jitter N] [--loss PCT] | clear NAME
+//! acos-netd speed NAME [--down KBPS] [--up KBPS]
 //! acos-netd hostport add PORT [--session NAME] | hostport del PORT
 //! acos-netd forward --listen 127.0.0.1:P --target ADDR:P   (inside a netns)
 //! acos-netd kill-pasta             fail-closed proof hook
@@ -204,6 +205,14 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             let name = positional(rest, 0)?;
             let mut c = Client::connect()?;
             println!("{}", pretty(&c.delay(&name, 0, 0, 0)?)?);
+            Ok(0)
+        }
+        "speed" => {
+            let name = positional(rest, 0)?;
+            let down = int_value(rest, "--down").unwrap_or(0);
+            let up = int_value(rest, "--up").unwrap_or(0);
+            let mut c = Client::connect()?;
+            println!("{}", pretty(&c.speed(&name, down, up)?)?);
             Ok(0)
         }
         "hostport" => {
@@ -434,7 +443,7 @@ fn invalid(msg: &str) -> ProtoError {
 
 fn usage() {
     eprintln!(
-        "usage: acos-netd <up|status|identity|spawn|run|join|detach|offline|online|delay|clear|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward> [args]"
+        "usage: acos-netd <up|status|identity|spawn|run|join|detach|offline|online|delay|clear|speed|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward> [args]"
     );
 }
 

@@ -2540,6 +2540,399 @@ public final class LaunchMain {
         }
     }
 
+    /** Invoke a framework method by name, including package-private declarations. */
+    static Object invokeHidden(Object target, String name, Class<?>[] types, Object... args)
+            throws Throwable {
+        for (Class<?> c = target.getClass(); c != null; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Method m = c.getDeclaredMethod(name, types);
+                m.setAccessible(true);
+                try {
+                    return m.invoke(target, args);
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    throw e.getCause() != null ? e.getCause() : e;
+                }
+            } catch (NoSuchMethodException ignored) {
+            }
+        }
+        throw new NoSuchMethodException(target.getClass().getName() + "." + name);
+    }
+
+    static Configuration currentGlobalConfiguration(Object thread) throws Throwable {
+        Object cc = get(thread, "mConfigurationController");
+        if (cc != null) {
+            Object cfg = invokeHidden(cc, "getConfiguration", new Class<?>[0]);
+            if (cfg instanceof Configuration) return (Configuration) cfg;
+        }
+        return displayConfiguration();
+    }
+
+    static final int LOCALE_CHANGE_BITS =
+            android.content.pm.ActivityInfo.CONFIG_LOCALE
+                    | android.content.pm.ActivityInfo.CONFIG_LAYOUT_DIRECTION;
+    static final int DENSITY_CHANGE_BITS =
+            android.content.pm.ActivityInfo.CONFIG_DENSITY
+                    | android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE
+                    | android.content.pm.ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE
+                    | android.content.pm.ActivityInfo.CONFIG_SCREEN_LAYOUT;
+
+    /** Result for the activity whose token is the session's resumed activity. */
+    static final class LiveConfigResult {
+        boolean relaunch;
+        String rung = "";
+        int handled;
+    }
+
+    /**
+     * Deliver a live Configuration change the way `ActivityThread` receives one
+     * from AMS: update the process configuration, then for each live activity
+     * either relaunch (`ActivityRelaunchItem` in a `ClientTransaction`) or
+     * report `handleActivityConfigurationChanged`, based on the manifest's real
+     * `configChanges` bits.
+     */
+    static LiveConfigResult dispatchLiveConfiguration(Object thread, Configuration cfg,
+            Configuration overrideDelta, int changeBits) throws Throwable {
+        Class<?> at = Class.forName("android.app.ActivityThread");
+        java.lang.reflect.Method hcc =
+                at.getMethod("handleConfigurationChanged", Configuration.class, int.class);
+        hcc.invoke(thread, cfg, 0);
+        Object activities = get(thread, "mActivities");
+        if (!(activities instanceof java.util.Map)) {
+            throw new IllegalStateException("no ActivityThread.mActivities map");
+        }
+        java.util.Map<?, ?> map = (java.util.Map<?, ?>) activities;
+        Object currentRecord = sCurrentToken == null ? null : map.get(sCurrentToken);
+        if (currentRecord == null) {
+            throw new IllegalStateException("no ActivityClientRecord for token");
+        }
+        java.util.ArrayList<Object[]> pairs = new java.util.ArrayList<Object[]>();
+        for (java.util.Map.Entry<?, ?> entry : map.entrySet()) {
+            Object rec = entry.getValue();
+            Object act = get(rec, "activity");
+            if (act == null) continue;
+            if (Boolean.TRUE.equals(get(act, "mFinished"))) continue;
+            pairs.add(new Object[]{entry.getKey(), rec});
+        }
+        java.util.Collections.sort(pairs, new java.util.Comparator<Object[]>() {
+            @Override
+            public int compare(Object[] a, Object[] b) {
+                return Integer.compare(activityLaunchRank(a[0]), activityLaunchRank(b[0]));
+            }
+        });
+        Object windowInfo = newWindowInfo();
+        java.lang.reflect.Method hac = findHandleActivityConfigChanged(at);
+        LiveConfigResult result = new LiveConfigResult();
+        for (int index = 0; index < pairs.size(); index++) {
+            Object token = pairs.get(index)[0];
+            Object r = pairs.get(index)[1];
+            Object ai = get(r, "activityInfo");
+            int handled = 0;
+            if (ai != null) {
+                try {
+                    java.lang.reflect.Method g = ai.getClass().getMethod("getRealConfigChanged");
+                    handled = (Integer) g.invoke(ai);
+                } catch (Throwable t) {
+                    System.out.println("ACOSLAUNCH MARK config-getRealConfigChanged-failed "
+                            + unwrap(t));
+                }
+            }
+            Object existingOverride = get(r, "overrideConfig");
+            Configuration override;
+            if (existingOverride instanceof Configuration) {
+                override = new Configuration((Configuration) existingOverride);
+            } else {
+                override = new Configuration();
+                override.setTo(new Configuration());
+            }
+            override.updateFrom(overrideDelta);
+            setFieldForce(Configuration.class, override, "seq", 0);
+            boolean relaunch = (handled & changeBits) != changeBits;
+            String rung;
+            if (relaunch) {
+                Class<?> merged = Class.forName("android.util.MergedConfiguration");
+                java.lang.reflect.Constructor<?> mergedCtor =
+                        merged.getConstructor(Configuration.class, Configuration.class);
+                mergedCtor.setAccessible(true);
+                Object mergedConfig = mergedCtor.newInstance(cfg, override);
+                Class<?> ctxCls =
+                        Class.forName("android.app.servertransaction.ClientTransaction");
+                Class<?> iatCls = Class.forName("android.app.IApplicationThread");
+                Class<?> relaunchCls =
+                        Class.forName("android.app.servertransaction.ActivityRelaunchItem");
+                Object tx = ctxCls.getMethod("obtain", iatCls, IBinder.class)
+                        .invoke(null, sClient, token);
+                int prevBits = rotationBitsStatic;
+                rotationBitsStatic = changeBits;
+                Object item;
+                try {
+                    item = obtainRelaunchItem(relaunchCls, (IBinder) token, mergedConfig,
+                            windowInfo);
+                } finally {
+                    rotationBitsStatic = prevBits;
+                }
+                Object lifecycleItem =
+                        token == sCurrentToken ? lifecycleRequestForRecord(r) : null;
+                java.util.ArrayList<Object> callbacks = new java.util.ArrayList<Object>();
+                callbacks.add(item);
+                setPrivateField(ctxCls, tx, "mActivityCallbacks", callbacks);
+                setPrivateField(ctxCls, tx, "mLifecycleStateRequest", lifecycleItem);
+                setPrivateFieldIfPresent(ctxCls, tx, "mTransactionItems", callbacks);
+                scheduleLocal(tx);
+                rung = "ActivityRelaunchItem(ClientTransaction)";
+            } else {
+                if (hac == null) {
+                    throw new IllegalStateException(
+                            "ActivityThread.handleActivityConfigurationChanged is absent from "
+                                    + "this image");
+                }
+                hac.setAccessible(true);
+                Object[] args = relaunchArgs(hac, r, override, windowInfo);
+                Class<?>[] params = hac.getParameterTypes();
+                for (int i = 0; i < params.length; i++) {
+                    if (params[i] == boolean.class) {
+                        args[i] = Boolean.TRUE;
+                    }
+                }
+                hac.invoke(thread, args);
+                rung = "handleActivityConfigurationChanged";
+            }
+            if (token == sCurrentToken) {
+                result.relaunch = relaunch;
+                result.rung = rung;
+                result.handled = handled;
+            }
+        }
+        return result;
+    }
+
+    static Object forceRelayoutAndProbe(String tag) {
+        Object activity = null;
+        try {
+            Object thread = sThread;
+            activity = thread == null ? null : resumedActivity(thread);
+            if (activity != null) {
+                Object window = activity.getClass().getMethod("getWindow").invoke(activity);
+                Object decor = window.getClass().getMethod("getDecorView").invoke(window);
+                if (decor instanceof View) {
+                    Object vr = null;
+                    try {
+                        vr = decor.getClass().getMethod("getViewRootImpl").invoke(decor);
+                    } catch (Throwable ignored) {
+                    }
+                    if (vr != null) {
+                        setFieldForce(vr.getClass(), vr, "mForceNextWindowRelayout", Boolean.TRUE);
+                    }
+                    ((View) decor).requestLayout();
+                }
+            }
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK " + tag + "-relayout-failed " + unwrap(t));
+        }
+        sDirtyAtMs = 0;
+        sTreeDirty.set(true);
+        synchronized (sProbeWake) {
+            sProbeRequested = true;
+            sProbeWake.notifyAll();
+        }
+        return activity;
+    }
+
+    static void finishLocale(String locale, boolean relaunch, String rung, int handled) {
+        Object activity = forceRelayoutAndProbe("locale");
+        System.out.println("ACOSLAUNCH MARK locale locale=" + locale
+                + " layout_direction=" + (localeIsRtl(locale) ? 1 : 0)
+                + " relaunch=" + relaunch + " via=" + rung
+                + " handled=0x" + Integer.toHexString(handled)
+                + " activity=" + (activity == null ? "<none>" : activity.getClass().getName()));
+        System.out.flush();
+    }
+
+    static void finishDensity(int dpi, boolean relaunch, String rung, int handled) {
+        Object activity = forceRelayoutAndProbe("density");
+        System.out.println("ACOSLAUNCH MARK density density_dpi=" + dpi
+                + " relaunch=" + relaunch + " via=" + rung
+                + " handled=0x" + Integer.toHexString(handled)
+                + " activity=" + (activity == null ? "<none>" : activity.getClass().getName()));
+        System.out.flush();
+    }
+
+    static void applyLocale(String want) {
+        final String tag = want == null ? "" : want.trim();
+        if (tag.isEmpty()) {
+            System.out.println("ACOSLAUNCH MARK locale-bad-arg locale=");
+            System.out.flush();
+            return;
+        }
+        final String previous = sLocale;
+        try {
+            Object thread = sThread;
+            if (thread == null) throw new IllegalStateException("no ActivityThread");
+            Configuration current = currentGlobalConfiguration(thread);
+            android.os.LocaleList targetList = android.os.LocaleList.forLanguageTags(tag);
+            String currentTags = current.getLocales().toLanguageTags();
+            String targetTags = targetList.toLanguageTags();
+            if (currentTags.equals(targetTags)) {
+                sLocale = tag;
+                final String fTag = tag;
+                new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                    @Override
+                    public void run() {
+                        finishLocale(fTag, false, "noop", 0);
+                    }
+                });
+                return;
+            }
+            sLocale = tag;
+            Configuration cfg = new Configuration(current);
+            cfg.setLocales(targetList);
+            setFieldForce(Configuration.class, cfg, "userSetLocale", Boolean.TRUE);
+            setFieldForce(Configuration.class, cfg, "seq", 0);
+            Configuration delta = new Configuration();
+            delta.setLocales(targetList);
+            setFieldForce(Configuration.class, delta, "userSetLocale", Boolean.TRUE);
+            LiveConfigResult result = dispatchLiveConfiguration(thread, cfg, delta,
+                    LOCALE_CHANGE_BITS);
+            final String fTag = tag;
+            final boolean fRelaunch = result.relaunch;
+            final String fRung = result.rung;
+            final int fHandled = result.handled;
+            new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    finishLocale(fTag, fRelaunch, fRung, fHandled);
+                }
+            });
+        } catch (Throwable t) {
+            sLocale = previous;
+            System.out.println("ACOSLAUNCH MARK locale-failed locale=" + tag + " " + unwrap(t));
+            t.printStackTrace(System.out);
+            System.out.flush();
+        }
+    }
+
+    static void setDefaultDensityFallback(int dpi) {
+        try {
+            java.lang.reflect.Field f =
+                    android.util.DisplayMetrics.class.getDeclaredField("DENSITY_DEVICE");
+            f.setAccessible(true);
+            f.setInt(null, dpi);
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK density-device-dpi-failed " + unwrap(t));
+        }
+        try {
+            Class<?> bmp = Class.forName("android.graphics.Bitmap");
+            java.lang.reflect.Method m = bmp.getMethod("setDefaultDensity", int.class);
+            m.setAccessible(true);
+            m.invoke(null, dpi);
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK density-bitmap-dpi-failed " + unwrap(t));
+        }
+    }
+
+    static void refreshDisplayInfoForDensity() throws Throwable {
+        byte[] display = buildDisplayInfoReply();
+        pushReplyTemplate("android.hardware.display.IDisplayManager", 1, display);
+        Class<?> dmg = Class.forName("android.hardware.display.DisplayManagerGlobal");
+        Object global = dmg.getMethod("getInstance").invoke(null);
+        if (global != null) {
+            try {
+                invokeHidden(global, "disableLocalDisplayInfoCaches", new Class<?>[0]);
+            } catch (Throwable t) {
+                System.out.println("ACOSLAUNCH MARK density-cache-failed " + unwrap(t));
+            }
+            try {
+                Object cache = get(global, "mDisplayInfoCache");
+                if (cache instanceof android.util.SparseArray) {
+                    ((android.util.SparseArray<?>) cache).clear();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            java.lang.reflect.Method m =
+                    dmg.getDeclaredMethod("invalidateLocalDisplayInfoCaches");
+            m.setAccessible(true);
+            m.invoke(null);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void applyDensity(int dpi) {
+        if (dpi < 72 || dpi > 1000) {
+            System.out.println("ACOSLAUNCH MARK density-bad-arg density_dpi=" + dpi);
+            System.out.flush();
+            return;
+        }
+        final int previous = DENSITY_DPI;
+        try {
+            Object thread = sThread;
+            if (thread == null) throw new IllegalStateException("no ActivityThread");
+            Configuration current = currentGlobalConfiguration(thread);
+            if (current.densityDpi == dpi && DENSITY_DPI == dpi) {
+                final int fDpi = dpi;
+                new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                    @Override
+                    public void run() {
+                        finishDensity(fDpi, false, "noop", 0);
+                    }
+                });
+                return;
+            }
+            DENSITY_DPI = dpi;
+            try {
+                Object cc = get(thread, "mConfigurationController");
+                if (cc == null) throw new IllegalStateException("no mConfigurationController");
+                invokeHidden(cc, "updateDefaultDensity", new Class<?>[]{int.class}, dpi);
+            } catch (Throwable t) {
+                setDefaultDensityFallback(dpi);
+            }
+            refreshDisplayInfoForDensity();
+            int wDp = dp(PANEL_W);
+            int hDp = dp(PANEL_H);
+            int smallest = Math.min(wDp, hDp);
+            int longDp = Math.max(wDp, hDp);
+            int shortDp = Math.min(wDp, hDp);
+            int layout = screenLayoutForDp(longDp, shortDp, localeIsRtl(sLocale));
+            Configuration cfg = new Configuration(current);
+            cfg.densityDpi = dpi;
+            cfg.screenWidthDp = wDp;
+            cfg.screenHeightDp = hDp;
+            cfg.smallestScreenWidthDp = smallest;
+            setFieldForce(Configuration.class, cfg, "compatScreenWidthDp", wDp);
+            setFieldForce(Configuration.class, cfg, "compatScreenHeightDp", hDp);
+            setFieldForce(Configuration.class, cfg, "compatSmallestScreenWidthDp", smallest);
+            cfg.screenLayout = layout;
+            setFieldForce(Configuration.class, cfg, "seq", 0);
+            Configuration delta = new Configuration();
+            delta.densityDpi = dpi;
+            delta.screenWidthDp = wDp;
+            delta.screenHeightDp = hDp;
+            delta.smallestScreenWidthDp = smallest;
+            setFieldForce(Configuration.class, delta, "compatScreenWidthDp", wDp);
+            setFieldForce(Configuration.class, delta, "compatScreenHeightDp", hDp);
+            setFieldForce(Configuration.class, delta, "compatSmallestScreenWidthDp", smallest);
+            delta.screenLayout = layout;
+            LiveConfigResult result = dispatchLiveConfiguration(thread, cfg, delta,
+                    DENSITY_CHANGE_BITS);
+            final int fDpi = dpi;
+            final boolean fRelaunch = result.relaunch;
+            final String fRung = result.rung;
+            final int fHandled = result.handled;
+            new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    finishDensity(fDpi, fRelaunch, fRung, fHandled);
+                }
+            });
+        } catch (Throwable t) {
+            DENSITY_DPI = previous;
+            System.out.println("ACOSLAUNCH MARK density-failed density_dpi=" + dpi + " "
+                    + unwrap(t));
+            t.printStackTrace(System.out);
+            System.out.flush();
+        }
+    }
+
     static Object lifecycleRequestForRecord(Object r) throws Throwable {
         try {
             Class<?> helper =
@@ -3717,6 +4110,30 @@ public final class LaunchMain {
                                 @Override
                                 public void run() {
                                     applyTheme(want);
+                                }
+                            });
+                        } else if (word.toUpperCase().startsWith("LOCALE")) {
+                            final String want = word.length() > 6 ? word.substring(6).trim() : "";
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    applyLocale(want);
+                                }
+                            });
+                        } else if (word.toUpperCase().startsWith("DENSITY")) {
+                            final String raw = word.length() > 7 ? word.substring(7).trim() : "";
+                            final int dpi;
+                            try {
+                                dpi = Integer.parseInt(raw);
+                            } catch (Throwable bad) {
+                                System.out.println("ACOSLAUNCH MARK density-bad-arg line=" + word);
+                                System.out.flush();
+                                continue;
+                            }
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    applyDensity(dpi);
                                 }
                             });
                         } else if (word.toUpperCase().startsWith("WINDOW ")) {
@@ -7634,6 +8051,8 @@ public final class LaunchMain {
     static int sUiMode = "dark".equalsIgnoreCase(env("ACOSLAUNCH_THEME", "light"))
             ? (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_YES)
             : (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO);
+    /** Live display locale (`wm set-locale`), normalized BCP-47. */
+    static String sLocale = "en-US";
     /** Device pixels the app area occupies (`appWidth`/`appHeight`). */
     static int APP_W = PANEL_W;
     static int APP_H = REPORT_INSETS ? PANEL_H : PANEL_H - STATUS_INSET - NAV_INSET;
@@ -7661,19 +8080,108 @@ public final class LaunchMain {
         return (int) Math.round(px * 160.0 / (double) DENSITY_DPI);
     }
 
+    static boolean localeIsRtl(String tag) {
+        if (tag == null || tag.isEmpty()) return false;
+        String[] parts = tag.split("-");
+        String lang = parts[0].toLowerCase(java.util.Locale.ROOT);
+        switch (lang) {
+            case "ar":
+            case "he":
+            case "iw":
+            case "fa":
+            case "ur":
+            case "ps":
+            case "sd":
+            case "ug":
+            case "yi":
+            case "ji":
+            case "dv":
+            case "ckb":
+            case "arc":
+            case "syr":
+            case "nqo":
+                return true;
+            default:
+                break;
+        }
+        for (int i = 1; i < parts.length; i++) {
+            String p = parts[i];
+            if (p.length() == 4 && p.matches("[A-Za-z]{4}")) {
+                String script = p.toLowerCase(java.util.Locale.ROOT);
+                switch (script) {
+                    case "arab":
+                    case "hebr":
+                    case "thaa":
+                    case "syrc":
+                    case "nkoo":
+                    case "adlm":
+                    case "rohg":
+                    case "mand":
+                    case "samr":
+                    case "mend":
+                    case "yezi":
+                    case "armi":
+                    case "avst":
+                    case "phnx":
+                    case "phli":
+                    case "phlp":
+                    case "phlv":
+                    case "prti":
+                    case "sarb":
+                    case "narb":
+                    case "nabt":
+                    case "hatr":
+                    case "elym":
+                    case "mani":
+                    case "sogo":
+                    case "sogd":
+                    case "chrs":
+                    case "orkh":
+                    case "khar":
+                    case "lydi":
+                    case "cprt":
+                    case "hung":
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** `Configuration.screenLayout` size/long/layoutdir bits for a dp size. */
+    static int screenLayoutForDp(int longDp, int shortDp, boolean rtl) {
+        int size;
+        if (longDp < 470) {
+            size = 0x01;
+        } else if (longDp >= 960 && shortDp >= 720) {
+            size = 0x04;
+        } else if (longDp >= 640 && shortDp >= 480) {
+            size = 0x03;
+        } else {
+            size = 0x02;
+        }
+        boolean longEnough = longDp >= 470 && ((longDp * 3) / 5) >= (shortDp - 1);
+        int longBits = longEnough ? 0x20 : 0x10;
+        int dir = rtl ? 0x80 : 0x40;
+        return dir | size | longBits;
+    }
+
     static Configuration displayConfiguration() {
         Configuration cfg = new Configuration();
         cfg.densityDpi = DENSITY_DPI;
-        cfg.screenWidthDp = dp(PANEL_W);
-        cfg.screenHeightDp = dp(PANEL_H);
-        cfg.smallestScreenWidthDp = dp(Math.min(PANEL_W, PANEL_H));
-        cfg.orientation = Configuration.ORIENTATION_PORTRAIT;
+        int wDp = dp(PANEL_W);
+        int hDp = dp(PANEL_H);
+        cfg.screenWidthDp = wDp;
+        cfg.screenHeightDp = hDp;
+        cfg.smallestScreenWidthDp = Math.min(wDp, hDp);
+        cfg.orientation = PANEL_W > PANEL_H
+                ? Configuration.ORIENTATION_LANDSCAPE
+                : Configuration.ORIENTATION_PORTRAIT;
         cfg.fontScale = 1.0f;
-        cfg.setLocales(android.os.LocaleList.forLanguageTags("en-US"));
-        cfg.uiMode = sUiMode;
-        int layout = Configuration.SCREENLAYOUT_LAYOUTDIR_LTR
-                | Configuration.SCREENLAYOUT_SIZE_NORMAL
-                | Configuration.SCREENLAYOUT_LONG_YES;
+        int layout = screenLayoutForDp(Math.max(wDp, hDp), Math.min(wDp, hDp),
+                localeIsRtl(sLocale));
         String env = System.getenv("ACOSLAUNCH_SCREEN_LAYOUT");
         if (env != null) {
             try {
@@ -7683,6 +8191,12 @@ public final class LaunchMain {
             }
         }
         cfg.screenLayout = layout;
+        setFieldForce(Configuration.class, cfg, "compatScreenWidthDp", wDp);
+        setFieldForce(Configuration.class, cfg, "compatScreenHeightDp", hDp);
+        setFieldForce(Configuration.class, cfg, "compatSmallestScreenWidthDp",
+                cfg.smallestScreenWidthDp);
+        cfg.setLocales(android.os.LocaleList.forLanguageTags(sLocale));
+        cfg.uiMode = sUiMode;
         return cfg;
     }
 

@@ -11,7 +11,8 @@
 //!
 //! * [`proto`] — one JSON object per line over the control socket.
 //! * [`client`] — find (or start) the host's supervisor, then speak that
-//!   protocol: `status`, `spawn`, `detach`, `offline`, `delay`, `host_port`.
+//!   protocol: `status`, `spawn`, `detach`, `offline`, `delay`, `speed`,
+//!   `host_port`.
 //! * [`net_ctl`] — the `acos_net` action names, their closed JSON Schema and the
 //!   parser; `acos-mcp` advertises the schema verbatim and both surfaces read it.
 //! * [`pasta`] — where the pinned static `pasta` binary is, in one place: the

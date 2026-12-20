@@ -2,9 +2,9 @@
 //! amendment 3): the transport half of the v0.4.0 network module.
 //!
 //! One relay netns + one `pasta` per host (26 MiB once), one netns + veth per
-//! session (~0 MiB each), per-session online/offline and latency/loss as rules
-//! and `netem` on that session's veth, and the LAN/host-loopback boundary in the
-//! netns the guest holds no capability over.
+//! session (~0 MiB each), per-session online/offline and latency/loss shaping
+//! with `netem`/`tbf` on that session's veth, and the LAN/host-loopback boundary
+//! in the netns the guest holds no capability over.
 //!
 //! Everything is behind `ACOS_SPIKE_NET=1` until the module framework (MOD0)
 //! lands [`crate::spike_flag`]; the default stays **off**.
@@ -310,6 +310,17 @@ fn handle_with_fds(
             jitter_ms,
             loss_pct,
         } => match r.set_delay(session, *ms, *jitter_ms, *loss_pct) {
+            Ok(s) => Reply {
+                session: Some(s),
+                ..Reply::ok()
+            },
+            Err(e) => Reply::fail(e.code, e.message),
+        },
+        Request::Speed {
+            session,
+            down_kbps,
+            up_kbps,
+        } => match r.set_speed(session, *down_kbps, *up_kbps) {
             Ok(s) => Reply {
                 session: Some(s),
                 ..Reply::ok()
