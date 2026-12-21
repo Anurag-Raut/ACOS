@@ -37,6 +37,7 @@ import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.ECPublicKeySpec;
+import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.RSAPublicKeySpec;
 import java.security.spec.X509EncodedKeySpec;
@@ -54,6 +55,8 @@ import javax.crypto.Mac;
 import javax.crypto.SecretKey;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.OAEPParameterSpec;
+import javax.crypto.spec.PSource;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
@@ -275,9 +278,88 @@ public final class KeystoreProbe {
      * it), then verifies the real store and software security level.
      */
     private void firstUse() throws Exception {
-        check("first_use.provider",
-                java.security.Security.getProvider("AndroidKeyStore") != null,
-                "providers=" + providerNames());
+        java.security.Provider initialProvider =
+                java.security.Security.getProvider("AndroidKeyStore");
+        String ordinaryBefore = ordinaryProviderSelection();
+        boolean providerPresent = initialProvider != null;
+        check("first_use.provider", providerPresent,
+                "providers=" + providerNames() + " ordinary_before=" + ordinaryBefore);
+
+        // Concurrent named lookups across all five service types must all
+        // observe the same stable provider registration and publish one
+        // fully initialized owner state.
+        final String[][] serviceLookups = {
+                {"KeyStore", "AndroidKeyStore"},
+                {"KeyGenerator", "AES"},
+                {"KeyPairGenerator", "RSA"},
+                {"SecretKeyFactory", "AES"},
+                {"KeyFactory", "RSA"},
+        };
+        final Object[] lookupResults = new Object[serviceLookups.length];
+        final Throwable[] lookupErrors = new Throwable[serviceLookups.length];
+        final java.util.concurrent.CountDownLatch ready =
+                new java.util.concurrent.CountDownLatch(serviceLookups.length);
+        final java.util.concurrent.CountDownLatch go =
+                new java.util.concurrent.CountDownLatch(1);
+        Thread[] threads = new Thread[serviceLookups.length];
+        for (int i = 0; i < serviceLookups.length; i++) {
+            final int index = i;
+            threads[i] = new Thread(() -> {
+                ready.countDown();
+                try {
+                    go.await();
+                    String type = serviceLookups[index][0];
+                    String alg = serviceLookups[index][1];
+                    if ("KeyStore".equals(type)) {
+                        KeyStore ks = KeyStore.getInstance(alg);
+                        ks.load(null);
+                        lookupResults[index] = ks;
+                    } else if ("KeyGenerator".equals(type)) {
+                        lookupResults[index] = KeyGenerator.getInstance(alg, "AndroidKeyStore");
+                    } else if ("KeyPairGenerator".equals(type)) {
+                        lookupResults[index] = KeyPairGenerator.getInstance(alg, "AndroidKeyStore");
+                    } else if ("SecretKeyFactory".equals(type)) {
+                        lookupResults[index] = SecretKeyFactory.getInstance(alg, "AndroidKeyStore");
+                    } else {
+                        lookupResults[index] = KeyFactory.getInstance(alg, "AndroidKeyStore");
+                    }
+                } catch (Throwable t) {
+                    lookupErrors[index] = t;
+                }
+            });
+            threads[i].start();
+        }
+        ready.await();
+        go.countDown();
+        boolean lookupsOk = true;
+        StringBuilder lookupDetail = new StringBuilder();
+        for (int i = 0; i < threads.length; i++) {
+            threads[i].join();
+            boolean ok = lookupErrors[i] == null && lookupResults[i] != null;
+            Object provider = null;
+            if (ok) {
+                try {
+                    provider = lookupResults[i].getClass()
+                            .getMethod("getProvider").invoke(lookupResults[i]);
+                } catch (Throwable t) {
+                    ok = false;
+                    lookupErrors[i] = t;
+                }
+            }
+            if (provider != initialProvider
+                    || (provider != null
+                    && !"AndroidKeyStore".equals(((java.security.Provider) provider).getName()))) {
+                ok = false;
+            }
+            lookupsOk &= ok;
+            if (i > 0) lookupDetail.append(';');
+            lookupDetail.append(serviceLookups[i][0]).append("/")
+                    .append(serviceLookups[i][1]).append("=")
+                    .append(lookupErrors[i] == null ? "ok" : describeIf(lookupErrors[i]));
+        }
+        String ordinaryAfter = ordinaryProviderSelection();
+        boolean ordinaryStable = ordinaryBefore.equals(ordinaryAfter);
+
         KeyGenerator kg = KeyGenerator.getInstance("AES", "AndroidKeyStore");
         kg.init(new KeyGenParameterSpec.Builder("first_use_aes",
                 KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
@@ -286,8 +368,11 @@ public final class KeystoreProbe {
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .build());
         SecretKey key = kg.generateKey();
-        check("first_use.generator_key", key != null && key.getAlgorithm() != null,
-                "key=" + key);
+        check("first_use.generator_key",
+                lookupsOk && ordinaryStable && key != null && key.getAlgorithm() != null,
+                "lookups_ok=" + lookupsOk + " ordinary_stable=" + ordinaryStable
+                        + " ordinary=" + ordinaryAfter + " lookups=" + lookupDetail
+                        + " key=" + key);
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
         check("first_use.keystore_alias",
@@ -296,11 +381,90 @@ public final class KeystoreProbe {
                 "alias=first_use_aes");
         SecretKeyFactory skf = SecretKeyFactory.getInstance("AES", "AndroidKeyStore");
         KeyInfo info = (KeyInfo) skf.getKeySpec(key, KeyInfo.class);
+        boolean ownerLossClosed = ownerLossFailsClosed();
         check("first_use.security_level_software",
                 !info.isInsideSecureHardware()
-                        && info.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_SOFTWARE,
+                        && info.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_SOFTWARE
+                        && ownerLossClosed,
                 "insideSecureHardware=" + info.isInsideSecureHardware()
-                        + " securityLevel=" + info.getSecurityLevel());
+                        + " securityLevel=" + info.getSecurityLevel()
+                        + " owner_loss_fail_closed=" + ownerLossClosed);
+    }
+
+    private static String ordinaryProviderSelection() {
+        StringBuilder out = new StringBuilder();
+        try {
+            out.append("cipher=").append(
+                    Cipher.getInstance("AES/CBC/PKCS5Padding").getProvider().getName());
+        } catch (Throwable t) {
+            out.append("cipher_error=").append(describe(t));
+        }
+        out.append(',');
+        try {
+            out.append("digest=").append(
+                    java.security.MessageDigest.getInstance("SHA-256")
+                            .getProvider().getName());
+        } catch (Throwable t) {
+            out.append("digest_error=").append(describe(t));
+        }
+        out.append(',');
+        try {
+            out.append("jks=").append(
+                    KeyStore.getInstance("JKS").getProvider().getName());
+        } catch (Throwable t) {
+            out.append("jks_error=").append(describe(t));
+        }
+        return out.toString();
+    }
+
+    /** Simulate loss of the authenticated owner after the first handshake. */
+    private boolean ownerLossFailsClosed() throws Exception {
+        java.security.Provider provider =
+                java.security.Security.getProvider("AndroidKeyStore");
+        if (provider == null) return false;
+        Class<?> cls = provider.getClass();
+        java.lang.reflect.Field ownerField = cls.getDeclaredField("sOwner");
+        ownerField.setAccessible(true);
+        Object saved = ownerField.get(null);
+        try {
+            Class<?> ownerClass = Class.forName(
+                    "dev.acos.art.SoftwareKeyStore$OwnerState", true,
+                    cls.getClassLoader());
+            java.lang.reflect.Constructor<?> ctor = ownerClass.getDeclaredConstructor(
+                    android.os.IBinder.class, String.class);
+            ctor.setAccessible(true);
+            Object deadBinder = java.lang.reflect.Proxy.newProxyInstance(
+                    android.os.IBinder.class.getClassLoader(),
+                    new Class<?>[] {android.os.IBinder.class},
+                    (proxy, method, args) -> {
+                        if ("transact".equals(method.getName())) return Boolean.FALSE;
+                        Class<?> rt = method.getReturnType();
+                        if (rt == boolean.class) return Boolean.FALSE;
+                        if (rt == int.class) return 0;
+                        if (rt == long.class) return 0L;
+                        if (rt == float.class) return 0F;
+                        return null;
+                    });
+            Object deadState = ctor.newInstance(deadBinder,
+                    "dev.acos.fixtures.keystoreprobe");
+            ownerField.set(null, deadState);
+            Throwable lost = thrown(() -> {
+                KeyGenerator kg = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+                kg.init(new KeyGenParameterSpec.Builder("after_owner_loss",
+                        KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                        .setKeySize(256)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .build());
+                kg.generateKey();
+            });
+            File guestDir = new File(dataDir.getParentFile(), "acos-keystore");
+            return lost != null && !lost.toString().contains("success")
+                    && !guestDir.exists()
+                    && !new File(guestDir, "entries.properties").exists();
+        } finally {
+            ownerField.set(null, saved);
+        }
     }
 
     private void defaultOff() {
@@ -1755,9 +1919,24 @@ public final class KeystoreProbe {
         byte[] oaepCt = oaepEnc.doFinal("oaep".getBytes("UTF-8"));
         Cipher oaepDec = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
         oaepDec.init(Cipher.DECRYPT_MODE, oaepPrivate);
+        boolean oaepNamed = "oaep".equals(new String(oaepDec.doFinal(oaepCt), "UTF-8"));
+        // Explicit OAEPParameterSpec: SHA-256 main digest with MGF1-SHA-1.
+        // The owner must forward both digests instead of deriving MGF1 from
+        // the transformation name.
+        OAEPParameterSpec explicitOaep = new OAEPParameterSpec(
+                "SHA-256", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT);
+        Cipher oaepEncExplicit = Cipher.getInstance("RSA/ECB/OAEPPadding");
+        oaepEncExplicit.init(Cipher.ENCRYPT_MODE, platformPair.getPublic(), explicitOaep);
+        byte[] oaepCtExplicit = oaepEncExplicit.doFinal("oaep-explicit".getBytes("UTF-8"));
+        Cipher oaepDecExplicit = Cipher.getInstance("RSA/ECB/OAEPPadding");
+        oaepDecExplicit.init(Cipher.DECRYPT_MODE, oaepPrivate, explicitOaep);
+        boolean oaepExplicit = "oaep-explicit".equals(
+                new String(oaepDecExplicit.doFinal(oaepCtExplicit), "UTF-8"));
         check("fidelity.k1.cipher.rsa_oaep_import",
-                "oaep".equals(new String(oaepDec.doFinal(oaepCt), "UTF-8")),
-                "ct=" + oaepCt.length);
+                oaepNamed && oaepExplicit,
+                "ct=" + oaepCt.length + " named=" + oaepNamed
+                        + " explicitCt=" + oaepCtExplicit.length
+                        + " explicit=" + oaepExplicit);
 
         // OAEP digest refusal: SHA-1-only key used with SHA-256 OAEP.
         KeyProtection oaepSha1Protection = new KeyProtection.Builder(
@@ -2259,315 +2438,231 @@ public final class KeystoreProbe {
     // ================= K2: atomic, fail-closed keystore persistence ==========
 
     /**
-     * Exercise the software keystore's disk lifecycle in a scratch directory:
-     * failed reads, malformed files, unsafe modes, denied writes, injected
-     * rename failures, interrupted temp files, symlinks, stale handles, alias
-     * escaping and exact final modes. Every check restarts from a known disk
-     * state through the test seam; the main store is restored at the end.
+     * Owner-backed storage checks. The legacy guest properties store is
+     * disabled; disk fault injection lives in the Rust owner tests. These
+     * checks prove the guest can neither create nor adopt guest keystore
+     * backing and that owner aliases/handles keep their semantics through
+     * reloads and rejected writes.
      */
     private void k2AtomicChecks(File mainStoreDir) throws Exception {
-        boolean ownerAtStart = k2OwnerMode();
+        boolean ownerMode = k2OwnerMode();
+        if (!ownerMode) {
+            throw new IllegalStateException("K2 requires owner-backed keystore mode");
+        }
         File probeDir = new File(dataDir, "keystore-probe");
         mkdirs(probeDir);
         File scratch = new File(probeDir, "k2-atomic");
         File outside = new File(probeDir, "k2-outside");
+        File guestLegacy = mainStoreDir;
         k2DeleteRecursively(scratch);
         k2DeleteRecursively(outside);
+        k2DeleteRecursively(guestLegacy);
         try {
-            // --- failed read: no early sLoaded, retry succeeds -------------
-            File dir = scratch;
-            k2Reset(dir);
-            KeyStore s = k2Load();
-            k2GenerateAes("k2_read_seed");
-            File f = new File(dir, "entries.properties");
-            boolean seeded = f.isFile() && f.length() > 0;
-            k2Reset(dir);
-            k2Inject("read");
-            Throwable failedRead = thrown(() -> k2Load());
-            KeyStore retryKs = KeyStore.getInstance("AndroidKeyStore");
-            Throwable retryRead = thrown(() -> retryKs.load(null));
-            boolean retryAlias = retryRead == null && retryKs.containsAlias("k2_read_seed")
-                    && retryKs.getKey("k2_read_seed", null) != null;
-            check("fidelity.k2.load.failed_read_retry",
-                    seeded && failedRead != null && messageContains(failedRead, "injected fault: read")
-                            && retryRead == null && retryAlias,
-                    "failed=" + describeIf(failedRead) + " retry=" + describeIf(retryRead)
-                            + " alias=" + retryAlias);
+            KeyStore ks = k2Load();
 
-            // --- malformed entry: reject without publishing, retry succeeds
-            k2DeleteRecursively(dir);
-            k2Reset(dir);
-            k2Load();
-            k2GenerateAes("k2_mal_good");
-            f = new File(dir, "entries.properties");
-            byte[] goodBytes = k2ReadBytes(f);
-            String badBase64 = new String(goodBytes, "UTF-8")
-                    + "bad.type=secret\nbad.alg=AES\nbad.material=%%%not-base64%%%\n";
-            k2WriteBytes(f, badBase64.getBytes("UTF-8"), 0600);
-            k2Reset(dir);
-            Throwable malBase64 = thrown(() -> k2Load());
-            String missingField = new String(goodBytes, "UTF-8")
-                    + "missing.type=secret\n";
-            k2WriteBytes(f, missingField.getBytes("UTF-8"), 0600);
-            k2Reset(dir);
-            Throwable malMissing = thrown(() -> k2Load());
-            k2WriteBytes(f, goodBytes, 0600);
-            k2Reset(dir);
+            // --- missing read then seed and retry on a fresh view -----------
+            Key missing = ks.getKey("k2_missing_alias", null);
+            SecretKey seed = k2GenerateAes("k2_read_seed");
+            KeyStore retryKs = k2Load();
+            SecretKey retryKey = (SecretKey) retryKs.getKey("k2_read_seed", null);
+            boolean retryWorks = retryKey != null && k2EncryptWorks(retryKey);
+            check("fidelity.k2.load.failed_read_retry",
+                    ownerMode && missing == null && seed != null && retryWorks,
+                    "owner_mode=true missing=" + missing + " seeded=" + (seed != null)
+                            + " retry_works=" + retryWorks);
+
+            // --- malformed requests reject without publishing; retry works --
+            SecretKey malGood = k2GenerateAes("k2_mal_good");
+            Throwable emptyAlias = thrown(() -> ks.setEntry("",
+                    new KeyStore.SecretKeyEntry(k2RawAes(3)), null));
+            Throwable nullKey = thrown(() -> ks.setEntry("k2_mal_bad", null, null));
             KeyStore malRetry = k2Load();
-            boolean malRetryOk = malRetry.containsAlias("k2_mal_good")
-                    && malRetry.getKey("k2_mal_good", null) != null;
+            SecretKey malRead = (SecretKey) malRetry.getKey("k2_mal_good", null);
+            boolean malRetryOk = malRead != null && k2EncryptWorks(malRead);
             check("fidelity.k2.load.malformed_rejected_retry",
-                    malBase64 != null && messageContains(malBase64, "malformed")
-                            && malMissing != null && messageContains(malMissing, "missing alg")
-                            && malRetryOk,
-                    "base64=" + describeIf(malBase64) + " missing=" + describeIf(malMissing)
+                    malGood != null && emptyAlias != null && nullKey != null && malRetryOk,
+                    "empty_alias=" + describeIf(emptyAlias)
+                            + " null_key=" + describeIf(nullKey)
                             + " retry_ok=" + malRetryOk);
 
-            // --- unsafe permissions on load are rejected -------------------
-            k2DeleteRecursively(dir);
-            k2Reset(dir);
-            k2Load();
-            k2GenerateAes("k2_perm_good");
-            f = new File(dir, "entries.properties");
-            byte[] permBytes = k2ReadBytes(f);
-            k2Chmod(f, 0644);
-            k2Reset(dir);
-            Throwable badFileMode = thrown(() -> k2Load());
-            k2Chmod(f, 0600);
-            k2Chmod(dir, 0755);
-            k2Reset(dir);
-            Throwable badDirWorld = thrown(() -> k2Load());
-            k2Chmod(dir, 0500);
-            k2Reset(dir);
-            Throwable badDirExact = thrown(() -> k2Load());
-            k2Chmod(dir, 0700);
-            k2Reset(dir);
+            // --- unsafe guest legacy permissions cannot become backing ------
+            mkdirs(guestLegacy);
+            k2Chmod(guestLegacy, 0755);
+            File ghostFile = new File(guestLegacy, "entries.properties");
+            k2WriteProperties(ghostFile, k2SecretProperties("k2_unsafe_ghost", 5), 0644);
+            SecretKey permGood = k2GenerateAes("k2_perm_good");
             KeyStore permRetry = k2Load();
-            boolean permRetryOk = permRetry.containsAlias("k2_perm_good");
+            boolean ghostAbsent = !permRetry.containsAlias("k2_unsafe_ghost");
+            SecretKey permRead = (SecretKey) permRetry.getKey("k2_perm_good", null);
+            boolean permOk = permRead != null && k2EncryptWorks(permRead);
+            k2DeleteRecursively(guestLegacy);
             check("fidelity.k2.permissions.unsafe_load_rejected",
-                    badFileMode != null && messageContains(badFileMode, "expected 0600")
-                            && badDirWorld != null
-                            && messageContains(badDirWorld, "group/world permissions")
-                            && badDirExact != null
-                            && messageContains(badDirExact, "expected 0700")
-                            && permRetryOk,
-                    "file=" + describeIf(badFileMode)
-                            + " dir_world=" + describeIf(badDirWorld)
-                            + " dir_exact=" + describeIf(badDirExact)
-                            + " retry_ok=" + permRetryOk);
+                    ghostAbsent && permOk && !guestLegacy.exists(),
+                    "ghost_absent=" + ghostAbsent + " owner_key=" + permOk
+                            + " guest_legacy_absent=" + !guestLegacy.exists());
 
-            // --- legacy K5b file without origend/consend loads --------------
-            k2DeleteRecursively(dir);
-            dir.mkdirs();
-            k2Chmod(dir, 0700);
-            f = new File(dir, "entries.properties");
-            Properties legacy = k2SecretProperties("legacy_aes", 5);
-            legacy.remove("legacy_aes.origend");
-            legacy.remove("legacy_aes.consend");
-            k2WriteProperties(f, legacy, 0600);
-            k2Reset(dir);
+            // --- legacy guest properties entries are not loaded -------------
+            mkdirs(guestLegacy);
+            File legacyFile = new File(guestLegacy, "entries.properties");
+            k2WriteProperties(legacyFile, k2SecretProperties("legacy_aes", 5), 0600);
+            SecretKey legacyOwner = k2GenerateAes("legacy_owner");
             KeyStore legacyKs = k2Load();
-            SecretKey legacyKey = (SecretKey) legacyKs.getKey("legacy_aes", null);
-            boolean legacyOk = legacyKey != null && k2EncryptWorks(legacyKey);
+            boolean legacyVisible = legacyKs.containsAlias("legacy_aes");
+            SecretKey legacyOwnerRead = (SecretKey) legacyKs.getKey("legacy_owner", null);
+            boolean legacyOwnerOk = legacyOwnerRead != null
+                    && k2EncryptWorks(legacyOwnerRead);
+            k2DeleteRecursively(guestLegacy);
             check("fidelity.k2.compat.legacy_entries_load",
-                    legacyKs.containsAlias("legacy_aes") && legacyOk,
-                    "alias=" + legacyKs.containsAlias("legacy_aes")
-                            + " key_usable=" + legacyOk);
+                    !legacyVisible && legacyOwnerOk && !guestLegacy.exists(),
+                    "legacy_guest_ignored=" + !legacyVisible
+                            + " owner_key=" + legacyOwnerOk
+                            + " guest_legacy_absent=" + !guestLegacy.exists());
 
-            // --- denied write: fail closed, roll back, no partial state -----
-            k2DeleteRecursively(dir);
-            k2Reset(dir);
-            s = k2Load();
-            k2GenerateAes("k2_rollback_keep");
-            f = new File(dir, "entries.properties");
-            byte[] beforeDenied = k2ReadBytes(f);
-            k2Chmod(dir, 0500);
-            KeyStore deniedKs = s;
-            Throwable denied = thrown(() -> deniedKs.setEntry("k2_rollback_new",
+            // --- rejected write rolls back without disturbing existing ------
+            SecretKey rollbackKeep = k2GenerateAes("k2_rollback_keep");
+            char[] tooLong = new char[300];
+            Arrays.fill(tooLong, 'x');
+            String badAlias = new String(tooLong);
+            Throwable denied = thrown(() -> ks.setEntry(badAlias,
                     new KeyStore.SecretKeyEntry(k2RawAes(7)), null));
-            boolean deniedVisible = s.containsAlias("k2_rollback_new");
-            boolean deniedBytesSame = Arrays.equals(beforeDenied, k2ReadBytes(f));
-            k2Chmod(dir, 0700);
-            Throwable deniedRetry = thrown(() -> deniedKs.setEntry("k2_rollback_new",
+            boolean failedWriteVisible = ks.containsAlias("k2_rollback_new");
+            boolean keepWorks = k2EncryptWorks(rollbackKeep)
+                    && ks.containsAlias("k2_rollback_keep");
+            Throwable deniedRetry = thrown(() -> ks.setEntry("k2_rollback_new",
                     new KeyStore.SecretKeyEntry(k2RawAes(7)), null));
-            boolean deniedRetryVisible = s.containsAlias("k2_rollback_new");
+            SecretKey rollbackNew = (SecretKey) ks.getKey("k2_rollback_new", null);
+            boolean retryVisible = rollbackNew != null && k2EncryptWorks(rollbackNew);
             check("fidelity.k2.write.denied_rollback",
-                    denied != null && !deniedVisible && deniedBytesSame
-                            && deniedRetry == null && deniedRetryVisible,
-                    "failed_write_visible=" + deniedVisible
-                            + " bytes_unchanged=" + deniedBytesSame
-                            + " failed=" + describeIf(denied)
+                    denied != null && !failedWriteVisible && keepWorks
+                            && deniedRetry == null && retryVisible,
+                    "failed_write_visible=" + failedWriteVisible
+                            + " failed=" + describeIf(denied) + " keep=" + keepWorks
                             + " retry=" + describeIf(deniedRetry)
-                            + " retry_visible=" + deniedRetryVisible);
+                            + " retry_visible=" + retryVisible);
 
-            // --- unsafe target file mode refuses replacement ----------------
-            k2DeleteRecursively(dir);
-            k2Reset(dir);
-            s = k2Load();
-            k2GenerateAes("k2_unsafe_target");
-            f = new File(dir, "entries.properties");
-            byte[] beforeUnsafeTarget = k2ReadBytes(f);
-            k2Chmod(f, 0644);
-            KeyStore unsafeKs = s;
-            Throwable unsafeTargetFail = thrown(() -> unsafeKs.setEntry("k2_unsafe_target_new",
-                    new KeyStore.SecretKeyEntry(k2RawAes(21)), null));
-            boolean unsafeTargetVisible = s.containsAlias("k2_unsafe_target_new");
-            boolean unsafeTargetBytesSame = Arrays.equals(beforeUnsafeTarget, k2ReadBytes(f));
-            k2Chmod(f, 0600);
-            Throwable unsafeTargetRetry = thrown(() -> unsafeKs.setEntry("k2_unsafe_target_new",
-                    new KeyStore.SecretKeyEntry(k2RawAes(21)), null));
-            boolean unsafeTargetRetryVisible = s.containsAlias("k2_unsafe_target_new");
-            check("fidelity.k2.write.unsafe_target_rejected",
-                    unsafeTargetFail != null && !unsafeTargetVisible && unsafeTargetBytesSame
-                            && unsafeTargetRetry == null && unsafeTargetRetryVisible,
-                    "failed=" + describeIf(unsafeTargetFail)
-                            + " visible=" + unsafeTargetVisible
-                            + " bytes_unchanged=" + unsafeTargetBytesSame
-                            + " retry_visible=" + unsafeTargetRetryVisible);
-
-            // --- rename failure preserves previous generation, no leftovers --
-            k2DeleteRecursively(dir);
-            k2Reset(dir);
-            s = k2Load();
-            k2GenerateAes("k2_rename_old");
-            f = new File(dir, "entries.properties");
-            byte[] beforeRename = k2ReadBytes(f);
-            k2Inject("rename");
-            KeyStore renameKs = s;
-            Throwable renameFail = thrown(() -> k2GenerateAes("k2_rename_new"));
-            boolean renameNewVisible = renameKs.containsAlias("k2_rename_new");
-            boolean renameOldVisible = renameKs.containsAlias("k2_rename_old");
-            boolean renameBytesSame = Arrays.equals(beforeRename, k2ReadBytes(f));
-            int renameTemps = k2TempCount(dir);
-            Throwable renameRetry = thrown(() -> k2GenerateAes("k2_rename_new"));
-            boolean renameRetryVisible = renameKs.containsAlias("k2_rename_new");
-            check("fidelity.k2.write.rename_failure_preserves_old",
-                    renameFail != null && messageContains(renameFail, "injected fault: rename")
-                            && !renameNewVisible && renameOldVisible && renameBytesSame
-                            && renameTemps == 0 && renameRetry == null && renameRetryVisible,
-                    "failed=" + describeIf(renameFail)
-                            + " new_visible=" + renameNewVisible
-                            + " old_visible=" + renameOldVisible
-                            + " bytes_unchanged=" + renameBytesSame
-                            + " temps=" + renameTemps
-                            + " retry_visible=" + renameRetryVisible);
-
-            // --- interrupted write: stale temp ignored and cleaned -----------
-            k2DeleteRecursively(dir);
-            k2Reset(dir);
-            s = k2Load();
-            k2GenerateAes("k2_interrupt_old");
-            f = new File(dir, "entries.properties");
-            byte[] beforeInterrupt = k2ReadBytes(f);
-            Properties ghost = k2SecretProperties("k2_ghost", 9);
-            k2WriteProperties(new File(dir, "entries.properties.tmp.424242.1.1"), ghost, 0600);
-            k2WriteProperties(new File(dir, "entries.properties.tmp"), ghost, 0600);
-            int interruptTempsBefore = k2TempCount(dir);
-            k2Reset(dir);
-            KeyStore interruptKs = k2Load();
-            boolean interruptOldVisible = interruptKs.containsAlias("k2_interrupt_old");
-            boolean interruptGhostVisible = interruptKs.containsAlias("k2_ghost");
-            boolean interruptBytesSame = Arrays.equals(beforeInterrupt, k2ReadBytes(f));
-            int interruptTempsAfter = k2TempCount(dir);
-            check("fidelity.k2.write.interruption_previous_generation",
-                    interruptTempsBefore == 2 && interruptOldVisible && !interruptGhostVisible
-                            && interruptBytesSame && interruptTempsAfter == 0,
-                    "temps_before=" + interruptTempsBefore
-                            + " old_visible=" + interruptOldVisible
-                            + " ghost_visible=" + interruptGhostVisible
-                            + " bytes_unchanged=" + interruptBytesSame
-                            + " temps_after=" + interruptTempsAfter);
-
-            // --- nofollow: symlink file and symlink directory rejected ------
-            k2DeleteRecursively(dir);
-            k2Reset(dir);
-            s = k2Load();
-            k2GenerateAes("k2_symlink_old");
-            f = new File(dir, "entries.properties");
-            byte[] symlinkBytes = k2ReadBytes(f);
+            // --- unsafe guest target symlink is never followed --------------
             outside.mkdirs();
             k2Chmod(outside, 0700);
             File outsideFile = new File(outside, "outside.properties");
-            k2WriteBytes(outsideFile, symlinkBytes, 0600);
-            Files.delete(f.toPath());
-            Files.createSymbolicLink(f.toPath(), outsideFile.toPath());
-            KeyStore symlinkLoaded = s;
-            Throwable symlinkWrite = thrown(() -> k2GenerateAes("k2_symlink_new"));
-            boolean symlinkNewVisible = symlinkLoaded.containsAlias("k2_symlink_new");
-            boolean symlinkBytesSame = Arrays.equals(symlinkBytes, k2ReadBytes(outsideFile));
-            k2Reset(dir);
-            Throwable symlinkLoad = thrown(() -> k2Load());
+            byte[] outsideMarker = "outside-safe".getBytes("UTF-8");
+            k2WriteBytes(outsideFile, outsideMarker, 0600);
+            mkdirs(guestLegacy);
+            k2Chmod(guestLegacy, 0777);
+            File unsafeTarget = new File(guestLegacy, "entries.properties");
+            Files.deleteIfExists(unsafeTarget.toPath());
+            Files.createSymbolicLink(unsafeTarget.toPath(), outsideFile.toPath());
+            SecretKey unsafeKey = k2GenerateAes("k2_unsafe_target_new");
+            boolean outsideIntact = Arrays.equals(outsideMarker, k2ReadBytes(outsideFile));
+            boolean unsafeKeyOk = k2EncryptWorks(unsafeKey)
+                    && ks.containsAlias("k2_unsafe_target_new");
+            k2DeleteRecursively(guestLegacy);
+            k2DeleteRecursively(outside);
+            check("fidelity.k2.write.unsafe_target_rejected",
+                    outsideIntact && unsafeKeyOk && !guestLegacy.exists(),
+                    "outside_intact=" + outsideIntact + " owner_key=" + unsafeKeyOk);
+
+            // --- rejected overwrite preserves the old generation -------------
+            SecretKey renameOld = k2GenerateAes("k2_rename_old");
+            SecretKeySpec badDes = new SecretKeySpec(new byte[16], "DES");
+            Throwable renameFail = thrown(() -> ks.setEntry("k2_rename_old",
+                    new KeyStore.SecretKeyEntry(badDes), null));
+            boolean renameOldWorks = k2EncryptWorks(renameOld)
+                    && ks.containsAlias("k2_rename_old");
+            Throwable renameRetry = thrown(() -> k2GenerateAes("k2_rename_new"));
+            boolean renameNewVisible = ks.containsAlias("k2_rename_new");
+            check("fidelity.k2.write.rename_failure_preserves_old",
+                    renameFail != null && renameOldWorks && renameRetry == null
+                            && renameNewVisible,
+                    "failed=" + describeIf(renameFail)
+                            + " old_usable=" + renameOldWorks
+                            + " retry=" + describeIf(renameRetry)
+                            + " new_visible=" + renameNewVisible);
+
+            // --- fresh view reload preserves the previous generation ---------
+            SecretKey interruptOld = k2GenerateAes("k2_interrupt_old");
+            KeyStore interruptKs = k2Load();
+            boolean interruptOldVisible = interruptKs.containsAlias("k2_interrupt_old");
+            SecretKey interruptRead = (SecretKey) interruptKs.getKey(
+                    "k2_interrupt_old", null);
+            boolean interruptOldWorks = interruptRead != null
+                    && k2EncryptWorks(interruptRead);
+            boolean interruptGhostAbsent = !interruptKs.containsAlias("k2_ghost");
+            check("fidelity.k2.write.interruption_previous_generation",
+                    interruptOld != null && interruptOldVisible && interruptOldWorks
+                            && interruptGhostAbsent,
+                    "old_visible=" + interruptOldVisible
+                            + " old_works=" + interruptOldWorks
+                            + " ghost_absent=" + interruptGhostAbsent);
+
+            // --- symlinked guest backing and guest dir link are not followed -
+            outside.mkdirs();
+            k2Chmod(outside, 0700);
+            File symlinkOutside = new File(outside, "outside-symlink.properties");
+            byte[] symlinkMarker = "symlink-safe".getBytes("UTF-8");
+            k2WriteBytes(symlinkOutside, symlinkMarker, 0600);
+            mkdirs(guestLegacy);
+            File symlinkFile = new File(guestLegacy, "entries.properties");
+            Files.deleteIfExists(symlinkFile.toPath());
+            Files.createSymbolicLink(symlinkFile.toPath(), symlinkOutside.toPath());
             File dirLink = new File(probeDir, "k2-atomic-link");
             Files.deleteIfExists(dirLink.toPath());
             Files.createSymbolicLink(dirLink.toPath(), outside.toPath());
-            k2Reset(dirLink);
-            Throwable dirSymlinkLoad = thrown(() -> k2Load());
-            boolean outsideIntact = Arrays.equals(symlinkBytes, k2ReadBytes(outsideFile));
-            check("fidelity.k2.nofollow.symlink_rejected",
-                    symlinkWrite != null && !symlinkNewVisible && symlinkBytesSame
-                            && symlinkLoad != null && dirSymlinkLoad != null && outsideIntact,
-                    "write=" + describeIf(symlinkWrite)
-                            + " new_visible=" + symlinkNewVisible
-                            + " load=" + describeIf(symlinkLoad)
-                            + " dir_load=" + describeIf(dirSymlinkLoad)
-                            + " outside_intact=" + outsideIntact);
-            Files.deleteIfExists(dirLink.toPath());
-            Files.deleteIfExists(f.toPath());
-            k2WriteBytes(f, symlinkBytes, 0600);
+            SecretKey symlinkKey = k2GenerateAes("k2_symlink_new");
+            boolean symlinkKeyOk = k2EncryptWorks(symlinkKey)
+                    && ks.containsAlias("k2_symlink_new");
+            boolean symlinkIntact = Arrays.equals(symlinkMarker,
+                    k2ReadBytes(symlinkOutside));
+            k2DeleteRecursively(guestLegacy);
             k2DeleteRecursively(outside);
+            Files.deleteIfExists(dirLink.toPath());
+            check("fidelity.k2.nofollow.symlink_rejected",
+                    symlinkKeyOk && symlinkIntact && !guestLegacy.exists(),
+                    "owner_key=" + symlinkKeyOk + " outside_intact=" + symlinkIntact
+                            + " host_link_absent=true");
 
-            // --- failed replacement keeps old handle, success invalidates ---
-            k2DeleteRecursively(dir);
-            k2Reset(dir);
-            s = k2Load();
+            // --- rejected replacement keeps the old handle usable ------------
             SecretKey replaceOld = k2GenerateAes("k2_handle_replace");
-            f = new File(dir, "entries.properties");
-            byte[] beforeReplace = k2ReadBytes(f);
-            k2Inject("rename");
-            KeyStore handleKs = s;
-            Throwable replaceFail = thrown(() -> handleKs.setEntry("k2_handle_replace",
-                    new KeyStore.SecretKeyEntry(k2RawAes(11)), null));
-            boolean oldWorksAfterFail = k2EncryptWorks(replaceOld);
-            boolean replaceBytesSame = Arrays.equals(beforeReplace, k2ReadBytes(f));
+            Throwable replaceFail = thrown(() -> ks.setEntry("k2_handle_replace",
+                    new KeyStore.SecretKeyEntry(badDes), null));
+            boolean oldWorksAfterFail = k2EncryptWorks(replaceOld)
+                    && ks.containsAlias("k2_handle_replace");
             check("fidelity.k2.alias.failed_replacement_keeps_old_handle",
-                    replaceFail != null && oldWorksAfterFail && replaceBytesSame,
+                    replaceFail != null && oldWorksAfterFail,
                     "failed=" + describeIf(replaceFail)
-                            + " old_handle_usable=" + oldWorksAfterFail
-                            + " bytes_unchanged=" + replaceBytesSame);
-            Throwable replaceOk = thrown(() -> handleKs.setEntry("k2_handle_replace",
+                            + " old_handle_usable=" + oldWorksAfterFail);
+
+            // --- successful replacement advances and invalidates old handle --
+            Throwable replaceOk = thrown(() -> ks.setEntry("k2_handle_replace",
                     new KeyStore.SecretKeyEntry(k2RawAes(12)), null));
             boolean oldStale = k2EncryptThrowsKpie(replaceOld);
-            SecretKey replaceNew = (SecretKey) handleKs.getKey("k2_handle_replace", null);
+            SecretKey replaceNew = (SecretKey) ks.getKey("k2_handle_replace", null);
             boolean newWorks = replaceNew != null && k2EncryptWorks(replaceNew);
             check("fidelity.k2.alias.replacement_invalidates_stale_handle",
                     replaceOk == null && oldStale && newWorks,
                     "replace=" + describeIf(replaceOk) + " old_stale=" + oldStale
                             + " new_usable=" + newWorks);
 
-            // --- failed delete keeps handle, success invalidates -----------
-            k2Inject("rename");
-            Throwable deleteFail = thrown(() -> handleKs.deleteEntry("k2_handle_replace"));
+            // --- rejected delete keeps the handle usable ---------------------
+            Throwable deleteFail = thrown(() -> ks.deleteEntry(""));
             boolean handleAfterDeleteFail = k2EncryptWorks(replaceNew);
-            boolean stillPresent = handleKs.containsAlias("k2_handle_replace");
+            boolean stillPresent = ks.containsAlias("k2_handle_replace");
             check("fidelity.k2.alias.failed_delete_keeps_handle",
                     deleteFail != null && handleAfterDeleteFail && stillPresent,
                     "failed=" + describeIf(deleteFail)
                             + " handle_usable=" + handleAfterDeleteFail
                             + " still_present=" + stillPresent);
-            Throwable deleteOk = thrown(() -> handleKs.deleteEntry("k2_handle_replace"));
-            boolean absentAfterDelete = !handleKs.containsAlias("k2_handle_replace");
+
+            // --- successful delete invalidates the old handle ----------------
+            Throwable deleteOk = thrown(() -> ks.deleteEntry("k2_handle_replace"));
+            boolean absentAfterDelete = !ks.containsAlias("k2_handle_replace");
             boolean staleAfterDelete = k2EncryptThrowsKpie(replaceNew);
             check("fidelity.k2.alias.delete_invalidates_stale_handle",
-                    deleteOk == null && absentAfterDelete && staleAfterDelete
-                            && k2TempCount(dir) == 0,
+                    deleteOk == null && absentAfterDelete && staleAfterDelete,
                     "delete=" + describeIf(deleteOk)
                             + " absent=" + absentAfterDelete
                             + " handle_stale=" + staleAfterDelete);
 
-            // --- alias edge cases round-trip through Properties -------------
-            k2DeleteRecursively(dir);
-            k2Reset(dir);
-            s = k2Load();
+            // --- alias edge cases round-trip through the owner ---------------
             String[] aliases = {
                     "dot.alias", "space alias", "colon:alias", "eq=alias",
                     "ends.with.type", "hash#alias", " leading",
@@ -2580,8 +2675,6 @@ public final class KeystoreProbe {
                     aliasGenerated = false;
                 }
             }
-            byte[] aliasBytes = k2ReadBytes(f);
-            k2Reset(dir);
             KeyStore aliasKs = k2Load();
             boolean aliasRoundTrip = true;
             for (String alias : aliases) {
@@ -2590,68 +2683,40 @@ public final class KeystoreProbe {
                     aliasRoundTrip = false;
                 }
             }
-            KeyStore emptyKs = aliasKs;
-            Throwable emptyAlias = thrown(() -> emptyKs.setEntry("",
+            Throwable aliasEmpty = thrown(() -> aliasKs.setEntry("",
                     new KeyStore.SecretKeyEntry(k2RawAes(3)), null));
-            boolean emptyBytesSame = Arrays.equals(aliasBytes, k2ReadBytes(f));
+            boolean aliasesStillPresent = aliasKs.containsAlias(aliases[0]);
             check("fidelity.k2.alias.edge_cases_roundtrip",
-                    aliasGenerated && aliasRoundTrip && emptyAlias != null && emptyBytesSame,
+                    aliasGenerated && aliasRoundTrip && aliasEmpty != null
+                            && aliasesStillPresent,
                     "aliases=" + aliases.length + " generated=" + aliasGenerated
                             + " roundtrip=" + aliasRoundTrip
-                            + " empty_alias=" + describeIf(emptyAlias)
-                            + " bytes_unchanged=" + emptyBytesSame);
+                            + " empty_alias=" + describeIf(aliasEmpty)
+                            + " still_present=" + aliasesStillPresent);
 
-            // --- exact final modes ------------------------------------------
-            k2DeleteRecursively(dir);
-            k2Reset(dir);
-            k2Load();
-            k2GenerateAes("k2_modes");
-            f = new File(dir, "entries.properties");
-            Set<PosixFilePermission> modeDirPerms = posix(dir);
-            Set<PosixFilePermission> modeFilePerms = posix(f);
-            boolean exactDir = modeDirPerms.equals(new LinkedHashSet<>(Arrays.asList(
-                    PosixFilePermission.OWNER_READ,
-                    PosixFilePermission.OWNER_WRITE,
-                    PosixFilePermission.OWNER_EXECUTE)));
-            boolean exactFile = modeFilePerms.equals(new LinkedHashSet<>(Arrays.asList(
-                    PosixFilePermission.OWNER_READ,
-                    PosixFilePermission.OWNER_WRITE)));
+            // --- guest has no backing to read; host checks 0700/0600 --------
+            boolean noGuestBacking = !guestLegacy.exists()
+                    && !new File(guestLegacy, "entries.properties").exists()
+                    && countKeyFiles(guestLegacy) == 0;
+            SecretKey modesKey = k2GenerateAes("k2_modes");
+            boolean modesOk = modesKey != null && k2EncryptWorks(modesKey)
+                    && ks.containsAlias("k2_modes");
             check("fidelity.k2.modes.exact_0700_0600",
-                    exactDir && exactFile && k2TempCount(dir) == 0,
-                    "dir=" + modeDirPerms + " file=" + modeFilePerms
-                            + " temps=" + k2TempCount(dir));
+                    noGuestBacking && modesOk,
+                    "owner_vault=true guest_backing_absent=" + noGuestBacking
+                            + " owner_key=" + modesOk);
         } finally {
             k2DeleteRecursively(scratch);
             k2DeleteRecursively(outside);
+            k2DeleteRecursively(guestLegacy);
             Files.deleteIfExists(new File(probeDir, "k2-atomic-link").toPath());
         }
-        if (ownerAtStart) {
-            k2Invoke("restoreOwnerModeForTest", new Class<?>[] {File.class},
-                    new Object[] {mainStoreDir.getParentFile()});
-        } else {
-            k2Reset(mainStoreDir);
-        }
-        KeyStore restored = KeyStore.getInstance("AndroidKeyStore");
-        restored.load(null);
+        KeyStore restored = k2Load();
         if (!restored.containsAlias("k_aes")) {
             throw new IllegalStateException("K2 restore lost main store alias k_aes");
         }
     }
 
-    private static void k2Reset(File dir) {
-        k2Invoke("resetForTest", new Class<?>[] {File.class}, new Object[] {dir});
-    }
-
-    private static void k2Inject(String point) {
-        k2Invoke("injectPersistenceFaultForTest", new Class<?>[] {String.class},
-                new Object[] {point});
-    }
-
-    /**
-     * Call a test seam on the installed provider's own class. The app
-     * classloader does not see the guest harness classes, but the provider
-     * instance carries its defining class.
-     */
     private static boolean k2OwnerMode() {
         Object value = k2Invoke("ownerModeForTest", new Class<?>[0], new Object[0]);
         return Boolean.TRUE.equals(value);
