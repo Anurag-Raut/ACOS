@@ -1572,6 +1572,8 @@ fn unspecified_unlock_restores_session_rotation() {
         let mut s = state.lock().unwrap();
         s.display_rotation = 1;
         s.user_rotation = 0;
+        s.accelerometer_rotation = false;
+        s.sensor_rotation = None;
     }
 
     set_orientation(
@@ -1587,5 +1589,73 @@ fn unspecified_unlock_restores_session_rotation() {
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].token, activity);
     assert_eq!(targets[0].requested_orientation, SCREEN_ORIENTATION_UNSPECIFIED);
-    assert_eq!(targets[0].rotation, 0, "session rotation is the baseline");
+    assert_eq!(targets[0].rotation, 0, "locked user rotation is the baseline");
+}
+
+#[test]
+fn unspecified_with_free_rotation_keeps_last_display_rotation_across_launch() {
+    let state = attached_state();
+    let mut service = controller(&state);
+    {
+        let mut s = state.lock().unwrap();
+        s.display_rotation = 1;
+        s.user_rotation = 0;
+        s.accelerometer_rotation = true;
+        s.sensor_rotation = None;
+    }
+    let landscape = ensure_activity(&state, TAG_A, 0x35, CLASS_A);
+    focus(&mut service, landscape);
+    set_orientation(
+        &mut service,
+        landscape,
+        SCREEN_ORIENTATION_LANDSCAPE,
+        UID_A,
+        PID_A,
+    )
+    .expect("landscape");
+    take_targets(&service);
+
+    // A new UNSPECIFIED Activity launches over the landscape Activity: free
+    // rotation with no sensor proposal preserves the last display rotation and
+    // must not stage a spurious portrait relaunch target.
+    let launched = ensure_activity(&state, TAG_A, 0x36, CLASS_A);
+    focus(&mut service, launched);
+    assert_eq!(
+        get_orientation(&mut service, launched, UID_A, PID_A).expect("unspecified getter"),
+        SCREEN_ORIENTATION_UNSPECIFIED
+    );
+    assert!(
+        take_targets(&service).is_empty(),
+        "UNSPECIFIED must preserve last landscape rotation without a relaunch"
+    );
+}
+
+#[test]
+fn unspecified_with_free_rotation_and_sensor_proposal_restores_sensor_rotation() {
+    let state = attached_state();
+    let mut service = controller(&state);
+    let activity = ensure_activity(&state, TAG_A, 0x37, CLASS_A);
+    focus(&mut service, activity);
+    {
+        let mut s = state.lock().unwrap();
+        s.display_rotation = 1;
+        s.user_rotation = 0;
+        s.accelerometer_rotation = true;
+        s.sensor_rotation = Some(0);
+    }
+
+    set_orientation(
+        &mut service,
+        activity,
+        SCREEN_ORIENTATION_UNSPECIFIED,
+        UID_A,
+        PID_A,
+    )
+    .expect("unspecified with sensor");
+
+    let targets = take_targets(&service);
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].token, activity);
+    assert_eq!(targets[0].requested_orientation, SCREEN_ORIENTATION_UNSPECIFIED);
+    assert_eq!(targets[0].rotation, 0, "sensor proposal drives free UNSPECIFIED");
 }

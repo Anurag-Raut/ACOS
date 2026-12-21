@@ -1792,15 +1792,6 @@ impl AtmsState {
             .map(|record| record.token)
     }
 
-    /// The Session's own rotation baseline used when no top request applies.
-    fn session_orientation_rotation(&self) -> u8 {
-        if self.user_rotation <= 3 {
-            self.user_rotation
-        } else {
-            0
-        }
-    }
-
     /// The top activity's effective request, resolving `BEHIND` to the first
     /// eligible live activity below it.
     fn effective_requested_orientation(&self, token: u64) -> i32 {
@@ -1957,14 +1948,7 @@ impl AtmsState {
 
     /// Stage one resolved target while the caller holds the state lock.
     fn stage_orientation_target(&mut self, token: u64, requested_orientation: i32) {
-        let rotation = if matches!(
-            requested_orientation,
-            SCREEN_ORIENTATION_UNSPECIFIED | SCREEN_ORIENTATION_UNSET
-        ) {
-            self.session_orientation_rotation()
-        } else {
-            self.resolve_orientation_rotation(requested_orientation)
-        };
+        let rotation = self.resolve_orientation_rotation(requested_orientation);
         self.orientation_top_plan = Some((token, requested_orientation, rotation));
         self.stage_orientation_target_resolved(token, requested_orientation, rotation);
     }
@@ -1997,9 +1981,9 @@ impl AtmsState {
     /// Recompute the effective top live orientation after a lifecycle change.
     ///
     /// A non-default top request always produces a target so a relaunched or
-    /// newly resumed guest can apply its configuration. When no eligible
-    /// request applies, the Session rotation is restored only if the display
-    /// currently differs from it.
+    /// newly resumed guest can apply its configuration. When no explicit
+    /// request applies, stage the AOSP-resolved rotation only if it differs
+    /// from the current display rotation.
     fn recompute_orientation_for_top(&mut self) {
         let Some(token) = self.top_live_orientation_token() else {
             self.orientation_top_plan = None;
@@ -2010,11 +1994,7 @@ impl AtmsState {
             requested,
             SCREEN_ORIENTATION_UNSPECIFIED | SCREEN_ORIENTATION_UNSET
         );
-        let rotation = if fallback {
-            self.session_orientation_rotation()
-        } else {
-            self.resolve_orientation_rotation(requested)
-        };
+        let rotation = self.resolve_orientation_rotation(requested);
         let plan = (token, requested, rotation);
         let needed = !fallback || rotation != self.display_rotation % 4;
         if !needed || self.orientation_top_plan == Some(plan) {
@@ -2068,11 +2048,7 @@ impl AtmsState {
                 requested_orientation,
                 SCREEN_ORIENTATION_UNSPECIFIED | SCREEN_ORIENTATION_UNSET
             );
-            let rotation = if fallback {
-                self.session_orientation_rotation()
-            } else {
-                self.resolve_orientation_rotation(requested_orientation)
-            };
+            let rotation = self.resolve_orientation_rotation(requested_orientation);
             if !fallback
                 || rotation != self.display_rotation % 4
                 || self.orientation_top_plan != Some((token, requested_orientation, rotation))

@@ -7869,6 +7869,12 @@ public final class LaunchMain {
                 // `OutputConfiguration(Surface)` calls `SurfaceUtils.getSurface*`.
                 "register_android_hardware_camera2_CameraMetadata",
                 "register_android_hardware_camera2_utils_SurfaceUtils",
+                // U-fix: Open Camera 1.57 uses the Camera1 JNI surface
+                // (`android.hardware.Camera.getNumberOfCameras()`) on its
+                // launch path. The image's libandroid_runtime exports this
+                // registration and the camera service's off node answers zero
+                // cameras like a camera-less device.
+                "register_android_hardware_Camera",
                 "register_android_media_AudioAttributes",
                 "register_android_media_AudioDeviceAttributes",
                 "register_android_media_AudioEffectDescriptor",
