@@ -1608,8 +1608,9 @@ pub struct LocationService {
 
 impl LocationService {
     /// The node in its **off** state: what `core` publishes for a device with
-    /// location off. It answers `isGeocodeAvailable` false and the structured
-    /// "not attached" error for every provider call, and serves no fix.
+    /// location off. It answers `isGeocodeAvailable`, `isProviderEnabledForUser`
+    /// and `isLocationEnabledForUser` false, returns the structured "not
+    /// attached" error for provider data calls, and serves no fix.
     #[must_use]
     pub fn off() -> Self {
         Self {
@@ -1699,24 +1700,43 @@ impl LocationService {
         self.filled
     }
 
-    /// The off node's answer: the framework's disabled-device truth.
-    fn off_transact(code: u32, reply: &mut Parcel) -> Result<bool> {
-        if code == codes::IS_GEOCODE_AVAILABLE {
-            // `Geocoder.isPresent()` asks this ahead of every geocode call; a
-            // device with no geocoder provider answers false.
-            write_no_exception(reply);
-            reply.write_int32(0);
-            return Ok(true);
+    /// The off node's answer: the framework's disabled-device truth. A phone
+    /// with location off still answers the enabled-status queries false while
+    /// every provider data call stays `UNSUPPORTED_ANDROID_API`.
+    fn off_transact(code: u32, data: &mut Parcel, reply: &mut Parcel) -> Result<bool> {
+        match code {
+            codes::IS_GEOCODE_AVAILABLE => {
+                // `Geocoder.isPresent()` asks this ahead of every geocode call; a
+                // device with no geocoder provider answers false.
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            codes::IS_PROVIDER_ENABLED_FOR_USER => {
+                // A phone with location off answers `false` for every provider.
+                let _provider = data.read_string16()?;
+                let _user = data.read_int32()?;
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            codes::IS_LOCATION_ENABLED_FOR_USER => {
+                // A phone with location off answers `false` for every user.
+                let _user = data.read_int32()?;
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            _ => Err(ServiceError::UnsupportedAndroidApi {
+                interface: DESCRIPTOR.to_string(),
+                code,
+                method: format!(
+                    "{MODULE_ID}: the location module is not attached; the `location` name answers \
+                     the disabled-device node (a phone with location off). Attach it: {}",
+                    crate::module::attach_call(MODULE_ID, Profile::Scripted)
+                ),
+            }),
         }
-        Err(ServiceError::UnsupportedAndroidApi {
-            interface: DESCRIPTOR.to_string(),
-            code,
-            method: format!(
-                "{MODULE_ID}: the location module is not attached; the `location` name answers \
-                 the disabled-device node (a phone with location off). Attach it: {}",
-                crate::module::attach_call(MODULE_ID, Profile::Scripted)
-            ),
-        })
     }
 
     fn lock(&self) -> MutexGuard<'_, LocationState> {
@@ -1911,7 +1931,7 @@ impl ServiceObject for LocationService {
             // A detached (or never attached) node answers the disabled device
             // state on the very same binder: a guest that cached the proxy gets
             // the honest answer, never a stale success and never a dead handle.
-            return Self::off_transact(code, reply);
+            return Self::off_transact(code, data, reply);
         }
         match code {
             // @nullable Location getLastLocation(String, LastLocationRequest,

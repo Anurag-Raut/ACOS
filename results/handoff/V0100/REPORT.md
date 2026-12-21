@@ -4420,3 +4420,89 @@ The new `keystore_owner.rs` target covers opt-in startup and lazy vault creation
 ### Metrics impact
 
 - No release metric table or baseline changed and no performance claim is made. `security.keystore` remains opt-in (`off` default); omitted/off sessions do no owner registration or vault filesystem work. When attached at `real`, the owner performs zero filesystem work until the first `CREATE`/vault operation. The disposable worktree `.cache/target` was deleted after evidence collection.
+## U-fix · Correct U4 orientation regression, Open Camera Camera1 JNI and RunnerUp disabled-location status
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-u-fix` |
+| Base | `00a44f4e7ac14aa477f98bf259e15d407ac061a3` (`origin/release/0.10.0`) |
+| Scope | `crates/acos-services/src/atms.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-services/src/modules/location.rs`, `crates/acos-services/tests/requested_orientation.rs`, `crates/acos-services/tests/location_module.rs` |
+| Unit tests | `requested_orientation` → `23 passed; 0 failed; 0 ignored`; `location_module` → `13 passed; 0 failed; 0 ignored` |
+| Release build | `release_build` → exit 0 (`Finished release profile [optimized] target(s) in 23.78s`) |
+| Rotation scenarios | `ok=True total=6 passed=3 pinned_failed=3 failed=0 false_pass=0 expectation_mismatch=0 partial=True`; `.cache/verify/workability-20261221T121919Z.json` |
+| Location regressions | `ok=True total=3 passed=2 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0 partial=True`; `.cache/verify/workability-20261221T121946Z.json` |
+| Compat sweep | Open Camera 1.57 `works`; RunnerUp 2.11.0.1 `works`; SHA-256 pins match; `jq` validations true |
+| Explicit live verification | Both apps: `acos launch --keep` and `acos observe`, app UI trees, runtime permission `Allow`, one app UI tap, non-blank frames, `guest_exit=0`, no crash, clean destroy |
+| Schema and docs | `release_docs` → MCP `docs` `1`, `documentation_args` `4`, `guide` `14`; `modules_doc` `2`; `check-layout: ok` |
+| Layout and diff | `tools/verify/check-layout.sh` → `check-layout: ok`; `git diff --check` clean |
+| Raw evidence | `/home/user/acos-evidence/v0100/U-fix/` (untracked outside Git) |
+
+### Changes
+
+- `crates/acos-services/src/atms.rs`: Removed the U4 `UNSPECIFIED`/`UNSET` special-case baseline (`session_orientation_rotation`) from `stage_orientation_target`, `recompute_orientation_for_top`, and `set_requested_orientation`. All requests now resolve through `resolve_orientation_rotation`, so `UNSPECIFIED` honors accelerometer/sensor state and the last display rotation like AOSP. `recompute_orientation_for_top` stages a fallback target only when its resolved rotation differs from `display_rotation % 4`.
+- `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`: Registered `register_android_hardware_Camera` next to the Camera2 registrations. The image's `libandroid_runtime.so` exports the symbol (`_Z32register_android_hardware_CameraP7_JNIEnv`), and the camera off node answers zero cameras for a camera-less device.
+- `crates/acos-services/src/modules/location.rs`: The off node now consumes arguments and answers `false` for `isProviderEnabledForUser` (code 47, provider string plus user) and `isLocationEnabledForUser` (code 48, user), matching a phone with location off. `isGeocodeAvailable` (code 12) still answers false; provider data APIs such as `getLastLocation` (1) and `getAllProviders` (37) remain `UNSUPPORTED_ANDROID_API`.
+- `crates/acos-services/tests/requested_orientation.rs`: Existing `unspecified_unlock_restores_session_rotation` sets locked rotation (`accelerometer_rotation = false`, `sensor_rotation = None`); added `unspecified_with_free_rotation_keeps_last_display_rotation_across_launch` and `unspecified_with_free_rotation_and_sensor_proposal_restores_sensor_rotation`.
+- `crates/acos-services/tests/location_module.rs`: Added `off_transact_answers_disabled_location_status_and_keeps_data_apis_unsupported`, covering codes 47/48, the unchanged code 12 answer, and unsupported codes 1/37.
+
+### Commands and counts
+
+Environment used `TMPDIR=/tmp`, `source tools/dev/agent-env.sh`, `CARGO_TARGET_DIR=$PWD/.cache/target`, private Session and broker sockets, and the slice's `release_guard` / `art_run` wrappers (`run-exclusive.sh` plus `guarded.sh --mem 12G --time 1800`). Host RAM and disk stayed below 85%.
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh`; `ln -sfn /home/user/acos/.cache/webview .cache/webview` | Prerequisites linked |
+| `release_guard cargo test -p acos-services --test requested_orientation` | `23 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-services --test location_module` | `13 passed; 0 failed; 0 ignored` |
+| `release_build` | Exit 0 (`23.78s`) |
+| `ACOS_APP_ONLY="emu-config-probe proc-a proc-b location-probe permissioncontroller systemui launcher settings" release_guard tools/build/build-apps.sh` | Built fixture and system APKs; probe APKs available for auto-attached `system.permissions` |
+| `release_scenarios "scenario:requested-orientation-rotate,scenario:negative/requested-orientation-rotate-wrong,scenario:orientation-secondary,scenario:negative/orientation-secondary-wrong,scenario:orientation-restore,scenario:negative/orientation-restore-wrong"` | `total=6 passed=3 pinned_failed=3 failed=0 false_pass=0`; `.cache/verify/workability-20261221T121919Z.json` |
+| `release_scenarios "scenario:location-live-attach,scenario:location-probe,scenario:negative/location-off-wrong"` | `total=3 passed=2 pinned_failed=1 failed=0 false_pass=0`; `.cache/verify/workability-20261221T121946Z.json` |
+| `art_run python3 tools/compat/run-app-set.py --acos "$CARGO_TARGET_DIR/release/acos" --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch --json-out "$run/sweep.json" --only "Open Camera,RunnerUp"` plus expected/row/exit/logcat `jq` checks | Both apps `works`; expected names and SHA-256 hashes matched; 11 unsupported APIs for Open Camera and 1 for RunnerUp; zero fatal/crash signatures |
+| Explicit `acos launch --keep`, `acos observe`, `acos session tap`, `acos screenshot`, `acos logs`, `acos destroy` scripts for Open Camera and RunnerUp | Launch `ok=true`, interactions handled, clean destroy; see live evidence |
+| `release_docs` | MCP `docs` `1`, `documentation_args` `4`, `guide` `14`; `modules_doc` `2`; `check-layout: ok` |
+| `tools/verify/check-layout.sh`; `git diff --check` | `check-layout: ok`; clean |
+
+### Before and after evidence
+
+Before (prior U evidence in `/home/user/acos-evidence/v0100/U/`):
+
+- Rotation: `workability-20261221T115608Z.json` had `ok=False total=6 passed=2 pinned_failed=3 failed=1`; `scenario:requested-orientation-rotate` failed with `ASSERTION_FAILED` (`log assertion did not hold`), showing the U4 `UNSPECIFIED` regression.
+- Compat sweep: both SHA-pinned apps crashed (`APP_CRASHED`). Open Camera 1.57 hit `java.lang.UnsatisfiedLinkError: No implementation found for int android.hardware.Camera.getNumberOfCameras()` at `MainActivity.onCreate:407`; RunnerUp 2.11.0.1 hit `UnsupportedOperationException` for `android.location.ILocationManager` code 47 on the disabled location node.
+- Explicit live launch reproductions showed the same Open Camera `LOOPER_THREW` `UnsatisfiedLinkError` and RunnerUp code 47 exception before first frame.
+
+After (this branch):
+
+- Rotation scenarios: `orientation-restore` PASS 6535 ms; `orientation-secondary` PASS 2795 ms; `requested-orientation-rotate` PASS 2923 ms. All three pinned negatives fail with `ASSERTION_FAILED` and the exact mismatches: restore expects `/ori=land$/` but probe reports `ori=port`; secondary expects portrait geometry but probe reports landscape; rotate expects landscape bounds but probe reports portrait bounds.
+- Location scenarios: `location-live-attach` PASS 2038 ms; `location-probe` PASS 1976 ms; `negative/location-off-wrong` fails pinned with `ASSERTION_FAILED` on the expected `state=unavailable: ... ILocationManager code 37 ... not attached` answer.
+- Compat sweep (`/home/user/acos-evidence/v0100/U-fix/sweep/sweep.json`): Open Camera 1.57 `works` (`SHA-256 4a9c6d8c…30d9`, tree 6 nodes, 2 taps OK, first frame 7327 ms, session exit `outcome=ok guest_exit=0 activity_resumed=true wall_ms=2600`); RunnerUp 2.11.0.1 `works` (`SHA-256 aea035d3…1824`, tree 20 nodes, 2 taps OK, first frame 482 ms, session exit `outcome=ok guest_exit=0 activity_resumed=true wall_ms=2879`). Neither logcat has `FATAL EXCEPTION`, `APP_CRASHED`, or `UnsatisfiedLinkError`.
+- Live Open Camera (`live-opencamera/`, artifacts `s_cli-33adac468969f92d`): observe tree 6 shows the runtime camera permission dialog; `acos session tap --text Allow` handled `Allow`; tree 8 shows app UI (`Gallery`, `Popup settings`, `Settings`, `Switch to video mode`) plus the app's own first-run `Open Camera` dialog. Tapping `--content-desc "Switch to video mode"` changed UI (`added=17 removed=82`), raised the runtime audio permission dialog, and tapping `Allow` produced `Switch to photo mode` in tree 4. Session exit: `outcome=ok guest_exit=0 guest_crash=null activity_resumed=true application_created=true wall_ms=14513`, 20 unsupported APIs, zero crash signatures. Screenshots `opencamera-before-tap.png` (243230 bytes, md5 `1074e91f5b715c84d72327dcf03c765c`, sha256 `8e6c509fe5351a625bb606b8020865d0e512928cdc6daacf121c6d43fba401e4`) and `opencamera-after-tap.png` (245710 bytes, md5 `14cd54cc40c08394e350e3298a8bb99c`, sha256 `4f806652ac7870dcd2c6857054646042109c26615a7c142d89fa36a7ae04d660`) are 1080×2400 with `meaningful=true`.
+- Live RunnerUp (`live-runnerup/`, artifacts `s_cli-eb8fbf2c7217852d`): no runtime permission dialog appeared. Tree 1 has 20 nodes showing the Start screen (`Basic`, `Interval`, `Advanced`, `GPS off`, `ENABLE GPS`, `Audio cue settings`) plus RunnerUp's own `Background location permission` dialog. Tapping `--text Advanced` changed UI (`added=28 changed=60`), showing `RunnerUp`, `CREATE`, `DELETE`, `EDIT`, `SHARE`, and `My phone` while the permission dialog remained open. Session exit: `outcome=ok guest_exit=0 guest_crash=null activity_resumed=true application_created=true wall_ms=2850`, 2 unsupported APIs, zero crash signatures. Screenshots `runnerup-before-tap.png` (345202 bytes, md5 `d09ce3af78c29abae740a1baefb921aa`, sha256 `320d567c04c13d871f3e9c1165cc01b859fb81b5dcf4d5a39c0cb38e875240e4`) and `runnerup-after-tap.png` (359418 bytes, md5 `615d9b3c55d3194b898d6387325b1b7c`, sha256 `969916359d6abf8c9acaf8e23356e7e6459b7606ff9ebc357998e8b8d2ff0f2b`) are 1080×2400 with `meaningful=true`.
+
+### Unresolved failures and limitations
+
+- No failed named test, release build, scenario, sweep row, doc check, layout check, or diff check remains in U-fix scope.
+- Both apps' first-run dialogs live in secondary windows (`window-2#*`); input targets the main window, so the dialogs were not dismissed. The app's own main UI was observed, tapped, and frame-checked with those dialogs still open, and both apps exited cleanly.
+- During live Open Camera, the runtime `Allow` button was tapped as a button (`Allow`), not the checkbox. The audio permission appeared only after the app UI's `Switch to video mode` tap.
+- Named scenarios are subset runs (`partial=True`); no release metric table or performance claim is added.
+
+### Metrics impact
+
+No release metric table or baseline changed. Orientation resolution now uses the existing AOSP resolver for all requests instead of a special-case Session rotation. Camera1 JNI registration and two disabled-location status replies add only constant workspace on paths reached by these apps. Raw evidence stays under `/home/user/acos-evidence/v0100/U-fix/`; the worktree's disposable `.cache/target` is removed after evidence collection, and no shared cache, sysroot, broker, or other builder target is touched.
+
+## U · Require working orientation in both apps (acceptance)
+
+| Item | Result |
+|---|---|
+| Slice | U acceptance after corrective `U-fix`; branch `v0100/finish-u-fix` |
+| Base | `00a44f4e7ac14aa477f98bf259e15d407ac061a3` |
+| App pins | Open Camera 1.57 `4a9c6d8c98d536e8858bb15c15aa405124e4190a23fe641e6e53cbeb35a930d9`; RunnerUp 2.11.0.1 `aea035d36c59cb7c88ad88a42f507054125cd18b97b06e5ce0b4b82ecf771824` |
+| App result | Both `works` in compat sweep and explicit live runs with fresh state, real visible UI, and app UI taps |
+| Rotation scenarios | 3 positive pairs PASS and 3 negatives `FAIL(pinned)` `ASSERTION_FAILED`; `ok=True total=6 passed=3 pinned_failed=3 failed=0 false_pass=0` |
+| Location regressions | `location-live-attach` and `location-probe` PASS; `negative/location-off-wrong` `FAIL(pinned)` `ASSERTION_FAILED`; `total=3 passed=2 pinned_failed=1 failed=0` |
+| Live session outcome | Open Camera `guest_exit=0 wall_ms=14513`; RunnerUp `guest_exit=0 wall_ms=2850`; both `activity_resumed=true`, `application_created=true`, no crash |
+| Evidence | `/home/user/acos-evidence/v0100/U-fix/` (raw); `.cache/verify/workability-20261221T121919Z.json`; `.cache/verify/workability-20261221T121946Z.json` |
+
+The prior U launch blockers are closed. Open Camera 1.57 uses the Camera1 JNI registration for `android.hardware.Camera.getNumberOfCameras()`; RunnerUp 2.11.0.1 receives `false` for disabled-location status queries 47/48 while provider data APIs stay unsupported. U4 `UNSPECIFIED` orientation resolution now follows AOSP accelerometer/sensor rules, restoring the `requested-orientation-rotate`, `orientation-secondary`, and `orientation-restore` scenario pairs with the exact pinned negative mismatches.
+
+Both apps reached real visible UI and were interacted with through `acos observe` plus app UI taps, with before/after screenshots and zero crash log signatures. The first-run dialogs in secondary windows remained open and were not dismissed. No release metric table changed; no performance claim is made from these subset runs. See the `## U-fix` section above for commands, counts, checksums, and limitations.

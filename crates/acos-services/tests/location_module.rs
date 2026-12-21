@@ -635,6 +635,53 @@ fn a_provider_toggle_notifies_its_listeners_and_a_detached_module_is_honest() {
     ));
 }
 
+#[test]
+fn off_transact_answers_disabled_location_status_and_keeps_data_apis_unsupported() {
+    let mut host = ServiceHost::new();
+    let mut registry = ModuleRegistry::standard();
+    registry
+        .attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
+        .expect("core attaches");
+    registry.install_tombstones(&mut host);
+    let off_binder = host
+        .check_service("location")
+        .expect("lookup")
+        .expect("the off node is registered");
+
+    // `isProviderEnabledForUser(String, int)` (47): consume both arguments and
+    // answer false like a phone with location off.
+    let mut reply = transact(&mut host, off_binder, 47, |data| {
+        data.write_string16("gps").expect("provider");
+        data.write_int32(0);
+    })
+    .expect("isProviderEnabledForUser answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("enabled"), 0);
+
+    // `isLocationEnabledForUser(int)` (48): answer false for the user.
+    let mut reply = transact(&mut host, off_binder, 48, |data| {
+        data.write_int32(0);
+    })
+    .expect("isLocationEnabledForUser answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("enabled"), 0);
+
+    // Provider data APIs stay honest: `getLastLocation` (1) and
+    // `getAllProviders` (37) are not fabricated on the disabled node.
+    let err = transact(&mut host, off_binder, 1, write_last_location_request)
+        .expect_err("getLastLocation must stay unsupported");
+    assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
+    let err = transact(&mut host, off_binder, 37, |_| {})
+        .expect_err("getAllProviders must stay unsupported");
+    assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
+
+    // `isGeocodeAvailable` (12) keeps its disabled-device answer.
+    let mut reply = transact(&mut host, off_binder, 12, |_| {})
+        .expect("isGeocodeAvailable answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("present"), 0);
+}
+
 /// PIFILLIN: `requestLocationUpdates(PendingIntent)` (transaction 5) keeps the
 /// caller's `IIntentSender` and fires it with a **fill-in** intent carrying the
 /// fix, exactly like `LocationProviderManager$LocationPendingIntentTransport`
