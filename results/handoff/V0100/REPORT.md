@@ -5078,3 +5078,116 @@ tools/verify/check-layout.sh && git diff --check                # ok / exit 0
 ### Metrics impact
 
 - No release metric table or baseline changed and no performance claim is made. Vault mutations add one directory `open`/`flock` and one small directory rescan per write; reads keep the one-time load scan. No extra OS process or thread is added. Raw evidence remains under `/home/user/acos-evidence/v0100/K3/`, and only this worktree's `.cache/target` is removed after evidence collection.
+## SJ-fix-art
+
+Dispatch: `v0.10.0` review fix slice SJ-fix-art. It resolves Astra 6.3 medium `SJ+XR` findings #4, #6, #7, #8, and #9.
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-sj-fix-art` |
+| Base | `36a4c8dcb7c2ba3478500465790a85d09a184ae5` (`origin/release/0.10.0`) |
+| Head | This commit (report committed with the scoped work) |
+| Changed files | `crates/acos-art/src/zygote_prod.rs`, `crates/acos-art/src/launch.rs`, `crates/acos-art/src/session_data.rs`, `crates/acos-art/src/orientation_deferred_tests.rs`, `results/handoff/V0100/REPORT.md` |
+| Finding #4 | Zygote denial probe now passes derived sibling view paths and asserts exact per-denial errnos plus readable host sentinels and symlink target. |
+| Finding #6 | Deferred secondary orientation targets are reconciled on every drain; ready deferred work survives an empty new queue and stale/superseded generations are dropped. |
+| Finding #7 | Orphan `.storage`/`.keystore-vault` sweep skips live owners, removes dead-owner orphans immediately, keeps the 60 s age gate when no owner exists, and removes the dead owner only after all orphan siblings are gone. |
+| Finding #8 | Pre-T2 runtime `246d84b91` with the same `theme-config-probe.apk` (`c853f9817f9eed1eeb19aa141a2799a9c4d64e0f6905816f7cfcef05525d8659`) fails both theme scenarios identically to the current base. Scenario assertions were not edited. |
+| Finding #9 | Measured U orientation restoration, T2 theme-environment byte delta, and X storage mount/disk cost. Raw evidence is under `/home/user/acos-evidence/v0100/SJ-fix-art/`. |
+| Unit tests | `release_guard cargo test -p acos-art --lib` → `319 passed; 0 failed; 1 ignored` |
+| Live Zygote child | `real_z2fork_child_mounts_only_its_package_and_landlock_denies_escape` → `1 passed; 0 failed` under real `z2fork.so` inside `bwrap` |
+| Release build | `release_build` → exit `0` (`Finished release profile [optimized] target(s) in 6.77s`) |
+| Fixture build | `ACOS_APP_ONLY="emu-config-probe proc-a proc-b compat-calls-probe permissioncontroller systemui launcher settings" release_guard tools/build/build-apps.sh` → exit `0` |
+| Scenario suite | `ok=True total=8 passed=4 pinned_failed=4 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0 partial=True interrupted=False`; report `.cache/verify/workability-20261221T140645Z.json`, copied to `scenarios-final.json` |
+| Docs and layout | MCP `docs` `1`, `documentation_args` `4`, `guide` `14`; `modules_doc` `2`; `check-layout: ok`; `git diff --check` clean |
+| T2 launch bytes | Gotify `374` value / `402` env-entry bytes; Nextcloud `2646` / `2674`; VLC `2343` / `2371`; counter `40` / `68`; before T2 value was absent (`0` extra bytes) |
+| X mount and disk cost | Direct launch adds `3` storage binds; Zygote child gets `3` storage bind rows plus `2` mask tmpfs mounts. `.storage` has `0` file bytes fresh, `16` bytes after the probe marker, `0` file bytes after counter `scope: app` reset, and `0` residual bytes after destroy. |
+| Raw evidence | `/home/user/acos-evidence/v0100/SJ-fix-art/` (untracked outside Git) |
+
+### Changes
+
+- `crates/acos-art/src/zygote_prod.rs`: the `z2fork.so` child probe now derives explicit guest paths from the Host storage roots instead of recomputing them from raw argv values. The test derives `shared_sibling_files` from `sibling_storage.files.strip_prefix(&storage_root)` and checks `/session-data/{data_name}.storage/{sibling}/Android/data/{sibling}/files/...`. It asserts the Host sentinel is readable (`b"sibling-secret"`), the symlink resolves to the derived keeper path, and each denial returns its exact errno instead of any positive errno.
+- `crates/acos-art/src/launch.rs`: added `select_orientation_target(...)` so each drain reconciles deferred targets with ready deferred entries and newly queued targets, drops stale or superseded generations, emits timeout evidence, and returns a ready target. `drain_orientation_requests` filters by live tokens and actual spawned process tags (`tag == 0 || secondary.guests.contains_key(&tag)`).
+- `crates/acos-art/src/orientation_deferred_tests.rs`: added two unit tests. One delivers a saved secondary target after spawn with an empty new queue and asserts no second request. One replaces older deferred work with a newer generation and blocks a spawned old tag while the newer top is pending.
+- `crates/acos-art/src/session_data.rs`: orphan `.storage`/`.keystore-vault` entries now skip when the base Session directory exists, use owner liveness when `.owner` exists, and keep the 60 s age gate when `.owner` is absent. The dead `.owner` remains until both orphan siblings are removed. Added `sweeper_removes_orphan_storage_with_dead_owner_and_keeps_live_owner`.
+- No changes were made to `modules/keystore.rs`, `SoftwareKeyStore.java`, `keystore-probe`, `scenarios/keystore-*.yaml`, `tools/bench/*`, `extras.rs`, `module.rs`, `pms.rs`, `declared.rs`, or the theme scenario assertions.
+
+### Finding #4 evidence
+
+- Exact live denial results are pinned by the passing Zygote child test: `parent_write=denied:30` (`EROFS`), `sibling_read/list=2` (`ENOENT`), `link_read=2`, `link_write=30`, `cross_session_read/write=2`, `shared_sessions_read=2`, and `shared_storage_read=2`.
+- The probe reads the real Host sentinel and verifies the Host symlink target. Masked `/sessions` and `/session-data` are asserted as empty `mode=000` tmpfs mounts, so shared-path reads return `ENOENT` rather than an unrelated access error.
+- Raw log: `/home/user/acos-evidence/v0100/SJ-fix-art/fixes/art-z2fork-live.log`.
+
+### Findings #6 and #7 evidence
+
+- #6 targeted tests `orientation_deferred_tests` passed: `2 passed; 0 failed`. The final `acos-art --lib` run includes them in `319 passed; 0 failed; 1 ignored`.
+- #7 targeted `session_data::tests::sweeper` passed `3 passed; 0 failed`, including the new dead-owner/live-owner orphan test.
+- The final scenario suite passed `orientation-restore`, `orientation-secondary`, `requested-orientation-rotate`, and `external-app-files`. All four negative twins failed pinned with `ASSERTION_FAILED` and exact expected mismatches:
+  - `orientation-restore-wrong`: expected `/ori=land$/`, got `ACOSPROBE a ... rot=0 ori=port`.
+  - `orientation-secondary-wrong`: expected portrait geometry, got `geometry pid=2 ... w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land`.
+  - `requested-orientation-rotate-wrong`: expected landscape bounds, got portrait `bounds=0,0,1080,2400`.
+  - `external-app-files-wrong`: expected `other_session_marker=readable`, got `other_session_marker=unreadable`.
+
+### Finding #8 evidence (T2 theme attribution)
+
+- Current base run: `release_scenarios "scenario:theme-config-probe,scenario:theme-service-ctl"` produced `theme-config-probe` step 2 failure `expected ... "night=false mode=1 cb=1 ..."`, got `... cb=0 ...`; `theme-service-ctl` failed its final log assertion. Raw report and artifacts are archived under `/home/user/acos-evidence/v0100/SJ-fix-art/t2/theme-head-workability.json` and `.cache/verify/20261221T135216Z/`.
+- Pre-T2 runtime run: a temporary detached worktree at `246d84b91ad5101f56b1cc30ce80473db5384861` was built in release mode for `acos-cli` and `acos-art`, linked to the shared prerequisites, and given the same rebuilt `theme-config-probe.apk` (`c853f9817f9eed1eeb19aa141a2799a9c4d64e0f6905816f7cfcef05525d8659`). Both scenarios failed identically: `theme-config-probe` reported `cb=0` at step 2, and `theme-service-ctl` logged `onCreate night=false`, `onConfigurationChanged night=true cb=1`, `onConfigurationChanged night=false cb=2` against expected `cb=2` and `cb=3`. Raw JSON and logcat are under `/home/user/acos-evidence/v0100/SJ-fix-art/t2/pre-t2-*`.
+- The temporary worktree was removed after the run. The theme scenario assertions remain unchanged.
+
+### Finding #9 measurements
+
+#### T2 launch environment bytes
+
+- Before T2, `ACOSLAUNCH_ACTIVITY_THEMES` did not exist, so the added payload was `0` bytes for every APK.
+- After T2, `activity_theme_table` serializes the same table per process environment entry. Value bytes and `KEY=VALUE\0` bytes are:
+
+| APK | Activities | Value bytes | Env-entry bytes |
+|---|---:|---:|---:|
+| Gotify `com.github.gotify_36.apk` | 7 | 374 | 402 |
+| Nextcloud `com.nextcloud.client_350010151.apk` | 44 | 2646 | 2674 |
+| VLC `org.videolan.vlc_13070208.apk` | 40 | 2343 | 2371 |
+| `fixtures/build/apps/counter.apk` | 1 | 40 | 68 |
+
+- Both the primary launch environment and each secondary process environment receive the same serialized entry when the table is present. The exact table and hex bytes are archived in `/home/user/acos-evidence/v0100/SJ-fix-art/t2/theme-env-bytes.txt`. The temporary measurement example was removed before commit.
+
+#### X storage mounts and Host disk
+
+- Live direct launch of `counter.apk` showed `3` storage mounts in the guest mount namespace: the read-only package view at `/storage/emulated/0`, the read-write `.../files` bind, and the read-write `.../cache` bind. The outer `bwrap` process has `0`; the inner `bwrap` and guest app PID each show those same `3` rows. The probe APK showed the same `3` rows for its package. Raw mountinfo is saved under `/home/user/acos-evidence/v0100/SJ-fix-art/x/counter/mountinfo.txt` and `x/probe/mountinfo.txt`.
+- Zygote children receive `3` storage bind rows from `publish_binds` (`view_in_keeper -> /storage/emulated/0 ro`, `files` rw, `cache` rw) and `2` empty tmpfs masks (`/sessions`, `/session-data`). The passing live child test asserts all three storage rows and both tmpfs masks.
+- Host `.storage` measurements use a per-run private `ACOS_ART_DATA` root:
+  - Fresh empty Session: 7 directories, `0` regular-file bytes, `28672` allocated bytes.
+  - After the compat storage probe writes its marker: `16` regular-file bytes (`latest.log`), `1` file, `36864` allocated bytes.
+  - After `acos session reset --scope app` for `counter.apk`: `0` regular-file bytes, `28672` allocated bytes. For the compat probe, the old marker is cleared and the relaunched probe writes a fresh `16`-byte marker, matching the scenario behavior.
+  - After `acos session destroy`: `.storage` does not exist and residual bytes are `0` for both sessions.
+- Raw logs are `/home/user/acos-evidence/v0100/SJ-fix-art/x/run.log` and the per-run `storage-*.txt` files.
+
+#### U orientation restoration evidence
+
+- Open Camera 1.57 (`4a9c6d8c98d536e8858bb15c15aa405124e4190a23fe641e6e53cbeb35a930d9`): live `acos launch --keep`, runtime camera permission `Allow` handled, main app UI observed while its first-run dialog in `window-2` remained open. Portrait display was `1080x2400` with bounds `Switch to video mode [250,2179][408,2337]`, `Gallery [901,2158][1017,2274]`, `Settings [922,160][1080,318]`. `session ctl --module ui --op rotate --args '{"rotation":90}'` returned `rotation=90`, `2400x1080`; landscape tree had matching rotated bounds (`Switch to video mode [2242,640][2400,798]`) and a `2400x1080` frame (`md5 29d63d524acf55981c470b7eec33b11e`). Rotating to `0` returned `1080x2400` display, the exact original main bounds (`[250,2179][408,2337]`, `[901,2158][1017,2274]`, `[922,160][1080,318]`) and a `1080x2400` frame (`md5 1ec542dc006318f9163831a871008fe8`). No crash signatures; session exit `outcome=ok`, `guest_exit=0`, `wall_ms=17427`.
+- RunnerUp 2.11.0.1 (`aea035d36c59cb7c88ad88a42f507054125cd18b97b06e5ce0b4b82ecf771824`): live `acos launch --keep`, first-run background-location dialog stayed in `window-2` as in the U evidence. Portrait display was `1080x2400`; the app UI bounds included `Sport [42,138][526,264]`, `Basic [0,275][360,401]`, `Advanced [720,275][1080,401]`, `GPS off [0,2063][1080,2190]`. Host rotation to `90` returned display `2400x1080`, but RunnerUp's `MainLayout.onCreate` bytecode calls `setRequestedOrientation(1)` (portrait) on non-large screens. The app window and frame therefore stayed `1080x2400` (frame `md5 86031c624957f5e1dec77afa22ea5414`), and the recreation showed the Manage Workouts view with the same bounds. Rotating back to `0` restored display `1080x2400` with identical bounds and frame `86031c624957f5e1dec77afa22ea5414`. No crash signatures; session exit `outcome=ok`, `guest_exit=0`, `wall_ms=4386`.
+- Raw launch, observe, rotate, screenshot, logs, status, destroy JSON, session exit JSON, and PNG artifacts are under `/home/user/acos-evidence/v0100/SJ-fix-art/u-restore/`.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `unset ACOS_WEBVIEW_BROKER_SOCKET ACOS_SESSION_SOCKET ACOS_RUNTIME_DIR; release_guard cargo test -p acos-art --lib` | `319 passed; 0 failed; 1 ignored`; log `fixes/art-lib-full.log` |
+| `unset ACOS_WEBVIEW_BROKER_SOCKET ACOS_SESSION_SOCKET ACOS_RUNTIME_DIR; release_guard cargo test -p acos-art --lib zygote_prod::tests::real_z2fork_child_mounts_only_its_package_and_landlock_denies_escape -- --exact --nocapture` | `1 passed; 0 failed; 319 filtered out`; log `fixes/art-z2fork-live.log` |
+| `release_build` | Exit `0` in `6.77s`; log `release-build-final.log` |
+| `ACOS_APP_ONLY="emu-config-probe proc-a proc-b compat-calls-probe permissioncontroller systemui launcher settings" release_guard tools/build/build-apps.sh` | Exit `0`; log `build-apps-final.log` |
+| `release_scenarios "scenario:orientation-restore,scenario:negative/orientation-restore-wrong,scenario:orientation-secondary,scenario:negative/orientation-secondary-wrong,scenario:requested-orientation-rotate,scenario:negative/requested-orientation-rotate-wrong,scenario:external-app-files,scenario:negative/external-app-files-wrong"` | Exit `0`; `total=8 passed=4 pinned_failed=4 failed=0 false_pass=0 expectation_mismatch=0 partial=True`; report `scenarios-final.json` |
+| `release_docs` | MCP `docs` `1`, `documentation_args` `4`, `guide` `14`; `modules_doc` `2`; `check-layout: ok`; log `docs-final.log` |
+| `git diff --check` | Exit `0` |
+
+All heavy builds, tests, and guest runs used `TMPDIR=/tmp`, `source tools/dev/agent-env.sh`, `CARGO_TARGET_DIR=$PWD/.cache/target`, private sockets, and the slice's `release_guard` / `art_run` wrappers (`run-exclusive.sh` plus `guarded.sh --mem 12G --time 1800`). Host RAM and disk stayed below 85%.
+
+### Unresolved failures and limitations
+
+- No failing named test, live child test, build, scenario, doc check, layout check, or diff check remains.
+- The first `acos-art --lib` run inherited the slice's private `ACOS_WEBVIEW_BROKER_SOCKET`. That caused the pre-existing default-path test `webview_socket::tests::default_host_dir_is_the_short_runtime_session_directory` to fail because it expects `broker.sock` when no override is set. Rerunning the same command with the private socket variables unset passed all `319` tests; no code changed.
+- The pre-T2 theme run used the same rebuilt `theme-config-probe.apk` and the unmodified scenarios. Both theme failures are pre-existing runtime/expectation mismatches, not T2 regressions. The assertions were intentionally left unchanged per slice scope.
+- RunnerUp forces portrait orientation in its own `MainLayout.onCreate` on non-large screens. Host display rotation to quarter-turn 1 (`2400x1080`) did not rotate its app window/frame, and activity recreation showed the Manage Workouts view; rotation back restored the same bounds and frame. This is app behavior, not a crash: zero crash signatures, `guest_exit=0`. Open Camera's first-run dialog remained open in `window-2`; its main-window bounds and frame restored exactly.
+- Open Camera and RunnerUp live evidence uses the 1080x2400 @ 420 dpi default display and `--insets report`. The T2 byte counts are exact serialized strings for the pinned APK manifests in this worktree, not a performance benchmark. X mount counts are measured from live `/proc/<pid>/mountinfo` for the direct guest and from the passing `z2fork.so` live child test assertions for the Zygote path.
+
+### Metrics impact
+
+No release metric table, baseline, module count, or startup-path baseline changed. Finding #6 adds one helper and deferred map reconciliation on orientation drains; finding #7 only changes stale-session sweep ordering and owner liveness decisions. #9 measured existing T2 env value size and existing X storage mount/disk behavior without altering either path. No performance claim is made. Raw evidence stays under `/home/user/acos-evidence/v0100/SJ-fix-art/`; the worktree's disposable `.cache/target` is removed after evidence collection, and no shared cache, sysroot, broker, or other builder target is touched.

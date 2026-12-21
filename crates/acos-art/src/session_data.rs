@@ -526,18 +526,35 @@ pub fn sweep_stale_sessions_at(data: &Path) -> io::Result<usize> {
             .or_else(|| file_name.strip_suffix(".keystore-vault"))
         {
             let base = root.join(base_name);
-            if base.exists() || owner_path(&base).exists() {
+            if base.exists() {
+                // The normal base-directory branch owns this Session's
+                // cleanup and removes its storage and owner together.
                 continue;
             }
-            let age_ok = fs::metadata(&path)
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|modified| now.duration_since(modified).ok())
-                .is_some_and(|age| age >= Duration::from_secs(60));
-            if age_ok {
+            // Interrupted cleanup can leave only `.storage`/`.keystore-vault`
+            // and `.owner`. A live owner still protects them; a dead owner is
+            // stale immediately. Without an owner file, require the age gate.
+            let owner = owner_path(&base);
+            let stale = if owner.is_file() {
+                !dir_owner_is_live(&base)
+            } else {
+                fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .is_some_and(|age| age >= Duration::from_secs(60))
+            };
+            if stale {
                 match remove_tree(&path) {
                     Ok(()) => {
-                        let _ = remove_file_if_exists(&owner_path(&base));
+                        // Keep a dead owner marker until every orphan sibling
+                        // (storage and vault) for this Session is gone, so the
+                        // second sibling sees the same dead-owner decision.
+                        if !storage_root_for(&base).exists()
+                            && !keystore_vault_root_for(&base).exists()
+                        {
+                            let _ = remove_file_if_exists(&owner);
+                        }
                         removed += 1;
                     }
                     Err(error) => {
@@ -887,6 +904,63 @@ mod tests {
         assert!(!owner_path(&dead).exists());
         assert!(!old_orphan.exists(), "old orphan storage must be swept");
         assert!(new_orphan.is_dir(), "fresh orphan storage must stay");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweeper_removes_orphan_storage_with_dead_owner_and_keeps_live_owner() {
+        let dir = scratch("sweep-orphan-owner");
+        let root = dir.join("session-data");
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let dead_base = root.join("dead-orphan");
+        let live_base = root.join("live-orphan");
+        let dead_storage = storage_root_for(&dead_base);
+        let dead_vault = keystore_vault_root_for(&dead_base);
+        let live_storage = storage_root_for(&live_base);
+        let live_vault = keystore_vault_root_for(&live_base);
+        for path in [&dead_storage, &dead_vault, &live_storage, &live_vault] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+            fs::write(path.join("record"), b"x").unwrap();
+        }
+        let start = process_start(std::process::id()).unwrap();
+        fs::write(
+            owner_path(&dead_base),
+            format!(
+                "pid={}\nstart=not-the-same\ntag=dead-orphan\n",
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            owner_path(&live_base),
+            format!(
+                "pid={}\nstart={start}\ntag=live-orphan\n",
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        // No base directory exists for either Session: an interrupted cleanup
+        // removed app-data before removing `.owner` and storage.
+        assert!(!dead_base.exists());
+        assert!(!live_base.exists());
+        assert_eq!(sweep_stale_sessions_at(&dir).unwrap(), 2);
+        assert!(
+            !dead_storage.exists() && !dead_vault.exists(),
+            "dead-owner orphan storage and vault must be swept"
+        );
+        assert!(
+            !owner_path(&dead_base).exists(),
+            "dead-owner orphan marker must be swept with its storage"
+        );
+        assert!(
+            live_storage.is_dir() && live_vault.is_dir(),
+            "live-owner orphan storage and vault must stay"
+        );
+        assert!(
+            owner_path(&live_base).is_file(),
+            "live-owner orphan marker must stay"
+        );
+        assert!(!dead_base.exists() && !live_base.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
