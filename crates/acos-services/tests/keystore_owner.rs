@@ -25,7 +25,7 @@ use acos_parcel::{BinderId, Parcel};
 use acos_services::exception::{EX_ILLEGAL_ARGUMENT, EX_ILLEGAL_STATE, EX_SECURITY, NO_EXCEPTION};
 use acos_services::module::{ModuleConfig, ModuleSpec, Profile, SessionModules};
 use acos_services::modules::keystore::{
-    inject_vault_dir, op, MODULE_ID, SERVICE_DESCRIPTOR, SERVICE_NAME, VAULT_DIR_KEY,
+    inject_vault_dir, op, op_status, MODULE_ID, SERVICE_DESCRIPTOR, SERVICE_NAME, VAULT_DIR_KEY,
 };
 use serde_json::json;
 
@@ -2770,4 +2770,2467 @@ fn typed_requests_reject_invalid_metadata_and_aliases() {
         );
     }
     assert!(!scratch.vault.exists(), "invalid typed requests create no vault");
+}
+
+// ---------------------------------------------------------------- K2C helpers
+
+fn hex_bytes(text: &str) -> Vec<u8> {
+    assert_eq!(text.len() % 2, 0, "hex length");
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex byte"))
+        .collect()
+}
+
+#[derive(Debug)]
+struct OpReply {
+    op_id: i64,
+    status: i32,
+    detail: String,
+    data: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+impl OpReply {
+    fn assert_no_secret(&self, secret: &[u8], label: &str) {
+        assert!(
+            !contains_subslice(&self.raw, secret),
+            "{label} reply leaked secret material"
+        );
+    }
+}
+
+fn read_op_reply(outcome: Outcome) -> OpReply {
+    let (mut body, raw) = expect_ok(outcome);
+    let op_id = body.read_int64().expect("op id");
+    let status = body.read_int32().expect("op status");
+    let detail = body
+        .read_string16()
+        .expect("op detail read")
+        .unwrap_or_default();
+    let data = body
+        .read_byte_array()
+        .expect("op data read")
+        .expect("non-null op data");
+    assert_eq!(body.data_avail(), 0, "operation reply trailing bytes");
+    OpReply {
+        op_id,
+        status,
+        detail,
+        data,
+        raw,
+    }
+}
+
+fn expect_op_status(reply: OpReply, status: i32) -> OpReply {
+    assert_eq!(
+        reply.status, status,
+        "unexpected operation status (detail={:?})",
+        reply.detail
+    );
+    reply
+}
+
+fn begin_parcel(
+    claimed: &str,
+    handle_id: i64,
+    generation: i32,
+    kind: i32,
+    transform: &str,
+    iv: &[u8],
+    tag_len_bits: i32,
+) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(SERVICE_DESCRIPTOR)
+        .expect("interface token");
+    data.write_string16(claimed).expect("claimed package");
+    data.write_int64(handle_id);
+    data.write_int32(generation);
+    data.write_int32(kind);
+    data.write_string16(transform).expect("transform");
+    data.write_byte_array(Some(iv)).expect("iv bytes");
+    data.write_int32(tag_len_bits);
+    data.set_data_position(0);
+    data
+}
+
+fn update_aad_parcel(claimed: &str, op_id: i64, aad: &[u8]) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(SERVICE_DESCRIPTOR)
+        .expect("interface token");
+    data.write_string16(claimed).expect("claimed package");
+    data.write_int64(op_id);
+    data.write_byte_array(Some(aad)).expect("aad bytes");
+    data.set_data_position(0);
+    data
+}
+
+fn update_parcel(claimed: &str, op_id: i64, input: &[u8]) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(SERVICE_DESCRIPTOR)
+        .expect("interface token");
+    data.write_string16(claimed).expect("claimed package");
+    data.write_int64(op_id);
+    data.write_byte_array(Some(input)).expect("input bytes");
+    data.set_data_position(0);
+    data
+}
+
+fn finish_parcel(claimed: &str, op_id: i64, input: &[u8]) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(SERVICE_DESCRIPTOR)
+        .expect("interface token");
+    data.write_string16(claimed).expect("claimed package");
+    data.write_int64(op_id);
+    data.write_byte_array(Some(input)).expect("final bytes");
+    data.set_data_position(0);
+    data
+}
+
+fn abort_parcel(claimed: &str, op_id: i64) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(SERVICE_DESCRIPTOR)
+        .expect("interface token");
+    data.write_string16(claimed).expect("claimed package");
+    data.write_int64(op_id);
+    data.set_data_position(0);
+    data
+}
+
+#[allow(clippy::too_many_arguments)]
+fn owner_begin(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+    handle_id: i64,
+    generation: i32,
+    kind: i32,
+    transform: &str,
+    iv: &[u8],
+    tag_len_bits: i32,
+) -> OpReply {
+    read_op_reply(transact(
+        session,
+        binder,
+        op::BEGIN,
+        begin_parcel(claimed, handle_id, generation, kind, transform, iv, tag_len_bits),
+        uid,
+        pid,
+    ))
+}
+
+fn owner_update_aad(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+    op_id: i64,
+    aad: &[u8],
+) -> OpReply {
+    read_op_reply(transact(
+        session,
+        binder,
+        op::UPDATE_AAD,
+        update_aad_parcel(claimed, op_id, aad),
+        uid,
+        pid,
+    ))
+}
+
+fn owner_update(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+    op_id: i64,
+    input: &[u8],
+) -> OpReply {
+    read_op_reply(transact(
+        session,
+        binder,
+        op::UPDATE,
+        update_parcel(claimed, op_id, input),
+        uid,
+        pid,
+    ))
+}
+
+fn owner_finish(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+    op_id: i64,
+    input: &[u8],
+) -> OpReply {
+    read_op_reply(transact(
+        session,
+        binder,
+        op::FINISH,
+        finish_parcel(claimed, op_id, input),
+        uid,
+        pid,
+    ))
+}
+
+fn owner_abort(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+    op_id: i64,
+) -> OpReply {
+    read_op_reply(transact(
+        session,
+        binder,
+        op::ABORT,
+        abort_parcel(claimed, op_id),
+        uid,
+        pid,
+    ))
+}
+
+fn vault_secret(scratch: &Scratch, info: &Info) -> Vec<u8> {
+    let path = scratch
+        .vault
+        .join(format!("{:016x}.key", info.handle_id as u64));
+    read_vault_record(&path).0
+}
+
+fn assert_no_operation_temp_files(vault: &Path) {
+    for name in vault_entry_names(vault) {
+        assert!(
+            !name.starts_with(".op-key-"),
+            "operation key temp file was not removed: {name:?}"
+        );
+    }
+}
+
+fn verify_dgst_signature(
+    scratch: &Scratch,
+    label: &str,
+    public_der: &[u8],
+    digest_flag: &str,
+    pss: bool,
+    sig: &[u8],
+    data: &[u8],
+) {
+    let tag = format!("verify-{label}-{}", SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed));
+    let pub_path = scratch.root.join(format!("{tag}.pub.der"));
+    let sig_path = scratch.root.join(format!("{tag}.sig"));
+    let data_path = scratch.root.join(format!("{tag}.data"));
+    fs::write(&pub_path, public_der).expect("write public der");
+    fs::write(&sig_path, sig).expect("write signature");
+    fs::write(&data_path, data).expect("write signed data");
+    let mut args = vec![
+        "dgst".to_string(),
+        format!("-{digest_flag}"),
+        "-verify".to_string(),
+        pub_path.to_string_lossy().into_owned(),
+        "-keyform".to_string(),
+        "DER".to_string(),
+        "-signature".to_string(),
+        sig_path.to_string_lossy().into_owned(),
+    ];
+    if pss {
+        args.extend([
+            "-sigopt".to_string(),
+            "rsa_padding_mode:pss".to_string(),
+            "-sigopt".to_string(),
+            "rsa_pss_saltlen:digest".to_string(),
+        ]);
+    }
+    args.push(data_path.to_string_lossy().into_owned());
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_openssl(&refs, None);
+    assert!(
+        String::from_utf8_lossy(&output).contains("Verified OK"),
+        "openssl verification did not report success"
+    );
+}
+
+fn verify_raw_signature(
+    scratch: &Scratch,
+    label: &str,
+    public_der: &[u8],
+    sig: &[u8],
+    data: &[u8],
+) {
+    let tag = format!("verify-raw-{label}-{}", SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed));
+    let pub_path = scratch.root.join(format!("{tag}.pub.der"));
+    let sig_path = scratch.root.join(format!("{tag}.sig"));
+    let data_path = scratch.root.join(format!("{tag}.data"));
+    fs::write(&pub_path, public_der).expect("write public der");
+    fs::write(&sig_path, sig).expect("write signature");
+    fs::write(&data_path, data).expect("write signed data");
+    run_openssl(
+        &[
+            "pkeyutl",
+            "-verify",
+            "-pubin",
+            "-keyform",
+            "DER",
+            "-inkey",
+            pub_path.to_str().unwrap(),
+            "-in",
+            data_path.to_str().unwrap(),
+            "-sigfile",
+            sig_path.to_str().unwrap(),
+        ],
+        None,
+    );
+}
+
+#[test]
+fn aes_cipher_modes_and_hmac_operations_match_expected_bytes() {
+    let scratch = Scratch::new("aesops");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+
+    let (aes, gen_raw) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_SYMMETRIC,
+        "aes-ops",
+        "AES",
+        256,
+        3,
+        &["GCM", "CBC", "CTR"],
+        &["NoPadding", "PKCS7Padding"],
+        &[],
+        &[],
+        true,
+        test_validity(),
+    );
+    let secret = vault_secret(&scratch, &aes);
+    assert!(!contains_subslice(&gen_raw, &secret));
+
+    // GCM rejects caller IVs when randomized encryption is required and
+    // validates tag lengths.
+    let refused_iv = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[0u8; 12],
+            128,
+        ),
+        op_status::CALLER_NONCE_PROHIBITED,
+    );
+    refused_iv.assert_no_secret(&secret, "GCM caller IV refusal");
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            80,
+        ),
+        op_status::INVALID_NONCE,
+    );
+
+    // GCM streaming encryption with AAD, split UPDATE, then decryption.
+    let plaintext = b"hello gcm streaming payload";
+    let aad = b"keystore-header-aad";
+    let begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::OK,
+    );
+    begin.assert_no_secret(&secret, "GCM begin");
+    assert!(begin.op_id > 0);
+    assert_eq!(begin.data.len(), 12, "owner generates a 12-byte GCM nonce");
+    let gcm_iv = begin.data.clone();
+    expect_op_status(
+        owner_update_aad(&mut session, binder, OWNER_UID, 2001, OWNER_PKG, begin.op_id, aad),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_update(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            begin.op_id,
+            b"hello gcm ",
+        ),
+        op_status::OK,
+    );
+    let encrypted = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            begin.op_id,
+            b"streaming payload",
+        ),
+        op_status::OK,
+    );
+    encrypted.assert_no_secret(&secret, "GCM finish");
+    assert_eq!(encrypted.data.len(), plaintext.len() + 16);
+    assert_ne!(&encrypted.data[..plaintext.len()], plaintext.as_slice());
+
+    let dec_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            2,
+            "AES/GCM/NoPadding",
+            &gcm_iv,
+            128,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(dec_begin.data, gcm_iv);
+    expect_op_status(
+        owner_update_aad(&mut session, binder, OWNER_UID, 2001, OWNER_PKG, dec_begin.op_id, aad),
+        op_status::OK,
+    );
+    let decrypted = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            dec_begin.op_id,
+            &encrypted.data,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(decrypted.data, plaintext);
+
+    // Tampered tag and AAD mismatch are AEAD_BAD_TAG.
+    let mut tampered = encrypted.data.clone();
+    *tampered.last_mut().expect("tag byte") ^= 0x01;
+    let tamper_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            2,
+            "AES/GCM/NoPadding",
+            &gcm_iv,
+            128,
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_update_aad(&mut session, binder, OWNER_UID, 2001, OWNER_PKG, tamper_begin.op_id, aad),
+        op_status::OK,
+    );
+    let bad_tag = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            tamper_begin.op_id,
+            &tampered,
+        ),
+        op_status::AEAD_BAD_TAG,
+    );
+    bad_tag.assert_no_secret(&secret, "GCM bad tag");
+    let aad_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            2,
+            "AES/GCM/NoPadding",
+            &gcm_iv,
+            128,
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_update_aad(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aad_begin.op_id,
+            b"other-aad",
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aad_begin.op_id,
+            &encrypted.data,
+        ),
+        op_status::AEAD_BAD_TAG,
+    );
+    // GCM tag length 104 bits is carried in bits and used as 13 bytes.
+    let short_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            104,
+        ),
+        op_status::OK,
+    );
+    let short_enc = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            short_begin.op_id,
+            b"tag13",
+        ),
+        op_status::OK,
+    );
+    assert_eq!(short_enc.data.len(), 5 + 13);
+    let short_dec_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            2,
+            "AES/GCM/NoPadding",
+            &short_begin.data,
+            104,
+        ),
+        op_status::OK,
+    );
+    let short_dec = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            short_dec_begin.op_id,
+            &short_enc.data,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(short_dec.data, b"tag13");
+
+    // CBC with PKCS7 padding roundtrip and deterministic bad-padding refusal.
+    let cbc_iv_refusal = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            1,
+            "AES/CBC/PKCS7Padding",
+            &[7u8; 16],
+            0,
+        ),
+        op_status::CALLER_NONCE_PROHIBITED,
+    );
+    cbc_iv_refusal.assert_no_secret(&secret, "CBC caller IV refusal");
+    let cbc_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            1,
+            "AES/CBC/PKCS7Padding",
+            &[],
+            0,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(cbc_begin.data.len(), 16);
+    let cbc_iv = cbc_begin.data.clone();
+    let cbc_plain = b"cbc-payload-17b!";
+    let cbc_enc = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            cbc_begin.op_id,
+            cbc_plain,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(cbc_enc.data.len(), 32);
+    let cbc_dec_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            2,
+            "AES/CBC/PKCS7Padding",
+            &cbc_iv,
+            0,
+        ),
+        op_status::OK,
+    );
+    let cbc_dec = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            cbc_dec_begin.op_id,
+            &cbc_enc.data,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(cbc_dec.data, cbc_plain);
+    // Encrypt a zero block with NoPadding; decrypting it with PKCS7Padding
+    // deterministically fails unpadding.
+    let badpad_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            1,
+            "AES/CBC/NoPadding",
+            &[],
+            0,
+        ),
+        op_status::OK,
+    );
+    let zero_iv = badpad_begin.data.clone();
+    let zero_ct = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            badpad_begin.op_id,
+            &[0u8; 16],
+        ),
+        op_status::OK,
+    );
+    let badpad_dec_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            2,
+            "AES/CBC/PKCS7Padding",
+            &zero_iv,
+            0,
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            badpad_dec_begin.op_id,
+            &zero_ct.data,
+        ),
+        op_status::BAD_PADDING,
+    );
+    // CBC NoPadding rejects non-block-aligned input.
+    let badlen_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            1,
+            "AES/CBC/NoPadding",
+            &[],
+            0,
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            badlen_begin.op_id,
+            &[1u8; 15],
+        ),
+        op_status::ILLEGAL_BLOCK_SIZE,
+    );
+
+    // CTR stream mode roundtrip with owner-generated IV.
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            1,
+            "AES/CTR/NoPadding",
+            &[3u8; 16],
+            0,
+        ),
+        op_status::CALLER_NONCE_PROHIBITED,
+    );
+    let ctr_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            1,
+            "AES/CTR/NoPadding",
+            &[],
+            0,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(ctr_begin.data.len(), 16);
+    let ctr_plain = b"ctr-13-bytes!";
+    let ctr_enc = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            ctr_begin.op_id,
+            ctr_plain,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(ctr_enc.data.len(), ctr_plain.len());
+    let ctr_dec_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes.handle_id,
+            aes.generation,
+            2,
+            "AES/CTR/NoPadding",
+            &ctr_begin.data,
+            0,
+        ),
+        op_status::OK,
+    );
+    let ctr_dec = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            ctr_dec_begin.op_id,
+            &ctr_enc.data,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(ctr_dec.data, ctr_plain);
+
+    // ECB requires non-randomized keys, rejects IVs, and supports PKCS7.
+    let (ecb, _) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_SYMMETRIC,
+        "aes-ecb",
+        "AES",
+        256,
+        3,
+        &["ECB"],
+        &["NoPadding", "PKCS7Padding"],
+        &[],
+        &[],
+        false,
+        test_validity(),
+    );
+    let ecb_secret = vault_secret(&scratch, &ecb);
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            ecb.handle_id,
+            ecb.generation,
+            1,
+            "AES/ECB/PKCS7Padding",
+            &[1u8; 16],
+            0,
+        ),
+        op_status::INVALID_NONCE,
+    );
+    let ecb_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            ecb.handle_id,
+            ecb.generation,
+            1,
+            "AES/ECB/PKCS7Padding",
+            &[],
+            0,
+        ),
+        op_status::OK,
+    );
+    assert!(ecb_begin.data.is_empty());
+    let ecb_enc = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            ecb_begin.op_id,
+            b"ecb-payload",
+        ),
+        op_status::OK,
+    );
+    let ecb_dec_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            ecb.handle_id,
+            ecb.generation,
+            2,
+            "AES/ECB/PKCS7Padding",
+            &[],
+            0,
+        ),
+        op_status::OK,
+    );
+    let ecb_dec = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            ecb_dec_begin.op_id,
+            &ecb_enc.data,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(ecb_dec.data, b"ecb-payload");
+    ecb_dec.assert_no_secret(&ecb_secret, "ECB decrypt");
+    assert_no_operation_temp_files(&scratch.vault);
+
+    // HMAC SHA-1/256/384/512 against RFC 4231 test case 1 vectors.
+    let key = vec![0x0bu8; 20];
+    for (alg, digest, expected_hex) in [
+        (
+            "HmacSHA1",
+            "SHA-1",
+            "b617318655057264e28bc0b6fb378c8ef146be00",
+        ),
+        (
+            "HmacSHA256",
+            "SHA-256",
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+        ),
+        (
+            "HmacSHA384",
+            "SHA-384",
+            "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6",
+        ),
+        (
+            "HmacSHA512",
+            "SHA-512",
+            "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+        ),
+    ] {
+        let alias = format!("hmac-{alg}");
+        let (mac_key, raw) = owner_import(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            import_parcel(
+                OWNER_PKG,
+                &alias,
+                1,
+                alg,
+                160,
+                4,
+                &[],
+                &[],
+                &[],
+                &[digest],
+                true,
+                test_validity(),
+                &key,
+                &[],
+                &[],
+            ),
+        );
+        assert!(!contains_subslice(&raw, &key));
+        let begin = expect_op_status(
+            owner_begin(
+                &mut session,
+                binder,
+                OWNER_UID,
+                2001,
+                OWNER_PKG,
+                mac_key.handle_id,
+                mac_key.generation,
+                3,
+                alg,
+                &[],
+                0,
+            ),
+            op_status::OK,
+        );
+        begin.assert_no_secret(&key, alg);
+        expect_op_status(
+            owner_update(&mut session, binder, OWNER_UID, 2001, OWNER_PKG, begin.op_id, b"Hi "),
+            op_status::OK,
+        );
+        let tag = expect_op_status(
+            owner_finish(
+                &mut session,
+                binder,
+                OWNER_UID,
+                2001,
+                OWNER_PKG,
+                begin.op_id,
+                b"There",
+            ),
+            op_status::OK,
+        );
+        tag.assert_no_secret(&key, alg);
+        assert_eq!(tag.data, hex_bytes(expected_hex), "{alg} RFC 4231 vector");
+    }
+    // HMAC parameter refusal.
+    let hmac256 = owner_lookup(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "hmac-HmacSHA256",
+    )
+    .expect("hmac key");
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            hmac256.handle_id,
+            hmac256.generation,
+            3,
+            "HmacSHA512",
+            &[],
+            0,
+        ),
+        op_status::INCOMPATIBLE_ALGORITHM,
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            hmac256.handle_id,
+            hmac256.generation,
+            3,
+            "HmacSHA256",
+            &[1u8; 4],
+            0,
+        ),
+        op_status::UNSUPPORTED,
+    );
+    assert_no_operation_temp_files(&scratch.vault);
+}
+
+#[test]
+fn rsa_and_ec_signing_and_rsa_cipher_operations_match_reference() {
+    let scratch = Scratch::new("rsaops");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+
+    let (rsa, raw) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_ASYMMETRIC,
+        "rsa-ops",
+        "RSA",
+        2048,
+        15,
+        &["ECB"],
+        &["PKCS1Padding", "OAEPPadding"],
+        &["PKCS1", "PSS"],
+        &["NONE", "SHA-1", "SHA-256", "SHA-384", "SHA-512"],
+        true,
+        test_validity(),
+    );
+    let rsa_secret = vault_secret(&scratch, &rsa);
+    assert!(!contains_subslice(&raw, &rsa_secret));
+
+    // RSA PKCS1 encryption roundtrip.
+    let pkcs1_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa.handle_id,
+            rsa.generation,
+            1,
+            "RSA/ECB/PKCS1Padding",
+            &[],
+            0,
+        ),
+        op_status::OK,
+    );
+    pkcs1_begin.assert_no_secret(&rsa_secret, "RSA PKCS1 begin");
+    let pkcs1_msg = b"rsa-pkcs1-payload";
+    let pkcs1_ct = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            pkcs1_begin.op_id,
+            pkcs1_msg,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(pkcs1_ct.data.len(), 256);
+    pkcs1_ct.assert_no_secret(&rsa_secret, "RSA PKCS1 encrypt");
+    let pkcs1_dec_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa.handle_id,
+            rsa.generation,
+            2,
+            "RSA/ECB/PKCS1Padding",
+            &[],
+            0,
+        ),
+        op_status::OK,
+    );
+    let pkcs1_pt = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            pkcs1_dec_begin.op_id,
+            &pkcs1_ct.data,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(pkcs1_pt.data, pkcs1_msg);
+    // Bad PKCS1 ciphertext is BAD_PADDING.
+    let bad_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa.handle_id,
+            rsa.generation,
+            2,
+            "RSA/ECB/PKCS1Padding",
+            &[],
+            0,
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            bad_begin.op_id,
+            &[0u8; 256],
+        ),
+        op_status::BAD_PADDING,
+    );
+
+    // OAEP with SHA-256 and MGF1-SHA-256 (Conscrypt default) roundtrip.
+    for transform in [
+        "RSA/ECB/OAEPPadding",
+        "RSA/ECB/OAEPWithSHA-256AndMGF1Padding",
+        "RSA/ECB/OAEPWithSHA-512AndMGF1Padding",
+    ] {
+        let oaep_begin = expect_op_status(
+            owner_begin(
+                &mut session,
+                binder,
+                OWNER_UID,
+                2001,
+                OWNER_PKG,
+                rsa.handle_id,
+                rsa.generation,
+                1,
+                transform,
+                &[],
+                0,
+            ),
+            op_status::OK,
+        );
+        let msg = b"rsa-oaep-secret-message";
+        let ct = expect_op_status(
+            owner_finish(
+                &mut session,
+                binder,
+                OWNER_UID,
+                2001,
+                OWNER_PKG,
+                oaep_begin.op_id,
+                msg,
+            ),
+            op_status::OK,
+        );
+        assert_eq!(ct.data.len(), 256, "{transform} ciphertext length");
+        let dec_begin = expect_op_status(
+            owner_begin(
+                &mut session,
+                binder,
+                OWNER_UID,
+                2001,
+                OWNER_PKG,
+                rsa.handle_id,
+                rsa.generation,
+                2,
+                transform,
+                &[],
+                0,
+            ),
+            op_status::OK,
+        );
+        let pt = expect_op_status(
+            owner_finish(
+                &mut session,
+                binder,
+                OWNER_UID,
+                2001,
+                OWNER_PKG,
+                dec_begin.op_id,
+                &ct.data,
+            ),
+            op_status::OK,
+        );
+        assert_eq!(pt.data, msg, "{transform} roundtrip");
+        pt.assert_no_secret(&rsa_secret, transform);
+    }
+
+    // RSA signature variants verify against the public key.
+    let rsa_data = b"rsa-signature-input-data";
+    for (transform, digest_flag, pss, raw_mode) in [
+        ("SHA1withRSA", "sha1", false, false),
+        ("SHA256withRSA", "sha256", false, false),
+        ("SHA384withRSA", "sha384", false, false),
+        ("SHA512withRSA", "sha512", false, false),
+        ("SHA256withRSA/PSS", "sha256", true, false),
+        ("SHA512withRSA/PSS", "sha512", true, false),
+        ("NONEwithRSA", "", false, true),
+    ] {
+        let begin = expect_op_status(
+            owner_begin(
+                &mut session,
+                binder,
+                OWNER_UID,
+                2001,
+                OWNER_PKG,
+                rsa.handle_id,
+                rsa.generation,
+                4,
+                transform,
+                &[],
+                0,
+            ),
+            op_status::OK,
+        );
+        let sig = expect_op_status(
+            owner_finish(
+                &mut session,
+                binder,
+                OWNER_UID,
+                2001,
+                OWNER_PKG,
+                begin.op_id,
+                rsa_data,
+            ),
+            op_status::OK,
+        );
+        sig.assert_no_secret(&rsa_secret, transform);
+        assert_eq!(sig.data.len(), 256, "{transform} signature size");
+        if raw_mode {
+            verify_raw_signature(&scratch, "rsa", &rsa.public, &sig.data, rsa_data);
+        } else {
+            verify_dgst_signature(
+                &scratch,
+                "rsa",
+                &rsa.public,
+                digest_flag,
+                pss,
+                &sig.data,
+                rsa_data,
+            );
+        }
+    }
+    assert_no_operation_temp_files(&scratch.vault);
+
+    // EC signature variants verify against the public key.
+    let (ec, ec_raw) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_ASYMMETRIC,
+        "ec-ops",
+        "EC",
+        256,
+        12,
+        &[],
+        &[],
+        &[],
+        &["NONE", "SHA-1", "SHA-256", "SHA-384", "SHA-512"],
+        true,
+        test_validity(),
+    );
+    let ec_secret = vault_secret(&scratch, &ec);
+    assert!(!contains_subslice(&ec_raw, &ec_secret));
+    let ec_data = b"ec-signature-input-data";
+    for (transform, digest_flag, raw_mode, input) in [
+        ("NONEwithECDSA", "", true, &[0x5au8; 32][..]),
+        ("SHA1withECDSA", "sha1", false, ec_data),
+        ("SHA256withECDSA", "sha256", false, ec_data),
+        ("SHA384withECDSA", "sha384", false, ec_data),
+        ("SHA512withECDSA", "sha512", false, ec_data),
+    ] {
+        let begin = expect_op_status(
+            owner_begin(
+                &mut session,
+                binder,
+                OWNER_UID,
+                2001,
+                OWNER_PKG,
+                ec.handle_id,
+                ec.generation,
+                4,
+                transform,
+                &[],
+                0,
+            ),
+            op_status::OK,
+        );
+        let sig = expect_op_status(
+            owner_finish(
+                &mut session,
+                binder,
+                OWNER_UID,
+                2001,
+                OWNER_PKG,
+                begin.op_id,
+                input,
+            ),
+            op_status::OK,
+        );
+        sig.assert_no_secret(&ec_secret, transform);
+        assert!(!sig.data.is_empty(), "{transform} returns a signature");
+        if raw_mode {
+            verify_raw_signature(&scratch, "ec", &ec.public, &sig.data, input);
+        } else {
+            verify_dgst_signature(
+                &scratch,
+                "ec",
+                &ec.public,
+                digest_flag,
+                false,
+                &sig.data,
+                input,
+            );
+        }
+    }
+    assert_no_operation_temp_files(&scratch.vault);
+}
+
+#[test]
+fn owner_operations_enforce_purposes_modes_paddings_digests_and_validity() {
+    let scratch = Scratch::new("refusals");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+
+    // AES encrypt-only key: decrypt refusal, block-mode refusal, padding
+    // refusal, and caller-IV refusal.
+    let (aes_enc, _) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_SYMMETRIC,
+        "aes-enc-only",
+        "AES",
+        256,
+        1,
+        &["GCM"],
+        &["NoPadding"],
+        &[],
+        &[],
+        true,
+        test_validity(),
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes_enc.handle_id,
+            aes_enc.generation,
+            2,
+            "AES/GCM/NoPadding",
+            &[2u8; 12],
+            128,
+        ),
+        op_status::INCOMPATIBLE_PURPOSE,
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes_enc.handle_id,
+            aes_enc.generation,
+            1,
+            "AES/CBC/NoPadding",
+            &[],
+            0,
+        ),
+        op_status::INCOMPATIBLE_BLOCK_MODE,
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes_enc.handle_id,
+            aes_enc.generation,
+            1,
+            "AES/GCM/PKCS7Padding",
+            &[],
+            128,
+        ),
+        op_status::INCOMPATIBLE_PADDING,
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            aes_enc.handle_id,
+            aes_enc.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[2u8; 12],
+            128,
+        ),
+        op_status::CALLER_NONCE_PROHIBITED,
+    );
+
+    // EC digest/padding/algorithm refusal.
+    let (ec_sha256, _) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_ASYMMETRIC,
+        "ec-sha256",
+        "EC",
+        256,
+        12,
+        &[],
+        &[],
+        &[],
+        &["SHA-256"],
+        true,
+        test_validity(),
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            ec_sha256.handle_id,
+            ec_sha256.generation,
+            4,
+            "SHA512withECDSA",
+            &[],
+            0,
+        ),
+        op_status::INCOMPATIBLE_DIGEST,
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            ec_sha256.handle_id,
+            ec_sha256.generation,
+            4,
+            "SHA256withECDSA/PSS",
+            &[],
+            0,
+        ),
+        op_status::INCOMPATIBLE_PADDING,
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            ec_sha256.handle_id,
+            ec_sha256.generation,
+            4,
+            "SHA256withRSA",
+            &[],
+            0,
+        ),
+        op_status::INCOMPATIBLE_ALGORITHM,
+    );
+
+    // RSA padding/digest/mode refusal and sign-only purpose refusal.
+    let (rsa_limited, _) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_ASYMMETRIC,
+        "rsa-limited",
+        "RSA",
+        2048,
+        15,
+        &["ECB"],
+        &["OAEPPadding"],
+        &["PKCS1"],
+        &["SHA-256"],
+        true,
+        test_validity(),
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa_limited.handle_id,
+            rsa_limited.generation,
+            1,
+            "RSA/ECB/OAEPWithSHA-1AndMGF1Padding",
+            &[],
+            0,
+        ),
+        op_status::INCOMPATIBLE_DIGEST,
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa_limited.handle_id,
+            rsa_limited.generation,
+            1,
+            "RSA/ECB/PKCS1Padding",
+            &[],
+            0,
+        ),
+        op_status::INCOMPATIBLE_PADDING,
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa_limited.handle_id,
+            rsa_limited.generation,
+            1,
+            "RSA/CBC/OAEPWithSHA-256AndMGF1Padding",
+            &[],
+            0,
+        ),
+        op_status::INCOMPATIBLE_BLOCK_MODE,
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa_limited.handle_id,
+            rsa_limited.generation,
+            4,
+            "SHA256withRSA/PSS",
+            &[],
+            0,
+        ),
+        op_status::INCOMPATIBLE_PADDING,
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa_limited.handle_id,
+            rsa_limited.generation,
+            4,
+            "SHA1withRSA",
+            &[],
+            0,
+        ),
+        op_status::INCOMPATIBLE_DIGEST,
+    );
+    let (rsa_sign_only, _) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_ASYMMETRIC,
+        "rsa-sign-only",
+        "RSA",
+        2048,
+        12,
+        &["ECB"],
+        &["PKCS1Padding"],
+        &["PKCS1"],
+        &["SHA-256"],
+        true,
+        test_validity(),
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa_sign_only.handle_id,
+            rsa_sign_only.generation,
+            1,
+            "RSA/ECB/PKCS1Padding",
+            &[],
+            0,
+        ),
+        op_status::INCOMPATIBLE_PURPOSE,
+    );
+
+    // HMAC verify-only purpose refusal.
+    let (hmac_verify, _) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "hmac-verify",
+            1,
+            "HmacSHA256",
+            256,
+            8,
+            &[],
+            &[],
+            &[],
+            &["SHA-256"],
+            true,
+            test_validity(),
+            &[0x11u8; 32],
+            &[],
+            &[],
+        ),
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            hmac_verify.handle_id,
+            hmac_verify.generation,
+            3,
+            "HmacSHA256",
+            &[],
+            0,
+        ),
+        op_status::INCOMPATIBLE_PURPOSE,
+    );
+
+    // Validity windows: not-yet-valid, expired origination, and expired
+    // consumption end on decrypt.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64;
+    let (future, _) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_SYMMETRIC,
+        "aes-future",
+        "AES",
+        256,
+        3,
+        &["GCM"],
+        &["NoPadding"],
+        &[],
+        &[],
+        true,
+        (now_ms + 3_600_000, 0, 0),
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            future.handle_id,
+            future.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::KEY_NOT_YET_VALID,
+    );
+    let (expired, _) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_SYMMETRIC,
+        "aes-expired",
+        "AES",
+        256,
+        3,
+        &["GCM"],
+        &["NoPadding"],
+        &[],
+        &[],
+        true,
+        (1, 1, 0),
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            expired.handle_id,
+            expired.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::KEY_EXPIRED,
+    );
+    let (consume_expired, _) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_SYMMETRIC,
+        "aes-consume-expired",
+        "AES",
+        256,
+        3,
+        &["GCM"],
+        &["NoPadding"],
+        &[],
+        &[],
+        true,
+        (1, 0, 1),
+    );
+    let encrypt_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            consume_expired.handle_id,
+            consume_expired.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_abort(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            encrypt_begin.op_id,
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            consume_expired.handle_id,
+            consume_expired.generation,
+            2,
+            "AES/GCM/NoPadding",
+            &[9u8; 12],
+            128,
+        ),
+        op_status::KEY_EXPIRED,
+    );
+    assert_no_operation_temp_files(&scratch.vault);
+}
+
+#[test]
+fn operations_bind_owner_package_pid_and_generation_and_clean_up() {
+    let scratch = Scratch::new("oplife");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(
+        &mut session,
+        &[(OWNER_UID, OWNER_PKG), (OTHER_UID, OTHER_PKG)],
+    );
+
+    // Import keys for owner and other packages.
+    let (owner_key, _) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "op-aes",
+            1,
+            "AES",
+            256,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            &[0x33u8; 32],
+            &[],
+            &[],
+        ),
+    );
+    let (other_key, _) = owner_import(
+        &mut session,
+        binder,
+        OTHER_UID,
+        2002,
+        import_parcel(
+            OTHER_PKG,
+            "op-aes",
+            1,
+            "AES",
+            256,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            &[0x44u8; 32],
+            &[],
+            &[],
+        ),
+    );
+
+    // Cross-package refusal on operation begin and on an active op handle.
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::BEGIN,
+            begin_parcel(
+                OTHER_PKG,
+                owner_key.handle_id,
+                owner_key.generation,
+                1,
+                "AES/GCM/NoPadding",
+                &[],
+                128,
+            ),
+            OTHER_UID,
+            2002,
+        ),
+        EX_SECURITY,
+        MSG_FOREIGN,
+    );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::BEGIN,
+            begin_parcel(
+                OWNER_PKG,
+                owner_key.handle_id,
+                owner_key.generation,
+                1,
+                "AES/GCM/NoPadding",
+                &[],
+                128,
+            ),
+            OTHER_UID,
+            2002,
+        ),
+        EX_SECURITY,
+        MSG_SECURITY,
+    );
+    let begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            owner_key.handle_id,
+            owner_key.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::OK,
+    );
+    // Another package and another pid cannot touch the operation.
+    for (claimed, uid, pid) in [
+        (OTHER_PKG, OTHER_UID, 2002),
+        (OWNER_PKG, OWNER_UID, 2002),
+    ] {
+        expect_exception(
+            transact(
+                &mut session,
+                binder,
+                op::UPDATE,
+                update_parcel(claimed, begin.op_id, b"x"),
+                uid,
+                pid,
+            ),
+            EX_SECURITY,
+            MSG_FOREIGN,
+        );
+        expect_exception(
+            transact(
+                &mut session,
+                binder,
+                op::UPDATE_AAD,
+                update_aad_parcel(claimed, begin.op_id, b"aad"),
+                uid,
+                pid,
+            ),
+            EX_SECURITY,
+            MSG_FOREIGN,
+        );
+        expect_exception(
+            transact(
+                &mut session,
+                binder,
+                op::FINISH,
+                finish_parcel(claimed, begin.op_id, b"x"),
+                uid,
+                pid,
+            ),
+            EX_SECURITY,
+            MSG_FOREIGN,
+        );
+        expect_exception(
+            transact(
+                &mut session,
+                binder,
+                op::ABORT,
+                abort_parcel(claimed, begin.op_id),
+                uid,
+                pid,
+            ),
+            EX_SECURITY,
+            MSG_FOREIGN,
+        );
+    }
+    // Original caller still updates and completes.
+    expect_op_status(
+        owner_update(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            begin.op_id,
+            b"bound-payload",
+        ),
+        op_status::OK,
+    );
+    let finished = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            begin.op_id,
+            b"",
+        ),
+        op_status::OK,
+    );
+    assert_eq!(finished.data.len(), b"bound-payload".len() + 16);
+
+    // Other package's own key and operation work for other, and owner cannot
+    // hijack other's operation handle.
+    let other_begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OTHER_UID,
+            2002,
+            OTHER_PKG,
+            other_key.handle_id,
+            other_key.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::OK,
+    );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::UPDATE,
+            update_parcel(OWNER_PKG, other_begin.op_id, b"x"),
+            OWNER_UID,
+            2001,
+        ),
+        EX_SECURITY,
+        MSG_FOREIGN,
+    );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::FINISH,
+            finish_parcel(OTHER_PKG, other_begin.op_id, b"x"),
+            OWNER_UID,
+            2001,
+        ),
+        EX_SECURITY,
+        MSG_SECURITY,
+    );
+    expect_op_status(
+        owner_abort(
+            &mut session,
+            binder,
+            OTHER_UID,
+            2002,
+            OTHER_PKG,
+            other_begin.op_id,
+        ),
+        op_status::OK,
+    );
+
+    // ABORT discards the operation; repeated ABORT is idempotent; stale op id
+    // is refused on UPDATE/FINISH.
+    let abort_op = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            owner_key.handle_id,
+            owner_key.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_abort(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            abort_op.op_id,
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_abort(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            abort_op.op_id,
+        ),
+        op_status::OK,
+    );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::UPDATE,
+            update_parcel(OWNER_PKG, abort_op.op_id, b"x"),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::FINISH,
+            finish_parcel(OWNER_PKG, abort_op.op_id, b"x"),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+
+    // Client death removes its active operations without touching others.
+    let dead_op = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            owner_key.handle_id,
+            owner_key.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::OK,
+    );
+    let other_op = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OTHER_UID,
+            2002,
+            OTHER_PKG,
+            other_key.handle_id,
+            other_key.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::OK,
+    );
+    session.host_mut().objects_process_died(2001);
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::UPDATE,
+            update_parcel(OWNER_PKG, dead_op.op_id, b"x"),
+            OWNER_UID,
+            2003,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+    expect_op_status(
+        owner_abort(
+            &mut session,
+            binder,
+            OTHER_UID,
+            2002,
+            OTHER_PKG,
+            other_op.op_id,
+        ),
+        op_status::OK,
+    );
+
+    // Stale handle generations invalidate an active operation, and rotate,
+    // delete and alias overwrite clear active operations.
+    let (stale_key, _) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "stale-op-key",
+            1,
+            "AES",
+            256,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            &[0x55u8; 32],
+            &[],
+            &[],
+        ),
+    );
+    let rotate_op = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            stale_key.handle_id,
+            stale_key.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::OK,
+    );
+    let (mut rotate_reply, raw) = expect_ok(transact(
+        &mut session,
+        binder,
+        op::ROTATE,
+        rotate_parcel(
+            Some(OWNER_PKG),
+            stale_key.handle_id,
+            stale_key.generation,
+            &[0x66u8; 32],
+            b"pub-rotated",
+        ),
+        OWNER_UID,
+        2001,
+    ));
+    let rotated_generation = rotate_reply.read_int32().expect("rotation generation");
+    assert!(!contains_subslice(&raw, &[0x55u8; 32]));
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::UPDATE,
+            update_parcel(OWNER_PKG, rotate_op.op_id, b"x"),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::FINISH,
+            finish_parcel(OWNER_PKG, rotate_op.op_id, b"x"),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+    // Old generation cannot begin a new operation.
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::BEGIN,
+            begin_parcel(
+                OWNER_PKG,
+                stale_key.handle_id,
+                stale_key.generation,
+                1,
+                "AES/GCM/NoPadding",
+                &[],
+                128,
+            ),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+    let delete_op = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            stale_key.handle_id,
+            rotated_generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::OK,
+    );
+    assert!(owner_delete_alias(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "stale-op-key"
+    ));
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::FINISH,
+            finish_parcel(OWNER_PKG, delete_op.op_id, b"x"),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+    // Alias overwrite also invalidates an active operation.
+    let (overwrite_target, _) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "overwrite-op-key",
+            1,
+            "AES",
+            256,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            &[0x77u8; 32],
+            &[],
+            &[],
+        ),
+    );
+    let overwrite_op = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            overwrite_target.handle_id,
+            overwrite_target.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::OK,
+    );
+    let (replacement, _) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "overwrite-op-key",
+            1,
+            "AES",
+            256,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            &[0x88u8; 32],
+            &[],
+            &[],
+        ),
+    );
+    assert_eq!(replacement.handle_id, overwrite_target.handle_id);
+    assert_eq!(replacement.generation, overwrite_target.generation + 1);
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::UPDATE,
+            update_parcel(OWNER_PKG, overwrite_op.op_id, b"x"),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+    assert_no_operation_temp_files(&scratch.vault);
 }

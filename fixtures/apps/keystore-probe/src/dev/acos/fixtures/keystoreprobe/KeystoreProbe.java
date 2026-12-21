@@ -380,6 +380,7 @@ public final class KeystoreProbe {
                 String.valueOf(ks.getCreationDate("owner_aes")));
 
         // HMAC variants.
+        SecretKey ownerHmac256 = null;
         for (String alg : new String[] {"HmacSHA1", "HmacSHA256", "HmacSHA384",
                 "HmacSHA512"}) {
             int bits;
@@ -395,6 +396,7 @@ public final class KeystoreProbe {
             hg.init(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
                     .setKeySize(bits).setDigests(digest).build());
             SecretKey hk = hg.generateKey();
+            if ("HmacSHA256".equals(alg)) ownerHmac256 = hk;
             KeyInfo hi = (KeyInfo) SecretKeyFactory.getInstance(alg, "AndroidKeyStore")
                     .getKeySpec(hk, KeyInfo.class);
             check("owner.hmac." + alg,
@@ -445,6 +447,7 @@ public final class KeystoreProbe {
                         + " origin=" + rsaInfo.getOrigin());
 
         // EC P-256/P-384/P-521.
+        KeyPair ownerEc256 = null;
         for (String curve : new String[] {"secp256r1", "secp384r1", "secp521r1"}) {
             int bits = "secp256r1".equals(curve) ? 256
                     : "secp384r1".equals(curve) ? 384 : 521;
@@ -456,6 +459,7 @@ public final class KeystoreProbe {
                     .setAlgorithmParameterSpec(new ECGenParameterSpec(curve))
                     .build());
             KeyPair ecPair = ecGen.generateKeyPair();
+            if ("secp256r1".equals(curve)) ownerEc256 = ecPair;
             Certificate[] ecChain = ks.getCertificateChain(alias);
             boolean ecCertOk = ecChain != null && ecChain.length == 1;
             if (ecCertOk) {
@@ -627,21 +631,118 @@ public final class KeystoreProbe {
                         && aliases.size() == ks.size(),
                 "aliases=" + aliases + " size=" + ks.size());
 
-        // Un-migrated crypto on an owner-backed key must fail explicitly.
-        boolean cryptoRefused = false;
-        String cryptoDetail = "";
+        // Owner-backed crypto operations run through the Session owner.
+        boolean aesCryptoOk;
+        String aesCryptoDetail;
         try {
-            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-            c.init(Cipher.ENCRYPT_MODE, aes);
-            cryptoDetail = "unexpectedly initialized";
+            Cipher gcmEnc = Cipher.getInstance("AES/GCM/NoPadding");
+            gcmEnc.init(Cipher.ENCRYPT_MODE, aes);
+            byte[] ownerAad = "owner-aad".getBytes("UTF-8");
+            gcmEnc.updateAAD(ownerAad);
+            byte[] gcmIv = gcmEnc.getIV();
+            byte[] gcmCt = gcmEnc.doFinal("owner-gcm".getBytes("UTF-8"));
+            Cipher gcmDec = Cipher.getInstance("AES/GCM/NoPadding");
+            gcmDec.init(Cipher.DECRYPT_MODE, aes,
+                    new javax.crypto.spec.GCMParameterSpec(128, gcmIv));
+            gcmDec.updateAAD(ownerAad);
+            aesCryptoOk = gcmIv != null && gcmIv.length == 12 && gcmCt.length > 16
+                    && "owner-gcm".equals(new String(gcmDec.doFinal(gcmCt), "UTF-8"));
+            aesCryptoDetail = "iv=" + (gcmIv == null ? 0 : gcmIv.length)
+                    + " ct=" + gcmCt.length;
         } catch (Throwable t) {
-            cryptoDetail = describe(t);
-            cryptoRefused = t instanceof InvalidKeyException
-                    && t.getMessage() != null
-                    && (t.getMessage().contains("owner-backed")
-                            || t.getMessage().contains("K2C"));
+            aesCryptoOk = false;
+            aesCryptoDetail = describe(t);
         }
-        check("owner.crypto.explicit_refusal", cryptoRefused, cryptoDetail);
+        check("owner.crypto.aes_gcm", aesCryptoOk, aesCryptoDetail);
+
+        boolean hmacCryptoOk;
+        String hmacCryptoDetail;
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(ownerHmac256);
+            byte[] tag = mac.doFinal("owner-mac".getBytes("UTF-8"));
+            hmacCryptoOk = tag.length == 32;
+            hmacCryptoDetail = "tag=" + tag.length;
+        } catch (Throwable t) {
+            hmacCryptoOk = false;
+            hmacCryptoDetail = describe(t);
+        }
+        check("owner.crypto.hmac", hmacCryptoOk, hmacCryptoDetail);
+
+        boolean rsaCryptoOk;
+        String rsaCryptoDetail;
+        try {
+            Signature signer = Signature.getInstance("SHA256withRSA");
+            signer.initSign(rsaPair.getPrivate());
+            signer.update("owner-rsa".getBytes("UTF-8"));
+            byte[] sig = signer.sign();
+            Signature verifier = Signature.getInstance("SHA256withRSA");
+            verifier.initVerify(rsaPair.getPublic());
+            verifier.update("owner-rsa".getBytes("UTF-8"));
+            rsaCryptoOk = sig.length > 0 && verifier.verify(sig);
+            rsaCryptoDetail = "sig=" + sig.length + " verified=" + rsaCryptoOk;
+        } catch (Throwable t) {
+            rsaCryptoOk = false;
+            rsaCryptoDetail = describe(t);
+        }
+        check("owner.crypto.rsa_sign", rsaCryptoOk, rsaCryptoDetail);
+
+        boolean ecCryptoOk;
+        String ecCryptoDetail;
+        try {
+            Signature signer = Signature.getInstance("SHA256withECDSA");
+            signer.initSign(ownerEc256.getPrivate());
+            signer.update("owner-ec".getBytes("UTF-8"));
+            byte[] sig = signer.sign();
+            Signature verifier = Signature.getInstance("SHA256withECDSA");
+            verifier.initVerify(ownerEc256.getPublic());
+            verifier.update("owner-ec".getBytes("UTF-8"));
+            ecCryptoOk = sig.length > 0 && verifier.verify(sig);
+            ecCryptoDetail = "sig=" + sig.length + " verified=" + ecCryptoOk;
+        } catch (Throwable t) {
+            ecCryptoOk = false;
+            ecCryptoDetail = describe(t);
+        }
+        check("owner.crypto.ec_sign", ecCryptoOk, ecCryptoDetail);
+
+        boolean importedCryptoOk;
+        String importedCryptoDetail;
+        try {
+            Signature signer = Signature.getInstance("SHA256withRSA");
+            signer.initSign(importedPrivate);
+            signer.update("owner-import".getBytes("UTF-8"));
+            byte[] sig = signer.sign();
+            Signature verifier = Signature.getInstance("SHA256withRSA");
+            verifier.initVerify(platformPair.getPublic());
+            verifier.update("owner-import".getBytes("UTF-8"));
+            importedCryptoOk = sig.length > 0 && verifier.verify(sig);
+            importedCryptoDetail = "sig=" + sig.length + " verified=" + importedCryptoOk;
+        } catch (Throwable t) {
+            importedCryptoOk = false;
+            importedCryptoDetail = describe(t);
+        }
+        check("owner.crypto.imported_private_sign", importedCryptoOk, importedCryptoDetail);
+
+        boolean importedAesCryptoOk;
+        String importedAesCryptoDetail;
+        try {
+            byte[] iv = new byte[16];
+            iv[0] = 5;
+            Cipher enc = Cipher.getInstance("AES/CBC/PKCS7Padding");
+            enc.init(Cipher.ENCRYPT_MODE, importedAes,
+                    new javax.crypto.spec.IvParameterSpec(iv));
+            byte[] ct = enc.doFinal("owner-imp".getBytes("UTF-8"));
+            Cipher dec = Cipher.getInstance("AES/CBC/PKCS7Padding");
+            dec.init(Cipher.DECRYPT_MODE, importedAes,
+                    new javax.crypto.spec.IvParameterSpec(iv));
+            importedAesCryptoOk = "owner-imp".equals(
+                    new String(dec.doFinal(ct), "UTF-8"));
+            importedAesCryptoDetail = "ct=" + ct.length;
+        } catch (Throwable t) {
+            importedAesCryptoOk = false;
+            importedAesCryptoDetail = describe(t);
+        }
+        check("owner.crypto.imported_aes_cbc", importedAesCryptoOk, importedAesCryptoDetail);
 
         // The guest app-data directory still contains no keystore files.
         check("owner.no_guest_backing_after_lifecycle",
@@ -676,6 +777,7 @@ public final class KeystoreProbe {
     }
 
     private void fidelityChecks() throws Exception {
+        boolean ownerBacked = k2OwnerMode();
         check("fidelity.provider", java.security.Security.getProvider("AndroidKeyStore") != null,
                 "providers=" + providerNames());
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
@@ -1132,14 +1234,30 @@ public final class KeystoreProbe {
             backingReadable = false;
             materialPresent = false;
         }
-        check("fidelity.storage.app_readable_backing",
-                aes.getEncoded() == null && aes.getFormat() == null
-                        && backingReadable && materialPresent,
-                "jca_encoded=" + (aes.getEncoded() == null ? "null" : "BYTES")
-                        + " jca_format=" + aes.getFormat()
-                        + " backing_readable=" + backingReadable
-                        + " k_aes.material=" + (materialPresent ? "present" : "absent")
-                        + " base64_chars=" + materialLength);
+        if (ownerBacked) {
+            // Owner-backed mode keeps all key material in the Session-private
+            // host vault outside the guest mounts. The guest must have no
+            // readable backing file and no app-data keystore directory.
+            check("fidelity.storage.app_readable_backing",
+                    aes.getEncoded() == null && aes.getFormat() == null
+                            && !backingReadable && !materialPresent
+                            && !storeDir.exists() && !storeFile.exists(),
+                    "jca_encoded=" + (aes.getEncoded() == null ? "null" : "BYTES")
+                            + " jca_format=" + aes.getFormat()
+                            + " owner_vault=true"
+                            + " guest_backing_readable=" + backingReadable
+                            + " guest_backing_exists=" + storeDir.exists()
+                            + " k_aes.material=" + (materialPresent ? "present" : "absent"));
+        } else {
+            check("fidelity.storage.app_readable_backing",
+                    aes.getEncoded() == null && aes.getFormat() == null
+                            && backingReadable && materialPresent,
+                    "jca_encoded=" + (aes.getEncoded() == null ? "null" : "BYTES")
+                            + " jca_format=" + aes.getFormat()
+                            + " backing_readable=" + backingReadable
+                            + " k_aes.material=" + (materialPresent ? "present" : "absent")
+                            + " base64_chars=" + materialLength);
+        }
         // The detailed `describeLimits()` helper lives in the guest harness
         // classloader, which app code cannot load. Measure the boundary through
         // the public provider identity instead: the provider is the session
@@ -1163,16 +1281,32 @@ public final class KeystoreProbe {
         // --- on-disk material is owner-only -------------------------------
         Set<PosixFilePermission> filePerms = posix(storeFile);
         Set<PosixFilePermission> dirPerms = posix(storeDir);
-        check("fidelity.persist.mode_0600",
-                filePerms.equals(new LinkedHashSet<>(Arrays.asList(
-                        PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)))
-                        && dirPerms.equals(new LinkedHashSet<>(Arrays.asList(
-                        PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
-                        PosixFilePermission.OWNER_EXECUTE))),
-                "file=" + filePerms + " dir=" + dirPerms);
-        check("fidelity.persist.no_group_world", !anyGroupOrOther(filePerms)
-                        && !anyGroupOrOther(dirPerms),
-                "file=" + filePerms);
+        if (ownerBacked) {
+            // The mode is enforced in the host vault (0700 dir, 0600 records).
+            // From the guest the required property is that no app-data
+            // keystore backing exists to read.
+            check("fidelity.persist.mode_0600",
+                    !storeDir.exists() && !storeFile.exists()
+                            && filePerms.isEmpty() && dirPerms.isEmpty(),
+                    "owner_vault=true guest_backing_absent=true"
+                            + " dir_exists=" + storeDir.exists()
+                            + " file_exists=" + storeFile.exists());
+            check("fidelity.persist.no_group_world",
+                    !storeDir.exists() && !storeFile.exists()
+                            && filePerms.isEmpty() && dirPerms.isEmpty(),
+                    "owner_vault=true guest_backing_absent=true");
+        } else {
+            check("fidelity.persist.mode_0600",
+                    filePerms.equals(new LinkedHashSet<>(Arrays.asList(
+                            PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)))
+                            && dirPerms.equals(new LinkedHashSet<>(Arrays.asList(
+                            PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+                            PosixFilePermission.OWNER_EXECUTE))),
+                    "file=" + filePerms + " dir=" + dirPerms);
+            check("fidelity.persist.no_group_world", !anyGroupOrOther(filePerms)
+                            && !anyGroupOrOther(dirPerms),
+                    "file=" + filePerms);
+        }
 
         // --- certificate entries work through getCertificate / getEntry ------
         if (chainOk) {
@@ -1955,6 +2089,7 @@ public final class KeystoreProbe {
      * state through the test seam; the main store is restored at the end.
      */
     private void k2AtomicChecks(File mainStoreDir) throws Exception {
+        boolean ownerAtStart = k2OwnerMode();
         File probeDir = new File(dataDir, "keystore-probe");
         mkdirs(probeDir);
         File scratch = new File(probeDir, "k2-atomic");
@@ -2313,7 +2448,12 @@ public final class KeystoreProbe {
             k2DeleteRecursively(outside);
             Files.deleteIfExists(new File(probeDir, "k2-atomic-link").toPath());
         }
-        k2Reset(mainStoreDir);
+        if (ownerAtStart) {
+            k2Invoke("restoreOwnerModeForTest", new Class<?>[] {File.class},
+                    new Object[] {mainStoreDir.getParentFile()});
+        } else {
+            k2Reset(mainStoreDir);
+        }
         KeyStore restored = KeyStore.getInstance("AndroidKeyStore");
         restored.load(null);
         if (!restored.containsAlias("k_aes")) {
@@ -2335,7 +2475,12 @@ public final class KeystoreProbe {
      * classloader does not see the guest harness classes, but the provider
      * instance carries its defining class.
      */
-    private static void k2Invoke(String name, Class<?>[] types, Object[] args) {
+    private static boolean k2OwnerMode() {
+        Object value = k2Invoke("ownerModeForTest", new Class<?>[0], new Object[0]);
+        return Boolean.TRUE.equals(value);
+    }
+
+    private static Object k2Invoke(String name, Class<?>[] types, Object[] args) {
         java.security.Provider provider = java.security.Security.getProvider("AndroidKeyStore");
         if (provider == null) {
             throw new IllegalStateException("K2 requires the AndroidKeyStore provider");
@@ -2343,7 +2488,7 @@ public final class KeystoreProbe {
         try {
             Method m = provider.getClass().getMethod(name, types);
             m.setAccessible(true);
-            m.invoke(null, args);
+            return m.invoke(null, args);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException) throw (RuntimeException) cause;

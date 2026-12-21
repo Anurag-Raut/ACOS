@@ -68,17 +68,29 @@
 //! (`UNSUPPORTED_ATTESTATION`), or biometric/user-authentication-bound keys.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use acos_parcel::Parcel;
+use aes::cipher::block_padding::{NoPadding, Pkcs7};
+use aes::cipher::generic_array::GenericArray;
+use aes::cipher::{
+    BlockDecrypt, BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit as AesKeyInit,
+    KeyIvInit, StreamCipher,
+};
+use aes::{Aes128, Aes192, Aes256};
+use aes_gcm::aead::consts::{U12, U13, U14, U15, U16};
+use aes_gcm::aead::{AeadInPlace, KeyInit as GcmKeyInit};
+use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::error::{Result, ServiceError};
 use crate::exception::{
@@ -135,7 +147,40 @@ pub mod op {
     pub const LIST_ALIASES: u32 = 11;
     /// Test whether an alias exists for the caller's package.
     pub const CONTAINS_ALIAS: u32 = 12;
+    /// Begin an authenticated key operation bound to caller and key generation.
+    pub const BEGIN: u32 = 13;
+    /// Append authenticated associated data to an operation.
+    pub const UPDATE_AAD: u32 = 14;
+    /// Append operation input.
+    pub const UPDATE: u32 = 15;
+    /// Finish an operation and return its output.
+    pub const FINISH: u32 = 16;
+    /// Cancel an operation and discard its state.
+    pub const ABORT: u32 = 17;
 }
+
+/// Result status codes carried in operation replies (`BEGIN`/`UPDATE`/`FINISH`).
+pub mod op_status {
+    pub const OK: i32 = 0;
+    pub const KEY_NOT_YET_VALID: i32 = 1;
+    pub const KEY_EXPIRED: i32 = 2;
+    pub const INCOMPATIBLE_PURPOSE: i32 = 3;
+    pub const INCOMPATIBLE_ALGORITHM: i32 = 4;
+    pub const INCOMPATIBLE_BLOCK_MODE: i32 = 5;
+    pub const INCOMPATIBLE_PADDING: i32 = 6;
+    pub const INCOMPATIBLE_DIGEST: i32 = 7;
+    pub const CALLER_NONCE_PROHIBITED: i32 = 8;
+    pub const INVALID_NONCE: i32 = 9;
+    pub const AEAD_BAD_TAG: i32 = 10;
+    pub const BAD_PADDING: i32 = 11;
+    pub const ILLEGAL_BLOCK_SIZE: i32 = 12;
+    pub const SIGNATURE_ERROR: i32 = 13;
+    pub const INVALID_KEY: i32 = 14;
+    pub const UNSUPPORTED: i32 = 15;
+}
+
+const MAX_OP_DATA: usize = 16 * 1024 * 1024;
+const MAX_OPERATIONS: usize = 4096;
 
 const VAULT_MAGIC: &[u8; 8] = b"ACOSK002";
 const VAULT_MAGIC_LEGACY: &[u8; 8] = b"ACOSK001";
@@ -343,14 +388,57 @@ struct RetiredRecord {
     owner_pkg: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpKind {
+    CipherEncrypt = 1,
+    CipherDecrypt = 2,
+    Mac = 3,
+    Sign = 4,
+}
+
+#[derive(Clone, Debug)]
+struct OperationState {
+    owner_uid: u32,
+    owner_pkg: String,
+    caller_pid: i32,
+    handle_id: i64,
+    generation: i32,
+    kind: OpKind,
+    transform: String,
+    iv: Vec<u8>,
+    tag_len: usize,
+    data: Vec<u8>,
+    aad: Vec<u8>,
+    started: bool,
+}
+
+#[derive(Clone, Debug)]
+struct KsRefusal {
+    code: i32,
+    detail: String,
+}
+
+type KsResult<T> = std::result::Result<T, KsRefusal>;
+
+impl KsRefusal {
+    fn new(code: i32, detail: &str) -> Self {
+        Self {
+            code,
+            detail: detail.to_string(),
+        }
+    }
+}
+
 struct KeystoreState {
     vault: Option<PathBuf>,
     pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
     handles: HashMap<i64, HandleRecord>,
     retired: HashMap<i64, RetiredRecord>,
     retired_order: VecDeque<i64>,
+    operations: HashMap<i64, OperationState>,
     nonce: Option<[u8; 32]>,
     mint_seq: u64,
+    op_seq: u64,
     loaded: bool,
 }
 
@@ -377,6 +465,12 @@ enum OwnerReply {
     DeletedAlias(bool),
     Aliases(Vec<String>),
     Contains(bool),
+    Operation {
+        op_id: i64,
+        status: i32,
+        detail: String,
+        data: Vec<u8>,
+    },
 }
 
 struct KeySpecRequest {
@@ -403,8 +497,10 @@ impl KeystoreOwnerService {
                 handles: HashMap::new(),
                 retired: HashMap::new(),
                 retired_order: VecDeque::new(),
+                operations: HashMap::new(),
                 nonce: None,
                 mint_seq: 0,
+                op_seq: 0,
                 loaded: false,
             },
         }
@@ -457,6 +553,47 @@ impl KeystoreOwnerService {
                 return id;
             }
         }
+    }
+
+    fn mint_op_id(&mut self) -> Result<i64> {
+        if self.state.operations.len() >= MAX_OPERATIONS {
+            return Err(ServiceError::android(
+                EX_ILLEGAL_STATE,
+                "too many active keystore operations",
+            ));
+        }
+        let nonce = match self.state.nonce {
+            Some(nonce) => nonce,
+            None => {
+                let nonce = Self::session_nonce();
+                self.state.nonce = Some(nonce);
+                nonce
+            }
+        };
+        loop {
+            self.state.op_seq = self.state.op_seq.wrapping_add(1);
+            let mut hash = Sha256::new();
+            hash.update(b"op");
+            hash.update(nonce);
+            hash.update(self.state.op_seq.to_le_bytes());
+            let digest = hash.finalize();
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&digest[..8]);
+            let mut id = u64::from_le_bytes(raw) & 0x7fff_ffff_ffff_ffff;
+            if id == 0 {
+                id = 1;
+            }
+            let id = id as i64;
+            if !self.state.operations.contains_key(&id) {
+                return Ok(id);
+            }
+        }
+    }
+
+    fn clear_handle_operations(&mut self, handle_id: i64) {
+        self.state
+            .operations
+            .retain(|_, op| op.handle_id != handle_id);
     }
 
     fn resolve_caller(&self, claimed: &str) -> Result<(u32, String, i32)> {
@@ -636,6 +773,7 @@ impl KeystoreOwnerService {
         };
         write_handle_file(&dir, &updated).map_err(|_| storage_unavailable_error())?;
         self.state.handles.insert(handle_id, updated);
+        self.clear_handle_operations(handle_id);
         Ok(OwnerReply::Rotated {
             generation: next_generation,
         })
@@ -659,6 +797,7 @@ impl KeystoreOwnerService {
         unlink_handle_file(&dir, handle_id).map_err(|_| storage_unavailable_error())?;
         let _ = rustix::fs::fsync(&dir);
         self.state.handles.remove(&handle_id);
+        self.clear_handle_operations(handle_id);
         self.retire(handle_id, record.owner_uid, record.owner_pkg);
         Ok(OwnerReply::Deleted)
     }
@@ -827,6 +966,7 @@ impl KeystoreOwnerService {
         }
         write_handle_file(dir, &record).map_err(|_| storage_unavailable_error())?;
         self.state.handles.insert(record.handle_id, record.clone());
+        self.clear_handle_operations(record.handle_id);
         Ok(record)
     }
 
@@ -894,6 +1034,10 @@ impl KeystoreOwnerService {
             self.state.handles.insert(fresh.handle_id, fresh);
         }
         let _ = rustix::fs::fsync(&dir);
+        // Any persisted key that was re-homed or reloaded keeps its current
+        // generation; operations can only reference live handles, so clear
+        // stale operation state after a vault reload.
+        self.state.operations.clear();
         self.state.loaded = true;
         Ok(())
     }
@@ -1108,6 +1252,7 @@ impl KeystoreOwnerService {
         unlink_handle_file(&dir, record.handle_id).map_err(|_| storage_unavailable_error())?;
         let _ = rustix::fs::fsync(&dir);
         self.state.handles.remove(&record.handle_id);
+        self.clear_handle_operations(record.handle_id);
         self.retire(record.handle_id, record.owner_uid, record.owner_pkg);
         Ok(OwnerReply::DeletedAlias(true))
     }
@@ -1140,6 +1285,237 @@ impl KeystoreOwnerService {
             .find_alias_handle(owner_uid, &owner_pkg, &alias)
             .is_some();
         Ok(OwnerReply::Contains(exists))
+    }
+
+    fn op_begin(&mut self, data: &mut Parcel) -> Result<OwnerReply> {
+        let claimed = Self::read_claimed_package(data)?;
+        let handle_id = data.read_int64().map_err(|_| invalid_request_error())?;
+        let generation = data.read_int32().map_err(|_| invalid_request_error())?;
+        let kind_raw = data.read_int32().map_err(|_| invalid_request_error())?;
+        let kind = match kind_raw {
+            1 => OpKind::CipherEncrypt,
+            2 => OpKind::CipherDecrypt,
+            3 => OpKind::Mac,
+            4 => OpKind::Sign,
+            _ => return Err(invalid_request_error()),
+        };
+        let transform = data
+            .read_string16()
+            .map_err(|_| invalid_request_error())?
+            .ok_or_else(invalid_request_error)?;
+        if transform.is_empty() || transform.len() > 128 {
+            return Err(invalid_request_error());
+        }
+        let iv = Self::read_byte_array_limit(data, 64)?;
+        let tag_len_raw = data.read_int32().map_err(|_| invalid_request_error())?;
+        if !(0..=128).contains(&tag_len_raw) {
+            return Err(invalid_request_error());
+        }
+        let tag_len = tag_len_raw as usize;
+        let (owner_uid, owner_pkg, caller_pid) = self.resolve_caller(&claimed)?;
+        self.ensure_loaded()?;
+        let record = self
+            .authorize(handle_id, generation, owner_uid, &owner_pkg)?
+            .clone();
+        let (effective_iv, effective_tag_len) =
+            match validate_operation_begin(&record, kind, &transform, &iv, tag_len) {
+                Ok(value) => value,
+                Err(refusal) => {
+                    return Ok(OwnerReply::Operation {
+                        op_id: 0,
+                        status: refusal.code,
+                        detail: refusal.detail,
+                        data: Vec::new(),
+                    })
+                }
+            };
+        let op_id = self.mint_op_id()?;
+        self.state.operations.insert(
+            op_id,
+            OperationState {
+                owner_uid,
+                owner_pkg,
+                caller_pid,
+                handle_id,
+                generation,
+                kind,
+                transform,
+                iv: effective_iv.clone(),
+                tag_len: effective_tag_len,
+                data: Vec::new(),
+                aad: Vec::new(),
+                started: false,
+            },
+        );
+        Ok(OwnerReply::Operation {
+            op_id,
+            status: op_status::OK,
+            detail: String::new(),
+            data: effective_iv,
+        })
+    }
+
+    fn op_update_aad(&mut self, data: &mut Parcel) -> Result<OwnerReply> {
+        let claimed = Self::read_claimed_package(data)?;
+        let op_id = data.read_int64().map_err(|_| invalid_request_error())?;
+        let aad = Self::read_byte_array_limit(data, MAX_OP_DATA)?;
+        let (owner_uid, owner_pkg, caller_pid) = self.resolve_caller(&claimed)?;
+        self.ensure_loaded()?;
+        let Some(op) = self.state.operations.get(&op_id) else {
+            return Err(stale_handle_error());
+        };
+        if op.owner_uid != owner_uid
+            || op.owner_pkg != owner_pkg
+            || op.caller_pid != caller_pid
+        {
+            return Err(foreign_handle_error());
+        }
+        let handle_id = op.handle_id;
+        let generation = op.generation;
+        if self
+            .authorize(handle_id, generation, owner_uid, &owner_pkg)
+            .is_err()
+        {
+            self.state.operations.remove(&op_id);
+            return Err(stale_handle_error());
+        }
+        let Some(op) = self.state.operations.get_mut(&op_id) else {
+            return Err(stale_handle_error());
+        };
+        let is_gcm_cipher = matches!(op.kind, OpKind::CipherEncrypt | OpKind::CipherDecrypt)
+            && parse_cipher_transform(&op.transform)
+                .map(|(alg, mode, _)| alg.eq_ignore_ascii_case("AES") && mode.eq_ignore_ascii_case("GCM"))
+                .unwrap_or(false);
+        if !is_gcm_cipher || op.started {
+            return Ok(OwnerReply::Operation {
+                op_id: 0,
+                status: op_status::UNSUPPORTED,
+                detail: "associated data is not supported for this operation".to_string(),
+                data: Vec::new(),
+            });
+        }
+        if op.aad.len().saturating_add(aad.len()) > MAX_OP_DATA {
+            return Err(invalid_request_error());
+        }
+        op.aad.extend_from_slice(&aad);
+        Ok(OwnerReply::Operation {
+            op_id: 0,
+            status: op_status::OK,
+            detail: String::new(),
+            data: Vec::new(),
+        })
+    }
+
+    fn op_update(&mut self, data: &mut Parcel) -> Result<OwnerReply> {
+        let claimed = Self::read_claimed_package(data)?;
+        let op_id = data.read_int64().map_err(|_| invalid_request_error())?;
+        let input = Self::read_byte_array_limit(data, MAX_OP_DATA)?;
+        let (owner_uid, owner_pkg, caller_pid) = self.resolve_caller(&claimed)?;
+        self.ensure_loaded()?;
+        let Some(op) = self.state.operations.get(&op_id) else {
+            return Err(stale_handle_error());
+        };
+        if op.owner_uid != owner_uid
+            || op.owner_pkg != owner_pkg
+            || op.caller_pid != caller_pid
+        {
+            return Err(foreign_handle_error());
+        }
+        let handle_id = op.handle_id;
+        let generation = op.generation;
+        if self
+            .authorize(handle_id, generation, owner_uid, &owner_pkg)
+            .is_err()
+        {
+            self.state.operations.remove(&op_id);
+            return Err(stale_handle_error());
+        }
+        let Some(op) = self.state.operations.get_mut(&op_id) else {
+            return Err(stale_handle_error());
+        };
+        if op.data.len().saturating_add(input.len()) > MAX_OP_DATA {
+            return Err(invalid_request_error());
+        }
+        op.data.extend_from_slice(&input);
+        op.started = true;
+        Ok(OwnerReply::Operation {
+            op_id: 0,
+            status: op_status::OK,
+            detail: String::new(),
+            data: Vec::new(),
+        })
+    }
+
+    fn op_finish(&mut self, data: &mut Parcel) -> Result<OwnerReply> {
+        let claimed = Self::read_claimed_package(data)?;
+        let op_id = data.read_int64().map_err(|_| invalid_request_error())?;
+        let final_input = Self::read_byte_array_limit(data, MAX_OP_DATA)?;
+        let (owner_uid, owner_pkg, caller_pid) = self.resolve_caller(&claimed)?;
+        self.ensure_loaded()?;
+        let Some(op) = self.state.operations.get(&op_id) else {
+            return Err(stale_handle_error());
+        };
+        if op.owner_uid != owner_uid
+            || op.owner_pkg != owner_pkg
+            || op.caller_pid != caller_pid
+        {
+            return Err(foreign_handle_error());
+        }
+        let Some(op) = self.state.operations.remove(&op_id) else {
+            return Err(stale_handle_error());
+        };
+        let record = self
+            .authorize(op.handle_id, op.generation, owner_uid, &owner_pkg)?
+            .clone();
+        if let Err(refusal) = check_validity(&record.meta, op.kind == OpKind::CipherDecrypt) {
+            return Ok(OwnerReply::Operation {
+                op_id: 0,
+                status: refusal.code,
+                detail: refusal.detail,
+                data: Vec::new(),
+            });
+        }
+        let mut input = op.data.clone();
+        if input.len().saturating_add(final_input.len()) > MAX_OP_DATA {
+            return Err(invalid_request_error());
+        }
+        input.extend_from_slice(&final_input);
+        let vault = self.state.vault.clone();
+        match execute_operation(&record, &op, &input, vault.as_deref()) {
+            Ok(output) => Ok(OwnerReply::Operation {
+                op_id: 0,
+                status: op_status::OK,
+                detail: String::new(),
+                data: output,
+            }),
+            Err(refusal) => Ok(OwnerReply::Operation {
+                op_id: 0,
+                status: refusal.code,
+                detail: refusal.detail,
+                data: Vec::new(),
+            }),
+        }
+    }
+
+    fn op_abort(&mut self, data: &mut Parcel) -> Result<OwnerReply> {
+        let claimed = Self::read_claimed_package(data)?;
+        let op_id = data.read_int64().map_err(|_| invalid_request_error())?;
+        let (owner_uid, owner_pkg, caller_pid) = self.resolve_caller(&claimed)?;
+        if let Some(op) = self.state.operations.get(&op_id) {
+            if op.owner_uid != owner_uid
+                || op.owner_pkg != owner_pkg
+                || op.caller_pid != caller_pid
+            {
+                return Err(foreign_handle_error());
+            }
+            self.state.operations.remove(&op_id);
+        }
+        Ok(OwnerReply::Operation {
+            op_id: 0,
+            status: op_status::OK,
+            detail: String::new(),
+            data: Vec::new(),
+        })
     }
 }
 
@@ -1181,6 +1557,11 @@ impl ServiceObject for KeystoreOwnerService {
             op::DELETE_ALIAS => self.op_delete_alias(data)?,
             op::LIST_ALIASES => self.op_list_aliases(data)?,
             op::CONTAINS_ALIAS => self.op_contains_alias(data)?,
+            op::BEGIN => self.op_begin(data)?,
+            op::UPDATE_AAD => self.op_update_aad(data)?,
+            op::UPDATE => self.op_update(data)?,
+            op::FINISH => self.op_finish(data)?,
+            op::ABORT => self.op_abort(data)?,
             _ => return Ok(false),
         };
         write_no_exception(reply);
@@ -1223,6 +1604,19 @@ impl ServiceObject for KeystoreOwnerService {
             OwnerReply::Contains(contains) => {
                 reply.write_int32(if contains { 1 } else { 0 });
             }
+            OwnerReply::Operation {
+                op_id,
+                status,
+                detail,
+                data,
+            } => {
+                reply.write_int64(op_id);
+                reply.write_int32(status);
+                reply.write_string16(&detail).map_err(ServiceError::Parcel)?;
+                reply
+                    .write_byte_array(Some(&data))
+                    .map_err(ServiceError::Parcel)?;
+            }
         }
         Ok(true)
     }
@@ -1242,6 +1636,9 @@ impl ServiceObject for KeystoreOwnerService {
         // process. Vault records stay for the Session lifetime so a `scope:
         // task` restart can preserve app data; `SessionData` removes the whole
         // vault on session destroy and `scope: app` reset.
+        self.state
+            .operations
+            .retain(|_, op| op.caller_pid != pid);
         for handle_id in dead {
             if let Some(record) = self.state.handles.remove(&handle_id) {
                 self.retire(handle_id, record.owner_uid, record.owner_pkg);
@@ -1254,6 +1651,1077 @@ impl ServiceObject for KeystoreOwnerService {
             self.state.loaded = false;
         }
         Vec::new()
+    }
+}
+
+fn parse_cipher_transform(transform: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = transform.split('/');
+    let alg = parts.next()?;
+    let mode = parts.next()?;
+    let padding = parts.next()?;
+    if parts.next().is_some() || alg.is_empty() || mode.is_empty() || padding.is_empty() {
+        return None;
+    }
+    Some((alg, mode, padding))
+}
+
+fn canonical_cipher_padding(padding: &str) -> Option<&'static str> {
+    if padding.eq_ignore_ascii_case("NoPadding") {
+        Some("NoPadding")
+    } else if padding.eq_ignore_ascii_case("PKCS5Padding")
+        || padding.eq_ignore_ascii_case("PKCS7Padding")
+    {
+        Some("PKCS7Padding")
+    } else if padding.eq_ignore_ascii_case("PKCS1Padding") {
+        Some("PKCS1Padding")
+    } else if padding.eq_ignore_ascii_case("OAEPPadding")
+        || (padding.len() >= 8 && padding[..8].eq_ignore_ascii_case("OAEPWith"))
+    {
+        Some("OAEPPadding")
+    } else {
+        None
+    }
+}
+
+fn oaep_digest_from_padding(padding: &str) -> Option<&'static str> {
+    let upper = padding.to_ascii_uppercase();
+    if upper.contains("SHA-256") || upper.contains("SHA256") {
+        Some("SHA-256")
+    } else if upper.contains("SHA-224") || upper.contains("SHA224") {
+        Some("SHA-224")
+    } else if upper.contains("SHA-384") || upper.contains("SHA384") {
+        Some("SHA-384")
+    } else if upper.contains("SHA-512") || upper.contains("SHA512") {
+        Some("SHA-512")
+    } else if upper.contains("SHA-1") || upper.contains("SHA1") || upper == "OAEPPADDING" {
+        Some("SHA-1")
+    } else {
+        None
+    }
+}
+
+fn implicit_hmac_digest(alg: &str) -> Option<&'static str> {
+    match alg {
+        "HmacSHA1" => Some("SHA-1"),
+        "HmacSHA256" => Some("SHA-256"),
+        "HmacSHA384" => Some("SHA-384"),
+        "HmacSHA512" => Some("SHA-512"),
+        _ => None,
+    }
+}
+
+fn check_validity(meta: &KeyMeta, consumption: bool) -> KsResult<()> {
+    let now = now_ms();
+    if meta.valid_start > 0 && now < meta.valid_start {
+        return Err(KsRefusal::new(
+            op_status::KEY_NOT_YET_VALID,
+            "key not yet valid",
+        ));
+    }
+    let end = if consumption {
+        meta.valid_end_consumption
+    } else {
+        meta.valid_end_origination
+    };
+    if end > 0 && now > end {
+        return Err(KsRefusal::new(op_status::KEY_EXPIRED, "key expired"));
+    }
+    Ok(())
+}
+
+fn require_purpose(meta: &KeyMeta, purpose: i32) -> KsResult<()> {
+    if meta.purposes & purpose == 0 {
+        return Err(KsRefusal::new(
+            op_status::INCOMPATIBLE_PURPOSE,
+            "key does not permit this operation purpose",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_sig_transform(transform: &str) -> Option<(String, String, Option<String>)> {
+    let upper = transform.to_ascii_uppercase();
+    let with = upper.find("WITH")?;
+    let digest_token = &upper[..with];
+    let digest = match digest_token {
+        "SHA1" | "SHA-1" => "SHA-1",
+        "SHA224" | "SHA-224" => "SHA-224",
+        "SHA256" | "SHA-256" => "SHA-256",
+        "SHA384" | "SHA-384" => "SHA-384",
+        "SHA512" | "SHA-512" => "SHA-512",
+        "MD5" => "MD5",
+        "NONE" => "NONE",
+        _ => return None,
+    };
+    let rest = &transform[with + 4..];
+    let (alg, padding) = match rest.split_once('/') {
+        Some((alg, pad)) => (alg, Some(pad.to_string())),
+        None => (rest, None),
+    };
+    let key_alg = if alg.eq_ignore_ascii_case("RSA") {
+        "RSA".to_string()
+    } else if alg.eq_ignore_ascii_case("ECDSA") {
+        "EC".to_string()
+    } else {
+        alg.to_ascii_uppercase()
+    };
+    Some((digest.to_string(), key_alg, padding))
+}
+
+fn validate_operation_begin(
+    record: &HandleRecord,
+    kind: OpKind,
+    transform: &str,
+    iv: &[u8],
+    tag_len: usize,
+) -> KsResult<(Vec<u8>, usize)> {
+    let meta = &record.meta;
+    match kind {
+        OpKind::Mac => {
+            if record.kind != ENTRY_SECRET || !meta.alg.starts_with("Hmac") {
+                return Err(KsRefusal::new(
+                    op_status::INCOMPATIBLE_ALGORITHM,
+                    "key algorithm cannot perform MAC",
+                ));
+            }
+            check_validity(meta, false)?;
+            require_purpose(meta, PURPOSE_SIGN)?;
+            if !meta.alg.eq_ignore_ascii_case(transform) {
+                return Err(KsRefusal::new(
+                    op_status::INCOMPATIBLE_ALGORITHM,
+                    "key algorithm cannot perform this MAC",
+                ));
+            }
+            let implied = implicit_hmac_digest(&meta.alg).ok_or_else(|| {
+                KsRefusal::new(
+                    op_status::INCOMPATIBLE_ALGORITHM,
+                    "unsupported MAC algorithm",
+                )
+            })?;
+            if !contains_ignore_case(&meta.digests, implied) {
+                return Err(KsRefusal::new(
+                    op_status::INCOMPATIBLE_DIGEST,
+                    "MAC digest is not permitted for this key",
+                ));
+            }
+            if !iv.is_empty() || tag_len != 0 {
+                return Err(KsRefusal::new(
+                    op_status::UNSUPPORTED,
+                    "MAC parameters are not supported",
+                ));
+            }
+            Ok((Vec::new(), 0))
+        }
+        OpKind::Sign => {
+            if record.kind != ENTRY_PRIVATE {
+                return Err(KsRefusal::new(
+                    op_status::INCOMPATIBLE_ALGORITHM,
+                    "key is not an asymmetric signing key",
+                ));
+            }
+            check_validity(meta, false)?;
+            require_purpose(meta, PURPOSE_SIGN)?;
+            let Some((digest, key_alg, padding)) = parse_sig_transform(transform) else {
+                return Err(KsRefusal::new(
+                    op_status::UNSUPPORTED,
+                    "unsupported signature transformation",
+                ));
+            };
+            if !key_alg.eq_ignore_ascii_case(&meta.alg) {
+                return Err(KsRefusal::new(
+                    op_status::INCOMPATIBLE_ALGORITHM,
+                    "key algorithm cannot perform this signature",
+                ));
+            }
+            if !contains_ignore_case(&meta.digests, &digest) {
+                return Err(KsRefusal::new(
+                    op_status::INCOMPATIBLE_DIGEST,
+                    "signature digest is not permitted for this key",
+                ));
+            }
+            if meta.alg == "RSA" {
+                let required_pad = match padding.as_deref() {
+                    None => "PKCS1",
+                    Some(pad) if pad.eq_ignore_ascii_case("PSS") => "PSS",
+                    Some(_) => {
+                        return Err(KsRefusal::new(
+                            op_status::INCOMPATIBLE_PADDING,
+                            "unsupported signature padding",
+                        ))
+                    }
+                };
+                if !contains_ignore_case(&meta.sig_paddings, required_pad) {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_PADDING,
+                        "signature padding is not permitted for this key",
+                    ));
+                }
+            } else if padding.is_some() {
+                return Err(KsRefusal::new(
+                    op_status::INCOMPATIBLE_PADDING,
+                    "signature padding is not permitted for this key",
+                ));
+            }
+            if !iv.is_empty() || tag_len != 0 {
+                return Err(KsRefusal::new(
+                    op_status::UNSUPPORTED,
+                    "signature parameters are not supported",
+                ));
+            }
+            Ok((Vec::new(), 0))
+        }
+        OpKind::CipherEncrypt | OpKind::CipherDecrypt => {
+            let encrypting = kind == OpKind::CipherEncrypt;
+            check_validity(meta, !encrypting)?;
+            require_purpose(
+                meta,
+                if encrypting {
+                    PURPOSE_ENCRYPT
+                } else {
+                    PURPOSE_DECRYPT
+                },
+            )?;
+            let Some((ref transform_alg, mode, padding_raw)) = parse_cipher_transform(transform)
+            else {
+                return Err(KsRefusal::new(
+                    op_status::UNSUPPORTED,
+                    "unsupported cipher transformation",
+                ));
+            };
+            if !transform_alg.eq_ignore_ascii_case(&meta.alg) {
+                return Err(KsRefusal::new(
+                    op_status::INCOMPATIBLE_ALGORITHM,
+                    "key algorithm cannot perform this cipher operation",
+                ));
+            }
+            if meta.alg == "AES" {
+                if record.kind != ENTRY_SECRET {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_ALGORITHM,
+                        "key is not an AES secret key",
+                    ));
+                }
+                if !contains_ignore_case(&meta.block_modes, mode) {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_BLOCK_MODE,
+                        "block mode is not permitted for this key",
+                    ));
+                }
+                let Some(padding) = canonical_cipher_padding(padding_raw) else {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_PADDING,
+                        "padding is not permitted for this key",
+                    ));
+                };
+                if !contains_ignore_case(&meta.enc_paddings, padding) {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_PADDING,
+                        "padding is not permitted for this key",
+                    ));
+                }
+                let upper_mode = mode.to_ascii_uppercase();
+                let (effective_iv, effective_tag) = match upper_mode.as_str() {
+                    "GCM" => {
+                        if padding != "NoPadding" {
+                            return Err(KsRefusal::new(
+                                op_status::INCOMPATIBLE_PADDING,
+                                "GCM requires NoPadding",
+                            ));
+                        }
+                        let tlen_bits = if tag_len == 0 { 128 } else { tag_len };
+                        if !matches!(tlen_bits, 96 | 104 | 112 | 120 | 128) {
+                            return Err(KsRefusal::new(
+                                op_status::INVALID_NONCE,
+                                "invalid GCM tag length",
+                            ));
+                        }
+                        let nonce = if encrypting {
+                            if !iv.is_empty() {
+                                if meta.randomized_encryption_required {
+                                    return Err(KsRefusal::new(
+                                        op_status::CALLER_NONCE_PROHIBITED,
+                                        "Caller-provided IV not permitted",
+                                    ));
+                                }
+                                if iv.len() != 12 {
+                                    return Err(KsRefusal::new(
+                                        op_status::INVALID_NONCE,
+                                        "Invalid IV",
+                                    ));
+                                }
+                                iv.to_vec()
+                            } else {
+                                random_bytes(12).map_err(|_| {
+                                    KsRefusal::new(
+                                        op_status::INVALID_KEY,
+                                        "random source unavailable",
+                                    )
+                                })?
+                            }
+                        } else {
+                            if iv.len() != 12 {
+                                return Err(KsRefusal::new(
+                                    op_status::INVALID_NONCE,
+                                    "Invalid IV",
+                                ));
+                            }
+                            iv.to_vec()
+                        };
+                        (nonce, tlen_bits / 8)
+                    }
+                    "CBC" | "CTR" => {
+                        if tag_len != 0 {
+                            return Err(KsRefusal::new(
+                                op_status::UNSUPPORTED,
+                                "cipher parameters are not supported",
+                            ));
+                        }
+                        if upper_mode == "CTR" && padding != "NoPadding" {
+                            return Err(KsRefusal::new(
+                                op_status::INCOMPATIBLE_PADDING,
+                                "CTR requires NoPadding",
+                            ));
+                        }
+                        let block_iv = if encrypting {
+                            if !iv.is_empty() {
+                                if meta.randomized_encryption_required {
+                                    return Err(KsRefusal::new(
+                                        op_status::CALLER_NONCE_PROHIBITED,
+                                        "Caller-provided IV not permitted",
+                                    ));
+                                }
+                                if iv.len() != 16 {
+                                    return Err(KsRefusal::new(
+                                        op_status::INVALID_NONCE,
+                                        "Invalid IV",
+                                    ));
+                                }
+                                iv.to_vec()
+                            } else {
+                                random_bytes(16).map_err(|_| {
+                                    KsRefusal::new(
+                                        op_status::INVALID_KEY,
+                                        "random source unavailable",
+                                    )
+                                })?
+                            }
+                        } else {
+                            if iv.len() != 16 {
+                                return Err(KsRefusal::new(
+                                    op_status::INVALID_NONCE,
+                                    "Invalid IV",
+                                ));
+                            }
+                            iv.to_vec()
+                        };
+                        (block_iv, 0)
+                    }
+                    "ECB" => {
+                        if !iv.is_empty() {
+                            return Err(KsRefusal::new(
+                                op_status::INVALID_NONCE,
+                                "Invalid IV",
+                            ));
+                        }
+                        if tag_len != 0 {
+                            return Err(KsRefusal::new(
+                                op_status::UNSUPPORTED,
+                                "cipher parameters are not supported",
+                            ));
+                        }
+                        (Vec::new(), 0)
+                    }
+                    _ => {
+                        return Err(KsRefusal::new(
+                            op_status::INCOMPATIBLE_BLOCK_MODE,
+                            "unsupported AES block mode",
+                        ))
+                    }
+                };
+                Ok((effective_iv, effective_tag))
+            } else if meta.alg == "RSA" {
+                if record.kind != ENTRY_PRIVATE {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_ALGORITHM,
+                        "key is not an RSA private key",
+                    ));
+                }
+                if !mode.eq_ignore_ascii_case("ECB") && !mode.eq_ignore_ascii_case("None") {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_BLOCK_MODE,
+                        "block mode is not permitted for this key",
+                    ));
+                }
+                if !meta.block_modes.is_empty()
+                    && !mode.eq_ignore_ascii_case("None")
+                    && !contains_ignore_case(&meta.block_modes, mode)
+                {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_BLOCK_MODE,
+                        "block mode is not permitted for this key",
+                    ));
+                }
+                let Some(padding) = canonical_cipher_padding(padding_raw) else {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_PADDING,
+                        "padding is not permitted for this key",
+                    ));
+                };
+                if !contains_ignore_case(&meta.enc_paddings, padding) {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_PADDING,
+                        "padding is not permitted for this key",
+                    ));
+                }
+                if padding == "OAEPPadding" {
+                    let digest = oaep_digest_from_padding(padding_raw).ok_or_else(|| {
+                        KsRefusal::new(
+                            op_status::INCOMPATIBLE_DIGEST,
+                            "unsupported OAEP digest",
+                        )
+                    })?;
+                    if !contains_ignore_case(&meta.digests, digest) {
+                        return Err(KsRefusal::new(
+                            op_status::INCOMPATIBLE_DIGEST,
+                            "OAEP digest is not permitted for this key",
+                        ));
+                    }
+                }
+                if encrypting
+                    && meta.randomized_encryption_required
+                    && padding == "NoPadding"
+                {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_PADDING,
+                        "NoPadding is not permitted for randomized encryption",
+                    ));
+                }
+                if !iv.is_empty() || tag_len != 0 {
+                    return Err(KsRefusal::new(
+                        op_status::UNSUPPORTED,
+                        "cipher parameters are not supported",
+                    ));
+                }
+                Ok((Vec::new(), 0))
+            } else {
+                Err(KsRefusal::new(
+                    op_status::UNSUPPORTED,
+                    "unsupported cipher algorithm",
+                ))
+            }
+        }
+    }
+}
+
+fn aes_gcm_seal(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    data: &[u8],
+    tag_len: usize,
+) -> KsResult<Vec<u8>> {
+    macro_rules! seal {
+        ($aes:ty, $tag:ty) => {{
+            let cipher =
+                <aes_gcm::AesGcm<$aes, U12, $tag> as GcmKeyInit>::new_from_slice(key)
+                    .map_err(|_| {
+                        KsRefusal::new(op_status::INVALID_KEY, "invalid AES key length")
+                    })?;
+            let nonce =
+                aes_gcm::Nonce::<U12>::clone_from_slice(nonce);
+            let mut buf = data.to_vec();
+            let tag = cipher
+                .encrypt_in_place_detached(&nonce, aad, &mut buf)
+                .map_err(|_| KsRefusal::new(op_status::INVALID_KEY, "AEAD error"))?;
+            buf.extend_from_slice(&tag);
+            Ok(buf)
+        }};
+    }
+    macro_rules! by_tag {
+        ($aes:ty) => {
+            match tag_len {
+                12 => seal!($aes, U12),
+                13 => seal!($aes, U13),
+                14 => seal!($aes, U14),
+                15 => seal!($aes, U15),
+                16 => seal!($aes, U16),
+                _ => Err(KsRefusal::new(
+                    op_status::INVALID_NONCE,
+                    "invalid GCM tag length",
+                )),
+            }
+        };
+    }
+    match key.len() {
+        16 => by_tag!(Aes128),
+        24 => by_tag!(Aes192),
+        32 => by_tag!(Aes256),
+        _ => Err(KsRefusal::new(
+            op_status::INVALID_KEY,
+            "invalid AES key length",
+        )),
+    }
+}
+
+fn aes_gcm_open(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    data: &[u8],
+    tag_len: usize,
+) -> KsResult<Vec<u8>> {
+    if data.len() < tag_len {
+        return Err(KsRefusal::new(
+            op_status::AEAD_BAD_TAG,
+            "AEAD tag is missing",
+        ));
+    }
+    let split = data.len() - tag_len;
+    let (ciphertext, tag_bytes) = data.split_at(split);
+    macro_rules! open {
+        ($aes:ty, $tag:ty) => {{
+            let cipher =
+                <aes_gcm::AesGcm<$aes, U12, $tag> as GcmKeyInit>::new_from_slice(key)
+                    .map_err(|_| {
+                        KsRefusal::new(op_status::INVALID_KEY, "invalid AES key length")
+                    })?;
+            let nonce = aes_gcm::Nonce::<U12>::clone_from_slice(nonce);
+            let tag = aes_gcm::Tag::<$tag>::clone_from_slice(tag_bytes);
+            let mut buf = ciphertext.to_vec();
+            cipher
+                .decrypt_in_place_detached(&nonce, aad, &mut buf, &tag)
+                .map_err(|_| {
+                    KsRefusal::new(op_status::AEAD_BAD_TAG, "AEAD authentication failed")
+                })?;
+            Ok(buf)
+        }};
+    }
+    macro_rules! by_tag {
+        ($aes:ty) => {
+            match tag_len {
+                12 => open!($aes, U12),
+                13 => open!($aes, U13),
+                14 => open!($aes, U14),
+                15 => open!($aes, U15),
+                16 => open!($aes, U16),
+                _ => Err(KsRefusal::new(
+                    op_status::INVALID_NONCE,
+                    "invalid GCM tag length",
+                )),
+            }
+        };
+    }
+    match key.len() {
+        16 => by_tag!(Aes128),
+        24 => by_tag!(Aes192),
+        32 => by_tag!(Aes256),
+        _ => Err(KsRefusal::new(
+            op_status::INVALID_KEY,
+            "invalid AES key length",
+        )),
+    }
+}
+
+fn aes_cbc_or_ecb(
+    key: &[u8],
+    iv: &[u8],
+    padding: &str,
+    data: &[u8],
+    encrypt: bool,
+    ecb: bool,
+) -> KsResult<Vec<u8>> {
+    if !encrypt && data.is_empty() {
+        return Err(KsRefusal::new(
+            op_status::ILLEGAL_BLOCK_SIZE,
+            "input must not be empty",
+        ));
+    }
+    if padding == "NoPadding" && data.len() % 16 != 0 {
+        return Err(KsRefusal::new(
+            op_status::ILLEGAL_BLOCK_SIZE,
+            "input length is not a multiple of the block size",
+        ));
+    }
+    if ecb {
+        let padded = if encrypt && padding == "PKCS7Padding" {
+            let pad = 16 - (data.len() % 16);
+            let mut out = data.to_vec();
+            out.extend(std::iter::repeat(pad as u8).take(pad));
+            out
+        } else {
+            data.to_vec()
+        };
+        let mut out = padded;
+        macro_rules! ecb_enc {
+            ($aes:ty) => {{
+                let cipher = <$aes as AesKeyInit>::new_from_slice(key)
+                    .map_err(|_| KsRefusal::new(op_status::INVALID_KEY, "invalid AES key"))?;
+                for chunk in out.chunks_exact_mut(16) {
+                    let block = GenericArray::from_mut_slice(chunk);
+                    cipher.encrypt_block(block);
+                }
+            }};
+        }
+        macro_rules! ecb_dec {
+            ($aes:ty) => {{
+                let cipher = <$aes as AesKeyInit>::new_from_slice(key)
+                    .map_err(|_| KsRefusal::new(op_status::INVALID_KEY, "invalid AES key"))?;
+                for chunk in out.chunks_exact_mut(16) {
+                    let block = GenericArray::from_mut_slice(chunk);
+                    cipher.decrypt_block(block);
+                }
+            }};
+        }
+        if encrypt {
+            match key.len() {
+                16 => ecb_enc!(Aes128),
+                24 => ecb_enc!(Aes192),
+                32 => ecb_enc!(Aes256),
+                _ => {
+                    return Err(KsRefusal::new(
+                        op_status::INVALID_KEY,
+                        "invalid AES key length",
+                    ))
+                }
+            }
+        } else {
+            match key.len() {
+                16 => ecb_dec!(Aes128),
+                24 => ecb_dec!(Aes192),
+                32 => ecb_dec!(Aes256),
+                _ => {
+                    return Err(KsRefusal::new(
+                        op_status::INVALID_KEY,
+                        "invalid AES key length",
+                    ))
+                }
+            }
+        }
+        if encrypt {
+            return Ok(out);
+        }
+        if padding == "PKCS7Padding" {
+            return unpad_pkcs7(out);
+        }
+        return Ok(out);
+    }
+    macro_rules! cbc_enc {
+        ($aes:ty, $pad:ty) => {{
+            let enc = cbc::Encryptor::<$aes>::new_from_slices(key, iv).map_err(|_| {
+                KsRefusal::new(op_status::INVALID_NONCE, "Invalid IV or key length")
+            })?;
+            Ok(enc.encrypt_padded_vec_mut::<$pad>(data))
+        }};
+    }
+    macro_rules! cbc_dec {
+        ($aes:ty, $pad:ty) => {{
+            let dec = cbc::Decryptor::<$aes>::new_from_slices(key, iv).map_err(|_| {
+                KsRefusal::new(op_status::INVALID_NONCE, "Invalid IV or key length")
+            })?;
+            dec.decrypt_padded_vec_mut::<$pad>(data).map_err(|_| {
+                KsRefusal::new(op_status::BAD_PADDING, "bad padding")
+            })
+        }};
+    }
+    if encrypt {
+        match (key.len(), padding) {
+            (16, "PKCS7Padding") => cbc_enc!(Aes128, Pkcs7),
+            (24, "PKCS7Padding") => cbc_enc!(Aes192, Pkcs7),
+            (32, "PKCS7Padding") => cbc_enc!(Aes256, Pkcs7),
+            (16, "NoPadding") => cbc_enc!(Aes128, NoPadding),
+            (24, "NoPadding") => cbc_enc!(Aes192, NoPadding),
+            (32, "NoPadding") => cbc_enc!(Aes256, NoPadding),
+            _ => Err(KsRefusal::new(
+                op_status::INVALID_KEY,
+                "invalid AES key length",
+            )),
+        }
+    } else {
+        match (key.len(), padding) {
+            (16, "PKCS7Padding") => cbc_dec!(Aes128, Pkcs7),
+            (24, "PKCS7Padding") => cbc_dec!(Aes192, Pkcs7),
+            (32, "PKCS7Padding") => cbc_dec!(Aes256, Pkcs7),
+            (16, "NoPadding") => cbc_dec!(Aes128, NoPadding),
+            (24, "NoPadding") => cbc_dec!(Aes192, NoPadding),
+            (32, "NoPadding") => cbc_dec!(Aes256, NoPadding),
+            _ => Err(KsRefusal::new(
+                op_status::INVALID_KEY,
+                "invalid AES key length",
+            )),
+        }
+    }
+}
+
+fn unpad_pkcs7(mut data: Vec<u8>) -> KsResult<Vec<u8>> {
+    let Some(&pad) = data.last() else {
+        return Err(KsRefusal::new(
+            op_status::ILLEGAL_BLOCK_SIZE,
+            "input must not be empty",
+        ));
+    };
+    let pad = usize::from(pad);
+    if pad == 0 || pad > 16 || pad > data.len() {
+        return Err(KsRefusal::new(op_status::BAD_PADDING, "bad padding"));
+    }
+    let start = data.len() - pad;
+    if data[start..].iter().any(|&byte| usize::from(byte) != pad) {
+        return Err(KsRefusal::new(op_status::BAD_PADDING, "bad padding"));
+    }
+    data.truncate(start);
+    Ok(data)
+}
+
+fn aes_ctr(key: &[u8], iv: &[u8], data: &[u8]) -> KsResult<Vec<u8>> {
+    let mut out = data.to_vec();
+    macro_rules! ctr {
+        ($aes:ty) => {{
+            let mut cipher = ctr::Ctr128BE::<$aes>::new_from_slices(key, iv).map_err(|_| {
+                KsRefusal::new(op_status::INVALID_NONCE, "Invalid IV or key length")
+            })?;
+            cipher.apply_keystream(&mut out);
+        }};
+    }
+    match key.len() {
+        16 => ctr!(Aes128),
+        24 => ctr!(Aes192),
+        32 => ctr!(Aes256),
+        _ => {
+            return Err(KsRefusal::new(
+                op_status::INVALID_KEY,
+                "invalid AES key length",
+            ))
+        }
+    }
+    Ok(out)
+}
+
+fn hmac_tag(key: &[u8], alg: &str, data: &[u8]) -> KsResult<Vec<u8>> {
+    macro_rules! hmac_with {
+        ($hash:ty) => {{
+            let mut mac = <Hmac<$hash> as Mac>::new_from_slice(key).map_err(|_| {
+                KsRefusal::new(op_status::INVALID_KEY, "invalid HMAC key")
+            })?;
+            mac.update(data);
+            Ok(mac.finalize().into_bytes().to_vec())
+        }};
+    }
+    match alg {
+        "HmacSHA1" => hmac_with!(Sha1),
+        "HmacSHA256" => hmac_with!(Sha256),
+        "HmacSHA384" => hmac_with!(Sha384),
+        "HmacSHA512" => hmac_with!(Sha512),
+        _ => Err(KsRefusal::new(
+            op_status::UNSUPPORTED,
+            "unsupported MAC algorithm",
+        )),
+    }
+}
+
+fn openssl_pipe(args: &[&str], stdin: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    let mut command = Command::new("openssl");
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    if let Some(mut pipe) = child.stdin.take() {
+        if pipe.write_all(stdin).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() || output.stdout.len() > max_out {
+        return None;
+    }
+    Some(output.stdout)
+}
+
+fn write_operation_key_temp(vault: Option<&Path>, material: &[u8]) -> KsResult<PathBuf> {
+    let vault = vault.ok_or_else(|| {
+        KsRefusal::new(op_status::INVALID_KEY, "keystore vault is unavailable")
+    })?;
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let path = vault.join(format!(".op-key-{}-{}.tmp", std::process::id(), seq));
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(flags)
+        .open(&path)
+        .map_err(|_| KsRefusal::new(op_status::INVALID_KEY, "cannot stage operation key"))?;
+    if file.write_all(material).is_err() {
+        let _ = std::fs::remove_file(&path);
+        return Err(KsRefusal::new(
+            op_status::INVALID_KEY,
+            "cannot stage operation key",
+        ));
+    }
+    Ok(path)
+}
+
+fn remove_operation_key_temp(path: &Path) {
+    if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
+        let zeros = [0u8; 8192];
+        let mut remaining = file.metadata().map(|meta| meta.len()).unwrap_or(0) as usize;
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len());
+            if file.write_all(&zeros[..chunk]).is_err() {
+                break;
+            }
+            remaining -= chunk;
+        }
+        let _ = file.sync_all();
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn openssl_digest_name(digest: &str) -> Option<&'static str> {
+    match digest {
+        "SHA-1" => Some("sha1"),
+        "SHA-224" => Some("sha224"),
+        "SHA-256" => Some("sha256"),
+        "SHA-384" => Some("sha384"),
+        "SHA-512" => Some("sha512"),
+        _ => None,
+    }
+}
+
+fn execute_cipher(
+    record: &HandleRecord,
+    op: &OperationState,
+    data: &[u8],
+    vault: Option<&Path>,
+) -> KsResult<Vec<u8>> {
+    let Some((transform_alg, mode, padding_raw)) = parse_cipher_transform(&op.transform) else {
+        return Err(KsRefusal::new(
+            op_status::UNSUPPORTED,
+            "unsupported cipher transformation",
+        ));
+    };
+    let encrypting = op.kind == OpKind::CipherEncrypt;
+    if transform_alg.eq_ignore_ascii_case("AES") {
+        let Some(padding) = canonical_cipher_padding(padding_raw) else {
+            return Err(KsRefusal::new(
+                op_status::INCOMPATIBLE_PADDING,
+                "unsupported padding",
+            ));
+        };
+        match mode.to_ascii_uppercase().as_str() {
+            "GCM" => {
+                if encrypting {
+                    aes_gcm_seal(&record.secret, &op.iv, &op.aad, data, op.tag_len)
+                } else {
+                    aes_gcm_open(&record.secret, &op.iv, &op.aad, data, op.tag_len)
+                }
+            }
+            "CBC" => aes_cbc_or_ecb(&record.secret, &op.iv, padding, data, encrypting, false),
+            "ECB" => aes_cbc_or_ecb(&record.secret, &op.iv, padding, data, encrypting, true),
+            "CTR" => aes_ctr(&record.secret, &op.iv, data),
+            _ => Err(KsRefusal::new(
+                op_status::INCOMPATIBLE_BLOCK_MODE,
+                "unsupported AES block mode",
+            )),
+        }
+    } else if transform_alg.eq_ignore_ascii_case("RSA") {
+        let Some(padding) = canonical_cipher_padding(padding_raw) else {
+            return Err(KsRefusal::new(
+                op_status::INCOMPATIBLE_PADDING,
+                "unsupported RSA padding",
+            ));
+        };
+        let modulus_len = (record.meta.key_size / 8).max(0) as usize;
+        if encrypting {
+            if padding == "NoPadding" && data.len() != modulus_len {
+                return Err(KsRefusal::new(
+                    op_status::ILLEGAL_BLOCK_SIZE,
+                    "RSA input length must match the modulus size",
+                ));
+            }
+            if data.is_empty() {
+                return Err(KsRefusal::new(
+                    op_status::ILLEGAL_BLOCK_SIZE,
+                    "input must not be empty",
+                ));
+            }
+        }
+        let key_path = write_operation_key_temp(vault, &record.secret)?;
+        let mut options: Vec<String> = vec![
+            "pkeyutl".to_string(),
+            if encrypting { "-encrypt" } else { "-decrypt" }.to_string(),
+            "-keyform".to_string(),
+            "DER".to_string(),
+            "-inkey".to_string(),
+            key_path.to_string_lossy().into_owned(),
+        ];
+        if padding == "PKCS1Padding" {
+            // OpenSSL 3 enables implicit rejection for PKCS#1 v1.5 decrypt, so
+            // bad padding returns pseudorandom bytes with success. Decrypt raw
+            // and unpad ourselves to report BAD_PADDING deterministically.
+            options.extend([
+                "-pkeyopt".to_string(),
+                if encrypting {
+                    "rsa_padding_mode:pkcs1".to_string()
+                } else {
+                    "rsa_padding_mode:none".to_string()
+                },
+            ]);
+        } else if padding == "OAEPPadding" {
+            let digest = oaep_digest_from_padding(padding_raw).unwrap_or("SHA-1");
+            let md = openssl_digest_name(digest).unwrap_or("sha1");
+            options.extend([
+                "-pkeyopt".to_string(),
+                "rsa_padding_mode:oaep".to_string(),
+                "-pkeyopt".to_string(),
+                format!("rsa_oaep_md:{md}"),
+                "-pkeyopt".to_string(),
+                format!("rsa_mgf1_md:{md}"),
+            ]);
+        } else {
+            options.extend(["-pkeyopt".to_string(), "rsa_padding_mode:none".to_string()]);
+        }
+        let args: Vec<&str> = options.iter().map(String::as_str).collect();
+        let max_out = modulus_len.max(4096) + 64;
+        let result = openssl_pipe(&args, data, max_out);
+        remove_operation_key_temp(&key_path);
+        match result {
+            Some(output) if encrypting => {
+                if output.is_empty() {
+                    Err(KsRefusal::new(
+                        op_status::ILLEGAL_BLOCK_SIZE,
+                        "RSA encryption failed",
+                    ))
+                } else {
+                    Ok(output)
+                }
+            }
+            Some(output) if padding == "PKCS1Padding" => {
+                if output.len() != modulus_len {
+                    return Err(KsRefusal::new(
+                        op_status::BAD_PADDING,
+                        "RSA decryption failed",
+                    ));
+                }
+                rsa_pkcs1_unpad(&output).ok_or_else(|| {
+                    KsRefusal::new(op_status::BAD_PADDING, "RSA decryption failed")
+                })
+            }
+            Some(output) => Ok(output),
+            None => {
+                if encrypting {
+                    Err(KsRefusal::new(
+                        op_status::ILLEGAL_BLOCK_SIZE,
+                        "RSA encryption failed",
+                    ))
+                } else {
+                    Err(KsRefusal::new(
+                        op_status::BAD_PADDING,
+                        "RSA decryption failed",
+                    ))
+                }
+            }
+        }
+    } else {
+        Err(KsRefusal::new(
+            op_status::UNSUPPORTED,
+            "unsupported cipher algorithm",
+        ))
+    }
+}
+
+fn rsa_pkcs1_unpad(block: &[u8]) -> Option<Vec<u8>> {
+    if block.len() < 11 || block[0] != 0x00 || block[1] != 0x02 {
+        return None;
+    }
+    let sep = block[2..].iter().position(|&byte| byte == 0)? + 2;
+    if sep < 10 {
+        return None;
+    }
+    Some(block[sep + 1..].to_vec())
+}
+
+fn execute_sign(
+    record: &HandleRecord,
+    op: &OperationState,
+    data: &[u8],
+    vault: Option<&Path>,
+) -> KsResult<Vec<u8>> {
+    let Some((digest, key_alg, padding)) = parse_sig_transform(&op.transform) else {
+        return Err(KsRefusal::new(
+            op_status::UNSUPPORTED,
+            "unsupported signature transformation",
+        ));
+    };
+    if !key_alg.eq_ignore_ascii_case(&record.meta.alg) {
+        return Err(KsRefusal::new(
+            op_status::INCOMPATIBLE_ALGORITHM,
+            "key algorithm cannot perform this signature",
+        ));
+    }
+    let key_path = write_operation_key_temp(vault, &record.secret)?;
+    let result = if digest == "NONE" {
+        let options = vec![
+            "pkeyutl".to_string(),
+            "-sign".to_string(),
+            "-keyform".to_string(),
+            "DER".to_string(),
+            "-inkey".to_string(),
+            key_path.to_string_lossy().into_owned(),
+        ];
+        let args: Vec<&str> = options.iter().map(String::as_str).collect();
+        openssl_pipe(&args, data, MAX_KEY_BYTES)
+    } else {
+        let Some(md) = openssl_digest_name(&digest) else {
+            remove_operation_key_temp(&key_path);
+            return Err(KsRefusal::new(
+                op_status::INCOMPATIBLE_DIGEST,
+                "unsupported signature digest",
+            ));
+        };
+        let mut options = vec![
+            "dgst".to_string(),
+            format!("-{md}"),
+            "-sign".to_string(),
+            key_path.to_string_lossy().into_owned(),
+            "-keyform".to_string(),
+            "DER".to_string(),
+        ];
+        if key_alg == "RSA" && padding.as_deref().map(|p| p.eq_ignore_ascii_case("PSS")).unwrap_or(false) {
+            options.extend([
+                "-sigopt".to_string(),
+                "rsa_padding_mode:pss".to_string(),
+                "-sigopt".to_string(),
+                "rsa_pss_saltlen:digest".to_string(),
+            ]);
+        }
+        let args: Vec<&str> = options.iter().map(String::as_str).collect();
+        openssl_pipe(&args, data, MAX_KEY_BYTES)
+    };
+    remove_operation_key_temp(&key_path);
+    match result {
+        Some(output) if !output.is_empty() => Ok(output),
+        _ => Err(KsRefusal::new(
+            op_status::SIGNATURE_ERROR,
+            "signature operation failed",
+        )),
+    }
+}
+
+fn execute_operation(
+    record: &HandleRecord,
+    op: &OperationState,
+    input: &[u8],
+    vault: Option<&Path>,
+) -> KsResult<Vec<u8>> {
+    match op.kind {
+        OpKind::CipherEncrypt | OpKind::CipherDecrypt => {
+            execute_cipher(record, op, input, vault)
+        }
+        OpKind::Mac => hmac_tag(&record.secret, &record.meta.alg, input),
+        OpKind::Sign => execute_sign(record, op, input, vault),
     }
 }
 
