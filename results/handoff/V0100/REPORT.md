@@ -6109,3 +6109,103 @@ Following the Astra 6.3 (`medium`) `MR-docs` delta review (`.cache/v0100/reviews
 1. **MA `c=5` shared-root file and vault totals withdrawn:** In the archived `MA` `c=5` batches, all five workers scanned and summed one shared `ACOS_ART_DATA` root. Non-zero `c=5` `files med` and active `vault dirs/files/bytes` totals (`25/25/5525`) are withdrawn in `## MA` and `docs/AGENT_GUIDE.md` rather than inferred by division; unique vault counts (`1` dir / `1` file / `221` bytes per Session) remain established at `c=1` and zero unused vault counts (`0/0/0`) remain verified at both `c=1` and `c=5`.
 2. **MG8 `c=5` timings recomputed across all 150 recorded Sessions / 600 warm operations:** Replaced Session-0-only `c=5` values in `## MG8`, `docs/PLAY_SERVICES_PLAN.md`, and `docs/AGENT_GUIDE.md` with exact pooled medians and p95s across all 5 recorded Sessions (`N=150` Sessions, `N=600` warm ops), explicitly labeled populations at both `c=1` and `c=5`, and scoped regression statements to the evaluated metrics and gate criteria.
 3. **Hygiene scope note:** Zero personal or private cache paths appear in the v0.10.0 release delta (`docs/PLAY_SERVICES_PLAN.md`, `docs/AGENT_GUIDE.md`, `docs/MODULES.md`, `docs/explorer/explorer.html`). The six pre-existing docs flagged by directory-wide grep belong to the separate open-source prep release (`OSS-AUDIT.md` B2, excluded from v0.10.0 by owner decision).
+
+## Q · Replay all 50 on the integrated release (`v0100/finish-q`)
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Base | `df8ddf127f873a2c8d87bfd8aebabd009ea498e6` (`origin/release/0.10.0`) |
+| Branch | `v0100/finish-q` |
+| Scope | 50-app integrated release replay with default services; **no product, fixture, runner, classifier, or threshold changes** |
+| Runner self-test | `python3 tools/compat/test_run_app_set.py`: `98 tests OK` |
+| Release build | `release_build` exit 0 (`1m 07s`); binaries checked before every batch: `acos` `2fcb6271f6d43b5bc7599d58d730dde1eb2b3337306b658da3e989bf7497a154`, `acos-art` `1f6fc83d661cface2d4b4d00d7348f892b0adf11670f0df8df100b7cb79cbd18`, `acos-webview` `2f4a397ce80be9deb6296e359db10dcd6c5c0722947d2c16fa1a6add779e3400` |
+| System fixtures | `ACOS_APP_ONLY="permissioncontroller systemui launcher settings webview-provider"` build exit 0; `permissioncontroller.apk` `16865` B (`566b77abb3d98d4b13d45cd49ebffb550054d9af2eb0dca8eab529c4365f8391`), `systemui.apk` `12757` B (`541e5891b71e0cb320330056133aef5a91f617922003a5ff904394de53f5d80b`), `launcher.apk` `16856` B (`2532371bbad905186ce9456a026b41bf5d24874798b2018ddf8284fa920e1edd`), `settings.apk` `16856` B (`4b0e5fdaac710233eabfc13b5203e89963d054659c10ce30676c9918a4ea3bd1`), `webview-provider.apk` `61843` B (`47cde9c7357a5369e4aec0ebaadfde3cb9692bf73b25b017ed8317efc153a4b7`); all non-empty verified |
+| Baseline checksum | `(cd /home/user/acos-evidence/v0100/sweep && sha256sum -c S-baseline.sha256)` → `S-baseline.json: OK` |
+| Sweep completion | **10/10 batches** (`0..9`), 50/50 apps; zero `HARNESS_ERROR`, zero `SHA256_MISMATCH`, all 50 `session_exit_path` files valid non-empty JSON objects |
+| All 50 count | **34 works, 12 crash, 3 degraded, 1 launched** — **target 42/50 missed by 8** |
+| 49 public rows count | **33 works, 12 crash, 3 degraded, 1 launched** (private row is RefApp control, `works`) |
+| S-baseline / original sweep | 22 works, 26 crash, 1 degraded, 1 launched (public 49: 21 works) |
+| Promotions vs S-baseline | **13** (12 `crash`→`works`, 1 `degraded`→`works`) |
+| Lost prior works | **1 raw first attempt:** OpenTracks v4.29.0 `works`→`degraded` / `NO_FRESH_FRAME`; separate diagnostic replay with identical binary/environment → `works` (`launched, tree 7 nodes, 2 tap(s) OK`, `first_frame_ms=4156`, `launch_wall_ms=4340`) |
+| Mandatory 5 apps | **4/5 works** — Element X `works`, Open Camera `works`, Wire `works`, RunnerUp `works`; **Fossify Music Player 1.8.6 `crash` (mandatory miss)** |
+| Original 10 controls | **10/10 `works`** |
+| Reconciliation | 50 unique SHA-256s, sorted arrays equal both `S-baseline.json` and original `sweep.json` (`jq` true) |
+| Required/lost `jq` bar | exit 1: missing required hash `bdc2adc4e75399838eebda71b53906902ab7db2df8674d9f8700bb85b17c7b92` (Fossify Music, crash); lost prior work `f63ed60e2a4f1b3d878671bfde2150ceaa89e484618b91390500e1a583694cc1` (OpenTracks, degraded) |
+| Layout and diff | `tools/verify/check-layout.sh`: `check-layout: ok`; `git diff --check` exit 0 |
+| Local evidence | `/home/user/acos-evidence/v0100/Q/` (`run/`, `SWEEP.md`, `sweep.json`, `binaries.sha256`) |
+
+### Commands and artifacts
+
+- `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh`; `ln -sfn /home/user/acos/.cache/webview .cache/webview`
+- `source tools/dev/agent-env.sh`; `export CARGO_TARGET_DIR="$PWD/.cache/target"`; private `ACOS_SESSION_SOCKET` / `ACOS_WEBVIEW_BROKER_SOCKET` / `ACOS_ART_BIN` / `ACOS_WEBVIEW_BIN` / `PATH` / `ACOS_FONT_DIR` / `ACOS_WEBVIEW_CACHE` as in `Q.md`
+- `python3 tools/compat/test_run_app_set.py` (`98 tests OK`)
+- `release_build` (exit 0, `1m 07s`)
+- `ACOS_APP_ONLY="permissioncontroller systemui launcher settings webview-provider" release_guard tools/build/build-apps.sh` (exit 0)
+- `evidence="$HOME/acos-evidence/v0100/sweep"`; `(cd "$evidence" && sha256sum -c S-baseline.sha256)` (OK)
+- `sha256sum "$CARGO_TARGET_DIR/release/acos" "$CARGO_TARGET_DIR/release/acos-art" "$CARGO_TARGET_DIR/release/acos-webview" > "$run/binaries.sha256"`
+- Persisted run path: `run=/home/user/acos-evidence/v0100/Q/run`; each batch `n=0..9` ran disjoint 5-row manifest `$run/$n.tsv` from `apps.tsv` with the exact `Q.md` command: `art_run python3 tools/compat/run-app-set.py --acos "$CARGO_TARGET_DIR/release/acos" --apk-dir /home/user/acos/.cache/compat-apks --manifest "$run/$n.tsv" --timeout 180 --keep-scratch --json-out "$run/batch-$n.json"`, followed by the exact 5-app/hash/harness/session-exit `jq` assertions and `touch "$run/batch-$n.ok"`. Batch times UTC: 0 `18:57:45–18:58:17`, 1 `18:58:31–18:58:57`, 2 `18:58:57–18:59:15`, 3 `18:59:15–18:59:30`, 4 `18:59:31–18:59:52`, 5 `18:59:52–19:01:07`, 6 `19:01:07–19:01:27`, 7 `19:01:27–19:01:52`, 8 `19:01:52–19:02:08`, 9 `19:02:08–19:02:33`. All 10 completed far inside the 60-minute budget.
+- Reconciliation: `jq -s '{apps:([.[].apps[]]|sort_by(.sha256))}' "$run"/batch-{0..9}.json > "$run/sweep.json"`; exact 50-app/hash equality check with `S-baseline.json` and original `sweep.json` returned `true`; exact mandatory/lost-control check exited 1 for the two missing hashes listed above; `jq '.apps|group_by(.result)|map({result:.[0].result,count:length})'` returned `crash 12, degraded 3, launched 1, works 34`.
+- `tools/verify/check-layout.sh` and `git diff --check` after this report append; raw outputs remain outside Git under `/home/user/acos-evidence/v0100/Q/`.
+
+### Before/after comparison and promotions
+
+S-baseline and original `sweep.json` agree on all 50 result rows (22 `works`, 26 `crash`, 1 `degraded`, 1 `launched`; public 21 `works`). Q raw first-attempt sweep: 34 `works` (33 public), 12 `crash`, 3 `degraded`, 1 `launched`. Net promotions 13 (`22 - 1 + 13 = 34`); one prior work lost in raw first attempt (OpenTracks, with diagnostic replay working).
+
+Promotions (all have valid tree JSON, `outcome=ok`/`guest_exit=0`, two successful taps, and valid C1 frame PNGs; labels/fresh taps inspected):
+
+| App | S before | Q first frame / wall (ms) | Tree/frames | UI and labels observed |
+|---|---|---|---|---|
+| Nextcloud 35.1.1 RC1 | `degraded` | 981 / 1605 | 2 tree files, 5 frames | Nextcloud own login UI (`Host your own server`, `Log in`, `Server address`) |
+| Fossify Camera Beta 1.5.0 | `crash` | 291 / 487 | 2 tree files, 6 frames | Camera runtime permission dialog only (`Allow org.fossify.camera to access?`, `take pictures and videos`); generic taps at `(540,587)`-class dialog control |
+| Kiwix 4.0.1 | `crash` | 575 / 713 | 3 tree files, 5 frames | Kiwix own UI (`GET STARTED` → `Explore`/`Library`/`Welcome to the family`) |
+| Wire 4.36.0 | `crash` | 890 / 1479 | 2 tree files, 5 frames | Wire own onboarding UI (`EMAIL OR SSO CODE`, `Enter your email to start!`, `Next`) |
+| Gotify 2.10.1 | `crash` | 394 / 559 | 2 tree files, 5 frames | Gotify own login UI (`Check URL`, `Gotify URL`, `Login`, `Login with OIDC`) |
+| Open Camera 1.57 | `crash` | 4054 / 4374 | 2 tree files, 5 frames | Generic replay stayed on camera permission dialog (`Allow net.sourceforge.opencamera to access?`); U-fix/U explicit live proof covers own camera UI and orientation |
+| Aurora Store 4.8.5 | `crash` | 517 / 991 | 2 tree files, 5 frames | Aurora own UI (`Welcome`, `About`, `Next`, `Privacy policy`, `Skip`) |
+| Mastodon 2.13.8 | `crash` | 334 / 517 | 1 tree file, 5 frames | Mastodon own UI (`Join mastodon.social`, `Learn more`, `Log in`, `Pick another server`) |
+| RunnerUp 2.11.0.1 | `crash` | 469 / 685 | 3 tree files, 5 frames | RunnerUp own UI plus in-app `Background location permission` dialog (`Basic`, `Advanced`, `GPS off`, `ENABLE GPS`) |
+| Money Manager Ex 5.5.15-release | `crash` | 4030 / 4236 | 3 tree files, 5 frames | MMEX own UI/onboarding (`Accounts`, `Application Language`, `CLOSE`, `Default`) |
+| F-Droid 2.0.3 | `crash` | 734 / 1070 | 2 tree files, 5 frames | Permission dialog only (`Allow org.fdroid.fdroid to access?`, `show notifications`); both generic taps at `(540,532)` (same dialog checkbox pattern as MP-verify); ACRA initialized, no fatal exception |
+| Element X 26.12.0 | `crash` | 967 / 2038 | 3 tree files, 5 frames | Own UI (`Be in your element`, `Sign in manually`, `Sign in with QR code`, `Version 26.12.0`), then QR/link screen, then camera permission dialog |
+| Jellyfin 2.7.3 | `crash` | 4151 / 4255 | 2 tree files, 5 frames | Jellyfin own UI (`Choose server`, `Connect`, `Connect to Server`, `Host`) |
+
+### Remaining non-working applications (16: 12 crash, 3 degraded, 1 launched)
+
+| App | Q result/code | Q exact cause / failure | Prior S-baseline cause |
+|---|---|---|---|
+| ReadYou 0.16.2 | `crash`/`APP_CRASHED` | `java.lang.NullPointerException` at `android.app.WallpaperManager.getWallpaperColors(WallpaperManager.java:1630)`: `WallpaperManager$Globals.getWallpaperColors(int,int,int)` on null | `UnsupportedOperationException`: `vibrator_manager` provided by unattached `feedback.vibrator` |
+| Unitto Titanium yellow | `degraded`/`AMBIGUOUS_SELECTOR` | `{"bounds":"[21,307][1059,575]"}` matches 2 nodes; nothing tapped or asserted | `vibrator_manager` module not attached |
+| Plain 3.3.25 | `crash`/`APP_CRASHED` | `java.lang.UnsupportedOperationException`: `unsupported Android API: android.media.session.ISession code 7 (media.session: ISession.setLaunchPendingIntent cannot represent a non-null PendingIntent)` | `android.system.ErrnoException: open failed: ENOENT` |
+| K-9 Mail 26.0 | `crash`/`APP_CRASHED` | `java.lang.UnsupportedOperationException`: `unsupported Android API: android.app.IActivityManager code 14 (startActivity flags 0x10008000)` | same `IActivityManager` code 14 (`flags 0x20008000`) |
+| Vinyl Music Player 1.11.0 | `crash`/`APP_CRASHED` | `java.lang.NullPointerException`: `AppWidgetManager.getAppWidgetIds(ComponentName)` on null at `BaseAppWidget.hasInstances`, via `MusicService.onCreate` → `restoreState` → `sendChangeInternal` → `BaseAppWidget.notifyChange`; 3 non-fatal `IAudioFlingerService` unsupported codes (23/35/36) | `IllegalArgumentException: bad request for android.media.IAudioService::trackPlayer: no parcelable codec for PlayerIdCard` (media service now proceeds to MusicService/AppWidget blocker) |
+| Tuta Calendar 375.261202.1 | `crash`/`APP_CRASHED` | `java.lang.UnsupportedOperationException`: `ACOS WebView provider: CookieManager.setAcceptCookie(false) cannot be honoured: the session Chromium context has no global cookie-disable control` at `AcosCookieManager.setAcceptCookie:57` | WebView `clearCache(Z)V` unsupported |
+| AnkiDroid 2.25.3 | `crash`/`APP_CRASHED` | `java.lang.UnsupportedOperationException`: `unsupported Android API: android.content.pm.IPackageManager code 202 (getPropertyAsUser)` | `IPackageManager code 146 (isInstantApp)` |
+| VLC 3.7.2 | `crash`/`NO_FRESH_FRAME` vs session exit `GUEST_EXIT` | `LIVE_FRAME_UNAVAILABLE: NO_FRESH_FRAME: no live frame within 60s: activity_resumed=true probe=false c1_generation=7 probe_seq=none c1_layers=6` | Theme attribute resolve error (`Failed to resolve attribute at index 13`) |
+| Element Classic 1.6.62 | `crash`/`APP_CRASHED` | `IllegalArgumentException: bad request for android.app.IActivityTaskManager::startActivity: arg 3 (TypedObject(Intent)): no parcelable codec for im.vector.app.features.MainActivityArgs` | `IPackageManager code 146 (isInstantApp)` |
+| KeePassDX 4.6.1 | `degraded`/`AMBIGUOUS_SELECTOR` | `{"bounds":"[0,0][1080,2400]"}` matches 2 nodes (root window-level nodes); nothing tapped or asserted; own UI labels `Create new vault`/`Open existing vault` tree 1 present | `IActivityClientController code 26 (getCallingPackage)` |
+| WiFiAnalyzer 3.3.1 | `crash`/`APP_CRASHED` | `java.lang.NullPointerException`: `Object.getClass()` on null at `MainActivity.onCreate` | same NPE at `MainActivity.onCreate` |
+| Twire 2.12.3 | `launched`/`-` | `no tappable targets`: tree shows Twire `Welcome to Twire`; `continue_circle` is `clickable=true` but probe reports `visible=false` (visibility false for the only clickable node) | same `launched`/`no tappable targets` (visibility behavior) |
+| Jitsi Meet 26.5.0 | `crash`/`APP_CRASHED` | `java.lang.UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 178 (registerModeDispatcher)` at `AudioManager.addOnModeChangedListener`/`AudioModeModule`; earlier audio buffer queries still fail (`AudioTrack.getMinBufferSize` hardware query error, `AudioRecord` input buffer status `-22`) | native `SIGABRT` (signal 6) in `pool-1-thread-1`, top `bionic/libc.so abort+192`; negative audio buffer/hardware query failures in WebRTC audio thread |
+| KDE Connect 1.37.6 | `crash`/`APP_CRASHED` | `java.lang.NullPointerException`: `Object.getClass()` on null at `MdnsDiscovery.<init>` via `BackgroundService.onCreate` | NPE `Handler.post` on null |
+| Fossify Music Player 1.8.6 | `crash`/`APP_CRASHED` | `java.lang.UnsupportedOperationException`: `unsupported Android API: android.media.session.ISession code 7 (media.session: ISession.setLaunchPendingIntent cannot represent a non-null PendingIntent)` at `MediaSession.setSessionActivity` via `PlaybackService.onCreate`; media.session auto-attached scripted on first `createSession` | `UnsupportedOperationException`: `"media_session" ... module "media.session" ... not attached` |
+| OpenTracks v4.29.0 | `degraded`/`NO_FRESH_FRAME` | `acos-art: NO_FRESH_FRAME: the guest reported a new frame but C1 stored no buffer`; guest UI tree exists (`TrackListActivity`), session exit `outcome=ok guest_exit=0 activity_resumed=true application_created=true`; diagnostic replay same binary/env `works` (`tree 7 nodes, 2 tap(s) OK`, first_frame 4156 ms) | `works` (`tree 7 nodes, 2 tap(s) OK`) |
+
+Special-cause notes: **Vinyl** media-service blocker changed from `IAudioService.trackPlayer` `PlayerIdCard` parcelable refusal to the later `MusicService` startup `AppWidgetManager` null dereference (`BaseAppWidget.hasInstances`). **F-Droid** moved from old `IPackageInstaller code 8` / ACRA crash to `works`; ACRA initializes in Q logcat with no fatal exception, but generic tree/taps stayed on the `show notifications` permission dialog. **Jitsi** moved from the native `SIGABRT` (negative audio buffer/hardware query thread) to Java `IAudioService code 178 (registerModeDispatcher)`, with `AudioTrack`/`AudioRecord` negative buffer-size queries still present. **Twire** still launches with its own `Welcome to Twire` tree/frame, but no tappable targets because the only clickable `continue_circle` node is reported `visible=false`.
+
+### Mandatory applications and original controls
+
+- **Element X 26.12.0** (`e5108e9a64f5746eedab1192f24258daf02cf812c43982bad06c768221babdae`): Q `works` (`tree 6 nodes, 2 tap(s) OK`, `first_frame_ms=967`, `launch_wall_ms=2038`, session `outcome=ok`); cross-reference K5 `works` replay plus explicit live welcome UI/frame/tap proof.
+- **Open Camera 1.57** (`4a9c6d8c98d536e8858bb15c15aa405124e4190a23fe641e6e53cbeb35a930d9`): Q `works` (`tree 6 nodes, 2 tap(s) OK`, `first_frame_ms=4054`, `launch_wall_ms=4374`, session `outcome=ok`); generic tree is the camera permission dialog, while U-fix/U provides explicit live Open Camera UI, tap and orientation proof.
+- **Wire 4.36.0** (`213aec73871210e267b96fd287a9f30dee179805a5c23b9fe9b487d0afd9b085`): Q `works` (`tree 4 nodes, 2 tap(s) OK`, `first_frame_ms=890`, `launch_wall_ms=1479`, session `outcome=ok`); cross-reference K5 `works` replay plus explicit live onboarding UI/frame/tap proof.
+- **RunnerUp 2.11.0.1** (`aea035d36c59cb7c88ad88a42f507054125cd18b97b06e5ce0b4b82ecf771824`): Q `works` (`tree 20 nodes, 2 tap(s) OK`, `first_frame_ms=469`, `launch_wall_ms=685`, session `outcome=ok`); cross-reference U-fix/U `works` replay plus explicit live UI/orientation proof.
+- **Fossify Music Player 1.8.6** (`bdc2adc4e75399838eebda71b53906902ab7db2df8674d9f8700bb85b17c7b92`): Q **`crash`** (`APP_CRASHED`) with `media.session` `ISession.setLaunchPendingIntent` non-null `PendingIntent` unsupported. MP-verify proved this APK `works` on base `37b7ad1c` (generic replay and explicit live main-UI/tap proof, 5 unsupported APIs, no media.session crash). The regression aligns with post-MP-verify commit `8a3cb3206` (`KR-fix-media`), which changed `setLaunchPendingIntent` from ignored to refused as unsupported. The mandatory bar is therefore **not met** and needs a release decision.
+- **10 original controls** (`RefApp` private + `Jerboa`, `Joplin`, `Breezy Weather`, `Material Files`, `Tusky`, `Fossify Gallery`, `NewPipe`, `Aves`, `FluffyChat`): all 10 `works` in Q with matching SHA-256 hashes; no control lost.
+
+### Target miss, release decision, and limitations
+
+- **Target miss:** raw default integrated replay is **34/50 works (68.0%)**, public **33/49 (67.3%)**, versus the aspirational **42/50 (84%)** target: **miss by 8**. There are 13 promotions and 1 lost prior work. No classifier threshold, explicit service flag, fixture, or runner was altered. The remaining 16 non-working apps (12 crash, 3 degraded, 1 launched) plus the mandatory Fossify Music miss require a release decision; this slice does not treat the missing target or mandatory bar as a pass.
+- **Lost success:** OpenTracks raw batch-9 result is preserved as `degraded` / `NO_FRESH_FRAME` and fails the no-lost-success `jq` check. The separate diagnostic replay of the same binary/environment produced `works`; no first attempt was overwritten.
+- **Evidence handling:** 10 valid batches were persisted under `/home/user/acos-evidence/v0100/Q/run/` with per-batch logs/manifests/JSON/`.ok` and scratch session artifacts copied under `run/compat-run/`. A preliminary batch-0 setup attempt that symlinked `.cache/compat-run` into the evidence root hit screenshot-destination confinement and was archived unchanged under `run/failed-attempt-symlink/`; the valid batch 0 and all later batches used a real `.cache/compat-run` directory.
+- **No product changes:** only this report was committed. Raw sweep, logs, binaries and scratch remain local outside Git. No performance claim is made beyond measured launch/first-frame fields. The worktree target `.cache/target` is cleaned after evidence collection.
