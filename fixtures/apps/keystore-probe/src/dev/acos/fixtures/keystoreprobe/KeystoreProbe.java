@@ -4,14 +4,18 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyNotYetValidException;
 import android.security.keystore.KeyExpiredException;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
+import android.security.keystore.KeyProtection;
 import android.util.Base64;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.StringWriter;
+import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -25,8 +29,15 @@ import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.PrivateKey;
 import java.security.PublicKey;
+import java.security.SecureRandom;
+import java.security.Signature;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
+import java.security.spec.ECGenParameterSpec;
+import java.security.spec.ECPublicKeySpec;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.security.spec.RSAPublicKeySpec;
+import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
@@ -835,6 +846,742 @@ public final class KeystoreProbe {
         }
         check("fidelity.unsupported_algorithm", unknownAlg,
                 "DESede refused with NoSuchAlgorithmException");
+
+        // ================= K1: complete K5b software API fidelity ============
+        // Exact software-level metadata, constraints and alias.
+        check("fidelity.k1.software_level_metadata",
+                info.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_SOFTWARE
+                        && !info.isInsideSecureHardware()
+                        && "k_aes".equals(info.getKeystoreAlias())
+                        && info.getOrigin() == KeyProperties.ORIGIN_GENERATED
+                        && info.getKeySize() == 256
+                        && Arrays.asList(info.getBlockModes())
+                                .contains(KeyProperties.BLOCK_MODE_GCM)
+                        && Arrays.asList(info.getBlockModes())
+                                .contains(KeyProperties.BLOCK_MODE_CBC)
+                        && Arrays.asList(info.getEncryptionPaddings())
+                                .contains(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        && Arrays.asList(info.getEncryptionPaddings())
+                                .contains(KeyProperties.ENCRYPTION_PADDING_PKCS7)
+                        && !info.isUserAuthenticationRequired()
+                        && !info.isUserConfirmationRequired()
+                        && info.getRemainingUsageCount()
+                                == KeyProperties.UNRESTRICTED_USAGE_COUNT,
+                "level=SECURITY_LEVEL_SOFTWARE(" + info.getSecurityLevel() + ")"
+                        + " inside=" + info.isInsideSecureHardware()
+                        + " alias=" + info.getKeystoreAlias()
+                        + " origin=" + info.getOrigin()
+                        + " size=" + info.getKeySize()
+                        + " modes=" + Arrays.toString(info.getBlockModes())
+                        + " encPaddings="
+                        + Arrays.toString(info.getEncryptionPaddings()));
+
+        // Imported AES with explicit KeyProtection constraints: metadata,
+        // opacity and a valid CBC operation with a caller IV.
+        ks.setEntry("k_import_aes_protection",
+                new KeyStore.SecretKeyEntry(new SecretKeySpec(
+                        new byte[] {1, 2, 3, 4, 5, 6, 7, 8,
+                                9, 10, 11, 12, 13, 14, 15, 16}, "AES")),
+                new KeyProtection.Builder(KeyProperties.PURPOSE_ENCRYPT
+                        | KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_CBC)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_PKCS7)
+                        .setRandomizedEncryptionRequired(false)
+                        .build());
+        SecretKey importedAes = (SecretKey) ks.getKey("k_import_aes_protection", null);
+        KeyInfo importedAesInfo = (KeyInfo) SecretKeyFactory
+                .getInstance("AES", "AndroidKeyStore")
+                .getKeySpec(importedAes, KeyInfo.class);
+        byte[] importIv = new byte[16];
+        importIv[0] = 9;
+        Cipher importAesEnc = Cipher.getInstance("AES/CBC/PKCS7Padding");
+        importAesEnc.init(Cipher.ENCRYPT_MODE, importedAes, new IvParameterSpec(importIv));
+        byte[] importAesCt = importAesEnc.doFinal("imported-aes".getBytes("UTF-8"));
+        Cipher importAesDec = Cipher.getInstance("AES/CBC/PKCS7Padding");
+        importAesDec.init(Cipher.DECRYPT_MODE, importedAes, new IvParameterSpec(importIv));
+        boolean importAesRoundtrip = "imported-aes".equals(
+                new String(importAesDec.doFinal(importAesCt), "UTF-8"));
+        check("fidelity.k1.import.secret_protection",
+                importAesRoundtrip
+                        && importedAes.getEncoded() == null
+                        && importedAes.getFormat() == null
+                        && importedAesInfo.getOrigin() == KeyProperties.ORIGIN_IMPORTED
+                        && importedAesInfo.getKeySize() == 128
+                        && "k_import_aes_protection".equals(
+                                importedAesInfo.getKeystoreAlias())
+                        && Arrays.asList(importedAesInfo.getBlockModes())
+                                .contains(KeyProperties.BLOCK_MODE_CBC)
+                        && Arrays.asList(importedAesInfo.getEncryptionPaddings())
+                                .contains(KeyProperties.ENCRYPTION_PADDING_PKCS7)
+                        && importedAesInfo.getSecurityLevel()
+                                == KeyProperties.SECURITY_LEVEL_SOFTWARE,
+                "roundtrip=" + importAesRoundtrip
+                        + " origin=" + importedAesInfo.getOrigin()
+                        + " size=" + importedAesInfo.getKeySize()
+                        + " alias=" + importedAesInfo.getKeystoreAlias()
+                        + " encoded=" + (importedAes.getEncoded() == null ? "null" : "BYTES"));
+
+        // Imported HMAC with KeyProtection constraints and a valid MAC.
+        ks.setEntry("k_import_hmac_protection",
+                new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[32], "HmacSHA256")),
+                new KeyProtection.Builder(KeyProperties.PURPOSE_SIGN)
+                        .setDigests(KeyProperties.DIGEST_SHA256)
+                        .build());
+        SecretKey importedHmac = (SecretKey) ks.getKey("k_import_hmac_protection", null);
+        Mac importMac = Mac.getInstance("HmacSHA256");
+        importMac.init(importedHmac);
+        byte[] importMacTag = importMac.doFinal("imported-mac".getBytes("UTF-8"));
+        KeyInfo importedHmacInfo = (KeyInfo) SecretKeyFactory
+                .getInstance("HmacSHA256", "AndroidKeyStore")
+                .getKeySpec(importedHmac, KeyInfo.class);
+        check("fidelity.k1.import.hmac_protection",
+                importMacTag.length == 32
+                        && importedHmac.getEncoded() == null
+                        && importedHmac.getFormat() == null
+                        && importedHmacInfo.getOrigin() == KeyProperties.ORIGIN_IMPORTED
+                        && importedHmacInfo.getKeySize() == 256
+                        && importedHmacInfo.getPurposes()
+                                == KeyProperties.PURPOSE_SIGN
+                        && Arrays.asList(importedHmacInfo.getDigests())
+                                .contains(KeyProperties.DIGEST_SHA256)
+                        && importedHmacInfo.getSecurityLevel()
+                                == KeyProperties.SECURITY_LEVEL_SOFTWARE,
+                "tag=" + importMacTag.length
+                        + " origin=" + importedHmacInfo.getOrigin()
+                        + " size=" + importedHmacInfo.getKeySize()
+                        + " digests=" + Arrays.toString(importedHmacInfo.getDigests()));
+
+        // Generated key with randomized encryption disabled accepts a caller IV.
+        KeyGenerator callerIvGen = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        callerIvGen.init(new KeyGenParameterSpec.Builder("k_caller_iv",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_CBC)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_PKCS7)
+                .setRandomizedEncryptionRequired(false)
+                .build());
+        SecretKey callerIvKey = callerIvGen.generateKey();
+        byte[] callerIv = new byte[16];
+        callerIv[0] = 7;
+        Cipher callerIvEnc = Cipher.getInstance("AES/CBC/PKCS7Padding");
+        callerIvEnc.init(Cipher.ENCRYPT_MODE, callerIvKey, new IvParameterSpec(callerIv));
+        byte[] callerIvCt = callerIvEnc.doFinal("caller-iv".getBytes("UTF-8"));
+        Cipher callerIvDec = Cipher.getInstance("AES/CBC/PKCS7Padding");
+        callerIvDec.init(Cipher.DECRYPT_MODE, callerIvKey, new IvParameterSpec(callerIv));
+        check("fidelity.k1.randomized_off_caller_iv",
+                "caller-iv".equals(new String(
+                        callerIvDec.doFinal(callerIvCt), "UTF-8")),
+                "callerIvAccepted ct=" + callerIvCt.length);
+
+        // Block mode refusal: CBC-only key used with GCM.
+        KeyGenerator modeGen = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        modeGen.init(new KeyGenParameterSpec.Builder("k_cbc_only",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_CBC)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_PKCS7)
+                .build());
+        SecretKey cbcOnly = modeGen.generateKey();
+        Throwable modeRefused = thrown(() -> {
+            Cipher modeCipher = Cipher.getInstance("AES/GCM/NoPadding");
+            modeCipher.init(Cipher.ENCRYPT_MODE, cbcOnly);
+        });
+        check("fidelity.k1.cipher.mode_refused",
+                isRefusal(modeRefused, -8), describeIf(modeRefused));
+
+        // Encryption padding refusal: NoPadding-only CBC key used with PKCS7.
+        KeyGenerator padGen = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        padGen.init(new KeyGenParameterSpec.Builder("k_nopad_only",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_CBC)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build());
+        SecretKey noPadOnly = padGen.generateKey();
+        Throwable padRefused = thrown(() -> {
+            Cipher padCipher = Cipher.getInstance("AES/CBC/PKCS7Padding");
+            padCipher.init(Cipher.ENCRYPT_MODE, noPadOnly);
+        });
+        check("fidelity.k1.cipher.padding_refused",
+                isRefusal(padRefused, -11), describeIf(padRefused));
+
+        // Platform RSA pair for imported-key, X.509 chain and alias replacement.
+        KeyPairGenerator platformKpg = KeyPairGenerator.getInstance("RSA");
+        platformKpg.initialize(2048);
+        KeyPair platformPair = platformKpg.generateKeyPair();
+        X509Certificate platformCert = selfSignedCert("k_platform", platformPair);
+
+        // Imported RSA private key with an X.509 chain and explicit constraints.
+        KeyProtection signProtection = new KeyProtection.Builder(
+                KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1)
+                .build();
+        ks.setEntry("k_import_rsa_private",
+                new KeyStore.PrivateKeyEntry(platformPair.getPrivate(),
+                        new Certificate[] {platformCert}),
+                signProtection);
+        PrivateKey importedPrivate = (PrivateKey) ks.getKey("k_import_rsa_private", null);
+        Certificate[] importedChain = ks.getCertificateChain("k_import_rsa_private");
+        KeyInfo importedPrivateInfo = (KeyInfo) KeyFactory
+                .getInstance("RSA", "AndroidKeyStore")
+                .getKeySpec(importedPrivate, KeyInfo.class);
+        Signature importSigner = Signature.getInstance("SHA256withRSA");
+        importSigner.initSign(importedPrivate);
+        importSigner.update("imported-sign".getBytes("UTF-8"));
+        byte[] importSignature = importSigner.sign();
+        Signature importVerifier = Signature.getInstance("SHA256withRSA");
+        importVerifier.initVerify(importedChain[0].getPublicKey());
+        importVerifier.update("imported-sign".getBytes("UTF-8"));
+        boolean importChainOk = importedChain != null && importedChain.length == 1
+                && importedChain[0] instanceof X509Certificate
+                && Arrays.equals(importedChain[0].getEncoded(), platformCert.getEncoded());
+        boolean importVerified = importVerifier.verify(importSignature);
+        check("fidelity.k1.import.private_chain",
+                importChainOk
+                        && importedPrivate.getEncoded() == null
+                        && importedPrivate.getFormat() == null
+                        && importVerified,
+                "chain=" + (importedChain == null ? "null" : importedChain.length)
+                        + " encoded=" + (importedPrivate.getEncoded() == null
+                                ? "null" : "BYTES")
+                        + " verified=" + importVerified);
+        check("fidelity.k1.import.private_keyinfo",
+                importedPrivateInfo.getOrigin() == KeyProperties.ORIGIN_IMPORTED
+                        && importedPrivateInfo.getKeySize() == 2048
+                        && "k_import_rsa_private".equals(
+                                importedPrivateInfo.getKeystoreAlias())
+                        && importedPrivateInfo.getPurposes()
+                                == (KeyProperties.PURPOSE_SIGN
+                                        | KeyProperties.PURPOSE_VERIFY)
+                        && Arrays.asList(importedPrivateInfo.getSignaturePaddings())
+                                .contains(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1)
+                        && Arrays.asList(importedPrivateInfo.getDigests())
+                                .contains(KeyProperties.DIGEST_SHA256)
+                        && importedPrivateInfo.getSecurityLevel()
+                                == KeyProperties.SECURITY_LEVEL_SOFTWARE,
+                "origin=" + importedPrivateInfo.getOrigin()
+                        + " size=" + importedPrivateInfo.getKeySize()
+                        + " purposes=0x"
+                        + Integer.toHexString(importedPrivateInfo.getPurposes())
+                        + " sigPads="
+                        + Arrays.toString(importedPrivateInfo.getSignaturePaddings())
+                        + " digests="
+                        + Arrays.toString(importedPrivateInfo.getDigests()));
+
+        // Imported RSA private key with OAEP constraints: valid OAEP operation.
+        KeyProtection oaepProtection = new KeyProtection.Builder(
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_OAEP)
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .build();
+        ks.setEntry("k_import_rsa_oaep",
+                new KeyStore.PrivateKeyEntry(platformPair.getPrivate(),
+                        new Certificate[] {platformCert}),
+                oaepProtection);
+        PrivateKey oaepPrivate = (PrivateKey) ks.getKey("k_import_rsa_oaep", null);
+        Cipher oaepEnc = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
+        oaepEnc.init(Cipher.ENCRYPT_MODE, platformPair.getPublic());
+        byte[] oaepCt = oaepEnc.doFinal("oaep".getBytes("UTF-8"));
+        Cipher oaepDec = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
+        oaepDec.init(Cipher.DECRYPT_MODE, oaepPrivate);
+        check("fidelity.k1.cipher.rsa_oaep_import",
+                "oaep".equals(new String(oaepDec.doFinal(oaepCt), "UTF-8")),
+                "ct=" + oaepCt.length);
+
+        // OAEP digest refusal: SHA-1-only key used with SHA-256 OAEP.
+        KeyProtection oaepSha1Protection = new KeyProtection.Builder(
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_OAEP)
+                .setDigests(KeyProperties.DIGEST_SHA1)
+                .build();
+        ks.setEntry("k_import_rsa_oaep_sha1",
+                new KeyStore.PrivateKeyEntry(platformPair.getPrivate(),
+                        new Certificate[] {platformCert}),
+                oaepSha1Protection);
+        PrivateKey oaepSha1Private = (PrivateKey) ks.getKey("k_import_rsa_oaep_sha1", null);
+        Throwable oaepDigestRefused = thrown(() -> {
+            Cipher oaepDigestCipher =
+                    Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
+            oaepDigestCipher.init(Cipher.DECRYPT_MODE, oaepSha1Private);
+        });
+        check("fidelity.k1.cipher.digest_refused",
+                isRefusal(oaepDigestRefused, -13), describeIf(oaepDigestRefused));
+
+        // Algorithm refusal: an RSA ENCRYPT-purpose key used with AES.
+        Throwable algRefused = thrown(() -> {
+            Cipher algCipher = Cipher.getInstance("AES/CBC/PKCS7Padding");
+            algCipher.init(Cipher.ENCRYPT_MODE, oaepPrivate);
+        });
+        check("fidelity.k1.cipher.algorithm_refused",
+                isRefusal(algRefused, -5), describeIf(algRefused));
+
+        // Valid EC sign/verify operation through the guard.
+        Signature ecSigner = Signature.getInstance("SHA256withECDSA");
+        ecSigner.initSign(ecPair.getPrivate());
+        ecSigner.update("ec-payload".getBytes("UTF-8"));
+        byte[] ecSignature = ecSigner.sign();
+        Signature ecVerifier = Signature.getInstance("SHA256withECDSA");
+        ecVerifier.initVerify(ecPair.getPublic());
+        ecVerifier.update("ec-payload".getBytes("UTF-8"));
+        check("fidelity.k1.signature.ec_valid",
+                ecSignature.length > 0 && ecVerifier.verify(ecSignature),
+                "signature=" + ecSignature.length + " bytes");
+
+        // Signature digest refusal: SHA-256-only RSA key used with SHA-1.
+        Throwable sigDigestRefused = thrown(() -> {
+            Signature s = Signature.getInstance("SHA1withRSA");
+            s.initSign(signPair.getPrivate());
+        });
+        check("fidelity.k1.signature.digest_refused",
+                isRefusal(sigDigestRefused, -13), describeIf(sigDigestRefused));
+
+        // Signature padding refusal: PKCS1-only RSA key used with PSS.
+        Throwable sigPadRefused = thrown(() -> {
+            Signature s = Signature.getInstance("SHA256withRSA/PSS");
+            s.initSign(signPair.getPrivate());
+        });
+        check("fidelity.k1.signature.padding_refused",
+                isRefusal(sigPadRefused, -11), describeIf(sigPadRefused));
+
+        // HMAC algorithm and parameter refusals.
+        Throwable hmacAlgRefused = thrown(() -> {
+            Mac m = Mac.getInstance("HmacSHA1");
+            m.init(hmac);
+        });
+        check("fidelity.k1.hmac.algorithm_refused",
+                isRefusal(hmacAlgRefused, -5), describeIf(hmacAlgRefused));
+        Throwable hmacParamRefused = thrown(() -> {
+            Mac m = Mac.getInstance("HmacSHA256");
+            m.init(hmac, new IvParameterSpec(new byte[16]));
+        });
+        check("fidelity.k1.hmac.params_refused",
+                hmacParamRefused instanceof java.security.InvalidAlgorithmParameterException
+                        && messageContains(hmacParamRefused,
+                                "Unsupported algorithm parameters"),
+                describeIf(hmacParamRefused));
+
+        // Unsupported key specifications are refused explicitly.
+        Throwable aesSizeRefused = thrown(() -> {
+            KeyGenerator g = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            g.init(new KeyGenParameterSpec.Builder("k_bad_aes_size",
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setKeySize(512)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .build());
+        });
+        check("fidelity.k1.unsupported.aes_size",
+                isIapeMessage(aesSizeRefused, "Unsupported key size"),
+                describeIf(aesSizeRefused));
+        Throwable rsaSizeRefused = thrown(() -> {
+            KeyPairGenerator g = KeyPairGenerator.getInstance("RSA", "AndroidKeyStore");
+            g.initialize(new KeyGenParameterSpec.Builder("k_bad_rsa_size",
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setKeySize(1004)
+                    .setEncryptionPaddings(
+                            KeyProperties.ENCRYPTION_PADDING_RSA_PKCS1)
+                    .build());
+        });
+        check("fidelity.k1.unsupported.rsa_size",
+                isIapeMessage(rsaSizeRefused, "Unsupported RSA key size"),
+                describeIf(rsaSizeRefused));
+        Throwable ecCurveRefused = thrown(() -> {
+            KeyPairGenerator g = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
+            g.initialize(new KeyGenParameterSpec.Builder("k_bad_ec_curve",
+                    KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
+                    .setDigests(KeyProperties.DIGEST_SHA256)
+                    .setAlgorithmParameterSpec(
+                            new ECGenParameterSpec("secp192r1"))
+                    .build());
+        });
+        check("fidelity.k1.unsupported.ec_curve",
+                isIapeMessage(ecCurveRefused, "Unsupported EC curve"),
+                describeIf(ecCurveRefused));
+        Throwable hmacDigestRefused = thrown(() -> {
+            KeyGenerator g = KeyGenerator.getInstance("HmacSHA256", "AndroidKeyStore");
+            g.init(new KeyGenParameterSpec.Builder("k_bad_hmac_digest",
+                    KeyProperties.PURPOSE_SIGN)
+                    .setKeySize(256)
+                    .setDigests(KeyProperties.DIGEST_SHA1)
+                    .build());
+        });
+        check("fidelity.k1.unsupported.hmac_digest",
+                isIapeMessage(hmacDigestRefused, "Unsupported digests specification"),
+                describeIf(hmacDigestRefused));
+        Throwable aesEcbRefused = thrown(() -> {
+            KeyGenerator g = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            g.init(new KeyGenParameterSpec.Builder("k_bad_aes_ecb",
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setKeySize(256)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_ECB)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_PKCS7)
+                    .build());
+        });
+        check("fidelity.k1.unsupported.aes_ecb_randomized",
+                isIapeMessage(aesEcbRefused, "Randomized encryption"),
+                describeIf(aesEcbRefused));
+        Throwable rsaNoPadRefused = thrown(() -> {
+            KeyPairGenerator g = KeyPairGenerator.getInstance("RSA", "AndroidKeyStore");
+            g.initialize(new KeyGenParameterSpec.Builder("k_bad_rsa_nopad",
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setKeySize(2048)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .build());
+        });
+        check("fidelity.k1.unsupported.rsa_nopadding_randomized",
+                isIapeMessage(rsaNoPadRefused, "Randomized encryption"),
+                describeIf(rsaNoPadRefused));
+
+        // Generators require KeyGenParameterSpec and refuse pre-init generation.
+        Throwable kgNoSpec = thrown(() -> {
+            KeyGenerator g = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            g.init(new SecureRandom());
+        });
+        Throwable kgSizeNoSpec = thrown(() -> {
+            KeyGenerator g = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            g.init(256);
+        });
+        Throwable kpgNoSpec = thrown(() -> {
+            KeyPairGenerator g = KeyPairGenerator.getInstance("RSA", "AndroidKeyStore");
+            g.initialize(2048, new SecureRandom());
+        });
+        Throwable kpgWrongSpec = thrown(() -> {
+            KeyPairGenerator g = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
+            g.initialize(new ECGenParameterSpec("secp256r1"));
+        });
+        check("fidelity.k1.generator.requires_spec",
+                kgNoSpec instanceof UnsupportedOperationException
+                        && kgSizeNoSpec instanceof UnsupportedOperationException
+                        && kpgNoSpec instanceof IllegalArgumentException
+                        && kpgWrongSpec
+                                instanceof java.security.InvalidAlgorithmParameterException,
+                "kgRandom=" + describeIf(kgNoSpec)
+                        + " kgSize=" + describeIf(kgSizeNoSpec)
+                        + " kpgSize=" + describeIf(kpgNoSpec)
+                        + " kpgWrong=" + describeIf(kpgWrongSpec));
+        Throwable kgNotInit = thrown(() -> {
+            KeyGenerator.getInstance("AES", "AndroidKeyStore").generateKey();
+        });
+        Throwable kpgNotInit = thrown(() -> {
+            KeyPairGenerator.getInstance("RSA", "AndroidKeyStore").generateKeyPair();
+        });
+        check("fidelity.k1.generator.not_initialized",
+                kgNotInit instanceof IllegalStateException
+                        && kpgNotInit instanceof IllegalStateException,
+                "kg=" + describeIf(kgNotInit) + " kpg=" + describeIf(kpgNotInit));
+
+        // Attestation variants are all refused explicitly.
+        Throwable attPurposeRefused = thrown(() -> {
+            KeyGenerator g = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            g.init(new KeyGenParameterSpec.Builder("k_att_purpose",
+                    KeyProperties.PURPOSE_ATTEST_KEY)
+                    .setKeySize(256)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .build());
+        });
+        KeyGenParameterSpec.Builder attIdsBuilder = new KeyGenParameterSpec.Builder(
+                "k_att_ids",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE);
+        hiddenInvoke(attIdsBuilder, "setAttestationIds",
+                new Class<?>[] {int[].class}, new Object[] {new int[] {1}});
+        KeyGenParameterSpec attIdsSpec = attIdsBuilder.build();
+        Throwable attIdsRefused = thrown(() -> {
+            KeyGenerator g = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            g.init(attIdsSpec);
+        });
+        Throwable attAliasRefused = thrown(() -> {
+            KeyGenerator g = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            g.init(new KeyGenParameterSpec.Builder("k_att_alias",
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setKeySize(256)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setAttestKeyAlias("k_att_key")
+                    .build());
+        });
+        check("fidelity.k1.attestation.variants_refused",
+                attestationRefused(attPurposeRefused)
+                        && attestationRefused(attIdsRefused)
+                        && attestationRefused(attAliasRefused),
+                "purpose=" + describeIf(attPurposeRefused)
+                        + " ids=" + describeIf(attIdsRefused)
+                        + " alias=" + describeIf(attAliasRefused));
+
+        // Biometric and user-bound generation requests are refused.
+        Throwable biometricRefused = thrown(() -> {
+            KeyGenerator g = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            g.init(new KeyGenParameterSpec.Builder("k_biometric",
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setKeySize(256)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setUserAuthenticationRequired(true)
+                    .setUserAuthenticationParameters(
+                            0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+                    .build());
+        });
+        check("fidelity.k1.biometric.refused",
+                isIapeMessage(biometricRefused, "biometric"),
+                describeIf(biometricRefused));
+        KeyGenParameterSpec.Builder boundSpecBuilder = new KeyGenParameterSpec.Builder(
+                "k_user_bound",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE);
+        hiddenInvoke(boundSpecBuilder, "setBoundToSpecificSecureUserId",
+                new Class<?>[] {long.class}, new Object[] {4242L});
+        KeyGenParameterSpec boundSpec = boundSpecBuilder.build();
+        Throwable userBoundRefused = thrown(() -> {
+            KeyGenerator g = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            g.init(boundSpec);
+        });
+        check("fidelity.k1.user_bound.refused",
+                isIapeMessage(userBoundRefused, "user-bound"),
+                describeIf(userBoundRefused));
+
+        // Unsupported import constraints fail explicitly, never downgrade.
+        Throwable importStrongBox = thrown(() -> {
+            ks.setEntry("k_import_strongbox",
+                    new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "AES")),
+                    new KeyProtection.Builder(KeyProperties.PURPOSE_ENCRYPT
+                            | KeyProperties.PURPOSE_DECRYPT)
+                            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                            .setIsStrongBoxBacked(true)
+                            .build());
+        });
+        check("fidelity.k1.import_refusal.strongbox",
+                keyStoreErrorContains(importStrongBox, "no StrongBox"),
+                describeIf(importStrongBox));
+        Throwable importUserAuth = thrown(() -> {
+            ks.setEntry("k_import_user_auth",
+                    new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "AES")),
+                    new KeyProtection.Builder(KeyProperties.PURPOSE_ENCRYPT
+                            | KeyProperties.PURPOSE_DECRYPT)
+                            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                            .setUserAuthenticationRequired(true)
+                            .setUserAuthenticationParameters(
+                                    0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+                            .build());
+        });
+        check("fidelity.k1.import_refusal.user_auth_biometric",
+                keyStoreErrorContains(importUserAuth, "biometric"),
+                describeIf(importUserAuth));
+        KeyProtection.Builder importBoundBuilder = new KeyProtection.Builder(
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE);
+        hiddenInvoke(importBoundBuilder, "setBoundToSpecificSecureUserId",
+                new Class<?>[] {long.class}, new Object[] {4242L});
+        KeyProtection importBound = importBoundBuilder.build();
+        Throwable importUserBound = thrown(() -> {
+            ks.setEntry("k_import_user_bound",
+                    new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "AES")),
+                    importBound);
+        });
+        check("fidelity.k1.import_refusal.user_bound",
+                keyStoreErrorContains(importUserBound, "user-bound"),
+                describeIf(importUserBound));
+        KeyProtection importMaxUsage = new KeyProtection.Builder(
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setMaxUsageCount(5)
+                .build();
+        Throwable importMaxUsageError = thrown(() -> {
+            ks.setEntry("k_import_max_usage",
+                    new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "AES")),
+                    importMaxUsage);
+        });
+        check("fidelity.k1.import_refusal.max_usage",
+                keyStoreErrorContains(importMaxUsageError, "maxUsageCount"),
+                describeIf(importMaxUsageError));
+
+        // No public API exports store private or secret key material.
+        KeyStore.Entry secretEntry = ks.getEntry("k_aes", null);
+        KeyStore.Entry privateEntry = ks.getEntry("k_rsa_sign", null);
+        SecretKey entrySecret = ((KeyStore.SecretKeyEntry) secretEntry).getSecretKey();
+        PrivateKey entryPrivate = ((KeyStore.PrivateKeyEntry) privateEntry).getPrivateKey();
+        check("fidelity.k1.opaque.entries",
+                entrySecret.getEncoded() == null
+                        && entrySecret.getFormat() == null
+                        && entryPrivate.getEncoded() == null
+                        && entryPrivate.getFormat() == null,
+                "secret=" + describeKey(entrySecret)
+                        + " private=" + describeKey(entryPrivate));
+
+        // Supported and unsupported key specifications.
+        Throwable secretExport = thrown(() -> SecretKeyFactory
+                .getInstance("AES", "AndroidKeyStore")
+                .getKeySpec(aes, SecretKeySpec.class));
+        Throwable privateExport = thrown(() -> KeyFactory
+                .getInstance("RSA", "AndroidKeyStore")
+                .getKeySpec(rsaPair.getPrivate(), PKCS8EncodedKeySpec.class));
+        check("fidelity.k1.factory.export_refused",
+                keySpecErrorContains(secretExport,
+                                "Key material export of Android KeyStore keys is not supported")
+                        && keySpecErrorContains(privateExport,
+                                "Key material export of Android Keystore private keys is not supported")
+                        && keySpecErrorContains(privateExport, "not supported"),
+                "secret=" + describeIf(secretExport)
+                        + " private=" + describeIf(privateExport));
+        Throwable publicKeyInfo = thrown(() -> KeyFactory
+                .getInstance("RSA", "AndroidKeyStore")
+                .getKeySpec(rsaPair.getPublic(), KeyInfo.class));
+        Throwable privateX509 = thrown(() -> KeyFactory
+                .getInstance("RSA", "AndroidKeyStore")
+                .getKeySpec(rsaPair.getPrivate(), X509EncodedKeySpec.class));
+        Throwable publicPkcs8 = thrown(() -> KeyFactory
+                .getInstance("RSA", "AndroidKeyStore")
+                .getKeySpec(rsaPair.getPublic(), PKCS8EncodedKeySpec.class));
+        Throwable secretUnknownSpec = thrown(() -> SecretKeyFactory
+                .getInstance("AES", "AndroidKeyStore")
+                .getKeySpec(aes, X509EncodedKeySpec.class));
+        check("fidelity.k1.factory.unsupported_specs",
+                keySpecErrorContains(publicKeyInfo, "KeyInfo can be obtained only")
+                        && keySpecErrorContains(privateX509, "public keys")
+                        && keySpecErrorContains(publicPkcs8, "PKCS#8")
+                        && keySpecErrorContains(secretUnknownSpec, "Unsupported key spec"),
+                "publicKeyInfo=" + describeIf(publicKeyInfo)
+                        + " privateX509=" + describeIf(privateX509)
+                        + " publicPkcs8=" + describeIf(publicPkcs8)
+                        + " secretUnknown=" + describeIf(secretUnknownSpec));
+        X509EncodedKeySpec publicX509 = KeyFactory
+                .getInstance("RSA", "AndroidKeyStore")
+                .getKeySpec(rsaPair.getPublic(), X509EncodedKeySpec.class);
+        RSAPublicKeySpec publicRsa = KeyFactory
+                .getInstance("RSA", "AndroidKeyStore")
+                .getKeySpec(rsaPair.getPublic(), RSAPublicKeySpec.class);
+        ECPublicKeySpec publicEc = KeyFactory
+                .getInstance("EC", "AndroidKeyStore")
+                .getKeySpec(ecPair.getPublic(), ECPublicKeySpec.class);
+        check("fidelity.k1.factory.public_specs",
+                Arrays.equals(publicX509.getEncoded(),
+                        rsaPair.getPublic().getEncoded())
+                        && publicRsa.getModulus().bitLength() == 2048
+                        && publicEc.getParams() != null,
+                "rsaModulus=" + publicRsa.getModulus().bitLength()
+                        + " ecCurve=" + publicEc.getParams().getCurve());
+
+        // Separate origination/consumption validity ends.
+        long validityNow = System.currentTimeMillis();
+        KeyGenerator splitValidityGen = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        splitValidityGen.init(new KeyGenParameterSpec.Builder("k_split_validity",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_CBC)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_PKCS7)
+                .setKeyValidityForOriginationEnd(
+                        new Date(validityNow - 60_000L))
+                .setKeyValidityForConsumptionEnd(
+                        new Date(validityNow + 3_600_000L))
+                .build());
+        SecretKey splitValidityKey = splitValidityGen.generateKey();
+        Throwable splitEncrypt = thrown(() -> {
+            Cipher splitCipher = Cipher.getInstance("AES/CBC/PKCS7Padding");
+            splitCipher.init(Cipher.ENCRYPT_MODE, splitValidityKey);
+        });
+        boolean splitDecryptInit;
+        try {
+            Cipher splitDecCipher = Cipher.getInstance("AES/CBC/PKCS7Padding");
+            splitDecCipher.init(Cipher.DECRYPT_MODE, splitValidityKey,
+                    new IvParameterSpec(new byte[16]));
+            splitDecryptInit = true;
+        } catch (Throwable t) {
+            splitDecryptInit = false;
+        }
+        check("fidelity.k1.validity.split_ends",
+                splitEncrypt instanceof KeyExpiredException && splitDecryptInit,
+                "encrypt=" + describeIf(splitEncrypt)
+                        + " decryptInit=" + splitDecryptInit);
+
+        KeyGenerator consumptionGen = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        consumptionGen.init(new KeyGenParameterSpec.Builder("k_consumption_expired",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_CBC)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_PKCS7)
+                .setKeyValidityForOriginationEnd(
+                        new Date(validityNow + 3_600_000L))
+                .setKeyValidityForConsumptionEnd(
+                        new Date(validityNow - 60_000L))
+                .build());
+        SecretKey consumptionKey = consumptionGen.generateKey();
+        Cipher consumptionEnc = Cipher.getInstance("AES/CBC/PKCS7Padding");
+        consumptionEnc.init(Cipher.ENCRYPT_MODE, consumptionKey);
+        byte[] consumptionIv = consumptionEnc.getIV();
+        byte[] consumptionCt = consumptionEnc.doFinal("consumption".getBytes("UTF-8"));
+        Throwable consumptionDecrypt = thrown(() -> {
+            Cipher consumptionCipher = Cipher.getInstance("AES/CBC/PKCS7Padding");
+            consumptionCipher.init(Cipher.DECRYPT_MODE, consumptionKey,
+                    new IvParameterSpec(consumptionIv));
+        });
+        check("fidelity.k1.validity.consumption_end",
+                consumptionCt.length > 0
+                        && consumptionDecrypt instanceof KeyExpiredException,
+                "ct=" + consumptionCt.length
+                        + " decrypt=" + describeIf(consumptionDecrypt));
+
+        // Alias replacement invalidates old private handles, keeps the old
+        // public key usable, and replaces the X.509 chain.
+        Certificate oldRsaCert = ks.getCertificate("k_rsa_sign");
+        PrivateKey oldRsaPrivate = signPair.getPrivate();
+        PublicKey oldRsaPublic = signPair.getPublic();
+        Signature oldPublicVerifier = Signature.getInstance("SHA256withRSA");
+        oldPublicVerifier.initVerify(oldRsaPublic);
+        oldPublicVerifier.update("payload".getBytes("UTF-8"));
+        boolean oldPublicVerifies = oldPublicVerifier.verify(sigBytes);
+        ks.setEntry("k_rsa_sign",
+                new KeyStore.PrivateKeyEntry(platformPair.getPrivate(),
+                        new Certificate[] {platformCert}),
+                signProtection);
+        Throwable oldPrivateUsed = thrown(() -> {
+            Signature s = Signature.getInstance("SHA256withRSA");
+            s.initSign(oldRsaPrivate);
+        });
+        check("fidelity.k1.alias_replacement.old_private_invalidated",
+                oldPrivateUsed instanceof KeyPermanentlyInvalidatedException,
+                describeIf(oldPrivateUsed));
+        Signature oldPublicAfter = Signature.getInstance("SHA256withRSA");
+        oldPublicAfter.initVerify(oldRsaPublic);
+        oldPublicAfter.update("payload".getBytes("UTF-8"));
+        boolean oldPublicAfterVerifies = oldPublicAfter.verify(sigBytes);
+        check("fidelity.k1.alias_replacement.public_usable",
+                oldPublicVerifies && oldPublicAfterVerifies,
+                "before=" + oldPublicVerifies
+                        + " after=" + oldPublicAfterVerifies);
+        Certificate[] replacedChain = ks.getCertificateChain("k_rsa_sign");
+        PrivateKey replacedPrivate = (PrivateKey) ks.getKey("k_rsa_sign", null);
+        Signature replacedSigner = Signature.getInstance("SHA256withRSA");
+        replacedSigner.initSign(replacedPrivate);
+        replacedSigner.update("after-replace".getBytes("UTF-8"));
+        byte[] replacedSig = replacedSigner.sign();
+        Signature replacedVerifier = Signature.getInstance("SHA256withRSA");
+        replacedVerifier.initVerify(replacedChain[0].getPublicKey());
+        replacedVerifier.update("after-replace".getBytes("UTF-8"));
+        boolean replacedVerified = replacedVerifier.verify(replacedSig);
+        boolean replacedOk = replacedChain != null && replacedChain.length == 1
+                && oldRsaCert != null
+                && !Arrays.equals(oldRsaCert.getEncoded(),
+                        replacedChain[0].getEncoded())
+                && Arrays.equals(replacedChain[0].getEncoded(),
+                        platformCert.getEncoded())
+                && replacedVerified;
+        check("fidelity.k1.alias_replacement.chain_replaced",
+                replacedOk,
+                "chain=" + (replacedChain == null ? "null" : replacedChain.length)
+                        + " changed=" + (oldRsaCert != null
+                                && replacedChain != null
+                                && !Arrays.equals(oldRsaCert.getEncoded(),
+                                        replacedChain[0].getEncoded()))
+                        + " verified=" + replacedVerified);
     }
 
     // --------------------------------------------------------------- helpers
@@ -953,6 +1700,176 @@ public final class KeystoreProbe {
                     .append('/').append(t.getCause().getMessage());
         }
         return sb.toString();
+    }
+
+    private interface Action {
+        void run() throws Exception;
+    }
+
+    private static Throwable thrown(Action action) {
+        try {
+            action.run();
+            return null;
+        } catch (Throwable t) {
+            return t;
+        }
+    }
+
+    private static String describeIf(Throwable t) {
+        return t == null ? "operation unexpectedly succeeded" : describe(t);
+    }
+
+    private static String describeKey(Key key) {
+        if (key == null) return "null";
+        return key.getClass().getSimpleName()
+                + "/encoded=" + (key.getEncoded() == null ? "null" : "BYTES")
+                + "/format=" + key.getFormat();
+    }
+
+    private static boolean messageContains(Throwable t, String needle) {
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            String msg = cur.getMessage();
+            if (msg != null && msg.contains(needle)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isIapeMessage(Throwable t, String needle) {
+        return t instanceof java.security.InvalidAlgorithmParameterException
+                && messageContains(t, needle);
+    }
+
+    private static boolean keySpecErrorContains(Throwable t, String needle) {
+        return t instanceof java.security.spec.InvalidKeySpecException
+                && messageContains(t, needle);
+    }
+
+    private static boolean keyStoreErrorContains(Throwable t, String needle) {
+        return t instanceof KeyStoreException && messageContains(t, needle);
+    }
+
+    private static boolean attestationRefused(Throwable t) {
+        return t instanceof java.security.InvalidAlgorithmParameterException
+                && t.getMessage() != null
+                && t.getMessage().startsWith("UNSUPPORTED_ATTESTATION:");
+    }
+
+    private static Object hiddenInvoke(Object target, String method, Class<?>[] types,
+            Object[] args) throws Exception {
+        try {
+            java.lang.reflect.Method m = target.getClass().getMethod(method, types);
+            m.setAccessible(true);
+            return m.invoke(target, args);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) throw (Exception) cause;
+            if (cause instanceof Error) throw (Error) cause;
+            throw e;
+        }
+    }
+
+    private static X509Certificate selfSignedCert(String cn, KeyPair pair) throws Exception {
+        byte[] name = derName(cn);
+        byte[] algorithm = derSeq(concat(
+                derOid("1.2.840.113549.1.1.11"), new byte[] {0x05, 0x00}));
+        long now = System.currentTimeMillis();
+        byte[] validity = derSeq(concat(
+                derUtcTime(new Date(now - 86400000L)),
+                derUtcTime(new Date(now + 30L * 365L * 86400000L))));
+        byte[] tbs = derSeq(concat(
+                derTagged(0xa0, derInt(BigInteger.valueOf(2))),
+                derInt(BigInteger.valueOf(now)),
+                algorithm,
+                name,
+                validity,
+                name,
+                pair.getPublic().getEncoded()));
+        Signature signer = Signature.getInstance("SHA256withRSA");
+        signer.initSign(pair.getPrivate());
+        signer.update(tbs);
+        byte[] der = derSeq(concat(tbs, algorithm, derBitString(signer.sign())));
+        return (X509Certificate) java.security.cert.CertificateFactory
+                .getInstance("X.509")
+                .generateCertificate(new java.io.ByteArrayInputStream(der));
+    }
+
+    private static byte[] derName(String commonName) {
+        byte[] atv = derSeq(concat(derOid("2.5.4.3"), derTagged(0x0c,
+                commonName.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+        return derSeq(derTagged(0x31, atv));
+    }
+
+    private static byte[] derOid(String oid) {
+        String[] parts = oid.split("\\.");
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        body.write(Integer.parseInt(parts[0]) * 40 + Integer.parseInt(parts[1]));
+        for (int i = 2; i < parts.length; i++) {
+            long v = Long.parseLong(parts[i]);
+            int shift = 0;
+            for (long tmp = v; tmp > 0x7f; tmp >>= 7) shift += 7;
+            for (int s = shift; s > 0; s -= 7) {
+                body.write((int) (((v >> s) & 0x7f) | 0x80));
+            }
+            body.write((int) (v & 0x7f));
+        }
+        return derTagged(0x06, body.toByteArray());
+    }
+
+    private static byte[] derInt(BigInteger v) {
+        return derTagged(0x02, v.toByteArray());
+    }
+
+    private static byte[] derUtcTime(Date d) {
+        java.text.SimpleDateFormat f =
+                new java.text.SimpleDateFormat("yyMMddHHmmss'Z'");
+        f.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+        return derTagged(0x17, f.format(d)
+                .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    private static byte[] derBitString(byte[] bytes) {
+        byte[] body = new byte[bytes.length + 1];
+        System.arraycopy(bytes, 0, body, 1, bytes.length);
+        return derTagged(0x03, body);
+    }
+
+    private static byte[] derSeq(byte[] body) {
+        return derTagged(0x30, body);
+    }
+
+    private static byte[] derTagged(int tag, byte[] body) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(tag);
+        int len = body.length;
+        if (len < 0x80) {
+            out.write(len);
+        } else if (len < 0x100) {
+            out.write(0x81);
+            out.write(len);
+        } else if (len < 0x10000) {
+            out.write(0x82);
+            out.write(len >> 8);
+            out.write(len & 0xff);
+        } else {
+            out.write(0x83);
+            out.write(len >> 16);
+            out.write((len >> 8) & 0xff);
+            out.write(len & 0xff);
+        }
+        out.write(body, 0, body.length);
+        return out.toByteArray();
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        int len = 0;
+        for (byte[] p : parts) len += p.length;
+        byte[] out = new byte[len];
+        int at = 0;
+        for (byte[] p : parts) {
+            System.arraycopy(p, 0, out, at, p.length);
+            at += p.length;
+        }
+        return out;
     }
 
     private static String providerName(javax.crypto.Cipher cipher) {
