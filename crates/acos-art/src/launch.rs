@@ -39,7 +39,7 @@ use std::os::unix::io::RawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -741,6 +741,8 @@ struct SecondaryShared {
     /// U2: the session identity bound to secondary probe samples and rotate
     /// acknowledgements.
     control_session: String,
+    /// U3: current display rotation a late-spawned process boots at.
+    rotation: Arc<AtomicU8>,
     media_shim: Option<PathBuf>,
     media_session_props: Option<PathBuf>,
     app_data: PathBuf,
@@ -909,6 +911,10 @@ impl SecondaryShared {
             sb.env(var, &value.to_string());
         }
         sb.env("ACOSLAUNCH_SCREEN_LAYOUT", &self.screen_layout.to_string());
+        sb.env(
+            "ACOSLAUNCH_INITIAL_ROTATION",
+            &self.rotation.load(Ordering::Relaxed).to_string(),
+        );
         sb.env(
             "ACOSLAUNCH_CONFIG_CHANGES",
             &spec.config_changes.to_string(),
@@ -2512,6 +2518,20 @@ pub(crate) fn launch_session(
     let settle_change = Arc::new(ProbeWake::default());
     let settle_change_for_peer = Arc::clone(&settle_change);
     let prompts_for_peer = Arc::clone(&live.prompts);
+    let shared_rotation = Arc::new(AtomicU8::new(
+        live.wms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .display()
+            .rotation
+            % 4,
+    ));
+    let shared_rotation_for_serve = Arc::clone(&shared_rotation);
+    let orientation_queue_for_peer = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.orientation_targets)
+    };
+    let (orientation_tx, orientation_rx) = mpsc::sync_channel::<()>(1);
     let peer_thread = std::thread::spawn(move || {
         let summary = (|| -> std::io::Result<PeerSummary> {
             // The real ServiceHost, with its package manager pointed at the APK
@@ -2608,6 +2628,13 @@ pub(crate) fn launch_session(
             let last_live_prompt_seq = std::sync::atomic::AtomicU64::new(0);
             let notify_settle = || {
                 settle_change_for_peer.notify();
+                if !orientation_queue_for_peer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+                {
+                    let _ = orientation_tx.try_send(());
+                }
                 if let Some(view) = LIVE_VIEW.get() {
                     if view.has_subscribers() {
                         let last = last_live_prompt_seq.load(std::sync::atomic::Ordering::Relaxed);
@@ -2983,6 +3010,7 @@ pub(crate) fn launch_session(
             .collect(),
         keystore_env: keystore_env.clone(),
         control_session: control_session.clone(),
+        rotation: Arc::clone(&shared_rotation),
         media_shim: media_shim.clone(),
         media_session_props: media_session_props.clone(),
         app_data: app_data.clone(),
@@ -3197,6 +3225,10 @@ pub(crate) fn launch_session(
     sb.env(
         "ACOSLAUNCH_SCREEN_LAYOUT",
         &acos_services::wms::REFERENCE_SCREEN_LAYOUT.to_string(),
+    );
+    sb.env(
+        "ACOSLAUNCH_INITIAL_ROTATION",
+        &shared_rotation.load(Ordering::Relaxed).to_string(),
     );
     // ROT2: the Activity's `android:configChanges` bitmask, resolved from the
     // binary manifest the way `PackageParser.getActivityConfigChanges` builds it
@@ -3651,6 +3683,9 @@ pub(crate) fn launch_session(
             // MPROC4 step 3b: the session's secondary processes.
             &mut secondary_pool,
             spawn_rx,
+            // U3: the shared display rotation and orientation request wake.
+            shared_rotation_for_serve,
+            orientation_rx,
             // MPROC5c: the idle kill's timeout (`0` disables it).
             Duration::from_secs(opts.idle_kill_secs),
         );
@@ -4377,6 +4412,11 @@ struct ProbeSample {
     /// how many of those failed. `None` when the guest did not report.
     window_cmd: Option<WindowCmdCounters>,
     time_cmd: Option<TimeCmdCounters>,
+    /// U3: the rotation the guest had applied when it walked this sample.
+    rotation: Option<u8>,
+    /// U3: the guest's finished/failed ROTATE command counters at the start of
+    /// this sample's tree walk, and the last failure detail.
+    rotation_cmd: Option<RotationCmdCounters>,
 }
 
 /// CR1FIX #20: the guest's count of finished (and failed) WINDOW commands.
@@ -4384,6 +4424,14 @@ struct ProbeSample {
 struct WindowCmdCounters {
     done: u64,
     failed: u64,
+}
+
+/// U3: the guest's count of finished/failed ROTATE commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RotationCmdCounters {
+    done: u64,
+    failed: u64,
+    error: String,
 }
 
 /// CR1FIX #20: whether a probe sample proves the guest applied the first
@@ -5924,6 +5972,22 @@ fn drain_tee_lines<R: std::io::Read>(
                                 .to_string(),
                         })
                     });
+                    let rotation = value
+                        .get("rotation")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|r| u8::try_from(r).ok())
+                        .filter(|r| *r <= 3);
+                    let rotation_cmd = value.get("rotation_cmd").and_then(|c| {
+                        Some(RotationCmdCounters {
+                            done: c.get("done")?.as_u64()?,
+                            failed: c.get("failed")?.as_u64()?,
+                            error: c
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        })
+                    });
                     if let Some(on) = animations_on {
                         set_animations_state(on);
                     }
@@ -6001,6 +6065,8 @@ fn drain_tee_lines<R: std::io::Read>(
                             animations_on,
                             window_cmd,
                             time_cmd,
+                            rotation,
+                            rotation_cmd,
                         };
                         state.by_process.insert(tag, sample.clone());
                         // `latest` stays the newest sample of **any** process; it
@@ -9190,21 +9256,69 @@ fn rotate_ack_sample(
         && active_instance == Some(identity.generation)
 }
 
+/// U3: what one ROTATE acknowledgement must prove: fresh sample sequence and
+/// process identity (U2), the requested rotation, an incremented guest command
+/// counter, and no new guest failure.
+#[derive(Clone, Debug)]
+struct RotateExpectation {
+    identity: RotateIdentity,
+    rotation: u8,
+    after_seq: u64,
+    after_done: u64,
+    after_failed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RotateAck {
+    Pending,
+    Applied,
+    Failed(String),
+}
+
+/// U3: classify one process sample against the pending rotate expectation.
+fn rotate_ack_result(
+    sample: &ProbeSample,
+    expectation: &RotateExpectation,
+    active_instance: Option<u64>,
+) -> RotateAck {
+    if !rotate_ack_sample(
+        sample,
+        &expectation.identity,
+        active_instance,
+        expectation.after_seq,
+    ) {
+        return RotateAck::Pending;
+    }
+    let Some(cmd) = &sample.rotation_cmd else {
+        return RotateAck::Pending;
+    };
+    if cmd.failed > expectation.after_failed {
+        return RotateAck::Failed(cmd.error.clone());
+    }
+    if sample.rotation == Some(expectation.rotation) && cmd.done > expectation.after_done {
+        RotateAck::Applied
+    } else {
+        RotateAck::Pending
+    }
+}
+
 #[derive(Debug)]
 enum RotateWait {
     Fresh(ProbeSample),
+    Failed(String),
     Exited(std::process::ExitStatus),
     Timeout,
 }
 
-/// U2: wait for a fresh probe sample from the target process. A stale sample,
-/// another process's sample or an old instance's sample cannot satisfy the
+/// U2/U3: wait for a fresh probe sample from the target process that proves
+/// the requested rotation was applied (or reports the guest's own failure).
+/// A stale sample, another process's sample, an old instance's sample or a
+/// sample from before the command's counter increment cannot satisfy the
 /// acknowledgement. Child exit is polled through `poll_exit`, so a secondary
 /// death is observed without holding a borrow on its control channel.
 fn wait_for_rotate_sample<F>(
     state: &Arc<std::sync::Mutex<ProbeState>>,
-    identity: &RotateIdentity,
-    after_seq: u64,
+    expectation: &RotateExpectation,
     deadline: Instant,
     mut poll_exit: F,
 ) -> RotateWait
@@ -9212,17 +9326,20 @@ where
     F: FnMut() -> Option<std::process::ExitStatus>,
 {
     loop {
-        let candidate = {
+        let verdict = {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            let active = guard.process_instances.get(&identity.tag).copied();
+            let active = guard.process_instances.get(&expectation.identity.tag).copied();
             guard
                 .by_process
-                .get(&identity.tag)
-                .cloned()
-                .filter(|sample| rotate_ack_sample(sample, identity, active, after_seq))
+                .get(&expectation.identity.tag)
+                .map(|sample| (sample.clone(), rotate_ack_result(sample, expectation, active)))
         };
-        if let Some(sample) = candidate {
-            return RotateWait::Fresh(sample);
+        if let Some((sample, ack)) = verdict {
+            match ack {
+                RotateAck::Applied => return RotateWait::Fresh(sample),
+                RotateAck::Failed(error) => return RotateWait::Failed(error),
+                RotateAck::Pending => {}
+            }
         }
         if let Some(status) = poll_exit() {
             return RotateWait::Exited(status);
@@ -9284,6 +9401,582 @@ where
 {
     deliver_rotate_control(writer, rotation, deadline)?;
     Ok(apply())
+}
+
+/// U3: whether the newest C1 frame proves a real rotation change landed: the
+/// store generation advanced past the pre-change floor and the newest frame
+/// layer's bounds are the rotated display frame (a stale or old-size frame is
+/// not a bound rotated frame).
+fn rotated_frame_bound(
+    generation: u64,
+    newest_dims: Option<(u32, u32)>,
+    floor: u64,
+    target: (u32, u32),
+) -> bool {
+    generation > floor && newest_dims == Some(target)
+}
+
+/// U3: the selected process's owned control writer and liveness probe for one
+/// rotate. Borrowing one enum keeps the primary and secondary paths identical
+/// without holding a borrow across the wait loop.
+enum RotateChannel<'a> {
+    Primary {
+        writer: &'a mut Option<GuestProbeChannel>,
+        child: &'a mut std::process::Child,
+    },
+    Secondary {
+        guest: &'a mut SecondaryGuest,
+    },
+}
+
+impl RotateChannel<'_> {
+    fn writer(&mut self) -> &mut Option<GuestProbeChannel> {
+        match self {
+            Self::Primary { writer, .. } => writer,
+            Self::Secondary { guest } => &mut guest.control,
+        }
+    }
+
+    fn poll_exit(&mut self) -> Option<std::process::ExitStatus> {
+        match self {
+            Self::Primary { child, .. } => child.try_wait().ok().flatten(),
+            Self::Secondary { guest } => guest.child.try_wait().ok().flatten(),
+        }
+    }
+}
+
+/// U3: the host-side geometry one rotation can change, snapshotted so a failed
+/// request rolls every owner back together.
+#[derive(Clone, Copy)]
+struct RotateGeometry {
+    display: acos_wm::DisplaySpec,
+    facts_width: i32,
+    facts_height: i32,
+    atms_display_rotation: u8,
+    shared_rotation: u8,
+}
+
+fn rotate_geometry_snapshot(
+    live: &acos_services::registry::LiveHandles,
+    shared_rotation: &AtomicU8,
+) -> RotateGeometry {
+    let (display, facts_width, facts_height) = {
+        let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        (wms.display(), wms.facts.width, wms.facts.height)
+    };
+    let atms_display_rotation = live
+        .atms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .display_rotation;
+    RotateGeometry {
+        display,
+        facts_width,
+        facts_height,
+        atms_display_rotation,
+        shared_rotation: shared_rotation.load(Ordering::Relaxed),
+    }
+}
+
+fn restore_rotate_geometry(
+    live: &acos_services::registry::LiveHandles,
+    shared_rotation: &AtomicU8,
+    geometry: RotateGeometry,
+) {
+    {
+        let mut wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        wms.wm.display = geometry.display;
+        wms.facts.width = geometry.facts_width;
+        wms.facts.height = geometry.facts_height;
+    }
+    live.atms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .display_rotation = geometry.atms_display_rotation;
+    shared_rotation.store(geometry.shared_rotation, Ordering::Relaxed);
+}
+
+#[derive(Debug)]
+struct RotateApplied {
+    identity: RotateIdentity,
+    rotation: u8,
+    display: acos_wm::DisplaySpec,
+    sample: ProbeSample,
+    frame_seq: u64,
+}
+
+#[derive(Debug)]
+struct RotateApplyFailure {
+    code: &'static str,
+    message: String,
+    guest_error: Option<String>,
+    rolled_back: bool,
+    identity: RotateIdentity,
+    rotation: u8,
+    attempted_display: acos_wm::DisplaySpec,
+    restored_display: acos_wm::DisplaySpec,
+    probe_seq: Option<u64>,
+    frame_seq: Option<u64>,
+    exit_status: Option<std::process::ExitStatus>,
+}
+
+/// U3: apply one rotation to the selected process and the host display.
+///
+/// This is the single operation shared by the CLI `rotate` control op and
+/// app-originated orientation requests: refuse a missing/closed writer before
+/// changing geometry, send `ROTATE`, rotate WMS/ATMS/shared rotation, wait for
+/// a fresh probe sample proving the guest applied it, and require the newest
+/// C1 frame to be newer than the pre-change generation and match the rotated
+/// frame bounds. Any failure after the geometry changed restores every host
+/// owner and reports `rolled_back` with the guest's own failure detail.
+fn apply_rotate_for_process(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    shared_rotation: &AtomicU8,
+    channel: &mut RotateChannel<'_>,
+    foreground: u32,
+    identity: RotateIdentity,
+    rotation: u8,
+    frame_wait: Duration,
+) -> std::result::Result<RotateApplied, RotateApplyFailure> {
+    let rotation = rotation % 4;
+    let snapshot = rotate_geometry_snapshot(live, shared_rotation);
+    let multiwindow = live
+        .wms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .multi_window_active();
+    if multiwindow {
+        return Err(RotateApplyFailure {
+            code: "UNSUPPORTED_ANDROID_API",
+            message: "rotate while a multiwindow split or freeform task is active is not \
+                      implemented; call the multiwindow `exit` control op before rotating"
+                .to_string(),
+            guest_error: None,
+            rolled_back: false,
+            identity,
+            rotation,
+            attempted_display: snapshot.display,
+            restored_display: snapshot.display,
+            probe_seq: process_probe_sample(probe_state, foreground).map(|p| p.seq),
+            frame_seq: Some(latest_generation(live)),
+            exit_status: None,
+        });
+    }
+    let before = process_probe_sample(probe_state, foreground);
+    let after_seq = before.as_ref().map(|p| p.seq).unwrap_or(0);
+    let after_done = before
+        .as_ref()
+        .and_then(|p| p.rotation_cmd.as_ref())
+        .map(|c| c.done)
+        .unwrap_or(0);
+    let after_failed = before
+        .as_ref()
+        .and_then(|p| p.rotation_cmd.as_ref())
+        .map(|c| c.failed)
+        .unwrap_or(0);
+    let frame_floor = latest_generation(live);
+    let write_deadline = Instant::now() + Duration::from_millis(500);
+    if let Err(error) = deliver_rotate_control(channel.writer().as_mut(), rotation, write_deadline) {
+        return Err(RotateApplyFailure {
+            code: "NO_GUEST_CONTROL",
+            message: format!(
+                "rotate for foreground process {foreground} was refused before WMS changed: {}",
+                error.detail()
+            ),
+            guest_error: None,
+            rolled_back: false,
+            identity,
+            rotation,
+            attempted_display: snapshot.display,
+            restored_display: snapshot.display,
+            probe_seq: before.as_ref().map(|p| p.seq),
+            frame_seq: Some(frame_floor),
+            exit_status: None,
+        });
+    }
+    let changed = snapshot.display.rotation % 4 != rotation;
+    let display = {
+        let mut wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        let display = wms.rotate(rotation);
+        drop(wms);
+        live.atms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .display_rotation = rotation;
+        shared_rotation.store(rotation, Ordering::Relaxed);
+        display
+    };
+    let expectation = RotateExpectation {
+        identity: identity.clone(),
+        rotation,
+        after_seq,
+        after_done,
+        after_failed,
+    };
+    let deadline = Instant::now() + frame_wait;
+    let wait = wait_for_rotate_sample(probe_state, &expectation, deadline, || channel.poll_exit());
+    match wait {
+        RotateWait::Fresh(sample) => {
+            if changed {
+                let target_width = u32::try_from(display.frame.width().max(0)).unwrap_or(0);
+                let target_height = u32::try_from(display.frame.height().max(0)).unwrap_or(0);
+                loop {
+                    let (generation, dims) = {
+                        let state = live
+                            .compositor
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        (
+                            state.latest_generation(),
+                            state
+                                .newest_frame_layer()
+                                .map(|(_, buffer)| (buffer.width, buffer.height)),
+                        )
+                    };
+                    if rotated_frame_bound(
+                        generation,
+                        dims,
+                        frame_floor,
+                        (target_width, target_height),
+                    ) {
+                        return Ok(RotateApplied {
+                            identity,
+                            rotation,
+                            display,
+                            sample,
+                            frame_seq: generation,
+                        });
+                    }
+                    if let Some(status) = channel.poll_exit() {
+                        restore_rotate_geometry(live, shared_rotation, snapshot);
+                        return Err(RotateApplyFailure {
+                            code: "GUEST_EXITED",
+                            message: format!(
+                                "foreground process {foreground} exited before it published a rotated frame: {status}"
+                            ),
+                            guest_error: None,
+                            rolled_back: true,
+                            identity,
+                            rotation,
+                            attempted_display: display,
+                            restored_display: snapshot.display,
+                            probe_seq: Some(sample.seq),
+                            frame_seq: Some(generation),
+                            exit_status: Some(status),
+                        });
+                    }
+                    if Instant::now() >= deadline {
+                        restore_rotate_geometry(live, shared_rotation, snapshot);
+                        return Err(RotateApplyFailure {
+                            code: "NO_FRESH_TREE",
+                            message: format!(
+                                "the target process published no fresh C1 frame at the rotated bounds \
+                                 {target_width}x{target_height} (C1 generation {generation}, floor {frame_floor}, newest frame {dims:?})"
+                            ),
+                            guest_error: None,
+                            rolled_back: true,
+                            identity,
+                            rotation,
+                            attempted_display: display,
+                            restored_display: snapshot.display,
+                            probe_seq: Some(sample.seq),
+                            frame_seq: Some(generation),
+                            exit_status: None,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let frame_seq = latest_generation(live);
+            Ok(RotateApplied {
+                identity,
+                rotation,
+                display,
+                sample,
+                frame_seq,
+            })
+        }
+        RotateWait::Failed(error) => {
+            restore_rotate_geometry(live, shared_rotation, snapshot);
+            Err(RotateApplyFailure {
+                code: "GUEST_ROTATE_FAILED",
+                message: format!("the guest failed to apply rotation {rotation}: {error}"),
+                guest_error: Some(error),
+                rolled_back: changed,
+                identity,
+                rotation,
+                attempted_display: display,
+                restored_display: snapshot.display,
+                probe_seq: process_probe_sample(probe_state, foreground).map(|p| p.seq),
+                frame_seq: Some(latest_generation(live)),
+                exit_status: None,
+            })
+        }
+        RotateWait::Exited(status) => {
+            restore_rotate_geometry(live, shared_rotation, snapshot);
+            Err(RotateApplyFailure {
+                code: "GUEST_EXITED",
+                message: format!(
+                    "foreground process {foreground} exited before it published a rotated probe: {status}"
+                ),
+                guest_error: None,
+                rolled_back: changed,
+                identity,
+                rotation,
+                attempted_display: display,
+                restored_display: snapshot.display,
+                probe_seq: process_probe_sample(probe_state, foreground).map(|p| p.seq),
+                frame_seq: Some(latest_generation(live)),
+                exit_status: Some(status),
+            })
+        }
+        RotateWait::Timeout => {
+            restore_rotate_geometry(live, shared_rotation, snapshot);
+            Err(RotateApplyFailure {
+                code: "NO_FRESH_TREE",
+                message: "the target process published no probe sample at the rotated size"
+                    .to_string(),
+                guest_error: None,
+                rolled_back: changed,
+                identity,
+                rotation,
+                attempted_display: display,
+                restored_display: snapshot.display,
+                probe_seq: process_probe_sample(probe_state, foreground).map(|p| p.seq),
+                frame_seq: Some(latest_generation(live)),
+                exit_status: None,
+            })
+        }
+    }
+}
+
+/// U3: one app-originated orientation target waiting for its process to spawn.
+struct DeferredOrientation {
+    target: acos_services::atms::OrientationTarget,
+    deadline: Instant,
+}
+
+fn take_orientation_targets(live: &acos_services::registry::LiveHandles) -> Vec<acos_services::atms::OrientationTarget> {
+    let queue = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.orientation_targets)
+    };
+    let targets = queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect();
+    targets
+}
+
+fn orientation_queue_pending(live: &acos_services::registry::LiveHandles) -> bool {
+    let queue = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.orientation_targets)
+    };
+    let pending = !queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    pending
+}
+
+fn active_orientation_process_tags(
+    live: &acos_services::registry::LiveHandles,
+    secondary: &SecondaryPool,
+) -> Vec<u32> {
+    let mut tags = std::collections::BTreeSet::new();
+    {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        for record in &atms.activities {
+            if record.finished
+                || record.lifecycle == acos_services::atms::ActivityLifecycle::Destroyed
+            {
+                continue;
+            }
+            let tag = acos_services::atms::process_tag_of(record.token);
+            if tag == 0 || secondary.guests.contains_key(&tag) {
+                tags.insert(tag);
+            }
+        }
+    }
+    tags.into_iter().collect()
+}
+
+/// U3: drain app-originated orientation requests and apply the effective
+/// (highest-generation) one to every active process. Requests for a secondary
+/// process that has not spawned yet are deferred up to 10 s and reported when
+/// they expire. Returns whether any queued target was taken.
+fn drain_orientation_requests(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    shared_rotation: &AtomicU8,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    primary_child: &mut std::process::Child,
+    secondary: &mut SecondaryPool,
+    deferred: &mut std::collections::BTreeMap<u32, DeferredOrientation>,
+    evidence: &mut Vec<serde_json::Value>,
+    frame_wait: Duration,
+) -> bool {
+    let now = Instant::now();
+    let expired: Vec<u32> = deferred
+        .iter()
+        .filter(|(_, item)| now >= item.deadline)
+        .map(|(tag, _)| *tag)
+        .collect();
+    for tag in expired {
+        if let Some(item) = deferred.remove(&tag) {
+            let record = serde_json::json!({
+                "cmd": "orientation",
+                "event": "orientation",
+                "ok": false,
+                "code": "ORIENTATION_DEFERRED_TIMEOUT",
+                "error": "the requested process did not spawn before the orientation deadline",
+                "rolled_back": false,
+                "process_tag": tag,
+                "token": item.target.token,
+                "requested_orientation": item.target.requested_orientation,
+                "rotation": item.target.rotation,
+                "generation": item.target.generation,
+            });
+            eprintln!(
+                "acos-art: orientation: process {tag} did not spawn before the deadline for token={:#x} rotation={}",
+                item.target.token, item.target.rotation
+            );
+            evidence.push(record);
+        }
+    }
+    let targets = take_orientation_targets(live);
+    let Some(effective) = targets.into_iter().max_by_key(|target| target.generation) else {
+        return false;
+    };
+    let target_tag = effective.process_tag;
+    if target_tag != 0 && !secondary.guests.contains_key(&target_tag) {
+        deferred.insert(
+            target_tag,
+            DeferredOrientation {
+                target: effective,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        );
+        return true;
+    }
+    deferred.remove(&target_tag);
+    let mut tags = active_orientation_process_tags(live, secondary);
+    if !tags.contains(&target_tag)
+        && (target_tag == 0 || secondary.guests.contains_key(&target_tag))
+    {
+        tags.push(target_tag);
+    }
+    tags.sort_by_key(|tag| (*tag != target_tag, *tag));
+    for tag in tags {
+        let generation = if tag == 0 {
+            0
+        } else {
+            secondary
+                .guests
+                .get(&tag)
+                .map(|guest| guest.spec.instance)
+                .unwrap_or(0)
+        };
+        let session = probe_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_id
+            .clone();
+        let identity = RotateIdentity {
+            session,
+            tag,
+            generation,
+        };
+        let result = if tag == 0 {
+            let mut channel = RotateChannel::Primary {
+                writer: guest_stdin,
+                child: primary_child,
+            };
+            apply_rotate_for_process(
+                live,
+                probe_state,
+                shared_rotation,
+                &mut channel,
+                tag,
+                identity,
+                effective.rotation,
+                frame_wait,
+            )
+        } else {
+            let Some(guest) = secondary.guests.get_mut(&tag) else {
+                continue;
+            };
+            let mut channel = RotateChannel::Secondary { guest };
+            apply_rotate_for_process(
+                live,
+                probe_state,
+                shared_rotation,
+                &mut channel,
+                tag,
+                identity,
+                effective.rotation,
+                frame_wait,
+            )
+        };
+        match result {
+            Ok(applied) => {
+                evidence.push(serde_json::json!({
+                    "cmd": "orientation",
+                    "event": "orientation",
+                    "ok": true,
+                    "process_tag": tag,
+                    "requested_process_tag": target_tag,
+                    "token": effective.token,
+                    "requested_orientation": effective.requested_orientation,
+                    "rotation": applied.rotation,
+                    "generation": effective.generation,
+                    "probe_seq": applied.sample.seq,
+                    "frame_seq": applied.frame_seq,
+                    "width": applied.display.frame.width(),
+                    "height": applied.display.frame.height(),
+                }));
+            }
+            Err(failure) => {
+                let record = serde_json::json!({
+                    "cmd": "orientation",
+                    "event": "orientation",
+                    "ok": false,
+                    "code": failure.code,
+                    "error": failure.message,
+                    "guest_error": failure.guest_error,
+                    "rolled_back": failure.rolled_back,
+                    "process_tag": tag,
+                    "requested_process_tag": target_tag,
+                    "token": effective.token,
+                    "requested_orientation": effective.requested_orientation,
+                    "rotation": failure.rotation,
+                    "generation": effective.generation,
+                    "probe_seq": failure.probe_seq,
+                    "frame_seq": failure.frame_seq,
+                    "width": failure.attempted_display.frame.width(),
+                    "height": failure.attempted_display.frame.height(),
+                    "effective_rotation": failure.restored_display.rotation,
+                });
+                eprintln!(
+                    "acos-art: orientation: process {tag} request token={:#x} requested={} rotation={} failed: {} ({}, rolled_back={})",
+                    effective.token,
+                    effective.requested_orientation,
+                    failure.rotation,
+                    failure.message,
+                    failure.code,
+                    failure.rolled_back
+                );
+                evidence.push(record);
+                if failure.rolled_back || tag == target_tag {
+                    break;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// The FIFO name a zygote child opens for its demand-probe channel. Kept here
@@ -9967,6 +10660,8 @@ enum ServeEvent {
     /// process. The launcher owns the processes, so the request is handled on
     /// this thread like any other session event.
     SpawnWake,
+    /// U3: the peer published an app-originated orientation request.
+    OrientationWake,
 }
 
 /// VIEW1a: the live-view frame source.
@@ -10735,6 +11430,10 @@ fn interactive_serve(
     // the peer thread hands over.
     secondary: &mut SecondaryPool,
     spawn_rx: mpsc::Receiver<acos_services::ams::ProcessSpawnRequest>,
+    // U3: current display rotation shared with late-spawned guests, and the
+    // peer's wake channel for app-originated orientation requests.
+    shared_rotation: Arc<AtomicU8>,
+    orientation_rx: mpsc::Receiver<()>,
     // MPROC5c: how long a lazily spawned process may hold nothing before it is
     // killed (stock cached-process policy); `0` disables the kill.
     idle_kill: Duration,
@@ -10770,6 +11469,11 @@ fn interactive_serve(
     // where no frame ever follows it.
     let mut skipped_frame = SkippedTraversalFrameBudget::new(SKIPPED_TRAVERSAL_NO_FRAME_BUDGET);
     let mut marker_text: Option<String> = None;
+    let frame_wait = Duration::from_secs(env_u64("ACOSLAUNCH_FRAME_WAIT_SECS", 15));
+    // U3: app-originated orientation requests are drained during startup and
+    // live use, independent of CLI input.
+    let mut deferred_orientations: std::collections::BTreeMap<u32, DeferredOrientation> =
+        std::collections::BTreeMap::new();
     // Startup: the real Activity is resumed, the guest probe has produced a
     // sample, and C1 has stored at least one buffer. Ready means all three.
     loop {
@@ -10806,6 +11510,17 @@ fn interactive_serve(
             }
         }
         cgroup.sample();
+        drain_orientation_requests(
+            live,
+            probe_state,
+            shared_rotation.as_ref(),
+            &mut guest_stdin,
+            child,
+            secondary,
+            &mut deferred_orientations,
+            &mut evidence,
+            frame_wait,
+        );
         let marker_path = staging.join("activity-resumed.marker");
         let marker = marker_path.is_file();
         // Read the marker once it carries the evidence field (a partial read is
@@ -10820,6 +11535,11 @@ fn interactive_serve(
         let probe = latest_probe(probe_state);
         let generation = latest_generation(live);
         if marker && probe.is_some() && generation > 0 {
+            // U3: never publish ready while a startup orientation request is
+            // still unread; a request published after the drain above runs now.
+            if orientation_queue_pending(live) {
+                continue;
+            }
             break;
         }
         // S3a/S3PERF: the guest reported a skipped first traversal and no live
@@ -10975,6 +11695,16 @@ fn interactive_serve(
 
     // stdin -> channel, so the loop is event-driven (H4: no 100 ms idle poll).
     let (ctx, crx) = mpsc::channel::<ServeEvent>();
+    {
+        let orientation_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            while orientation_rx.recv().is_ok() {
+                if orientation_ctx.send(ServeEvent::OrientationWake).is_err() {
+                    return;
+                }
+            }
+        });
+    }
     let stdin_ctx = ctx.clone();
     std::thread::spawn(move || {
         use std::io::BufRead;
@@ -11055,7 +11785,6 @@ fn interactive_serve(
     let session_deadline =
         Instant::now() + Duration::from_secs(env_u64("ACOSLAUNCH_SESSION_SECS", 900));
     let ack_wait = Duration::from_millis(env_u64("ACOS_INPUT_ACK_MS", 2500));
-    let frame_wait = Duration::from_secs(env_u64("ACOSLAUNCH_FRAME_WAIT_SECS", 15));
     let clean: bool;
     let mut last_capture_fnv: Option<u64> = None;
     let mut panel_touch = PanelTouchState::default();
@@ -11067,6 +11796,17 @@ fn interactive_serve(
         for record in secondary.reap(probe_state) {
             evidence.push(record);
         }
+        drain_orientation_requests(
+            live,
+            probe_state,
+            shared_rotation.as_ref(),
+            &mut guest_stdin,
+            child,
+            secondary,
+            &mut deferred_orientations,
+            &mut evidence,
+            frame_wait,
+        );
         // MPROC5c: the idle kill runs before every wait, and the wait itself is
         // bounded by the next idle deadline, so an idle process is killed on
         // time without a polling timer.
@@ -11084,6 +11824,13 @@ fn interactive_serve(
                 wait = wait.min(deadline.saturating_duration_since(Instant::now()));
             }
         }
+        if let Some(deadline) = deferred_orientations
+            .values()
+            .map(|item| item.deadline)
+            .min()
+        {
+            wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+        }
         let line = match crx.recv_timeout(wait) {
             Ok(ServeEvent::SpawnWake) => {
                 drain_pending_spawns(
@@ -11093,6 +11840,7 @@ fn interactive_serve(
                 );
                 continue;
             }
+            Ok(ServeEvent::OrientationWake) => continue,
             Ok(ServeEvent::Line(line)) => line,
             Ok(ServeEvent::ChildExited) => {
                 if let Some(d) = dog {
@@ -12492,14 +13240,12 @@ fn interactive_serve(
                 }
             }
             "rotate" | "panel_rotate" => {
-                // ROT3: a display rotation is a WMS operation plus a
-                // configuration change in the guest. The host rotates the
-                // live `WmsState` display first (so every later `relayout`
-                // reply carries the new frame + MergedConfiguration), then
-                // asks the guest to build the new `Configuration` and let
-                // `ActivityThread.handleConfigurationChanged` decide
-                // relaunch vs `onConfigurationChanged` from the manifest's
-                // real `ActivityInfo.configChanges`.
+                // ROT3/U3: one shared display-rotation operation for the CLI op
+                // and app-originated orientation requests. The helper refuses a
+                // missing/closed writer before changing geometry, sends ROTATE,
+                // rotates WMS/ATMS/shared state, waits for a fresh guest ack and
+                // binds a newer C1 frame at the rotated bounds; any failure after
+                // the change rolls the geometry back and reports it.
                 let rotation = request
                     .get("rotation")
                     .and_then(|v| v.as_i64())
@@ -12524,28 +13270,7 @@ fn interactive_serve(
                     evidence.push(reply);
                     continue;
                 };
-                // U2: route ROTATE to the foreground process's own owned
-                // control channel. The host rotates WMS only after the line
-                // reached that channel, so a missing or closed writer leaves
-                // the display untouched.
                 let foreground = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
-                if live
-                    .wms
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .multi_window_active()
-                {
-                    let reply = serde_json::json!({
-                        "ok": false,
-                        "cmd": cmd,
-                        "code": "UNSUPPORTED_ANDROID_API",
-                        "error": "rotate while a multiwindow split or freeform task is active is not \
-                                  implemented; call the multiwindow `exit` control op before rotating",
-                    });
-                    protocol_write(&reply);
-                    evidence.push(reply);
-                    continue;
-                }
                 let session = probe_state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -12575,117 +13300,108 @@ fn interactive_serve(
                     tag: foreground,
                     generation,
                 };
-                let before = process_probe_sample(probe_state, foreground)
-                    .map(|p| p.seq)
-                    .unwrap_or(0);
-                let write_deadline = Instant::now() + Duration::from_millis(500);
-                let writer = if foreground == 0 {
-                    guest_stdin.as_mut()
+                let result = if foreground == 0 {
+                    let mut channel = RotateChannel::Primary {
+                        writer: &mut guest_stdin,
+                        child,
+                    };
+                    apply_rotate_for_process(
+                        live,
+                        probe_state,
+                        shared_rotation.as_ref(),
+                        &mut channel,
+                        foreground,
+                        identity,
+                        rotation as u8,
+                        frame_wait,
+                    )
                 } else {
-                    secondary
+                    let guest = secondary
                         .guests
                         .get_mut(&foreground)
-                        .and_then(|guest| guest.control.as_mut())
+                        .expect("foreground guest checked above");
+                    let mut channel = RotateChannel::Secondary { guest };
+                    apply_rotate_for_process(
+                        live,
+                        probe_state,
+                        shared_rotation.as_ref(),
+                        &mut channel,
+                        foreground,
+                        identity,
+                        rotation as u8,
+                        frame_wait,
+                    )
                 };
-                let display = match rotate_after_control(
-                    writer,
-                    rotation as u8,
-                    write_deadline,
-                    || {
-                        live.wms
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .rotate(rotation as u8)
-                    },
-                ) {
-                    Ok(display) => display,
-                    Err(error) => {
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": "NO_GUEST_CONTROL",
-                            "error": format!(
-                                "rotate for foreground process {foreground} was refused before WMS changed: {}",
-                                error.detail()
-                            ),
-                            "session": identity.session,
-                            "process_tag": foreground,
-                            "tree_process": foreground,
-                            "generation": generation,
-                        });
-                        protocol_write(&reply);
-                        evidence.push(reply);
-                        continue;
-                    }
-                };
-                // The reply is bound to a *new* probe sample from the intended
-                // active process instance, never a stale sample or another
-                // process's sample.
-                let deadline = Instant::now() + frame_wait;
-                let wait = if foreground == 0 {
-                    wait_for_rotate_sample(probe_state, &identity, before, deadline, || {
-                        child.try_wait().ok().flatten()
-                    })
-                } else {
-                    wait_for_rotate_sample(probe_state, &identity, before, deadline, || {
-                        secondary
-                            .guests
-                            .get_mut(&foreground)
-                            .and_then(|guest| guest.child.try_wait().ok().flatten())
-                    })
-                };
-                match wait {
-                    RotateWait::Fresh(sample) => {
+                match result {
+                    Ok(applied) => {
                         let reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
-                            "session": identity.session,
+                            "session": applied.identity.session,
                             "process_tag": foreground,
                             "tree_process": foreground,
-                            "generation": generation,
+                            "generation": applied.identity.generation,
                             "rotation": rotation,
-                            "width": display.frame.width(),
-                            "height": display.frame.height(),
-                            "probe_seq": sample.seq,
-                            "frame_seq": latest_generation(live),
-                            "tree": sample.tree,
+                            "width": applied.display.frame.width(),
+                            "height": applied.display.frame.height(),
+                            "probe_seq": applied.sample.seq,
+                            "frame_seq": applied.frame_seq,
+                            "tree": applied.sample.tree,
                         });
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
-                    RotateWait::Exited(status) => {
-                        let reply = guest_exit_reply_for(
-                            cmd,
-                            format!(
-                                "foreground process {foreground} exited before it published a rotated probe: {status}"
-                            ),
-                            probe_state,
-                            foreground,
-                            generation,
-                            secondary_eof.as_deref(),
-                            Some(status),
-                            serde_json::json!({
-                                "session": identity.session,
+                    Err(failure) => {
+                        let reply = match failure.code {
+                            "UNSUPPORTED_ANDROID_API" => serde_json::json!({
+                                "ok": false,
+                                "cmd": cmd,
+                                "code": failure.code,
+                                "error": failure.message,
+                            }),
+                            "NO_GUEST_CONTROL" => serde_json::json!({
+                                "ok": false,
+                                "cmd": cmd,
+                                "code": failure.code,
+                                "error": failure.message,
+                                "session": failure.identity.session,
                                 "process_tag": foreground,
                                 "tree_process": foreground,
-                                "generation": generation,
-                                "rotation": rotation,
+                                "generation": failure.identity.generation,
                             }),
-                        );
-                        protocol_write(&reply);
-                        evidence.push(reply);
-                    }
-                    RotateWait::Timeout => {
-                        // No fresh sample for the intended instance: fail
-                        // closed with a structured error, never a pass.
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": "NO_FRESH_TREE",
-                            "error": "the target process published no probe sample at the rotated size",
-                            "session": identity.session,
-                            "process_tag": foreground,
-                            "tree_process": foreground,
-                            "generation": generation,
-                            "rotation": rotation,
-                            "width": display.frame.width(),
-                            "height": display.frame.height(),
-                        });
+                            "GUEST_EXITED" => guest_exit_reply_for(
+                                cmd,
+                                failure.message.clone(),
+                                probe_state,
+                                foreground,
+                                failure.identity.generation,
+                                secondary_eof.as_deref(),
+                                failure.exit_status,
+                                serde_json::json!({
+                                    "session": failure.identity.session,
+                                    "process_tag": foreground,
+                                    "tree_process": foreground,
+                                    "generation": failure.identity.generation,
+                                    "rotation": rotation,
+                                    "rolled_back": failure.rolled_back,
+                                }),
+                            ),
+                            _ => serde_json::json!({
+                                "ok": false,
+                                "cmd": cmd,
+                                "code": failure.code,
+                                "error": failure.message,
+                                "session": failure.identity.session,
+                                "process_tag": foreground,
+                                "tree_process": foreground,
+                                "generation": failure.identity.generation,
+                                "rotation": rotation,
+                                "width": failure.attempted_display.frame.width(),
+                                "height": failure.attempted_display.frame.height(),
+                                "rolled_back": failure.rolled_back,
+                                "guest_error": failure.guest_error,
+                                "effective_rotation": failure.restored_display.rotation,
+                            }),
+                        };
                         protocol_write(&reply);
                         evidence.push(reply);
                     }

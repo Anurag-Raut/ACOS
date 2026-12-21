@@ -686,6 +686,7 @@ public final class LaunchMain {
 
     static void run(long t0) throws Throwable {
         registerNatives();
+        initInitialRotation();
         installRuntimeDiagnostics();
         disableWindowRenderer();
         new File(sOut).mkdirs();
@@ -865,6 +866,9 @@ public final class LaunchMain {
                         && "activity-resumed".equals(sUntil)
                         && sActivity != null;
         installTopFinishHook();
+        // U3: read control lines before the watcher runs, so a ROTATE sent
+        // during startup/attach is consumed even before the first traversal.
+        startControlReader(null);
 
         // The bindApplication H message is already posted; run the real main
         // looper. The watcher acts as the AMS side of the protocol: it waits for
@@ -1133,6 +1137,36 @@ public final class LaunchMain {
             new java.util.concurrent.atomic.AtomicLong();
     static volatile String sTimeCmdError = "";
     static volatile long sTimeOffsetMs = 0;
+
+    // U3: rotation command counters. A probe sample reports the guest's own
+    // count of finished/failed ROTATE commands at the start of its walk, the
+    // same ack rule WINDOW/TIME already use. The count is bumped only after the
+    // configuration dispatch (or the same-rotation no-op) completed, and the
+    // current rotation travels with every sample.
+    static final java.util.concurrent.atomic.AtomicLong sRotationCmdDone =
+            new java.util.concurrent.atomic.AtomicLong();
+    static final java.util.concurrent.atomic.AtomicLong sRotationCmdFailed =
+            new java.util.concurrent.atomic.AtomicLong();
+    static volatile String sRotationCmdError = "";
+    static volatile int sPendingRotationTarget = -1;
+    static volatile boolean sRotationRetryArmed = false;
+    static volatile boolean sControlReaderStarted = false;
+
+    static void rotationCmdFinished(boolean failed, String error) {
+        if (failed) {
+            sRotationCmdError = error == null ? "" : error;
+            sRotationCmdFailed.incrementAndGet();
+        } else {
+            sRotationCmdError = "";
+        }
+        sRotationCmdDone.incrementAndGet();
+        sDirtyAtMs = 0;
+        sTreeDirty.set(true);
+        synchronized (sProbeWake) {
+            sProbeRequested = true;
+            sProbeWake.notifyAll();
+        }
+    }
 
     static void timeCmdFinished(boolean failed, String error) {
         if (failed) {
@@ -2203,16 +2237,31 @@ public final class LaunchMain {
     static int sBasePanelW = -1;
     static int sBasePanelH = -1;
 
-    static Configuration rotatedConfiguration(int rotation) {
+    static void applyPanelGeometryForRotation(int rotation) {
         if (sBasePanelW < 0) {
             sBasePanelW = PANEL_W;
             sBasePanelH = PANEL_H;
         }
-        boolean odd = (rotation % 2) != 0;
+        boolean odd = ((rotation % 4) + 4) % 4 % 2 != 0;
         PANEL_W = odd ? sBasePanelH : sBasePanelW;
         PANEL_H = odd ? sBasePanelW : sBasePanelH;
         APP_W = PANEL_W;
         APP_H = REPORT_INSETS ? PANEL_H : PANEL_H - STATUS_INSET - NAV_INSET;
+    }
+
+    /** U3: boot at the host's current display rotation (late-spawned process). */
+    static void initInitialRotation() {
+        if (sBasePanelW < 0) {
+            sBasePanelW = PANEL_W;
+            sBasePanelH = PANEL_H;
+        }
+        int want = envInt("ACOSLAUNCH_INITIAL_ROTATION", 0);
+        sRotation = ((want % 4) + 4) % 4;
+        applyPanelGeometryForRotation(sRotation);
+    }
+
+    static Configuration rotatedConfiguration(int rotation) {
+        applyPanelGeometryForRotation(rotation);
         Configuration cfg = displayConfiguration();
         cfg.orientation = PANEL_W > PANEL_H
                 ? Configuration.ORIENTATION_LANDSCAPE
@@ -2288,10 +2337,49 @@ public final class LaunchMain {
      * relayout on the (possibly new) resumed Activity's decor and publish one
      * probe sample at the new size. This is the rotation's bound frame.
      */
+    /**
+     * U3: report each live window's requested visible types to WMS after a
+     * display rotation. An existing window keeps its old InsetsState until the
+     * guest reports again; refreshing before the forced relayout makes
+     * in-place configuration changes receive the rotated system bars.
+     */
+    static void refreshWindowInsetsAfterRotation(Object thread) {
+        if (thread == null) return;
+        try {
+            Object activities = get(thread, "mActivities");
+            if (!(activities instanceof java.util.Map)) return;
+            for (Object rec : ((java.util.Map<?, ?>) activities).values()) {
+                Object act = get(rec, "activity");
+                if (act == null || Boolean.TRUE.equals(get(act, "mFinished"))) continue;
+                try {
+                    Object window = act.getClass().getMethod("getWindow").invoke(act);
+                    Object decor = window.getClass().getMethod("getDecorView").invoke(window);
+                    if (!(decor instanceof View)) continue;
+                    Object vr = windowRoot(decor);
+                    if (vr == null) continue;
+                    Object controller = get(vr, "mInsetsController");
+                    Object host = get(controller, "mHost");
+                    Object requested = get(controller, "mReportedRequestedVisibleTypes");
+                    if (host == null || !(requested instanceof Integer)) continue;
+                    java.lang.reflect.Method update = host.getClass()
+                            .getMethod("updateRequestedVisibleTypes", int.class);
+                    update.setAccessible(true);
+                    update.invoke(host, ((Integer) requested).intValue());
+                } catch (Throwable t) {
+                    System.out.println("ACOSLAUNCH MARK rotate-insets-refresh-failed "
+                            + unwrap(t));
+                }
+            }
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK rotate-insets-refresh-failed " + unwrap(t));
+        }
+    }
+
     static void finishRotation(int target, boolean relaunch, String rung, int handled) {
         Object activity = null;
         try {
             Object thread = sThread;
+            refreshWindowInsetsAfterRotation(thread);
             activity = thread == null ? null : resumedActivity(thread);
             if (activity != null) {
                 Object window = activity.getClass().getMethod("getWindow").invoke(activity);
@@ -2312,13 +2400,10 @@ public final class LaunchMain {
         } catch (Throwable t) {
             System.out.println("ACOSLAUNCH MARK rotate-relayout-failed " + unwrap(t));
         }
-        // One sample at the new size backs the host's reply.
-        sDirtyAtMs = 0;
-        sTreeDirty.set(true);
-        synchronized (sProbeWake) {
-            sProbeRequested = true;
-            sProbeWake.notifyAll();
-        }
+        // One sample at the new size backs the host's reply. The command
+        // counter is bumped before the sample is emitted so a sample that
+        // claims done>=N really walked the rotated tree.
+        rotationCmdFinished(false, "");
         System.out.println("ACOSLAUNCH MARK rotate rotation=" + target
                 + " relaunch=" + relaunch + " via=" + rung
                 + " handled=0x" + Integer.toHexString(handled)
@@ -2604,10 +2689,6 @@ public final class LaunchMain {
             throw new IllegalStateException("no ActivityThread.mActivities map");
         }
         java.util.Map<?, ?> map = (java.util.Map<?, ?>) activities;
-        Object currentRecord = sCurrentToken == null ? null : map.get(sCurrentToken);
-        if (currentRecord == null) {
-            throw new IllegalStateException("no ActivityClientRecord for token");
-        }
         java.util.ArrayList<Object[]> pairs = new java.util.ArrayList<Object[]>();
         for (java.util.Map.Entry<?, ?> entry : map.entrySet()) {
             Object rec = entry.getValue();
@@ -2641,7 +2722,16 @@ public final class LaunchMain {
             }
             Object existingOverride = get(r, "overrideConfig");
             Configuration override;
-            if (existingOverride instanceof Configuration) {
+            if ((changeBits & rotationBitsStatic) == rotationBitsStatic) {
+                // A display rotation replaces the full global configuration.
+                // The host's window relayout can leave a full old-display
+                // configuration in `r.overrideConfig`; applying that stale
+                // override on top of the rotated global config would relaunch
+                // the Activity into the old orientation. Start a fresh empty
+                // override for the rotated configuration.
+                override = new Configuration();
+                override.setTo(new Configuration());
+            } else if (existingOverride instanceof Configuration) {
                 override = new Configuration((Configuration) existingOverride);
             } else {
                 override = new Configuration();
@@ -2699,7 +2789,7 @@ public final class LaunchMain {
                 hac.invoke(thread, args);
                 rung = "handleActivityConfigurationChanged";
             }
-            if (token == sCurrentToken) {
+            if (token == sCurrentToken || result.rung.isEmpty()) {
                 result.relaunch = relaunch;
                 result.rung = rung;
                 result.handled = handled;
@@ -3057,6 +3147,65 @@ public final class LaunchMain {
                     | android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE
                     | android.content.pm.ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE;
 
+    static boolean hasLiveActivityRecords(Object thread) {
+        if (thread == null) return false;
+        Object activities = get(thread, "mActivities");
+        if (!(activities instanceof java.util.Map)) return false;
+        for (Object rec : ((java.util.Map<?, ?>) activities).values()) {
+            Object act = get(rec, "activity");
+            if (act != null && !Boolean.TRUE.equals(get(act, "mFinished"))) return true;
+        }
+        return false;
+    }
+
+    static void requestProbeSample() {
+        sDirtyAtMs = 0;
+        sTreeDirty.set(true);
+        synchronized (sProbeWake) {
+            sProbeRequested = true;
+            sProbeWake.notifyAll();
+        }
+    }
+
+    /** U3: hold a rotation requested before the ActivityThread/record exists. */
+    static void queuePendingRotation(final int target) {
+        sPendingRotationTarget = target;
+        System.out.println("ACOSLAUNCH MARK rotate-queued rotation=" + target);
+        System.out.flush();
+        if (sRotationRetryArmed) return;
+        sRotationRetryArmed = true;
+        final android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
+        final long deadline = System.currentTimeMillis() + 10000L;
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                int pending = sPendingRotationTarget;
+                if (pending < 0) {
+                    sRotationRetryArmed = false;
+                    return;
+                }
+                if (System.currentTimeMillis() >= deadline) {
+                    sPendingRotationTarget = -1;
+                    sRotationRetryArmed = false;
+                    String msg = "no live Activity record before rotate deadline";
+                    System.out.println("ACOSLAUNCH MARK rotate-failed rotation=" + pending
+                            + " error=" + msg);
+                    System.out.flush();
+                    rotationCmdFinished(true, msg);
+                    return;
+                }
+                if (hasLiveActivityRecords(sThread)) {
+                    sPendingRotationTarget = -1;
+                    sRotationRetryArmed = false;
+                    applyRotation(pending);
+                    return;
+                }
+                main.postDelayed(this, 16L);
+            }
+        }, 16L);
+    }
+
+    /** U3: apply one resolved rotation to every live Activity in this process. */
     static void applyRotation(int want) {
         final int target = ((want % 4) + 4) % 4;
         final int rotationBits =
@@ -3064,152 +3213,65 @@ public final class LaunchMain {
                         | android.content.pm.ActivityInfo.CONFIG_SCREEN_LAYOUT
                         | android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE
                         | android.content.pm.ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE;
+        Object thread = sThread;
+        if (thread == null || !hasLiveActivityRecords(thread)) {
+            queuePendingRotation(target);
+            return;
+        }
+        if (target == sRotation) {
+            // Same-rotation request: no lifecycle callback, no relaunch. The
+            // command still completes and produces a fresh sample at target.
+            requestProbeSample();
+            rotationCmdFinished(false, "");
+            System.out.println("ACOSLAUNCH MARK rotate rotation=" + target
+                    + " relaunch=false via=noop handled=0x0 panel="
+                    + PANEL_W + "x" + PANEL_H);
+            System.out.flush();
+            return;
+        }
+        final int prevRotation = sRotation;
+        final int prevPanelW = PANEL_W;
+        final int prevPanelH = PANEL_H;
+        final int prevAppW = APP_W;
+        final int prevAppH = APP_H;
         try {
-            Object thread = sThread;
-            if (thread == null) throw new IllegalStateException("no ActivityThread");
             Configuration cfg = rotatedConfiguration(target);
             sRotation = target;
-            Class<?> at = Class.forName("android.app.ActivityThread");
-            java.lang.reflect.Method hcc =
-                    at.getMethod("handleConfigurationChanged", Configuration.class, int.class);
-            hcc.invoke(thread, cfg, 0);
-            Object r = null;
-            Object activities = get(thread, "mActivities");
-            if (activities instanceof java.util.Map && sCurrentToken != null) {
-                r = ((java.util.Map<?, ?>) activities).get(sCurrentToken);
-            }
-            if (r == null) {
-                throw new IllegalStateException("no ActivityClientRecord for token");
-            }
-            Object ai = get(r, "activityInfo");
-            int handled = 0;
-            if (ai != null) {
-                // `ActivityInfo.getRealConfigChanged()` is `@hide`.
-                try {
-                    java.lang.reflect.Method g = ai.getClass().getMethod("getRealConfigChanged");
-                    handled = (Integer) g.invoke(ai);
-                } catch (Throwable t) {
-                    System.out.println("ACOSLAUNCH MARK rotate-getRealConfigChanged-failed "
-                            + unwrap(t));
-                }
-            }
-            boolean relaunch = (handled & rotationBits) != rotationBits;
-            String rung = relaunch ? "relaunch" : "config-change";
-            Class<?> rec = Class.forName("android.app.ActivityThread$ActivityClientRecord");
-            // The window-info argument class differs across the 14 tag and
-            // this image (`android.window.ActivityWindowInfo` is absent from
-            // the boot image), so the relaunch/configuration entry points are
-            // *discovered* by name and their arguments filled by type. A null
-            // window-info is what AOSP's own local paths pass when there is
-            // none to report.
-            Object windowInfo = newWindowInfo();
-            if (relaunch) {
-                // ROT4: the *AMS* side of a relaunch, which ROT3 was missing.
-                //
-                // `scheduleRelaunchActivity(IBinder)` cannot be used with this
-                // Activity: it calls `scheduleRelaunchActivityIfPossible`,
-                // whose first guard is
-                // `... || r.token instanceof Binder -> return`, and this
-                // Activity is attached with a local `Binder` token (the same
-                // guard `ActivityGroup` activities hit). So nothing was ever
-                // put on `mRelaunchingActivities`, and
-                // `handleRelaunchActivity` then aborted at its own guard
-                // ("activity not relaunching") and returned:
-                // `handleRelaunchActivityInner` (pause -> stop(saveState) ->
-                // destroy -> launch(state restored)) never ran. The tree kept
-                // the old instance, which is why the count survived a
-                // "relaunch" that delivered no lifecycle callbacks.
-                //
-                // The framework's entry point for the caller that *does* own
-                // the record (AMS, and here the local test harness) is
-                // `prepareRelaunchActivity`: it creates the relaunch record on
-                // `mRelaunchingActivities` and returns it, which is exactly
-                // what `handleRelaunchActivity` resolves the token against.
-                Class<?> pta =
-                        Class.forName("android.app.servertransaction.PendingTransactionActions");
-                java.lang.reflect.Constructor<?> ctor = pta.getDeclaredConstructor();
-                ctor.setAccessible(true);
-                Object actions = ctor.newInstance();
-                Class<?> merged = Class.forName("android.util.MergedConfiguration");
-                java.lang.reflect.Constructor<?> mergedCtor =
-                        merged.getConstructor(Configuration.class, Configuration.class);
-                mergedCtor.setAccessible(true);
-                // Empty override: `Configuration.updateFrom` treats an empty
-                // config as "no delta", the same as a null override.
-                Object mergedConfig = mergedCtor.newInstance(cfg, new Configuration());
-                // ROT4: deliver the relaunch the way AMS does — one stock
-                // `ClientTransaction` whose item is `ActivityRelaunchItem`,
-                // executed by the framework's own `TransactionExecutor` on the
-                // main thread. Its `preExecute` calls
-                // `ActivityThread.prepareRelaunchActivity` (which is what puts
-                // the record on `mRelaunchingActivities`); `execute` calls
-                // `handleRelaunchActivity`, whose inner path runs pause ->
-                // stop(saveState) -> destroy -> launch(state restored).
-                //
-                // Calling `handleRelaunchActivity` by hand (ROT3) is not enough:
-                // nothing was ever prepared on `mRelaunchingActivities` because
-                // `scheduleRelaunchActivity(token)` refuses a local `Binder`
-                // token (`r.token instanceof Binder` guard in
-                // `scheduleRelaunchActivityIfPossible`), so it aborted before
-                // any lifecycle callback. Driving the item itself keeps that
-                // ordering in the framework, not in this harness.
-                Class<?> ctxCls =
-                        Class.forName("android.app.servertransaction.ClientTransaction");
-                Class<?> iatCls = Class.forName("android.app.IApplicationThread");
-                Class<?> relaunchCls =
-                        Class.forName("android.app.servertransaction.ActivityRelaunchItem");
-                Class<?> resumeCls =
-                        Class.forName("android.app.servertransaction.ResumeActivityItem");
-                Object tx = ctxCls.getMethod("obtain", iatCls, IBinder.class)
-                        .invoke(null, sClient, sCurrentToken);
-                Object item = obtainRelaunchItem(relaunchCls, sCurrentToken, mergedConfig,
-                        windowInfo);
-                Object resumeItem = obtainResume(resumeCls);
-                java.util.ArrayList<Object> callbacks = new java.util.ArrayList<Object>();
-                callbacks.add(item);
-                setPrivateField(ctxCls, tx, "mActivityCallbacks", callbacks);
-                setPrivateField(ctxCls, tx, "mLifecycleStateRequest", resumeItem);
-                setPrivateFieldIfPresent(ctxCls, tx, "mTransactionItems", callbacks);
-                scheduleLocal(tx);
-                rung = "ActivityRelaunchItem(ClientTransaction)";
-            } else {
-                java.lang.reflect.Method hac = findMethod(
-                        at, "handleActivityConfigurationChanged",
-                        "android.app.ActivityThread$ActivityClientRecord");
-                if (hac == null) {
-                    throw new IllegalStateException(
-                            "ActivityThread.handleActivityConfigurationChanged is absent from "
-                                    + "this image");
-                }
-                hac.setAccessible(true);
-                // An empty override is not a zeroed Configuration (framework
-                // `Configuration.updateFrom` treats it as "no delta").
-                Configuration override = new Configuration();
-                override.setTo(new Configuration());
-                hac.invoke(thread, relaunchArgs(hac, r, override, windowInfo));
-                rung = "handleActivityConfigurationChanged";
-            }
-            // The transaction is *posted* to the same main looper this method
-            // runs on, so the relaunch executes after we return. Forcing the
-            // relayout and publishing the probe from a follow-up message means
-            // both happen on the **new** window: the previous ordering forced
-            // the old Activity's decor, and the relaunched window's first
-            // traversal was published as the rotation's frame (a transient
-            // layout that only the next input settled).
-            final int fTarget = target;
-            final boolean fRelaunch = relaunch;
-            final String fRung = rung;
-            final int fHandled = handled;
+            // Publish the new DisplayInfo (rotation + panel dimensions) before
+            // the framework builds the configuration for callbacks/relaunch.
+            refreshDisplayInfoForDensity();
+            refreshWindowInsetsAfterRotation(thread);
+            Configuration override = new Configuration();
+            override.setTo(new Configuration());
+            LiveConfigResult result = dispatchLiveConfiguration(
+                    thread, cfg, override, rotationBits);
+            final boolean fRelaunch = result.relaunch;
+            final String fRung = result.rung.isEmpty() ? "config-change" : result.rung;
+            final int fHandled = result.handled;
+            // The transaction is posted to the same main looper; publish the
+            // bound sample from a follow-up message so it walks the new window.
             new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
                 @Override
                 public void run() {
-                    finishRotation(fTarget, fRelaunch, fRung, fHandled);
+                    finishRotation(target, fRelaunch, fRung, fHandled);
                 }
             });
         } catch (Throwable t) {
-            System.out.println("ACOSLAUNCH MARK rotate-failed rotation=" + target + " " + unwrap(t));
+            sRotation = prevRotation;
+            PANEL_W = prevPanelW;
+            PANEL_H = prevPanelH;
+            APP_W = prevAppW;
+            APP_H = prevAppH;
+            try {
+                refreshDisplayInfoForDensity();
+            } catch (Throwable ignored) {
+            }
+            String msg = String.valueOf(unwrap(t));
+            System.out.println("ACOSLAUNCH MARK rotate-failed rotation=" + target
+                    + " error=" + msg);
             t.printStackTrace(System.out);
             System.out.flush();
+            rotationCmdFinished(true, msg);
         }
     }
 
@@ -4029,20 +4091,16 @@ public final class LaunchMain {
         }
     }
 
-    static void startLiveProbe(final Object activity) {
-        final android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
-        final java.util.concurrent.atomic.AtomicBoolean pending =
-                new java.util.concurrent.atomic.AtomicBoolean(false);
-        // P10: register the dirty listeners before the first sample and force
-        // one immediately (the launch `ready` line waits for a probe sample).
-        try {
-            Object window = activity.getClass().getMethod("getWindow").invoke(activity);
-            Object decor = window.getClass().getMethod("getDecorView").invoke(window);
-            if (decor instanceof View) watchProbeRoots((View) decor);
-        } catch (Throwable ignored) {
+    static volatile Object sProbeControlActivity;
+
+    /** U3: the guest's stdin control reader, started before the watcher. */
+    static void startControlReader(final Object activity) {
+        if (activity != null) sProbeControlActivity = activity;
+        synchronized (sProbeWake) {
+            if (sControlReaderStarted) return;
+            sControlReaderStarted = true;
         }
-        sDirtyAtMs = 0;
-        sTreeDirty.set(true);
+        final android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
         // P3b: the host writes one `PROBE` line to the guest's stdin when a
         // fast tree needs a sample now. The control thread only wakes the
         // probe thread; it never walks or mutates the view tree itself.
@@ -4254,7 +4312,7 @@ public final class LaunchMain {
                             main.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    clearTextOnMainThread(reqSeq, activity);
+                                    clearTextOnMainThread(reqSeq, sProbeControlActivity);
                                 }
                             });
                         } else if (word.toUpperCase().startsWith("COMMIT_TEXT")) {
@@ -4296,7 +4354,7 @@ public final class LaunchMain {
                             main.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    commitTextOnMainThread(reqSeq, text, activity);
+                                    commitTextOnMainThread(reqSeq, text, sProbeControlActivity);
                                 }
                             });
                         } else if (word.toUpperCase().startsWith("CANCEL_COMMIT_TEXT")) {
@@ -4337,6 +4395,23 @@ public final class LaunchMain {
         }, "acos-probe-control");
         control.setDaemon(true);
         control.start();
+    }
+
+    static void startLiveProbe(final Object activity) {
+        final android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
+        final java.util.concurrent.atomic.AtomicBoolean pending =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        // P10: register the dirty listeners before the first sample and force
+        // one immediately (the launch `ready` line waits for a probe sample).
+        try {
+            Object window = activity.getClass().getMethod("getWindow").invoke(activity);
+            Object decor = window.getClass().getMethod("getDecorView").invoke(window);
+            if (decor instanceof View) watchProbeRoots((View) decor);
+        } catch (Throwable ignored) {
+        }
+        sDirtyAtMs = 0;
+        sTreeDirty.set(true);
+        startControlReader(activity);
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -4605,6 +4680,10 @@ public final class LaunchMain {
         final long timeCmdDone = sTimeCmdDone.get();
         final long timeCmdFailed = sTimeCmdFailed.get();
         final String timeCmdError = sTimeCmdError;
+        final long rotationCmdDone = sRotationCmdDone.get();
+        final long rotationCmdFailed = sRotationCmdFailed.get();
+        final String rotationCmdError = sRotationCmdError;
+        final int rotationAtSample = sRotation;
         Object window = activity.getClass().getMethod("getWindow").invoke(activity);
         Object decor = window.getClass().getMethod("getDecorView").invoke(window);
         if (!(decor instanceof View)) return;
@@ -4736,6 +4815,10 @@ public final class LaunchMain {
                 .append(",\"time_cmd\":{\"done\":").append(timeCmdDone)
                 .append(",\"failed\":").append(timeCmdFailed)
                 .append(",\"error\":\"").append(jesc(timeCmdError)).append("\"}")
+                .append(",\"rotation\":").append(rotationAtSample)
+                .append(",\"rotation_cmd\":{\"done\":").append(rotationCmdDone)
+                .append(",\"failed\":").append(rotationCmdFailed)
+                .append(",\"error\":\"").append(jesc(rotationCmdError)).append("\"}")
                 .append(",\"windows\":[").append(windows).append("]")
                 .append(",\"tree\":{\"nodes\":[").append(nodes).append(']')
                 .append(",\"window_count\":").append(z)
@@ -8537,7 +8620,7 @@ public final class LaunchMain {
         setField(cls, info, "name", "Built-in Screen");
         setField(cls, info, "flags", 0);
         setField(cls, info, "type", 1);
-        setField(cls, info, "rotation", 0);
+        setField(cls, info, "rotation", sRotation);
         setField(cls, info, "modeId", 1);
         setField(cls, info, "defaultModeId", 1);
         // MPROC7: a real display always lists its modes. Without this array the
@@ -8555,7 +8638,9 @@ public final class LaunchMain {
         // (`supportedModes[0].getRefreshRate()`), and an accessibility service
         // samples `dispatchGesture` against it — a 60.0 here made the app report
         // `refresh_rate=60.0` where the framework's own constant is 60.000004.
-        Object mode = modeCtor.newInstance(1, PANEL_W, PANEL_H, REFRESH_RATE_HZ);
+        int modeW = sBasePanelW > 0 ? sBasePanelW : PANEL_W;
+        int modeH = sBasePanelH > 0 ? sBasePanelH : PANEL_H;
+        Object mode = modeCtor.newInstance(1, modeW, modeH, REFRESH_RATE_HZ);
         Object modes = java.lang.reflect.Array.newInstance(modeCls, 1);
         java.lang.reflect.Array.set(modes, 0, mode);
         setField(cls, info, "supportedModes", modes);
@@ -8629,7 +8714,6 @@ public final class LaunchMain {
      * uses when the manifest does not set them.
      */
     static int activityConfigChanges(String activity, boolean launcherEntry) {
-        if (launcherEntry) return (int) envLong("ACOSLAUNCH_CONFIG_CHANGES", 0);
         String table = System.getenv("ACOSLAUNCH_ACTIVITY_CONFIG_CHANGES");
         if (table != null) {
             for (String entry : table.split(",")) {
@@ -8642,6 +8726,7 @@ public final class LaunchMain {
                 }
             }
         }
+        if (launcherEntry) return (int) envLong("ACOSLAUNCH_CONFIG_CHANGES", 0);
         return android.content.pm.ActivityInfo.CONFIG_MCC | android.content.pm.ActivityInfo.CONFIG_MNC;
     }
 

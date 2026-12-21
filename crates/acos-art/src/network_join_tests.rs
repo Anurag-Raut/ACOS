@@ -93,6 +93,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         session_apks: Vec::new(),
         keystore_env: None,
         control_session: String::new(),
+        rotation: Arc::new(AtomicU8::new(0)),
         media_shim: None,
         media_session_props: None,
         app_data: data.join("app-data"),

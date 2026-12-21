@@ -490,6 +490,8 @@
             animations_on: None,
             window_cmd: None,
             time_cmd: None,
+            rotation: None,
+            rotation_cmd: None,
         }
     }
 
