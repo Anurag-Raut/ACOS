@@ -4854,3 +4854,65 @@ Committed unit coverage now includes:
 ### Metrics impact
 
 No release metric table, baseline, module count or startup path changed. `StorageService` and `ShortcutService` gained an `Arc<Mutex<PmsState>>` already shared by other services, and storage mutations now use descriptor-relative syscalls. No performance claim is made. Raw verification evidence is under `/home/user/acos-evidence/v0100/SJ-fix-extras/`; the worktree's disposable `.cache/target` is removed after evidence collection.
+
+## K2C · Complete software operations and refusal parity (`v0100/finish-k2c`)
+
+| Item | Result |
+|---|---|
+| Slice | K2C PASS |
+| Branch | `v0100/finish-k2c` |
+| Base | `e2f4debecd71a39bbf45370b5909091e17b052a8` (`origin/release/0.10.0`) |
+| Head | This commit (report committed with scoped work) |
+| Changed files | `Cargo.lock`, `crates/acos-services/Cargo.toml`, `crates/acos-services/src/modules/keystore.rs`, `crates/acos-services/tests/keystore_owner.rs`, `crates/acos-art/guest/java/dev/acos/art/SoftwareKeyStore.java`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`, `tools/keystore-k5b/run.sh`, `results/handoff/V0100/REPORT.md` |
+| Rust tests | `cargo test -p acos-services --test keystore_owner --test keystore_module`: `19 + 5 = 24 passed; 0 failed; 0 ignored` (owner tests grew from 15 to 19) |
+| K5b fidelity | `tools/keystore-k5b/run.sh "$run/fidelity" fidelity`: PASS, `100/100` named checks; host vault mode `700`, key record mode `600`, no group/world bits, no guest `app-data` keystore backing |
+| K5b other phases | `xsession` PASS (A `3/3`, B `8/8`); `default_off` PASS `2/2`; `explicit_real` PASS `100/100`; `explicit_off` PASS `2/2`; `inherited_on` PASS `100/100` |
+| 7 scenarios | `workability`: `ok=True total=7 passed=4 pinned_failed=3 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0 partial=True`; all 3 negative twins failed with exact `ASSERTION_FAILED` (`log assertion did not hold`) |
+| Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`: exit 0 (warnings only) |
+| Fixture build | `ACOS_APP_ONLY=keystore-probe tools/build/build-apps.sh`: exit 0, `keystore-probe.apk` 49,555 bytes |
+| Docs, layout, diff | MCP docs `1 + 14 + 4 = 19 passed; 0 failed`; `modules_doc` `2 passed; 0 failed`; `tools/verify/check-layout.sh`: `check-layout: ok`; `git diff --check`: exit 0 |
+| Owner memory | Session Controller hosts `acos.keystore` in-process: zero extra owner OS processes. Measured `acos-art` launcher RSS `17,648 kB` (`VmHWM 17,648 kB`, 7 threads), with only the single `bwrap` guest child. |
+| Raw evidence | `/home/user/acos-evidence/v0100/K2C/` (test/build/fidelity/K5b/scenario logs, workability JSON, owner memory sample, patch; outside Git) |
+| Report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Commands and counts
+
+```bash
+ACOS_APP_ONLY=keystore-probe tools/build/build-apps.sh          # exit 0, APK 49,555 bytes
+cargo test -p acos-services --test keystore_owner --test keystore_module  # 19 + 5 pass
+tools/keystore-k5b/run.sh "$run/fidelity" fidelity              # PASS 100/100
+tools/keystore-k5b/run.sh "$run/<phase>" <phase>                # all 5 other phases PASS
+tools/verify/workability.sh --tier 2 --profile release --no-build --only \
+  "scenario:keystore-owner,scenario:negative/keystore-owner-wrong,scenario:keystore-software,scenario:keystore-software-limits,scenario:negative/keystore-software-limits-wrong,scenario:keystore-atomic-write,scenario:negative/keystore-atomic-write-wrong"
+                                                                # passed=4 pinned_failed=3 failed=0
+cargo test -p acos-mcp --test docs --test guide --test documentation_args     # 19 pass
+cargo test -p acos-services --test modules_doc                 # 2 pass
+tools/verify/check-layout.sh && git diff --check                # ok / exit 0
+```
+
+### Design and key decisions
+
+- **Owner operation protocol:** `crates/acos-services/src/modules/keystore.rs` adds `BEGIN (13)`, `UPDATE_AAD (14)`, `UPDATE (15)`, `FINISH (16)` and `ABORT (17)`. Operation replies are uniform `(op_id int64, status int32, detail string16, data byte[])`. Authentication, ownership and stale-handle failures keep the existing structured Binder exceptions; cryptographic and policy refusals return typed `op_status` codes that the guest maps to exact Java exceptions (`AEADBadTagException`, `BadPaddingException`, `IllegalBlockSizeException`, `InvalidAlgorithmParameterException`, `InvalidKeyException`, `SignatureException`, `KeyPermanentlyInvalidatedException`).
+- **Owner-held crypto:** AES GCM (12-byte IV, AAD, 96–128-bit tag lengths), AES CBC/CTR/ECB, HMAC SHA-1/256/384/512, RSA PKCS#1/OAEP (SHA-1/256/384/512 with matching MGF1 digest), and RSA/EC signatures (`NONEwith*`, `SHA*withRSA`, `RSA/PSS`, `SHA*withECDSA`) execute in the owner over opaque handles. AES/HMAC run in-process; RSA and EC call host `openssl` with ephemeral `0600` key files inside the Session vault that are zeroed and unlinked after each operation. Secret and private key bytes never enter Binder replies, guest memory, argv, environment, logs or reports.
+- **Refusal parity:** `BEGIN`/`FINISH` enforce key purposes, block modes, paddings, digests, randomized-encryption-required (caller IV refused), validity windows (origination and consumption ends), stale generations, rotated/deleted keys, caller PID and owner package. Operations are bound to `(owner_uid, owner_pkg, handle_id, generation, caller_pid)`; `ROTATE`, `DELETE`, alias overwrite, `DELETE_ALIAS`, vault reload and `process_died` clear active operations.
+- **PKCS#1 v1.5 bad padding:** OpenSSL 3 enables implicit rejection for PKCS#1 decrypt. The owner decrypts raw (`rsa_padding_mode:none`) and verifies/unpads PKCS#1 v1.5 itself so bad padding deterministically returns `BAD_PADDING` instead of a fake success.
+- **Guest routing:** `SoftwareKeyStore.java` routes `GuardCipher`, `GuardSignature` and `GuardMac` to owner operations when the owner is bound; the legacy in-process provider path and non-keystore JCA candidate selection remain unchanged. Public-key-only `Signature.initVerify(PublicKey)` and `Cipher.init(ENCRYPT_MODE, PublicKey)` stay local as before.
+- **Probe and K5b script:** `KeystoreProbe.java` detects owner mode by reflection, exercises owner AES-GCM, HMAC, RSA sign, EC sign, imported private sign and imported AES-CBC, and adapts storage/persist checks to assert **no app-readable guest backing**. `tools/keystore-k5b/run.sh` now measures the host vault (`700` directory, `600` `*.key` records, no group/world bits) and asserts guest `app-data/acos-keystore` is absent in both `fidelity` and `xsession`, retaining all 100 fidelity check names and counts.
+
+### Before and after evidence
+
+- **Before (base `e2f4deb`):** owner had lifecycle and metadata only; owner-backed `GuardCipher`/`GuardSignature`/`GuardMac` refused crypto with K2C `InvalidKeyException`; legacy scenarios `keystore-software`, `keystore-software-limits` and `keystore-atomic-write` expected guest-readable `entries.properties` backing and were expected to fail per K2B report.
+- **During K2C (first preserved failure):** the first owner-mode fidelity launch ran 53 passing checks, then failed at `fidelity.k1.cipher.rsa_oaep_import` (`BadPaddingException: RSA decryption failed`) because OAEP used MGF1 SHA-1 while Conscrypt uses the same digest as the OAEP digest (`SHA-256`). After aligning `rsa_mgf1_md` with the OAEP digest, fidelity reached `100/100`. The existing failure evidence is in `/tmp/opencode/k2c-fidelity-test2/launch.json` and the final raw launch is archived under `/home/user/acos-evidence/v0100/K2C/fidelity/`.
+- **After:** `fidelity` `100/100` with host vault mode `700`, record mode `600`, no group/world entries and no guest `app-data` backing; `xsession` A `3/3`, B `8/8`, A alive during B `yes`, copied app-data contains no keystore material, and B cannot reach A's host vault path; all four other K5b phases pass. All 7 named scenarios pass or pin-fail correctly: positive `keystore-owner`, `keystore-software`, `keystore-software-limits`, `keystore-atomic-write` PASS; negative twins fail with `ASSERTION_FAILED` (`log assertion did not hold`). Owner Rust tests grew from 15 to 19 and cover AES GCM/CBC/CTR/ECB, HMAC RFC 4231 vectors, RSA PKCS#1/OAEP/PKCS#1/PSS/NONE signatures, EC NONE/SHA-1/256/384/512 signatures, refusals, validity, cross-package/cross-PID binding, abort, stale generations, rotate/delete/overwrite cleanup, client death and no secret leakage.
+- **Owner memory:** `acos.keystore` is an in-process Binder service inside the Session Controller, not a separate daemon. The sampled `acos-art` launcher held `17,648 kB` RSS (`VmHWM 17,648 kB`, 7 threads) with one `bwrap` guest child; the sample is in `/home/user/acos-evidence/v0100/K2C/owner_memory.txt`.
+
+### Unresolved failures and limitations
+
+- No failed named Rust test, release build, fixture build, K5b phase, scenario, doc check, layout check or diff check remains.
+- RSA and EC operations spawn a host `openssl` child per operation. Only vault key-file paths and non-secret options pass in argv; key files are Session-vault `0600`, zeroed and unlinked after each call.
+- Software-only fidelity limits remain unchanged: `SECURITY_LEVEL_SOFTWARE`, no TEE, no StrongBox, no attestation, no user-auth/biometric binding.
+- No full tier-2 scenario sweep or release metric run was performed in this slice; acceptance is the named K5b suite, 7 named scenarios, owner/module tests, release/fixture builds, docs, layout and diff checks.
+
+### Metrics impact
+
+- No release metric table or baseline changed and no performance claim is made. `security.keystore` stays opt-in; AES/HMAC operations add one Binder operation session per cipher/signature/MAC, and RSA/EC add one short-lived `openssl` child per finish. Owner memory adds no extra OS process; the observed launcher process total is `17,648 kB` RSS. Raw evidence remains under `/home/user/acos-evidence/v0100/K2C/`, and only this worktree's `.cache/target` is removed after evidence collection.

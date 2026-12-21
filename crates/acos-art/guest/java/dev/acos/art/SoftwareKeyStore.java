@@ -46,6 +46,7 @@ import java.security.spec.ECGenParameterSpec;
 import java.security.spec.KeySpec;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.Enumeration;
@@ -60,6 +61,7 @@ import javax.crypto.MacSpi;
 import javax.crypto.SecretKey;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.SecretKeyFactorySpi;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -495,6 +497,153 @@ public final class SoftwareKeyStore extends Provider {
     private static final int OP_DELETE_ALIAS = 10;
     private static final int OP_LIST_ALIASES = 11;
     private static final int OP_CONTAINS_ALIAS = 12;
+    private static final int OP_BEGIN = 13;
+    private static final int OP_UPDATE_AAD = 14;
+    private static final int OP_UPDATE = 15;
+    private static final int OP_FINISH = 16;
+    private static final int OP_ABORT = 17;
+
+    private static final int OP_KIND_CIPHER_ENCRYPT = 1;
+    private static final int OP_KIND_CIPHER_DECRYPT = 2;
+    private static final int OP_KIND_MAC = 3;
+    private static final int OP_KIND_SIGN = 4;
+
+    private static final int KS_OK = 0;
+    private static final int KS_KEY_NOT_YET_VALID = 1;
+    private static final int KS_KEY_EXPIRED = 2;
+    private static final int KS_INCOMPATIBLE_PURPOSE = 3;
+    private static final int KS_INCOMPATIBLE_ALGORITHM = 4;
+    private static final int KS_INCOMPATIBLE_BLOCK_MODE = 5;
+    private static final int KS_INCOMPATIBLE_PADDING = 6;
+    private static final int KS_INCOMPATIBLE_DIGEST = 7;
+    private static final int KS_CALLER_NONCE_PROHIBITED = 8;
+    private static final int KS_INVALID_NONCE = 9;
+    private static final int KS_AEAD_BAD_TAG = 10;
+    private static final int KS_BAD_PADDING = 11;
+    private static final int KS_ILLEGAL_BLOCK_SIZE = 12;
+    private static final int KS_SIGNATURE_ERROR = 13;
+    private static final int KS_INVALID_KEY = 14;
+    private static final int KS_UNSUPPORTED = 15;
+
+    private static final class OwnerOpResult {
+        long opId;
+        int status;
+        String detail;
+        byte[] data;
+    }
+
+    /**
+     * Transact one operation-protocol request. Replies carry the owner's
+     * status/refusal fields instead of a Binder exception so crypto failures
+     * keep their exact JCA exception type in the guest.
+     */
+    private static OwnerOpResult ownerOpCall(int code, Parcel data) {
+        Parcel reply = ownerTransact(code, data);
+        try {
+            OwnerOpResult result = new OwnerOpResult();
+            result.opId = reply.readLong();
+            result.status = reply.readInt();
+            result.detail = reply.readString();
+            byte[] payload = reply.createByteArray();
+            result.data = payload == null ? new byte[0] : payload;
+            return result;
+        } finally {
+            reply.recycle();
+        }
+    }
+
+    private static OwnerOpResult ownerBegin(long handleId, int generation, int opKind,
+            String transformation, byte[] iv, int tagLen) {
+        Parcel data = ownerNewParcel();
+        data.writeLong(handleId);
+        data.writeInt(generation);
+        data.writeInt(opKind);
+        data.writeString(transformation == null ? "" : transformation);
+        data.writeByteArray(iv == null ? new byte[0] : iv);
+        data.writeInt(tagLen);
+        return ownerOpCall(OP_BEGIN, data);
+    }
+
+    private static OwnerOpResult ownerUpdateAad(long opId, byte[] aad, int off, int len) {
+        Parcel data = ownerNewParcel();
+        data.writeLong(opId);
+        data.writeByteArray(len == 0 ? new byte[0] : Arrays.copyOfRange(aad, off, off + len));
+        return ownerOpCall(OP_UPDATE_AAD, data);
+    }
+
+    private static OwnerOpResult ownerUpdate(long opId, byte[] input, int off, int len) {
+        Parcel data = ownerNewParcel();
+        data.writeLong(opId);
+        data.writeByteArray(len == 0 ? new byte[0] : Arrays.copyOfRange(input, off, off + len));
+        return ownerOpCall(OP_UPDATE, data);
+    }
+
+    private static OwnerOpResult ownerFinish(long opId, byte[] input, int off, int len) {
+        Parcel data = ownerNewParcel();
+        data.writeLong(opId);
+        data.writeByteArray(len == 0 || input == null
+                ? new byte[0] : Arrays.copyOfRange(input, off, off + len));
+        return ownerOpCall(OP_FINISH, data);
+    }
+
+    private static OwnerOpResult ownerAbort(long opId) {
+        Parcel data = ownerNewParcel();
+        data.writeLong(opId);
+        return ownerOpCall(OP_ABORT, data);
+    }
+
+    /** Map an owner begin refusal status to the AOSP-shaped exception. */
+    private static void throwOwnerBeginRefusal(OwnerOpResult result)
+            throws InvalidKeyException, InvalidAlgorithmParameterException {
+        String detail = result.detail == null ? "" : result.detail;
+        switch (result.status) {
+            case KS_KEY_NOT_YET_VALID:
+                throw new android.security.keystore.KeyNotYetValidException();
+            case KS_KEY_EXPIRED:
+                throw new android.security.keystore.KeyExpiredException();
+            case KS_CALLER_NONCE_PROHIBITED:
+                throw new InvalidAlgorithmParameterException("Caller-provided IV not permitted");
+            case KS_INVALID_NONCE:
+                throw new InvalidAlgorithmParameterException("Invalid IV");
+            case KS_INCOMPATIBLE_PURPOSE:
+                throw invalidKeyException(KM_ERROR_INCOMPATIBLE_PURPOSE, detail);
+            case KS_INCOMPATIBLE_ALGORITHM:
+                throw invalidKeyException(KM_ERROR_INCOMPATIBLE_ALGORITHM, detail);
+            case KS_INCOMPATIBLE_BLOCK_MODE:
+                throw invalidKeyException(KM_ERROR_INCOMPATIBLE_BLOCK_MODE, detail);
+            case KS_INCOMPATIBLE_PADDING:
+                throw invalidKeyException(KM_ERROR_INCOMPATIBLE_PADDING_MODE, detail);
+            case KS_INCOMPATIBLE_DIGEST:
+                throw invalidKeyException(KM_ERROR_INCOMPATIBLE_DIGEST, detail);
+            default:
+                throw invalidKeyException(KM_ERROR_INCOMPATIBLE_ALGORITHM,
+                        detail.isEmpty() ? "keystore operation refused" : detail);
+        }
+    }
+
+    private static byte[] throwOwnerFinishStatus(OwnerOpResult result)
+            throws java.security.SignatureException, javax.crypto.AEADBadTagException,
+            javax.crypto.BadPaddingException, javax.crypto.IllegalBlockSizeException {
+        String detail = result.detail == null || result.detail.isEmpty()
+                ? "Keystore operation failed" : result.detail;
+        switch (result.status) {
+            case KS_AEAD_BAD_TAG:
+                throw new javax.crypto.AEADBadTagException(detail);
+            case KS_BAD_PADDING:
+                throw new javax.crypto.BadPaddingException(detail);
+            case KS_ILLEGAL_BLOCK_SIZE:
+                throw new javax.crypto.IllegalBlockSizeException(detail);
+            case KS_SIGNATURE_ERROR:
+                throw new java.security.SignatureException(detail);
+            case KS_KEY_EXPIRED:
+                throw new java.security.SignatureException(detail);
+            case KS_KEY_NOT_YET_VALID:
+                throw new java.security.SignatureException(detail);
+            default:
+                throw new java.security.SignatureException(detail);
+        }
+    }
+
     private static final int ENTRY_SECRET = 1;
     private static final int ENTRY_PRIVATE = 2;
     private static final int ENTRY_CERTIFICATE = 3;
@@ -527,6 +676,29 @@ public final class SoftwareKeyStore extends Provider {
         sDir = dir;
         sLegacyDir = dir;
         sDataDir = dir == null ? null : dir.getParentFile();
+        sLoaded = false;
+        sPersistenceFault = null;
+        ENTRIES.clear();
+    }
+
+    /** Test-only mode query for the probe's owner/local fidelity branches. */
+    public static synchronized boolean ownerModeForTest() {
+        return ownerMode();
+    }
+
+    /**
+     * Test-only restoration after {@link #resetForTest} exercised the legacy
+     * disk path. Points the provider back at the installed app-data root so the
+     * next call resolves the Session owner again.
+     */
+    public static synchronized void restoreOwnerModeForTest(File appDataDir) {
+        sDataDir = appDataDir;
+        sLegacyDir = appDataDir == null ? null : new File(appDataDir, "acos-keystore");
+        sDir = null;
+        sOwnerBinder = null;
+        sOwnerPackage = null;
+        sOwnerMode = false;
+        sOwnerResolved = false;
         sLoaded = false;
         sPersistenceFault = null;
         ENTRIES.clear();
@@ -3271,6 +3443,11 @@ public final class SoftwareKeyStore extends Provider {
         private String transformAlg;
         private String transformMode;
         private String transformPadding;
+        private boolean ownerModeActive;
+        private long ownerOpId;
+        private byte[] ownerIv;
+        private int ownerTagLen;
+        private String ownerKeyAlg;
 
         /** JCA instantiates an SPI through its public no-arg constructor. */
         public GuardCipher() {
@@ -3347,7 +3524,18 @@ public final class SoftwareKeyStore extends Provider {
             } else {
                 throw new InvalidKeyException("Unsupported opmode: " + opmode);
             }
-            Entry e = checkUse(key, purpose);
+            Entry e = null;
+            if (key instanceof SoftwareKey) {
+                e = entryOf(key);
+                if (e == null) {
+                    throw new android.security.keystore.KeyPermanentlyInvalidatedException();
+                }
+                if (e.ownerBacked) {
+                    prepareOwner(opmode, key, e, encrypting, params, rawParams);
+                    return;
+                }
+            }
+            e = checkUse(key, purpose);
             if (e != null) {
                 String expectAlg = "secret".equals(e.type) ? "AES" : e.alg;
                 if (!transformAlg.equalsIgnoreCase(expectAlg)) {
@@ -3439,6 +3627,71 @@ public final class SoftwareKeyStore extends Provider {
             }
         }
 
+        /** Route an owner-backed key operation through the Session owner. */
+        private void prepareOwner(int opmode, Key key, Entry e, boolean encrypting,
+                AlgorithmParameterSpec params, AlgorithmParameters rawParams)
+                throws InvalidKeyException, InvalidAlgorithmParameterException {
+            if (ownerOpId != 0) {
+                try {
+                    ownerAbort(ownerOpId);
+                } catch (Throwable ignored) {
+                }
+                ownerOpId = 0;
+            }
+            AlgorithmParameterSpec spec = params;
+            if (spec == null && rawParams != null) {
+                spec = specOf(rawParams);
+            }
+            byte[] iv = new byte[0];
+            int tagLen = 0;
+            if (spec instanceof GCMParameterSpec) {
+                GCMParameterSpec gcm = (GCMParameterSpec) spec;
+                if (gcm.getIV() != null) iv = gcm.getIV();
+                tagLen = gcm.getTLen();
+            } else if (spec instanceof IvParameterSpec) {
+                byte[] supplied = ((IvParameterSpec) spec).getIV();
+                if (supplied != null) iv = supplied;
+            }
+            int opKind = encrypting ? OP_KIND_CIPHER_ENCRYPT : OP_KIND_CIPHER_DECRYPT;
+            OwnerOpResult result;
+            try {
+                result = ownerBegin(e.handleId, e.generation, opKind,
+                        currentTransformation(), iv, tagLen);
+            } catch (IllegalStateException ex) {
+                throw new android.security.keystore.KeyPermanentlyInvalidatedException();
+            }
+            if (result.status != KS_OK) {
+                throwOwnerBeginRefusal(result);
+            }
+            if (result.opId == 0) {
+                throw new InvalidKeyException("Keystore operation failed");
+            }
+            ownerModeActive = true;
+            ownerOpId = result.opId;
+            ownerIv = result.data.length > 0 ? result.data.clone()
+                    : (iv.length > 0 ? iv.clone() : null);
+            ownerTagLen = tagLen;
+            ownerKeyAlg = transformAlg == null ? "" : transformAlg.toUpperCase(java.util.Locale.US);
+            target = null;
+        }
+
+        private void ownerAad(byte[] input, int offset, int len) {
+            if (offset < 0 || len < 0 || input == null
+                    || offset > input.length - len) {
+                throw new ArrayIndexOutOfBoundsException();
+            }
+            OwnerOpResult result;
+            try {
+                result = ownerUpdateAad(ownerOpId, input, offset, len);
+            } catch (IllegalStateException ex) {
+                throw new IllegalStateException("Keystore operation failed", ex);
+            }
+            if (result.status != KS_OK) {
+                throw new IllegalStateException(result.detail == null || result.detail.isEmpty()
+                        ? "Keystore operation failed" : result.detail);
+            }
+        }
+
         @Override
         protected void engineSetMode(String mode) {
             transformMode = mode;
@@ -3484,30 +3737,112 @@ public final class SoftwareKeyStore extends Provider {
             }
         }
 
+        private AlgorithmParameters ownerParameters() {
+            if (ownerIv == null || ownerIv.length == 0) return null;
+            String mode = transformMode == null ? ""
+                    : transformMode.toUpperCase(java.util.Locale.US);
+            try {
+                if ("GCM".equals(mode)) {
+                    AlgorithmParameters ap = AlgorithmParameters.getInstance("GCM");
+                    ap.init(new GCMParameterSpec(
+                            ownerTagLen > 0 ? ownerTagLen : 128, ownerIv));
+                    return ap;
+                }
+                if ("CBC".equals(mode) || "CTR".equals(mode)) {
+                    AlgorithmParameters ap = AlgorithmParameters.getInstance("AES");
+                    ap.init(new IvParameterSpec(ownerIv));
+                    return ap;
+                }
+            } catch (Throwable ignored) {
+                // No parameters available for this transformation.
+            }
+            return null;
+        }
+
         @Override
         protected void engineUpdateAAD(byte[] input, int offset, int len) {
+            if (ownerModeActive) {
+                if (ownerOpId == 0) throw new IllegalStateException("Cipher not initialized");
+                ownerAad(input, offset, len);
+                return;
+            }
             target.updateAAD(input, offset, len);
         }
 
         @Override
         protected void engineUpdateAAD(java.nio.ByteBuffer src) {
+            if (ownerModeActive) {
+                if (ownerOpId == 0) throw new IllegalStateException("Cipher not initialized");
+                if (src == null) throw new IllegalArgumentException("src == null");
+                byte[] bytes = new byte[src.remaining()];
+                src.get(bytes);
+                ownerAad(bytes, 0, bytes.length);
+                return;
+            }
             target.updateAAD(src);
         }
 
         @Override
         protected byte[] engineUpdate(byte[] input, int offset, int len) {
+            if (ownerModeActive) {
+                if (ownerOpId == 0) throw new IllegalStateException("Cipher not initialized");
+                if (offset < 0 || len < 0 || input == null
+                        || offset > input.length - len) {
+                    throw new ArrayIndexOutOfBoundsException();
+                }
+                if (len > 0) {
+                    OwnerOpResult result;
+                    try {
+                        result = ownerUpdate(ownerOpId, input, offset, len);
+                    } catch (IllegalStateException ex) {
+                        throw new IllegalStateException("Keystore operation failed", ex);
+                    }
+                    if (result.status != KS_OK) {
+                        throw new IllegalStateException(result.detail == null
+                                || result.detail.isEmpty()
+                                ? "Keystore operation failed" : result.detail);
+                    }
+                }
+                return new byte[0];
+            }
             return target.update(input, offset, len);
         }
 
         @Override
         protected int engineUpdate(byte[] input, int offset, int len, byte[] output, int outOff)
                 throws javax.crypto.ShortBufferException {
+            if (ownerModeActive) {
+                engineUpdate(input, offset, len);
+                return 0;
+            }
             return target.update(input, offset, len, output, outOff);
         }
 
         @Override
         protected byte[] engineDoFinal(byte[] input, int offset, int len)
                 throws javax.crypto.IllegalBlockSizeException, javax.crypto.BadPaddingException {
+            if (ownerModeActive) {
+                if (ownerOpId == 0) throw new IllegalStateException("Cipher not initialized");
+                long op = ownerOpId;
+                ownerOpId = 0;
+                OwnerOpResult result;
+                try {
+                    result = ownerFinish(op, input, offset, len);
+                } catch (IllegalStateException ex) {
+                    throw new IllegalStateException("Keystore operation failed", ex);
+                }
+                if (result.status != KS_OK) {
+                    try {
+                        throwOwnerFinishStatus(result);
+                    } catch (javax.crypto.IllegalBlockSizeException
+                            | javax.crypto.BadPaddingException ex) {
+                        throw ex;
+                    } catch (java.security.SignatureException ex) {
+                        throw new IllegalStateException(ex.getMessage(), ex);
+                    }
+                }
+                return result.data;
+            }
             return target.doFinal(input, offset, len);
         }
 
@@ -3515,12 +3850,31 @@ public final class SoftwareKeyStore extends Provider {
         protected int engineDoFinal(byte[] input, int offset, int len, byte[] output, int outOff)
                 throws javax.crypto.ShortBufferException, javax.crypto.IllegalBlockSizeException,
                 javax.crypto.BadPaddingException {
+            if (ownerModeActive) {
+                byte[] out = engineDoFinal(input, offset, len);
+                if (out.length > output.length - outOff) {
+                    throw new javax.crypto.ShortBufferException();
+                }
+                System.arraycopy(out, 0, output, outOff, out.length);
+                return out.length;
+            }
             return target.doFinal(input, offset, len, output, outOff);
         }
 
         @Override
         protected byte[] engineWrap(Key key)
                 throws javax.crypto.IllegalBlockSizeException, InvalidKeyException {
+            if (ownerModeActive) {
+                byte[] encoded = key.getEncoded();
+                if (encoded == null) {
+                    throw new InvalidKeyException("Cannot wrap key without an encoding");
+                }
+                try {
+                    return engineDoFinal(encoded, 0, encoded.length);
+                } catch (javax.crypto.BadPaddingException ex) {
+                    throw new javax.crypto.IllegalBlockSizeException(ex.toString());
+                }
+            }
             if (target == null) throw new IllegalStateException("Not initialized");
             return target.wrap(key);
         }
@@ -3529,27 +3883,68 @@ public final class SoftwareKeyStore extends Provider {
         protected Key engineUnwrap(byte[] wrappedKey, String wrappedKeyAlgorithm,
                 int wrappedKeyType) throws InvalidKeyException,
                 java.security.NoSuchAlgorithmException {
+            if (ownerModeActive) {
+                byte[] plain;
+                try {
+                    plain = engineDoFinal(wrappedKey, 0, wrappedKey.length);
+                } catch (javax.crypto.IllegalBlockSizeException
+                        | javax.crypto.BadPaddingException ex) {
+                    throw new InvalidKeyException("Cannot unwrap key", ex);
+                }
+                if (wrappedKeyType == Cipher.SECRET_KEY) {
+                    return new SecretKeySpec(plain, wrappedKeyAlgorithm);
+                }
+                if (wrappedKeyType == Cipher.PRIVATE_KEY) {
+                    try {
+                        return KeyFactory.getInstance(wrappedKeyAlgorithm)
+                                .generatePrivate(new PKCS8EncodedKeySpec(plain));
+                    } catch (java.security.spec.InvalidKeySpecException ex) {
+                        throw new InvalidKeyException("Cannot unwrap private key", ex);
+                    }
+                }
+                if (wrappedKeyType == Cipher.PUBLIC_KEY) {
+                    try {
+                        return KeyFactory.getInstance(wrappedKeyAlgorithm)
+                                .generatePublic(new X509EncodedKeySpec(plain));
+                    } catch (java.security.spec.InvalidKeySpecException ex) {
+                        throw new InvalidKeyException("Cannot unwrap public key", ex);
+                    }
+                }
+                throw new InvalidKeyException("Unsupported wrapped key type: " + wrappedKeyType);
+            }
             if (target == null) throw new IllegalStateException("Not initialized");
             return target.unwrap(wrappedKey, wrappedKeyAlgorithm, wrappedKeyType);
         }
 
         @Override
         protected int engineGetBlockSize() {
+            if (ownerModeActive) {
+                return "AES".equals(ownerKeyAlg) ? 16 : 0;
+            }
             return target == null ? 16 : target.getBlockSize();
         }
 
         @Override
         protected byte[] engineGetIV() {
+            if (ownerModeActive) {
+                return ownerIv == null ? null : ownerIv.clone();
+            }
             return target == null ? null : target.getIV();
         }
 
         @Override
         protected int engineGetOutputSize(int inputLen) {
+            if (ownerModeActive) {
+                return "AES".equals(ownerKeyAlg) ? inputLen + 32 : inputLen + 256;
+            }
             return target == null ? inputLen + 16 : target.getOutputSize(inputLen);
         }
 
         @Override
         protected AlgorithmParameters engineGetParameters() {
+            if (ownerModeActive) {
+                return ownerParameters();
+            }
             return target == null ? null : target.getParameters();
         }
     }
@@ -3566,6 +3961,10 @@ public final class SoftwareKeyStore extends Provider {
         private String keyAlg;
         private String sigPadding;
         private Signature target;
+        private boolean ownerSigning;
+        private long ownerOpId;
+        private long ownerHandleId;
+        private int ownerGeneration;
 
         /** JCA instantiates an SPI through its public no-arg constructor. */
         public GuardSignature() {
@@ -3650,8 +4049,64 @@ public final class SoftwareKeyStore extends Provider {
             }
         }
 
+        private void beginOwnerSign(Entry e) throws InvalidKeyException {
+            OwnerOpResult result;
+            try {
+                result = ownerBegin(e.handleId, e.generation, OP_KIND_SIGN,
+                        transformation, new byte[0], 0);
+            } catch (IllegalStateException ex) {
+                throw new android.security.keystore.KeyPermanentlyInvalidatedException();
+            }
+            if (result.status != KS_OK) {
+                try {
+                    throwOwnerBeginRefusal(result);
+                } catch (InvalidAlgorithmParameterException ex) {
+                    throw new InvalidKeyException(ex.getMessage(), ex);
+                }
+            }
+            if (result.opId == 0) {
+                throw new InvalidKeyException("Keystore operation failed");
+            }
+            ownerOpId = result.opId;
+        }
+
+        private void ensureOwnerSignOp() throws java.security.SignatureException {
+            if (ownerOpId != 0) return;
+            OwnerOpResult result;
+            try {
+                result = ownerBegin(ownerHandleId, ownerGeneration, OP_KIND_SIGN,
+                        transformation, new byte[0], 0);
+            } catch (IllegalStateException ex) {
+                ownerSigning = false;
+                throw new java.security.SignatureException(
+                        "Keystore key is no longer valid", ex);
+            }
+            if (result.status != KS_OK) {
+                ownerSigning = false;
+                throw new java.security.SignatureException(
+                        result.detail == null || result.detail.isEmpty()
+                                ? "Keystore operation failed" : result.detail);
+            }
+            if (result.opId == 0) {
+                throw new java.security.SignatureException("Keystore operation failed");
+            }
+            ownerOpId = result.opId;
+        }
+
+        private void abortOwnerOp() {
+            if (ownerOpId != 0) {
+                try {
+                    ownerAbort(ownerOpId);
+                } catch (Throwable ignored) {
+                }
+                ownerOpId = 0;
+            }
+        }
+
         @Override
         protected void engineInitVerify(PublicKey publicKey) throws InvalidKeyException {
+            abortOwnerOp();
+            ownerSigning = false;
             PublicKey material = publicKey instanceof StorePublicKey
                     ? ((StorePublicKey) publicKey).delegate : publicKey;
             try {
@@ -3669,6 +4124,24 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         protected void engineInitSign(PrivateKey privateKey, SecureRandom random)
                 throws InvalidKeyException {
+            if (privateKey instanceof SoftwareKey) {
+                Entry e = entryOf(privateKey);
+                if (e == null) {
+                    throw new android.security.keystore.KeyPermanentlyInvalidatedException();
+                }
+                if (e.ownerBacked) {
+                    abortOwnerOp();
+                    ownerSigning = true;
+                    ownerHandleId = e.handleId;
+                    ownerGeneration = e.generation;
+                    ownerOpId = 0;
+                    target = null;
+                    beginOwnerSign(e);
+                    return;
+                }
+            }
+            abortOwnerOp();
+            ownerSigning = false;
             checkSign(privateKey);
             PrivateKey material = privateKey instanceof SoftwareKey
                     ? materialPrivate(privateKey) : privateKey;
@@ -3688,6 +4161,21 @@ public final class SoftwareKeyStore extends Provider {
 
         @Override
         protected void engineUpdate(byte b) throws java.security.SignatureException {
+            if (ownerSigning) {
+                ensureOwnerSignOp();
+                OwnerOpResult result;
+                try {
+                    result = ownerUpdate(ownerOpId, new byte[] {b}, 0, 1);
+                } catch (IllegalStateException ex) {
+                    throw new java.security.SignatureException("Keystore operation failed", ex);
+                }
+                if (result.status != KS_OK) {
+                    throw new java.security.SignatureException(
+                            result.detail == null || result.detail.isEmpty()
+                                    ? "Keystore operation failed" : result.detail);
+                }
+                return;
+            }
             try {
                 target().update(b);
             } catch (java.security.NoSuchAlgorithmException e) {
@@ -3698,6 +4186,22 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         protected void engineUpdate(byte[] b, int off, int len)
                 throws java.security.SignatureException {
+            if (ownerSigning) {
+                if (len == 0) return;
+                ensureOwnerSignOp();
+                OwnerOpResult result;
+                try {
+                    result = ownerUpdate(ownerOpId, b, off, len);
+                } catch (IllegalStateException ex) {
+                    throw new java.security.SignatureException("Keystore operation failed", ex);
+                }
+                if (result.status != KS_OK) {
+                    throw new java.security.SignatureException(
+                            result.detail == null || result.detail.isEmpty()
+                                    ? "Keystore operation failed" : result.detail);
+                }
+                return;
+            }
             try {
                 target().update(b, off, len);
             } catch (java.security.NoSuchAlgorithmException e) {
@@ -3707,6 +4211,28 @@ public final class SoftwareKeyStore extends Provider {
 
         @Override
         protected byte[] engineSign() throws java.security.SignatureException {
+            if (ownerSigning) {
+                ensureOwnerSignOp();
+                long op = ownerOpId;
+                ownerOpId = 0;
+                OwnerOpResult result;
+                try {
+                    result = ownerFinish(op, null, 0, 0);
+                } catch (IllegalStateException ex) {
+                    ownerSigning = false;
+                    throw new java.security.SignatureException("Keystore operation failed", ex);
+                }
+                if (result.status != KS_OK) {
+                    try {
+                        throwOwnerFinishStatus(result);
+                    } catch (java.security.SignatureException ex) {
+                        throw ex;
+                    } catch (Exception ex) {
+                        throw new java.security.SignatureException(ex.getMessage(), ex);
+                    }
+                }
+                return result.data;
+            }
             try {
                 return target().sign();
             } catch (java.security.NoSuchAlgorithmException e) {
@@ -3740,6 +4266,10 @@ public final class SoftwareKeyStore extends Provider {
     public abstract static class GuardMac extends MacSpi {
         private final String algorithm;
         private final Mac target;
+        private boolean ownerActive;
+        private long ownerOpId;
+        private long ownerHandleId;
+        private int ownerGeneration;
 
         GuardMac(String algorithm) {
             this.algorithm = algorithm;
@@ -3748,6 +4278,38 @@ public final class SoftwareKeyStore extends Provider {
             } catch (java.security.NoSuchAlgorithmException e) {
                 throw new ProviderException("AndroidKeyStoreGuard: " + algorithm, e);
             }
+        }
+
+        private void abortOwnerOp() {
+            if (ownerOpId != 0) {
+                try {
+                    ownerAbort(ownerOpId);
+                } catch (Throwable ignored) {
+                }
+                ownerOpId = 0;
+            }
+        }
+
+        private void ensureOwnerOp() {
+            if (ownerOpId != 0) return;
+            OwnerOpResult result;
+            try {
+                result = ownerBegin(ownerHandleId, ownerGeneration, OP_KIND_MAC,
+                        algorithm, new byte[0], 0);
+            } catch (IllegalStateException ex) {
+                ownerActive = false;
+                throw new IllegalStateException("Keystore key is no longer valid", ex);
+            }
+            if (result.status != KS_OK) {
+                ownerActive = false;
+                throw new IllegalStateException(
+                        result.detail == null || result.detail.isEmpty()
+                                ? "Keystore operation failed" : result.detail);
+            }
+            if (result.opId == 0) {
+                throw new IllegalStateException("Keystore operation failed");
+            }
+            ownerOpId = result.opId;
         }
 
         @Override
@@ -3769,6 +4331,42 @@ public final class SoftwareKeyStore extends Provider {
                 throw new InvalidAlgorithmParameterException(
                         "Unsupported algorithm parameters: " + params);
             }
+            if (key instanceof SoftwareKey) {
+                Entry e = entryOf(key);
+                if (e == null) {
+                    throw new android.security.keystore.KeyPermanentlyInvalidatedException();
+                }
+                if (e.ownerBacked) {
+                    abortOwnerOp();
+                    ownerActive = true;
+                    ownerHandleId = e.handleId;
+                    ownerGeneration = e.generation;
+                    OwnerOpResult result;
+                    try {
+                        result = ownerBegin(e.handleId, e.generation, OP_KIND_MAC,
+                                algorithm, new byte[0], 0);
+                    } catch (IllegalStateException ex) {
+                        ownerActive = false;
+                        throw new android.security.keystore.KeyPermanentlyInvalidatedException();
+                    }
+                    if (result.status != KS_OK) {
+                        ownerActive = false;
+                        try {
+                            throwOwnerBeginRefusal(result);
+                        } catch (InvalidAlgorithmParameterException ex) {
+                            throw new InvalidKeyException(ex.getMessage(), ex);
+                        }
+                    }
+                    if (result.opId == 0) {
+                        ownerActive = false;
+                        throw new InvalidKeyException("Keystore operation failed");
+                    }
+                    ownerOpId = result.opId;
+                    return;
+                }
+            }
+            abortOwnerOp();
+            ownerActive = false;
             Entry e = checkUse(key, KeyPropertiesConstants.PURPOSE_SIGN);
             if (e == null || !"secret".equals(e.type)) {
                 throw invalidKeyException(KM_ERROR_INCOMPATIBLE_ALGORITHM,
@@ -3798,21 +4396,73 @@ public final class SoftwareKeyStore extends Provider {
 
         @Override
         protected void engineUpdate(byte input) {
+            if (ownerActive) {
+                ensureOwnerOp();
+                OwnerOpResult result;
+                try {
+                    result = ownerUpdate(ownerOpId, new byte[] {input}, 0, 1);
+                } catch (IllegalStateException ex) {
+                    throw new IllegalStateException("Keystore operation failed", ex);
+                }
+                if (result.status != KS_OK) {
+                    throw new IllegalStateException(result.detail == null
+                            || result.detail.isEmpty()
+                            ? "Keystore operation failed" : result.detail);
+                }
+                return;
+            }
             target.update(input);
         }
 
         @Override
         protected void engineUpdate(byte[] input, int offset, int len) {
+            if (ownerActive) {
+                if (len == 0) return;
+                ensureOwnerOp();
+                OwnerOpResult result;
+                try {
+                    result = ownerUpdate(ownerOpId, input, offset, len);
+                } catch (IllegalStateException ex) {
+                    throw new IllegalStateException("Keystore operation failed", ex);
+                }
+                if (result.status != KS_OK) {
+                    throw new IllegalStateException(result.detail == null
+                            || result.detail.isEmpty()
+                            ? "Keystore operation failed" : result.detail);
+                }
+                return;
+            }
             target.update(input, offset, len);
         }
 
         @Override
         protected byte[] engineDoFinal() {
+            if (ownerActive) {
+                ensureOwnerOp();
+                long op = ownerOpId;
+                ownerOpId = 0;
+                OwnerOpResult result;
+                try {
+                    result = ownerFinish(op, null, 0, 0);
+                } catch (IllegalStateException ex) {
+                    throw new IllegalStateException("Keystore operation failed", ex);
+                }
+                if (result.status != KS_OK) {
+                    throw new IllegalStateException(result.detail == null
+                            || result.detail.isEmpty()
+                            ? "Keystore operation failed" : result.detail);
+                }
+                return result.data;
+            }
             return target.doFinal();
         }
 
         @Override
         protected void engineReset() {
+            if (ownerActive) {
+                abortOwnerOp();
+                return;
+            }
             target.reset();
         }
     }

@@ -313,30 +313,43 @@ phase_fidelity() {
             --service security.keystore:real \
             > "$dir/launch.json" 2> "$dir/launch.err" ) &
     local g_pid=$!
-    local store=""
+    # K2C: the owner keeps key material in the Session-private host vault
+    # (sibling of the run root) and never writes app-readable backing into the
+    # guest's /data/app-data.
+    local vault="" keyfile=""
     for _ in $(seq 1 600); do
-        store=$(find "$ACOS_ART_DATA/runs" -type f -name 'entries.properties' 2>/dev/null | head -1)
-        [ -n "$store" ] && break
+        vault=$(find "$ACOS_ART_DATA/runs" -maxdepth 1 -type d -name '*.keystore-vault' 2>/dev/null | head -1)
+        [ -n "$vault" ] && keyfile=$(find "$vault" -maxdepth 1 -type f -name '*.key' 2>/dev/null | head -1)
+        [ -n "$keyfile" ] && break
         kill -0 "$g_pid" 2>/dev/null || break
         sleep 0.1
     done
-    local mode="" leaky=""
-    if [ -n "$store" ]; then
-        mode=$(stat -c '%a' "$store")
-        mkdir -p "$dir/keystore" && cp -a "$store" "$dir/keystore/"
-        leaky=$(find "$ACOS_ART_DATA/runs" -name 'entries.properties' -perm /077 2>/dev/null | head -1)
+    local mode="" dir_mode="" leaky="" guest_backing=""
+    if [ -n "$vault" ]; then
+        dir_mode=$(stat -c '%a' "$vault")
+        [ -n "$keyfile" ] && mode=$(stat -c '%a' "$keyfile")
+        leaky=$(find "$vault" -perm /077 2>/dev/null | head -1)
+        mkdir -p "$dir/keystore" && find "$vault" -maxdepth 1 -printf '%y %m %f\n' \
+            | sort > "$dir/keystore/vault-entries.txt"
     fi
+    guest_backing=$(find "$ACOS_ART_DATA/runs" \( -type d -o -type l \) \
+        \( -path '*/app-data/acos-keystore' -o -path '*/app-data/*/acos-keystore' \) \
+        2>/dev/null | head -1)
     wait "$g_pid"
     local rc=$?
-    echo "fidelity launch rc=$rc (store=$store mode=$mode)" >> "$PROGRESS"
+    echo "fidelity launch rc=$rc (vault=$vault dir_mode=$dir_mode key=$keyfile mode=$mode)" >> "$PROGRESS"
     local rcf=0
     [ $rc -eq 0 ] || { echo "[k5b] FAIL fidelity: launch rc=$rc"; tail -5 "$dir/launch.err"; rcf=1; }
-    if [ -n "$store" ]; then
-        echo -e "keystore-file-mode\t$mode\tapp-data/$PKG/acos-keystore/entries.properties" >> "$SUMMARY"
+    if [ -n "$vault" ] && [ -n "$keyfile" ]; then
+        echo -e "keystore-vault-mode\t$dir_mode\thost-vault/$(basename "$vault")" >> "$SUMMARY"
+        echo -e "keystore-file-mode\t$mode\thost-vault/$(basename "$vault")/$(basename "$keyfile")" >> "$SUMMARY"
+        echo -e "keystore-guest-backing\tabsent\tapp-data" >> "$SUMMARY"
+        [ "$dir_mode" = "700" ] || { echo "[k5b] FAIL keystore vault mode $dir_mode (expected 700)"; rcf=1; }
         [ "$mode" = "600" ] || { echo "[k5b] FAIL keystore file mode $mode (expected 600)"; rcf=1; }
-        [ -n "$leaky" ] && { echo "[k5b] FAIL keystore file group/world accessible: $leaky"; rcf=1; }
+        [ -n "$leaky" ] && { echo "[k5b] FAIL keystore vault entry group/world accessible: $leaky"; rcf=1; }
+        [ -n "$guest_backing" ] && { echo "[k5b] FAIL guest app-data has keystore backing: $guest_backing"; rcf=1; }
     else
-        echo "[k5b] FAIL fidelity: the guest wrote no keystore file"; rcf=1
+        echo "[k5b] FAIL fidelity: the owner wrote no host vault key record"; rcf=1
     fi
     extract_launch "$dir/launch.json" "$dir/fidelity.jsonl" fidelity fidelity || rcf=1
     [ -f "$dir/fidelity.jsonl" ] && summarise "$dir/fidelity.jsonl" fidelity || rcf=1
@@ -356,10 +369,12 @@ phase_xsession() {
             --service security.keystore:real \
             > "$dir/a/launch.json" 2> "$dir/a/launch.err" ) &
     local a_pid=$!
-    local priv=""
+    local priv="" vault="" keyfile=""
     for _ in $(seq 1 240); do
         priv=$(find "$ACOS_ART_DATA/runs" -type f -name 'private-a.txt' 2>/dev/null | head -1)
-        [ -n "$priv" ] && break
+        vault=$(find "$ACOS_ART_DATA/runs" -maxdepth 1 -type d -name '*.keystore-vault' 2>/dev/null | head -1)
+        [ -n "$vault" ] && keyfile=$(find "$vault" -maxdepth 1 -type f -name '*.key' 2>/dev/null | head -1)
+        [ -n "$priv" ] && [ -n "$keyfile" ] && break
         kill -0 "$a_pid" 2>/dev/null || break
         sleep 0.25
     done
@@ -368,10 +383,14 @@ phase_xsession() {
         kill "$a_pid" 2>/dev/null; wait "$a_pid" 2>/dev/null
         return 1
     fi
-    # A's app-data root (RUNS/<id>/app-data/<pkg>) and its keystore file.
-    local appdata keyfile bin_priv
+    if [ -z "$vault" ] || [ -z "$keyfile" ]; then
+        echo "[k5b] FAIL xsession: session A never created a host vault key record"
+        kill "$a_pid" 2>/dev/null; wait "$a_pid" 2>/dev/null
+        return 1
+    fi
+    # A's app-data root (RUNS/<id>/app-data/<pkg>) and its owner-vault record.
+    local appdata bin_priv
     appdata=$(dirname "$(dirname "$(dirname "$priv")")")
-    keyfile="$appdata/acos-keystore/entries.properties"
     bin_priv="/data/app-data/$PKG/files/$(basename "$(dirname "$priv")")/private-a.txt"
     # Copy A's app-data OUT of the live run root while A is still running:
     # `acos-art launch` removes its run root at teardown.
@@ -379,18 +398,27 @@ phase_xsession() {
     cp -a "$appdata/." "$dir/a/appdata/" 2> "$dir/a/copy.err"
     local copy_rc=$?
     printf '%s\n%s\n%s\n' "$priv" "$keyfile" "$bin_priv" > "$dir/a/paths"
-    local mode=""
-    [ -f "$keyfile" ] && mode=$(stat -c '%a' "$keyfile")
+    local mode="" dir_mode="" leaky=""
+    dir_mode=$(stat -c '%a' "$vault")
+    mode=$(stat -c '%a' "$keyfile")
+    leaky=$(find "$vault" -perm /077 2>/dev/null | head -1)
+    mkdir -p "$dir/a/keystore" && find "$vault" -maxdepth 1 -printf '%y %m %f\n' \
+        | sort > "$dir/a/keystore/vault-entries.txt"
     echo -e "xsession-a-live-copy\t$copy_rc\t$dir/a/appdata" >> "$SUMMARY"
     echo -e "xsession-a-keystore-mode\t$mode\t$keyfile" >> "$SUMMARY"
-    echo "[k5b] session A alive=$a_pid material=$priv keys=$keyfile copy_rc=$copy_rc mode=$mode" \
+    echo "[k5b] session A alive=$a_pid material=$priv vault=$vault keys=$keyfile copy_rc=$copy_rc mode=$mode dir_mode=$dir_mode" \
         | tee -a "$PROGRESS"
 
     local rcx=0
     [ $copy_rc -eq 0 ] || { echo "[k5b] FAIL xsession: cannot copy A's app-data out"; rcx=1; }
-    [ -f "$dir/a/appdata/acos-keystore/entries.properties" ] \
-        || { echo "[k5b] FAIL xsession: A's copied app-data has no keystore file"; rcx=1; }
-    [ "$mode" = "600" ] || { echo "[k5b] FAIL xsession: A's keystore mode '$mode' (expected 600)"; rcx=1; }
+    [ ! -e "$dir/a/appdata/acos-keystore" ] \
+        && [ ! -e "$dir/a/appdata/acos-keystore/entries.properties" ] \
+        || { echo "[k5b] FAIL xsession: A's copied app-data has guest keystore backing"; rcx=1; }
+    [ -z "$(find "$dir/a/appdata" \( -name 'entries.properties' -o -name '*.key' \) 2>/dev/null | head -1)" ] \
+        || { echo "[k5b] FAIL xsession: A's copied app-data contains keystore material"; rcx=1; }
+    [ "$dir_mode" = "700" ] || { echo "[k5b] FAIL xsession: host vault dir mode '$dir_mode' (expected 700)"; rcx=1; }
+    [ "$mode" = "600" ] || { echo "[k5b] FAIL xsession: host key record mode '$mode' (expected 600)"; rcx=1; }
+    [ -z "$leaky" ] || { echo "[k5b] FAIL xsession: host vault entry group/world accessible: $leaky"; rcx=1; }
 
     # Session B: a second concurrent guest with its own run root and its own
     # `/data/app-data` bind. Targets: A's host path, A's stored key file, and
