@@ -1414,3 +1414,296 @@ const BAD_SIGNER_SIGNATURE: &[u8] = &[
     0x9f, 0xc8, 0xff, 0x49, 0x26, 0x6e, 0xfd, 0xa3, 0x79, 0xbf, 0xe7, 0x66,
     0x18, 0xf2, 0x3f, 0xdc, 0x78, 0x12, 0x97, 0xd9,
 ];
+
+fn install_stock_pair_from_paths(session: &mut SessionModules) -> (i32, i32) {
+    let gms_uid = session
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(SYNTHETIC_PACKAGE), None, None)
+        .expect("install stock gms");
+    let vending_uid = session
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(VENDING_PACKAGE), None, None)
+        .expect("install stock vending");
+    (gms_uid, vending_uid)
+}
+
+fn microg_grants_snapshot(session: &mut SessionModules) -> Vec<(String, i32, Vec<String>)> {
+    with_pms(session, |state| {
+        state
+            .packages
+            .iter()
+            .filter(|record| {
+                record.package.package_name == SYNTHETIC_PACKAGE
+                    || record.package.package_name == VENDING_PACKAGE
+            })
+            .map(|record| {
+                (
+                    record.package.package_name.clone(),
+                    record.app.uid,
+                    record.granted_permissions.clone(),
+                )
+            })
+            .collect()
+    })
+}
+
+fn assert_microg_inactive_with_denied_location(
+    session: &mut SessionModules,
+    gms_uid: i32,
+    vending_uid: i32,
+) {
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
+    with_pms(session, |state| {
+        assert!(state.microg_pending().is_none());
+        assert!(state.microg_active().is_none());
+        for permission in [COARSE, FINE, BACKGROUND, MICROG_BROKER_APPOPS_PERMISSION] {
+            assert_eq!(
+                state.check_permission_for(Some(SYNTHETIC_PACKAGE), permission),
+                PERMISSION_DENIED,
+                "gms {permission}"
+            );
+        }
+        assert_eq!(
+            state.check_permission_for(Some(VENDING_PACKAGE), COARSE),
+            PERMISSION_DENIED
+        );
+        let _ = vending_uid;
+    });
+    with_store(session, |store| {
+        assert!(store.microg_verified.is_empty());
+        for permission in [COARSE, FINE, BACKGROUND, MICROG_BROKER_APPOPS_PERMISSION] {
+            assert_eq!(
+                store.check_uid_permission(gms_uid as u32, permission),
+                PERMISSION_DENIED,
+                "gms uid {permission}"
+            );
+        }
+        assert_eq!(
+            store.check_uid_permission(vending_uid as u32, COARSE),
+            PERMISSION_DENIED
+        );
+    });
+}
+
+#[test]
+fn microg_live_attach_rejects_attached_network_before_inspecting_apks_or_grants() {
+    let _cache = CacheEnv::new();
+    let mut session = core_session();
+    let (gms_uid, vending_uid) = install_stock_pair_from_paths(&mut session);
+    let network_spec = ModuleSpec::parse_list(&json!([{
+        "id": "network",
+        "profile": "real",
+        "config": {"session": "mg-offline-guard"}
+    }]))
+    .expect("network real spec");
+    session.attach(&network_spec).expect("network attaches at launch");
+    assert_eq!(session.registry().profile("network"), Some(Profile::Real));
+    assert!(acos_services::network::networked());
+
+    let grants_before = microg_grants_snapshot(&mut session);
+    let uid_grants_before = with_store(&mut session, |store| store.uid_grants.clone());
+    let verified_before = with_store(&mut session, |store| store.microg_verified.clone());
+
+    // The temporary microG cache is empty: rejecting with the offline-Session
+    // error before APK inspection proves no cache access happened.
+    let error = expect_error(session.attach_live(
+        MODULE_ID,
+        Profile::Microg,
+        &ModuleConfig::default(),
+    ));
+    assert!(error.contains("offline Session"), "{error}");
+
+    assert_microg_inactive_with_denied_location(&mut session, gms_uid, vending_uid);
+    assert_eq!(microg_grants_snapshot(&mut session), grants_before);
+    assert_eq!(
+        with_store(&mut session, |store| store.uid_grants.clone()),
+        uid_grants_before
+    );
+    assert_eq!(
+        with_store(&mut session, |store| store.microg_verified.clone()),
+        verified_before
+    );
+
+    let network_off = ModuleSpec::parse_list(&json!([{"id": "network", "profile": "off"}]))
+        .expect("network off spec");
+    session.attach(&network_off).expect("network detaches");
+    assert_eq!(session.registry().profile("network"), Some(Profile::Off));
+    assert!(!acos_services::network::networked());
+}
+
+#[test]
+fn microg_attached_rejects_network_until_gms_is_detached() {
+    let cache = CacheEnv::new();
+    stock_pair_paths(&cache);
+    let mut session = core_session();
+    let (gms_uid, vending_uid) = install_stock_pair_from_paths(&mut session);
+    attach_live(&mut session);
+    with_pms(&mut session, |state| {
+        assert!(state.microg_active().is_some());
+    });
+    let grants_before = microg_grants_snapshot(&mut session);
+    let uid_grants_before = with_store(&mut session, |store| store.uid_grants.clone());
+    let verified_before = with_store(&mut session, |store| store.microg_verified.clone());
+
+    let network_spec = ModuleSpec::parse_list(&json!([{
+        "id": "network",
+        "profile": "real",
+        "config": {"session": "mg-reverse-guard"}
+    }]))
+    .expect("network real spec");
+    let error = expect_error(session.attach(&network_spec));
+    assert!(error.contains("offline Session"), "{error}");
+    assert_eq!(session.registry().profile("network"), Some(Profile::Off));
+    assert!(!acos_services::network::networked());
+
+    let network_config = ModuleConfig::from_json(
+        "network",
+        &json!({"session": "mg-reverse-guard"}),
+    )
+    .expect("network config");
+    let error = expect_error(session.attach_live(
+        "network",
+        Profile::Real,
+        &network_config,
+    ));
+    assert!(error.contains("offline Session"), "{error}");
+    assert_eq!(session.registry().profile("network"), Some(Profile::Off));
+    assert!(!acos_services::network::networked());
+
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Microg));
+    assert_eq!(microg_grants_snapshot(&mut session), grants_before);
+    assert_eq!(
+        with_store(&mut session, |store| store.uid_grants.clone()),
+        uid_grants_before
+    );
+    assert_eq!(
+        with_store(&mut session, |store| store.microg_verified.clone()),
+        verified_before
+    );
+    with_pms(&mut session, |state| {
+        assert!(state.microg_active().is_some());
+        assert_eq!(state.check_permission_for(Some(SYNTHETIC_PACKAGE), FINE), PERMISSION_GRANTED);
+        assert_eq!(state.check_permission_for(Some(VENDING_PACKAGE), COARSE), PERMISSION_GRANTED);
+    });
+    with_store(&mut session, |store| {
+        assert_eq!(
+            store.check_uid_permission(gms_uid as u32, FINE),
+            PERMISSION_GRANTED
+        );
+        assert_eq!(
+            store.check_uid_permission(vending_uid as u32, COARSE),
+            PERMISSION_GRANTED
+        );
+    });
+}
+
+#[test]
+fn microg_live_attach_rejects_replaced_untrusted_namesake_installed_record() {
+    let cache = CacheEnv::new();
+    stock_pair_paths(&cache);
+    let gms_stock = stock_apk(SYNTHETIC_PACKAGE);
+    let vending_stock = stock_apk(VENDING_PACKAGE);
+    let gms_stock_bytes = std::fs::read(&gms_stock).expect("read stock gms");
+    let vending_stock_bytes = std::fs::read(&vending_stock).expect("read stock vending");
+    let untrusted_gms = bad_signer_apk(&gms_stock_bytes);
+    let untrusted_vending = bad_signer_apk(&vending_stock_bytes);
+    let installed_gms = cache.root.join("installed-untrusted-gms.apk");
+    let installed_vending = cache.root.join("installed-untrusted-vending.apk");
+    std::fs::write(&installed_gms, &untrusted_gms).expect("write untrusted gms");
+    std::fs::write(&installed_vending, &untrusted_vending).expect("write untrusted vending");
+
+    let mut session = core_session();
+    let gms_uid = session
+        .host_mut()
+        .install_extra_package_from_apk_as(&installed_gms, None, None)
+        .expect("install untrusted gms namesake");
+    let vending_uid = session
+        .host_mut()
+        .install_extra_package_from_apk_as(&installed_vending, None, None)
+        .expect("install untrusted vending namesake");
+    assert_not_active_packages_present(&mut session, gms_uid, vending_uid);
+
+    // Replace the files behind the installed records with stock microG APKs.
+    // A reopened path now verifies as stock, but the installed records still
+    // carry the untrusted bytes, certificates and UIDs.
+    std::fs::write(&installed_gms, &gms_stock_bytes).expect("replace gms backing file");
+    std::fs::write(&installed_vending, &vending_stock_bytes)
+        .expect("replace vending backing file");
+
+    let grants_before = microg_grants_snapshot(&mut session);
+    let uid_grants_before = with_store(&mut session, |store| store.uid_grants.clone());
+    let error = expect_error(session.attach_live(
+        MODULE_ID,
+        Profile::Microg,
+        &ModuleConfig::default(),
+    ));
+    assert!(
+        error.contains("record bytes do not match verified identity")
+            || error.contains("stored certificate does not match verified signer"),
+        "{error}"
+    );
+
+    assert_microg_inactive_with_denied_location(&mut session, gms_uid, vending_uid);
+    assert_eq!(microg_grants_snapshot(&mut session), grants_before);
+    assert_eq!(
+        with_store(&mut session, |store| store.uid_grants.clone()),
+        uid_grants_before
+    );
+    with_store(&mut session, |store| assert!(store.microg_verified.is_empty()));
+    with_pms(&mut session, |state| {
+        assert_eq!(
+            state.lookup(Some(SYNTHETIC_PACKAGE)).expect("gms record").app.uid,
+            gms_uid
+        );
+        assert_eq!(
+            state.lookup(Some(VENDING_PACKAGE)).expect("vending record").app.uid,
+            vending_uid
+        );
+    });
+}
+
+#[test]
+fn microg_live_attach_rejects_installed_record_with_forged_identity_fields() {
+    let cache = CacheEnv::new();
+    stock_pair_paths(&cache);
+    let mut session = core_session();
+    let (_gms_uid, _vending_uid) = install_stock_pair_from_paths(&mut session);
+
+    // Correct installed bytes but a stored certificate that is not the pinned
+    // release signer must fail even though the reopened path is stock.
+    with_pms(&mut session, |state| {
+        let record = state
+            .packages
+            .iter_mut()
+            .find(|record| record.package.package_name == VENDING_PACKAGE)
+            .expect("vending record");
+        record.package.signatures = vec![BAD_SIGNER_CERT_DER.to_vec()];
+    });
+    let error = expect_error(session.attach_live(
+        MODULE_ID,
+        Profile::Microg,
+        &ModuleConfig::default(),
+    ));
+    assert!(error.contains("stored certificate does not match verified signer"), "{error}");
+    assert_microg_inactive_with_denied_location(&mut session, _gms_uid, _vending_uid);
+
+    // Correct stored certificate but a record digest that is not the verified
+    // APK bytes must also fail closed.
+    let mut session = core_session();
+    let (gms_uid, vending_uid) = install_stock_pair_from_paths(&mut session);
+    with_pms(&mut session, |state| {
+        let record = state
+            .packages
+            .iter_mut()
+            .find(|record| record.package.package_name == SYNTHETIC_PACKAGE)
+            .expect("gms record");
+        record.file_sha256[0] ^= 0xff;
+    });
+    let error = expect_error(session.attach_live(
+        MODULE_ID,
+        Profile::Microg,
+        &ModuleConfig::default(),
+    ));
+    assert!(error.contains("record bytes do not match verified identity"), "{error}");
+    assert_microg_inactive_with_denied_location(&mut session, gms_uid, vending_uid);
+}

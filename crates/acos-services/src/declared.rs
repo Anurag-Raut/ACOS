@@ -529,6 +529,36 @@ fn attribution_source_trusted(_source: &crate::parcelable::AttributionSourceData
     false
 }
 
+/// Android 14 r75 `AttributionSource(Parcel)` outer PID validation
+/// (`core/java/android/content/AttributionSource.java:193-213,395-401`):
+/// - a one-way binder call reports `getCallingPid() == 0`, so the source PID
+///   is normalized to `Process.INVALID_PID` and is accepted;
+/// - `Process.INVALID_PID` (`-1`) means the caller supplied no PID and is
+///   accepted;
+/// - otherwise the source PID must match the calling PID exactly (including
+///   for system/root callers).
+fn verify_incoming_proxy_pid(
+    source: &crate::parcelable::AttributionSourceData,
+) -> Result<()> {
+    const INVALID_PID: i32 = -1;
+    let calling_pid = acos_parcel::calling_pid();
+    let source_pid = if calling_pid == 0 {
+        INVALID_PID
+    } else {
+        source.pid
+    };
+    if source_pid != INVALID_PID && calling_pid != source_pid {
+        return Err(ServiceError::android(
+            crate::exception::EX_SECURITY,
+            format!(
+                "Calling pid: {calling_pid} doesn't match source pid: {}",
+                source.pid
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Android 14 r75 `AppOpsService.verifyIncomingProxyUid` (`:4189-4208`): the
 /// proxy UID must match the caller, the service process, a trusted source, or
 /// a caller holding `UPDATE_APP_OPS_STATS`.
@@ -982,6 +1012,7 @@ impl ServiceObject for AppOpsService {
                         .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                     let store = guard.as_deref();
                     verify_incoming_proxy_uid(&source, store)?;
+                    verify_incoming_proxy_pid(&source)?;
                     let skip =
                         resolve_skip_proxy_operation(skip_requested, &source, store)?;
                     if !proxy_actor_package_valid(
@@ -1082,6 +1113,7 @@ impl ServiceObject for AppOpsService {
                         .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                     let store = guard.as_deref();
                     verify_incoming_proxy_uid(&source, store)?;
+                    verify_incoming_proxy_pid(&source)?;
                     let skip =
                         resolve_skip_proxy_operation(skip_requested, &source, store)?;
                     if !proxy_actor_package_valid(
@@ -1218,6 +1250,7 @@ impl ServiceObject for AppOpsService {
                         .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                     let store = guard.as_deref();
                     verify_incoming_proxy_uid(&source, store)?;
+                    verify_incoming_proxy_pid(&source)?;
                     let skip =
                         resolve_skip_proxy_operation(skip_requested, &source, store)?;
                     if !proxy_actor_package_valid(
