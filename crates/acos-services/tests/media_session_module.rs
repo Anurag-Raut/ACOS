@@ -5,7 +5,9 @@
 //! `MediaSession.Callback`) is proven on ART by `scenarios/modfill-media.yaml`.
 
 use acos_parcel::{BinderId, Parcel};
-use acos_services::module::{ModuleConfig, ModuleRegistry, Profile};
+use acos_services::module::{
+    ModuleConfig, ModuleRegistry, ModuleSpec, Profile, SessionModules,
+};
 use acos_services::parcelable::{self, Scanner};
 use acos_services::value::{Bundle, Parcelable, Value as PV};
 use acos_services::{ServiceError, ServiceHost};
@@ -110,17 +112,36 @@ struct Created {
     session: BinderId,
 }
 
-fn create_session(host: &mut ServiceHost, callback: BinderId, tag: &str) -> Created {
-    let manager = host.check_service("media_session").unwrap().unwrap();
+fn create_session_request(callback: BinderId, tag: &str, session_info: Option<&Bundle>) -> Parcel {
     let mut data = token(MANAGER);
     data.write_string16("dev.acos.fixtures.mediaprobe").unwrap();
     data.write_strong_binder(callback);
     data.write_string16(tag).unwrap();
-    data.write_int32(0); // sessionInfo: null Bundle
+    match session_info {
+        Some(info) => {
+            data.write_int32(1);
+            parcelable::write_bundle(&mut data, Some(info)).unwrap();
+        }
+        None => data.write_int32(0),
+    }
     data.write_int32(0); // userId
-    let mut reply = transact(host, manager, 1, data);
+    data
+}
+
+fn create_session_with_info(
+    host: &mut ServiceHost,
+    callback: BinderId,
+    tag: &str,
+    session_info: Option<&Bundle>,
+) -> Created {
+    let manager = host.check_service("media_session").unwrap().unwrap();
+    let mut reply = transact(host, manager, 1, create_session_request(callback, tag, session_info));
     let session = reply.read_strong_binder().unwrap().expect("an ISession binder");
     Created { session }
+}
+
+fn create_session(host: &mut ServiceHost, callback: BinderId, tag: &str) -> Created {
+    create_session_with_info(host, callback, tag, None)
 }
 
 fn controller_of(host: &mut ServiceHost, session: BinderId) -> BinderId {
@@ -512,6 +533,249 @@ fn attached_bookkeeping_reports_profile_session_count_and_status_rows() {
         .control(&mut host, MODULE, "sessions", &json!({}))
         .expect_err("detached control refuses");
     assert!(error.to_string().contains("module is off"), "{error}");
+}
+
+#[test]
+fn controller_queue_title_extras_and_session_info_round_trip_and_notify_callbacks() {
+    let (mut host, mut registry) = start();
+    let info = {
+        let mut bundle = Bundle::new();
+        bundle.put("owner", PV::Str(Some("mediaprobe".into())));
+        bundle.put("code", PV::Int(34));
+        bundle
+    };
+    let created = create_session_with_info(&mut host, guest(41), "acos-music", Some(&info));
+    let controller = controller_of(&mut host, created.session);
+
+    // Null query values use the AIDL presence marker, never an invented value.
+    for code in [7u32, 8, 34, 35, 36] {
+        let mut reply = transact(&mut host, controller, code, token(CONTROLLER));
+        if code == 7 {
+            assert_eq!(reply.read_int32().unwrap(), 1, "sessionInfo present");
+            let back = parcelable::read_bundle(&mut reply).unwrap().unwrap();
+            assert_eq!(back.get("owner"), Some(&PV::Str(Some("mediaprobe".into()))));
+            assert_eq!(back.get("code"), Some(&PV::Int(34)));
+            assert_eq!(reply.data_position(), reply.data_size());
+        } else {
+            assert_eq!(reply.read_int32().unwrap(), 0, "code {code}: null");
+            assert_eq!(reply.data_position(), reply.data_size());
+        }
+    }
+
+    // setQueueTitle(CharSequence) then getQueueTitle().
+    let mut data = token(SESSION);
+    data.write_int32(1); // AIDL nullable presence
+    data.write_int32(1); // TextUtils: not Spanned
+    data.write_string8("Up Next").unwrap();
+    transact(&mut host, created.session, 13, data);
+    let mut reply = transact(&mut host, controller, 35, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 1, "queue title present");
+    assert_eq!(reply.read_int32().unwrap(), 1, "plain CharSequence");
+    assert_eq!(reply.read_string8().unwrap().as_deref(), Some("Up Next"));
+    assert_eq!(reply.data_position(), reply.data_size());
+
+    // A null CharSequence clears the title.
+    let mut data = token(SESSION);
+    data.write_int32(0);
+    transact(&mut host, created.session, 13, data);
+    let mut reply = transact(&mut host, controller, 35, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 0, "cleared queue title is null");
+    assert_eq!(reply.data_position(), reply.data_size());
+
+    // setExtras(Bundle) then getExtras().
+    let extras = {
+        let mut bundle = Bundle::new();
+        bundle.put("dev.acos.extra", PV::Str(Some("value".into())));
+        bundle.put("count", PV::Int(7));
+        bundle
+    };
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    parcelable::write_bundle(&mut data, Some(&extras)).unwrap();
+    transact(&mut host, created.session, 14, data);
+    let mut reply = transact(&mut host, controller, 36, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 1, "extras present");
+    let back = parcelable::read_bundle(&mut reply).unwrap().unwrap();
+    assert_eq!(back.get("dev.acos.extra"), Some(&PV::Str(Some("value".into()))));
+    assert_eq!(back.get("count"), Some(&PV::Int(7)));
+    assert_eq!(reply.data_position(), reply.data_size());
+
+    let state = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .unwrap();
+    assert!(state["sessions"][0]["queue_title"].is_null());
+    assert_eq!(state["sessions"][0]["extras"]["count"], 7);
+    assert_eq!(state["sessions"][0]["session_info"]["owner"], "mediaprobe");
+
+    // Controller callbacks receive queue-title and extras updates.
+    let listener = guest(77);
+    let mut data = token(CONTROLLER);
+    data.write_string16("com.other.app").unwrap();
+    data.write_strong_binder(listener);
+    transact(&mut host, controller, 3, data);
+
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_int32(1);
+    data.write_string8("Tracks").unwrap();
+    transact(&mut host, created.session, 13, data);
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    parcelable::write_bundle(&mut data, Some(&extras)).unwrap();
+    transact(&mut host, created.session, 14, data);
+
+    let deliveries = host.take_deliveries();
+    let title_update = deliveries
+        .iter()
+        .find(|d| d.target == listener && d.code == 6)
+        .expect("onQueueTitleChanged reaches the controller callback");
+    assert_eq!(
+        title_update.interface,
+        "android.media.session.ISessionControllerCallback"
+    );
+    assert_eq!(title_update.method, "onQueueTitleChanged");
+    let mut data = title_update.data.clone();
+    data.set_data_position(0);
+    data.enforce_interface("android.media.session.ISessionControllerCallback")
+        .unwrap();
+    assert_eq!(data.read_int32().unwrap(), 1);
+    assert_eq!(data.read_int32().unwrap(), 1);
+    assert_eq!(data.read_string8().unwrap().as_deref(), Some("Tracks"));
+    assert_eq!(data.data_position(), data.data_size());
+
+    let extras_update = deliveries
+        .iter()
+        .find(|d| d.target == listener && d.code == 7)
+        .expect("onExtrasChanged reaches the controller callback");
+    assert_eq!(
+        extras_update.interface,
+        "android.media.session.ISessionControllerCallback"
+    );
+    assert_eq!(extras_update.method, "onExtrasChanged");
+    let mut data = extras_update.data.clone();
+    data.set_data_position(0);
+    data.enforce_interface("android.media.session.ISessionControllerCallback")
+        .unwrap();
+    assert_eq!(data.read_int32().unwrap(), 1);
+    let back = parcelable::read_bundle(&mut data).unwrap().unwrap();
+    assert_eq!(back.get("count"), Some(&PV::Int(7)));
+    assert_eq!(data.data_position(), data.data_size());
+
+    // Clearing extras notifies the callback with a null presence marker.
+    let mut data = token(SESSION);
+    data.write_int32(0);
+    transact(&mut host, created.session, 14, data);
+    let deliveries = host.take_deliveries();
+    let clear = deliveries
+        .iter()
+        .find(|d| d.target == listener && d.code == 7)
+        .expect("cleared extras still notify");
+    let mut data = clear.data.clone();
+    data.set_data_position(0);
+    data.enforce_interface("android.media.session.ISessionControllerCallback")
+        .unwrap();
+    assert_eq!(data.read_int32().unwrap(), 0);
+    assert_eq!(data.data_position(), data.data_size());
+
+    let state = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .unwrap();
+    assert!(state["unsupported"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn first_use_module_row_reports_exact_auto_label_and_no_false_playback() {
+    let mut session = SessionModules::new();
+    session.attach(&[]).expect("default session attaches");
+    let row = |session: &SessionModules| {
+        session
+            .registry()
+            .verdict_modules()
+            .into_iter()
+            .find(|row| row["id"] == MODULE)
+            .expect("media.session row")
+    };
+    let untouched = row(&session);
+    assert_eq!(untouched["profile"], "off");
+    assert_eq!(untouched["state"], "off");
+    assert!(untouched["auto"].is_null());
+    assert!(untouched["details"].is_null());
+
+    let manager = session
+        .host_mut()
+        .check_service("media_session")
+        .unwrap()
+        .unwrap();
+    let mut reply = transact(
+        session.host_mut(),
+        manager,
+        1,
+        create_session_request(guest(41), "acos-music", None),
+    );
+    let created = reply.read_strong_binder().unwrap().expect("ISession");
+    let auto = row(&session);
+    assert_eq!(auto["profile"], "scripted");
+    assert_eq!(auto["state"], "attached");
+    assert_eq!(auto["fidelity"], "scripted");
+    assert_eq!(auto["auto"], "first media.session transaction");
+    assert!(auto["reason"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("1 session(s) so far"));
+    let state = session
+        .control(MODULE, "sessions", &json!({}))
+        .expect("scripted can read");
+    assert_eq!(state["sessions"][0]["tag"], "acos-music");
+    assert!(state["sessions"][0]["playback"].is_null());
+    assert!(state["sessions"][0]["metadata"].is_null());
+    assert!(state["sessions"][0]["queue_title"].is_null());
+    assert!(state["sessions"][0]["commands"].as_array().unwrap().is_empty());
+    assert_eq!(session.host().descriptor_of(created), Some(SESSION));
+
+    // Explicit off keeps the refusal and records no auto label.
+    let mut off = SessionModules::new();
+    off.attach(&[ModuleSpec::new(MODULE, Profile::Off)])
+        .expect("explicit off attaches");
+    let off_row = off
+        .registry()
+        .verdict_modules()
+        .into_iter()
+        .find(|row| row["id"] == MODULE)
+        .expect("media.session row");
+    assert_eq!(off_row["profile"], "off");
+    assert_eq!(off_row["state"], "off");
+    assert!(off_row["auto"].is_null());
+    let manager = off
+        .host_mut()
+        .check_service("media_session")
+        .unwrap()
+        .unwrap();
+    let mut data = create_session_request(guest(42), "off", None);
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    let error = off
+        .host_mut()
+        .transact(manager, 1, &mut data, &mut reply, 0)
+        .expect_err("explicit off refuses createSession");
+    assert!(
+        matches!(error, ServiceError::ModuleUnavailable { module: MODULE, .. }),
+        "{error:?}"
+    );
+
+    // Explicit scripted is attached but carries no auto label.
+    let mut scripted = SessionModules::new();
+    scripted
+        .attach(&[ModuleSpec::new(MODULE, Profile::Scripted)])
+        .expect("scripted attaches");
+    let scripted_row = scripted
+        .registry()
+        .verdict_modules()
+        .into_iter()
+        .find(|row| row["id"] == MODULE)
+        .expect("media.session row");
+    assert_eq!(scripted_row["profile"], "scripted");
+    assert_eq!(scripted_row["state"], "attached");
+    assert!(scripted_row["auto"].is_null());
 }
 
 #[test]

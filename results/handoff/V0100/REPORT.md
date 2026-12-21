@@ -3849,3 +3849,99 @@ No release metric table update and no production performance claim. Raw replay o
 
 - No runtime performance metric claimed. Changes add host orientation request draining, one shared rotation apply path, guest rotation/config counters, and fixture logging.
 - Named positive scenario wall `2774 ms`; negative scenario wall `3867 ms`; regressions `emu-config-probe` `2240 ms` and `rot1-rotate` `2007 ms`; host lib tests `307 passed` in `10.99 s`.
+
+## MP · Read-only `ISessionController` getters and Fossify Music Player proof (`v0100/finish-mp`)
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch / base | `v0100/finish-mp` from `24da4ef44386b687cf4dc616be4ebfe484eefee7` |
+| Implementation | `media.session` now serves `getQueueTitle`, `getQueue` (null), `getExtras`, `getSessionInfo`, and `getLaunchPendingIntent` (null); `setQueueTitle` and `setExtras` store raw framework values and notify controller callbacks |
+| Module tests | `crates/acos-services/tests/media_session_module.rs`: `13 passed; 0 failed; 0 ignored` |
+| First-use tests | `crates/acos-services/tests/media_session_first_use.rs`: `11 passed; 0 failed; 0 ignored` |
+| New scenario pair | `scenario:media-session-first-use` `PASS` (`2541 ms`); `scenario:negative/media-session-first-use-wrong` `FAIL(pinned)` `ASSERTION_FAILED` (`1824 ms`); `total=2 passed=1 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0` |
+| Module row | Positive verdict contains `media.session` `attach=hot`, `profile=scripted`, `state=attached`, `auto="first media.session transaction"`, reason `1 session(s) so far` |
+| Explicit-off control | `scenario:negative/media-session-off-wrong`: `total=1 passed=0 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0`; unsupported tombstone message matches |
+| Fossify Music Player 1.8.6 | Not `works`. `ISessionController` code `35` is gone and `PlaybackService.onCreate` no longer crashes. The next crash is non-`media_session` permission UI unavailable (`PERMISSION_UI_UNAVAILABLE`) at `MainActivity.onCreate:1150`; `result=crash`, `code=APP_CRASHED` |
+| Vinyl Music Player 1.11.0 | Diagnostic replay `result=crash`, `code=APP_CRASHED`; still blocked at `AppWidgetManager.getAppWidgetIds` null NPE in `MusicService.onCreate:232` |
+| Docs / layout | `release_docs`: `docs` `1`, `documentation_args` `4`, `guide` `14`, `modules_doc` `2`; all `0 failed`. `tools/verify/check-layout.sh` `check-layout: ok`; `git diff --check` clean |
+| Release build / fixture | Release build succeeded (`67s`); `media-probe.apk` rebuilt (`b4dd3134d278897b5f36b1380d9b20ed905d776210c4a56e7552005ec7e4f668`, `16787` bytes) |
+| Raw evidence | `/home/user/acos-evidence/v0100/MP/` (untracked outside Git) |
+
+### Changes
+
+- `crates/acos-services/src/modules/media_session.rs`:
+  - Added `queue_title`, `extras`, and `session_info` storage to `SessionRecord` and `sessions` diagnostics.
+  - Added raw nullable `Bundle` and `CharSequence` readers that preserve framework payload bytes and report unreadable values honestly.
+  - `createSession` now stores its `sessionInfo` Bundle instead of discarding it.
+  - Controller getters: `getQueueTitle` (`35`), `getQueue` (`34`, null `ParceledListSlice`), `getExtras` (`36`), `getSessionInfo` (`7`), `getLaunchPendingIntent` (`8`, null).
+  - Session setters `setQueueTitle` (`13`) and `setExtras` (`14`) now store values and notify registered controller callbacks via `onQueueTitleChanged` (`6`) and `onExtrasChanged` (`7`).
+  - Kept module summary/report text unchanged so generated docs did not need a change.
+- `crates/acos-services/tests/media_session_module.rs`:
+  - Added `controller_queue_title_extras_and_session_info_round_trip_and_notify_callbacks`, covering non-null `sessionInfo`, null queue/title/extras, title and extras round trips, null clears, callback payloads, and diagnostics.
+  - Added `first_use_module_row_reports_exact_auto_label_and_no_false_playback`, comparing an untouched Session, explicit `off`, and explicit `scripted` attachment, including the exact `auto` label and no false playback.
+- `fixtures/apps/media-probe/src/dev/acos/fixtures/mediaprobe/MainActivity.java`:
+  - Added `Release` button logging `RELEASE ok session=released`.
+  - Extended `CTL` log with `queueTitle`, `queue`, `extras`, and `sessionInfo` reads through `MediaController`.
+- `scenarios/media-session-first-use.yaml` and `scenarios/negative/media-session-first-use-wrong.yaml`:
+  - Positive scenario omits `services`, creates and reads the session, and releases it. Negative twin wrongly expects `RELEASE ok session=active` and is pinned to `ASSERTION_FAILED`.
+
+### Verification
+
+- `cargo test -p acos-services --test media_session_module` → `13 passed; 0 failed; 0 ignored`.
+- `cargo test -p acos-services --test media_session_first_use` → `11 passed; 0 failed; 0 ignored`.
+- `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` → success (`67s`).
+- `tools/verify/workability.sh --tier 2 --profile release --no-build --only "scenario:media-session-first-use,scenario:negative/media-session-first-use-wrong"` → `total=2 passed=1 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0`.
+- Positive verdict `modules[]` row: `id=media.session`, `profile=scripted`, `state=attached`, `auto="first media.session transaction"`.
+- Negative twin verdict: `verdict=fail`, failure `ASSERTION_FAILED`, expected `RELEASE ok session=active`, got `RELEASE ok session=released`.
+- `tools/verify/workability.sh --tier 2 --profile release --no-build --only "scenario:negative/media-session-off-wrong"` → `total=1 passed=0 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0`; `ASSERTION_FAILED` with `media_session` not attached tombstone message.
+- `release_docs` → MCP `docs` `1`, `documentation_args` `4`, `guide` `14`; `acos-services` `modules_doc` `2`; all `0 failed`.
+- `tools/verify/check-layout.sh` → `check-layout: ok`; `git diff --check` → clean.
+- Host RAM stayed above 15% available and filesystem use stayed below 85% (79% after evidence copy). All heavy work used `run-exclusive.sh` with `guarded.sh --mem 12G --time 1800`, `TMPDIR=/tmp`, `ACOS_ART_SLOTS=2`, and private sockets.
+
+### Before and after replay evidence
+
+Fossify Music Player 1.8.6 (`bdc2adc4e75399838eebda71b53906902ab7db2df8674d9f8700bb85b17c7b92`):
+
+- Before (MEDIA): `PlaybackService.onCreate:406` crashed at `ISessionController` code `35` (`getQueueTitle`). `createSession` worked after MEDIA auto-attach.
+- After (MP at `compat-run/58571`, session `s_cli-fc2bef82a0f9e583`):
+  - `result=crash`, `code=APP_CRASHED`, `launch_wall_ms=4268`, `peak_rss_mib=65`, `guest_exit=1`.
+  - No `ISessionController` unsupported API remains. The log shows `MediaSessionImpl: Init` and no `PlaybackService` failure, so the `getQueueTitle` blocker is cleared.
+  - Crash moved to `java.lang.UnsupportedOperationException: permission UI unavailable: android.permission.READ_MEDIA_AUDIO is not granted ...` at `MainActivity.onCreate` (`r8-map-id-...:1150`), caused by `IActivityTaskManager.startActivity` returning `PERMISSION_UI_UNAVAILABLE`.
+  - Remaining unsupported APIs: `IAudioFlingerService` codes `23`, `35`, and `IActivityTaskManager.startActivity` (`PERMISSION_UI_UNAVAILABLE`).
+  - Pinned hash/name jq checks passed. The absence checks for `media_session.*not attached` / `ISessionManager:1` passed. The required `result=="works"` check failed.
+- PIDs: run-app-set PID `58571` (scratch owner), `acos serve` daemon PID `58573`, guest app process PID `2`, launcher cgroup scope `run-p58695-i38919`.
+- Raw evidence: `/home/user/acos-evidence/v0100/MP/fossify-vinyl-run/sweep.json`, `/home/user/acos-evidence/v0100/MP/fossify-compat-run-58571/`.
+
+Vinyl Music Player 1.11.0 (`e387f130f269d64334882bc71a4c8610124cf53f8312b91568b0a92cc073cae3`) replayed separately as diagnostic:
+
+- `result=crash`, `code=APP_CRASHED`, `launch_wall_ms=4169`, `peak_rss_mib=73`, `guest_exit=1`.
+- No `media.session`, `ISessionController`, or `media.player` blocker remains. Crash stays at `AppWidgetManager.getAppWidgetIds` null `NullPointerException` in `BaseAppWidget.hasInstances` / `MusicService.restoreState` / `MusicService.onCreate:232`.
+- Remaining unsupported APIs: `IAudioFlingerService` codes `23`, `35`, and `36`.
+- Pinned hash/name jq checks passed; `PlayerBase.*PlayerIdCard` and `IAudioService:1` absence checks passed.
+- PIDs: run-app-set PID `60456` (scratch owner), `acos serve` daemon PID `60458`, guest app process PID `2`, launcher cgroup scope `run-p60615-i71327`.
+- Raw evidence: `/home/user/acos-evidence/v0100/MP/fossify-vinyl-run/vinyl-sweep.json`, `/home/user/acos-evidence/v0100/MP/vinyl-compat-run-60456/`.
+
+### PIDs, scenario evidence, and first-call latency
+
+- Positive scenario (`media-session-first-use`): wall `2541 ms`, launcher cgroup scope `run-p57844-i129136`, verdict `pass`, module row `media.session` auto attached. Logcat timeline: `READY mediaprobe` at `1797849664003`, `CREATE ok ...` at `1797849664262` (`259 ms` in-app first-use path including input/tap delivery).
+- Negative twin (`negative/media-session-first-use-wrong`): wall `1824 ms`, launcher cgroup scope `run-p57978-i27083`, pinned `ASSERTION_FAILED`.
+- Explicit-off negative (`negative/media-session-off-wrong`): wall `1235 ms`, launcher cgroup scope `run-p58286-i111764`, pinned `ASSERTION_FAILED`.
+- Host first-call latency (release build, 25 fresh Sessions, median/min/max): first valid `ISessionManager.createSession` transaction including one-shot auto attach `2234 / 1913 / 12965 ns`; warm second transaction `651 / 621 / 1152 ns`; explicit-off refusal `18225 / 17153 / 35428 ns`. Raw measurement log: `/home/user/acos-evidence/v0100/MP/logs/first-call-latency.log`.
+- Scenario raw evidence: `/home/user/acos-evidence/v0100/MP/verify-scenario-pair/`, `/home/user/acos-evidence/v0100/MP/verify-media-session-off-wrong/`, and `workability-*.json`.
+
+### Unresolved failures and limitations
+
+- **Fossify Music Player 1.8.6 does not reach `works` in MP.** The media-session `getQueueTitle` blocker is fixed, but the attempt is blocked by a non-`media_session` downstream failure: `PERMISSION_UI_UNAVAILABLE` for `android.permission.READ_MEDIA_AUDIO` at `MainActivity.onCreate`. No downstream permission UI fix was attempted because it is outside MP scope and files. A follow-up slice must provide the permission-grant/dialog path, then rerun the exact Fossify replay.
+- `media.session` is still a `scripted` no-playback module. It stores and returns raw queue title, extras, and session info, answers null for queue items and launch intent, and never claims playback or system media keys.
+- `getQueue` returns null because queue items are not modelled; `getLaunchPendingIntent` returns null because no pending intent is modelled. Unreadable stored values return structured `UNSUPPORTED_ANDROID_API` instead of inventing data.
+- Vinyl Music Player 1.11.0 remains an `AppWidgetManager` null NPE downstream of `media_session`; it did not identify a new `media.player` blocker.
+- Because Fossify is not `works`, MP's primary acceptance condition is not met. The scoped implementation, tests, scenario pair, docs/layout checks, and honest replay evidence are complete; the slice remains blocked on the permission UI slice.
+
+### Metrics impact
+
+- No release metric table or baseline changed. Added fixed per-session storage for three optional raw fields (`queue_title`, `extras`, `session_info`) and byte slices only when an app publishes them.
+- Measured host transaction overhead: first auto-attach `createSession` median `2.234 µs`, warm `0.651 µs`, explicit-off refusal `18.225 µs`.
+- Replay metrics: Fossify `launch_wall_ms=4268`, `peak_rss_mib=65`; Vinyl `launch_wall_ms=4169`, `peak_rss_mib=73`; scenario pair positive `2541 ms`, negative twin `1824 ms`, explicit-off negative `1235 ms`.
+- Only this worktree's disposable `.cache/target` is removed after evidence collection. Shared caches, sysroots, and other worktrees were not modified.

@@ -16,6 +16,8 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.util.List;
+
 /**
  * The `media.session` proof fixture (MODFILL): a tiny media app.
  *
@@ -58,6 +60,7 @@ public final class MainActivity extends Activity {
         root.addView(title);
 
         root.addView(button("Create", view -> create()));
+        root.addView(button("Release", view -> release()));
         root.addView(button("Publish", view -> publish(PlaybackState.STATE_PLAYING)));
         root.addView(button("Controller", view -> controllerRead()));
         root.addView(button("SelfPause", view -> {
@@ -180,6 +183,21 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void release() {
+        if (session == null) {
+            log("RELEASE no-session");
+            return;
+        }
+        try {
+            session.release();
+            session = null;
+            controller = null;
+            log("RELEASE ok session=released");
+        } catch (Throwable failure) {
+            log("RELEASE threw=" + failure.getClass().getName() + ": " + failure.getMessage());
+        }
+    }
+
     private void publish(int state) {
         if (session == null) {
             log("PUBLISH no-session");
@@ -212,6 +230,10 @@ public final class MainActivity extends Activity {
         try {
             PlaybackState state = controller.getPlaybackState();
             MediaMetadata metadata = controller.getMetadata();
+            CharSequence queueTitle = controller.getQueueTitle();
+            List<MediaSession.QueueItem> queue = controller.getQueue();
+            Bundle extras = controller.getExtras();
+            Bundle sessionInfo = controller.getSessionInfo();
             log("CTL state=" + (state == null ? "null" : name(state.getState()))
                     + " pos=" + (state == null ? -1 : state.getPosition())
                     + " actions=" + (state == null ? 0 : state.getActions())
@@ -220,7 +242,12 @@ public final class MainActivity extends Activity {
                     + " artist=" + (metadata == null ? "null"
                             : metadata.getString(MediaMetadata.METADATA_KEY_ARTIST))
                     + " duration=" + (metadata == null ? -1
-                            : metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)));
+                            : metadata.getLong(MediaMetadata.METADATA_KEY_DURATION))
+                    + " queueTitle=" + (queueTitle == null ? "null" : queueTitle)
+                    + " queue=" + (queue == null ? "null" : String.valueOf(queue.size()))
+                    + " extras=" + (extras == null ? "null" : String.valueOf(extras.size()))
+                    + " sessionInfo=" + (sessionInfo == null ? "null"
+                            : String.valueOf(sessionInfo.size())));
         } catch (Throwable failure) {
             log("CTL threw=" + failure.getClass().getName() + ": " + failure.getMessage());
         }

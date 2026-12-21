@@ -1,0 +1,40 @@
+version: 1
+name: negative-media-session-first-use-wrong
+description: >-
+  Negative twin of media-session-first-use: after the app releases its
+  MediaSession, this scenario expects a session to remain and wrongly asserts
+  `RELEASE ok session=active`; it must fail with ASSERTION_FAILED instead of
+  passing.
+app: fixtures/build/apps/media-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Create"}}
+  - wait_for:
+      selector: {text: {contains: "CREATE ok tag=acos-music pkg=dev.acos.fixtures.mediaprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Release"}}
+  - wait_for:
+      selector: {text: {contains: "RELEASE ok session=released"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "RELEASE ok session=active"}

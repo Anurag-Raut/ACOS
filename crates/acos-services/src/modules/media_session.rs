@@ -25,29 +25,34 @@
 //!
 //! `ISession` (one node per session): `setActive`, `setFlags`, `setMetadata`
 //! (decoded with the `MediaMetadata` codec; **kept as the framework's own bytes**
-//! and replayed to a controller), `setPlaybackState` (the same), `setRatingType`,
-//! `getController`, `destroySession`. `setMediaButtonReceiver`,
-//! `setMediaButtonBroadcastReceiver`, `setLaunchPendingIntent`, `sendEvent`,
-//! `setExtras`, `setQueueTitle`, `setPlaybackToLocal/Remote`, `setCurrentVolume`
-//! and `resetQueue` are accepted and listed under `ignored` in `state` — ACOS has
-//! no media-key router, launcher or volume UI to give them meaning.
+//! and replayed to a controller), `setPlaybackState` (the same), `setQueueTitle`
+//! and `setExtras` (kept as the framework's own bytes and replayed to a
+//! controller), `setRatingType`, `getController`, `destroySession`.
+//! `setMediaButtonReceiver`, `setMediaButtonBroadcastReceiver`,
+//! `setLaunchPendingIntent`, `sendEvent`, `setPlaybackToLocal/Remote`,
+//! `setCurrentVolume` and `resetQueue` are accepted and listed under `ignored`
+//! in `state` — ACOS has no media-key router, launcher or volume UI to give
+//! them meaning.
 //!
 //! `ISessionController` (one node per session): `getPlaybackState`,
-//! `getMetadata`, `getPackageName`, `getTag`, `getFlags`, `getRatingType`,
-//! `registerCallback`/`unregisterCallback` (a registered
+//! `getMetadata`, `getQueue` (null: queue items are not modelled),
+//! `getQueueTitle`, `getExtras`, `getSessionInfo`, `getLaunchPendingIntent`
+//! (null: no launcher), `getPackageName`, `getTag`, `getFlags`,
+//! `getRatingType`, `registerCallback`/`unregisterCallback` (a registered
 //! `ISessionControllerCallback` is told `onPlaybackStateChanged`,
-//! `onMetadataChanged`, `onSessionDestroyed`), and the transport methods
-//! (`play`, `pause`, `stop`, `next`, `previous`, `fastForward`, `rewind`,
-//! `seekTo`, `skipToQueueItem`, `prepare`, `sendCustomAction`), which a
-//! `MediaController` in any app calls and which are forwarded to the session's
-//! `ISessionCallback`.
+//! `onMetadataChanged`, `onQueueTitleChanged`, `onExtrasChanged`,
+//! `onSessionDestroyed`), and the transport methods (`play`, `pause`, `stop`,
+//! `next`, `previous`, `fastForward`, `rewind`, `seekTo`, `skipToQueueItem`,
+//! `prepare`, `sendCustomAction`), which a `MediaController` in any app calls
+//! and which are forwarded to the session's `ISessionCallback`.
 //!
-//! Everything else (queue, volume, `getSessions`, `addSessionsListener`, media
-//! key dispatch, remote sessions) answers a structured `UNSUPPORTED_ANDROID_API`
-//! naming the method. `media_router` is served by this module only to **say so**:
-//! every call is a structured `UNSUPPORTED_ANDROID_API` (the same answer the
-//! unattached tombstone gives, kept so attaching the sessions module does not
-//! turn `MediaRouter` into a null-binder NPE).
+//! Everything else (queue items, volume, `getSessions`, `addSessionsListener`,
+//! media key dispatch, remote sessions) answers a structured
+//! `UNSUPPORTED_ANDROID_API` naming the method. `media_router` is served by this
+//! module only to **say so**: every call is a structured
+//! `UNSUPPORTED_ANDROID_API` (the same answer the unattached tombstone gives,
+//! kept so attaching the sessions module does not turn `MediaRouter` into a
+//! null-binder NPE).
 //!
 //! # Limits that matter
 //!
@@ -166,6 +171,9 @@ struct SessionRecord {
     rating_type: i32,
     metadata: Option<Stored>,
     playback: Option<Stored>,
+    queue_title: Option<Stored>,
+    extras: Option<Stored>,
+    session_info: Option<Stored>,
     controller_callbacks: Vec<u64>,
     /// Commands delivered to the app's callback (evidence).
     commands: Vec<String>,
@@ -219,6 +227,9 @@ fn session_json(session: &SessionRecord) -> Value {
         "rating_type": session.rating_type,
         "playback": session.playback.as_ref().map(|stored| &stored.summary),
         "metadata": session.metadata.as_ref().map(|stored| &stored.summary),
+        "queue_title": session.queue_title.as_ref().map(|stored| &stored.summary),
+        "extras": session.extras.as_ref().map(|stored| &stored.summary),
+        "session_info": session.session_info.as_ref().map(|stored| &stored.summary),
         "controller_callbacks": session.controller_callbacks.len(),
         "commands": session.commands,
         "ignored": session.ignored,
@@ -368,6 +379,78 @@ fn read_typed(data: &mut acos_parcel::Parcel, class: &str) -> Result<Option<Stor
             reason: Some(error.to_string()),
         },
     }))
+}
+
+/// Read a nullable AIDL `in Bundle` argument (`presence marker` then the
+/// Bundle's own `writeToParcel` bytes). The bytes are kept verbatim so a
+/// controller's `getExtras`/`getSessionInfo` replies with the app's own value.
+fn read_optional_bundle(
+    data: &mut acos_parcel::Parcel,
+    interface: &str,
+    method: &str,
+) -> Result<Option<Stored>> {
+    let marker = data.read_int32()?;
+    match marker {
+        0 => Ok(None),
+        1 => {
+            let start = data.data_position();
+            let parsed = parcelable::read_bundle(data);
+            let end = data.data_position();
+            Ok(Some(match parsed {
+                Ok(bundle) => Stored {
+                    raw: data.marshall().get(start..end).map(<[u8]>::to_vec),
+                    summary: bundle.as_ref().map_or(Value::Null, bundle_summary),
+                    reason: None,
+                },
+                Err(error) => Stored {
+                    raw: None,
+                    summary: json!({"unreadable": error.to_string()}),
+                    reason: Some(error.to_string()),
+                },
+            }))
+        }
+        other => Err(ServiceError::BadRequest {
+            interface: interface.to_string(),
+            method: method.to_string(),
+            detail: format!("nullable Bundle presence marker {other}, expected 0 or 1"),
+        }),
+    }
+}
+
+/// Read a nullable AIDL `in CharSequence` argument (`presence marker`, then
+/// `TextUtils.writeToParcel`). The inner payload bytes are kept verbatim so the
+/// controller and its callbacks receive the exact value the app set.
+fn read_optional_char_sequence(
+    data: &mut acos_parcel::Parcel,
+    interface: &str,
+    method: &str,
+) -> Result<Option<Stored>> {
+    let marker = data.read_int32()?;
+    match marker {
+        0 => Ok(None),
+        1 => {
+            let start = data.data_position();
+            let parsed = crate::ime_wire::read_char_sequence(data);
+            let end = data.data_position();
+            Ok(Some(match parsed {
+                Ok(text) => Stored {
+                    raw: data.marshall().get(start..end).map(<[u8]>::to_vec),
+                    summary: json!(text),
+                    reason: None,
+                },
+                Err(error) => Stored {
+                    raw: None,
+                    summary: json!({"unreadable": error.to_string()}),
+                    reason: Some(error.to_string()),
+                },
+            }))
+        }
+        other => Err(ServiceError::BadRequest {
+            interface: interface.to_string(),
+            method: method.to_string(),
+            detail: format!("nullable CharSequence presence marker {other}, expected 0 or 1"),
+        }),
+    }
 }
 
 fn summarize(class: &str, parcelable: &Parcelable) -> Value {
@@ -782,11 +865,8 @@ impl ServiceObject for ManagerService {
                     detail: "the ISessionCallback binder is null".to_string(),
                 })?;
                 let tag = data.read_string16()?.unwrap_or_default();
-                // `sessionInfo` is a typed Bundle; a malformed one is not worth
-                // refusing the session for.
-                if data.read_int32()? != 0 {
-                    let _ = parcelable::read_bundle(data);
-                }
+                let session_info =
+                    read_optional_bundle(data, interface, "createSession")?;
                 let user_id = data.read_int32().unwrap_or(0);
 
                 let session_id = lock(&self.state).next_id;
@@ -824,6 +904,9 @@ impl ServiceObject for ManagerService {
                         rating_type: 0,
                         metadata: None,
                         playback: None,
+                        queue_title: None,
+                        extras: None,
+                        session_info,
                         controller_callbacks: Vec::new(),
                         commands: Vec::new(),
                         ignored: Vec::new(),
@@ -891,6 +974,76 @@ fn controller_updates(
             })
         })
         .collect()
+}
+
+/// Build the controller callbacks for a raw optional value (a `CharSequence` or
+/// a Bundle): `None` is the cleared value (`presence 0`); an unreadable value
+/// sends nothing instead of inventing one.
+fn controller_optional_updates(
+    session: &SessionRecord,
+    code: u32,
+    method: &str,
+    stored: Option<&Stored>,
+) -> Vec<PendingDelivery> {
+    let payload = match stored {
+        None => Some(None),
+        Some(Stored { raw: Some(raw), .. }) => Some(Some(raw.clone())),
+        Some(Stored { raw: None, .. }) => None,
+    };
+    let Some(payload) = payload else {
+        return Vec::new();
+    };
+    session
+        .controller_callbacks
+        .iter()
+        .filter_map(|callback| {
+            let payload = payload.clone();
+            controller_callback_delivery(*callback, code, method, move |data| {
+                match &payload {
+                    None => {
+                        data.write_int32(0);
+                    }
+                    Some(raw) => {
+                        data.write_int32(1);
+                        data.write_raw_bytes(raw);
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+/// Write an optional stored raw value (nullable CharSequence / Bundle /
+/// ParceledListSlice payload) with its AIDL presence marker.
+fn write_optional_stored_reply(
+    reply: &mut acos_parcel::Parcel,
+    interface: &str,
+    code: u32,
+    method: &str,
+    stored: Option<Stored>,
+) -> Result<()> {
+    match stored {
+        None => {
+            write_no_exception(reply);
+            reply.write_int32(0);
+        }
+        Some(Stored { raw: Some(raw), .. }) => {
+            write_no_exception(reply);
+            reply.write_int32(1);
+            reply.write_raw_bytes(&raw);
+        }
+        Some(Stored { reason, .. }) => {
+            return Err(ServiceError::UnsupportedAndroidApi {
+                interface: interface.to_string(),
+                code,
+                method: format!(
+                    "{MODULE_ID}: the session published a {method} value the host could not decode ({});                      it will not invent one",
+                    reason.unwrap_or_default()
+                ),
+            })
+        }
+    }
+    Ok(())
 }
 
 struct SessionNode {
@@ -1038,8 +1191,24 @@ impl ServiceObject for SessionNode {
                 self.queued.extend(deliveries);
             }
             11 => with_session(&self.state, self.id, interface, ignored("resetQueue"))?,
-            13 => with_session(&self.state, self.id, interface, ignored("setQueueTitle"))?,
-            14 => with_session(&self.state, self.id, interface, ignored("setExtras"))?,
+            // void setQueueTitle(CharSequence title)
+            13 => {
+                let title = read_optional_char_sequence(data, interface, "setQueueTitle")?;
+                let deliveries = with_session(&self.state, self.id, interface, |session, _| {
+                    session.queue_title = title.clone();
+                    controller_optional_updates(session, 6, "onQueueTitleChanged", title.as_ref())
+                })?;
+                self.queued.extend(deliveries);
+            }
+            // void setExtras(in Bundle extras)
+            14 => {
+                let extras = read_optional_bundle(data, interface, "setExtras")?;
+                let deliveries = with_session(&self.state, self.id, interface, |session, _| {
+                    session.extras = extras.clone();
+                    controller_optional_updates(session, 7, "onExtrasChanged", extras.as_ref())
+                })?;
+                self.queued.extend(deliveries);
+            }
             // void setRatingType(int)
             15 => {
                 let rating = data.read_int32()?;
@@ -1215,8 +1384,26 @@ impl ServiceObject for ControllerNode {
                 reply.write_string16_opt(Some(&text))?;
                 return Ok(true);
             }
-            // Bundle getSessionInfo() / Bundle getExtras(): null
+            // Bundle getSessionInfo() / Bundle getExtras()
             7 | 36 => {
+                let stored = with_session(&state, id, interface, |session, _| {
+                    if code == 7 {
+                        session.session_info.clone()
+                    } else {
+                        session.extras.clone()
+                    }
+                })?;
+                write_optional_stored_reply(
+                    reply,
+                    interface,
+                    code,
+                    if code == 7 { "getSessionInfo" } else { "getExtras" },
+                    stored,
+                )?;
+                return Ok(true);
+            }
+            // PendingIntent getLaunchPendingIntent(): no launch intent was set
+            8 => {
                 write_no_exception(reply);
                 reply.write_int32(0);
                 return Ok(true);
@@ -1259,6 +1446,20 @@ impl ServiceObject for ControllerNode {
                         })
                     }
                 }
+                return Ok(true);
+            }
+            // ParceledListSlice getQueue(): no queue items are modelled
+            34 => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                return Ok(true);
+            }
+            // CharSequence getQueueTitle()
+            35 => {
+                let stored = with_session(&state, id, interface, |session, _| {
+                    session.queue_title.clone()
+                })?;
+                write_optional_stored_reply(reply, interface, code, "getQueueTitle", stored)?;
                 return Ok(true);
             }
             // int getRatingType()
