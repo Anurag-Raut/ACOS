@@ -22,6 +22,7 @@
 typedef int jint;
 typedef long jlong;
 typedef unsigned long usize;
+typedef unsigned long u64;
 typedef unsigned int u32;
 typedef unsigned short u16;
 typedef unsigned char u8;
@@ -38,6 +39,8 @@ struct ts {
 #define SYS_read 0
 #define SYS_write 1
 #define SYS_close 3
+#define SYS_stat 4
+#define SYS_lstat 6
 #define SYS_mkdir 83
 #define SYS_getpid 39
 #define SYS_getppid 110
@@ -61,22 +64,35 @@ struct ts {
 #define SYS_rt_sigaction 13
 #define SYS_clock_gettime 228
 #define SYS_exit_group 231
+#define SYS_mount_setattr 442
 
 #define AT_FDCWD (-100)
 #define O_WRONLY 1
 #define O_CREAT 0100
 #define O_TRUNC 01000
+#define O_NOFOLLOW 0400000
 #define O_CLOEXEC 02000000
 
 #define CLONE_NEWNS 0x00020000
 #define CLONE_NEWPID 0x20000000
 #define CLONE_NEWUSER 0x10000000
-#define MS_REC 16384
-#define MS_PRIVATE (1 << 18)
-#define MS_BIND 4096
 #define MS_NOSUID 2
 #define MS_NODEV 4
 #define MS_NOEXEC 8
+#define MS_BIND 4096
+#define MS_REC 16384
+#define MS_PRIVATE (1 << 18)
+
+#define ENOENT 2
+#define EEXIST 17
+#define ENOTDIR 20
+#define EISDIR 21
+#define EINVAL 22
+#define ENAMETOOLONG 36
+#define ELOOP 40
+#define S_IFMT 0170000
+#define S_IFDIR 0040000
+#define S_IFLNK 0120000
 
 #define PR_SET_NAME 15
 #define PR_SET_SECCOMP 22
@@ -213,11 +229,167 @@ static int z2_strlen(const char *s) {
 
 static char *z2_append(char *p, const char *s);
 
-/* Z4: read `/sessions/<tag>/binds` (one `src<TAB>dst` per line, written by the
- * driver from the launcher's own session contract) and bind-mount every pair in
- * the child's private mount namespace.  Raw syscalls only; a bind from a mount
- * owned by the parent user namespace is allowed and produces a locked mount
- * (measured: `unshare -Urm` inside bwrap --cap-drop ALL, Z4 §2). */
+/* Z4/X1Z: read `/sessions/<tag>/binds` (one `src<TAB>dst[<TAB>ro|rw]` per line,
+ * written by the host from the launcher's session contract) and bind-mount every
+ * pair in the child's private mount namespace. Raw syscalls only; a bind from a
+ * mount owned by the parent user namespace is allowed and produces a locked
+ * mount (measured: `unshare -Urm` inside bwrap --cap-drop ALL, Z4 §2). */
+static int z2_streq(const char *a, const char *b) {
+  while (*a && *b && *a == *b) {
+    a++;
+    b++;
+  }
+  return *a == *b;
+}
+
+static int z2_starts_with(const char *s, const char *p) {
+  while (*p) {
+    if (*s != *p) return 0;
+    s++;
+    p++;
+  }
+  return 1;
+}
+
+static long z2_path_mode(const char *path, int follow, unsigned int *mode) {
+  static unsigned char st[144] __attribute__((aligned(8)));
+  long r = z2_sys2(follow ? SYS_stat : SYS_lstat, (long)path, (long)st);
+  if (r < 0) return r;
+  *mode = *(unsigned int *)(void *)(st + 24);
+  return 0;
+}
+
+/* Reject relative paths, empty/dot/dotdot components, trailing slashes, and
+ * paths that do not fit the caller's static buffers. */
+static long z2_valid_path(const char *p) {
+  if (!p || p[0] != '/') return -EINVAL;
+  int len = z2_strlen(p);
+  if (len <= 1 || len >= 512 || p[len - 1] == '/') return -EINVAL;
+  const char *s = p + 1;
+  for (;;) {
+    const char *seg = s;
+    while (*s && *s != '/') s++;
+    int n = (int)(s - seg);
+    if (n == 0) return -EINVAL;
+    if (n == 1 && seg[0] == '.') return -EINVAL;
+    if (n == 2 && seg[0] == '.' && seg[1] == '.') return -EINVAL;
+    if (!*s) break;
+    s++;
+  }
+  return 0;
+}
+
+/* Only the keeper's two host-visible roots may be bind sources. */
+static long z2_valid_src(const char *src) {
+  long r = z2_valid_path(src);
+  if (r < 0) return r;
+  if (!z2_starts_with(src, "/sessions/") &&
+      !z2_starts_with(src, "/session-data/"))
+    return -EINVAL;
+  return 0;
+}
+
+static long z2_mkdir_one(const char *path) {
+  unsigned int mode = 0;
+  long r = z2_path_mode(path, 0, &mode);
+  if (r == 0) return (mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR;
+  if (r != -ENOENT) return r;
+  r = z2_sys2(SYS_mkdir, (long)path, 0700);
+  if (r == 0) return 0;
+  if (r == -EEXIST) {
+    r = z2_path_mode(path, 0, &mode);
+    if (r < 0) return r;
+    return (mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR;
+  }
+  return r;
+}
+
+static long z2_mkdir_p(const char *path) {
+  char tmp[512];
+  int len = z2_strlen(path);
+  if (len <= 0 || len >= (int)sizeof(tmp)) return -ENAMETOOLONG;
+  for (int i = 0; i <= len; i++) tmp[i] = path[i];
+  for (int i = 1; i < len; i++) {
+    if (tmp[i] == '/') {
+      tmp[i] = 0;
+      long r = z2_mkdir_one(tmp);
+      tmp[i] = '/';
+      if (r < 0) return r;
+    }
+  }
+  return z2_mkdir_one(tmp);
+}
+
+static long z2_parent_of(const char *path, char *out, int cap) {
+  int len = z2_strlen(path);
+  int slash = -1;
+  for (int i = len - 1; i >= 0; i--) {
+    if (path[i] == '/') {
+      slash = i;
+      break;
+    }
+  }
+  if (slash <= 0) return -EINVAL;
+  int n = slash;
+  if (n >= cap) return -ENAMETOOLONG;
+  for (int i = 0; i < n; i++) out[i] = path[i];
+  out[n] = 0;
+  return 0;
+}
+
+static long z2_ensure_dst(const char *dst, int want_dir) {
+  char parent[512];
+  long r = z2_parent_of(dst, parent, (int)sizeof(parent));
+  if (r < 0) return r;
+  if (z2_strlen(parent) > 1) {
+    r = z2_mkdir_p(parent);
+    if (r < 0) return r;
+  }
+  unsigned int mode = 0;
+  r = z2_path_mode(dst, 0, &mode);
+  if (r == 0) {
+    if (want_dir) return (mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR;
+    if ((mode & S_IFMT) == S_IFDIR) return -EISDIR;
+    if ((mode & S_IFMT) == S_IFLNK) return -ELOOP;
+    return 0;
+  }
+  if (r != -ENOENT) return r;
+  if (want_dir) {
+    r = z2_sys2(SYS_mkdir, (long)dst, 0700);
+    return r == -EEXIST ? z2_ensure_dst(dst, 1) : r;
+  }
+  long fd = z2_sys4(SYS_openat, AT_FDCWD, (long)dst,
+                    O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) return fd;
+  z2_sys1(SYS_close, fd);
+  return 0;
+}
+
+static long z4_bind_one(const char *src, const char *dst, int ro) {
+  unsigned int mode = 0;
+  long r = z2_path_mode(src, 1, &mode);
+  if (r < 0) return r;
+  int is_dir = (mode & S_IFMT) == S_IFDIR;
+  r = z2_ensure_dst(dst, is_dir);
+  if (r < 0) return r;
+  long flags = MS_BIND | (is_dir ? MS_REC : 0);
+  r = z2_sys5(SYS_mount, (long)src, (long)dst, 0, flags, 0);
+  if (r < 0) return r;
+  if (ro) {
+    /* X1Z: MS_BIND|MS_REMOUNT to read-only returns EPERM for a bind from the
+     * parent user namespace's locked mount; mount_setattr sets the attribute on
+     * the mount this child namespace owns. Failure is fail-closed. */
+    unsigned long attr[4];
+    attr[0] = 1 /* MOUNT_ATTR_RDONLY */;
+    attr[1] = 0;
+    attr[2] = 0;
+    attr[3] = 0;
+    r = z2_sys5(SYS_mount_setattr, AT_FDCWD, (long)dst, 0, (long)attr, 32);
+    if (r < 0) return r;
+  }
+  return 0;
+}
+
 static char *z4_append_int(char *p, int v) {
   char tmp[16];
   int n = 0;
@@ -240,16 +412,243 @@ static long z4_read_binds(int tag, char *buf, int cap) {
   long n = z2_sys3(SYS_read, fd, (long)buf, cap - 1);
   z2_sys1(SYS_close, fd);
   if (n < 0) return n;
+  if (n >= cap - 1) return -ENAMETOOLONG;
   buf[n] = 0;
   return n;
 }
 
+/* X1Z: read `/sessions/<tag>/intent.hex` (the session launcher's built launch
+ * Intent bytes, published by `Sandbox::command`) into `buf`. Returns the byte
+ * count, 0 if omitted, or -errno. The caller validates the hex. */
+static long z4_read_intent(int tag, char *buf, long cap) {
+  char path[64];
+  char *p = z2_append(path, "/sessions/");
+  p = z4_append_int(p, tag);
+  p = z2_append(p, "/intent.hex");
+  *p = 0;
+  long fd = z2_sys4(SYS_openat, AT_FDCWD, (long)path, O_CLOEXEC | O_NOFOLLOW, 0);
+  if (fd < 0) return fd == -ENOENT ? 0 : fd;
+  long total = 0;
+  for (;;) {
+    if (total >= cap) {
+      z2_sys1(SYS_close, fd);
+      return -ENAMETOOLONG;
+    }
+    long n = z2_sys3(SYS_read, fd, (long)(buf + total), cap - total - 1);
+    if (n < 0) {
+      z2_sys1(SYS_close, fd);
+      return n;
+    }
+    if (n == 0) break;
+    total += n;
+  }
+  z2_sys1(SYS_close, fd);
+  buf[total] = 0;
+  return total;
+}
+
+static int z4_is_hex(char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/* X1Z: the classloader-loaded shim has no libc dependency, so it cannot bind
+ * `setenv` at load time. Resolve the symbol from the mapped libc ELF with raw
+ * syscalls and unaligned reads, then call it directly. */
+static u64 z4_u64(const u8 *p) {
+  u64 v = 0;
+  for (int i = 7; i >= 0; i--) v = (v << 8) | p[i];
+  return v;
+}
+static u32 z4_u32(const u8 *p) {
+  return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+static u16 z4_u16(const u8 *p) {
+  return (u16)((u16)p[0] | ((u16)p[1] << 8));
+}
+static int z4_hexval(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+/* Return the load address of the first `offset 0` mapping whose path ends in
+ * `libc.so`, parsed from `/proc/self/maps`. */
+static long z4_libc_base(u64 *base_out) {
+  static char maps[65536];
+  long fd = z2_sys4(SYS_openat, AT_FDCWD, (long)"/proc/self/maps",
+                    O_CLOEXEC | O_NOFOLLOW, 0);
+  if (fd < 0) return fd;
+  long total = 0;
+  for (;;) {
+    if (total >= (long)sizeof(maps) - 1) {
+      z2_sys1(SYS_close, fd);
+      return -ENAMETOOLONG;
+    }
+    long n = z2_sys3(SYS_read, fd, (long)(maps + total),
+                     (long)sizeof(maps) - total - 1);
+    if (n < 0) {
+      z2_sys1(SYS_close, fd);
+      return n;
+    }
+    if (n == 0) break;
+    total += n;
+  }
+  z2_sys1(SYS_close, fd);
+  maps[total] = 0;
+  char *line = maps;
+  while (*line) {
+    char *end = line;
+    while (*end && *end != '\n') end++;
+    char saved = *end;
+    *end = 0;
+    const char *p = line;
+    u64 start = 0;
+    int digits = 0;
+    for (;;) {
+      int d = z4_hexval(*p);
+      if (d < 0) break;
+      start = (start << 4) | (u64)d;
+      digits++;
+      p++;
+    }
+    if (digits && *p == '-') {
+      p++;
+      while (z4_hexval(*p) >= 0) p++;
+      if (*p == ' ') {
+        while (*p == ' ') p++;
+        while (*p && *p != ' ') p++; /* perms */
+        while (*p == ' ') p++;
+        u64 off = 0;
+        int od = 0;
+        for (;;) {
+          int d = z4_hexval(*p);
+          if (d < 0) break;
+          off = (off << 4) | (u64)d;
+          od++;
+          p++;
+        }
+        if (od && off == 0) {
+          const char *path = p;
+          while (*path && *path != '/') path++;
+          const char *tail = 0;
+          for (const char *s = path; *s; s++) {
+            if (s[0] == 'l' && z2_starts_with(s, "libc.so")) tail = s;
+          }
+          if (tail && z2_streq(tail, "libc.so")) {
+            *base_out = start;
+            *end = saved;
+            return 0;
+          }
+        }
+      }
+    }
+    *end = saved;
+    line = end + (saved == '\n' ? 1 : 0);
+  }
+  return -ENOENT;
+}
+
+/* Find an exported function in the mapped libc's dynamic symbol table. */
+static long z4_elf_symbol(u64 map_start, const char *name, u64 *addr_out) {
+  const u8 *hdr = (const u8 *)(u64)map_start;
+  if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F')
+    return -EINVAL;
+  u64 phoff = z4_u64(hdr + 32);
+  u16 phentsize = z4_u16(hdr + 54);
+  u16 phnum = z4_u16(hdr + 56);
+  if (phentsize < 56 || phnum == 0) return -EINVAL;
+  u64 load_bias = map_start;
+  u64 dyn_vaddr = 0;
+  for (u16 i = 0; i < phnum; i++) {
+    const u8 *ph = hdr + phoff + (u64)i * phentsize;
+    u32 p_type = z4_u32(ph);
+    u64 p_offset = z4_u64(ph + 8);
+    u64 p_vaddr = z4_u64(ph + 16);
+    if (p_type == 1 /* PT_LOAD */ && p_offset == 0) load_bias = map_start - p_vaddr;
+    if (p_type == 2 /* PT_DYNAMIC */) dyn_vaddr = p_vaddr;
+  }
+  if (!dyn_vaddr) return -EINVAL;
+  u64 symtab = 0, strtab = 0, gnu_hash = 0;
+  u64 syment = 24;
+  for (const u8 *d = (const u8 *)(u64)(load_bias + dyn_vaddr);; d += 16) {
+    u64 tag = z4_u64(d);
+    u64 val = z4_u64(d + 8);
+    if (tag == 0) break;
+    u64 ptr = val < load_bias ? load_bias + val : val;
+    if (tag == 6 /* DT_SYMTAB */) symtab = ptr;
+    else if (tag == 5 /* DT_STRTAB */) strtab = ptr;
+    else if (tag == 0x6ffffef5 /* DT_GNU_HASH */) gnu_hash = ptr;
+    else if (tag == 11 /* DT_SYMENT */) syment = val;
+  }
+  if (!symtab || !strtab || !gnu_hash || syment < 24) return -EINVAL;
+  const u8 *gh = (const u8 *)(u64)gnu_hash;
+  u32 nbuckets = z4_u32(gh);
+  u32 symoffset = z4_u32(gh + 4);
+  u32 bloom_size = z4_u32(gh + 8);
+  if (nbuckets == 0 || bloom_size == 0) return -EINVAL;
+  u64 buckets_addr = gnu_hash + 16 + 8 * (u64)bloom_size;
+  u64 chains_addr = buckets_addr + 4 * (u64)nbuckets;
+  u32 maxidx = 0;
+  for (u32 i = 0; i < nbuckets; i++) {
+    u32 b = z4_u32((const u8 *)(u64)(buckets_addr + 4 * (u64)i));
+    if (b > maxidx) maxidx = b;
+  }
+  if (maxidx >= symoffset) {
+    for (;;) {
+      u32 chain = z4_u32((const u8 *)(u64)(
+          chains_addr + 4 * (u64)(maxidx - symoffset)));
+      if (chain & 1) break;
+      maxidx++;
+      if (maxidx > (1u << 22)) return -EINVAL;
+    }
+  }
+  const u8 *sym = (const u8 *)(u64)symtab;
+  const char *strs = (const char *)(u64)strtab;
+  for (u32 i = 0; i <= maxidx; i++) {
+    const u8 *s = sym + (u64)i * syment;
+    u32 st_name = z4_u32(s);
+    u16 st_shndx = z4_u16(s + 6);
+    u64 st_value = z4_u64(s + 8);
+    if (!st_name || !st_shndx || !st_value) continue;
+    if (z2_streq(strs + st_name, name)) {
+      *addr_out = load_bias + st_value;
+      return 0;
+    }
+  }
+  return -ENOENT;
+}
+
+/* X1Z: export the session's launch Intent bytes in the child process before
+ * the app runs. `LaunchMain.hostLaunchIntent()` reads this environment variable
+ * at call time. Missing file means no Intent. Malformed content fails closed. */
+static long z4_apply_intent(int tag) {
+  static char buf[65537];
+  long n = z4_read_intent(tag, buf, (long)sizeof(buf));
+  if (n < 0) return n;
+  if (n == 0) return 0;
+  if ((n & 1) || n > 65536) return -EINVAL;
+  for (long i = 0; i < n; i++) {
+    if (!z4_is_hex(buf[i])) return -EINVAL;
+  }
+  u64 libc_base = 0;
+  long r = z4_libc_base(&libc_base);
+  if (r < 0) return r;
+  u64 setenv_addr = 0;
+  r = z4_elf_symbol(libc_base, "setenv", &setenv_addr);
+  if (r < 0) return r;
+  typedef int (*z4_setenv_fn)(const char *, const char *, int);
+  z4_setenv_fn fn = (z4_setenv_fn)(u64)setenv_addr;
+  if (fn("ACOSLAUNCH_INTENT_BYTES", buf, 1) != 0) return -EINVAL;
+  return 0;
+}
+
 static long z4_apply_binds(int tag, int *applied) {
-  static char buf[4096];
-  static char src[256];
-  static char dst[256];
+  static char buf[16384];
+  static char src[512];
+  static char dst[512];
   long n = -1;
-  /* The zygote may fork as soon as `argv` exists; the driver writes `binds`
+  /* The zygote may fork as soon as `argv` exists; the host writes `binds`
    * right after. Wait for it (30 s), then fail closed. */
   for (int i = 0; i < 3000; i++) {
     n = z4_read_binds(tag, buf, (int)sizeof(buf));
@@ -262,33 +661,51 @@ static long z4_apply_binds(int tag, int *applied) {
   }
   if (n <= 0) return n < 0 ? n : -1;
   *applied = 0;
-  long rc = 0;
-  char *line = buf;
-  while (*line) {
-    char *nl = line;
-    while (*nl && *nl != '\n') nl++;
-    char had_nl = *nl;
-    *nl = 0;
-    if (*line) {
-      char *tab = line;
-      while (*tab && *tab != '\t') tab++;
-      if (*tab == '\t') {
-        *tab = 0;
-        char *sp = src;
-        char *dp = dst;
-        for (char *q = line; *q; q++) *sp++ = *q;
-        *sp = 0;
-        for (char *q = tab + 1; *q; q++) *dp++ = *q;
-        *dp = 0;
-        long r = z2_sys5(SYS_mount, (long)src, (long)dst, 0, MS_BIND | MS_REC, 0);
-        if (r < 0 && rc == 0) rc = r;
-        (*applied)++;
-      }
+  long pos = 0;
+  while (pos < n) {
+    long start = pos;
+    while (pos < n && buf[pos] != '\n') pos++;
+    long len = pos - start;
+    if (pos < n) pos++;
+    if (len == 0) return -EINVAL;
+    if (start + len >= (long)sizeof(buf)) return -ENAMETOOLONG;
+    char *line = buf + start;
+    line[len] = 0;
+
+    char *tab1 = line;
+    while (*tab1 && *tab1 != '\t') tab1++;
+    if (!*tab1) return -EINVAL;
+    *tab1 = 0;
+    char *f2 = tab1 + 1;
+    char *tab2 = f2;
+    while (*tab2 && *tab2 != '\t') tab2++;
+    int ro = 0;
+    if (*tab2 == '\t') {
+      *tab2 = 0;
+      char *mode = tab2 + 1;
+      char *tab3 = mode;
+      while (*tab3 && *tab3 != '\t') tab3++;
+      if (*tab3 == '\t') return -EINVAL;
+      if (z2_streq(mode, "ro")) ro = 1;
+      else if (z2_streq(mode, "rw")) ro = 0;
+      else return -EINVAL;
     }
-    if (!had_nl) break;
-    line = nl + 1;
+    if (!*line || !*f2) return -EINVAL;
+    long src_len = z2_strlen(line);
+    long dst_len = z2_strlen(f2);
+    if (src_len >= (long)sizeof(src) || dst_len >= (long)sizeof(dst))
+      return -ENAMETOOLONG;
+    for (long i = 0; i <= src_len; i++) src[i] = line[i];
+    for (long i = 0; i <= dst_len; i++) dst[i] = f2[i];
+    long vr = z2_valid_src(src);
+    if (vr < 0) return vr;
+    vr = z2_valid_path(dst);
+    if (vr < 0) return vr;
+    long rc = z4_bind_one(src, dst, ro);
+    if (rc < 0) return rc;
+    (*applied)++;
   }
-  return rc;
+  return 0;
 }
 
 static char *z2_append(char *p, const char *s) {
@@ -598,13 +1015,35 @@ EXPORT jint Java_dev_acos_z1_Nat_spawnSandboxed(void *env, void *cls, jint tag) 
 /* ----------------------------------------------------------- test probes */
 
 /* All of these are called by Java *after* the sandbox is installed. */
+/* X1Z: B could not prepare the child's mount namespace. Send an ordinary exit
+ * status to A and leave: no C process may ever run without the private mounts. */
+static void z4_b_fail(int *pfd, int code) {
+  int st = (code & 0xff) << 8;
+  z2_sys3(SYS_write, pfd[1], (long)&st, 4);
+  z2_sys1(SYS_close, pfd[1]);
+  z2_sys1(SYS_exit_group, code & 0xff);
+  for (;;) {
+  }
+}
+
+/* X1Z: hide the keeper's shared source trees after C opened its session FIFO.
+ * An empty tmpfs replaces each path, so no child can read another session's
+ * contract or storage even if a Landlock root would otherwise allow reads. */
+static long z4_hide_source(const char *path, int allow_enoent) {
+  long r = z2_sys5(SYS_mount, (long)"tmpfs", (long)path, (long)"tmpfs",
+                   MS_NOSUID | MS_NODEV | MS_NOEXEC, (long)"mode=000");
+  if (r < 0 && allow_enoent && r == -ENOENT) return 0;
+  return r;
+}
+
 /* Called in the zygote's forked child for Z4: Z2's sandbox topology, but the
  * per-child bind mounts come from the session contract instead of a tmpfs
  * `/data/data`.  Returns 0 only in the sandboxed app process (C); the two
  * intermediate processes (`A` status forwarder, `B` PID-namespace init) exit.
  *
  * Slots: 0 userns, 1 mntns, 2 pidns, 3 mount_private, 4 binds_rc, 5 binds_n,
- *        6 proc, 7 app_pid_in_ns, 8 reaper_pid, 13 uid_before, 14 gid_before. */
+ *        6 proc, 7 app_pid_in_ns, 8 reaper_pid, 9 hide_sessions, 10 hide_data,
+ *        13 uid_before, 14 gid_before. */
 EXPORT jint Java_dev_acos_z1_Nat_spawnSession(void *env, void *cls, jint tag) {
   int uid = 0, gid = 0;
   z2_rc[13] = uid;
@@ -614,10 +1053,11 @@ EXPORT jint Java_dev_acos_z1_Nat_spawnSession(void *env, void *cls, jint tag) {
   z2_rc[0] = z2_setup_user_ns(&uid, &gid);
   z2_rc[13] = uid;
   z2_rc[14] = gid;
-  if (z2_rc[0] == 0) {
-    z2_rc[1] = z2_sys1(SYS_unshare, CLONE_NEWNS);
-    z2_rc[2] = z2_sys1(SYS_unshare, CLONE_NEWPID);
-  }
+  if (z2_rc[0] != 0) return (jint)z2_rc[0];
+  z2_rc[1] = z2_sys1(SYS_unshare, CLONE_NEWNS);
+  if (z2_rc[1] != 0) return (jint)z2_rc[1];
+  z2_rc[2] = z2_sys1(SYS_unshare, CLONE_NEWPID);
+  if (z2_rc[2] != 0) return (jint)z2_rc[2];
 
   int pfd[2] = {-1, -1};
   if (z2_sys2(SYS_pipe2, (long)pfd, O_CLOEXEC) < 0) return -30;
@@ -648,14 +1088,15 @@ EXPORT jint Java_dev_acos_z1_Nat_spawnSession(void *env, void *cls, jint tag) {
   /* ---- B: init of the private PID namespace ---- */
   z2_sys1(SYS_close, pfd[0]);
   z2_prctl_name("z4init");
-  if (z2_rc[0] == 0 && z2_rc[1] == 0) {
-    int applied = 0;
-    z2_rc[3] = z2_sys4(SYS_mount, 0, (long)"/", 0, MS_REC | MS_PRIVATE);
-    z2_rc[4] = z4_apply_binds(tag, &applied);
-    z2_rc[5] = applied;
-    z2_rc[6] = z2_sys5(SYS_mount, (long)"proc", (long)"/proc", (long)"proc",
-                       MS_NOSUID | MS_NODEV | MS_NOEXEC, 0);
-  }
+  z2_rc[3] = z2_sys4(SYS_mount, 0, (long)"/", 0, MS_REC | MS_PRIVATE);
+  if (z2_rc[3] != 0) z4_b_fail(pfd, 1);
+  int applied = 0;
+  z2_rc[4] = z4_apply_binds(tag, &applied);
+  z2_rc[5] = applied;
+  if (z2_rc[4] != 0) z4_b_fail(pfd, 1);
+  z2_rc[6] = z2_sys5(SYS_mount, (long)"proc", (long)"/proc", (long)"proc",
+                     MS_NOSUID | MS_NODEV | MS_NOEXEC, 0);
+  if (z2_rc[6] != 0) z4_b_fail(pfd, 1);
 
   long c = z2_sys0(SYS_fork);
   if (c == 0) {
@@ -670,19 +1111,23 @@ EXPORT jint Java_dev_acos_z1_Nat_spawnSession(void *env, void *cls, jint tag) {
     fp = z2_append(fp, "/guest.fifo");
     *fp = 0;
     long ffd = z2_sys4(SYS_openat, AT_FDCWD, (long)fpath, 1 /* O_WRONLY */, 0);
-    if (ffd >= 0) {
-      z2_sys2(33 /* SYS_dup2 */, ffd, 1);
-      z2_sys2(33 /* SYS_dup2 */, ffd, 2);
-      z2_sys1(SYS_close, ffd);
-    }
+    if (ffd < 0) return (jint)ffd;
+    if (z2_sys2(33 /* SYS_dup2 */, ffd, 1) < 0) return -5;
+    if (z2_sys2(33 /* SYS_dup2 */, ffd, 2) < 0) return -5;
+    z2_sys1(SYS_close, ffd);
+    long intent_rc = z4_apply_intent(tag);
+    if (intent_rc < 0) return (jint)intent_rc;
+    /* X1Z: the shared source trees are no longer needed; hide them before any
+     * app code runs. `/session-data` is optional only when absent (older Z4). */
+    z2_rc[9] = z4_hide_source("/sessions", 0);
+    z2_rc[10] = z4_hide_source("/session-data", 1);
+    if (z2_rc[9] < 0) return (jint)z2_rc[9];
+    if (z2_rc[10] < 0) return (jint)z2_rc[10];
     z2_rc[7] = z2_sys0(SYS_getpid);
     z2_prctl_name("z4app");
     return 0;
   }
-  if (c < 0) {
-    z2_sys1(SYS_close, pfd[1]);
-    return (jint)c;
-  }
+  if (c < 0) z4_b_fail(pfd, 1);
   int st = 0;
   z2_sys4(SYS_wait4, c, (long)&st, 0, 0);
   z2_sys3(SYS_write, pfd[1], (long)&st, 4);

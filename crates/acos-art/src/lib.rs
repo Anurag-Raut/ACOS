@@ -73,6 +73,7 @@ pub mod zygote_prod;
 
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1873,11 +1874,21 @@ impl<'a> Sandbox<'a> {
                 .app_data
                 .clone()
                 .unwrap_or_else(|| run.join("app-data"));
+            // X1Z: a session launcher (`ACOS_ZYGOTE_SESSION` set, no
+            // `ACOS_ZYGOTE_APP`; the keeper clears ACOS_ZYGOTE_SESSION) runs
+            // the per-session stub. Its ServiceHost owns the storage registry,
+            // so it validates/provisions the same package view and registers it
+            // here, while the forked child gets the actual mounts from the
+            // keeper's published bind contract.
+            let zygote_session_launcher = self.active_run_root().is_some()
+                && !self.seccomp_guest
+                && std::env::var_os("ACOS_ZYGOTE_SESSION").is_some()
+                && std::env::var_os("ACOS_ZYGOTE_APP").is_none();
             if app_data.exists() {
                 a.push("--bind".into());
                 a.push(app_data.clone().into());
                 a.push("/data/app-data".into());
-                if self.seccomp_guest {
+                if self.seccomp_guest || zygote_session_launcher {
                     let package = process_package.clone().ok_or_else(|| {
                         Error::Layout(
                             "package storage requires ACOS_PROCESS_NAME for the session package"
@@ -1889,20 +1900,49 @@ impl<'a> Sandbox<'a> {
                     })?;
                     let storage =
                         crate::session_data::provision_package_storage(&app_data, &package)?;
-                    // Present only this package's view at /storage/emulated/0:
-                    // the parent is read-only and only files/cache are writable.
-                    a.push("--ro-bind".into());
-                    a.push(storage.view_root.clone().into());
-                    a.push("/storage/emulated/0".into());
-                    a.push("--bind".into());
-                    a.push(storage.files.clone().into());
-                    a.push(format!("/storage/emulated/0/Android/data/{package}/files").into());
-                    a.push("--bind".into());
-                    a.push(storage.cache.clone().into());
-                    a.push(format!("/storage/emulated/0/Android/data/{package}/cache").into());
+                    if self.seccomp_guest {
+                        // Present only this package's view at /storage/emulated/0:
+                        // the parent is read-only and only files/cache are writable.
+                        a.push("--ro-bind".into());
+                        a.push(storage.view_root.clone().into());
+                        a.push("/storage/emulated/0".into());
+                        a.push("--bind".into());
+                        a.push(storage.files.clone().into());
+                        a.push(format!("/storage/emulated/0/Android/data/{package}/files").into());
+                        a.push("--bind".into());
+                        a.push(storage.cache.clone().into());
+                        a.push(format!("/storage/emulated/0/Android/data/{package}/cache").into());
+                    }
                     package_name = Some(package);
                     package_storage = Some(storage);
                 }
+                if zygote_session_launcher {
+                    // X1Z: the forked child runs from the keeper's pre-fork
+                    // environment, so the session launcher's host-built Intent
+                    // bytes cannot reach it through the keeper's environment.
+                    // Publish them into the session contract; `z2fork.c` reads
+                    // this file before it hides `/sessions` and exports
+                    // `ACOSLAUNCH_INTENT_BYTES` in the child.
+                    let session_dir = std::env::var_os("ACOS_ZYGOTE_SESSION")
+                        .map(PathBuf::from)
+                        .ok_or_else(|| {
+                            Error::Layout(
+                                "zygote session launcher has no ACOS_ZYGOTE_SESSION".into(),
+                            )
+                        })?;
+                    let intent = self
+                        .env
+                        .iter()
+                        .rev()
+                        .find(|(key, _)| key == "ACOSLAUNCH_INTENT_BYTES")
+                        .map(|(_, value)| value.as_str());
+                    write_zygote_session_intent(&session_dir, intent)?;
+                }
+            } else if zygote_session_launcher {
+                return Err(Error::Layout(format!(
+                    "zygote session storage requires existing app-data {}",
+                    app_data.display()
+                )));
             }
             // Per-session dirs (`/data/session/<id>`) are bound by the route
             // that opens a session; the parent only has to exist.
@@ -2241,6 +2281,53 @@ impl<'a> Sandbox<'a> {
         commit_package_storage(&mut package_storage, package_name.as_deref());
         Ok(b)
     }
+}
+
+/// X1Z: publish a zygote session launcher's built launch-Intent bytes to the
+/// session contract for the forked child. The file is lowercase hex, mode 0600,
+/// validated and written atomically; no Intent removes any stale file.
+fn write_zygote_session_intent(session_dir: &Path, intent: Option<&str>) -> Result<()> {
+    let path = session_dir.join("intent.hex");
+    let Some(hex) = intent.filter(|value| !value.is_empty()) else {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::Layout(format!(
+                    "cannot remove stale {}: {error}",
+                    path.display()
+                )))
+            }
+        }
+        return Ok(());
+    };
+    if hex.len() > 65536
+        || hex.len() % 2 != 0
+        || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(Error::Layout(
+            "ACOSLAUNCH_INTENT_BYTES is not bounded even-length hex".into(),
+        ));
+    }
+    let tmp = session_dir.join("intent.hex.tmp");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|error| Error::Layout(format!("cannot write {}: {error}", tmp.display())))?;
+    use std::io::Write as _;
+    file.write_all(hex.as_bytes()).map_err(|error| {
+        Error::Layout(format!("cannot write {}: {error}", tmp.display()))
+    })?;
+    file.sync_all().map_err(|error| {
+        Error::Layout(format!("cannot sync {}: {error}", tmp.display()))
+    })?;
+    fs::rename(&tmp, &path).map_err(|error| {
+        Error::Layout(format!("cannot publish {}: {error}", path.display()))
+    })?;
+    Ok(())
 }
 
 /// Commit a successfully built package storage view and register it for the
@@ -3866,6 +3953,151 @@ mod tests {
             );
         }
         acos_services::extras::unregister_storage_view(&package);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn zygote_session_launcher_provisions_and_registers_storage_for_the_child_contract() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("zygote-launcher-storage");
+        let app_data = data.join("app-data");
+        let package = format!("com.acos.zygote.{}", std::process::id());
+        let session_dir = data.join("session");
+        let previous_session = std::env::var_os("ACOS_ZYGOTE_SESSION");
+        let previous_app = std::env::var_os("ACOS_ZYGOTE_APP");
+        std::env::set_var("ACOS_ZYGOTE_SESSION", &session_dir);
+        std::env::remove_var("ACOS_ZYGOTE_APP");
+        let run = root.new_run_dir("zygote-launcher").unwrap();
+        let mut sb = root.sandbox();
+        sb.run_root(run.path());
+        sb.app_data(&app_data);
+        sb.env("ACOS_PROCESS_NAME", &package);
+        let argv = command_argv(sb.command("/system/bin/sleep", &["1800".into()]).expect("command"));
+        let app_data_text = app_data.to_string_lossy().to_string();
+        assert!(
+            has_pair(&argv, "--bind", &app_data_text, "/data/app-data"),
+            "{argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg == "/storage/emulated/0"),
+            "the session launcher stub must not mount storage itself: {argv:?}"
+        );
+        let view = crate::session_data::storage_root_for(&app_data).join(&package);
+        assert!(view.is_dir(), "the package view must be provisioned");
+        assert_eq!(acos_services::extras::storage_view_for(&package), Some(view));
+        acos_services::extras::unregister_storage_view(&package);
+        match previous_session {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_SESSION", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_SESSION"),
+        }
+        match previous_app {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_APP", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_APP"),
+        }
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn zygote_session_launcher_publishes_launch_intent_bytes_for_the_child() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("zygote-launcher-intent");
+        let app_data = data.join("app-data");
+        let package = format!("com.acos.zygote.intent{}", std::process::id());
+        let session_dir = data.join("session");
+        fs::create_dir_all(&session_dir).unwrap();
+        let previous_session = std::env::var_os("ACOS_ZYGOTE_SESSION");
+        let previous_app = std::env::var_os("ACOS_ZYGOTE_APP");
+        let previous_intent = std::env::var_os("ACOSLAUNCH_INTENT_BYTES");
+        std::env::set_var("ACOS_ZYGOTE_SESSION", &session_dir);
+        std::env::remove_var("ACOS_ZYGOTE_APP");
+        std::env::remove_var("ACOSLAUNCH_INTENT_BYTES");
+        let run = root.new_run_dir("zygote-launcher-intent").unwrap();
+        let mut sb = root.sandbox();
+        sb.run_root(run.path());
+        sb.app_data(&app_data);
+        sb.env("ACOS_PROCESS_NAME", &package);
+        let hex = "deadbeef00ff";
+        sb.env("ACOSLAUNCH_INTENT_BYTES", hex);
+        sb.command("/system/bin/sleep", &["1800".into()])
+            .expect("command publishes intent");
+        let path = session_dir.join("intent.hex");
+        assert_eq!(fs::read_to_string(&path).unwrap(), hex);
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let run = root.new_run_dir("zygote-launcher-no-intent").unwrap();
+        let mut sb = root.sandbox();
+        sb.run_root(run.path());
+        sb.app_data(&app_data);
+        sb.env("ACOS_PROCESS_NAME", &package);
+        sb.command("/system/bin/sleep", &["1800".into()])
+            .expect("command without intent");
+        assert!(!path.exists(), "stale intent must not survive");
+
+        let mut bad = root.sandbox();
+        bad.run_root(run.path());
+        bad.app_data(&app_data);
+        bad.env("ACOS_PROCESS_NAME", &package);
+        bad.env("ACOSLAUNCH_INTENT_BYTES", "not-hex");
+        assert!(
+            matches!(bad.command("/system/bin/sleep", &[]), Err(Error::Layout(_))),
+            "malformed intent bytes must fail closed"
+        );
+        acos_services::extras::unregister_storage_view(&package);
+        match previous_session {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_SESSION", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_SESSION"),
+        }
+        match previous_app {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_APP", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_APP"),
+        }
+        match previous_intent {
+            Some(value) => std::env::set_var("ACOSLAUNCH_INTENT_BYTES", value),
+            None => std::env::remove_var("ACOSLAUNCH_INTENT_BYTES"),
+        }
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn zygote_session_launcher_fails_closed_without_package_or_app_data() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("zygote-launcher-fail");
+        let app_data = data.join("app-data");
+        let previous_session = std::env::var_os("ACOS_ZYGOTE_SESSION");
+        let previous_app = std::env::var_os("ACOS_ZYGOTE_APP");
+        std::env::set_var("ACOS_ZYGOTE_SESSION", data.join("session"));
+        std::env::remove_var("ACOS_ZYGOTE_APP");
+        let run = root.new_run_dir("zygote-launcher-fail").unwrap();
+        let mut missing_package = root.sandbox();
+        missing_package.run_root(run.path());
+        missing_package.app_data(&app_data);
+        let error = missing_package
+            .command("/system/bin/sleep", &[])
+            .expect_err("zygote launcher without ACOS_PROCESS_NAME must fail closed");
+        assert!(matches!(error, Error::Layout(_)), "unexpected error: {error}");
+
+        let missing_data = data.join("absent-app-data");
+        let mut missing_app = root.sandbox();
+        missing_app.run_root(run.path());
+        missing_app.app_data(&missing_data);
+        missing_app.env("ACOS_PROCESS_NAME", "com.acos.zygote.missing");
+        let error = missing_app
+            .command("/system/bin/sleep", &[])
+            .expect_err("zygote launcher without app-data must fail closed");
+        assert!(matches!(error, Error::Layout(_)), "unexpected error: {error}");
+        assert_eq!(
+            acos_services::extras::storage_view_for("com.acos.zygote.missing"),
+            None
+        );
+        match previous_session {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_SESSION", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_SESSION"),
+        }
+        match previous_app {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_APP", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_APP"),
+        }
         let _ = fs::remove_dir_all(&data);
     }
 

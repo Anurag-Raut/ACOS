@@ -541,7 +541,24 @@ impl PersistentZygote {
             crate::session_data::remove_tree(&path)?;
             fs::create_dir_all(&path)?;
         }
-        for name in ["argv", "binds", "session.json", "spawned", "reaped", "pid"] {
+        // X1Z: the per-session scoped Landlock plan lives under `seccomp/`; a
+        // previous child's plan must never survive into a fresh session.
+        crate::session_data::remove_tree(&dir.join("seccomp"))?;
+        for name in [
+            "argv",
+            "argv.tmp",
+            "binds",
+            "binds.tmp",
+            "session.json",
+            "session.json.tmp",
+            "intent.hex",
+            "intent.hex.tmp",
+            "guest.fifo",
+            "probe.fifo",
+            "spawned",
+            "reaped",
+            "pid",
+        ] {
             match fs::remove_file(dir.join(name)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -570,10 +587,43 @@ impl PersistentZygote {
         Ok(dir)
     }
 
-    /// Publish `<plan>/<tag>/binds`: the run root and sockets the child is told to
-    /// bind (the host half of the Z4 contract, `drive.write_binds`).
+    /// Publish `<plan>/<tag>/binds`: the run root, sockets, package storage view
+    /// and per-child Landlock plan the child is told to bind (the host half of
+    /// the Z4 contract, `drive.write_binds`).
+    ///
+    /// X1Z: the session package comes from the launcher's `session.json` and
+    /// must agree with the package line in `argv`; a missing, unparsable,
+    /// invalid, or mismatched contract fails closed before any bind row or
+    /// storage view is published.
     pub fn publish_binds(&self, tag: u32) -> ZygoteResult<()> {
         let dir = self.session_dir(tag);
+        let package = session_contract_package(&dir)?;
+        let app_data = crate::session_data::zygote_data_path(&self.key.dir_name(), tag)
+            .map_err(|error| ZygoteError::Io(format!("resolve zygote app-data: {error}")))?;
+        let storage = crate::session_data::provision_package_storage(&app_data, &package)
+            .map_err(|error| {
+                ZygoteError::Contract(format!(
+                    "cannot provision package storage for {package:?} in {}: {error}",
+                    app_data.display()
+                ))
+            })?;
+        let guest_files = format!("/storage/emulated/0/Android/data/{package}/files");
+        let guest_cache = format!("/storage/emulated/0/Android/data/{package}/cache");
+        let plan_dir = dir.join("seccomp");
+        let plan = crate::landlock::write_scoped_plan(
+            &plan_dir,
+            &[guest_files.clone(), guest_cache.clone()],
+            None,
+        )
+        .map_err(|error| {
+            ZygoteError::Contract(format!(
+                "cannot publish the per-child Landlock plan in {}: {error}",
+                plan_dir.display()
+            ))
+        })?;
+
+        let data_name = crate::session_data::zygote_data_name(&self.key.dir_name(), tag);
+        let view_in_keeper = format!("/session-data/{data_name}.storage/{package}");
         let rows = [
             (
                 format!("/sessions/{tag}/run/dalvik-cache"),
@@ -584,10 +634,7 @@ impl PersistentZygote {
             (format!("/sessions/{tag}/run/out"), "/data/out"),
             (format!("/sessions/{tag}/run/task"), "/data/task"),
             (
-                format!(
-                    "/session-data/{}",
-                    crate::session_data::zygote_data_name(&self.key.dir_name(), tag)
-                ),
+                format!("/session-data/{data_name}"),
                 "/data/app-data",
             ),
             (format!("/sessions/{tag}/run/app-lib"), "/data/app-lib"),
@@ -604,7 +651,24 @@ impl PersistentZygote {
             text.push_str(b);
             text.push('\n');
         }
+        text.push_str(&view_in_keeper);
+        text.push_str("\t/storage/emulated/0\tro\n");
+        text.push_str(&format!("{view_in_keeper}/Android/data/{package}/files"));
+        text.push('\t');
+        text.push_str(&guest_files);
+        text.push_str("\trw\n");
+        text.push_str(&format!("{view_in_keeper}/Android/data/{package}/cache"));
+        text.push('\t');
+        text.push_str(&guest_cache);
+        text.push_str("\trw\n");
+        if plan.is_some() {
+            text.push_str(&format!("/sessions/{tag}/seccomp/landlock.run.plan"));
+            text.push('\t');
+            text.push_str(crate::landlock::GUEST_PLAN);
+            text.push_str("\tro\n");
+        }
         write_atomic(&dir.join("binds"), text.as_bytes())?;
+        let _ = storage.commit();
         Ok(())
     }
 
@@ -901,6 +965,61 @@ fn ack_timeout_from_env() -> Duration {
     )
 }
 
+/// X1Z: read and cross-check the session launcher's contract package.
+///
+/// `session.json` and `argv` are both written by the launcher from the same APK
+/// package. `publish_binds` refuses to derive a storage view from a missing,
+/// unparsable, invalid, or mismatched pair; the child never gets a bind row in
+/// that case.
+fn session_contract_package(dir: &Path) -> ZygoteResult<String> {
+    let json_path = dir.join("session.json");
+    let bytes = fs::read(&json_path).map_err(|error| {
+        ZygoteError::Contract(format!(
+            "cannot read {}: {error}",
+            json_path.display()
+        ))
+    })?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        ZygoteError::Contract(format!(
+            "{} is not valid JSON: {error}",
+            json_path.display()
+        ))
+    })?;
+    let package = doc
+        .get("package")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            ZygoteError::Contract(format!("{} does not name a package", json_path.display()))
+        })?;
+    crate::session_data::validate_package_name(package).map_err(|error| {
+        ZygoteError::Contract(format!(
+            "{} has invalid package {package:?}: {error}",
+            json_path.display()
+        ))
+    })?;
+    let argv_path = dir.join("argv");
+    let argv = fs::read_to_string(&argv_path).map_err(|error| {
+        ZygoteError::Contract(format!(
+            "cannot read {}: {error}",
+            argv_path.display()
+        ))
+    })?;
+    let argv_package = argv.lines().nth(1).ok_or_else(|| {
+        ZygoteError::Contract(format!(
+            "{} does not contain the package argument",
+            argv_path.display()
+        ))
+    })?;
+    if argv_package != package {
+        return Err(ZygoteError::Contract(format!(
+            "{} package {package:?} does not match {} package {argv_package:?}",
+            json_path.display(),
+            argv_path.display()
+        )));
+    }
+    Ok(package.to_string())
+}
+
 /// Read the terminal ack file's raw bytes (used by tests and diagnostics).
 pub fn read_ack_text(path: &Path) -> Option<String> {
     let mut text = String::new();
@@ -911,6 +1030,56 @@ pub fn read_ack_text(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zprod2-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_session_contract(dir: &Path, package: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("session.json"),
+            serde_json::to_vec(&serde_json::json!({"package": package})).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("argv"),
+            format!("/data/app/app.apk\n{package}\n/data/out/launch\n"),
+        )
+        .unwrap();
+    }
 
     fn key() -> ZygoteKey {
         ZygoteKey {
@@ -995,6 +1164,10 @@ mod tests {
         let tag_dir = dir.join("7");
         fs::create_dir_all(tag_dir.join("run/tmp")).unwrap();
         fs::write(tag_dir.join("run/tmp/state.txt"), b"leaked").unwrap();
+        fs::create_dir_all(tag_dir.join("seccomp")).unwrap();
+        fs::write(tag_dir.join("seccomp/landlock.run.plan"), b"stale").unwrap();
+        fs::write(tag_dir.join("guest.fifo"), b"stale").unwrap();
+        fs::write(tag_dir.join("probe.fifo"), b"stale").unwrap();
         fs::write(tag_dir.join("spawned"), b"pid=41\n").unwrap();
         fs::write(tag_dir.join("pid"), b"41\n").unwrap();
         fs::write(tag_dir.join("argv"), b"stale").unwrap();
@@ -1008,6 +1181,12 @@ mod tests {
             "the mount points must exist"
         );
         assert!(
+            !tag_dir.join("seccomp").exists(),
+            "a stale per-child Landlock plan must not survive"
+        );
+        assert!(!tag_dir.join("guest.fifo").exists());
+        assert!(!tag_dir.join("probe.fifo").exists());
+        assert!(
             !tag_dir.join("spawned").exists(),
             "a stale ack must never answer a new spawn"
         );
@@ -1017,10 +1196,10 @@ mod tests {
     }
 
     #[test]
-    fn publish_binds_writes_the_childs_run_root_and_socket_contract() {
-        let dir = std::env::temp_dir().join(format!("zprod2-binds-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+    fn publish_binds_writes_storage_and_scoped_landlock_rows_for_the_package() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("binds");
+        let _data = EnvGuard::set("ACOS_ART_DATA", dir.join("data"));
         let mut keeper = PersistentZygote {
             root: dir.clone(),
             plan: dir.clone(),
@@ -1037,18 +1216,122 @@ mod tests {
             dns: None,
         };
         keeper.prepare_session(3).unwrap();
+        let package = "com.example.zprod.binds";
+        write_session_contract(&dir.join("3"), package);
+        let data_name = crate::session_data::zygote_data_name(&key().dir_name(), 3);
+        let app_data = crate::session_data::zygote_data_path(&key().dir_name(), 3).unwrap();
+        let session_data =
+            crate::session_data::SessionData::create_at(app_data.clone(), "3", true).unwrap();
         keeper.publish_binds(3).unwrap();
         let text = fs::read_to_string(dir.join("3/binds")).unwrap();
-        let data_guest = format!(
-            "/session-data/{}\t/data/app-data",
-            crate::session_data::zygote_data_name(&key().dir_name(), 3)
-        );
+        let data_guest = format!("/session-data/{data_name}\t/data/app-data");
         assert!(text.contains(&data_guest), "{text}");
         assert!(
             text.contains("/sessions/3/sock/peer.sock\t/data/acos-launch.sock"),
             "{text}"
         );
-        assert_eq!(text.lines().count(), 9);
+        let view_source = format!("/session-data/{data_name}.storage/{package}");
+        let guest_files = format!("/storage/emulated/0/Android/data/{package}/files");
+        let guest_cache = format!("/storage/emulated/0/Android/data/{package}/cache");
+        assert!(
+            text.contains(&format!("{view_source}\t/storage/emulated/0\tro")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "{view_source}/Android/data/{package}/files\t{guest_files}\trw"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "{view_source}/Android/data/{package}/cache\t{guest_cache}\trw"
+            )),
+            "{text}"
+        );
+        let storage_root = crate::session_data::storage_root_for(&app_data);
+        let view = storage_root.join(package);
+        assert!(view.is_dir(), "the package view must be provisioned");
+        assert!(
+            !text.contains("com.example.zprod.sibling"),
+            "no sibling package row is ever published: {text}"
+        );
+        if acos_sandbox::landlock_abi().is_some() {
+            assert!(
+                text.contains(&format!(
+                    "/sessions/3/seccomp/landlock.run.plan\t{}\tro",
+                    crate::landlock::GUEST_PLAN
+                )),
+                "{text}"
+            );
+            let plan =
+                fs::read_to_string(dir.join("3/seccomp/landlock.run.plan")).expect("scoped plan");
+            let rw: Vec<&str> = plan
+                .lines()
+                .filter_map(|l| {
+                    l.strip_prefix("rw ")
+                        .and_then(|r| r.splitn(2, ' ').nth(1))
+                })
+                .collect();
+            assert!(rw.contains(&guest_files.as_str()), "{rw:?}");
+            assert!(rw.contains(&guest_cache.as_str()), "{rw:?}");
+            assert!(!rw.contains(&"/storage/emulated/0"), "{rw:?}");
+            assert!(!rw.iter().any(|r| r.contains("com.example.zprod.sibling")), "{rw:?}");
+            assert_eq!(text.lines().count(), 13, "{text}");
+        } else {
+            assert!(!text.contains("/data/seccomp/landlock.plan"), "{text}");
+            assert_eq!(text.lines().count(), 12, "{text}");
+        }
+        drop(session_data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_binds_fails_closed_on_missing_invalid_or_mismatched_contract() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("binds-bad");
+        let _data = EnvGuard::set("ACOS_ART_DATA", dir.join("data"));
+        let mut keeper = PersistentZygote {
+            root: dir.clone(),
+            plan: dir.clone(),
+            key: key(),
+            keeper: None,
+            cmd: None,
+            epoch: "1".into(),
+            zygote_pid: 2,
+            boot_ms: Some(13),
+            idle_exit_s: 0,
+            ack_timeout: Duration::from_millis(100),
+            log_path: dir.join("keeper.log"),
+            last_child: HashMap::new(),
+            dns: None,
+        };
+        keeper.prepare_session(4).unwrap();
+        let tag_dir = dir.join("4");
+        // Missing session.json.
+        let error = keeper.publish_binds(4).unwrap_err();
+        assert!(error.to_string().starts_with("ZYGOTE_DEAD"), "{error}");
+        assert!(!tag_dir.join("binds").exists());
+        // Invalid package name.
+        write_session_contract(&tag_dir, "../escape");
+        let error = keeper.publish_binds(4).unwrap_err();
+        assert!(error.to_string().starts_with("ZYGOTE_DEAD"), "{error}");
+        assert!(!tag_dir.join("binds").exists());
+        // session.json and argv disagree.
+        write_session_contract(&tag_dir, "com.example.zprod.one");
+        fs::write(
+            tag_dir.join("argv"),
+            "/data/app/app.apk\ncom.example.zprod.two\n",
+        )
+        .unwrap();
+        let error = keeper.publish_binds(4).unwrap_err();
+        assert!(
+            error.to_string().contains("does not match"),
+            "{error}"
+        );
+        assert!(!tag_dir.join("binds").exists());
+        assert!(!tag_dir.join("seccomp/landlock.run.plan").exists());
+        assert!(!tag_dir.join("seccomp").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1084,12 +1367,9 @@ done < "$plan/cmd"
     #[test]
     fn the_keeper_protocol_spawn_kill_reset_and_shutdown() {
         let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("zprod2-proto-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let previous_data = std::env::var_os("ACOS_ART_DATA");
+        let dir = scratch("proto");
         let data_root = dir.join("data");
-        std::env::set_var("ACOS_ART_DATA", &data_root);
+        let _data_env = EnvGuard::set("ACOS_ART_DATA", &data_root);
         let script = mock_keeper(&dir);
         let zygote_build = dir.join("zbuild");
         fs::create_dir_all(&zygote_build).unwrap();
@@ -1111,10 +1391,12 @@ done < "$plan/cmd"
         // A session: prepare (fresh run root), publish binds, spawn.
         keeper.prepare_session(0).unwrap();
         let data_path = crate::session_data::zygote_data_path(&key().dir_name(), 0).unwrap();
-        fs::create_dir_all(&data_path).unwrap();
+        let session_data =
+            crate::session_data::SessionData::create_at(data_path.clone(), "0", true).unwrap();
         let state = data_path.join("state.txt");
         fs::write(&state, b"keep").unwrap();
         fs::write(keeper.run_root_of(0).join("tmp/state.txt"), b"leak").unwrap();
+        write_session_contract(&keeper.session_dir(0), "com.example.zprod.proto");
         keeper.publish_binds(0).unwrap();
         let first = keeper.spawn(0).expect("spawn is acked");
         assert_eq!(first.child_pid, 101);
@@ -1159,18 +1441,13 @@ done < "$plan/cmd"
             !Path::new(&format!("/proc/{keeper_pid}")).exists(),
             "the keeper process {keeper_pid} is gone"
         );
-        match previous_data {
-            Some(value) => std::env::set_var("ACOS_ART_DATA", value),
-            None => std::env::remove_var("ACOS_ART_DATA"),
-        }
+        drop(session_data);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn one_session_bad_tag_is_a_structured_error_not_a_hang() {
-        let dir = std::env::temp_dir().join(format!("zprod2-timeout-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("timeout");
         let script = mock_keeper(&dir);
         let mut keeper = PersistentZygote::start(
             &dir,
@@ -1227,6 +1504,499 @@ done < "$plan/cmd"
             "the log tail is evidence: {text}"
         );
         assert!(keeper.dead_reason().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const Z2_PROBE_SOURCE: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef int (*spawn_fn)(void *, void *, int);
+static int out_fd = -1;
+static int failed = 0;
+
+static void emit_line(const char *line) {
+  size_t n = strlen(line);
+  while (n) {
+    ssize_t w = write(out_fd, line, n);
+    if (w <= 0) break;
+    line += w;
+    n -= (size_t)w;
+  }
+}
+
+static void allow_result(const char *name, int ok) {
+  char b[256];
+  if (ok) snprintf(b, sizeof b, "%s=ok\n", name);
+  else {
+    snprintf(b, sizeof b, "%s=failed\n", name);
+    failed = 1;
+  }
+  emit_line(b);
+}
+
+static void deny_result(const char *name, int denied, int err) {
+  char b[256];
+  if (denied && err > 0) snprintf(b, sizeof b, "%s=denied:%d\n", name, err);
+  else {
+    snprintf(b, sizeof b, "%s=unexpected-ok\n", name);
+    failed = 1;
+  }
+  emit_line(b);
+}
+
+static void deny_open(const char *name, const char *path, int flags) {
+  errno = 0;
+  int fd = open(path, flags, 0644);
+  if (fd >= 0) {
+    close(fd);
+    deny_result(name, 0, 0);
+    return;
+  }
+  int e = errno;
+  deny_result(name, 1, e);
+}
+
+static int read_equals(const char *path, const char *want) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return 0;
+  char b[64];
+  ssize_t n = read(fd, b, sizeof b);
+  close(fd);
+  if (n < 0) return 0;
+  size_t wl = strlen(want);
+  return n == (ssize_t)wl && memcmp(b, want, wl) == 0;
+}
+
+static int write_then_read(const char *path, const char *text) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) return 0;
+  size_t n = strlen(text);
+  ssize_t w = write(fd, text, n);
+  close(fd);
+  if (w != (ssize_t)n) return 0;
+  return read_equals(path, text);
+}
+
+static void emit_selected_mounts(void) {
+  FILE *f = fopen("/proc/self/mountinfo", "r");
+  if (!f) return;
+  char line[2048];
+  while (fgets(line, sizeof line, f)) {
+    if (strstr(line, " /storage/emulated/0") ||
+        strstr(line, " /sessions ") ||
+        strstr(line, " /session-data ") ||
+        strstr(line, " /data/seccomp/landlock.plan ")) {
+      char out[3000];
+      snprintf(out, sizeof out, "mountinfo=%s", line);
+      emit_line(out);
+    }
+  }
+  fclose(f);
+}
+
+int main(int argc, char **argv) {
+  if (argc != 6) return 10;
+  int tag = atoi(argv[1]);
+  const char *pkg = argv[2];
+  const char *sib = argv[3];
+  const char *data_name = argv[4];
+  const char *other = argv[5];
+
+  void *lib = dlopen("/data/shim/libz2fork.so", RTLD_NOW | RTLD_LOCAL);
+  if (!lib) return 11;
+  spawn_fn spawn = (spawn_fn)dlsym(lib, "Java_dev_acos_z1_Nat_spawnSession");
+  if (!spawn) return 12;
+  int rc = spawn(NULL, NULL, tag);
+  if (rc != 0) return 13;
+
+  out_fd = open("/data/out/z2-result.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (out_fd < 0) return 14;
+  void *guard = dlopen("/data/seccomp/libacos_seccomp_guest.so", RTLD_NOW | RTLD_LOCAL);
+  if (!guard) {
+    emit_line("guard_loaded=failed\n");
+    close(out_fd);
+    return 15;
+  }
+  emit_line("guard_loaded=ok\n");
+  emit_selected_mounts();
+
+  char path[1024];
+  snprintf(path, sizeof path,
+           "/storage/emulated/0/Android/data/%s/files/allowed.txt", pkg);
+  allow_result("allowed_read", read_equals(path, "allowed"));
+  snprintf(path, sizeof path,
+           "/storage/emulated/0/Android/data/%s/files/written.txt", pkg);
+  allow_result("allowed_write_files", write_then_read(path, "files-ok"));
+  snprintf(path, sizeof path,
+           "/storage/emulated/0/Android/data/%s/cache/written.txt", pkg);
+  allow_result("allowed_write_cache", write_then_read(path, "cache-ok"));
+
+  snprintf(path, sizeof path,
+           "/storage/emulated/0/Android/data/%s/parent.txt", pkg);
+  deny_open("parent_write", path, O_WRONLY | O_CREAT);
+  snprintf(path, sizeof path,
+           "/storage/emulated/0/Android/data/%s/files/secret.txt", sib);
+  deny_open("sibling_read", path, O_RDONLY);
+  snprintf(path, sizeof path,
+           "/storage/emulated/0/Android/data/%s/files", sib);
+  deny_open("sibling_list", path, O_RDONLY | O_DIRECTORY);
+  snprintf(path, sizeof path,
+           "/storage/emulated/0/Android/data/%s/files/escape_sibling.txt", pkg);
+  deny_open("link_read", path, O_RDONLY);
+  snprintf(path, sizeof path,
+           "/storage/emulated/0/Android/data/%s/files/escape_parent/written.txt", pkg);
+  deny_open("link_write", path, O_WRONLY | O_CREAT);
+  snprintf(path, sizeof path, "/session-data/%s/secret.txt", other);
+  deny_open("cross_session_read", path, O_RDONLY);
+  snprintf(path, sizeof path, "/session-data/%s/pwned.txt", other);
+  deny_open("cross_session_write", path, O_WRONLY | O_CREAT);
+  snprintf(path, sizeof path, "/sessions/%d/binds", tag);
+  deny_open("shared_sessions_read", path, O_RDONLY);
+  snprintf(path, sizeof path,
+           "/session-data/%s.storage/%s/files/secret.txt", data_name, sib);
+  deny_open("shared_storage_read", path, O_RDONLY);
+  close(out_fd);
+  out_fd = -1;
+  return failed ? 1 : 0;
+}
+"#;
+
+    fn compile_artifact(program: &str, args: &[&str], out: &Path, source: &Path) {
+        let output = Command::new(program)
+            .args(args)
+            .arg(out)
+            .arg(source)
+            .output()
+            .unwrap_or_else(|error| panic!("cannot run {program}: {error}"));
+        assert!(
+            output.status.success(),
+            "{program} failed for {}: status={:?}\nstdout:\n{}\nstderr:\n{}",
+            source.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn real_z2fork_child_mounts_only_its_package_and_landlock_denies_escape() {
+        use std::os::unix::fs::symlink;
+        if acos_test_support::require_prereq(
+            acos_sandbox::landlock_abi().is_some(),
+            "real_z2fork_child_mounts_only_its_package_and_landlock_denies_escape",
+            "this kernel has no Landlock (landlock_abi() is None)",
+        )
+        .is_none()
+        {
+            return;
+        }
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("z2-real");
+        let _data = EnvGuard::set("ACOS_ART_DATA", dir.join("data"));
+        let plan_dir = dir.join("plan");
+        fs::create_dir_all(&plan_dir).unwrap();
+        let mut keeper = PersistentZygote {
+            root: dir.clone(),
+            plan: plan_dir.clone(),
+            key: key(),
+            keeper: None,
+            cmd: None,
+            epoch: "1".into(),
+            zygote_pid: 2,
+            boot_ms: Some(13),
+            idle_exit_s: 0,
+            ack_timeout: Duration::from_millis(100),
+            log_path: dir.join("keeper.log"),
+            last_child: HashMap::new(),
+            dns: None,
+        };
+        let tag = 3;
+        keeper.prepare_session(tag).unwrap();
+        let session_dir = keeper.session_dir(tag);
+        let package = "com.example.z2.pkg";
+        let sibling = "com.example.z2.sibling";
+        write_session_contract(&session_dir, package);
+        fs::write(session_dir.join("sock/peer.sock"), b"peer").unwrap();
+        make_fifo(&session_dir.join("guest.fifo")).unwrap();
+        let data_name = crate::session_data::zygote_data_name(&key().dir_name(), tag);
+        let app_data = crate::session_data::zygote_data_path(&key().dir_name(), tag).unwrap();
+        let session_data =
+            crate::session_data::SessionData::create_at(app_data.clone(), "3", true).unwrap();
+        keeper.publish_binds(tag).unwrap();
+
+        let storage_root = crate::session_data::storage_root_for(&app_data);
+        let view = storage_root.join(package);
+        let files = view.join(format!("Android/data/{package}/files"));
+        let cache = view.join(format!("Android/data/{package}/cache"));
+        fs::write(files.join("allowed.txt"), b"allowed").unwrap();
+        let sibling_storage =
+            crate::session_data::provision_package_storage(&app_data, sibling)
+                .expect("sibling storage")
+                .commit();
+        fs::write(
+            sibling_storage.files.join("secret.txt"),
+            b"sibling-secret",
+        )
+        .unwrap();
+        symlink(
+            format!("/session-data/{data_name}.storage/{sibling}/files/secret.txt"),
+            files.join("escape_sibling.txt"),
+        )
+        .unwrap();
+        symlink(
+            format!("/storage/emulated/0/Android/data/{package}"),
+            files.join("escape_parent"),
+        )
+        .unwrap();
+
+        let sessions_root = crate::session_data::sessions_root().unwrap();
+        let other_path = sessions_root.join(format!("zygote-other-{}-{tag}", std::process::id()));
+        let other = crate::session_data::SessionData::create_at(other_path.clone(), "other", true)
+            .unwrap();
+        fs::write(other_path.join("secret.txt"), b"other-secret").unwrap();
+        let other_name = other_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap()
+            .to_string();
+
+        // Build the guest guard artefacts and the real z2fork shim in this test's
+        // own scratch tree (never the shared .cache).
+        let art_data = dir.join("art-data");
+        let seccomp_dir = art_data.join("seccomp");
+        fs::create_dir_all(&seccomp_dir).unwrap();
+        let clang = std::env::var("CC").unwrap_or_else(|_| "clang".to_string());
+        let z2_source = art_data.join("z2fork.c");
+        fs::write(
+            &z2_source,
+            include_str!("../../../research/zygote-proto/shim/z2fork.c"),
+        )
+        .unwrap();
+        let z2_lib = art_data.join("libz2fork.so");
+        compile_artifact(
+            &clang,
+            &[
+                "-nostdlib",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-fno-stack-protector",
+                "-fPIC",
+                "-shared",
+                "-O2",
+                "-Wall",
+                "-o",
+            ],
+            &z2_lib,
+            &z2_source,
+        );
+        let guard_source = art_data.join("seccomp_guest.c");
+        fs::write(&guard_source, crate::seccomp::GUEST_SOURCE).unwrap();
+        compile_artifact(
+            &clang,
+            &[
+                "-nostdlib",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-fno-stack-protector",
+                "-fPIC",
+                "-shared",
+                "-O2",
+                "-Wall",
+                "-o",
+            ],
+            &seccomp_dir.join("libacos_seccomp_guest.so"),
+            &guard_source,
+        );
+        fs::write(
+            seccomp_dir.join("seccomp.bpf"),
+            crate::seccomp::build_blob_for(&crate::seccomp::DenyAction::Errno, false),
+        )
+        .unwrap();
+        crate::landlock::write_plan(&seccomp_dir).expect("default plan");
+        let probe_source = art_data.join("z2probe.c");
+        fs::write(&probe_source, Z2_PROBE_SOURCE).unwrap();
+        let probe_bin = art_data.join("z2probe");
+        let probe_compile = Command::new("cc")
+            .args(["-O2", "-Wall", "-o"])
+            .arg(&probe_bin)
+            .arg(&probe_source)
+            .arg("-ldl")
+            .output()
+            .expect("run cc");
+        assert!(
+            probe_compile.status.success(),
+            "probe compile failed: {}",
+            String::from_utf8_lossy(&probe_compile.stderr)
+        );
+
+        let mut command = Command::new("bwrap");
+        command.args([
+            "--die-with-parent",
+            "--unshare-user",
+            "--uid",
+            "20000",
+            "--gid",
+            "20000",
+            "--unshare-pid",
+            "--cap-drop",
+            "ALL",
+            "--clearenv",
+        ]);
+        for path in ["/usr", "/lib", "/lib64"] {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = fs::read_link(path).unwrap();
+                    command.arg("--symlink").arg(target).arg(path);
+                }
+                Ok(_) => {
+                    command.arg("--ro-bind").arg(path).arg(path);
+                }
+                Err(_) => {}
+            }
+        }
+        command.args(["--dir", "/etc"]);
+        if Path::new("/etc/ld.so.cache").exists() {
+            command
+                .arg("--ro-bind")
+                .arg("/etc/ld.so.cache")
+                .arg("/etc/ld.so.cache");
+        }
+        command
+            .args(["--dev", "/dev", "--proc", "/proc"])
+            .args(["--dir", "/data"])
+            .arg("--dir")
+            .arg("/data/shim")
+            .arg("--dir")
+            .arg("/data/seccomp")
+            .arg("--ro-bind")
+            .arg(&seccomp_dir)
+            .arg("/data/seccomp")
+            .arg("--bind")
+            .arg(&plan_dir)
+            .arg("/sessions")
+            .arg("--bind")
+            .arg(&sessions_root)
+            .arg("/session-data")
+            .arg("--ro-bind")
+            .arg(&probe_bin)
+            .arg("/z2probe")
+            .arg("--ro-bind")
+            .arg(&z2_lib)
+            .arg("/data/shim/libz2fork.so")
+            .args(["--", "/z2probe"])
+            .arg(tag.to_string())
+            .arg(package)
+            .arg(sibling)
+            .arg(&data_name)
+            .arg(&other_name);
+        let _fifo = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(session_dir.join("guest.fifo"))
+            .unwrap();
+        let output = command.output().expect("run bwrap probe");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let result_path = session_dir.join("run/out/z2-result.txt");
+        let result = fs::read_to_string(&result_path).unwrap_or_default();
+        let guard_log = fs::read_to_string(session_dir.join("run/out/seccomp.log"))
+            .unwrap_or_default();
+        assert!(
+            output.status.success(),
+            "confined z2fork child failed: status={:?}\nresult:\n{result}\nguard:\n{guard_log}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        for expected in [
+            "guard_loaded=ok",
+            "allowed_read=ok",
+            "allowed_write_files=ok",
+            "allowed_write_cache=ok",
+        ] {
+            assert!(result.contains(expected), "missing {expected:?}:\n{result}");
+        }
+        for (suffix, options) in [
+            (format!("/storage/emulated/0 "), " ro,"),
+            (
+                format!("/storage/emulated/0/Android/data/{package}/files "),
+                " rw,",
+            ),
+            (
+                format!("/storage/emulated/0/Android/data/{package}/cache "),
+                " rw,",
+            ),
+            (format!("/data/seccomp/landlock.plan "), " ro,"),
+        ] {
+            let line = result
+                .lines()
+                .find(|line| line.starts_with("mountinfo=") && line.contains(&suffix))
+                .unwrap_or_else(|| panic!("missing mountinfo for {suffix:?}:\n{result}"));
+            assert!(
+                line.contains(options),
+                "mountinfo for {suffix:?} must contain {options:?}: {line}"
+            );
+        }
+        for hidden in [" /sessions ", " /session-data "] {
+            let line = result
+                .lines()
+                .find(|line| line.starts_with("mountinfo=") && line.contains(hidden))
+                .unwrap_or_else(|| panic!("missing hidden mountinfo for {hidden:?}:\n{result}"));
+            assert!(
+                line.contains(" - tmpfs tmpfs "),
+                "source tree {hidden:?} must be hidden by tmpfs: {line}"
+            );
+        }
+        for denied in [
+            "parent_write",
+            "sibling_read",
+            "sibling_list",
+            "link_read",
+            "link_write",
+            "cross_session_read",
+            "cross_session_write",
+            "shared_sessions_read",
+            "shared_storage_read",
+        ] {
+            let line = result
+                .lines()
+                .find(|line| line.starts_with(&format!("{denied}=")))
+                .unwrap_or_else(|| panic!("missing {denied:?}:\n{result}"));
+            let errno = line
+                .strip_prefix(&format!("{denied}=denied:"))
+                .and_then(|value| value.parse::<i32>().ok())
+                .unwrap_or_else(|| panic!("{denied} was not denied: {line}\n{result}"));
+            assert!(errno > 0, "{denied} errno must be positive: {line}");
+        }
+        assert!(
+            guard_log.contains("OK landlock=active"),
+            "Landlock was not proven: {guard_log}"
+        );
+        assert!(
+            guard_log.contains("OK guard=active"),
+            "seccomp guard was not proven: {guard_log}"
+        );
+        assert_eq!(fs::read(&files.join("written.txt")).unwrap(), b"files-ok");
+        assert_eq!(fs::read(&cache.join("written.txt")).unwrap(), b"cache-ok");
+        assert!(!view.join("Android/data").join(package).join("parent.txt").exists());
+        assert!(!sibling_storage.files.join("written.txt").exists());
+        assert!(!sibling_storage.files.join("pwned.txt").exists());
+        assert!(!other_path.join("pwned.txt").exists());
+
+        keeper.clear_app_data(tag).unwrap();
+        assert!(!app_data.exists(), "clear_app_data removes app-data");
+        assert!(
+            !storage_root.exists(),
+            "clear_app_data removes the storage sibling"
+        );
+        other.remove().unwrap();
+        assert!(!other_path.exists());
+        drop(session_data);
         let _ = fs::remove_dir_all(&dir);
     }
 }

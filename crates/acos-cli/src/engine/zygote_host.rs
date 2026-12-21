@@ -676,12 +676,56 @@ done < "$plan/cmd"
         }
     }
 
+    const TEST_PACKAGE: &str = "dev.acos.fixture.counter";
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     /// The session launcher publishes `<plan>/<tag>/argv` during its own launch;
-    /// the engine only waits for it (the mock launcher is this test).
+    /// the engine only waits for it (the mock launcher is this test). X1Z: it
+    /// also provisions the session's zygote app-data and writes `session.json`
+    /// before `argv`, exactly as the real launcher does.
     fn publish_argv(host: &ZygoteHost, key: &ZygoteKey, tag: u32) {
+        use std::os::unix::fs::DirBuilderExt;
         let dir = host.session_dir(key, tag);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("argv"), b"counter.apk out 5 activity\n").unwrap();
+        let app_data = acos_art::session_data::zygote_data_path(&key.dir_name(), tag).unwrap();
+        let storage = acos_art::session_data::storage_root_for(&app_data);
+        let _ = fs::remove_dir_all(&app_data);
+        let _ = fs::remove_dir_all(&storage);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&app_data)
+            .unwrap();
+        fs::write(
+            dir.join("session.json"),
+            serde_json::to_vec(&serde_json::json!({"package": TEST_PACKAGE})).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("argv"),
+            format!("/data/app/counter.apk\n{TEST_PACKAGE}\n/data/out/launch\n"),
+        )
+        .unwrap();
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -695,6 +739,7 @@ done < "$plan/cmd"
     fn the_flag_off_default_touches_no_zygote() {
         // The product default: anything but `on` is the exec path. No keeper is
         // booted, no plan directory is created, no verb is ever sent.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let dir = scratch("flagoff");
         let previous = std::env::var(ENV_ZYGOTE).ok();
         std::env::set_var(ENV_ZYGOTE, "off");
@@ -750,6 +795,7 @@ done < "$plan/cmd"
     fn a_dead_keeper_is_a_zygote_dead_error_and_never_a_session() {
         // A keeper that dies before writing `ready`: the engine must fail closed
         // with the structured code and must not hand back anything runnable.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let dir = scratch("dead");
         let script = dir.join("dies.sh");
         fs::write(&script, "#!/bin/sh\nexit 7\n").unwrap();
@@ -792,6 +838,7 @@ done < "$plan/cmd"
         // `sun_path` under the bench's deep serve scratch). The contract wait must
         // report THAT, immediately, instead of a 180 s "keeper not responding"
         // timeout that says nothing about the launcher.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let dir = scratch("launcher-dead");
         let script = mock_keeper(&dir);
         let build = dir.join("zbuild");
@@ -863,6 +910,7 @@ done < "$plan/cmd"
         // cannot host it is refused *here*, by name and with the lengths, so no
         // keeper is booted and no launcher is asked to publish a contract it can
         // never satisfy.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let dir = scratch("sunpath");
         let script = mock_keeper(&dir);
         let build = dir.join("zbuild");
@@ -902,6 +950,7 @@ done < "$plan/cmd"
         // the bench's serve scratch
         // (`…/r1-a/latency/sessions`) is not, so the plan tree moves to a short
         // runtime root instead of dying in the launcher.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let previous = std::env::var_os(ENV_ZYGOTE_ROOT);
         std::env::remove_var(ENV_ZYGOTE_ROOT);
         let deep = PathBuf::from("/home/somebody/a-fairly-long-worktree-name/.cache/h6")
@@ -952,7 +1001,9 @@ done < "$plan/cmd"
         // it dead fails structurally and says the session is *lost*. (2) The NEXT
         // request boots a NEW keeper with a NEW `zygote_boot_epoch` and reforks.
         // (3) The lost session is never re-pointed at the new epoch.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let dir = scratch("restart");
+        let _data = EnvGuard::set("ACOS_ART_DATA", dir.join("data"));
         let script = mock_keeper(&dir);
         let build = dir.join("zbuild");
         fs::create_dir_all(&build).unwrap();
@@ -1059,7 +1110,9 @@ done < "$plan/cmd"
     fn shutdown_all_leaves_no_keeper_and_no_child_behind() {
         // The acceptance "no keeper/child pid survives serve exit": serve
         // shutdown closes every keeper, and the keeper ends every child it forked.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let dir = scratch("shutdown");
+        let _data = EnvGuard::set("ACOS_ART_DATA", dir.join("data"));
         let script = mock_keeper(&dir);
         let build = dir.join("zbuild");
         fs::create_dir_all(&build).unwrap();

@@ -2983,3 +2983,84 @@ The first three attempts failed in test setup, not in WebView behavior. Their lo
 - No production source or runtime change. The changes are fixture arms, a provider timing log line, the new heavy test and this report.
 - Final pair test wall was `9.35 s` under the `12G` / `1800s` guard; broker idle exit wait was `4955 ms`; role A and role B teardown took `31 ms` and `26 ms`.
 - Scenario pair walls were `1247 ms` (positive pass) and `6381 ms` (negative `ASSERTION_FAILED`).
+
+## X1Z · Zygote child private emulated storage and Landlock (`v0100/finish-x1z-r2`)
+
+| Item | Value |
+|---|---|
+| Branch | `v0100/finish-x1z-r2` |
+| Base | `fca1cbbcf0d6a174db3154fbc22df2f73e1367f4` |
+| Head | This commit (report committed with the scoped work) |
+| Recovery input | `.cache/v0100/recovery/x1z-wip.patch` (2040 lines) applied cleanly on BASE; final diff 1602 insertions, 102 deletions across 4 source files |
+| Scope files | `crates/acos-art/src/lib.rs`, `crates/acos-art/src/zygote_prod.rs`, `crates/acos-cli/src/engine/zygote_host.rs`, `research/zygote-proto/shim/z2fork.c`, `results/handoff/V0100/REPORT.md` |
+| Behavior | Session launcher provisions and registers the package storage view; keeper publishes package storage bind rows and a per-child scoped Landlock plan; `z2fork.c` applies read-only/rw bind rows, hides shared source trees, exports the launch Intent, and fails closed on any missing or invalid contract |
+| Release build | `acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview` exit 0 in `1m 03s` |
+| Required tests | `acos-art --lib zygote` 15 passed; `landlock` 10 passed; `session_data` 6 passed; `acos-sandbox --lib` 10 passed; `acos-cli --bin acos zygote` 9 passed; all 0 failed |
+| Live Zygote child | `real_z2fork_child_mounts_only_its_package_and_landlock_denies_escape` passed (1 passed, 0 failed) under the real `z2fork.so` child inside `bwrap` |
+| Layout and diff | `tools/verify/check-layout.sh` (`check-layout: ok`) and `git diff --check` exit 0 |
+| Resource state | RAM 15/60 GiB used; root disk 78% used before and after runs (below 85%); only this worktree's `.cache/target` removed after evidence collection |
+| Metrics impact | No release metric table change and no performance claim. No production assertion was weakened. |
+
+### Implementation
+
+- `crates/acos-art/src/lib.rs`:
+  - Detects a Zygote session launcher (active run, `ACOS_ZYGOTE_SESSION` set, `ACOS_ZYGOTE_APP` absent, not `seccomp_guest`). It validates `ACOS_PROCESS_NAME`, provisions the Session-private package storage view, and registers it with the storage registry without mounting `/storage/emulated/0` in the launcher sandbox.
+  - A missing package name, invalid package name, or missing `app_data` fails closed with `Error::Layout`.
+  - Publishes the launcher's built `ACOSLAUNCH_INTENT_BYTES` to `<session>/intent.hex` atomically with mode 0600 and removes stale intent files when absent; malformed hex fails closed.
+- `crates/acos-art/src/zygote_prod.rs`:
+  - `prepare_session` removes stale `seccomp/`, contract temp files, `intent.hex`, `guest.fifo`, and `probe.fifo`, so a previous child's plan or contract cannot survive a reset.
+  - `publish_binds` reads `<session>/session.json`, validates the package name, and cross-checks it against the package line in `argv`. Missing, invalid, or mismatched contracts fail closed before any bind row or storage view is published.
+  - It provisions the package view under `/session-data/<data>.storage/<package>` and publishes rows for read-only `/storage/emulated/0`, writable `files` and `cache`, and the per-child scoped Landlock plan. The plan contains only the current package's two guest storage roots.
+  - `clear_app_data` uses `remove_session_path`; this removes both the Session app-data root and its `.storage` sibling on session destroy and reset.
+- `research/zygote-proto/shim/z2fork.c`:
+  - Parses `src\tdst[\tro|rw]` bind rows with strict path/source validation. Read-only binds use `mount_setattr(MOUNT_ATTR_RDONLY)` on the child-owned mount; a failure aborts the child fail-closed.
+  - Creates destination directories without following symlinks; rejects directory/file/link mismatches.
+  - Exports `ACOSLAUNCH_INTENT_BYTES` in the child by resolving `setenv` from the mapped libc, validates bounded even-length hex, and fails closed on malformed or missing-resolution input.
+  - After opening the session FIFO and applying the Intent, mounts an empty `mode=000` tmpfs over `/sessions` and `/session-data` so app code cannot read another session's contract or storage through the shared source paths.
+  - All setup failures propagate through the intermediate processes and prevent app code from running.
+- `crates/acos-cli/src/engine/zygote_host.rs`:
+  - Test launcher now provisions `app-data`, writes `session.json`, and writes the package line in `argv`, matching the real launcher contract. Env guards isolate tests that mutate `ACOS_ART_DATA` or the Zygote flag.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `tools/art-runtime/run-exclusive.sh --task x1z-r2-build -- tools/guard/guarded.sh --mem 12G --time 1800 -- cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0; `Finished release profile [optimized] target(s) in 1m 03s` |
+| `run-exclusive.sh --task x1z-tests -- guarded.sh --mem 12G --time 900 -- cargo test --release -p acos-art --lib zygote` | `15 passed; 0 failed; 0 ignored; 295 filtered out` |
+| `... cargo test --release -p acos-art --lib landlock` | `10 passed; 0 failed; 0 ignored; 300 filtered out` |
+| `... cargo test --release -p acos-art --lib session_data` | `6 passed; 0 failed; 0 ignored; 304 filtered out` |
+| `... cargo test --release -p acos-sandbox --lib` | `10 passed; 0 failed; 0 ignored` |
+| `... cargo test --release -p acos-cli --bin acos zygote` | `9 passed; 0 failed; 0 ignored; 420 filtered out` |
+| `run-exclusive.sh --task x1z-live -- guarded.sh --mem 12G --time 300 -- cargo test --release -p acos-art --lib zygote_prod::tests::real_z2fork_child_mounts_only_its_package_and_landlock_denies_escape -- --exact` | `1 passed; 0 failed; 0 ignored; 309 filtered out`; finished in `0.25s` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+All commands used `TMPDIR=/tmp`, `ACOS_ART_SLOTS=2`, and a private `CARGO_TARGET_DIR=$PWD/.cache/target`.
+
+### Before and after evidence
+
+Before (X1 handoff limitation):
+
+- `zygote_prod.rs` published a fixed 9-row bind contract. `z2fork.c` had no per-child storage mount, no read-only or rw row support, no scoped Landlock plan, and no failure propagation for partial setup. Zygote modes reported the external volume `unmounted`; `mkdirs`/`fixupAppDir` failed honestly.
+
+After (real confined Zygote child test):
+
+- The child mounts `/storage/emulated/0` from the package view with `ro` options and mounts only `.../<package>/files` and `.../<package>/cache` with `rw` options. It applies `/data/seccomp/landlock.plan` read-only from the per-child plan.
+- Both `/sessions` and `/session-data` appear as `tmpfs tmpfs` with `mode=000` in the child mountinfo.
+- Allowed package operations succeed: `allowed_read=ok`, `allowed_write_files=ok`, `allowed_write_cache=ok`, with host-side read-back of `files-ok` and `cache-ok` in the package view.
+- All denials report `denied:<errno>` with errno > 0: `parent_write`, `sibling_read`, `sibling_list`, `link_read`, `link_write`, `cross_session_read`, `cross_session_write`, `shared_sessions_read`, and `shared_storage_read`.
+- The guard log proves `OK landlock=active` and `OK guard=active`; the helper test proves the scoped plan lists only the two package roots and no sibling or parent storage root.
+- `publish_binds` emits 13 rows with Landlock active (12 without), including the storage view, `files`, `cache`, and scoped plan rows. Contract mismatch/absence tests assert no `binds` file and no `seccomp/` directory are created.
+- Teardown proof: `keeper.clear_app_data(tag)` removes both `app_data` and its `.storage` sibling; `SessionData::remove` removes both roots; `prepare_session` removes stale storage plan and FIFO files; tests assert no parent, sibling, or other-Session write artifacts remain.
+
+### Unresolved failures and limitations
+
+- **Full engine replay:** This slice proves the live Zygote child through the real `z2fork.so` shim inside `bwrap` and the guarded unit/integration tests. It does not run a full `acos serve` Zygote scenario replay with a production fixture APK; that remains for integration verification.
+- **Intent path:** Malformed intent publishing fails closed and the child applies valid hex, but no live ART launch in this slice consumes the exported `ACOSLAUNCH_INTENT_BYTES`.
+- **Shared source hiding:** The child hides `/sessions` and `/session-data` after applying its binds and Intent. It relies on the existing Landlock plan for the app data roots and on mount ordering; any path not listed in the scoped plan remains denied by Landlock.
+- **Fallback without Landlock:** If the kernel reports no Landlock ABI, `write_scoped_plan` returns `None` and `publish_binds` omits the plan row (same explicit-skip behavior as X1). This host has Landlock active; no claim is made for kernels without it.
+- **Recovery copy:** The archived WIP patch stays local under `.cache/` and is not committed. Raw test logs stay untracked under `.cache/`.
+
+### Metrics impact
+
+No release metric table update. The only timing recorded is the `0.25s` live Zygote child test. No production performance claim is made. Disposable `.cache/target` was removed after evidence collection; shared caches and other worktrees were untouched.
