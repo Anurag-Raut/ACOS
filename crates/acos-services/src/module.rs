@@ -2390,6 +2390,17 @@ impl RegistryState {
         let Some(binder) = desired else {
             return;
         };
+        self.install_media_first_use_hook(host, binder);
+    }
+
+    /// Install (or reinstall after a rejected request) the one-shot media
+    /// first-use hook on `binder` with the registry's weak self reference.
+    fn install_media_first_use_hook(
+        &mut self,
+        host: &mut ServiceHost,
+        binder: acos_parcel::BinderId,
+    ) {
+        use crate::modules::media_session::MODULE_ID;
         let state = self.self_weak.clone();
         host.set_first_use_hook(binder, move |host, code, data| {
             let Some(state) = state.upgrade() else {
@@ -2487,9 +2498,30 @@ impl RegistryState {
         code: u32,
         data: &acos_parcel::Parcel,
     ) -> FirstUseHookOutcome {
-        use crate::modules::media_session::{is_valid_create_session, MODULE_ID};
-        if !is_valid_create_session(code, data) {
-            return FirstUseHookOutcome::Keep;
+        use crate::modules::media_session::{
+            authenticate_create_session_package, parse_create_session_claim, CreateSessionClaim,
+            MODULE_ID,
+        };
+        let package = match parse_create_session_claim(code, data) {
+            CreateSessionClaim::Malformed => return FirstUseHookOutcome::Keep,
+            CreateSessionClaim::MissingPackage => {
+                let error = ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    "createSession requires a non-empty packageName".to_string(),
+                );
+                if let Some(binder) = self.first_use_hooks.get(MODULE_ID).copied() {
+                    self.install_media_first_use_hook(host, binder);
+                }
+                return FirstUseHookOutcome::Failed(error);
+            }
+            CreateSessionClaim::Package(package) => package,
+        };
+        let pms = host.pms_state();
+        if let Err(error) = authenticate_create_session_package(&package, pms.as_ref()) {
+            if let Some(binder) = self.first_use_hooks.get(MODULE_ID).copied() {
+                self.install_media_first_use_hook(host, binder);
+            }
+            return FirstUseHookOutcome::Failed(error);
         }
         let Some(index) = self
             .entries
@@ -2558,7 +2590,7 @@ impl RegistryState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .packages_for_uid(uid_i32);
-        if !packages.iter().any(|package| package == &claimed) {
+        if packages.len() != 1 || packages[0] != claimed {
             return FirstUseHookOutcome::Keep;
         }
         let Some(index) = self

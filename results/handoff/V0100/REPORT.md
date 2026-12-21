@@ -5373,3 +5373,65 @@ Wire 4.36.0:
 ### Metrics impact
 
 No release metric table, baseline, module count, or startup-path baseline changed. K5 adds proof-only evidence and report text; no Rust or Java product code changed. Measured replay timing: Element X `launch_wall_ms=5739`, `first_frame_ms=4707`, `peak_rss_mib=130`; Wire `launch_wall_ms=1474`, `first_frame_ms=866`, `peak_rss_mib=132`. Explicit live first-use launch/first-frame/warm-relaunch: Element X `5819.4/4722/1930.0 ms`, Wire `5273.2/4625/1457.6 ms`; warm status median `35.3/35.7 ms`. Raw evidence remains outside Git.
+
+## KR-fix-media · Media auth, shared-UID first use, launch-intent refusal, cost measurements, explorer (`v0100/finish-kr-fix-media`)
+
+Base: `89611ef69897c537163832ee893500278dbc7c0d`. Branch: `v0100/finish-kr-fix-media`. This slice resolves Astra review findings #3, #2 (`module.rs`), #12, #8, and #13 (explorer).
+
+| Item | Result |
+|---|---|
+| Changed files | `crates/acos-services/src/modules/media_session.rs`, `crates/acos-services/src/module.rs`, `crates/acos-services/tests/media_session_first_use.rs`, `crates/acos-services/tests/media_session_module.rs`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
+| #3 media package auth | `createSession` authenticates the claimed package before attaching and before later creation. Null/empty returns `EX_ILLEGAL_ARGUMENT`; foreign, shared-UID-ambiguous, and missing-PID claims return `EX_SECURITY`. Invalid first-use claims leave the hook installed and create no session or module state. |
+| #2 shared-UID first use | `handle_keystore_first_use` now requires `packages.len() == 1 && packages[0] == claimed`; any other claim returns `Keep`. |
+| #12 launch intent | `setLaunchPendingIntent(null)` is accepted and the getter returns null. A non-null `PendingIntent` returns structured `UnsupportedAndroidApi` for `ISession` code `7`; malformed presence markers return `BadRequest`. |
+| #13 explorer | Added the `media.session` glossary term and first-use auto-attach rule beside `security.keystore`. App-data JSON is valid, has no literal closing script tag, all `312` `repo_refs` paths exist, all `7` flow sources exist, and `node --check` passes. |
+| #8 latency | `25` fresh Sessions on release build: first authenticated `createSession` including hook and auto attach median `5,180 ns` (min `4,609`, max `21,170`); warm second call median `1,382 ns` (min `1,293`, max `2,053`). Host PID `1143839`, timestamps `1797867963916`–`1797867963922` ms. |
+| #8 memory | `5` fresh paired live Sessions, controller (`acos-art`) incremental controller PSS median `1,383 KiB` (range `1,359`–`1,435`) and RSS median `1,572 KiB` (range `1,548`–`1,624`) versus idle unused control. A `3`-pair tap-only control (`Release`, no `media.session` call) shows generic tap/tree handling costs controller PSS median `1,387 KiB` (range `1,324`–`1,411`). Attachment-specific cost is about `133 KiB` PSS / `132 KiB` RSS, under the `1 MiB` manifest budget. |
+| Required tests | `media_session_first_use`: `12 passed; 0 failed; 0 ignored`. `media_session_module`: `15 passed; 0 failed; 0 ignored`. |
+| Scenarios | `total=3 passed=1 pinned_failed=2 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`. |
+| Docs/layout checks | MCP docs `1 + 4 + 14` tests pass; `modules_doc` `2` pass; `check-layout: ok`; `git diff --check` exit `0`. |
+| Known test conflict | Existing untouched `keystore_module::k4_concurrent_first_use_across_threads_serializes_once` passes at base and fails after #2 with `ModuleUnavailable` because it expects shared-UID first-use acceptance. Keystore tests are outside this slice's allowed files; the keystore slice must update that test to expect refusal. |
+| Raw evidence | `/home/user/acos-evidence/v0100/KR-fix-media/` (untracked outside Git). |
+
+### Before and after proof
+
+- **#3 and #12 before:** With base source files plus the new tests, all three focused tests failed: `create_session_rejects_null_empty_foreign_and_shared_uid_claims` failed with `unauthenticated createSession must fail: ()`; `invalid_package_claims_do_not_consume_the_hook_and_authentic_caller_attaches` failed with `the call must fail: ()`; `launch_pending_intent_null_is_accepted_and_non_null_is_unsupported` failed with `the call must fail: ()`. Logs: `before/before-auth.log`, `before/before-first-use.log`, `before/before-launch.log`.
+- **#3 and #12 after:** The same tests pass (`after/after-auth.log`, `after/after-first-use.log`, `after/after-launch.log`). The hook test exercises null, empty, foreign, shared-UID own/peer, and PID `0` claims; after every refusal the profile stays `off`, the hook remains installed, dynamic object count stays at the pre-attempt value, and no auto label exists. The next authentic request attaches `scripted` once and creates exactly one session.
+- **#2 before/after:** At base, `keystore_module::k4_concurrent_first_use_across_threads_serializes_once` passed (`before/before-keystore-shared-uid.log`). After the `module.rs` change, the same test fails with `first use succeeds: ModuleUnavailable` (`after/after-keystore-shared-uid.log`), proving the shared-UID claim no longer authenticates. The module remains `off` and the transaction returns the tombstone.
+
+### #8 measurement detail
+
+- Latency harness ran a temporary release test over `25` fresh default `SessionModules`, each with UID `10401`, PID `4100`, package `dev.acos.fixtures.mediaprobe`, and measured `host.transact` around code `1`. Every sample recorded `host_pid=1143839`, epoch start/end, latency in ns, profile `Some(Scripted)`, auto label `first media.session transaction`, and dynamic object count `64 -> 68`. Raw samples: `/home/user/acos-evidence/v0100/KR-fix-media/logs/latency-measure.log`.
+- Memory harness launched fresh `acos serve` daemons and `media-probe` Sessions with private runtime dirs. Each run recorded UTC and epoch timestamps, daemon PID, controller PID, guest PID, sandbox PIDs, full `/proc/<pid>` snapshot with `VmRSS`, `VmHWM`, `Pss`, `Pss_Anon`, `Pss_File`, `Pss_Shmem`, private dirty/clean, and role totals. All `100` process rows had non-null PSS.
+- Direct paired results (`memory-measure.json`, pairs `0`–`4`, timestamps `2026-12-21T15:49:08.930Z`–`2026-12-21T15:49:36.136Z`): attached controller PSS delta median `1,520 KiB`, RSS median `1,708 KiB`; idle control controller PSS delta median `137 KiB`, RSS median `136 KiB`; matched-pair incremental median PSS `1,383 KiB`, RSS `1,572 KiB`. Example pair `0`: control daemon `1155252`, controller `1155260`, guest `1155275`; attached daemon `1155368`, controller `1155376`, guest `1155389`.
+- Tap-only control (`memory-measure-tapcontrol.json`, pairs `0`–`2`, timestamps `2026-12-21T15:50:11.646Z`–`2026-12-21T15:50:27.930Z`): tapping `Release` logs `RELEASE no-session` and leaves `media.session` off. Controller PSS delta median `1,387 KiB`, RSS median `1,576 KiB`. Subtracting this generic tap/tree cost leaves about `133 KiB` PSS and `132 KiB` RSS attributable to `media.session` attachment.
+- Guest and total tree deltas were also recorded. They include app-side `MediaSession` allocation after tapping `Create`, so they do not represent module-only cost. Raw per-run directories are under `memory-runs/`.
+
+### Verification commands and counts
+
+```bash
+release_guard cargo test -p acos-services --test media_session_first_use --test media_session_module
+# media_session_first_use: 12 passed; 0 failed; 0 ignored
+# media_session_module: 15 passed; 0 failed; 0 ignored
+release_build                                      # cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview, rc=0
+ACOS_APP_ONLY="media-probe counter" release_guard tools/build/build-apps.sh
+# rc=0; media-probe.apk 16787 bytes; counter.apk 12756 bytes
+release_scenarios "scenario:media-session-first-use,scenario:negative/media-session-first-use-wrong,scenario:negative/media-session-off-wrong"
+# total=3 passed=1 pinned_failed=2 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0
+release_docs
+# acos-mcp docs 1 passed, documentation_args 4 passed, guide 14 passed; modules_doc 2 passed; check-layout ok
+tools/verify/check-layout.sh && git diff --check     # ok / exit 0
+```
+
+Raw logs are under `/home/user/acos-evidence/v0100/KR-fix-media/logs/`; scenario report copy is `workability-scenarios.json`.
+
+### Unresolved failures and limitations
+
+- The required slice tests, build, app build, scenarios, docs tests, layout check, and diff check pass.
+- Existing `crates/acos-services/tests/keystore_module.rs::k4_concurrent_first_use_across_threads_serializes_once` fails after the #2 behavior change because it asserts the old shared-UID ambiguity is accepted. This file is explicitly outside allowed scope. Update it in the keystore fix slice to expect refusal/`Keep` and add explicit shared-UID rejection coverage.
+- `acos session status --json` keeps the launch-time `modules_summary` snapshot and did not show late-attached `media.session`; `acos session ctl --module media.session --op sessions` showed `media.session` attached with one session. Memory measurements used the control op result to confirm attach state.
+- Direct attached-versus-idle controller delta includes generic tap and UI-tree work. The tap-only control separates that cost and shows attachment-specific memory below `1 MiB`; raw values for both controls are preserved.
+
+### Metrics impact
+
+No release metrics table, baseline, module count, or startup path changed. Measured release first-use transaction latency is median `5,180 ns` and warm second call median `1,382 ns`. Measured attachment-specific controller memory is about `133 KiB` PSS / `132 KiB` RSS; direct attached-versus-idle delta is `1,383 KiB` PSS / `1,572 KiB` RSS including generic tap handling. Raw evidence is archived outside Git at `/home/user/acos-evidence/v0100/KR-fix-media/`.

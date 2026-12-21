@@ -4,7 +4,9 @@
 //! The app half (a real `MediaSession`, `MediaController` and
 //! `MediaSession.Callback`) is proven on ART by `scenarios/modfill-media.yaml`.
 
+use acos_parcel::registry::set_process_identity;
 use acos_parcel::{BinderId, Parcel};
+use acos_services::exception::{EX_ILLEGAL_ARGUMENT, EX_SECURITY};
 use acos_services::module::{
     ModuleConfig, ModuleRegistry, ModuleSpec, Profile, SessionModules,
 };
@@ -17,6 +19,23 @@ const MODULE: &str = "media.session";
 const MANAGER: &str = "android.media.session.ISessionManager";
 const SESSION: &str = "android.media.session.ISession";
 const CONTROLLER: &str = "android.media.session.ISessionController";
+const UID: u32 = 10_401;
+const PID: i32 = 4_100;
+const PACKAGE: &str = "dev.acos.fixtures.mediaprobe";
+
+fn bind_packages(host: &mut ServiceHost, entries: &[(u32, &str)]) {
+    let pms = host.pms_state().expect("pms state");
+    let mut state = pms.lock().expect("lock pms");
+    state.uid_packages = entries
+        .iter()
+        .map(|(uid, pkg)| (*uid as i32, (*pkg).to_string()))
+        .collect();
+}
+
+fn bind_session_identity(session: &mut SessionModules) {
+    set_process_identity(UID, PID);
+    bind_packages(session.host_mut(), &[(UID, PACKAGE)]);
+}
 
 #[test]
 fn the_media_parcelables_account_for_every_write_of_the_image_dex() {
@@ -95,7 +114,9 @@ fn transact_err(host: &mut ServiceHost, binder: BinderId, code: u32, mut data: P
 }
 
 fn start() -> (ServiceHost, ModuleRegistry) {
+    set_process_identity(UID, PID);
     let mut host = ServiceHost::standard();
+    bind_packages(&mut host, &[(UID, PACKAGE)]);
     let mut registry = ModuleRegistry::standard();
     registry
         .attach(&mut host, MODULE, Profile::Scripted, &ModuleConfig::default())
@@ -112,9 +133,17 @@ struct Created {
     session: BinderId,
 }
 
-fn create_session_request(callback: BinderId, tag: &str, session_info: Option<&Bundle>) -> Parcel {
+fn create_session_request_package(
+    package: Option<&str>,
+    callback: BinderId,
+    tag: &str,
+    session_info: Option<&Bundle>,
+) -> Parcel {
     let mut data = token(MANAGER);
-    data.write_string16("dev.acos.fixtures.mediaprobe").unwrap();
+    match package {
+        Some(package) => data.write_string16(package).unwrap(),
+        None => data.write_string16_opt(None).unwrap(),
+    }
     data.write_strong_binder(callback);
     data.write_string16(tag).unwrap();
     match session_info {
@@ -126,6 +155,10 @@ fn create_session_request(callback: BinderId, tag: &str, session_info: Option<&B
     }
     data.write_int32(0); // userId
     data
+}
+
+fn create_session_request(callback: BinderId, tag: &str, session_info: Option<&Bundle>) -> Parcel {
+    create_session_request_package(Some(PACKAGE), callback, tag, session_info)
 }
 
 fn create_session_with_info(
@@ -395,7 +428,9 @@ fn a_destroyed_session_has_no_callback_to_reach() {
 
 #[test]
 fn a_stub_records_but_does_not_drive_and_unknown_things_are_refused() {
+    set_process_identity(UID, PID);
     let mut host = ServiceHost::standard();
+    bind_packages(&mut host, &[(UID, PACKAGE)]);
     let mut registry = ModuleRegistry::standard();
     registry
         .attach(&mut host, MODULE, Profile::Stub, &ModuleConfig::default())
@@ -687,6 +722,7 @@ fn controller_queue_title_extras_and_session_info_round_trip_and_notify_callback
 fn first_use_module_row_reports_exact_auto_label_and_no_false_playback() {
     let mut session = SessionModules::new();
     session.attach(&[]).expect("default session attaches");
+    bind_session_identity(&mut session);
     let row = |session: &SessionModules| {
         session
             .registry()
@@ -736,6 +772,7 @@ fn first_use_module_row_reports_exact_auto_label_and_no_false_playback() {
     let mut off = SessionModules::new();
     off.attach(&[ModuleSpec::new(MODULE, Profile::Off)])
         .expect("explicit off attaches");
+    bind_session_identity(&mut off);
     let off_row = off
         .registry()
         .verdict_modules()
@@ -767,6 +804,7 @@ fn first_use_module_row_reports_exact_auto_label_and_no_false_playback() {
     scripted
         .attach(&[ModuleSpec::new(MODULE, Profile::Scripted)])
         .expect("scripted attaches");
+    bind_session_identity(&mut scripted);
     let scripted_row = scripted
         .registry()
         .verdict_modules()
@@ -802,5 +840,118 @@ fn detach_returns_the_tombstone_and_a_held_session_answers_module_off() {
             ServiceError::ModuleUnavailable { .. } | ServiceError::UnknownBinder { .. }
         ),
         "{error:?}"
+    );
+}
+
+#[test]
+fn create_session_rejects_null_empty_foreign_and_shared_uid_claims() {
+    let (mut host, mut registry) = start();
+    let manager = host.check_service("media_session").unwrap().unwrap();
+    let reject = |host: &mut ServiceHost, mut data: Parcel, expected: i32| {
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        let error = host
+            .transact(manager, 1, &mut data, &mut reply, 0)
+            .expect_err("unauthenticated createSession must fail");
+        assert_eq!(error.exception_code(), expected, "{error:?}");
+    };
+
+    // Null and empty package names are malformed arguments.
+    reject(
+        &mut host,
+        create_session_request_package(None, guest(51), "null", None),
+        EX_ILLEGAL_ARGUMENT,
+    );
+    reject(
+        &mut host,
+        create_session_request_package(Some(""), guest(52), "empty", None),
+        EX_ILLEGAL_ARGUMENT,
+    );
+
+    // A foreign package for this uid is a security refusal.
+    reject(
+        &mut host,
+        create_session_request_package(Some("dev.acos.fixtures.other"), guest(53), "foreign", None),
+        EX_SECURITY,
+    );
+
+    // A shared uid with two packages is ambiguous and must be refused.
+    bind_packages(
+        &mut host,
+        &[(UID, PACKAGE), (UID, "dev.acos.fixtures.second")],
+    );
+    reject(
+        &mut host,
+        create_session_request_package(Some(PACKAGE), guest(54), "ambiguous", None),
+        EX_SECURITY,
+    );
+    reject(
+        &mut host,
+        create_session_request_package(Some("dev.acos.fixtures.second"), guest(55), "ambiguous2", None),
+        EX_SECURITY,
+    );
+
+    // No failed claim created or recorded a session.
+    let state = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .unwrap();
+    assert!(state["sessions"].as_array().unwrap().is_empty());
+
+    // The default process identity with pid 0 is refused too.
+    bind_packages(&mut host, &[(UID, PACKAGE)]);
+    set_process_identity(UID, 0);
+    reject(
+        &mut host,
+        create_session_request_package(Some(PACKAGE), guest(56), "no-pid", None),
+        EX_SECURITY,
+    );
+    set_process_identity(UID, PID);
+
+    // Restoring the single authenticated package lets createSession succeed.
+    let created = create_session(&mut host, guest(57), "authentic");
+    assert_eq!(host.descriptor_of(created.session), Some(SESSION));
+    let state = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .unwrap();
+    assert_eq!(state["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(state["sessions"][0]["tag"], "authentic");
+}
+
+#[test]
+fn launch_pending_intent_null_is_accepted_and_non_null_is_unsupported() {
+    let (mut host, mut registry) = start();
+    let created = create_session(&mut host, guest(41), "acos-music");
+    let controller = controller_of(&mut host, created.session);
+
+    // A null PendingIntent clears the unset value and is accepted.
+    let mut data = token(SESSION);
+    data.write_int32(0);
+    transact(&mut host, created.session, 7, data);
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 0, "getLaunchPendingIntent is null");
+
+    // A published non-null PendingIntent cannot be represented: structured refusal.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(guest(58));
+    let error = transact_err(&mut host, created.session, 7, data);
+    assert!(
+        matches!(error, ServiceError::UnsupportedAndroidApi { interface: ref iface, code: 7, .. } if iface == SESSION),
+        "{error:?}"
+    );
+
+    // getter still answers null; the unsupported setter was not recorded as ignored.
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 0);
+    let state = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .unwrap();
+    assert!(
+        !state["sessions"][0]["ignored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == "setLaunchPendingIntent"),
+        "silent unsupported write must not be recorded as ignored: {state}"
     );
 }

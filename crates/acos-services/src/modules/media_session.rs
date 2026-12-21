@@ -29,15 +29,17 @@
 //! and `setExtras` (kept as the framework's own bytes and replayed to a
 //! controller), `setRatingType`, `getController`, `destroySession`.
 //! `setMediaButtonReceiver`, `setMediaButtonBroadcastReceiver`,
-//! `setLaunchPendingIntent`, `sendEvent`, `setPlaybackToLocal/Remote`,
-//! `setCurrentVolume` and `resetQueue` are accepted and listed under `ignored`
-//! in `state` — ACOS has no media-key router, launcher or volume UI to give
-//! them meaning.
+//! `sendEvent`, `setPlaybackToLocal/Remote`, `setCurrentVolume` and
+//! `resetQueue` are accepted and listed under `ignored` in `state` — ACOS has
+//! no media-key router or volume UI to give them meaning.
+//! `setLaunchPendingIntent(null)` is accepted as clearing the unset value;
+//! a non-null `PendingIntent` returns structured `UNSUPPORTED_ANDROID_API` so
+//! `getLaunchPendingIntent` cannot contradict a recorded write.
 //!
 //! `ISessionController` (one node per session): `getPlaybackState`,
 //! `getMetadata`, `getQueue` (null: queue items are not modelled),
 //! `getQueueTitle`, `getExtras`, `getSessionInfo`, `getLaunchPendingIntent`
-//! (null: no launcher), `getPackageName`, `getTag`, `getFlags`,
+//! (null: no launch intent is set), `getPackageName`, `getTag`, `getFlags`,
 //! `getRatingType`, `registerCallback`/`unregisterCallback` (a registered
 //! `ISessionControllerCallback` is told `onPlaybackStateChanged`,
 //! `onMetadataChanged`, `onQueueTitleChanged`, `onExtrasChanged`,
@@ -77,7 +79,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde_json::{json, Value};
 
 use crate::error::{Result, ServiceError};
-use crate::exception::write_no_exception;
+use crate::exception::{write_no_exception, EX_ILLEGAL_ARGUMENT, EX_SECURITY};
 use crate::host::{NodeRegistrar, PendingDelivery, ServiceHost, ServiceObject};
 use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
@@ -259,15 +261,26 @@ fn unavailable(interface: &str) -> ServiceError {
     }
 }
 
-/// Authenticate an incoming `ISessionManager` transaction before first-use
-/// auto attachment. It works on a clone so the original request can be
-/// forwarded unchanged exactly once. It accepts only code 1 with the exact
-/// interface token, a non-null callback binder, a well-formed typed Bundle
-/// marker and the exact end of the transaction.
+/// The package claim of an incoming `ISessionManager.createSession` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateSessionClaim {
+    /// Not a well-formed `createSession` request (wrong code/token, missing
+    /// callback, malformed Bundle, trailing bytes).
+    Malformed,
+    /// A well-formed request whose `packageName` is null or empty.
+    MissingPackage,
+    /// A well-formed request claiming this non-empty package.
+    Package(String),
+}
+
+/// Parse and strictly validate an incoming `ISessionManager.createSession`
+/// transaction on a clone, so the hook can inspect it and forward the original
+/// unchanged. A well-formed request with a null or empty package is reported
+/// separately from malformed wire shape.
 #[must_use]
-pub fn is_valid_create_session(code: u32, data: &acos_parcel::Parcel) -> bool {
+pub fn parse_create_session_claim(code: u32, data: &acos_parcel::Parcel) -> CreateSessionClaim {
     if code != 1 {
-        return false;
+        return CreateSessionClaim::Malformed;
     }
     let mut parcel = data.clone();
     parcel.set_data_position(0);
@@ -275,43 +288,107 @@ pub fn is_valid_create_session(code: u32, data: &acos_parcel::Parcel) -> bool {
         parcel.peek_interface_token(),
         Ok(Some(descriptor)) if descriptor == MANAGER_DESCRIPTOR
     ) {
-        return false;
+        return CreateSessionClaim::Malformed;
     }
     // Consume the token prefix (`peek_interface_token` leaves the position at
     // its start): strict policy, work-source uid, header, descriptor.
     for _ in 0..3 {
         if parcel.read_int32().is_err() {
-            return false;
+            return CreateSessionClaim::Malformed;
         }
     }
     if !matches!(
         parcel.read_string16(),
         Ok(Some(descriptor)) if descriptor == MANAGER_DESCRIPTOR
     ) {
-        return false;
+        return CreateSessionClaim::Malformed;
     }
-    if parcel.read_string16().is_err() {
-        return false;
-    }
+    let package = match parcel.read_string16() {
+        Ok(package) => package,
+        Err(_) => return CreateSessionClaim::Malformed,
+    };
     if !matches!(parcel.read_strong_binder(), Ok(Some(_))) {
-        return false;
+        return CreateSessionClaim::Malformed;
     }
     if parcel.read_string16().is_err() {
-        return false;
+        return CreateSessionClaim::Malformed;
     }
     match parcel.read_int32() {
         Ok(0) => {}
         Ok(1) => {
             if parcelable::read_bundle(&mut parcel).is_err() {
-                return false;
+                return CreateSessionClaim::Malformed;
             }
         }
-        _ => return false,
+        _ => return CreateSessionClaim::Malformed,
     }
     if parcel.read_int32().is_err() {
-        return false;
+        return CreateSessionClaim::Malformed;
     }
-    parcel.data_position() == parcel.data_size()
+    if parcel.data_position() != parcel.data_size() {
+        return CreateSessionClaim::Malformed;
+    }
+    match package {
+        None => CreateSessionClaim::MissingPackage,
+        Some(package) if package.is_empty() => CreateSessionClaim::MissingPackage,
+        Some(package) => CreateSessionClaim::Package(package),
+    }
+}
+
+fn security_error(message: &str) -> ServiceError {
+    ServiceError::android(EX_SECURITY, message.to_string())
+}
+
+fn illegal_argument_error(message: &str) -> ServiceError {
+    ServiceError::android(EX_ILLEGAL_ARGUMENT, message.to_string())
+}
+
+/// Authenticate the `createSession` `packageName` against the calling identity
+/// and the PackageManager uid table. Only a caller with a positive pid and
+/// either the single package registered for its uid, or user-0 root/system
+/// (`app_id == 0 || app_id == 1000`) claiming a non-empty package, is accepted.
+pub fn authenticate_create_session_package(
+    claimed: &str,
+    pms: Option<&Arc<Mutex<crate::pms::PmsState>>>,
+) -> Result<()> {
+    if claimed.is_empty() {
+        return Err(illegal_argument_error(
+            "createSession requires a non-empty packageName",
+        ));
+    }
+    let pid = acos_parcel::calling_pid();
+    if pid <= 0 {
+        return Err(security_error(
+            "createSession caller has no authenticated pid",
+        ));
+    }
+    let uid = acos_parcel::calling_uid();
+    let uid_i32 = i32::try_from(uid)
+        .map_err(|_| security_error("createSession caller uid is out of range"))?;
+    let user = uid_i32 / 100_000;
+    let app_id = uid_i32 % 100_000;
+    let trusted_user_zero = user == 0 && (app_id == 0 || app_id == 1000);
+    let packages = match pms {
+        Some(pms) => pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .packages_for_uid(uid_i32),
+        None => Vec::new(),
+    };
+    if packages.len() == 1 && packages[0] == claimed {
+        return Ok(());
+    }
+    if trusted_user_zero {
+        return Ok(());
+    }
+    if packages.len() > 1 {
+        return Err(security_error(
+            "createSession package claim is ambiguous for a shared uid",
+        ));
+    }
+    Err(security_error(
+        "createSession packageName does not belong to the calling uid",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -810,6 +887,7 @@ impl ServiceObject for RouterService {
 struct ManagerService {
     state: Arc<Mutex<MediaState>>,
     nodes: NodeRegistrar,
+    pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
 }
 
 impl ServiceObject for ManagerService {
@@ -858,7 +936,12 @@ impl ServiceObject for ManagerService {
             // ISession createSession(String packageName, ISessionCallback cb,
             //                        String tag, in Bundle sessionInfo, int userId)
             1 => {
-                let package = data.read_string16()?.unwrap_or_default();
+                let package = data
+                    .read_string16()?
+                    .ok_or_else(|| {
+                        illegal_argument_error("createSession requires a non-empty packageName")
+                    })?;
+                authenticate_create_session_package(&package, self.pms.as_ref())?;
                 let callback = data.read_strong_binder()?.ok_or_else(|| ServiceError::BadRequest {
                     interface: interface.to_string(),
                     method: "createSession".to_string(),
@@ -1142,12 +1225,32 @@ impl ServiceObject for SessionNode {
                 interface,
                 ignored("setMediaButtonBroadcastReceiver"),
             )?,
-            7 => with_session(
-                &self.state,
-                self.id,
-                interface,
-                ignored("setLaunchPendingIntent"),
-            )?,
+            7 => {
+                let present = data.read_int32()?;
+                match present {
+                    0 => {
+                        with_session(&self.state, self.id, interface, |_, _| {})?;
+                    }
+                    1 => {
+                        return Err(ServiceError::UnsupportedAndroidApi {
+                            interface: interface.to_string(),
+                            code,
+                            method: format!(
+                                "{MODULE_ID}: ISession.setLaunchPendingIntent cannot represent a non-null PendingIntent"
+                            ),
+                        });
+                    }
+                    other => {
+                        return Err(ServiceError::BadRequest {
+                            interface: interface.to_string(),
+                            method: "setLaunchPendingIntent".to_string(),
+                            detail: format!(
+                                "nullable PendingIntent presence marker {other}, expected 0 or 1"
+                            ),
+                        });
+                    }
+                }
+            }
             // void destroySession()
             8 => {
                 let deliveries = with_session(&self.state, self.id, interface, |session, refs| {
@@ -1402,7 +1505,8 @@ impl ServiceObject for ControllerNode {
                 )?;
                 return Ok(true);
             }
-            // PendingIntent getLaunchPendingIntent(): no launch intent was set
+            // PendingIntent getLaunchPendingIntent(): no launch intent is set
+            // (a non-null setLaunchPendingIntent is refused as unsupported).
             8 => {
                 write_no_exception(reply);
                 reply.write_int32(0);
@@ -1510,12 +1614,14 @@ impl Module for MediaSessionModule {
             )));
         }
         let state = Arc::new(Mutex::new(MediaState::new()));
+        let pms = host.pms_state();
         host.register_dynamic_named(
             MANAGER_NAME,
             MANAGER_DESCRIPTOR,
             Box::new(ManagerService {
                 state: Arc::clone(&state),
                 nodes: host.node_registrar(),
+                pms,
             }),
         );
         host.register_dynamic_named(ROUTER_NAME, ROUTER_DESCRIPTOR, Box::new(RouterService));
