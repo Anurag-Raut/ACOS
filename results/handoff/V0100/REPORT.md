@@ -4355,3 +4355,68 @@ All build and test commands used `source tools/dev/agent-env.sh`, `CARGO_TARGET_
 ### Metrics impact
 
 No release metric table or baseline changed. Scoped reply logic runs only on `getPackageInfo`/`getInstalledPackages` when the microG profile is active and no work is added to default Sessions. Status reads only run for `Profile::Microg`. Raw evidence remains under `/home/user/acos-evidence/v0100/MG6/`; the worktree's disposable `.cache/target` is removed after evidence collection, and no shared cache, sysroot, broker, or other builder target is touched.
+
+## K2A · Isolate software key ownership (`v0100/finish-k2a`)
+
+| Item | Result |
+|---|---|
+| Slice | K2A PASS |
+| Branch | `v0100/finish-k2a` |
+| Base | `988f0ec7d57a0406600505e8b807825da40954b7` |
+| Head | This commit (report committed with scoped work) |
+| Changed files | `crates/acos-services/Cargo.toml`, `crates/acos-services/src/modules/keystore.rs`, `crates/acos-services/tests/keystore_owner.rs`, `crates/acos-art/src/launch.rs`, `crates/acos-art/src/session_data.rs`, `results/handoff/V0100/REPORT.md` |
+| Owner tests | `cargo test -p acos-services --test keystore_owner`: `10 passed; 0 failed; 0 ignored` |
+| Session-data tests | `cargo test -p acos-art --lib session_data`: `8 passed; 0 failed; 0 ignored` (2 new vault tests) |
+| Existing module tests | `cargo test -p acos-services --test keystore_module`: `5 passed; 0 failed; 0 ignored`; `module_kit` keystore conformance: `1 passed; 0 failed`; `modules_doc`: `2 passed; 0 failed` |
+| MCP docs checks | `acos-mcp --test docs --test guide --test documentation_args`: `1 + 14 + 4 = 19 passed; 0 failed` |
+| Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`: exit 0 (warnings only) |
+| Layout and diff | `tools/verify/check-layout.sh`: `check-layout: ok`; `git diff --check`: exit 0 |
+| Raw evidence | `/home/user/acos-evidence/v0100/K2A/` (test logs, patch, layout/diff logs; outside Git) |
+| Report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Design, trusted process and source paths
+
+- **Trusted process:** the existing per-Session Controller (`acos-services` inside the `acos-art` launcher), outside the guest `bwrap` sandbox. No new long-lived OS process or daemon is added.
+- **Boundary:** Candidate 1 from `K2A-DECISION.md`. `security.keystore:real` registers a dynamic raw-parcel Binder node `acos.keystore` / `dev.acos.keystore.IAcosKeyOwner` on `ServiceHost`. `security.keystore:off` and omission register no node, open no files and do no vault work. `module.rs`, `pms.rs`, `gms.rs`, `registry.rs` and `SoftwareKeyStore.java` are unchanged.
+- **Owner source:** `crates/acos-services/src/modules/keystore.rs` adds raw operations `CREATE (1)`, `PROBE (2)`, `ROTATE (3)` and `DELETE (4)`. Every request starts with a claimed package `String16`; the service parses and ignores it for authentication. Identity is always transport `(calling_uid(), calling_pid())`, with the package resolved through `PmsState::packages_for_uid`. The owner rejects unknown UIDs, non-positive PIDs, foreign handles (`EX_SECURITY`), stale/retired generations (`EX_ILLEGAL_STATE`) and malformed requests (`EX_ILLEGAL_ARGUMENT`). Error messages are generic and contain no paths, package names, handles or key bytes.
+- **Opaque handles:** handles are positive random-nonce `i64` IDs bound to `(handle_id, generation)` and `(owner_uid, owner_pkg)` with an owner PID for death cleanup. `CREATE` returns only handle ID and generation; `PROBE` returns kind and public bytes only; `ROTATE` returns only the new generation; `DELETE` returns no payload. Raw private/secret bytes remain in the vault and in-memory owner state and never appear in replies or logs.
+- **Vault storage:** `crates/acos-services/src/modules/keystore.rs` writes one `{:016x}.key` record per handle under a Session-private vault directory (`0700` directory, `0600` files) using `O_NOFOLLOW`, `O_EXCL` temporary files, `fchmod`, `sync_all`, `renameat` and directory `fsync`. Directory ownership/mode and record mode/type/size are validated on read. Symlinked vault/record paths and unsafe modes fail closed with `EX_ILLEGAL_STATE`. Vault record parsing is strict and exact-length.
+- **Vault location:** `crates/acos-art/src/session_data.rs` adds `keystore_vault_root_for(app_data)` returning the sibling `<name>.keystore-vault`, outside `/data/app-data` and outside the retained run tree. `SessionData` clears the vault on `clear_contents` (`scope: app`/`data`/`all`), `remove`, drop, stale-session sweep and orphan `.keystore-vault` sweep. Non-clearing create/attach preserve it, so `scope: task` does not clear the vault. `crates/acos-art/src/launch.rs` injects the launcher-owned path into every `security.keystore` spec (overwriting requested config), uses the Session app-data sibling when `ENV_APP_DATA_DIR` is set, and otherwise uses a sibling of the run directory plus a `KeystoreVaultGuard` that removes it on every launch return, including crash-retained paths.
+- **Reference paths recorded before implementation:** AOSP `keystore/java/android/security/keystore2/AndroidKeyStoreKey.java:95-104`, `AndroidKeyStoreProvider.java:127-143`, `AndroidKeyStoreSpi.java:120`, `base/core/java/com/android/internal/os/ZygoteInit.java:221`; local synthesis in `results/compat/K5.md:201-247,278-397` and `EXPERIMENTS.md:4199-4304`.
+- **Sandbox review:** no `bwrap`, seccomp, Landlock or mount-policy code changed. The guest binds the Session `app_data` root at `/data/app-data`; the vault is a sibling outside that bind and outside package storage views. The owner creates nothing under app-data (`app-owned.txt` was the only app-data entry after `CREATE` in the test), so there is no app-readable keystore backing file from the K2A owner.
+- **Owner death and Session lifetime:** `ServiceHost::objects_process_died(pid)` retires active handles for that PID and drops their live secret state; other owners' handles continue. Vault records remain `0600` for the Session lifetime so `scope: task` preserves Session data. `SessionData` removes the vault on session destroy and `scope: app` reset. K2A keeps only the in-memory handle registry; persistent alias lookup/restore across a fresh Session Controller launch is left to K2B.
+
+### Commands and counts
+
+All heavy commands ran through `tools/art-runtime/run-exclusive.sh --task K2A -- tools/guard/guarded.sh --mem 12G --time 1800 --`, with private sockets, `TMPDIR=/tmp`, and capacity checks before batches (disk 81% used, MemoryAvailable above 15% of total). The disposable worktree `.cache/target` was removed after evidence collection; shared caches, `.cache/webview` and `.cache/arm64-guard` were not modified.
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --test keystore_owner` | `10 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-art --lib session_data` | `8 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test keystore_module` | `5 passed; 0 failed; 0 ignored` |
+| `cargo test -p acos-services --test module_kit the_keystore_module_passes_the_conformance_kit -- --exact` | `1 passed; 0 failed` |
+| `cargo test -p acos-services --test modules_doc` | `2 passed; 0 failed` |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | `1 + 14 + 4` passed; `0 failed` |
+| `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | exit 0 |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | exit 0 |
+
+The new `keystore_owner.rs` target covers opt-in startup and lazy vault creation, transport authentication with ignored spoofed package, unknown UID and non-positive PID refusal, owner binding by UID/package, foreign-handle refusal on every mutating/read operation, stale generations, delete/retire rejection, cross-Session handle separation, vault symlink/mode/record tamper refusal, malformed requests, owner process death cleanup, and launcher config path overwrite. `session_data.rs` adds vault cleanup tests for reset/remove/drop/create-clear and stale/orphan sweep, plus preservation on non-clearing create and attach.
+
+### Before and after evidence
+
+- **Before (base):** no `acos.keystore` Binder node existed and no Session-private software key vault existed; only the legacy guest app-data provider path was present and left unchanged for K2B.
+- **After (named tests):** owner tests prove `security.keystore` omitted/off resolves no `acos.keystore` name and creates no vault; real attach registers the node without touching the filesystem; first `CREATE` creates a `0700` vault with a `0600` record, no temp leftovers, and no entry under app-data; replies contain no secret/public bytes; foreign/stale/unknown/malformed requests return exact structured exceptions; symlink or widened-mode vault/record paths fail without touching targets; two Sessions cannot use each other's handles or vault records; owner PID death retires only that PID's handles. Release build, layout, diff and documentation checks exit 0. Raw command logs and patch are archived at `/home/user/acos-evidence/v0100/K2A/`.
+
+### Unresolved failures and limitations
+
+- No code, named-test, layout, diff, documentation or release-build failure remains in K2A scope.
+- The K2A owner implements lifecycle, authentication and storage only; cryptographic key generation/cipher/signature/HMAC operations and guest JCA route are K2B/K2C scope.
+- `SoftwareKeyStore.java` still uses its legacy guest app-data file path until K2B; the K2A vault is created and used only by the authenticated owner service. K2A tests prove the owner does not write app-readable storage, not that the legacy guest fallback was removed.
+- The owner registry is in-memory. A `scope: task` relaunch preserves vault files, but K2A has no cross-restart alias lookup to reattach old handles; K2B owns that lookup and guest lifecycle switch.
+- No scenario fixture or scenario YAML pair was added by K2A; acceptance is through the named Rust behavior tests and conformance kit specified in the dispatch.
+
+### Metrics impact
+
+- No release metric table or baseline changed and no performance claim is made. `security.keystore` remains opt-in (`off` default); omitted/off sessions do no owner registration or vault filesystem work. When attached at `real`, the owner performs zero filesystem work until the first `CREATE`/vault operation. The disposable worktree `.cache/target` was deleted after evidence collection.

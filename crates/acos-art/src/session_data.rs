@@ -50,6 +50,21 @@ pub fn storage_root_for(app_data: &Path) -> PathBuf {
     app_data.with_file_name(format!("{name}.storage"))
 }
 
+/// Host-side private software-keystore vault for a Session's app-data root.
+///
+/// The vault is a sibling of `app_data`, never a child: the guest sandbox binds
+/// `app_data` at `/data/app-data`, so this directory is outside every guest
+/// mount, Landlock rule and run-directory crash retention. It is created lazily
+/// with mode `0700` by the `security.keystore` owner service and contains only
+/// `0600` files.
+pub fn keystore_vault_root_for(app_data: &Path) -> PathBuf {
+    let name = app_data
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "session".to_string());
+    app_data.with_file_name(format!("{name}.keystore-vault"))
+}
+
 pub fn validate_package_name(package: &str) -> io::Result<()> {
     if package.is_empty()
         || package.len() > 255
@@ -71,9 +86,11 @@ pub fn validate_package_name(package: &str) -> io::Result<()> {
 pub fn remove_session_path(path: &Path) -> io::Result<()> {
     let path_result = remove_tree(path);
     let storage_result = remove_tree(&storage_root_for(path));
+    let vault_result = remove_tree(&keystore_vault_root_for(path));
     let owner_result = remove_file_if_exists(&owner_path(path));
     path_result?;
     storage_result?;
+    vault_result?;
     owner_result
 }
 
@@ -276,6 +293,7 @@ impl SessionData {
             remove_tree(&path)?;
             remove_file_if_exists(&owner_path(&path))?;
             remove_tree(&storage)?;
+            remove_tree(&keystore_vault_root_for(&path))?;
         }
         let path = create_new_private_child(&root, &name)?;
         if let Err(error) = write_owner(&path, tag) {
@@ -356,6 +374,7 @@ impl SessionData {
     pub fn clear_contents(&self) -> io::Result<()> {
         remove_tree(&self.path)?;
         remove_tree(&self.storage)?;
+        remove_tree(&keystore_vault_root_for(&self.path))?;
         let parent = self.path.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -397,9 +416,11 @@ impl SessionData {
         self.armed = false;
         let path_result = remove_tree(&self.path);
         let storage_result = remove_tree(&self.storage);
+        let vault_result = remove_tree(&keystore_vault_root_for(&self.path));
         let owner_result = remove_file_if_exists(&owner_path(&self.path));
         path_result?;
         storage_result?;
+        vault_result?;
         owner_result
     }
 }
@@ -409,6 +430,7 @@ impl Drop for SessionData {
         if self.armed {
             let _ = remove_tree(&self.path);
             let _ = remove_tree(&self.storage);
+            let _ = remove_tree(&keystore_vault_root_for(&self.path));
             let _ = remove_file_if_exists(&owner_path(&self.path));
         }
     }
@@ -498,7 +520,11 @@ pub fn sweep_stale_sessions_at(data: &Path) -> io::Result<usize> {
             continue;
         }
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(base_name) = file_name.strip_suffix(".storage") {
+        let is_vault = file_name.ends_with(".keystore-vault");
+        if let Some(base_name) = file_name
+            .strip_suffix(".storage")
+            .or_else(|| file_name.strip_suffix(".keystore-vault"))
+        {
             let base = root.join(base_name);
             if base.exists() || owner_path(&base).exists() {
                 continue;
@@ -514,10 +540,18 @@ pub fn sweep_stale_sessions_at(data: &Path) -> io::Result<usize> {
                         let _ = remove_file_if_exists(&owner_path(&base));
                         removed += 1;
                     }
-                    Err(error) => eprintln!(
-                        "acos-art: janitor could not remove session storage {}: {error}",
-                        path.display()
-                    ),
+                    Err(error) => {
+                        if is_vault {
+                            eprintln!(
+                                "acos-art: janitor could not remove a stale session vault: {error}"
+                            );
+                        } else {
+                            eprintln!(
+                                "acos-art: janitor could not remove session storage {}: {error}",
+                                path.display()
+                            );
+                        }
+                    }
                 }
             }
             continue;
@@ -534,12 +568,18 @@ pub fn sweep_stale_sessions_at(data: &Path) -> io::Result<usize> {
         };
         if stale {
             let storage = storage_root_for(&path);
+            let vault = keystore_vault_root_for(&path);
             match remove_tree(&path) {
                 Ok(()) => {
                     if let Err(error) = remove_tree(&storage) {
                         eprintln!(
                             "acos-art: janitor could not remove session storage {}: {error}",
                             storage.display()
+                        );
+                    }
+                    if let Err(error) = remove_tree(&vault) {
+                        eprintln!(
+                            "acos-art: janitor could not remove a stale session vault: {error}"
                         );
                     }
                     let _ = remove_file_if_exists(&owner);
@@ -847,6 +887,141 @@ mod tests {
         assert!(!owner_path(&dead).exists());
         assert!(!old_orphan.exists(), "old orphan storage must be swept");
         assert!(new_orphan.is_dir(), "fresh orphan storage must stay");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn plant_keystore_vault(session_path: &Path) -> PathBuf {
+        let vault = keystore_vault_root_for(session_path);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&vault)
+            .unwrap();
+        let record = vault.join("0000000000000001.key");
+        fs::write(&record, b"vault-record").unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(vault
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".keystore-vault"));
+        vault
+    }
+
+    #[test]
+    fn sweeper_removes_dead_and_orphan_keystore_vaults() {
+        let dir = scratch("sweep-vault");
+        let root = dir.join("session-data");
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let live = root.join("live");
+        let dead = root.join("dead");
+        fs::DirBuilder::new().mode(0o700).create(&live).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dead).unwrap();
+        let live_vault = keystore_vault_root_for(&live);
+        let dead_vault = keystore_vault_root_for(&dead);
+        for vault in [&live_vault, &dead_vault] {
+            fs::DirBuilder::new().mode(0o700).create(vault).unwrap();
+            fs::write(vault.join("record.key"), b"x").unwrap();
+        }
+        let start = process_start(std::process::id()).unwrap();
+        fs::write(
+            owner_path(&live),
+            format!("pid={}\nstart={start}\ntag=live\n", std::process::id()),
+        )
+        .unwrap();
+        fs::write(
+            owner_path(&dead),
+            format!("pid={}\nstart=not-the-same\ntag=dead\n", std::process::id()),
+        )
+        .unwrap();
+        let old_orphan = root.join("orphan-old.keystore-vault");
+        let new_orphan = root.join("orphan-new.keystore-vault");
+        for orphan in [&old_orphan, &new_orphan] {
+            fs::DirBuilder::new().mode(0o700).create(orphan).unwrap();
+            fs::write(orphan.join("record.key"), b"x").unwrap();
+        }
+        let old = SystemTime::now()
+            .checked_sub(Duration::from_secs(300))
+            .unwrap();
+        fs::File::open(&old_orphan)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(sweep_stale_sessions_at(&dir).unwrap(), 2);
+        assert!(live.is_dir(), "live session data must stay");
+        assert!(
+            live_vault.is_dir() && live_vault.join("record.key").is_file(),
+            "live session vault must stay"
+        );
+        assert!(!dead.exists(), "dead owner data must be swept");
+        assert!(!dead_vault.exists(), "dead owner vault must be swept");
+        assert!(!old_orphan.exists(), "old orphan vault must be swept");
+        assert!(new_orphan.is_dir(), "fresh orphan vault must stay");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keystore_vault_is_removed_by_app_reset_remove_and_drop() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("vault-lifecycle");
+        let previous = std::env::var_os("ACOS_ART_DATA");
+        std::env::set_var("ACOS_ART_DATA", &dir);
+        let root = sessions_root().unwrap();
+
+        let a = SessionData::create_at(root.join("session-a"), "a", true).unwrap();
+        let a_vault = plant_keystore_vault(a.path());
+        assert_eq!(a_vault, keystore_vault_root_for(a.path()));
+        assert_eq!(a_vault.parent(), a.path().parent());
+        assert!(!a_vault.starts_with(a.path()));
+        a.clear_contents().unwrap();
+        assert!(a.path().is_dir() && a.storage_path().is_dir());
+        assert!(
+            !a_vault.exists(),
+            "app/data reset (`clear_contents`) must clear the keystore vault"
+        );
+        let a_vault = plant_keystore_vault(a.path());
+        let a_path = a.path().to_path_buf();
+        a.remove().unwrap();
+        assert!(!a_path.exists());
+        assert!(!a_vault.exists(), "session remove must clear the keystore vault");
+
+        let b = SessionData::create_at(root.join("session-b"), "b", true).unwrap();
+        let b_vault = plant_keystore_vault(b.path());
+        let b_path = b.path().to_path_buf();
+        drop(b);
+        assert!(!b_path.exists());
+        assert!(!b_vault.exists(), "dropping SessionData must clear the keystore vault");
+
+        // A fresh create with clear_existing=false preserves an existing vault
+        // sibling; create_at(..., true) clears it before recreating the Session.
+        let c_path = root.join("session-c");
+        let c_vault = plant_keystore_vault(&c_path);
+        let c = SessionData::create_at(c_path.clone(), "c", false).unwrap();
+        assert!(
+            c_vault.is_dir() && c_vault.join("0000000000000001.key").is_file(),
+            "non-clearing create must preserve the vault"
+        );
+        let attached = SessionData::attach(c_path.clone(), "c2").unwrap();
+        assert!(
+            c_vault.is_dir(),
+            "attaching to an existing Session must preserve the vault"
+        );
+        drop(attached);
+        drop(c);
+        assert!(!c_vault.exists(), "dropping the Session clears the vault");
+
+        let d_path = root.join("session-d");
+        let d_vault = plant_keystore_vault(&d_path);
+        let d = SessionData::create_at(d_path.clone(), "d", true).unwrap();
+        assert!(
+            !d_vault.exists(),
+            "create_at(clear_existing=true) must clear a stale vault"
+        );
+        drop(d);
+
+        match previous {
+            Some(value) => std::env::set_var("ACOS_ART_DATA", value),
+            None => std::env::remove_var("ACOS_ART_DATA"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
