@@ -934,6 +934,8 @@ pub struct PackageInfo {
     pub signature_scheme: i32,
 }
 
+/// `PackageManager.GET_SIGNATURES`.
+pub const GET_SIGNATURES: i64 = 0x0000_0040;
 /// `PackageManager.GET_SIGNING_CERTIFICATES`.
 pub const GET_SIGNING_CERTIFICATES: i64 = 0x0800_0000;
 /// `PackageManager.SIGNATURE_MATCH`.
@@ -1782,6 +1784,82 @@ impl PmsState {
     /// `path`). PERF-REL3c: a launch reads its source APK once.
     pub fn from_opened(path: impl AsRef<Path>, apk: &acos_apk::Apk) -> Result<Self> {
         Self::from_opened_with_uid(path, apk, FIXTURE_UID)
+    }
+
+    /// The approved fake certificate DER to return for `record` under `flags`.
+    /// Returns `None` unless microG is active with both verified packages
+    /// installed at their verified uids and release signer, the caller is the
+    /// authenticated primary test UID, the target is one of the active pair,
+    /// and the caller requested signing flags. Stored records never change.
+    fn microg_reply_signature(
+        &self,
+        record: &InstalledPackage,
+        flags: i64,
+    ) -> Option<&'static [u8]> {
+        if flags & (GET_SIGNATURES | GET_SIGNING_CERTIFICATES) == 0 {
+            return None;
+        }
+        let primary_uid = u32::try_from(self.primary().app.uid)
+            .ok()
+            .filter(|uid| *uid != 0)?;
+        if acos_parcel::calling_uid() != primary_uid {
+            return None;
+        }
+        let active = self.microg_active.as_ref()?;
+        if self.microg_pending.is_some() || active.packages.len() != 2 {
+            return None;
+        }
+        let fake = crate::modules::gms::approved_microg_fake_signature_der()?;
+        let name = record.package.package_name.as_str();
+        if !crate::modules::gms::is_microg_package(name) {
+            return None;
+        }
+        for expected in [
+            crate::modules::gms::SYNTHETIC_PACKAGE,
+            crate::modules::gms::VENDING_PACKAGE,
+        ] {
+            let verified = active
+                .packages
+                .iter()
+                .find(|package| package.package == expected)?;
+            if !crate::modules::gms::is_microg_release_signer(&verified.signer_sha256) {
+                return None;
+            }
+            let installed = self
+                .packages
+                .iter()
+                .find(|package| package.package.package_name == expected)?;
+            if installed.app.uid != verified.uid {
+                return None;
+            }
+            let [certificate] = installed.package.signatures.as_slice() else {
+                return None;
+            };
+            let digest: [u8; 32] = Sha256::digest(certificate).into();
+            if digest != verified.signer_sha256 {
+                return None;
+            }
+        }
+        let verified = active
+            .packages
+            .iter()
+            .find(|package| package.package == name)?;
+        let installed = self
+            .packages
+            .iter()
+            .find(|package| package.package.package_name == name)?;
+        if installed.app.uid != verified.uid {
+            return None;
+        }
+        Some(fake)
+    }
+
+    fn package_info_for_reply(&self, record: &InstalledPackage, flags: i64) -> Parcelable {
+        let mut package = record.package.clone();
+        if let Some(fake) = self.microg_reply_signature(record, flags) {
+            package.signatures = vec![fake.to_vec()];
+        }
+        package.to_parcelable_with_flags(flags)
     }
 
     /// Inspect the verified microG pair for this session. Installed packages
@@ -3053,7 +3131,7 @@ impl ServiceObject for PmsService {
                 let info = match Self::lookup(&state, package) {
                     Ok(record) => {
                         Self::cache(record);
-                        let value = record.package.to_parcelable_with_flags(flags);
+                        let value = state.package_info_for_reply(record, flags);
                         dump_reply(
                             &format!("pms.getPackageInfo.{}", record.package.package_name),
                             &value,
@@ -3500,7 +3578,7 @@ impl ServiceObject for PmsService {
                 let items: Vec<Value> = state
                     .packages
                     .iter()
-                    .map(|r| Value::Parcelable(r.package.to_parcelable_with_flags(flags)))
+                    .map(|r| Value::Parcelable(state.package_info_for_reply(r, flags)))
                     .collect();
                 vec![Value::TypedObject(parcelable::parceled_list_of(items))]
             }

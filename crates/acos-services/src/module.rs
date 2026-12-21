@@ -2135,7 +2135,9 @@ impl RegistryState {
     /// about. `state` is the honest one: `attached` only for a module whose
     /// profile really is attached (`off` detaches), `off` otherwise. `fidelity`
     /// is `real` only for `real`; `stub`/`scripted` passes are labelled so a
-    /// verdict that relied on one says so.
+    /// verdict that relied on one says so. A report whose details name a
+    /// distinct fidelity (for example `gms:microg+spoofed-signature`) carries
+    /// it as `fidelity_label` on every verdict row.
     #[must_use]
     pub fn verdict_modules(&self) -> Vec<Value> {
         self.entries
@@ -2144,16 +2146,27 @@ impl RegistryState {
                 let manifest = entry.module.manifest();
                 let report = entry.module.report();
                 let profile = report.profile;
-                json!({
+                let profile_str = profile.unwrap_or(Profile::Off).as_str();
+                let mut row = json!({
                     "id": manifest.id,
-                    "profile": profile.unwrap_or(Profile::Off).as_str(),
+                    "profile": profile_str,
                     "attach": manifest.attach.as_str(),
                     "state": if report.attached { "attached" } else { "off" },
-                    "fidelity": profile.map(Profile::as_str).unwrap_or(Profile::Off.as_str()),
+                    "fidelity": profile_str,
                     "auto": entry.auto,
                     "reason": report.reason,
                     "details": report.details,
-                })
+                });
+                if let Some(label) = report
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("fidelity"))
+                    .and_then(Value::as_str)
+                    .filter(|label| *label != profile_str)
+                {
+                    row["fidelity_label"] = json!(label);
+                }
+                row
             })
             .collect()
     }

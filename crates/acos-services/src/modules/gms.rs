@@ -12,7 +12,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use acos_apk::axml::TypedValue;
 use acos_apk::Apk;
@@ -780,7 +780,7 @@ fn fake_signature_metadata(apk: &Apk) -> std::result::Result<Vec<u8>, String> {
     };
     let decoded = hex_decode(&resolved)
         .ok_or_else(|| "fake-signature meta-data is not valid hex".to_string())?;
-    if decoded != MICROG_FAKE_SIGNATURE_DER {
+    if approved_microg_fake_signature_der() != Some(decoded.as_slice()) {
         return Err(format!(
             "fake-signature meta-data DER ({} bytes, sha256 {}) does not match approved Google DER",
             decoded.len(),
@@ -853,6 +853,22 @@ fn inspect_microg_apk(path: &Path, expected_package: &str) -> std::result::Resul
 #[must_use]
 pub fn is_microg_package(package: &str) -> bool {
     package == SYNTHETIC_PACKAGE || package == VENDING_PACKAGE
+}
+
+#[must_use]
+pub fn is_microg_release_signer(signer_sha256: &[u8; 32]) -> bool {
+    hex_encode(signer_sha256) == MICROG_RELEASE_SIGNER_SHA256
+}
+
+/// The approved mock Google certificate DER, returned only if its pinned
+/// SHA-256 matches the published constant.
+#[must_use]
+pub fn approved_microg_fake_signature_der() -> Option<&'static [u8]> {
+    static APPROVED: OnceLock<bool> = OnceLock::new();
+    let approved = *APPROVED.get_or_init(|| {
+        hex_encode(&Sha256::digest(MICROG_FAKE_SIGNATURE_DER)) == MICROG_SIGNATURE_SHA256
+    });
+    approved.then_some(MICROG_FAKE_SIGNATURE_DER)
 }
 
 #[must_use]
@@ -1581,6 +1597,7 @@ pub struct GmsModule {
     pushes: u64,
     pending_acks: u64,
     rejected_acks: u64,
+    pms: Option<Arc<Mutex<PmsState>>>,
 }
 
 impl GmsModule {
@@ -1595,6 +1612,7 @@ impl GmsModule {
             pushes: 0,
             pending_acks: 0,
             rejected_acks: 0,
+            pms: None,
         }
     }
 
@@ -1619,6 +1637,51 @@ impl GmsModule {
         self.pushes = 0;
         self.pending_acks = 0;
         self.rejected_acks = 0;
+        self.pms = None;
+    }
+
+    fn microg_status_json(&self, pushes: u64, pending_acks: u64, rejected_acks: u64) -> Value {
+        let mut packages = Vec::new();
+        let mut services = Vec::new();
+        if let Some(pms) = self.pms.as_ref() {
+            let guard = pms.lock().unwrap_or_else(PoisonError::into_inner);
+            for name in [SYNTHETIC_PACKAGE, VENDING_PACKAGE] {
+                let Some(record) = guard.lookup(Some(name)) else {
+                    continue;
+                };
+                packages.push(json!({
+                    "package": name,
+                    "version_code": record.package.version_code,
+                    "version_name": record.package.version_name,
+                }));
+                for service in &record.services {
+                    services.push(service.name.clone());
+                }
+            }
+        }
+        json!({
+            "module": MODULE_ID,
+            "profile": Profile::Microg.as_str(),
+            "label": MICROG_FIDELITY_LABEL,
+            "fidelity": MICROG_FIDELITY_LABEL,
+            "spoofed_signature": true,
+            "packages": packages,
+            "services": services,
+            "fcm": {
+                "token_set": false,
+            },
+            "pushes": pushes,
+            "pending_acks": pending_acks,
+            "rejected_acks": rejected_acks,
+            "microg": {
+                "packages": [SYNTHETIC_PACKAGE, VENDING_PACKAGE],
+                "location_permissions": MICROG_LOCATION_PERMISSIONS,
+                "signature_emulation": [SYNTHETIC_PACKAGE, VENDING_PACKAGE],
+                "signature_sha1": MICROG_SIGNATURE_SHA1,
+                "signature_sha256": MICROG_SIGNATURE_SHA256,
+                "offline": true,
+            },
+        })
     }
 
     fn status_json(&self) -> Value {
@@ -1642,6 +1705,9 @@ impl GmsModule {
                     self.rejected_acks,
                 ),
             };
+        if profile == Profile::Microg {
+            return self.microg_status_json(pushes, pending_acks, rejected_acks);
+        }
         json!({
             "module": MODULE_ID,
             "profile": profile.as_str(),
@@ -1809,6 +1875,7 @@ impl Module for GmsModule {
             self.pushes = 0;
             self.pending_acks = 0;
             self.rejected_acks = 0;
+            self.pms = Some(pms);
             return Ok(());
         }
         let manifest = synthetic_manifest();
@@ -1851,6 +1918,7 @@ impl Module for GmsModule {
         self.pushes = 0;
         self.pending_acks = 0;
         self.rejected_acks = 0;
+        self.pms = None;
         Ok(())
     }
 
@@ -1921,13 +1989,12 @@ impl Module for GmsModule {
     fn report(&self) -> ModuleReport {
         if self.profile == Profile::Microg {
             let mut report = ModuleReport::of(manifest_ref(), Profile::Microg);
-            report.reason = Some(
-                "stock microG Services and Companion APK identities are verified against the \
-                 pinned release signer and fake-signature metadata; activation and location \
-                 grants stay fail-closed until both exact APK bytes are installed; no signature \
-                 emulation or FCM connection is enabled in this slice"
-                    .to_string(),
-            );
+            report.reason = Some(format!(
+                "stock microG Services and Companion packages with {MICROG_FIDELITY_LABEL} \
+                 (signature replies limited to the authenticated primary test UID for \
+                 {SYNTHETIC_PACKAGE} and {VENDING_PACKAGE} under signing flags; offline; no FCM \
+                 connection)"
+            ));
             report.details = Some(self.status_json());
             return report;
         }
