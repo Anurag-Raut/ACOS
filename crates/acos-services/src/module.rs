@@ -1581,8 +1581,12 @@ struct RegistryState {
     explicit: HashSet<&'static str>,
     /// Modules whose one-shot first-use attach was already attempted.
     first_use_attempted: HashSet<&'static str>,
-    /// Binder handle the media first-use hook is installed on.
-    first_use_hook: Option<acos_parcel::BinderId>,
+    /// Binder handle each module's one-shot first-use hook is installed on.
+    first_use_hooks: HashMap<&'static str, acos_parcel::BinderId>,
+    /// Lightweight `acos.keystore` node installed for omitted-default first use.
+    keystore_first_use_node: Option<acos_parcel::BinderId>,
+    /// Launcher-injected Session-private vault path for `security.keystore`.
+    keystore_vault: Option<std::path::PathBuf>,
     /// Weak self-reference so the host hook can lock this state without a cycle.
     self_weak: Weak<Mutex<RegistryState>>,
 }
@@ -1597,7 +1601,9 @@ impl RegistryState {
             off_nodes_installed: Vec::new(),
             explicit: HashSet::new(),
             first_use_attempted: HashSet::new(),
-            first_use_hook: None,
+            first_use_hooks: HashMap::new(),
+            keystore_first_use_node: None,
+            keystore_vault: None,
             self_weak,
         }
     }
@@ -1691,6 +1697,13 @@ impl RegistryState {
             .collect()
     }
 
+    /// Set the Session-private host vault path used when the omitted
+    /// `security.keystore` module attaches on first use. No directory or file
+    /// is created here.
+    pub fn set_keystore_vault(&mut self, path: Option<std::path::PathBuf>) {
+        self.keystore_vault = path;
+    }
+
     /// The microG/network mutual exclusion checked at launch and re-checked
     /// before every attach (including live hot attachment), so an attached
     /// network backend can never authorize microG activation and vice versa.
@@ -1763,7 +1776,7 @@ impl RegistryState {
             }
         }
         self.explicit.insert(id_static);
-        self.clear_first_use_hook(host);
+        self.clear_all_first_use_hooks(host);
         let manifest = self.entries[index].module.manifest();
         if !manifest.supports(profile) {
             let result = Err(ServiceError::ModuleRejected {
@@ -1778,7 +1791,7 @@ impl RegistryState {
                         .join(", ")
                 ),
             });
-            self.sync_media_first_use_hook(host);
+            self.sync_first_use_hooks(host);
             return result;
         }
         for required in manifest.requires {
@@ -1796,12 +1809,12 @@ impl RegistryState {
                         attach_call(required, Profile::Real)
                     ),
                 });
-                self.sync_media_first_use_hook(host);
+                self.sync_first_use_hooks(host);
                 return result;
             }
         }
         let result = self.attach_inner(host, index, profile, config, None);
-        self.sync_media_first_use_hook(host);
+        self.sync_first_use_hooks(host);
         result
     }
 
@@ -1901,9 +1914,9 @@ impl RegistryState {
         {
             self.explicit.insert(entry.module.manifest().id);
         }
-        self.clear_first_use_hook(host);
+        self.clear_all_first_use_hooks(host);
         let result = self.detach_inner(host, id);
-        self.sync_media_first_use_hook(host);
+        self.sync_first_use_hooks(host);
         result
     }
 
@@ -2078,7 +2091,7 @@ impl RegistryState {
                 entry.auto = spec.auto.clone();
             }
         }
-        self.sync_media_first_use_hook(host);
+        self.sync_first_use_hooks(host);
         Ok(self.attached())
     }
 
@@ -2297,7 +2310,7 @@ impl RegistryState {
             installed.push(tombstone.name);
         }
         self.install_off_nodes(host);
-        self.sync_media_first_use_hook(host);
+        self.sync_first_use_hooks(host);
         installed
     }
 
@@ -2326,11 +2339,24 @@ impl RegistryState {
         installed
     }
 
-    /// Remove the registered first-use hook from the host, if any.
-    fn clear_first_use_hook(&mut self, host: &mut ServiceHost) {
-        if let Some(binder) = self.first_use_hook.take() {
+    /// Remove the registered first-use hook for `id` from the host, if any.
+    fn clear_first_use_hook(&mut self, host: &mut ServiceHost, id: &'static str) {
+        if let Some(binder) = self.first_use_hooks.remove(id) {
             host.clear_first_use_hook(binder);
         }
+    }
+
+    /// Remove every first-use hook this registry installed.
+    fn clear_all_first_use_hooks(&mut self, host: &mut ServiceHost) {
+        for (_, binder) in self.first_use_hooks.drain() {
+            host.clear_first_use_hook(binder);
+        }
+    }
+
+    /// Reconcile both module first-use hooks and the keystore lightweight node.
+    fn sync_first_use_hooks(&mut self, host: &mut ServiceHost) {
+        self.sync_media_first_use_hook(host);
+        self.sync_keystore_first_use_hook(host);
     }
 
     /// Keep the media.session first-use hook installed exactly when the module
@@ -2338,27 +2364,29 @@ impl RegistryState {
     /// not attempted, and the manager name still resolves to the tombstone.
     fn sync_media_first_use_hook(&mut self, host: &mut ServiceHost) {
         use crate::modules::media_session::{MANAGER_DESCRIPTOR, MANAGER_NAME, MODULE_ID};
-        let desired = self
+        let eligible = self
             .entries
             .iter()
             .find(|entry| entry.module.manifest().id == MODULE_ID)
-            .and_then(|entry| {
+            .is_some_and(|entry| {
                 let manifest = entry.module.manifest();
-                if entry.profile.is_attached()
-                    || !manifest.supports(Profile::Scripted)
-                    || self.explicit.contains(MODULE_ID)
-                    || self.first_use_attempted.contains(MODULE_ID)
-                    || !self.tombstoned.contains(&MANAGER_NAME)
-                {
-                    return None;
-                }
-                let binder = host.check_service(MANAGER_NAME).ok().flatten()?;
-                (host.descriptor_of(binder) == Some(MANAGER_DESCRIPTOR)).then_some(binder)
+                !entry.profile.is_attached()
+                    && manifest.supports(Profile::Scripted)
+                    && !self.explicit.contains(MODULE_ID)
+                    && !self.first_use_attempted.contains(MODULE_ID)
+                    && self.tombstoned.contains(&MANAGER_NAME)
             });
-        if self.first_use_hook == desired {
+        let desired = if eligible {
+            host.check_service(MANAGER_NAME).ok().flatten().filter(|binder| {
+                host.descriptor_of(*binder) == Some(MANAGER_DESCRIPTOR)
+            })
+        } else {
+            None
+        };
+        if self.first_use_hooks.get(MODULE_ID).copied() == desired {
             return;
         }
-        self.clear_first_use_hook(host);
+        self.clear_first_use_hook(host, MODULE_ID);
         let Some(binder) = desired else {
             return;
         };
@@ -2370,7 +2398,84 @@ impl RegistryState {
             let mut state = lock_state(&state);
             state.handle_media_first_use(host, code, data)
         });
-        self.first_use_hook = Some(binder);
+        self.first_use_hooks.insert(MODULE_ID, binder);
+    }
+
+    /// Keep the `security.keystore` lightweight node and one-shot hook
+    /// installed exactly when the module is omitted-default: off, not
+    /// explicitly configured, not attempted, the vault path is known, and
+    /// `acos.keystore` still resolves to the lightweight descriptor.
+    fn sync_keystore_first_use_hook(&mut self, host: &mut ServiceHost) {
+        use crate::modules::keystore::{
+            KeystoreFirstUseNode, MODULE_ID, SERVICE_DESCRIPTOR, SERVICE_NAME,
+        };
+        let (present, attached) = self
+            .entries
+            .iter()
+            .find(|entry| entry.module.manifest().id == MODULE_ID)
+            .map_or((false, false), |entry| {
+                (true, entry.profile.is_attached())
+            });
+        if !present || attached {
+            self.clear_first_use_hook(host, MODULE_ID);
+            return;
+        }
+        let explicit = self.explicit.contains(MODULE_ID);
+        let attempted = self.first_use_attempted.contains(MODULE_ID);
+        let desired = !explicit
+            && !attempted
+            && self.keystore_vault.is_some()
+            && self
+                .entries
+                .iter()
+                .find(|entry| entry.module.manifest().id == MODULE_ID)
+                .is_some_and(|entry| entry.module.manifest().supports(Profile::Real));
+        if desired {
+            let existing = host
+                .check_service(SERVICE_NAME)
+                .ok()
+                .flatten()
+                .filter(|binder| host.descriptor_of(*binder) == Some(SERVICE_DESCRIPTOR))
+                .or_else(|| {
+                    self.keystore_first_use_node.filter(|binder| {
+                        host.descriptor_of(*binder) == Some(SERVICE_DESCRIPTOR)
+                    })
+                });
+            let binder = existing.unwrap_or_else(|| {
+                let binder = host.register_dynamic_named(
+                    SERVICE_NAME,
+                    SERVICE_DESCRIPTOR,
+                    Box::new(KeystoreFirstUseNode),
+                );
+                self.keystore_first_use_node = Some(binder);
+                binder
+            });
+            if self.first_use_hooks.get(MODULE_ID).copied() == Some(binder) {
+                return;
+            }
+            self.clear_first_use_hook(host, MODULE_ID);
+            let state = self.self_weak.clone();
+            host.set_first_use_hook(binder, move |host, code, data| {
+                let Some(state) = state.upgrade() else {
+                    return FirstUseHookOutcome::Keep;
+                };
+                let mut state = lock_state(&state);
+                state.handle_keystore_first_use(host, code, data)
+            });
+            self.first_use_hooks.insert(MODULE_ID, binder);
+            return;
+        }
+        // Explicit off (or explicit detach) removes the lightweight node so the
+        // guest sees no host `acos.keystore` node at all. A failed first-use
+        // attempt keeps it, without a hook, so the refusal stays honest.
+        self.clear_first_use_hook(host, MODULE_ID);
+        if explicit && !attempted {
+            if let Some(binder) = self.keystore_first_use_node.take() {
+                if host.descriptor_of(binder) == Some(SERVICE_DESCRIPTOR) {
+                    let _ = host.remove_service(SERVICE_NAME);
+                }
+            }
+        }
     }
 
     /// One-shot first-use path for media.session. The request has already been
@@ -2402,7 +2507,7 @@ impl RegistryState {
             return FirstUseHookOutcome::Keep;
         }
         self.first_use_attempted.insert(MODULE_ID);
-        self.clear_first_use_hook(host);
+        self.clear_first_use_hook(host, MODULE_ID);
         let reason = crate::modules::auto_attach::MEDIA_FIRST_USE_AUTO.to_string();
         // Record the attempt reason before attaching so a refusal is still
         // reported as the first-use attempt; the profile stays/returns to off.
@@ -2414,6 +2519,86 @@ impl RegistryState {
             &ModuleConfig::default(),
             Some(reason),
         ) {
+            Ok(()) => FirstUseHookOutcome::Handled,
+            Err(error) => FirstUseHookOutcome::Failed(error),
+        }
+    }
+
+    /// One-shot first-use path for `security.keystore`. The hook has already
+    /// validated the exact authenticated `acos.keystore` request; mark the
+    /// attempt, attach `real` atomically with the Session-private vault path,
+    /// and forward the original transaction to the newly installed owner.
+    fn handle_keystore_first_use(
+        &mut self,
+        host: &mut ServiceHost,
+        code: u32,
+        data: &acos_parcel::Parcel,
+    ) -> FirstUseHookOutcome {
+        use crate::modules::keystore::{
+            is_first_use_op, parse_first_use_claim, MODULE_ID, VAULT_DIR_KEY,
+        };
+        if !is_first_use_op(code) {
+            return FirstUseHookOutcome::Keep;
+        }
+        let Some(claimed) = parse_first_use_claim(data) else {
+            return FirstUseHookOutcome::Keep;
+        };
+        let pid = acos_parcel::calling_pid();
+        let uid = acos_parcel::calling_uid();
+        if pid <= 0 {
+            return FirstUseHookOutcome::Keep;
+        }
+        let Ok(uid_i32) = i32::try_from(uid) else {
+            return FirstUseHookOutcome::Keep;
+        };
+        let Some(pms) = host.pms_state() else {
+            return FirstUseHookOutcome::Keep;
+        };
+        let packages = pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .packages_for_uid(uid_i32);
+        if !packages.iter().any(|package| package == &claimed) {
+            return FirstUseHookOutcome::Keep;
+        }
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.module.manifest().id == MODULE_ID)
+        else {
+            return FirstUseHookOutcome::Keep;
+        };
+        let manifest = self.entries[index].module.manifest();
+        if self.entries[index].profile.is_attached()
+            || !manifest.supports(Profile::Real)
+            || self.explicit.contains(MODULE_ID)
+            || self.first_use_attempted.contains(MODULE_ID)
+        {
+            return FirstUseHookOutcome::Keep;
+        }
+        let Some(vault) = self.keystore_vault.clone() else {
+            return FirstUseHookOutcome::Keep;
+        };
+        self.first_use_attempted.insert(MODULE_ID);
+        self.clear_first_use_hook(host, MODULE_ID);
+        let reason = crate::modules::auto_attach::KEYSTORE_FIRST_USE_AUTO.to_string();
+        // Record the attempt reason before attaching so a failure verdict still
+        // carries the exact first-use label; the profile stays/returns to off.
+        self.entries[index].auto = Some(reason.clone());
+        let Some(vault_str) = vault.to_str() else {
+            return FirstUseHookOutcome::Failed(ServiceError::ModuleRejected {
+                module: MODULE_ID,
+                detail: "keystore vault path is not valid UTF-8".to_string(),
+            });
+        };
+        let config = match ModuleConfig::from_json(
+            MODULE_ID,
+            &json!({ VAULT_DIR_KEY: vault_str }),
+        ) {
+            Ok(config) => config,
+            Err(error) => return FirstUseHookOutcome::Failed(error),
+        };
+        match self.attach_inner(host, index, Profile::Real, &config, Some(reason)) {
             Ok(()) => FirstUseHookOutcome::Handled,
             Err(error) => FirstUseHookOutcome::Failed(error),
         }
@@ -2504,6 +2689,7 @@ impl RegistryState {
                 "webview": "auto-attached at launch as real when the APK manifest declares feature android.software.webview or its DEX references android.webkit.WebView/WebViewClient/WebChromeClient/WebSettings and no services spec names webview; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto (an explicit real spec still refuses with SYSTEM_APK_MISSING)",
                 "accessibility": "auto-attached at launch as real with config introspection:true when the APK bundles lib/x86_64/libflutter.so (Flutter semantics) and no services spec names accessibility; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto",
                 "media.session": "auto-attached as scripted on the first valid ISessionManager.createSession transaction when the module is off and no explicit services spec or manual attach/detach names it; malformed or unrelated calls leave it off; the one-shot attach reports auto: first media.session transaction on success and never claims playback",
+                "security.keystore": "omitted default keeps the module off with a lightweight acos.keystore first-use hook and zero vault/files/crypto/owner work; the first authenticated acos.keystore transaction atomically attaches real with auto: first security.keystore transaction and reports SECURITY_LEVEL_SOFTWARE (never a Host vault path); malformed/unauthenticated calls leave it off; explicit real or inherited enabling attaches real eagerly; explicit off or inherited disabling installs no host node and keeps the honest AndroidKeyStore not found diagnostic",
             },
         })
     }
@@ -2553,7 +2739,15 @@ impl RegistryState {
              transaction, a default detached `media.session` module attaches \
              once as `scripted` with `auto: first media.session transaction`; an \
              explicit `services` spec (including `off`), manual attach or detach \
-             always wins, and malformed or unrelated calls leave it off.\n\n",
+             always wins, and malformed or unrelated calls leave it off. An omitted \
+             `security.keystore` module stays `off` with a lightweight `acos.keystore` \
+             first-use hook and zero vault, file, crypto or owner work; the first \
+             authenticated `acos.keystore` transaction attaches it `real` once with \
+             `auto: first security.keystore transaction` and reports \
+             `SECURITY_LEVEL_SOFTWARE` (never a Host vault path). An explicit \
+             `services` spec (`real` or `off`) or inherited `ACOS_ART_KEYSTORE` \
+             always wins; explicit `off` installs no host node and keeps the honest \
+             `AndroidKeyStore not found` diagnostic.\n\n",
         );
         out.push_str("## Modules\n\n");
         out.push_str(
@@ -2699,7 +2893,14 @@ impl RegistryState {
              `SYSTEM_APK_MISSING`). The first valid `ISessionManager.createSession` \
              transaction auto-attaches a default detached `media.session` once as \
              `scripted` with `auto: first media.session transaction`; an explicit \
-             spec (including `off`), manual attach or detach always wins.\n\n",
+             spec (including `off`), manual attach or detach always wins. An omitted \
+             `security.keystore` module stays `off` with a lightweight first-use \
+             hook and zero vault, file, crypto or owner work; the first authenticated \
+             `acos.keystore` transaction attaches it `real` once with \
+             `auto: first security.keystore transaction` and reports \
+             `SECURITY_LEVEL_SOFTWARE` (never a Host vault path); explicit `off` \
+             installs no host node and keeps the honest `AndroidKeyStore not found` \
+             diagnostic.\n\n",
         );
         out.push_str("| module | profiles | attach | RAM | what it provides |\n");
         out.push_str("|---|---|---|---|---|\n");
@@ -2973,6 +3174,13 @@ impl ModuleRegistry {
         lock_state(&self.state).install_off_nodes(host)
     }
 
+    /// Set the Session-private vault path used by the omitted-default
+    /// `security.keystore` first-use hook. No vault directory or file is
+    /// created until a real first transaction.
+    pub fn set_keystore_vault(&mut self, path: Option<std::path::PathBuf>) {
+        lock_state(&self.state).set_keystore_vault(path);
+    }
+
     /// The tombstone names currently registered.
     #[must_use]
     pub fn tombstoned(&self) -> Vec<&'static str> {
@@ -3129,6 +3337,15 @@ impl SessionModules {
         self.registry.attach_session(&mut self.host, specs)?;
         self.registry.install_tombstones(&mut self.host);
         Ok(())
+    }
+
+    /// Set the Session-private vault path for the omitted-default
+    /// `security.keystore` first-use hook and reconcile the lightweight node.
+    pub fn set_keystore_vault(&mut self, path: Option<std::path::PathBuf>) {
+        self.registry.set_keystore_vault(path);
+        let state = &self.registry.state;
+        let mut state = lock_state(state);
+        state.sync_first_use_hooks(&mut self.host);
     }
 
     /// Attach a `hot` module to the live session.

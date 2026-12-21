@@ -1937,6 +1937,13 @@ impl<'a> Sandbox<'a> {
                         .find(|(key, _)| key == "ACOSLAUNCH_INTENT_BYTES")
                         .map(|(_, value)| value.as_str());
                     write_zygote_session_intent(&session_dir, intent)?;
+                    let keystore = self
+                        .env
+                        .iter()
+                        .rev()
+                        .find(|(key, _)| key == acos_services::modules::keystore::KEYSTORE_ENV)
+                        .map(|(_, value)| value.as_str());
+                    write_zygote_session_keystore(&session_dir, keystore)?;
                 }
             } else if zygote_session_launcher {
                 return Err(Error::Layout(format!(
@@ -2281,6 +2288,47 @@ impl<'a> Sandbox<'a> {
         commit_package_storage(&mut package_storage, package_name.as_deref());
         Ok(b)
     }
+}
+
+/// Publish a zygote session launcher's `security.keystore` guest mode to the
+/// session contract for the forked child. Values are exactly `on`, `off`, or
+/// `auto` (omitted default / first-use provider hook), mode 0600, written
+/// atomically. The variable is the last `ACOS_ART_KEYSTORE` entry in the
+/// launcher's environment, so explicit specs/inherited values win as resolved
+/// by `resolve_keystore_env`.
+fn write_zygote_session_keystore(session_dir: &Path, raw: Option<&str>) -> Result<()> {
+    let mode = match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => "auto",
+        Some(value)
+            if value.eq_ignore_ascii_case("on")
+                || value == "1"
+                || value.eq_ignore_ascii_case("software") =>
+        {
+            "on"
+        }
+        Some(value) if value.eq_ignore_ascii_case("auto") => "auto",
+        Some(_) => "off",
+    };
+    let path = session_dir.join("keystore.env");
+    let tmp = session_dir.join("keystore.env.tmp");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|error| Error::Layout(format!("cannot write {}: {error}", tmp.display())))?;
+    use std::io::Write as _;
+    file.write_all(mode.as_bytes()).map_err(|error| {
+        Error::Layout(format!("cannot write {}: {error}", tmp.display()))
+    })?;
+    file.sync_all().map_err(|error| {
+        Error::Layout(format!("cannot sync {}: {error}", tmp.display()))
+    })?;
+    fs::rename(&tmp, &path).map_err(|error| {
+        Error::Layout(format!("cannot publish {}: {error}", path.display()))
+    })?;
+    Ok(())
 }
 
 /// X1Z: publish a zygote session launcher's built launch-Intent bytes to the
@@ -4055,6 +4103,54 @@ mod tests {
         match previous_intent {
             Some(value) => std::env::set_var("ACOSLAUNCH_INTENT_BYTES", value),
             None => std::env::remove_var("ACOSLAUNCH_INTENT_BYTES"),
+        }
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn zygote_session_launcher_publishes_keystore_mode_on_off_auto() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("zygote-launcher-keystore");
+        let app_data = data.join("app-data");
+        let package = format!("com.acos.zygote.keystore{}", std::process::id());
+        let session_dir = data.join("session");
+        fs::create_dir_all(&session_dir).unwrap();
+        let previous_session = std::env::var_os("ACOS_ZYGOTE_SESSION");
+        let previous_app = std::env::var_os("ACOS_ZYGOTE_APP");
+        std::env::set_var("ACOS_ZYGOTE_SESSION", &session_dir);
+        std::env::remove_var("ACOS_ZYGOTE_APP");
+        let path = session_dir.join("keystore.env");
+        for (env_value, expected) in [
+            (Some("on"), "on"),
+            (Some("off"), "off"),
+            (Some("auto"), "auto"),
+            (None, "auto"),
+        ] {
+            let run = root.new_run_dir("zygote-launcher-keystore").unwrap();
+            let mut sb = root.sandbox();
+            sb.run_root(run.path());
+            sb.app_data(&app_data);
+            sb.env("ACOS_PROCESS_NAME", &package);
+            if let Some(value) = env_value {
+                sb.env(acos_services::modules::keystore::KEYSTORE_ENV, value);
+            }
+            sb.command("/system/bin/sleep", &["1800".into()])
+                .expect("command publishes keystore.env");
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        acos_services::extras::unregister_storage_view(&package);
+        match previous_session {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_SESSION", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_SESSION"),
+        }
+        match previous_app {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_APP", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_APP"),
         }
         let _ = fs::remove_dir_all(&data);
     }

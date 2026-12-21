@@ -553,6 +553,8 @@ impl PersistentZygote {
             "session.json.tmp",
             "intent.hex",
             "intent.hex.tmp",
+            "keystore.env",
+            "keystore.env.tmp",
             "guest.fifo",
             "probe.fifo",
             "spawned",

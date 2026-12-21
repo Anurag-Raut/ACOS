@@ -979,11 +979,14 @@ fn keystore_env_enables_software(raw: &str) -> bool {
 /// Reconcile an inherited `ACOS_ART_KEYSTORE` environment variable into the
 /// effective module spec list before attachment and report collection.
 ///
-/// When `specs` omits `security.keystore` and `inherited` enables the guest
-/// provider (`on`, `1`, `software`), appends `security.keystore` with
-/// `Profile::Real` so the module registry, launch reply, and `status` control
-/// agree with guest availability. Explicit specs (including `profile: off`) are
-/// preserved untouched.
+/// When `specs` omits `security.keystore`, an inherited enabling value
+/// (`on`, `1`, `software`) appends `Profile::Real` so the module registry,
+/// launch reply, and `status` control agree with guest availability. Any other
+/// non-empty inherited value (for example `off`, `0`, `false` or an unknown
+/// value) appends `Profile::Off`, so the host installs no `acos.keystore`
+/// lightweight first-use node and the guest keeps the honest diagnostic-off
+/// path. A blank or absent variable leaves the omitted default: the
+/// lightweight first-use hook. Explicit specs always win untouched.
 fn reconcile_inherited_keystore_module(
     specs: &mut Vec<acos_services::module::ModuleSpec>,
     inherited: Option<&str>,
@@ -992,18 +995,27 @@ fn reconcile_inherited_keystore_module(
     if acos_services::modules::keystore::requested_profile(specs).is_some() {
         return;
     }
-    if inherited.is_some_and(keystore_env_enables_software) {
-        specs.push(ModuleSpec {
-            id: acos_services::modules::keystore::MODULE_ID.to_string(),
-            profile: Profile::Real,
-            config: ModuleConfig::default(),
-            auto: None,
-        });
-    }
+    let Some(value) = inherited.map(str::trim).filter(|value| !value.is_empty()) else {
+        return;
+    };
+    let profile = if keystore_env_enables_software(value) {
+        Profile::Real
+    } else {
+        Profile::Off
+    };
+    specs.push(ModuleSpec {
+        id: acos_services::modules::keystore::MODULE_ID.to_string(),
+        profile,
+        config: ModuleConfig::default(),
+        auto: None,
+    });
 }
 
 /// Resolve the guest `ACOS_ART_KEYSTORE` env value from the session's module
-/// specs, preserving explicit `off` override over any inherited host variable.
+/// specs: `real` -> `on` (eager provider), explicit `off` -> `off` (diagnostic
+/// off provider, overriding any inherited variable), omitted default ->
+/// `None` (the guest's lightweight first-use provider hook, unless an inherited
+/// legacy value is forwarded).
 fn resolve_keystore_env(
     specs: &[acos_services::module::ModuleSpec],
     inherited: Option<&str>,
@@ -1011,7 +1023,7 @@ fn resolve_keystore_env(
     use acos_services::module::Profile;
     match acos_services::modules::keystore::requested_profile(specs) {
         Some(Profile::Real) => Some("on".to_string()),
-        Some(_) => None,
+        Some(_) => Some("off".to_string()),
         None => inherited
             .map(str::trim)
             .filter(|v| !v.is_empty())
@@ -1979,12 +1991,16 @@ pub(crate) fn launch_session(
     let source_apk = acos_services::apk_facts::open_shared(&opts.apk)
         .map_err(|e| Error::Layout(format!("app APK: open {}: {e}", opts.apk.display())))?;
     acos_services::modules::auto_attach::auto_attach_specs(&source_apk, &mut module_specs);
-    // K2A: `security.keystore:real` gets a Session-private host vault outside
-    // every guest bind mount. A Session-managed app-data path owns its vault
-    // through `SessionData`; a plain run keeps the vault as a sibling of the
-    // run tree (never inside crash retention) and removes it on every launch
-    // return. The launcher always overwrites any requested path.
-    let keystore_vault = if acos_services::modules::keystore::keystore_requested(&module_specs) {
+    // K2A/K4: `security.keystore:real` (and the omitted default's first-use
+    // hook) gets a Session-private host vault outside every guest bind mount.
+    // A Session-managed app-data path owns its vault through `SessionData`; a
+    // plain run keeps the vault as a sibling of the run tree (never inside
+    // crash retention) and removes it on every launch return. The path is
+    // computed without creating anything: omitted default creates zero vault
+    // work until the first real transaction. Explicit `off` gets no path and
+    // no host `acos.keystore` node. The launcher always overwrites any
+    // requested path in explicit specs.
+    let keystore_vault = if !acos_services::modules::keystore::explicit_off(&module_specs) {
         let base = app_data_from_env
             .as_deref()
             .unwrap_or_else(|| run.path());
@@ -2461,6 +2477,7 @@ pub(crate) fn launch_session(
         }
         None => acos_services::module::SessionModules::new(),
     };
+    session_modules.set_keystore_vault(keystore_vault.clone());
     session_modules
         .attach(&module_specs)
         .map_err(|error| Error::Layout(format!("services: {error}")))?;
@@ -3573,11 +3590,13 @@ pub(crate) fn launch_session(
     // scale beyond the app-side animator scale.
     sb.env("ACOS_ANIMATIONS", opts.animations.as_str());
     sb.env("ACOSLAUNCH_THEME", theme);
-    // K5 / ADR-0029 `security.keystore`: `real` enables the software
-    // AndroidKeyStore JCA provider (`ACOS_ART_KEYSTORE=on`); explicit `off`
-    // suppresses any inherited host env; omitting the module preserves legacy
-    // `ACOS_ART_KEYSTORE` env compatibility and defaults to `off` (honest
-    // `AndroidKeyStore not found` + diagnostic log breadcrumb).
+    // K5 / K4 / ADR-0029 `security.keystore`: `real` enables the software
+    // AndroidKeyStore JCA provider eagerly (`ACOS_ART_KEYSTORE=on`); explicit
+    // `off` forwards `off` (diagnostic-off provider) and suppresses inherited
+    // host env; omitting the module leaves the variable unset so the guest
+    // installs only the lightweight first-use provider hook (honest
+    // `AndroidKeyStore not found` until a real authenticated use attaches the
+    // module). An inherited legacy non-empty value is forwarded as before.
     if let Some(v) = &keystore_env {
         sb.env(acos_services::modules::keystore::KEYSTORE_ENV, v);
     }

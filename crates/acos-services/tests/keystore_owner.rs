@@ -419,16 +419,27 @@ fn startup_is_opt_in_and_vault_is_created_lazily_on_first_create() {
     assert!(!scratch.vault.exists());
 
     let mut absent = SessionModules::new();
+    // The launcher always supplies the Session-private vault path (without
+    // creating it). Omitted default installs only the lightweight first-use
+    // node + hook; no vault, files, crypto or owner work happens while unused.
+    absent.set_keystore_vault(Some(scratch.vault.clone()));
     absent.attach(&[]).expect("attach core only");
-    assert!(
-        absent
-            .host_mut()
-            .check_service(SERVICE_NAME)
-            .expect("lookup")
-            .is_none(),
-        "acos.keystore must not be registered when security.keystore is omitted"
+    let lightweight = absent
+        .host_mut()
+        .check_service(SERVICE_NAME)
+        .expect("lookup")
+        .expect("omitted default exposes the lightweight acos.keystore hook node");
+    assert_eq!(
+        absent.host().descriptor_of(lightweight),
+        Some(SERVICE_DESCRIPTOR),
+        "lightweight node answers the owner descriptor"
     );
-    assert!(!scratch.vault.exists(), "off must not create a vault");
+    assert!(
+        absent.host().has_first_use_hook(lightweight),
+        "omitted default waits for one authenticated first-use transaction"
+    );
+    assert!(!scratch.vault.exists(), "unused default must not create a vault");
+    assert_eq!(absent.registry().profile(MODULE_ID), Some(Profile::Off));
 
     let mut off = attach_off(&scratch);
     assert!(

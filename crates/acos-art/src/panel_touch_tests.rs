@@ -492,8 +492,11 @@
             config: ModuleConfig::default(),
             auto: None,
         }];
-        assert_eq!(resolve_keystore_env(&off, Some("on")), None);
-        assert_eq!(resolve_keystore_env(&off, None), None);
+        assert_eq!(
+            resolve_keystore_env(&off, Some("on")).as_deref(),
+            Some("off")
+        );
+        assert_eq!(resolve_keystore_env(&off, None).as_deref(), Some("off"));
 
         // Omitting the module falls back to legacy ACOS_ART_KEYSTORE if non-empty.
         assert_eq!(resolve_keystore_env(&[], None), None);
@@ -514,13 +517,26 @@
                 "inherited={val:?} should reconcile to Profile::Real"
             );
         }
-        for val in ["", "   ", "off", "0", "false"] {
+        // An inherited non-empty value that does not enable real (off, 0,
+        // false or unknown) reconciles to explicit Profile::Off so the host
+        // installs no lightweight first-use node, while blank/absent stays the
+        // omitted default (normalized to `auto` in the zygote contract).
+        for val in ["off", "0", "false", "garbage"] {
+            let mut specs = Vec::new();
+            reconcile_inherited_keystore_module(&mut specs, Some(val));
+            assert_eq!(
+                acos_services::modules::keystore::requested_profile(&specs),
+                Some(Profile::Off),
+                "inherited={val:?} should reconcile to explicit off"
+            );
+        }
+        for val in ["", "   "] {
             let mut specs = Vec::new();
             reconcile_inherited_keystore_module(&mut specs, Some(val));
             assert_eq!(
                 acos_services::modules::keystore::requested_profile(&specs),
                 None,
-                "inherited={val:?} should not enable security.keystore"
+                "inherited={val:?} should stay omitted default"
             );
         }
         let mut explicit_off = off.clone();
