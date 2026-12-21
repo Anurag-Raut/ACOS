@@ -72,6 +72,8 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 def _arm_expectation(mode, arm):
     """Return the exact observed module/network state required for one arm."""
+    if not isinstance(mode, str) or not isinstance(arm, str):
+        return None
     target = MODULE_TARGET_MODULES.get(mode)
     if target is None:
         return None
@@ -969,7 +971,7 @@ def validate_module_manifest(manifest, root=MODULE_INPUTS_ROOT, arm=None,
             errors.append("module arm %s inventory mismatch: got %r expected %r"
                           % (key, value, list(expected)))
     if arm is not None:
-        if arm not in MODULE_ARMS:
+        if not isinstance(arm, str) or arm not in MODULE_ARMS:
             errors.append("unknown module arm: %s" % arm)
         elif arm not in raw_arms:
             errors.append("module manifest does not define arm: %s" % arm)
@@ -977,18 +979,25 @@ def validate_module_manifest(manifest, root=MODULE_INPUTS_ROOT, arm=None,
 
 
 def load_module_manifest(root=MODULE_INPUTS_ROOT, arm=None, require_files=True):
+    """Load and validate the private module-inputs manifest.
+
+    Returns ``(manifest, path, inputs, errors)``. On success ``manifest`` is
+    the loaded object, ``inputs`` maps validated input names to paths and
+    hashes, and ``errors`` is empty. On failure ``manifest`` is None, ``inputs``
+    is empty, and ``errors`` lists every validation problem.
+    """
     path = Path(root) / "manifest.json"
     if not path.is_file():
-        return None, path, ["missing module inputs manifest: %s" % path]
+        return None, path, {}, ["missing module inputs manifest: %s" % path]
     try:
         manifest = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
-        return None, path, ["cannot read module inputs manifest %s: %s" % (path, exc)]
+        return None, path, {}, ["cannot read module inputs manifest %s: %s" % (path, exc)]
     errors, inputs = validate_module_manifest(
         manifest, root=root, arm=arm, require_files=require_files)
     if errors:
-        return None, path, errors
-    return manifest, path, inputs
+        return None, path, {}, errors
+    return manifest, path, inputs, []
 
 
 def validate_module_args(args):
@@ -1310,7 +1319,7 @@ class ModuleSampler:
         self._registered_raw = {}
         self.ticks = []
         self.processes = {}
-        self.process_observations = {}
+        self.last_process_counters = {}
         self.pid_owner = {}
         self.host_pid = None
         self.clean_exit_check = None
@@ -1476,12 +1485,13 @@ class ModuleSampler:
     def sample_once(self, now_ns=None):
         now = time.monotonic_ns() if now_ns is None else int(now_ns)
         tick = {"t_ns": now, "sessions": {}, "host": {}, "registered": bool(self.sessions),
-                "valid": False}
+                "valid": False, "observations": {}}
         if not self.sessions:
             return tick
         errors_before = len(self.errors)
         seen_tick = set()
         session_complete = {}
+        tick_observations = {}
         for session in sorted(self.sessions):
             entries = self.sessions[session]
             allowed = self.session_cgroups[session]
@@ -1566,22 +1576,21 @@ class ModuleSampler:
                 snap["session"] = session
                 key = (session, pid, start_time)
                 rec = self.processes.get(key)
-                obs_list = self.process_observations.setdefault(key, [])
-                if obs_list:
-                    last = obs_list[-1]
-                    if (snap["metrics"]["cpu_ticks"] < last["cpu_ticks"]
-                            or snap["metrics"]["voluntary_ctxt_switches"]
-                            < last["voluntary_ctxt_switches"]):
+                cpu_ticks = snap["metrics"]["cpu_ticks"]
+                voluntary = snap["metrics"]["voluntary_ctxt_switches"]
+                last = self.last_process_counters.get(key)
+                if last is not None:
+                    if cpu_ticks < last[0] or voluntary < last[1]:
                         self.add_error("non-monotonic counters for PID %d" % pid)
                         continue
-                obs_list.append({
+                self.last_process_counters[key] = (cpu_ticks, voluntary)
+                tick_observations[key] = {
                     "t_ns": now,
-                    "cpu_ticks": snap["metrics"]["cpu_ticks"],
-                    "voluntary_ctxt_switches":
-                        snap["metrics"]["voluntary_ctxt_switches"],
+                    "cpu_ticks": cpu_ticks,
+                    "voluntary_ctxt_switches": voluntary,
                     "nonvoluntary_ctxt_switches":
                         snap["metrics"]["nonvoluntary_ctxt_switches"],
-                })
+                }
                 if rec is None:
                     rec = {
                         "pid": pid, "start_time": start_time, "session": session,
@@ -1639,6 +1648,8 @@ class ModuleSampler:
             len(self.errors) == errors_before
             and set(self.sessions) == expected_sessions
             and all(session_complete.get(s, False) for s in expected_sessions))
+        if tick["valid"]:
+            tick["observations"] = tick_observations
         self.ticks.append(tick)
         return tick
 
@@ -1656,20 +1667,47 @@ class ModuleSampler:
         self.register_sessions(doc.get("sessions"), concurrency=concurrency)
         return True
 
-    def _interval_delta(self, bounds, key):
-        if not bounds or bounds[0] is None or bounds[1] is None:
-            return 0
-        start, end = bounds
-        total = 0
-        for obs_list in self.process_observations.values():
-            for index in range(1, len(obs_list)):
-                prev = obs_list[index - 1]
-                curr = obs_list[index]
-                if start <= prev["t_ns"] and curr["t_ns"] <= end:
-                    delta = curr[key] - prev[key]
-                    if delta > 0:
-                        total += delta
-        return int(total)
+    def _phase_counter_deltas(self, start, end, expected):
+        """Sum CPU and voluntary switch deltas over adjacent valid phase ticks.
+
+        Only adjacent sample ticks that are both concurrently valid and inside
+        the phase bounds form an interval. Each process must keep the same
+        ``(session, pid, start_time)`` key in both ticks and the interval must
+        be positive. Returns the totals and the set of Sessions with at least
+        one measurable interval.
+        """
+        totals = {"cpu_ticks": 0, "voluntary_ctxt_switches": 0}
+        covered = set()
+        if start is None or end is None or not expected:
+            return totals, covered
+        previous = None
+        for tick in self.ticks:
+            in_phase = (
+                tick.get("valid")
+                and start <= tick["t_ns"] <= end
+                and set(tick["sessions"]) >= expected
+                and all(tick["sessions"].get(s, {}).get("pids", 0) > 0
+                        for s in expected))
+            if not in_phase:
+                previous = None
+                continue
+            if previous is not None:
+                dt = tick["t_ns"] - previous["t_ns"]
+                if dt > 0:
+                    prev_obs = previous.get("observations") or {}
+                    curr_obs = tick.get("observations") or {}
+                    for key in sorted(set(prev_obs) & set(curr_obs)):
+                        if key[0] not in expected:
+                            continue
+                        prev = prev_obs[key]
+                        curr = curr_obs[key]
+                        for field in ("cpu_ticks", "voluntary_ctxt_switches"):
+                            delta = curr[field] - prev[field]
+                            if delta > 0:
+                                totals[field] += delta
+                        covered.add(key[0])
+            previous = tick
+        return totals, covered
 
     def _phase_metrics(self, bounds, concurrency=None):
         start = bounds[0] if bounds else None
@@ -1695,9 +1733,16 @@ class ModuleSampler:
             for key in MODULE_MEMORY_KEYS:
                 peak[key] = max(peak[key], round(totals[key], 3))
         out = {key: peak[key] for key in MODULE_MEMORY_KEYS}
-        out["cpu_ticks"] = self._interval_delta((start, end), "cpu_ticks")
-        out["voluntary_ctxt_switches"] = self._interval_delta(
-            (start, end), "voluntary_ctxt_switches")
+        deltas, covered = self._phase_counter_deltas(start, end, expected)
+        counters_complete = bool(expected) and expected <= covered
+        out["counters_complete"] = counters_complete
+        if counters_complete:
+            out["cpu_ticks"] = int(deltas["cpu_ticks"])
+            out["voluntary_ctxt_switches"] = int(
+                deltas["voluntary_ctxt_switches"])
+        else:
+            out["cpu_ticks"] = None
+            out["voluntary_ctxt_switches"] = None
         out["wakeups"] = None
         out["wakeups_unavailable_reason"] = WAKEUPS_UNAVAILABLE_REASON
         out["samples"] = len(rows)
@@ -2070,7 +2115,7 @@ def _sample_network_state(sample):
 
 def _validate_modules(sample, mode, arm, errors):
     modules = sample.get("modules")
-    target = MODULE_TARGET_MODULES.get(mode)
+    target = (MODULE_TARGET_MODULES.get(mode) if isinstance(mode, str) else None)
     if not isinstance(modules, dict) or not modules:
         errors.append("absent modules: module status missing")
         return
@@ -2172,6 +2217,8 @@ def _validate_phase_metrics(sample, errors):
         samples = entry.get("samples")
         if not _is_int(samples) or samples < 1:
             errors.append("empty %s phase sample set" % phase)
+        if entry.get("counters_complete") is False:
+            errors.append("incomplete %s phase counter coverage" % phase)
         for key in MODULE_SAMPLE_MIN_MEMORY + ("cpu_ticks",
                                                "voluntary_ctxt_switches"):
             value = entry.get(key)
@@ -2197,7 +2244,7 @@ def validate_module_sample(sample, *, arm, concurrency, reps, workload_sha256,
     if "sample_schema" in sample and sample.get("sample_schema") != MODULE_SAMPLE_SCHEMA:
         errors.append("bad sample schema: %r" % (sample.get("sample_schema"),))
     sample_arm = sample.get("arm")
-    if sample_arm not in expected_arms:
+    if not isinstance(sample_arm, str) or sample_arm not in expected_arms:
         errors.append("unknown or missing arm: %r" % (sample_arm,))
     if "mode" not in sample:
         errors.append("missing mode")
@@ -2429,7 +2476,10 @@ def validate_module_report(report):
     if not isinstance(arms, dict):
         errors.append("module report arms must be an object")
     else:
-        for control in MODULE_RUN_ARMS.get(report.get("arm"), ()):
+        report_arm = report.get("arm")
+        controls = (MODULE_RUN_ARMS.get(report_arm, ())
+                    if isinstance(report_arm, str) else ())
+        for control in controls:
             entry = arms.get(control)
             if not isinstance(entry, dict) or not isinstance(entry.get("samples"), list):
                 errors.append("missing arm samples: %s" % control)
@@ -2445,7 +2495,8 @@ def build_module_report(args, manifest, host_gate, identity, samples,
     batch_id = str(getattr(args, "batch", "") or "").strip()
     concurrency = getattr(args, "concurrency", None)
     reps = getattr(args, "reps", None)
-    expected_arms = MODULE_RUN_ARMS.get(arm, ())
+    expected_arms = (MODULE_RUN_ARMS.get(arm, ())
+                     if isinstance(arm, str) else ())
     manifest = manifest if isinstance(manifest, dict) else {}
     workload_sha256 = manifest.get("workload_sha256")
     if not _is_hex64(workload_sha256):
@@ -2481,17 +2532,18 @@ def build_module_report(args, manifest, host_gate, identity, samples,
             workload_sha256=workload_sha256, batch_id=batch_id,
             expected_arms=expected_arms)
         sample_arm = sample.get("arm") if isinstance(sample, dict) else None
+        arm_key = sample_arm if isinstance(sample_arm, str) else None
         record = dict(sample) if isinstance(sample, dict) else {"value": sample}
         record["valid"] = not sample_errors
         if sample_errors:
             record["validation_errors"] = list(sample_errors)
             for error in sample_errors:
                 errors.append("sample %d (%s): %s" % (index, sample_arm, error))
-        if sample_arm in arms_out:
-            arms_out[sample_arm]["samples"].append(record)
-        if not sample_errors and sample_arm in arms_out:
-            arms_out[sample_arm]["valid_samples"] += 1
-            valid_reps[sample_arm].append(sample.get("rep"))
+        if arm_key in arms_out:
+            arms_out[arm_key]["samples"].append(record)
+        if not sample_errors and arm_key in arms_out:
+            arms_out[arm_key]["valid_samples"] += 1
+            valid_reps[arm_key].append(sample.get("rep"))
         if isinstance(sample, dict):
             for key in ("off_work", "egress_attempts", "retries"):
                 value = sample.get(key)
@@ -2673,9 +2725,9 @@ def run_modules_tier(args, out_path, base_artifacts):
         for error in iso_errors:
             print("run-metrics: %s" % error, file=sys.stderr)
         return 2
-    manifest, manifest_path, manifest_errors = load_module_manifest(
+    manifest, manifest_path, inputs, manifest_errors = load_module_manifest(
         MODULE_INPUTS_ROOT, arm=args.arm, require_files=True)
-    if manifest_errors:
+    if manifest is None:
         for error in manifest_errors:
             print("run-metrics: %s" % error, file=sys.stderr)
         return 2
@@ -2683,9 +2735,6 @@ def run_modules_tier(args, out_path, base_artifacts):
     host_gate = wait_host(args.wait_host, check_lock)
     gate_errors = validate_module_isolation(
         mode=benchlib.isolation_mode(), host_gate=host_gate)
-    inputs = validate_module_manifest(
-        manifest, root=MODULE_INPUTS_ROOT, arm=args.arm,
-        require_files=True)[1]
     identity = module_identity(manifest_path, manifest, inputs)
     provenance = benchlib.provenance(
         REPO, binaries=[], profile="release", gate=host_gate, engine="art",

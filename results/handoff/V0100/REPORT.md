@@ -4961,3 +4961,44 @@ tools/verify/check-layout.sh && git diff --check                # ok / exit 0
 - No Rust or Java files were changed. No `cargo build` or ART run was performed.
 - `wakeups` remains unavailable because `/proc/<pid>/status` does not report hardware scheduler wakeups. The runner reports voluntary context switches separately and marks wakeups null with an explicit reason.
 - Standard `--tier pr` and `--tier release` baseline comparison behavior is unchanged.
+## MR-fix-bench-r2
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mr-fix-bench-r2` |
+| Base | `ceb3c21908de1d284454150b9e468ba97a6c6137` |
+| Scope | Astra `MR-code` re-check blockers A and B and malformed-arm should-fix in `tools/bench/run-metrics.py` and tests |
+| Files | `tools/bench/run-metrics.py`, `tools/bench/test_run_metrics.py`, `tools/README.md`, `results/handoff/V0100/REPORT.md` |
+| Unit tests | `python3 tools/bench/test_run_metrics.py`: `71 passed; 0 failed` (8 new tests) |
+| Truth tests | `python3 tools/bench/test_metrics_truth.py`: `4 passed; 0 failed` |
+| Compare tests | `python3 tools/tests/test-metrics-compare.py`: `65 passed; 0 failed` |
+| Syntax check | `bash -n tools/bench/metrics.sh`: ok |
+| Layout check | `tools/verify/check-layout.sh`: `check-layout: ok` |
+| Diff check | `git diff --check`: clean |
+| Metric impact | No release baseline or comparison change; `--tier pr` and `--tier release` paths untouched |
+
+### Changes
+
+- Blocker A: `load_module_manifest` now returns `(manifest, path, inputs, errors)`. On failure `manifest` is `None`, `inputs` is empty and `errors` is populated. On success `inputs` is the validated input map. `run_modules_tier` checks `manifest is None`, prints errors and returns 2 before `wait_host`. It reuses the validated `inputs` without a second manifest validation.
+- Blocker B: `sample_once` keeps process observations per tick and attaches them only to valid ticks. `_phase_counter_deltas` sums CPU and voluntary switch deltas only across adjacent concurrently valid ticks inside phase bounds with matching `(session, pid, start_time)` identity and `dt > 0`. Every Session needs at least one measurable interval in each phase; otherwise `cpu_ticks` and `voluntary_ctxt_switches` are `None`, `counters_complete` is `False` and validation rejects the phase. A measured zero across a valid pair stays `0`.
+- Should-fix: `_arm_expectation`, `validate_module_manifest`, `validate_module_sample`, `validate_module_report`, `_validate_modules` and `build_module_report` reject non-string arms before any dictionary lookup. Malformed arms produce an incomplete report with validation errors and no `TypeError`.
+- Updated `tools/README.md` sampling rules for consecutive complete ticks, matching identities, positive elapsed time and the per-Session measurable interval requirement.
+
+### Before and after proof
+
+| Finding | Before at base | After and negative test |
+|---|---|---|
+| Blocker A: valid manifest rejected | `run_modules_tier` returned `2` with stderr listing input names `candidate-acos`, `reference-acos`, `workload`; `collect_module_samples` call count `0`; no report file. | `run_modules_tier` reaches collection (`collect_module_samples` call count `1`), returns `0`, writes a complete report and reuses validated inputs. `test_real_loader_passing_gate_reaches_collection_and_succeeds`, `test_real_loader_failed_gate_stops_before_collection` and `test_real_loader_invalid_manifest_stops_before_host_gate` use the real `load_module_manifest` and CLI entrypoint. Failed gate returns 2 with an incomplete report and zero collection/workload calls; invalid manifest returns 2 with `workload_sha256` error and zero `wait_host`/collection/workload calls. |
+| Blocker B: phase counters without interval | Single complete cold tick produced `samples=1`, `cpu_ticks=0`, `voluntary_ctxt_switches=0`; only error was the unrelated empty warm phase. | Single tick marks cold `counters_complete=False`, `cpu_ticks=None`, `voluntary_ctxt_switches=None`; validation reports `incomplete cold phase counter coverage`. `test_single_complete_tick_phase_counters_are_incomplete`, `test_process_turnover_phase_counters_are_incomplete`, `test_mixed_incomplete_tick_is_excluded_from_phase_deltas` (cold CPU `45`, voluntary `10`, excluding the incomplete tick) and `test_measured_zero_phase_delta_is_accepted` cover the required cases. |
+| Should-fix: malformed arm | `build_module_report` raised `TypeError: cannot use 'list' as a dict key (unhashable type: 'list')`. | Array arm `["not", "a", "string"]` returns an incomplete report with `overall_verdict=INCONCLUSIVE`, `exit_code=2` and validation errors including `unknown or missing arm` and `no module expectation for arm`. `test_rejects_array_arm_without_type_error` covers it. |
+
+### Unresolved failures and limitations
+
+- No test, syntax check, layout check or diff check failed.
+- No Rust or Java files were changed. No `cargo build` or ART run was performed.
+- Phase counters now fail validation when any Session lacks a measurable adjacent valid-tick interval. Existing sampler test `test_poll_progress_registers_session_cgroups` now samples four ticks so both phases have measurable intervals.
+- Standard `--tier pr` and `--tier release` baseline comparison behavior is unchanged.
+
+### Metrics impact
+
+- No release baseline, metric table or comparison result changed. This slice changes only module-tier validation and sampling honesty; no performance claim is made.
