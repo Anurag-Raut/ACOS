@@ -2472,14 +2472,22 @@ pub(crate) fn launch_session(
     // --- peer (in-process, real ServiceHost) -------------------------------
     // Direct launches use a host-only directory per process and mount only
     // that process's socket file at `/data/acos-launch.sock`. A zygote session
-    // keeps its existing session-owned socket path (the contract publishes it).
+    // keeps its primary listener in its own private sibling directory
+    // (`<session>/peer`), never inside `sock/` which secondary processes
+    // mount at `/dev/socket`.
     let direct_peer_sock_dir = if session_dir.is_some() {
         None
     } else {
         Some(ShortSocketDir::new_named("peer").map_err(Error::Io)?)
     };
-    let sock = match (&session_dir, &direct_peer_sock_dir) {
-        (Some(_), _) => sockets.0.join("peer.sock"),
+    let session_peer_sock_dir = match &session_dir {
+        Some(dir) => Some(
+            ShortSocketDir::at(&dir.join("peer")).map_err(Error::Io)?,
+        ),
+        None => None,
+    };
+    let sock = match (&session_peer_sock_dir, &direct_peer_sock_dir) {
+        (Some(dir), _) => dir.0.join("peer.sock"),
         (None, Some(dir)) => dir.0.join("peer-tag-0.sock"),
         (None, None) => return Err(Error::Layout("missing peer socket directory".into())),
     };
@@ -3155,6 +3163,14 @@ pub(crate) fn launch_session(
             v
         }
     };
+    let net_session_id =
+        std::env::var(crate::spike_net::SESSION_ID_ENV).ok().filter(|id| !id.is_empty());
+    // U2: every guest of this session receives the same control session id.
+    // Without a published id, use a launcher-local fallback that still differs
+    // across sessions.
+    let control_session = net_session_id
+        .clone()
+        .unwrap_or_else(|| format!("launch-{}", std::process::id()));
     // Z4 research seam: publish this session's contract for the zygote. The
     // directory already exists (the driver prepared it); the guest argv is one
     // argument per line (the 15 production arguments).
@@ -3165,6 +3181,32 @@ pub(crate) fn launch_session(
             )));
         };
         authorized_listeners.register(listener, 0, package.clone(), uid, None);
+        // Host Zygote primary binding: the keeper writes the forked child PID
+        // only after `spawn`; this watcher reads the private `expected_pid`
+        // file, updates the listener atomically, and acknowledges before the
+        // host publishes `binds` (which is what lets the child continue toward
+        // its peer connection). No connection can be admitted before this.
+        let expected_path = dir.join("expected_pid");
+        let ack_path = dir.join("expected_pid.ack");
+        let ack_tmp = dir.join("expected_pid.ack.tmp");
+        let _ = fs::remove_file(&expected_path);
+        let _ = fs::remove_file(&ack_path);
+        let watch_listeners = authorized_listeners.clone();
+        let watch_stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !watch_stop.load(Ordering::Acquire) {
+                if let Some(pid) = read_private_pid_file(&expected_path) {
+                    if watch_listeners.bind_expected_pid(0, pid) {
+                        let tmp = ack_tmp.clone();
+                        if write_private_file(&tmp, format!("{pid}\n").as_bytes()).is_ok() {
+                            let _ = fs::rename(&tmp, &ack_path);
+                        }
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
         write_zygote_session(
             dir,
             &run,
@@ -3174,6 +3216,7 @@ pub(crate) fn launch_session(
             &out,
             &package,
             &guest_args,
+            &control_session,
         )?;
     }
     // MPROC4 step 3b: one `SecondarySpec` per installed extra package. These
@@ -3186,14 +3229,6 @@ pub(crate) fn launch_session(
         secondary_specs.push(build_secondary_spec(tag, extra, run.path(), &out));
     }
     let keystore_env = resolve_keystore_env(&module_specs, inherited_keystore.as_deref());
-    let net_session_id =
-        std::env::var(crate::spike_net::SESSION_ID_ENV).ok().filter(|id| !id.is_empty());
-    // U2: every guest of this session receives the same control session id.
-    // Without a published id, use a launcher-local fallback that still differs
-    // across sessions.
-    let control_session = net_session_id
-        .clone()
-        .unwrap_or_else(|| format!("launch-{}", std::process::id()));
     let net_join_token_file = net_session_id
         .as_ref()
         .map(|_| run.path().join("session/net-join.token"));
@@ -5543,6 +5578,37 @@ impl Drop for ShortSocketDir {
     }
 }
 
+/// Write one private control file (mode `0600`) with no symlink following.
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Read a positive PID from a private `0600` regular control file owned by
+/// this uid. Returns `None` until the host has published a valid binding.
+fn read_private_pid_file(path: &Path) -> Option<i32> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
+        return None;
+    }
+    fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
 /// Z4 (research seam, off by default): publish this session's contract so the
 /// shared zygote can fork a child that binds exactly this session's writable
 /// root, sockets and importer socket. Written last, atomically: a zygote that
@@ -5557,6 +5623,7 @@ fn write_zygote_session(
     out: &Path,
     package: &str,
     guest_args: &[String],
+    control_session: &str,
 ) -> Result<()> {
     fs::create_dir_all(dir)?;
     let doc = serde_json::json!({
@@ -5580,6 +5647,13 @@ fn write_zygote_session(
         argv.push_str(a);
         argv.push('\n');
     }
+    // The forked zygote child inherits the keeper's environment, so its probe
+    // identity cannot come from the keeper. Carry this session's control
+    // identity after the production arguments for `LaunchMain.main`.
+    argv.push_str(control_session);
+    argv.push('\n');
+    argv.push_str("0\n");
+    argv.push_str("0\n");
     let tmp = dir.join("argv.tmp");
     fs::write(&tmp, argv)?;
     fs::rename(&tmp, dir.join("argv"))?;

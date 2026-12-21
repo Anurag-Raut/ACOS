@@ -247,6 +247,18 @@ public final class LaunchMain {
         if (args.length > 14 && args[14] != null && args[14].trim().length() > 0) {
             sAppFlagsSource = args[14].trim();
         }
+        // Host Zygote children inherit the keeper's environment, but the
+        // session's control identity belongs to its own launcher. The session
+        // contract appends it after the production arguments.
+        if (args.length > 15 && args[15] != null && args[15].length() > 0) {
+            sControlSession = args[15];
+        }
+        if (args.length > 16 && args[16] != null && args[16].trim().length() > 0) {
+            sControlProcessTag = envLongValue(args[16], sControlProcessTag);
+        }
+        if (args.length > 17 && args[17] != null && args[17].trim().length() > 0) {
+            sControlGeneration = envLongValue(args[17], sControlGeneration);
+        }
         // W27: the resume budget is configurable. The host picks a documented
         // default from the APK shape and forwards it; an explicit value from
         // the environment is clammped to a sane deadline.
@@ -4672,6 +4684,14 @@ public final class LaunchMain {
         return fallback;
     }
 
+    static long envLongValue(String value, long fallback) {
+        try {
+            if (value != null && value.length() > 0) return Long.parseLong(value.trim());
+        } catch (Throwable ignored) {
+        }
+        return fallback;
+    }
+
     static void emitProbe(Object activity, long seq, String cause) throws Throwable {
         long probeStart = System.nanoTime();
         if (sDirtyWindowReset) {
@@ -5096,9 +5116,9 @@ public final class LaunchMain {
     static final int PROBE_NODE_BUDGET = 2000;
 
     /** U2: process control identity stamped on every probe sample. */
-    static final String sControlSession = System.getenv("ACOS_CONTROL_SESSION");
-    static final long sControlProcessTag = envLong("ACOS_PROCESS_TAG", 0);
-    static final long sControlGeneration = envLong("ACOS_CONTROL_GENERATION", 0);
+    static String sControlSession = System.getenv("ACOS_CONTROL_SESSION");
+    static long sControlProcessTag = envLong("ACOS_PROCESS_TAG", 0);
+    static long sControlGeneration = envLong("ACOS_CONTROL_GENERATION", 0);
 
     /** H15: probe-diagnostic flag, set only by P10_PROBE_ANIM_TRACE=1. */
     static final boolean sAnimTrace = envLong("P10_PROBE_ANIM_TRACE", 0) != 0;

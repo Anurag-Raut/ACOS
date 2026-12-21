@@ -2466,7 +2466,7 @@ impl ArtSession {
         // wait, so a launcher that dies before it publishes `<plan>/<tag>/argv`
         // reports *why* instead of the engine waiting out the 180 s contract
         // timeout with only the keeper's log (measured: `acos serve`'s bench
-        // cohort, where the session dir pushed `sock/peer.sock` past `sun_path`
+        // cohort, where the session dir pushed `peer/peer.sock` past `sun_path`
         // and the launcher printed `io: path must be shorter than SUN_LEN` and
         // exited, invisible to the engine).
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));

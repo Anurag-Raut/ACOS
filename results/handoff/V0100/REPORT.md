@@ -5528,3 +5528,129 @@ These were present on base and blocked `cargo test -p acos-art --lib`; they are 
 ### Metrics impact
 
 No release metric table, baseline, module count, or startup-path baseline changed. Finding A adds in-memory per-process authority lookup and listener validation; no performance claim is made. Finding B adds tests and documentation only. Raw evidence remains outside Git.
+
+## SJ-fix-peer-r2
+
+| Item | Result |
+|---|---|
+| Slice | `SJ-fix-peer-r2` on branch `v0100/finish-sj-fix-peer-r2` |
+| Base | `c24c1bc6383dda69021dcb47f78962c70e9202c8` |
+| Scope | Close Astra SJ+XR final re-check Finding A for Host Zygote sessions |
+| Fix 1: listener placement | Host Zygote primary listener is `<session>/peer/peer.sock`; secondary `/dev/socket` cannot see it. Live smoke bind is `/sessions/0/peer/peer.sock -> /data/acos-launch.sock`. |
+| Fix 2: strict identity and PID binding | Strict `resolve_tag` rejects missing or non-positive `expected_pid`. Keeper-confirmed host PID is written to private `expected_pid`, acknowledged, then `binds` is published. Strict `Peer::caller_identity` uses only `verified_uid`; no ATMS fallback. |
+| Fix 3: refusal fd close | Missing-hello and other refusal paths close incoming `SCM_RIGHTS` descriptors. Distinct-PID, Host Zygote admission, and fd-leak tests pass. |
+| Fix 4: tests | Before: 3 new tests failed. After: `authorized_processes` 7 passed, peer package 89 passed, ART lib 320 passed (1 ignored), CLI zygote 9 passed, live smoke 24/24 steps passed. |
+| Live Host Zygote smoke | `ok=True`; 24/24 steps pass; `expected_pid` = `expected_pid.ack` = host PID `1402090`; peer `accepted=1 refused=0`; `AcosCounter` lifecycle logs reach session logcat; keeper has 0 `AcosCounter` entries. Wall `4411 ms`, peak RSS `20865024` bytes. |
+| Additional smoke blockers fixed | ZDEFAULT1 guest-log sink reset for PID-namespace pid collision; `z2fork` sleep timespec and `/proc/self/maps` buffer. |
+| Scenarios | `ok=True total=4 passed=3 pinned_failed=1 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0 partial=True interrupted=False`; `counter`, `external-app-files`, `mproc3-two-process` PASS; `negative/external-app-files-wrong` pinned `ASSERTION_FAILED`. |
+| Docs / layout / diff | MCP docs `1`, `documentation_args` `4`, `guide` `14`; `modules_doc` `2`; `check-layout: ok`; `git diff --check` exit 0. |
+| Unresolved | No failing test, build, scenario, doc check, layout check, or diff check remains in this slice. |
+| Raw evidence | `/home/user/acos-evidence/v0100/SJ-fix-peer-r2/` (outside Git) |
+
+### Changed files
+
+- `crates/acos-binder-peer/src/peer.rs`
+- `crates/acos-binder-peer/src/serve.rs`
+- `crates/acos-binder-peer/tests/authorized_processes.rs`
+- `crates/acos-binder-peer/native/binder_driver.c`
+- `crates/acos-art/src/launch.rs`
+- `crates/acos-art/src/zygote_prod.rs`
+- `crates/acos-art/tests/logd_route.rs`
+- `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`
+- `crates/acos-art/guest/java/dev/acos/art/Nat.java`
+- `crates/acos-art/shim/artshim.c`
+- `crates/acos-cli/src/engine/zygote_host.rs`
+- `crates/acos-cli/src/engine/art.rs`
+- `research/zygote-proto/shim/z2fork.c`
+- `research/zygote-proto/z3/java/dev/acos/art/ZygoteApp.java`
+
+### Commands and counts
+
+```bash
+source tools/dev/agent-env.sh
+export CARGO_TARGET_DIR="$PWD/.cache/target"
+release_guard cargo test -p acos-binder-peer
+release_guard cargo test -p acos-art --lib
+release_guard cargo test -p acos-art --lib zygote_prod
+release_guard cargo test -p acos-art --test logd_route
+release_guard cargo test -p acos-cli zygote
+release_build
+ACOS_CACHE=/tmp/opencode ZBUILD=sjfix-z3-build bash research/zygote-proto/z3/build.sh
+release_guard env ACOS_ART_ZYGOTE=on ACOS_ART_ZYGOTE_ROOT=/tmp/opencode/sjfix-zroot3 \
+  ACOS_ART_ZYGOTE_BUILD=/tmp/opencode/sjfix-z3-build ACOS_ART_BOOT_IMAGE=lz4 \
+  .cache/target/release/acos verify scenarios/counter.yaml --engine art \
+  --artifacts /tmp/opencode/sjfix-zygote-counter3 --overwrite --json
+release_scenarios "scenario:counter,scenario:external-app-files,scenario:negative/external-app-files-wrong,scenario:mproc3-two-process"
+release_docs
+git diff --check
+```
+
+Counts:
+
+- `acos-binder-peer`: all 9 test binaries passed; 89 passed, 0 failed, 0 ignored.
+- `acos-art --lib`: 320 passed, 0 failed, 1 ignored.
+- `acos-art --lib zygote_prod`: 9 passed, 0 failed, 312 filtered out.
+- `acos-art --test logd_route`: 4 passed, 0 failed.
+- `acos-cli zygote`: 9 passed, 0 failed, 420 filtered out.
+- `release_build`: exit 0.
+- `release_docs`: exit 0; layout check `ok`.
+- `git diff --check`: exit 0.
+
+### Before and after proof
+
+**Fix 1: keep the primary listener out of shared `/dev/socket`.**
+
+- Before: `launch.rs` placed the Host Zygote primary listener at `<session>/sock/peer.sock`. Secondary processes mounted that directory at `/dev/socket`.
+- After: `launch.rs` places it at `<session>/peer/peer.sock`. `zygote_prod.rs` publishes the bind row `/sessions/{tag}/peer/peer.sock -> /data/acos-launch.sock`. `LONGEST_SOCKET_LEAF` and overflow checks use `/peer/peer.sock`.
+- Live proof: `/tmp/opencode/sjfix-zroot3/*/plan/0/binds` line 9 is `/sessions/0/peer/peer.sock\t/data/acos-launch.sock`.
+
+**Fix 2: bind admission to the keeper-confirmed child host PID and remove ATMS fallback.**
+
+- Before: `serve.rs::resolve_tag` skipped the PID check when `expected_pid` was `None`. Strict `Peer::caller_identity` fell back to `ATMS` uid. Before-fix logs:
+  - `strict_caller_identity_never_falls_back_to_atms_uid`: FAILED (uid was ATMS uid, not `UNAUTHENTICATED_UID`).
+  - `distinct_pid_with_matching_hello_cannot_admit_or_mutate_when_primary_slot_is_vacant`: FAILED.
+  - `host_zygote_primary_admission_requires_bound_pid_lineage`: FAILED.
+- After: `resolve_tag` requires a positive `expected_pid` and checks lineage. Strict `caller_identity` returns only `verified_uid` (or `UNAUTHENTICATED_UID`) and never ATMS uid. `zygote_host.rs` waits for `argv`, spawns the child, resolves the host PID of the forked warden, writes `expected_pid`, waits for `expected_pid.ack`, then publishes `binds`.
+- Live proof: `expected_pid` and `expected_pid.ack` both contain host PID `1402090`. The session launcher log reports `peer: processes=[0] peak_connections=1 accepted=1 refused=0`. The smoke reaches `activity-resumed` and completes 24/24 steps.
+- Test proof: `host_zygote_primary_admission_requires_bound_pid_lineage` refuses unbound and wrong-PID connections, admits the bound PID and its descendant, and leaves refused callers unable to mutate storage. `distinct_pid_with_matching_hello_cannot_admit_or_mutate_when_primary_slot_is_vacant` uses a real child PID with matching `F_HELLO`; the listener returns a refusal and storage and shortcuts stay unchanged.
+
+**Fix 3: close incoming `SCM_RIGHTS` descriptors on refusal.**
+
+- Before: `refused_handshake_closes_incoming_scm_rights_descriptors` FAILED: the read end saw an open writer after the missing-hello refusal.
+- After: `serve_inner` calls `close_frame_fds(&frame)` before returning from refusal, including the missing-hello path. The test passes and sees EOF/HUP on the pipe read end.
+
+**Fix 4: test coverage.**
+
+- Added `strict_caller_identity_never_falls_back_to_atms_uid` in `peer.rs`.
+- Added helper-process tests in `authorized_processes.rs`:
+  - `distinct_pid_with_matching_hello_cannot_admit_or_mutate_when_primary_slot_is_vacant`
+  - `host_zygote_primary_admission_requires_bound_pid_lineage`
+  - `refused_handshake_closes_incoming_scm_rights_descriptors`
+- Added same-PID log-sink reset test in `logd_route.rs`.
+
+### Host Zygote smoke blockers fixed to complete live verification
+
+These were present before this slice and blocked the live `ACOS_ART_ZYGOTE=on` smoke after the peer fixes.
+
+1. **Guest log sink inheritance across nested PID namespaces.** The keeper and its sandboxed child both have PID `2` in their own PID namespaces. `artshim.c`'s `getpid()` reconnect rule did not detect the change, so app logs went to the keeper's logd. The smoke failed at step 5 `assert_log` with `AcosCounter` lifecycle entries absent from session logcat. `artshim.c` now exports `acosart_log_reset`, `Nat.resetLogSink` calls it through `binder_driver.c`, and `ZygoteApp` calls it after the child enters its own mount namespace. The same-PID test in `logd_route.rs` passes. Final live smoke has `AcosCounter` entries in session logcat and zero in the keeper log.
+2. **Probe control identity.** The forked zygote child inherits the keeper environment, so `launch.rs` now carries `control_session` in the appended session argv lines. `LaunchMain` parses these lines and updates its control identity. The live smoke probes are accepted without `PROCESS_PID_MISMATCH`.
+3. **`z2fork.c` delayed binds.** `z4_apply_binds` no longer calls `clock_gettime` over the `nanosleep` timespec. `z4_libc_base` reads up to `1 MiB` of `/proc/self/maps`.
+
+### Scenario evidence
+
+- `counter`: PASS, 24/24 steps.
+- `external-app-files`: PASS.
+- `mproc3-two-process`: PASS.
+- `negative/external-app-files-wrong`: pinned `ASSERTION_FAILED`.
+- Final workability report: `.cache/verify/workability-20261221T170152Z.json`, archived to `/home/user/acos-evidence/v0100/SJ-fix-peer-r2/scenarios-final.json`.
+
+### Unresolved failures and limitations
+
+- No failing named Rust test, release build, Host Zygote smoke step, required scenario (apart from the intentionally pinned negative case), doc check, layout check, or diff check remains.
+- The shared `.cache/z3-build` was not modified. The local build used `/tmp/opencode/sjfix-z3-build`.
+- Compiler warnings in the build logs are pre-existing and unrelated to this slice.
+- This slice was not pushed as a PR. Only branch `v0100/finish-sj-fix-peer-r2` is pushed to `origin`.
+
+### Metrics impact
+
+No release metric table, baseline, module count, or startup-path baseline changed. This slice adds one startup control-file handshake and one log-sink reset call in the Host Zygote path. Raw evidence remains outside Git. Only this worktree's `.cache/target` was removed after evidence collection.

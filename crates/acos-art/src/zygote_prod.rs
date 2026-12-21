@@ -221,6 +221,10 @@ pub type ZygoteResult<T> = std::result::Result<T, ZygoteError>;
 pub struct ZygoteChild {
     pub tag: u32,
     pub child_pid: u32,
+    /// The forked warden PID translated from the keeper's PID namespace into
+    /// the host PID namespace. `SO_PEERCRED` on the host listener reports host
+    /// PIDs, so this is the value the primary listener is bound to.
+    pub host_pid: u32,
     pub run_root: PathBuf,
 }
 
@@ -229,6 +233,7 @@ impl ZygoteChild {
         serde_json::json!({
             "tag": self.tag,
             "child_pid": self.child_pid,
+            "host_pid": self.host_pid,
             "run_root": self.run_root.display().to_string(),
         })
     }
@@ -541,6 +546,11 @@ impl PersistentZygote {
             crate::session_data::remove_tree(&path)?;
             fs::create_dir_all(&path)?;
         }
+        // The primary listener lives in a private sibling directory, outside
+        // the shared `sock/` mounted at `/dev/socket` in secondary processes.
+        let peer_primary = dir.join("peer");
+        crate::session_data::remove_tree(&peer_primary)?;
+        fs::create_dir_all(&peer_primary)?;
         // X1Z: the per-session scoped Landlock plan lives under `seccomp/`; a
         // previous child's plan must never survive into a fresh session.
         crate::session_data::remove_tree(&dir.join("seccomp"))?;
@@ -560,6 +570,9 @@ impl PersistentZygote {
             "spawned",
             "reaped",
             "pid",
+            "expected_pid",
+            "expected_pid.ack",
+            "expected_pid.ack.tmp",
         ] {
             match fs::remove_file(dir.join(name)) {
                 Ok(()) => {}
@@ -642,7 +655,7 @@ impl PersistentZygote {
             (format!("/sessions/{tag}/run/app-lib"), "/data/app-lib"),
             (format!("/sessions/{tag}/sock"), "/dev/socket"),
             (
-                format!("/sessions/{tag}/sock/peer.sock"),
+                format!("/sessions/{tag}/peer/peer.sock"),
                 "/data/acos-launch.sock",
             ),
         ];
@@ -685,13 +698,33 @@ impl PersistentZygote {
     ///
     /// ZPROD5: the contract timeout alone is not a diagnosis. A launcher that
     /// exits before it writes `<plan>/<tag>/argv` (measured: `acos serve`'s bench
-    /// cohort, where the session dir pushed `sock/peer.sock` past `sun_path` and
+    /// cohort, where the session dir pushed `peer/peer.sock` past `sun_path` and
     /// the launcher died with `io: path must be shorter than SUN_LEN`) left the
     /// engine waiting the full 180 s with nothing but the *keeper's* log. Here the
     /// caller passes `peer_gone`, which returns `Some(reason)` as soon as the
     /// launcher can no longer answer; the reason becomes the `ZYGOTE_DEAD` detail
     /// (the launcher's exit status and its stderr tail, not a timeout).
     pub fn wait_contract_with<F>(
+        &mut self,
+        tag: u32,
+        timeout: Duration,
+        peer_gone: F,
+    ) -> ZygoteResult<()>
+    where
+        F: FnMut() -> Option<String>,
+    {
+        self.wait_argv_with(tag, timeout, peer_gone)?;
+        self.publish_binds(tag)
+    }
+
+    /// Wait only for the launcher's `<plan>/<tag>/argv` contract.
+    ///
+    /// The Host Zygote spawn path needs this split: the child waits inside the
+    /// sandbox for `<tag>/binds`, so the host forks, binds the keeper-confirmed
+    /// child PID to the session's primary listener, and only then publishes
+    /// `binds`. That ordering removes any race where the child connects before
+    /// its expected PID is known.
+    pub fn wait_argv_with<F>(
         &mut self,
         tag: u32,
         timeout: Duration,
@@ -704,7 +737,6 @@ impl PersistentZygote {
         let started = Instant::now();
         while started.elapsed() < timeout {
             if argv.is_file() {
-                self.publish_binds(tag)?;
                 return Ok(());
             }
             if !self.alive() {
@@ -744,10 +776,18 @@ impl PersistentZygote {
             .ok_or_else(|| {
                 ZygoteError::Contract(format!("spawn ack for tag {tag} named no pid"))
             })?;
+        let host_pid = self.keeper_pid().and_then(|keeper| {
+            resolve_host_child_pid(keeper, child_pid)
+        }).ok_or_else(|| {
+            ZygoteError::Contract(format!(
+                "spawn ack for tag {tag} named pid {child_pid} with no matching host process under the keeper"
+            ))
+        })?;
         self.last_child.insert(tag, child_pid);
         Ok(ZygoteChild {
             tag,
             child_pid,
+            host_pid,
             run_root: dir.join("run"),
         })
     }
@@ -931,6 +971,83 @@ pub fn read_pid(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// Parse `/proc/<pid>/status` `NSpid:` (outermost to innermost namespace).
+fn proc_nspid(pid: u32) -> Option<Vec<u32>> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find(|line| line.starts_with("NSpid:"))?;
+    let values: Vec<u32> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|value| value.parse().ok())
+        .collect();
+    if values.is_empty() {
+        None
+    } else {
+        Some(values)
+    }
+}
+
+/// Host parent PID from `/proc/<pid>/stat`.
+fn proc_ppid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let mut fields = stat[close + 1..].split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+fn is_descendant_of(pid: u32, ancestor: u32) -> bool {
+    let mut current = pid;
+    for _ in 0..64 {
+        let Some(ppid) = proc_ppid(current) else {
+            return false;
+        };
+        if ppid == ancestor {
+            return true;
+        }
+        if ppid <= 1 || ppid == current {
+            return false;
+        }
+        current = ppid;
+    }
+    false
+}
+
+/// Translate a keeper-reported child PID into the host PID namespace.
+///
+/// The keeper's zygote forks children inside its own PID namespace, while the
+/// session launcher's listener sees `SO_PEERCRED` PIDs in the host namespace.
+/// Find the unique descendant of the keeper launcher whose innermost `NSpid`
+/// matches the reported PID. The matched process is the forked warden, which
+/// stays as ancestor of the sandboxed app process that connects to the peer.
+fn resolve_host_child_pid(keeper_pid: u32, local_pid: u32) -> Option<u32> {
+    let entries = fs::read_dir("/proc").ok()?;
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == keeper_pid {
+            continue;
+        }
+        let Some(nspid) = proc_nspid(pid) else {
+            continue;
+        };
+        if nspid.last().copied() != Some(local_pid) {
+            continue;
+        }
+        if is_descendant_of(pid, keeper_pid) {
+            matches.push(pid);
+        }
+    }
+    if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        None
+    }
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> ZygoteResult<()> {
     let tmp = path.with_extension("tmp");
     {
@@ -940,6 +1057,38 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> ZygoteResult<()> {
     }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Write the keeper-confirmed child PID into the session's private control
+/// file (`0600`, atomic rename). The session launcher watches this file and
+/// binds the value to its primary listener before any guest can be admitted.
+pub fn write_expected_pid(dir: &Path, pid: u32) -> ZygoteResult<()> {
+    let path = dir.join("expected_pid");
+    let tmp = dir.join("expected_pid.tmp");
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(format!("{pid}\n").as_bytes())?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Read the session launcher's acknowledgement that it bound the PID: returns
+/// the acknowledged PID only when the file is a private regular file of ours.
+pub fn read_expected_pid_ack(dir: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let path = dir.join("expected_pid.ack");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
+        return None;
+    }
+    fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 fn describe_status(status: std::process::ExitStatus) -> String {
@@ -1229,7 +1378,7 @@ mod tests {
         let data_guest = format!("/session-data/{data_name}\t/data/app-data");
         assert!(text.contains(&data_guest), "{text}");
         assert!(
-            text.contains("/sessions/3/sock/peer.sock\t/data/acos-launch.sock"),
+            text.contains("/sessions/3/peer/peer.sock\t/data/acos-launch.sock"),
             "{text}"
         );
         let view_source = format!("/session-data/{data_name}.storage/{package}");
@@ -1350,12 +1499,24 @@ plan="$ACOS_ZYGOTE_PLAN_DIR"
 [ "$ACOS_ZYGOTE_PERSIST" = "1" ] || { echo "not persistent" >&2; exit 64; }
 echo "epoch=$$.1 boot_ms=13" > "$plan/ready"
 echo 2 > "$plan/zygote.pid"
-n=100
 while read -r verb tag; do
   case "$verb" in
-    spawn) n=$((n+1)); echo "pid=$n" > "$plan/$tag/spawned"; echo "$n" > "$plan/$tag/pid" ;;
-    kill) p=$(cat "$plan/$tag/pid" 2>/dev/null); echo "status=0x9 pid=$p" > "$plan/$tag/reaped" ;;
-    exit) exit 0 ;;
+    spawn)
+      sh -c 'while kill -0 '"$$"' 2>/dev/null; do sleep 0.05; done' &
+      child=$!
+      echo "pid=$child" > "$plan/$tag/spawned"
+      echo "$child" > "$plan/$tag/pid"
+      ;;
+    kill)
+      p=$(cat "$plan/$tag/pid" 2>/dev/null)
+      [ -n "$p" ] && kill -9 "$p" 2>/dev/null
+      [ -n "$p" ] && wait "$p" 2>/dev/null
+      echo "status=0x9 pid=$p" > "$plan/$tag/reaped"
+      ;;
+    exit)
+      for p in $(cat "$plan"/*/pid 2>/dev/null); do kill -9 "$p" 2>/dev/null; done
+      exit 0
+      ;;
   esac
 done < "$plan/cmd"
 "#,
@@ -1401,19 +1562,22 @@ done < "$plan/cmd"
         write_session_contract(&keeper.session_dir(0), "com.example.zprod.proto");
         keeper.publish_binds(0).unwrap();
         let first = keeper.spawn(0).expect("spawn is acked");
-        assert_eq!(first.child_pid, 101);
-        assert_eq!(keeper.child_pid_of(0), Some(101));
+        assert!(first.child_pid > 0);
+        assert_eq!(first.host_pid, first.child_pid);
+        assert_eq!(keeper.child_pid_of(0), Some(first.child_pid));
 
         // The reset: kill one child, wipe its run root, fork one fresh child from
         // the same zygote (same pid, same boot epoch).
         let (previous, fresh) = keeper.reset(0, false).expect("reset is acked");
+        let first_pid = first.child_pid;
         assert_eq!(
             previous,
-            Some(101),
+            Some(first_pid),
             "the reply must name the child it killed"
         );
-        assert_eq!(
-            fresh.child_pid, 102,
+        assert!(fresh.child_pid > 0);
+        assert_ne!(
+            fresh.child_pid, first_pid,
             "a genuinely different process answered"
         );
         assert_ne!(fresh.child_pid, previous.unwrap());
@@ -1423,9 +1587,11 @@ done < "$plan/cmd"
             b"keep",
             "a task reset preserves app data"
         );
+        let second_pid = fresh.child_pid;
         let (previous, fresh) = keeper.reset(0, true).expect("data-clearing reset is acked");
-        assert_eq!(previous, Some(102));
-        assert_eq!(fresh.child_pid, 103);
+        assert_eq!(previous, Some(second_pid));
+        assert!(fresh.child_pid > 0);
+        assert_ne!(fresh.child_pid, second_pid);
         assert!(!state.exists(), "a data-clearing reset removes app data");
         assert_eq!(
             keeper.boot_epoch(),
@@ -1732,7 +1898,7 @@ int main(int argc, char **argv) {
         let package = "com.example.z2.pkg";
         let sibling = "com.example.z2.sibling";
         write_session_contract(&session_dir, package);
-        fs::write(session_dir.join("sock/peer.sock"), b"peer").unwrap();
+        fs::write(session_dir.join("peer/peer.sock"), b"peer").unwrap();
         make_fifo(&session_dir.join("guest.fifo")).unwrap();
         let data_name = crate::session_data::zygote_data_name(&key().dir_name(), tag);
         let app_data = crate::session_data::zygote_data_path(&key().dir_name(), tag).unwrap();
