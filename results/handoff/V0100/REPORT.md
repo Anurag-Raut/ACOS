@@ -3945,3 +3945,99 @@ Vinyl Music Player 1.11.0 (`e387f130f269d64334882bc71a4c8610124cf53f8312b91568b0
 - Measured host transaction overhead: first auto-attach `createSession` median `2.234 µs`, warm `0.651 µs`, explicit-off refusal `18.225 µs`.
 - Replay metrics: Fossify `launch_wall_ms=4268`, `peak_rss_mib=65`; Vinyl `launch_wall_ms=4169`, `peak_rss_mib=73`; scenario pair positive `2541 ms`, negative twin `1824 ms`, explicit-off negative `1235 ms`.
 - Only this worktree's disposable `.cache/target` is removed after evidence collection. Shared caches, sysroots, and other worktrees were not modified.
+
+## MP-verify · Proof with system app fixtures present (`v0100/finish-mp-verify`)
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Base | `37b7ad1c20e2108da9baa9c8cef7b624c5c3683c` (`origin/release/0.10.0`) |
+| Branch | `v0100/finish-mp-verify` |
+| System fixtures | `permissioncontroller.apk` `16865` bytes (`566b77abb3d98d4b13d45cd49ebffb550054d9af2eb0dca8eab529c4365f8391`), `systemui.apk`, `launcher.apk`, `settings.apk`, `media-probe.apk` (`16787` bytes, `b4dd3134d278897b5f36b1380d9b20ed905d776210c4a56e7552005ec7e4f668`) |
+| Release build | Success (`1m 03s`) for `acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`; `acos` SHA-256 `b4af4c266be78c7f3adc33f6968c35ee5aee1d723821dee0919868d244b7f97b` |
+| Fossify replay | `result=works` in `run-app-set.py` (`launch_wall_ms=4397`, `first_frame_ms=4076`, `peak_rss_mib=87`, `guest_exit=0`, `5` unsupported APIs, zero `PERMISSION_UI_UNAVAILABLE`, zero `ISessionManager:1`, zero `ISessionController:35`) |
+| Fossify replay UI state | **Stopped on the permission dialog.** Both `tree/1.json` and `tree/24.json` show the `com.android.permissioncontroller` dialog. The runner's two taps hit `Don't ask again` at `(540,532)`, not `Allow` or `Deny`. |
+| Fossify explicit live run | **Reached Fossify's own main UI.** Granted `READ_MEDIA_AUDIO` then `POST_NOTIFICATIONS`; observed `All tracks` / `0 Tracks` main UI; tapped `Albums`; observed `No items found.` (`albums_placeholder`). `guest_exit=0`, zero crash, zero `PERMISSION_UI_UNAVAILABLE`. |
+| KDE Connect replay | `result=crash`, `code=APP_CRASHED`, `guest_exit=1`, `launch_wall_ms=4094`, `peak_rss_mib=65`, `0` unsupported APIs, zero `PERMISSION_UI_UNAVAILABLE`. New earlier blocker: `NullPointerException` in `MdnsDiscovery.<init>` during `BackgroundService.onCreate`. No UI tree (`tree/` absent, no first frame). |
+| Product code changed | None (proof and report only) |
+| Checks | `tools/verify/check-layout.sh` and `git diff --check` after this report append |
+| Evidence root | `/home/user/acos-evidence/v0100/MP-verify/` (untracked outside Git) |
+
+### Commands
+
+```bash
+git checkout -B v0100/finish-mp-verify 37b7ad1c20e2108da9baa9c8cef7b624c5c3683c
+ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh
+ln -sfn /home/user/acos/.cache/webview .cache/webview
+ACOS_APP_ONLY="permissioncontroller systemui launcher settings media-probe" \
+  tools/art-runtime/run-exclusive.sh --task v0100-finish-mp-verify -- \
+  tools/guard/guarded.sh --mem 12G --time 1800 -- \
+  env ACOS_APP_ONLY="permissioncontroller systemui launcher settings media-probe" \
+  ACOS_GUARDED=1 tools/build/build-apps.sh
+source tools/dev/agent-env.sh
+export CARGO_TARGET_DIR="$PWD/.cache/target" TMPDIR=/tmp ACOS_ART_SLOTS=2
+tools/art-runtime/run-exclusive.sh --task v0100-finish-mp-verify -- \
+  tools/guard/guarded.sh --mem 12G --time 1800 -- \
+  cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview
+tools/art-runtime/run-exclusive.sh --task v0100-finish-mp-verify -- \
+  tools/guard/guarded.sh --mem 12G --time 1800 -- \
+  python3 tools/compat/run-app-set.py \
+  --acos "$CARGO_TARGET_DIR/release/acos" \
+  --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch \
+  --json-out /home/user/acos-evidence/v0100/MP-verify/fossify-sweep.json \
+  --only "Fossify Music Player"
+tools/art-runtime/run-exclusive.sh --task v0100-finish-mp-verify -- \
+  tools/guard/guarded.sh --mem 12G --time 1800 -- \
+  python3 tools/compat/run-app-set.py \
+  --acos "$CARGO_TARGET_DIR/release/acos" \
+  --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch \
+  --json-out /home/user/acos-evidence/v0100/MP-verify/kdeconnect-sweep.json \
+  --only "KDE Connect"
+```
+
+`ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` reported the missing worktree guard as expected. Sourcing `tools/dev/agent-env.sh` then built `.cache/arm64-guard/libacos_seccomp_guard.so` (`55a73d54413e8eeeb3356c37681bc098470afe3342936f10d762f1072f908e63`).
+
+The explicit live verification used one `run-exclusive.sh` + `guarded.sh` invocation with a private daemon and runtime directory. It ran `acos serve --detach --json --engine art --idle-timeout 300`, `acos launch ... --engine art --keep --json`, `acos session observe --tree --full --json`, `acos session tap --text Allow --settle content --json`, `acos session observe --screenshot ...`, and `acos session tap --text Albums --settle content --json`.
+
+### Fossify Music Player 1.8.6 replay evidence
+
+- Name and hash check: `Fossify Music Player 1.8.6`, `bdc2adc4e75399838eebda71b53906902ab7db2df8674d9f8700bb85b17c7b92`.
+- Runner row: `result=works`, `code="-"`, `cause="launched, tree 6 nodes, 2 tap(s) OK"`.
+- Scratch: `compat-run/159043`, session `s_cli-356445a529323ef8`; runner PID `159043`, daemon PID `159045`, guest PID `2`.
+- Module attach: `launch.json`/`live-session.json` report `system.permissions` `state=attached`, `profile=real`, `auto="manifest declares android.permission.READ_MEDIA_AUDIO"`. Logcat has `I/AcosPermController: created names=android.permission.READ_MEDIA_AUDIO ... package=org.fossify.musicplayer`.
+- Absence counts in `logs/logcat.txt`: `PERMISSION_UI_UNAVAILABLE=0`, `ISessionManager:1=0`, `ISessionController:35=0`.
+- UI trees: `tree/1.json` and `tree/24.json` each have `18` recursive nodes (`6` visible text/clickable nodes). Both show `Permission controller` with title `Allow org.fossify.musicplayer to access?`, permission `read audio files from shared storage`, `Don't ask again`, `Deny`, and `Allow`. The tree did not show Fossify's main activity UI.
+- Both tap steps in `live-session.json` are at `x=540.0, y=532.0`, which is the `Don't ask again` checkbox bounds `[63,490][1017,574]`. The generic runner `works` verdict therefore does not prove Fossify reached its own UI.
+- `session-exit.json`: `outcome=ok`, `guest_exit=0`, `wall_ms=2442`, `5` unsupported APIs (`IAudioFlingerService` codes `23`, `35`, `41`; `IActivityClientController` codes `10`, `6`).
+
+### Fossify explicit live verification evidence
+
+- Artifacts: `/home/user/acos-evidence/v0100/MP-verify/live-fossify/artifacts/s_cli-96a10221e7653e42/`; daemon PID `166762`; guest cgroup `run-p166999-i114580`.
+- `launch.json`: `ok=true`, `kept=true`, `modules=[core real, system.permissions real (auto: manifest declares android.permission.READ_MEDIA_AUDIO)]`.
+- Tree 1 (`tree/1.json`, daemon path `tree/1.json`): `READ_MEDIA_AUDIO` dialog. Nodes: `Allow org.fossify.musicplayer to access?`, `read audio files from shared storage`, `Don't ask again`, `Deny`, `Allow`, `Permission controller`. `acos session tap --text Allow --settle content` returned `ok=true`.
+- Tree 2 (`tree/2.json`, daemon path `tree/132.json`): `POST_NOTIFICATIONS` dialog. Nodes: `Allow org.fossify.musicplayer to access?`, `show notifications`, `Don't ask again`, `Deny`, `Allow`, `Permission controller`. `acos session tap --text Allow --settle content` returned `ok=true`.
+- Tree 3 (`tree/3.json`, daemon path `tree/190.json`): Fossify main UI, `12` nodes: `Search` (image and text), `Sort by`, `Equalizer`, `More options`, `All tracks`, `0 Tracks`, and bottom navigation `Playlists`, `Folders`, `Artists`, `Albums`, `Tracks`.
+- Tap response: `acos session tap --text Albums --settle content` returned `ok=true`.
+- Tree 4 (`tree/4.json`, daemon path `tree/297.json`): Albums tab, `11` nodes: same toolbar and bottom navigation plus `No items found.` (`org.fossify.musicplayer:id/albums_placeholder`). This proves the live UI responds to a tap.
+- Screenshots: `shots/fossify-main.png` (`94492` bytes, `md5=8c76f92ede287b960e053ce96943f140`, `sha256=927c94e8ac477de6990d91cd57d6399c5723263d954ebdc653648e0ce803087a`); `shots/fossify-after-tap.png` (`94565` bytes, `md5=126b04ef1bd8988eb0b40dbefbf2051c`, `sha256=098d0f2ebda2090e6c6d08f1a7a2ada31fedb502b670f9dda3bcbd408fd4015d`).
+- Logcat counts: `PERMISSION_UI_UNAVAILABLE=0`, `ISessionManager:1=0`, `ISessionController:35=0`, `AcosPermController=6`, `FATAL EXCEPTION=0`, `SQLiteCantOpen=0`, `System.exit=0`. `AcosPermController` lines show `allow names=android.permission.READ_MEDIA_AUDIO results=granted` and `allow names=android.permission.POST_NOTIFICATIONS results=granted`.
+- `session-exit.json`: `outcome=ok`, `guest_exit=0`, `guest_signal=null`, `guest_crash=null`, `activity_resumed=true`, `application_created=true`, `wall_ms=6787`, `9` unsupported APIs (`IAudioFlingerService` codes `23`, `35`, `41`; `IActivityClientController` codes `10`, `6`), zero permission UI failures.
+- Note: `acos session status` and launch `activity` label report `org.fossify.musicplayer.activities.SplashActivity.Green`, while the observed UI tree and logcat show Fossify `MainActivity` content. The UI tree and tap response are the authoritative proof of the rendered activity.
+
+### KDE Connect 1.37.6 replay evidence
+
+- Name and hash check: `KDE Connect 1.37.6`, `a92205901130f86ca66aaad1d01efe410f2b866282125a560ae2ea224c05df54`.
+- Runner row: `result=crash`, `code=APP_CRASHED`, `cause="... java.lang.RuntimeException: Unable to create service org.kde.kdec..."`.
+- Scratch: `compat-run/167789`, session `s_cli-61e68a4e65737931`; guest cgroup `run-p167893-i181305`.
+- `session-exit.json`: `outcome=crash`, `guest_exit=1`, `code=GUEST_EXIT_AFTER_RESUME`, `wall_ms=295`, `unsupported_apis=[]`.
+- Crash: `LOOPER_THREW` / `RuntimeException: Unable to create service org.kde.kdeconnect.BackgroundService`, caused by `NullPointerException: Attempt to invoke virtual method 'java.lang.Class java.lang.Object.getClass()' on a null object reference` at `org.kde.kdeconnect.backends.lan.MdnsDiscovery.<init>` line `39`, through `LanLinkProvider.<init>` -> `BackgroundService.registerLinkProviders` -> `BackgroundService.onCreate:97`.
+- Absence counts in `logs/logcat.txt`: `PERMISSION_UI_UNAVAILABLE=0`, `ISessionManager:1=0`, `ISessionController:35=0`, `AcosPermController=0`. The run has no `tree/` directory and no first frame because the guest crashed before its first live frame.
+- KDE Connect is still not working: the permission UI blocker is not reached; a new earlier `MdnsDiscovery` null dereference blocks it.
+
+### Checks and limitations
+
+- `tools/verify/check-layout.sh` and `git diff --check` were run after the report append.
+- No Rust or Java product code was changed.
+- Raw evidence stays outside Git under `/home/user/acos-evidence/v0100/MP-verify/`.
+- The Fossify generic runner result `works` is not sufficient proof by itself because its taps stayed on the permission dialog; the explicit live run supplies the real main-UI and tap-response proof.
