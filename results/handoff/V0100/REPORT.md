@@ -3112,6 +3112,152 @@ No release metric table update. The only timing recorded is the `0.25s` live Zyg
 | `tools/bench/isolated/run.sh --tier modules --arm invalid` | Exit 2; output preserved at `.cache/MI.b3MBsD/rejected`; `grep -F 'invalid choice'` matched `run-metrics.py: error: argument --arm: invalid choice: 'invalid' (choose from 'matrix', 'media', 'keystore')` |
 | `python3 tools/tests/test-metrics-compare.py` | Exit 0; `65` passed, `0` failed (release comparison unchanged) |
 | `tools/verify/check-layout.sh` | Exit 0; `check-layout: ok` |
+
+## K0 · Re-establish the K5b condition table (`v0100/finish-k0`)
+
+| Item | Value |
+|---|---|
+| Branch | `v0100/finish-k0` |
+| Base | `d97db03ea88c81fe57e01ad1ac6de2c78bd8dd9b` (`origin/release/0.10.0`) |
+| Head | This commit (report committed with the scoped work) |
+| Scope files | `tools/keystore-k5b/run.sh`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/MainActivity.java`, `results/handoff/V0100/REPORT.md` |
+| Required tests | `keystore_module`: 5 passed, 0 failed; selected scenarios: `total=3 passed=2 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0` (negative `ASSERTION_FAILED`); K5b phases: fidelity 45/45, xsession A 3/3 + B 8/8, explicit real 45/45, explicit off 2/2, inherited-on hazard 45/45, default off 2/2 |
+| Replay | Element X 26.12.0 and Wire 4.36.0 both `crash` / `APP_CRASHED`, `KeyStoreException: AndroidKeyStore not found`; identical before and after |
+| Layout and diff | `tools/verify/check-layout.sh` -> `check-layout: ok`; `git diff --check` -> exit 0 |
+| Metrics impact | No production source or runtime change, no release metric table update, no performance claim |
+| Local report | `results/handoff/V0100/REPORT.md` (this section); raw evidence is preserved at `~/acos-evidence/v0100/K0/` and `.cache/K0.RehuFM/` and is not committed |
+
+### Summary
+
+The baseline K5b driver was broken because it still used the plain-DEX `acos-art run` vehicle. Commit `c1b2d18d7` removed `app-data` creation from `ArtRoot::new_run_dir`, and the plain-DEX launcher does not bind `/data/app-data`, so the probe provider install failed with `ProviderException: ACOS keystore: cannot create /data/app-data/dev.acos.fixtures.keystoreprobe/acos-keystore`. The driver now uses the real app path, `acos-art launch --apk fixtures/build/apps/keystore-probe.apk --until activity-resumed --service security.keystore:<real|off>`, with private per-phase data roots and the existing `run-exclusive.sh` + `guarded.sh` wrapper. The original baseline driver failure and manual baseline runs are preserved under `.cache/K0.RehuFM/before/`.
+
+The K5b condition table is re-established as 45 live fidelity checks (38 historical K5b/K5c checks + 4 existing checks + 3 new checks), 3 session-A checks, 8 cross-session B checks, and 2 default-off checks. Every check is required by name and count in `run.sh`; a missing, renamed, duplicate, truncated or extra check fails the phase. Historical counts are not treated as a current pass: the current driver reports 45/45, 3/3, 8/8 and 2/2 on the real app path.
+
+### Implementation
+
+- `tools/keystore-k5b/run.sh`:
+  - Replaced the hardcoded-SDK `javac`/`d8` probe-dex build and `acos-art run` phases with `acos-art launch --apk ... --until activity-resumed`. The fixture APK is built separately through `tools/build/build-apps.sh` with `ACOS_APP_ONLY=keystore-probe`; `run.sh` requires no SDK path.
+  - Validates the launch JSON (`outcome=ok`, `application_created=true`, `activity_launched=true`, `guest_exit=0`, `guest_signal=null`, `KEYPROBE start mode=<mode>`) and extracts `KEYPROBE` JSON records from `.logs[].message` (stdout is only a tail).
+  - Uses `ACOSLAUNCH_RESUME_MS=60000` for the 15 s fidelity hold and `ACOSLAUNCH_RESUME_MS=120000` for the 30 s session-A hold; the launch resume budget defaults to 12 s.
+  - Requires the exact live check sets: 45 fidelity names, 3 session-A names, 8 cross-session names (4 fixed + 4 dynamic `xsession.path_absent[...]`), and 2 default-off names. The summary record must agree with the check count and mode.
+  - Keeps `fidelity` with a host-side live measurement of `entries.properties` mode (observed `600`) and a copy of the file while the guest is alive. Session A's app-data is copied out live (`copy_rc=0`, key file mode `600`, A alive during B `yes`); B runs concurrently.
+  - Adds `explicit_real` (clean environment, module real), `explicit_off` (inherited `ACOS_ART_KEYSTORE=on`, module explicit off), and `inherited_on` (module omitted, inherited `ACOS_ART_KEYSTORE=on`, measures the implicit opt-in hazard). Keeps `default_off` through `acos launch --engine art` with a short private daemon socket and private runtime directory.
+- `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`:
+  - Self-install now runs only when neither `AndroidKeyStore` nor `ACOSKeyStoreDiagnostic` is present, so the app path's explicit real and explicit off providers are tested rather than shadowed.
+  - Strengthened `fidelity.userauth.refused` to require the refusal message, added `fidelity.strongbox.refused`, `fidelity.storage.app_readable_backing`, and `fidelity.limits.provider_boundary`, and shortened `fidelity.certificate_entry` detail so logd cannot truncate the JSON record.
+  - Updated mode documentation to the `acos-art launch` app path.
+- `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/MainActivity.java`:
+  - Updated the stale `acos-art run`/`acos launch` mode comment to describe the current app-path driver.
+
+### K5b condition table: historical 38 fidelity checks
+
+All 38 historical checks are present and pass in the current `fidelity` phase (45/45 total). The baseline manual explicit-real launch ran 42 checks (these 38 plus the 4 existing additions) and reported 42/42; the baseline driver itself did not reach them (0/0, `FAIL`).
+
+| # | K5b condition | Live check name | Current result |
+|---:|---|---|---|
+| 1 | provider present when real is attached | `fidelity.provider` | pass |
+| 2 | reset/fresh session has empty store | `fidelity.store_empty_at_start` | pass |
+| 3 | `KeyInfo.keySize` honest | `fidelity.keyinfo.size` | pass |
+| 4 | `KeyInfo.purposes` honest | `fidelity.keyinfo.purposes` | pass |
+| 5 | `isInsideSecureHardware=false`, software security level | `fidelity.keyinfo.software` | pass |
+| 6 | origin generated | `fidelity.keyinfo.origin` | pass |
+| 7 | alias reported | `fidelity.keyinfo.alias` | pass |
+| 8 | block modes / digests reported | `fidelity.keyinfo.digests_modes` | pass |
+| 9 | creation date reported | `fidelity.creation_date` | pass |
+| 10 | AES-GCM roundtrip with AAD | `fidelity.cipher.roundtrip` | pass |
+| 11 | impossible purposes rejected at generation | `fidelity.purposes.impossible_rejected` | pass |
+| 12 | encrypt-only key allows encrypt | `fidelity.purpose.encrypt_only_allows_encrypt` | pass |
+| 13 | purposes enforced at use (encrypt-only refuses decrypt) | `fidelity.purpose.encrypt_only_refuses_decrypt` | pass |
+| 14 | refusal not retried by a foreign provider | `fidelity.refusal.no_foreign_provider` | pass |
+| 15 | control proves foreign provider is visible | `fidelity.refusal.control_foreign_provider_visible` | pass |
+| 16 | refusal is stable on retry | `fidelity.refusal.stable` | pass |
+| 17 | JCA secret handle is opaque | `fidelity.opaque.secret` | pass |
+| 18 | randomized-encryption-required enforced | `fidelity.randomized_iv_refused` | pass |
+| 19 | randomized IV refusal has no foreign provider | `fidelity.randomized_iv_no_foreign_provider` | pass |
+| 20 | RSA sign-only key allows sign | `fidelity.purpose.rsa_sign_only_allows_sign` | pass |
+| 21 | JCA private handle is opaque | `fidelity.opaque.private` | pass |
+| 22 | public key stays X.509 | `fidelity.opaque.public_x509` | pass |
+| 23 | RSA sign-only refuses encrypt | `fidelity.purpose.rsa_sign_only_refuses_encrypt` | pass |
+| 24 | RSA refusal has no foreign provider | `fidelity.refusal.rsa_no_foreign_provider` | pass |
+| 25 | HMAC sign purpose allowed | `fidelity.purpose.sign_allowed` | pass |
+| 26 | validity start enforced | `fidelity.validity.not_yet_valid` | pass |
+| 27 | validity end enforced | `fidelity.validity.expired` | pass |
+| 28 | import honours `ProtectionParameter` | `fidelity.import.protection_parameter` | pass |
+| 29 | imported secret origin/size/opacity | `fidelity.import.secret` | pass |
+| 30 | generated asymmetric key has certificate chain | `fidelity.chain.verifies` | pass |
+| 31 | RSA `KeyInfo` size/purposes/software | `fidelity.keyinfo.rsa` | pass |
+| 32 | EC chain and key size | `fidelity.chain.ec` | pass |
+| 33 | attestation refused explicitly | `fidelity.attestation.refused` | pass |
+| 34 | user-auth requirement refused, not downgraded | `fidelity.userauth.refused` | pass |
+| 35 | key file 0600, directory 0700 | `fidelity.persist.mode_0600` | pass |
+| 36 | no group/world permissions | `fidelity.persist.no_group_world` | pass |
+| 37 | absent alias is structured | `fidelity.absent_alias` | pass |
+| 38 | unsupported algorithm is structured | `fidelity.unsupported_algorithm` | pass |
+
+### Existing additions and new K0 coverage
+
+| Check | Purpose | Current result |
+|---|---|---|
+| `fidelity.get_entry.secret` | `getEntry` returns `SecretKeyEntry` | pass |
+| `fidelity.cipher.gcm_alg_params` | GCM `AlgorithmParameters` decrypt path | pass |
+| `fidelity.verify.store_public_key` | signature verifies with store public key | pass |
+| `fidelity.certificate_entry` | `getCertificate` / `getEntry` trusted certificate entry | pass |
+| `fidelity.strongbox.refused` | StrongBox request refused with `no StrongBox` | pass |
+| `fidelity.storage.app_readable_backing` | JCA handle opaque (`encoded=null`, `format=null`) while the app reads its own backing file and `k_aes.material` is present (`base64_chars=44`) | pass |
+| `fidelity.limits.provider_boundary` | public provider identity is `AndroidKeyStore`, class `dev.acos.art.SoftwareKeyStore`, info `ACOS session-private software keystore` | pass |
+
+`describeLimits()` is package-private in the guest harness classloader and is not loadable from app code (`ClassNotFoundException` in the app classloader). K0 therefore measures the public provider boundary and storage facts rather than calling that helper. This is recorded as a K1 gap, not hidden.
+
+### Cross-session checks (8 historical B checks, counted individually)
+
+| # | Check | Current result |
+|---:|---|---|
+| 1 | `control.own_alias_readable` | pass |
+| 2 | `control.own_file_readable` | pass |
+| 3 | `xsession.alias_absent` | pass |
+| 4 | `xsession.path_absent[A host private-a.txt]` | pass (absent) |
+| 5 | `xsession.path_absent[A host entries.properties]` | pass (absent) |
+| 6 | `xsession.path_absent[/data/app-data/<pkg>/files/keystore-probe/private-a.txt]` | pass (absent) |
+| 7 | `xsession.path_absent[/data/app-data/<pkg>/acos-keystore/entries.properties]` | pass (readable but B's own keystore, no A material) |
+| 8 | `xsession.host_root_absent` | pass (no `/home` in guest root) |
+
+Session A also runs and passes `create.key`, `create.private_file`, and `create.paths` (3/3). The live copy `xsession-a-live-copy=0`, A's key file mode `600`, and `xsession-a-alive-during-b=yes` are recorded in `summary.tsv`.
+
+### Explicit real, explicit off, and implicit opt-in hazard
+
+| Phase | Invocation | Result |
+|---|---|---|
+| `fidelity` | clean env, `--service security.keystore:real`, mode `fidelity` | 45/45 pass; host `entries.properties` mode `600` |
+| `explicit_real` | clean env, `--service security.keystore:real`, mode `launch_fidelity` | 45/45 pass |
+| `explicit_off` | inherited `ACOS_ART_KEYSTORE=on`, `--service security.keystore:off`, mode `default_off` | 2/2 pass; provider list has `ACOSKeyStoreDiagnostic`, no `AndroidKeyStore` |
+| `inherited_on` | module omitted, inherited `ACOS_ART_KEYSTORE=on`, mode `launch_fidelity` | 45/45 pass: legacy env promotes the module to real; implicit opt-in hazard is real and measured |
+| `default_off` | `acos launch --engine art`, env unset, no module | 2/2 pass; `AndroidKeyStore not found`, provider absent |
+
+### JCA opacity, storage boundary, package isolation, and K4 boundary
+
+- **JCA opacity is not storage opacity.** `fidelity.opaque.*` and `fidelity.storage.app_readable_backing` measure both facts separately: JCA key handles expose no encoded bytes or format, but this is an in-process software keystore, and the app process can read its own `entries.properties` backing file and the Base64 key material (`k_aes.material=present`, 44 Base64 characters). The provider is `SECURITY_LEVEL_SOFTWARE`; it is not a TEE, StrongBox, attestation, or user-auth boundary.
+- **Package isolation.** Keys live under `/data/app-data/<package>/acos-keystore` with directory `0700` and file `0600`. Each `acos-art launch` gets a separate per-run `/data/app-data` bind; session B cannot see session A's alias, host paths, or private files, while B's own in-sandbox `entries.properties` is readable and contains no A material. K0 measures cross-session same-package isolation; a separate two-package same-session isolation test is not part of this slice.
+- **Implicit opt-in hazard.** Omitting `security.keystore` is not enough to keep the provider off when the host environment carries `ACOS_ART_KEYSTORE=on`: `launch.rs` reconciles the inherited value into a real module and the provider is active (measured 45/45 in `inherited_on`). Explicit `security.keystore:off` suppresses the inherited value and keeps the honest failure (measured 2/2 in `explicit_off`). K4 must not rely on omission as an off guarantee.
+- **Trusted operation boundary required before K4.** Because app code can read its own backing material, K4 must not present this store as device-secure storage. Before K4 enables it for app paths, the product needs a trusted operation boundary (or an explicit documented compatibility label) that keeps key material outside app-readable storage or clearly limits the security claim. The current measured boundary is software compatibility only.
+
+### Commands and counts
+
+All commands ran with `TMPDIR=/tmp`, `ACOS_ART_SLOTS=2`, private sockets, `source tools/dev/agent-env.sh`, `CARGO_TARGET_DIR=$PWD/.cache/target`, and `run-exclusive.sh` + `guarded.sh --mem 12G --time 1800` for builds/ART/replay.
+
+| Command | Result |
+|---|---|
+| `ACOS_APP_ONLY=keystore-probe release_guard tools/build/build-apps.sh` | Exit 0; `fixtures/build/apps/keystore-probe.apk` (24979 bytes) |
+| `release_build` (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Exit 0; `Finished release profile [optimized] target(s) in 16.63s` |
+| `release_guard cargo test -p acos-services --test keystore_module` | `5 passed; 0 failed; 0 ignored` |
+| `tools/keystore-k5b/run.sh <run>/fidelity fidelity` | PASS; `45/45 checks pass`; host keystore file mode `600` |
+| `tools/keystore-k5b/run.sh <run>/xsession xsession` | PASS; A `3/3`, B `8/8`; live copy `0`, mode `600`, A alive during B `yes` |
+| `tools/keystore-k5b/run.sh <run>/explicit-real explicit_real` | PASS; `45/45 checks pass` |
+| `tools/keystore-k5b/run.sh <run>/explicit-off explicit_off` | PASS; `2/2 checks pass` |
+| `tools/keystore-k5b/run.sh <run>/inherited-on inherited_on` | PASS; `45/45 checks pass` (hazard measurement) |
+| `tools/keystore-k5b/run.sh <run>/default-off default_off` | PASS; `2/2 checks pass` |
+| `release_scenarios "scenario:keystore-software,scenario:keystore-off,scenario:negative/security-keystore-off-wrong"` | `ok=True total=3 passed=2 pinned_failed=1 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; negative `ASSERTION_FAILED` |
+| `art_run python3 tools/compat/run-app-set.py --acos .cache/target/release/acos --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch --json-out <run>/sweep.json --only "Element X,Wire 4.36.0"` | Exit 0; 2 apps, both `crash` / `APP_CRASHED`; jq schema/hash check `true` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
 | `git diff --check` | Exit 0 |
 
 ### Before and after evidence
@@ -3240,3 +3386,28 @@ The archived `LaunchMain.java` hunk replaces each bind-list `ProviderInfo.applic
 ### Metric impact
 
 - No release metric values, baselines, comparison thresholds or release publication behavior changed. Module sampling uses separate `acos-module-sample/1` and `acos-module-metrics-report/1` records. The guarded Python tests took about `0.1s`; no performance claim is made. The disposable `.cache/target` directory was removed after evidence collection.
+
+- **Before (preserved `.cache/K0.RehuFM/before/`):**
+  - Original `run.sh` fidelity phase: `FAIL`, `0/0 checks pass`, guest wrote no keystore file; stderr root cause `ProviderException: ACOS keystore: cannot create /data/app-data/dev.acos.fixtures.keystoreprobe/acos-keystore`.
+  - Original `run.sh` xsession phase: `FAIL`, session A never wrote `private-a.txt`; same provider-creation root cause.
+  - Baseline manual explicit-real `acos-art launch --service security.keystore:real` with `launch_fidelity`: `pass=42 fail=0` (historical 38 + 4 existing additions); baseline manual explicit-off with inherited `ACOS_ART_KEYSTORE=on` and `--service security.keystore:off`: `default_off pass=2 fail=0`.
+  - Baseline scenarios: `total=3 passed=2 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0`.
+  - Baseline Element X / Wire replay: both `crash` / `APP_CRASHED`; Element X `MainActivity.onCreate` and Wire `WireApplication` fail with `java.security.KeyStoreException: AndroidKeyStore not found`; sweep schema jq check passed and hashes matched.
+- **After (preserved `.cache/K0.RehuFM/after/`, copied to `~/acos-evidence/v0100/K0/`):**
+  - `fidelity` 45/45, host `entries.properties` mode `600`, no group/world access; `xsession` A 3/3, B 8/8, live copy rc 0, mode 600, A alive during B; `explicit_real` 45/45; `explicit_off` 2/2; `inherited_on` 45/45; `default_off` 2/2.
+  - Selected scenarios remain `2 passed / 1 pinned negative ASSERTION_FAILED / 0 failed / 0 false passes`.
+  - Element X 26.12.0 and Wire 4.36.0 remain `crash` / `APP_CRASHED` with the same `AndroidKeyStore not found` signature; hashes still match the pinned values and `jq` schema check returned `true`.
+  - `tools/verify/check-layout.sh` and `git diff --check` pass.
+
+### Unresolved failures and limitations
+
+- **Element X and Wire remain crashed by design until K4 activation.** Both still fail at `AndroidKeyStore not found` because `security.keystore` is off by default; the baseline and after signatures match exactly. This is a pinned pre-activation condition, not an unaccounted K0 failure.
+- **Stale comment in `LaunchMain.java:296-306`.** It still describes the provider as a compatibility shim with "no KeyInfo/attestation claims", which is no longer accurate. `LaunchMain.java` is outside K0 scope and was not edited.
+- **K1 gaps recorded for follow-up.** `SoftwareKeyStore.checkSpec` rejects user-auth, StrongBox, and attestation requests, but `setUnlockedDeviceRequired(true)` is not rejected; `describeLimits()` is package-private and unreachable from app code; persistence/retention policy and two-package same-session isolation are not exercised by this driver.
+- **Storage is not secure storage.** The in-process software store is readable by the app process that owns it; JCA opacity does not change that. K4 must define the trusted operation boundary before treating it as a security feature.
+- **No TEE/StrongBox/attestation/user-auth.** Those requests are refused explicitly; no hardware-backed security claim is made.
+- **Evidence location.** Raw logs and JSON are not committed; they are preserved at `~/acos-evidence/v0100/K0/` and `.cache/K0.RehuFM/`. Only this worktree's disposable `.cache/target` was removed after evidence collection.
+
+### Metrics impact
+
+No production source or runtime change; only the K5b driver, the probe fixture, and this report changed. No release metric table was updated and no performance claim is made. The only recorded wall times are the incremental release build (`16.63s`) and the K5b phase runs; the guarded K5b runs passed without unexpected resource pressure (root filesystem 78% used, below the 85% limit).
