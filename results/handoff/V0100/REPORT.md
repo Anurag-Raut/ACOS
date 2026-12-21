@@ -2983,3 +2983,54 @@ The first three attempts failed in test setup, not in WebView behavior. Their lo
 - No production source or runtime change. The changes are fixture arms, a provider timing log line, the new heavy test and this report.
 - Final pair test wall was `9.35 s` under the `12G` / `1800s` guard; broker idle exit wait was `4955 ms`; role A and role B teardown took `31 ms` and `26 ms`.
 - Scenario pair walls were `1247 ms` (positive pass) and `6381 ms` (negative `ASSERTION_FAILED`).
+
+## MI · Add a fixed isolated measurement mode
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mi` |
+| Base | `fca1cbbcf0d6a174db3154fbc22df2f73e1367f4` |
+| Scope | Parser, container-isolation validation, manifest validation, sample aggregation and report schema for `--tier modules`; live collection deferred to MI2 |
+| Changed files | `tools/bench/run-metrics.py`, `tools/bench/test_run_metrics.py`, `results/handoff/V0100/REPORT.md` |
+| Acceptance | `test_run_metrics.py` 33 passed; `test_metrics_truth.py` 4 passed; `bash -n tools/bench/isolated/run.sh` passed; invalid arm rejected with `invalid choice`; `check-layout: ok`; `git diff --check` clean |
+| Live collection | Placeholder `collect_module_samples` returns an incomplete report with an explicit error until MI2 replaces it; no live pass is claimed |
+| Local report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Implementation
+
+- Added `--tier modules` with named `--arm {matrix,media,keystore}`, `--batch`, `--concurrency`, `--reps` and existing `--out`. `matrix` requires batch `1..6`; `media` and `keystore` require a nonempty batch ID; concurrency is `1` or `5`; reps is `1..5`.
+- Reserved five `matrix` controls for MG8 (`reference`, `candidate-off`, `scripted-fcm`, `microg-installed-unused`, `microg-active`) and five separate first-use controls for each MA service (`pre-auto-unused`, `candidate-omitted-unused`, `explicit-off`, `omitted-first-use`, `explicit-attached`).
+- Required `ACOS_METRICS_ISOLATION=container` and the existing container-isolated host gate. Host mode is rejected before manifest loading. Existing isolated runner, entrypoint, privileges, lock, guard, cgroups and release path were not changed.
+- Added `acos-module-inputs/1` manifest validation at private `.cache/module-inputs/manifest.json`: schema, 64-hex workload hash, exact arm inventories, nonempty inputs, relative paths only, no `..` or symlink escapes, file existence and SHA-256 matches.
+- Added `acos-module-metrics-report/1` aggregation with top-level `complete`, `isolation`, `errors`, `failures`, `off_work`, `egress_attempts`, `batch_id`, `identity`, `workload_sha256` and per-arm `arms[control].samples`. Sample validation rejects Host mode, incomplete PID sets, missing or negative monotonic timing, bad workload hashes, failed verdicts, absent labels, mixed concurrency, missing Host costs and Host costs mixed into Session metrics. `complete` requires all required arm/repetition samples to verify.
+- Added explicit module-tier refusal for `--accept-baseline` and `--emit-release`. Release comparison and publication behavior is unchanged.
+- Kept live sampling out of this slice. `collect_module_samples` returns an explicit incomplete report error; MI2 owns the live sampler.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` | Shared prerequisites linked; exited 1 only because the per-worktree arm64 guard was not built under `ACOS_NO_GUARD_BUILD=1`. The later `source tools/dev/agent-env.sh` built that guard in `3.03 s`; this slice is pure Python and did not use it. |
+| `release_guard python3 tools/bench/test_run_metrics.py` | Exit 0; `33` tests passed, `0` failed (`0.058 s`) |
+| `release_guard python3 tools/bench/test_metrics_truth.py` | Exit 0; `4` tests passed, `0` failed (`0.005 s`) |
+| `bash -n tools/bench/isolated/run.sh` | Exit 0 |
+| `tools/bench/isolated/run.sh --tier modules --arm invalid` | Exit 2; output preserved at `.cache/MI.b3MBsD/rejected`; `grep -F 'invalid choice'` matched `run-metrics.py: error: argument --arm: invalid choice: 'invalid' (choose from 'matrix', 'media', 'keystore')` |
+| `python3 tools/tests/test-metrics-compare.py` | Exit 0; `65` passed, `0` failed (release comparison unchanged) |
+| `tools/verify/check-layout.sh` | Exit 0; `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### Before and after evidence
+
+- Before at base `fca1cbbcf0d6a174db3154fbc22df2f73e1367f4`: `test_run_metrics.py` had `4` tests (partial-baseline checks only); `test_metrics_truth.py` had `4` passing tests; `run-metrics.py` had no `modules` tier, no `--arm`, no manifest validation and no module report fields.
+- After: `test_run_metrics.py` has `33` passing tests covering parser choices, invalid arm `invalid choice`, argument ranges, Host-mode rejection, manifest relative-path and hash validation, per-arm aggregation, required-sample completeness, first-use arm separation, PID/timing/verdict/label/concurrency/Host-cost rejection, identity/batch requirements and module publication refusal.
+- After: `test_metrics_truth.py` still passes `4/4`; `test-metrics-compare.py` still passes `65/65`; the guarded isolated dry run rejects `--arm invalid` with the exact `invalid choice` input error.
+
+### Unresolved failures and limitations
+
+- MI2 owns live collection. A valid `--tier modules` run currently emits an incomplete report (`complete: false`, exit `2`) with the explicit collection error; it cannot claim a pass until MI2 implements sampling.
+- No private `.cache/module-inputs/manifest.json` exists in this worktree yet. MG8 and MA must create it with the `acos-module-inputs/1` schema validated here.
+- `--batch` accepts any nonempty ID for `media` and `keystore`; only `matrix` enforces `1..6`.
+
+### Metric impact
+
+- No release metric values, baselines, comparison thresholds or release publication behavior changed. The module report uses a separate schema and separate arm samples. Pure-Python test time is about `0.06 s`; the disposable `.cache/target` directory was removed after evidence collection.
