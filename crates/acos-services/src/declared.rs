@@ -10,11 +10,19 @@
 //!
 //! Reply values:
 //!
-//! * `IAppOpsService.checkOperation` → `MODE_ALLOWED` (0) for a non-restricted
-//!   op, or for a permission-gated op whose runtime permission is present in
-//!   the PMS manifest-grant set. A permission-gated op without a grant returns
-//!   `MODE_ERRORED` (2), matching `AppOpsManager.checkOp` on a device where the
-//!   permission is a hard restriction — never a default success.
+//! * `IAppOpsService.checkOperation` / `checkOperationRaw` /
+//!   `checkAudioOperation` → `MODE_ALLOWED` (0) when the caller's live
+//!   [`crate::permissions::PermissionStore`] grants the op's API-34 permission,
+//!   `MODE_ERRORED` (2) when it does not, and `MODE_IGNORED` (1) for ops whose
+//!   AOSP default mode is ignored. Switched ops (41/42 → coarse location,
+//!   and the other API-34 switches) use their switch op's permission. The
+//!   caller may only query its own uid, or any uid with
+//!   `UPDATE_APP_OPS_STATS`, and the package must belong to that uid.
+//! * `IAppOpsService.shouldCollectNotes` → the pinned Android 14 r75 policy
+//!   over API-34 permission metadata. It is independent of grants and never
+//!   implies asynchronous note collection or callback delivery.
+//! * `note*`/`start*`/`finish*`/`set*`/watching/history calls are rejected with
+//!   [`ServiceError::UnsupportedAndroidApi`]; no callback is delivered.
 //! * `IPermissionManager.getPermissionFlags` → 0, `shouldShowRequestPermission-
 //!   Rationale` → false, and the runtime-permission mutators are **recorded**
 //!   no-ops (they would change system state on Android, so they are reported as
@@ -100,6 +108,231 @@ fn char_sequence_arg(args: &[Value], i: usize) -> Option<String> {
 // IAppOpsService
 // ---------------------------------------------------------------------------
 
+/// `AppOpsManager._NUM_OP` in API 34 (`AppOpsManager.java:1590`).
+const OP_COUNT: i32 = 148;
+
+/// One API-34 `AppOpsManager.sAppOpInfos` row, indexed by op code.
+#[derive(Debug, Clone, Copy)]
+struct AppOpMeta {
+    /// `APP_OPS_PLATFORM_OPS`: the permission `AppOpsManager.opToPermission`
+    /// returns, or `None` when the op has no permission mapping.
+    permission: Option<&'static str>,
+    /// `AppOpsManager.opToSwitch`: `-1` means the op is its own switch.
+    switch_code: i16,
+    /// `AppOpsManager.opToDefaultMode`: 0 allowed, 1 ignored, 2 errored,
+    /// 3 default.
+    default_mode: i32,
+    /// `AppOpInfo.forceCollectNotes`.
+    force_collect_notes: bool,
+}
+
+const fn op(
+    permission: Option<&'static str>,
+    switch_code: i16,
+    default_mode: i32,
+    force_collect_notes: bool,
+) -> AppOpMeta {
+    AppOpMeta {
+        permission,
+        switch_code,
+        default_mode,
+        force_collect_notes,
+    }
+}
+
+// API 34 r75 `AppOpsManager.sAppOpInfos` (index 96 is the OP_NONE slot).
+const APP_OPS: [AppOpMeta; 148] = [
+    op(Some("android.permission.ACCESS_COARSE_LOCATION"), -1, 0, false), //   0 OP_COARSE_LOCATION
+    op(Some("android.permission.ACCESS_FINE_LOCATION"), -1, 0, false), //   1 OP_FINE_LOCATION
+    op(None, 0, 0, false), //   2 OP_GPS
+    op(Some("android.permission.VIBRATE"), -1, 0, false), //   3 OP_VIBRATE
+    op(Some("android.permission.READ_CONTACTS"), -1, 0, false), //   4 OP_READ_CONTACTS
+    op(Some("android.permission.WRITE_CONTACTS"), -1, 0, false), //   5 OP_WRITE_CONTACTS
+    op(Some("android.permission.READ_CALL_LOG"), -1, 0, false), //   6 OP_READ_CALL_LOG
+    op(Some("android.permission.WRITE_CALL_LOG"), -1, 0, false), //   7 OP_WRITE_CALL_LOG
+    op(Some("android.permission.READ_CALENDAR"), -1, 0, false), //   8 OP_READ_CALENDAR
+    op(Some("android.permission.WRITE_CALENDAR"), -1, 0, false), //   9 OP_WRITE_CALENDAR
+    op(Some("android.permission.ACCESS_WIFI_STATE"), 0, 0, false), //  10 OP_WIFI_SCAN
+    op(Some("android.permission.POST_NOTIFICATIONS"), -1, 0, false), //  11 OP_POST_NOTIFICATION
+    op(None, 0, 0, false), //  12 OP_NEIGHBORING_CELLS
+    op(Some("android.permission.CALL_PHONE"), -1, 0, false), //  13 OP_CALL_PHONE
+    op(Some("android.permission.READ_SMS"), -1, 0, false), //  14 OP_READ_SMS
+    op(None, -1, 1, false), //  15 OP_WRITE_SMS
+    op(Some("android.permission.RECEIVE_SMS"), -1, 0, false), //  16 OP_RECEIVE_SMS
+    op(Some("android.permission.RECEIVE_EMERGENCY_BROADCAST"), 16, 0, false), //  17 OP_RECEIVE_EMERGECY_SMS
+    op(Some("android.permission.RECEIVE_MMS"), -1, 0, false), //  18 OP_RECEIVE_MMS
+    op(Some("android.permission.RECEIVE_WAP_PUSH"), -1, 0, false), //  19 OP_RECEIVE_WAP_PUSH
+    op(Some("android.permission.SEND_SMS"), -1, 0, false), //  20 OP_SEND_SMS
+    op(Some("android.permission.READ_SMS"), 14, 0, false), //  21 OP_READ_ICC_SMS
+    op(None, 15, 0, false), //  22 OP_WRITE_ICC_SMS
+    op(Some("android.permission.WRITE_SETTINGS"), -1, 3, false), //  23 OP_WRITE_SETTINGS
+    op(Some("android.permission.SYSTEM_ALERT_WINDOW"), -1, 3, false), //  24 OP_SYSTEM_ALERT_WINDOW
+    op(Some("android.permission.ACCESS_NOTIFICATIONS"), -1, 0, false), //  25 OP_ACCESS_NOTIFICATIONS
+    op(Some("android.permission.CAMERA"), -1, 0, false), //  26 OP_CAMERA
+    op(Some("android.permission.RECORD_AUDIO"), -1, 0, false), //  27 OP_RECORD_AUDIO
+    op(None, -1, 0, false), //  28 OP_PLAY_AUDIO
+    op(None, -1, 0, false), //  29 OP_READ_CLIPBOARD
+    op(None, -1, 0, false), //  30 OP_WRITE_CLIPBOARD
+    op(None, -1, 0, false), //  31 OP_TAKE_MEDIA_BUTTONS
+    op(None, -1, 0, false), //  32 OP_TAKE_AUDIO_FOCUS
+    op(None, -1, 0, false), //  33 OP_AUDIO_MASTER_VOLUME
+    op(None, -1, 0, false), //  34 OP_AUDIO_VOICE_VOLUME
+    op(None, -1, 0, false), //  35 OP_AUDIO_RING_VOLUME
+    op(None, -1, 0, false), //  36 OP_AUDIO_MEDIA_VOLUME
+    op(None, -1, 0, false), //  37 OP_AUDIO_ALARM_VOLUME
+    op(None, -1, 0, false), //  38 OP_AUDIO_NOTIFICATION_VOLUME
+    op(None, -1, 0, false), //  39 OP_AUDIO_BLUETOOTH_VOLUME
+    op(Some("android.permission.WAKE_LOCK"), -1, 0, false), //  40 OP_WAKE_LOCK
+    op(None, 0, 0, false), //  41 OP_MONITOR_LOCATION
+    op(None, 0, 0, false), //  42 OP_MONITOR_HIGH_POWER_LOCATION
+    op(Some("android.permission.PACKAGE_USAGE_STATS"), -1, 3, false), //  43 OP_GET_USAGE_STATS
+    op(None, -1, 0, false), //  44 OP_MUTE_MICROPHONE
+    op(None, -1, 0, false), //  45 OP_TOAST_WINDOW
+    op(None, -1, 1, false), //  46 OP_PROJECT_MEDIA
+    op(None, -1, 1, false), //  47 OP_ACTIVATE_VPN
+    op(None, -1, 0, false), //  48 OP_WRITE_WALLPAPER
+    op(None, -1, 0, false), //  49 OP_ASSIST_STRUCTURE
+    op(None, -1, 0, false), //  50 OP_ASSIST_SCREENSHOT
+    op(Some("android.permission.READ_PHONE_STATE"), -1, 0, false), //  51 OP_READ_PHONE_STATE
+    op(Some("com.android.voicemail.permission.ADD_VOICEMAIL"), -1, 0, false), //  52 OP_ADD_VOICEMAIL
+    op(Some("android.permission.USE_SIP"), -1, 0, false), //  53 OP_USE_SIP
+    op(Some("android.permission.PROCESS_OUTGOING_CALLS"), -1, 0, false), //  54 OP_PROCESS_OUTGOING_CALLS
+    op(Some("android.permission.USE_FINGERPRINT"), -1, 0, false), //  55 OP_USE_FINGERPRINT
+    op(Some("android.permission.BODY_SENSORS"), -1, 0, false), //  56 OP_BODY_SENSORS
+    op(Some("android.permission.READ_CELL_BROADCASTS"), -1, 0, false), //  57 OP_READ_CELL_BROADCASTS
+    op(None, -1, 2, false), //  58 OP_MOCK_LOCATION
+    op(Some("android.permission.READ_EXTERNAL_STORAGE"), -1, 0, false), //  59 OP_READ_EXTERNAL_STORAGE
+    op(Some("android.permission.WRITE_EXTERNAL_STORAGE"), -1, 0, false), //  60 OP_WRITE_EXTERNAL_STORAGE
+    op(Some("android.permission.TURN_SCREEN_ON"), -1, 3, false), //  61 OP_TURN_SCREEN_ON
+    op(Some("android.permission.GET_ACCOUNTS"), -1, 0, false), //  62 OP_GET_ACCOUNTS
+    op(None, -1, 0, false), //  63 OP_RUN_IN_BACKGROUND
+    op(None, -1, 0, false), //  64 OP_AUDIO_ACCESSIBILITY_VOLUME
+    op(Some("android.permission.READ_PHONE_NUMBERS"), -1, 0, false), //  65 OP_READ_PHONE_NUMBERS
+    op(Some("android.permission.REQUEST_INSTALL_PACKAGES"), -1, 3, false), //  66 OP_REQUEST_INSTALL_PACKAGES
+    op(None, -1, 0, false), //  67 OP_PICTURE_IN_PICTURE
+    op(Some("android.permission.INSTANT_APP_FOREGROUND_SERVICE"), -1, 3, false), //  68 OP_INSTANT_APP_START_FOREGROUND
+    op(Some("android.permission.ANSWER_PHONE_CALLS"), -1, 0, false), //  69 OP_ANSWER_PHONE_CALLS
+    op(None, -1, 0, false), //  70 OP_RUN_ANY_IN_BACKGROUND
+    op(Some("android.permission.CHANGE_WIFI_STATE"), -1, 0, false), //  71 OP_CHANGE_WIFI_STATE
+    op(Some("android.permission.REQUEST_DELETE_PACKAGES"), -1, 0, false), //  72 OP_REQUEST_DELETE_PACKAGES
+    op(Some("android.permission.BIND_ACCESSIBILITY_SERVICE"), -1, 0, false), //  73 OP_BIND_ACCESSIBILITY_SERVICE
+    op(Some("android.permission.ACCEPT_HANDOVER"), -1, 0, false), //  74 OP_ACCEPT_HANDOVER
+    op(Some("android.permission.MANAGE_IPSEC_TUNNELS"), -1, 2, false), //  75 OP_MANAGE_IPSEC_TUNNELS
+    op(Some("android.permission.FOREGROUND_SERVICE"), -1, 0, false), //  76 OP_START_FOREGROUND
+    op(Some("android.permission.BLUETOOTH_SCAN"), -1, 0, false), //  77 OP_BLUETOOTH_SCAN
+    op(Some("android.permission.USE_BIOMETRIC"), -1, 0, false), //  78 OP_USE_BIOMETRIC
+    op(Some("android.permission.ACTIVITY_RECOGNITION"), -1, 0, false), //  79 OP_ACTIVITY_RECOGNITION
+    op(Some("android.permission.SMS_FINANCIAL_TRANSACTIONS"), -1, 3, false), //  80 OP_SMS_FINANCIAL_TRANSACTIONS
+    op(Some("android.permission.READ_MEDIA_AUDIO"), -1, 0, false), //  81 OP_READ_MEDIA_AUDIO
+    op(None, -1, 2, false), //  82 OP_WRITE_MEDIA_AUDIO
+    op(Some("android.permission.READ_MEDIA_VIDEO"), -1, 0, false), //  83 OP_READ_MEDIA_VIDEO
+    op(None, -1, 2, false), //  84 OP_WRITE_MEDIA_VIDEO
+    op(Some("android.permission.READ_MEDIA_IMAGES"), -1, 0, false), //  85 OP_READ_MEDIA_IMAGES
+    op(None, -1, 2, false), //  86 OP_WRITE_MEDIA_IMAGES
+    op(None, -1, 3, false), //  87 OP_LEGACY_STORAGE
+    op(None, -1, 0, false), //  88 OP_ACCESS_ACCESSIBILITY
+    op(None, -1, 2, false), //  89 OP_READ_DEVICE_IDENTIFIERS
+    op(Some("android.permission.ACCESS_MEDIA_LOCATION"), -1, 0, false), //  90 OP_ACCESS_MEDIA_LOCATION
+    op(None, -1, 3, false), //  91 OP_QUERY_ALL_PACKAGES
+    op(Some("android.permission.MANAGE_EXTERNAL_STORAGE"), -1, 3, false), //  92 OP_MANAGE_EXTERNAL_STORAGE
+    op(Some("android.permission.INTERACT_ACROSS_PROFILES"), -1, 3, false), //  93 OP_INTERACT_ACROSS_PROFILES
+    op(None, -1, 1, false), //  94 OP_ACTIVATE_PLATFORM_VPN
+    op(Some("android.permission.LOADER_USAGE_STATS"), -1, 3, false), //  95 OP_LOADER_USAGE_STATS
+    op(None, -1, 1, false), //  96 OP_NONE
+    op(None, -1, 3, false), //  97 OP_AUTO_REVOKE_PERMISSIONS_IF_UNUSED
+    op(None, -1, 0, false), //  98 OP_AUTO_REVOKE_MANAGED_BY_INSTALLER
+    op(None, -1, 2, false), //  99 OP_NO_ISOLATED_STORAGE
+    op(None, -1, 0, false), // 100 OP_PHONE_CALL_MICROPHONE
+    op(None, -1, 0, false), // 101 OP_PHONE_CALL_CAMERA
+    op(None, -1, 0, false), // 102 OP_RECORD_AUDIO_HOTWORD
+    op(Some("android.permission.MANAGE_ONGOING_CALLS"), -1, 3, false), // 103 OP_MANAGE_ONGOING_CALLS
+    op(None, -1, 3, false), // 104 OP_MANAGE_CREDENTIALS
+    op(Some("android.permission.USE_ICC_AUTH_WITH_DEVICE_IDENTIFIER"), -1, 3, false), // 105 OP_USE_ICC_AUTH_WITH_DEVICE_IDENTIFIER
+    op(None, -1, 0, false), // 106 OP_RECORD_AUDIO_OUTPUT
+    op(Some("android.permission.SCHEDULE_EXACT_ALARM"), -1, 3, false), // 107 OP_SCHEDULE_EXACT_ALARM
+    op(None, 1, 0, false), // 108 OP_FINE_LOCATION_SOURCE
+    op(None, 0, 0, false), // 109 OP_COARSE_LOCATION_SOURCE
+    op(Some("android.permission.MANAGE_MEDIA"), -1, 3, false), // 110 OP_MANAGE_MEDIA
+    op(Some("android.permission.BLUETOOTH_CONNECT"), -1, 0, false), // 111 OP_BLUETOOTH_CONNECT
+    op(Some("android.permission.UWB_RANGING"), -1, 0, false), // 112 OP_UWB_RANGING
+    op(None, 79, 0, false), // 113 OP_ACTIVITY_RECOGNITION_SOURCE
+    op(Some("android.permission.BLUETOOTH_ADVERTISE"), -1, 0, false), // 114 OP_BLUETOOTH_ADVERTISE
+    op(None, -1, 0, false), // 115 OP_RECORD_INCOMING_PHONE_AUDIO
+    op(Some("android.permission.NEARBY_WIFI_DEVICES"), -1, 0, false), // 116 OP_NEARBY_WIFI_DEVICES
+    op(None, -1, 0, false), // 117 OP_ESTABLISH_VPN_SERVICE
+    op(None, -1, 0, false), // 118 OP_ESTABLISH_VPN_MANAGER
+    op(None, -1, 0, false), // 119 OP_ACCESS_RESTRICTED_SETTINGS
+    op(None, -1, 0, true), // 120 OP_RECEIVE_AMBIENT_TRIGGER_AUDIO
+    op(None, -1, 0, false), // 121 OP_RECEIVE_EXPLICIT_USER_INTERACTION_AUDIO
+    op(None, -1, 0, false), // 122 OP_RUN_USER_INITIATED_JOBS
+    op(Some("android.permission.READ_MEDIA_VISUAL_USER_SELECTED"), -1, 0, false), // 123 OP_READ_MEDIA_VISUAL_USER_SELECTED
+    op(None, -1, 3, false), // 124 OP_SYSTEM_EXEMPT_FROM_SUSPENSION
+    op(None, -1, 3, false), // 125 OP_SYSTEM_EXEMPT_FROM_DISMISSIBLE_NOTIFICATIONS
+    op(None, -1, 0, false), // 126 OP_READ_WRITE_HEALTH_DATA
+    op(Some("android.permission.FOREGROUND_SERVICE_SPECIAL_USE"), -1, 3, false), // 127 OP_FOREGROUND_SERVICE_SPECIAL_USE
+    op(None, -1, 3, false), // 128 OP_SYSTEM_EXEMPT_FROM_POWER_RESTRICTIONS
+    op(None, -1, 3, false), // 129 OP_SYSTEM_EXEMPT_FROM_HIBERNATION
+    op(None, -1, 3, false), // 130 OP_SYSTEM_EXEMPT_FROM_ACTIVITY_BG_START_RESTRICTION
+    op(Some("android.permission.CAPTURE_CONSENTLESS_BUGREPORT_ON_USERDEBUG_BUILD"), -1, 3, false), // 131 OP_CAPTURE_CONSENTLESS_BUGREPORT_ON_USERDEBUG_BUILD
+    op(None, -1, 1, false), // 132 OP_DEPRECATED_2
+    op(Some("android.permission.USE_FULL_SCREEN_INTENT"), -1, 3, false), // 133 OP_USE_FULL_SCREEN_INTENT
+    op(None, -1, 0, false), // 134 OP_CAMERA_SANDBOXED
+    op(None, -1, 0, false), // 135 OP_RECORD_AUDIO_SANDBOXED
+    op(Some("android.permission.RECEIVE_SANDBOX_TRIGGER_AUDIO"), -1, 3, false), // 136 OP_RECEIVE_SANDBOX_TRIGGER_AUDIO
+    op(Some("android.permission.RECEIVE_SANDBOXED_DETECTION_TRAINING_DATA"), -1, 3, false), // 137 OP_RECEIVE_SANDBOXED_DETECTION_TRAINING_DATA
+    op(None, -1, 0, false), // 138 OP_CREATE_ACCESSIBILITY_OVERLAY
+    op(Some("android.permission.MEDIA_ROUTING_CONTROL"), -1, 3, false), // 139 OP_MEDIA_ROUTING_CONTROL
+    op(None, -1, 0, false), // 140 OP_ENABLE_MOBILE_DATA_BY_USER
+    op(None, -1, 0, false), // 141 OP_RESERVED_FOR_TESTING
+    op(None, -1, 0, false), // 142 OP_RAPID_CLEAR_NOTIFICATIONS_BY_LISTENER
+    op(None, -1, 3, false), // 143 OP_READ_SYSTEM_GRAMMATICAL_GENDER
+    op(Some("android.permission.RUN_BACKUP_JOBS"), -1, 3, false), // 144 OP_RUN_BACKUP_JOBS
+    op(None, -1, 0, false), // 145 OP_ARCHIVE_ICON_OVERLAY
+    op(None, -1, 0, false), // 146 OP_UNARCHIVAL_CONFIRMATION
+    op(Some("android.permission.LOCATION_BYPASS"), -1, 3, false), // 147 OP_EMERGENCY_LOCATION
+];
+
+fn check_operation_range(code: i32) -> Result<()> {
+    if (0..OP_COUNT).contains(&code) {
+        Ok(())
+    } else {
+        Err(ServiceError::android(
+            crate::exception::EX_ILLEGAL_ARGUMENT,
+            format!("Bad operation #{code}"),
+        ))
+    }
+}
+
+/// The pinned Android 14 r75 `AppOpsService.shouldCollectNotes` decision.
+///
+/// Validates the op, honors `forceCollectNotes`, returns false for an absent
+/// permission mapping or missing permission metadata, and otherwise true for
+/// dangerous protection or `PROTECTION_FLAG_APPOP`. The caller supplies the
+/// metadata lookup so the decision is independent of permission grants and
+/// asynchronous callback delivery.
+pub fn should_collect_notes_with<F>(code: i32, protection_level: F) -> Result<bool>
+where
+    F: FnOnce(&str) -> Option<i32>,
+{
+    if !(0..OP_COUNT).contains(&code) {
+        return Err(ServiceError::android(
+            crate::exception::EX_ILLEGAL_ARGUMENT,
+            format!("Bad opCode {code}"),
+        ));
+    }
+    let meta = &APP_OPS[code as usize];
+    if meta.force_collect_notes {
+        return Ok(true);
+    }
+    let Some(permission) = meta.permission else {
+        return Ok(false);
+    };
+    let Some(level) = protection_level(permission) else {
+        return Ok(false);
+    };
+    Ok((level & 0x0f) == 0x01 || (level & 0x40) != 0)
+}
+
 /// `IAppOpsService` state: the recorded app-op calls, per `(uid, op, package)`.
 #[derive(Debug, Default)]
 pub struct AppOpsState {
@@ -109,9 +342,10 @@ pub struct AppOpsState {
     pub notes: Vec<(i32, i32, String)>,
     /// Explicit `setMode`/`setUidMode` requests.
     pub mode_changes: Vec<(i32, i32, i32, String)>,
-    /// Runtime permissions granted to the app by its manifest / install (`-g`).
-    /// Seeded from PMS state; an empty set means `checkOperation` denies every
-    /// permission-gated op.
+    /// Legacy standalone grant list. The standard registry attaches the live
+    /// [`crate::permissions::PermissionStore`] with [`AppOpsService::with_store`]
+    /// and never reads this list; it remains only for direct standalone
+    /// construction (unit tests and harnesses without a session).
     pub granted_permissions: Vec<String>,
 }
 
@@ -122,76 +356,171 @@ impl AppOpsState {
         Self::default()
     }
 
-    /// The runtime permission that gates `code`, if the op is restricted.
-    /// Mirrors the API-34 `AppOpsManager.sOpPerms` entries the launch path can
-    /// reach.
-    fn required_permission(code: i32) -> Option<&'static str> {
-        Some(match code {
-            0 => "android.permission.ACCESS_COARSE_LOCATION",
-            1 | 2 => "android.permission.ACCESS_FINE_LOCATION",
-            4 => "android.permission.READ_CONTACTS",
-            5 => "android.permission.WRITE_CONTACTS",
-            6 => "android.permission.READ_CALL_LOG",
-            7 => "android.permission.WRITE_CALL_LOG",
-            8 => "android.permission.READ_CALENDAR",
-            9 => "android.permission.WRITE_CALENDAR",
-            13 => "android.permission.CALL_PHONE",
-            14 => "android.permission.READ_SMS",
-            15 => "android.permission.WRITE_SMS",
-            16..=22 => "android.permission.READ_SMS",
-            23 => "android.permission.WRITE_SETTINGS",
-            24 => "android.permission.SYSTEM_ALERT_WINDOW",
-            26 => "android.permission.CAMERA",
-            27 => "android.permission.RECORD_AUDIO",
-            29 => "android.permission.READ_CLIPBOARD",
-            30 => "android.permission.WRITE_CLIPBOARD",
-            41 => "android.permission.BODY_SENSORS",
-            56 => "android.permission.BODY_SENSORS",
-            59 => "android.permission.READ_EXTERNAL_STORAGE",
-            60 => "android.permission.WRITE_EXTERNAL_STORAGE",
-            62 => "android.permission.READ_PHONE_STATE",
-            _ => return None,
-        })
-    }
-
-    /// The mode Android would return for `code`: `MODE_ALLOWED` for a benign or
-    /// granted op, `MODE_ERRORED` for a permission-gated op without a grant.
-    fn mode_for(&self, code: i32) -> i32 {
-        match Self::required_permission(code) {
-            Some(perm) if self.granted_permissions.iter().any(|p| p == perm) => MODE_ALLOWED,
-            Some(_) => MODE_ERRORED,
-            None => MODE_ALLOWED,
-        }
+    fn legacy_granted(&self, permission: &str) -> bool {
+        self.granted_permissions.iter().any(|p| p == permission)
     }
 }
 
 /// `IAppOpsService` handler.
 pub struct AppOpsService {
     state: Arc<Mutex<AppOpsState>>,
+    store: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
 }
 
 impl AppOpsService {
-    /// Wrap shared state.
+    /// Wrap shared state without a session permission table.
     #[must_use]
     pub fn new(state: Arc<Mutex<AppOpsState>>) -> Self {
-        Self { state }
+        Self { state, store: None }
     }
 
-    /// Record a manifest/install permission grant for the app process (PMS).
+    /// Wrap shared state with the session's live permission table.
+    #[must_use]
+    pub fn with_store(
+        state: Arc<Mutex<AppOpsState>>,
+        store: Arc<Mutex<crate::permissions::PermissionStore>>,
+    ) -> Self {
+        Self {
+            state,
+            store: Some(store),
+        }
+    }
+
+    /// Record a manifest/install permission grant for the legacy standalone
+    /// service (no attached `PermissionStore`).
     pub fn grant_permission(&mut self, permission: impl Into<String>) {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .granted_permissions
             .push(permission.into());
     }
 
-    /// The current grant set, exposed so the boot report and tests can inspect
-    /// the app-op decision input instead of assuming a default allow.
+    /// The current legacy grant set, exposed so the boot report and tests can
+    /// inspect the decision input instead of assuming a default allow.
     #[must_use]
     pub fn granted_permissions(&self) -> Vec<String> {
-        self.state.lock().unwrap().granted_permissions.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .granted_permissions
+            .clone()
     }
+
+    fn record_check(&self, code: i32, uid: i32, package: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .checks
+            .push((code, uid, package.to_string()));
+    }
+
+    fn effective_switch(code: i32) -> i32 {
+        let switch = APP_OPS[code as usize].switch_code;
+        if switch < 0 {
+            code
+        } else {
+            i32::from(switch)
+        }
+    }
+
+    fn mode_for(
+        &self,
+        code: i32,
+        uid: i32,
+        store: Option<&crate::permissions::PermissionStore>,
+    ) -> i32 {
+        let meta = &APP_OPS[Self::effective_switch(code) as usize];
+        if let Some(permission) = meta.permission {
+            let granted = match store {
+                Some(store) => {
+                    store.check_uid_permission(uid as u32, permission)
+                        == crate::permissions::PERMISSION_GRANTED
+                }
+                None => self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .legacy_granted(permission),
+            };
+            return if granted { MODE_ALLOWED } else { MODE_ERRORED };
+        }
+        match meta.default_mode {
+            MODE_IGNORED => MODE_IGNORED,
+            MODE_ERRORED => MODE_ERRORED,
+            _ => MODE_ALLOWED,
+        }
+    }
+
+    fn check_mode(&self, code: i32, uid: i32, package: &str) -> i32 {
+        let guard = self
+            .store
+            .as_ref()
+            .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let store = guard.as_deref();
+        if let Some(store) = store {
+            if !caller_may_act_for(uid, store) || !package_valid_for_uid(store, uid, package) {
+                return MODE_ERRORED;
+            }
+        }
+        self.mode_for(code, uid, store)
+    }
+
+    fn check_package(&self, uid: i32, package: &str) -> i32 {
+        let Some(store) = self.store.as_ref() else {
+            return MODE_ERRORED;
+        };
+        let store = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !caller_may_act_for(uid, &store) || !package_valid_for_uid(&store, uid, package) {
+            return MODE_ERRORED;
+        }
+        MODE_ALLOWED
+    }
+}
+
+/// The binder caller may ask about `uid` only for itself or with the privileged
+/// app-op stats permission (root/system are the session's service identities).
+fn caller_may_act_for(uid: i32, store: &crate::permissions::PermissionStore) -> bool {
+    let caller = acos_parcel::calling_uid();
+    if caller == uid as u32 {
+        return true;
+    }
+    let caller_app_id = caller % 100_000;
+    if caller_app_id == 0 || caller_app_id == 1000 {
+        return true;
+    }
+    store.check_uid_permission(caller, "android.permission.UPDATE_APP_OPS_STATS")
+        == crate::permissions::PERMISSION_GRANTED
+}
+
+/// Validate the requested package against the published UID table. Root and
+/// system keep their AOSP special package names; an app must name a package the
+/// package manager assigned to that uid.
+fn package_valid_for_uid(
+    store: &crate::permissions::PermissionStore,
+    uid: i32,
+    package: &str,
+) -> bool {
+    if package.is_empty() {
+        return false;
+    }
+    let Ok(uid) = u32::try_from(uid) else {
+        return false;
+    };
+    let app_id = uid % 100_000;
+    if app_id == 0 {
+        return package == "root"
+            || package == "android"
+            || store.package_belongs_to_uid(uid, package);
+    }
+    if app_id == 1000 {
+        return package == "android"
+            || package == "system"
+            || store.package_belongs_to_uid(uid, package);
+    }
+    store.package_belongs_to_uid(uid, package)
 }
 
 impl ServiceObject for AppOpsService {
@@ -200,43 +529,72 @@ impl ServiceObject for AppOpsService {
             return Err(unsupported(interface, method));
         }
         let reply = match method.name.as_str() {
-            "checkOperation" => {
+            "checkOperation" | "checkOperationRaw" => {
                 let code = int_arg(args, 0);
                 let uid = int_arg(args, 1);
                 let package = str_arg(args, 2);
-                let mut st = self.state.lock().unwrap();
-                st.checks.push((code, uid, package));
-                let mode = st.mode_for(code);
-                vec![Value::Int(mode)]
-            }
-            "checkOperationRaw" => {
-                let code = int_arg(args, 0);
-                let uid = int_arg(args, 1);
-                let package = str_arg(args, 2);
-                let mut st = self.state.lock().unwrap();
-                st.checks.push((code, uid, package));
-                let mode = st.mode_for(code);
-                vec![Value::Int(mode)]
+                check_operation_range(code)?;
+                self.record_check(code, uid, &package);
+                vec![Value::Int(self.check_mode(code, uid, &package))]
             }
             "checkAudioOperation" => {
                 let code = int_arg(args, 0);
-                let st = self.state.lock().unwrap();
-                vec![Value::Int(st.mode_for(code))]
+                let uid = int_arg(args, 2);
+                let package = str_arg(args, 3);
+                check_operation_range(code)?;
+                self.record_check(code, uid, &package);
+                vec![Value::Int(self.check_mode(code, uid, &package))]
             }
             "checkPackage" => {
-                let _ = (int_arg(args, 0), str_arg(args, 1));
-                vec![Value::Int(MODE_ALLOWED)]
+                let uid = int_arg(args, 0);
+                let package = str_arg(args, 1);
+                vec![Value::Int(self.check_package(uid, &package))]
+            }
+            "shouldCollectNotes" => {
+                let code = int_arg(args, 0);
+                let collect = if let Some(store) = &self.store {
+                    let store = store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    should_collect_notes_with(code, |permission| {
+                        store.permission_protection_level(permission)
+                    })?
+                } else {
+                    should_collect_notes_with(
+                        code,
+                        crate::permission_catalog::platform_protection_level,
+                    )?
+                };
+                vec![Value::Bool(collect)]
             }
             // State-changing calls: Android would record/mutate. ACOS refuses
             // them explicitly instead of pretending they happened.
-            "noteOperation" | "startOperation" | "noteProxyOperation" | "startProxyOperation" => {
+            "noteOperation" => {
+                let code = int_arg(args, 0);
+                let uid = int_arg(args, 1);
+                let package = str_arg(args, 2);
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .notes
+                    .push((code, uid, package));
+                return Err(unsupported(interface, method));
+            }
+            "startOperation" => {
                 let code = int_arg(args, 1);
                 let uid = int_arg(args, 2);
                 let package = str_arg(args, 3);
-                self.state.lock().unwrap().notes.push((code, uid, package));
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .notes
+                    .push((code, uid, package));
                 return Err(unsupported(interface, method));
             }
-            "finishOperation" | "finishProxyOperation" => Vec::new(),
+            "noteProxyOperation" | "startProxyOperation" => {
+                return Err(unsupported(interface, method));
+            }
+            "finishOperation" | "finishProxyOperation" => return Err(unsupported(interface, method)),
             "setMode" => {
                 let code = int_arg(args, 0);
                 let uid = int_arg(args, 1);
@@ -244,7 +602,7 @@ impl ServiceObject for AppOpsService {
                 let mode = int_arg(args, 3);
                 self.state
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .mode_changes
                     .push((code, uid, mode, package));
                 return Err(unsupported(interface, method));
@@ -255,7 +613,7 @@ impl ServiceObject for AppOpsService {
                 let mode = int_arg(args, 2);
                 self.state
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .mode_changes
                     .push((code, uid, mode, String::new()));
                 return Err(unsupported(interface, method));

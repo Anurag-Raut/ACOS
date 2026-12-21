@@ -543,6 +543,32 @@ impl PermissionStore {
         })
     }
 
+    /// The `PermissionInfo.protectionLevel` bits for `permission`, using the
+    /// same metadata sources as `getPermissionInfo`: the dangerous platform
+    /// catalog and installed package declarations first, then the complete
+    /// platform protection-level table (normal/signature/appop permissions).
+    /// `None` means ACOS has no permission metadata for the name.
+    #[must_use]
+    pub fn permission_protection_level(&self, permission: &str) -> Option<i32> {
+        if let Some(info) = self.permission_description(permission) {
+            return Some(info.protection_level);
+        }
+        permission_catalog::platform_protection_level(permission)
+    }
+
+    /// True when the published UID table assigns `package` to `uid`. Used by
+    /// `IAppOpsService` to reject forged package names before answering a
+    /// check.
+    #[must_use]
+    pub fn package_belongs_to_uid(&self, uid: u32, package: &str) -> bool {
+        let Ok(uid) = i32::try_from(uid) else {
+            return false;
+        };
+        self.uid_grants
+            .iter()
+            .any(|(owner, name, _)| *owner == uid && name == package)
+    }
+
     /// `IPermissionManager.getPermissionGroupInfo`: a platform group in AOSP's
     /// own words. A group the app declared itself has no catalog row (its label
     /// would live in the app's resources, which ACOS does not resolve), so the

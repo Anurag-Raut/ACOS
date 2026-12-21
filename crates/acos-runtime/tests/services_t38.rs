@@ -397,22 +397,31 @@ fn app_ops_check_operation_is_denied_without_a_grant() {
         reply,
         vec![Value::Int(acos_services::declared::MODE_ALLOWED)]
     );
-    // A non-restricted op code is still answered MODE_ALLOWED.
+    // OP_PLAY_AUDIO = 28 has no permission and its API-34 default is allowed.
     let benign = invoke(
         &mut host,
         "appops",
         IAPP_OPS,
         "checkOperation",
-        &[
-            Value::Int(9999),
-            Value::Int(10192),
-            s("dev.acos.fixtures.helloviews"),
-        ],
+        &[Value::Int(28), Value::Int(0), s("root")],
     );
     assert_eq!(
         benign,
         vec![Value::Int(acos_services::declared::MODE_ALLOWED)]
     );
+    // An out-of-range op code throws IllegalArgumentException, as on Android.
+    let bad = invoke_err(
+        &mut host,
+        "appops",
+        IAPP_OPS,
+        "checkOperation",
+        &[Value::Int(9999), Value::Int(0), s("root")],
+    );
+    assert!(matches!(
+        bad,
+        ServiceError::Android { code, .. }
+            if code == acos_services::exception::EX_ILLEGAL_ARGUMENT
+    ));
     // A state-changing op is refused, not faked.
     let err = invoke_err(
         &mut host,
