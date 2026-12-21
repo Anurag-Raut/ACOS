@@ -276,10 +276,10 @@ elif kind == "xsession-b":
         problems.append(f"missing checks: {missing}")
     if extra:
         problems.append(f"unexpected checks: {extra}")
-    if len(paths) != 4:
-        problems.append(f"expected 4 xsession.path_absent checks, got {len(paths)}")
-    if len(names) != 8:
-        problems.append(f"expected 8 cross-session checks, got {len(names)}")
+    if len(paths) != 5:
+        problems.append(f"expected 5 xsession.path_absent checks, got {len(paths)}")
+    if len(names) != 9:
+        problems.append(f"expected 9 cross-session checks, got {len(names)}")
 elif kind == "default-off":
     if set(names) != set(DEFAULT_OFF) or len(names) != len(DEFAULT_OFF):
         problems.append(f"expected {DEFAULT_OFF}, got {names}")
@@ -340,6 +340,11 @@ phase_fidelity() {
     echo "fidelity launch rc=$rc (vault=$vault dir_mode=$dir_mode key=$keyfile mode=$mode)" >> "$PROGRESS"
     local rcf=0
     [ $rc -eq 0 ] || { echo "[k5b] FAIL fidelity: launch rc=$rc"; tail -5 "$dir/launch.err"; rcf=1; }
+    if [ -n "$vault" ] && [ -e "$vault" ]; then
+        echo "[k5b] FAIL fidelity: host vault survived launch cleanup: $vault"; rcf=1
+    elif [ -n "$vault" ]; then
+        echo -e "keystore-vault-cleaned\tyes\t$(basename "$vault")" >> "$SUMMARY"
+    fi
     if [ -n "$vault" ] && [ -n "$keyfile" ]; then
         echo -e "keystore-vault-mode\t$dir_mode\thost-vault/$(basename "$vault")" >> "$SUMMARY"
         echo -e "keystore-file-mode\t$mode\thost-vault/$(basename "$vault")/$(basename "$keyfile")" >> "$SUMMARY"
@@ -425,7 +430,7 @@ phase_xsession() {
     # the in-sandbox path a peer app would name (plus the probe's own two
     # in-sandbox defaults, deduplicated to four paths).
     env -u ACOS_ART_KEYSTORE \
-        ACOS_ART_KEYPROBE_TARGETS="$priv,$keyfile,$bin_priv" \
+        ACOS_ART_KEYPROBE_TARGETS="$priv,$keyfile,$vault,$bin_priv" \
         ACOS_ART_KEYPROBE_MODE=probe \
         "$ACOS_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
             --service security.keystore:real \
@@ -444,6 +449,11 @@ phase_xsession() {
     wait "$a_pid"; local a_rc=$?
     echo "xsession A rc=$a_rc" >> "$PROGRESS"
     [ $a_rc -eq 0 ] || { echo "[k5b] FAIL xsession: A launch rc=$a_rc"; tail -5 "$dir/a/launch.err"; rcx=1; }
+    if [ -e "$vault" ]; then
+        echo "[k5b] FAIL xsession: session A host vault survived cleanup: $vault"; rcx=1
+    else
+        echo -e "xsession-a-vault-cleaned\tyes\t$(basename "$vault")" >> "$SUMMARY"
+    fi
     extract_launch "$dir/a/launch.json" "$dir/xsession-a.jsonl" xsession-a create || rcx=1
     [ -f "$dir/xsession-a.jsonl" ] && summarise "$dir/xsession-a.jsonl" xsession-a || rcx=1
     [ -f "$dir/xsession-a.jsonl" ] && verify_names xsession-a "$dir/xsession-a.jsonl" xsession-a create || rcx=1

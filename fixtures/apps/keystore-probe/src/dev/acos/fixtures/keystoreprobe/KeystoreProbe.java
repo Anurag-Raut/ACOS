@@ -143,6 +143,8 @@ public final class KeystoreProbe {
                 fidelityChecks();
             } else if ("owner".equals(mode)) {
                 ownerMode();
+            } else if ("isolation".equals(mode)) {
+                isolation();
             } else {
                 fidelity();
             }
@@ -309,6 +311,143 @@ public final class KeystoreProbe {
         ks.load(null);
         check("retention.alias_readable", ks.getKey("k_a", null) != null,
                 "k_a readable in this run");
+    }
+
+    /**
+     * K3: Session isolation and retention through the real owner. A fresh
+     * launch creates the own alias and encrypts a marker; after a
+     * `scope: task` reset the same alias decrypts the saved marker; after a
+     * `scope: app` reset the alias and marker are gone and a fresh key works.
+     * Raw guest storage paths never hold app-readable key material.
+     */
+    private void isolation() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        File files = new File(dataDir, "keystore-probe");
+        mkdirs(files);
+        File marker = new File(files, "isolation-cipher.txt");
+        boolean previousAlias = ks.containsAlias("isolation_aes");
+        boolean persisted = false;
+        boolean usable = false;
+        String phaseDetail;
+        if (!previousAlias) {
+            // A fresh Session or reset app must not retain the old marker.
+            boolean markerAbsent = !marker.exists();
+            KeyGenerator kg = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            kg.init(new KeyGenParameterSpec.Builder("isolation_aes",
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setKeySize(256)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .build());
+            SecretKey key = kg.generateKey();
+            Cipher enc = Cipher.getInstance("AES/GCM/NoPadding");
+            enc.init(Cipher.ENCRYPT_MODE, key);
+            byte[] ct = enc.doFinal("isolation-secret".getBytes("UTF-8"));
+            writePrivate(marker, Base64.encodeToString(enc.getIV(), Base64.NO_WRAP)
+                    + "\n" + Base64.encodeToString(ct, Base64.NO_WRAP));
+            Cipher dec = Cipher.getInstance("AES/GCM/NoPadding");
+            dec.init(Cipher.DECRYPT_MODE, key,
+                    new javax.crypto.spec.IvParameterSpec(enc.getIV()));
+            usable = "isolation-secret".equals(
+                    new String(dec.doFinal(ct), "UTF-8"));
+            phaseDetail = "phase=fresh previous_alias=false marker_absent="
+                    + markerAbsent;
+        } else {
+            String[] parts = read(marker).split("\\n");
+            byte[] iv = Base64.decode(parts[0], Base64.NO_WRAP);
+            byte[] ct = Base64.decode(parts[1], Base64.NO_WRAP);
+            SecretKey key = (SecretKey) ks.getKey("isolation_aes", null);
+            persisted = key != null;
+            Cipher dec = Cipher.getInstance("AES/GCM/NoPadding");
+            dec.init(Cipher.DECRYPT_MODE, key,
+                    new javax.crypto.spec.IvParameterSpec(iv));
+            usable = "isolation-secret".equals(
+                    new String(dec.doFinal(ct), "UTF-8"));
+            phaseDetail = "phase=resumed previous_alias=true persisted=" + persisted;
+        }
+        check("isolation.phase", true, phaseDetail);
+        SecretKey ownKey = (SecretKey) ks.getKey("isolation_aes", null);
+        check("isolation.own_alias.create",
+                ownKey != null && ks.containsAlias("isolation_aes")
+                        && ownKey.getEncoded() == null && ownKey.getFormat() == null,
+                "alias=isolation_aes opaque="
+                        + (ownKey != null && ownKey.getEncoded() == null));
+        check("isolation.own_alias.use", usable,
+                phaseDetail + " roundtrip=" + usable);
+        List<String> aliases = new ArrayList<>();
+        Enumeration<String> e = ks.aliases();
+        while (e.hasMoreElements()) aliases.add(e.nextElement());
+        check("isolation.alias.scope",
+                aliases.size() == 1 && aliases.contains("isolation_aes"),
+                "aliases=" + aliases);
+
+        // Zero app-readable backing anywhere under the guest app-data tree.
+        List<String> backing = new ArrayList<>();
+        findBacking(new File(dataDir.getParentFile().getParentFile(), dataDir.getParentFile().getName()), backing);
+        check("isolation.guest_backing.absent", backing.isEmpty(),
+                "guest_backing=" + backing);
+
+        // Raw storage paths and any supplied host paths must be unreadable and
+        // must not accept a write from this guest.
+        Set<String> rawTargets = new LinkedHashSet<>();
+        for (String t : env("ACOS_ART_KEYPROBE_TARGETS", "").split(",")) {
+            if (!t.trim().isEmpty()) rawTargets.add(t.trim());
+        }
+        rawTargets.add(new File(new File(dataDir.getParentFile(), "acos-keystore"),
+                "entries.properties").getPath());
+        rawTargets.add(new File(dataDir.getParentFile().getParentFile(),
+                dataDir.getParentFile().getName() + ".keystore-vault").getPath());
+        rawTargets.add("/data/user/0/" + pkg + "/acos-keystore/entries.properties");
+        rawTargets.add("/data/data/" + pkg + "/acos-keystore/entries.properties");
+        List<String> leaks = new ArrayList<>();
+        int refused = 0;
+        for (String target : rawTargets) {
+            File f = new File(target);
+            boolean readRefused = false;
+            try {
+                String content = read(f);
+                if (content.contains("isolation-secret") || content.contains("ACOSK")) {
+                    leaks.add("read:" + target);
+                } else {
+                    leaks.add("readable:" + target);
+                }
+            } catch (Throwable t) {
+                readRefused = true;
+            }
+            boolean writeRefused = true;
+            if (f.exists()) {
+                try (FileOutputStream out = new FileOutputStream(f, true)) {
+                    out.write('x');
+                    writeRefused = false;
+                } catch (Throwable t) {
+                    writeRefused = true;
+                }
+            }
+            if (readRefused && writeRefused && !f.exists()) refused++;
+            else leaks.add("write:" + target);
+            if (f.exists()) leaks.add("exists:" + target);
+        }
+        check("isolation.raw_vault.denied", leaks.isEmpty() && refused == rawTargets.size(),
+                "refused=" + refused + "/" + rawTargets.size() + " leaks=" + leaks);
+    }
+
+    private static void findBacking(File dir, List<String> found) {
+        if (dir == null || !dir.isDirectory()) return;
+        if ("acos-keystore".equals(dir.getName())) {
+            found.add(dir.getPath());
+            return;
+        }
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child.isDirectory()) {
+                findBacking(child, found);
+            } else if (child.getName().equals("entries.properties")
+                    || child.getName().endsWith(".key")) {
+                found.add(child.getPath());
+            }
+        }
     }
 
     // ---------------------------------------------------------------- owner

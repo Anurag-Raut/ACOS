@@ -4916,3 +4916,79 @@ tools/verify/check-layout.sh && git diff --check                # ok / exit 0
 ### Metrics impact
 
 - No release metric table or baseline changed and no performance claim is made. `security.keystore` stays opt-in; AES/HMAC operations add one Binder operation session per cipher/signature/MAC, and RSA/EC add one short-lived `openssl` child per finish. Owner memory adds no extra OS process; the observed launcher process total is `17,648 kB` RSS. Raw evidence remains under `/home/user/acos-evidence/v0100/K2C/`, and only this worktree's `.cache/target` is removed after evidence collection.
+
+## K3 · Gate K5b isolation and retention (`v0100/finish-k3`)
+
+| Item | Result |
+|---|---|
+| Slice | K3 PASS |
+| Branch | `v0100/finish-k3` |
+| Base | `d64f9b10bd90756c7f1c6469f3da0cbe090b8f57` (`origin/release/0.10.0`) |
+| Head | This commit (report committed with scoped work) |
+| Changed files | `crates/acos-services/src/modules/keystore.rs`, `crates/acos-services/tests/keystore_owner.rs`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`, `tools/keystore-k5b/run.sh`, `tools/keystore-k5b/summarise.py`, `scenarios/keystore-isolation.yaml`, `scenarios/negative/keystore-isolation-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
+| Rust tests | `cargo test -p acos-services --test keystore_module --test keystore_owner`: `5 + 26 = 31 passed; 0 failed; 0 ignored` (owner tests grew from 19 to 26: 5 K3 behavior tests plus 2 child-process helper entries) |
+| K5b fidelity | `tools/keystore-k5b/run.sh "$run/fidelity" fidelity`: PASS, `100/100` named checks unchanged; vault `700`, key `600`, no group/world bits, no guest backing, vault cleaned after launch |
+| K5b xsession | `xsession`: PASS, A `3/3`, B `9/9` (vault directory path added to the denied targets), A alive during B `yes`, A vault cleaned after exit, no keystore material in copied app-data |
+| Scenario pair | `workability`: `ok=True total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0 partial=True`; positive `keystore-isolation` PASS; negative `keystore-isolation-wrong` failed with exact `ASSERTION_FAILED` (`log assertion did not hold`) |
+| Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`: exit 0 (warnings only) |
+| Fixture build | `ACOS_APP_ONLY=keystore-probe tools/build/build-apps.sh`: exit 0, `keystore-probe.apk` 49,555 bytes |
+| Docs, layout, diff | MCP docs `1 + 4 + 14 = 19 passed; 0 failed`; `modules_doc` `2 passed; 0 failed`; `tools/verify/check-layout.sh`: `check-layout: ok`; `git diff --check`: exit 0 |
+| Auto-attach | Not started. K4 remains gated on these K3 results. |
+| Raw evidence | `/home/user/acos-evidence/v0100/K3/` (build, fixture, test, fidelity, xsession, scenario logs, workability JSON, first-failure logs, patch; outside Git) |
+| Report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Commands and counts
+
+```bash
+ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh   # exit 0
+release_build                                                   # exit 0
+ACOS_APP_ONLY=keystore-probe release_guard tools/build/build-apps.sh # exit 0, 49,555 bytes
+release_guard cargo test -p acos-services --test keystore_module --test keystore_owner # 5 + 26 pass
+tools/keystore-k5b/run.sh "$run/fidelity" fidelity              # PASS 100/100
+tools/keystore-k5b/run.sh "$run/xsession" xsession              # PASS A 3/3, B 9/9
+ACOS_APP_ONLY=keystore-probe release_guard tools/build/build-apps.sh # exit 0
+release_scenarios "scenario:keystore-isolation,scenario:negative/keystore-isolation-wrong" # passed=1 pinned_failed=1
+release_docs                                                    # 19 MCP + 2 modules doc pass; layout ok
+tools/verify/check-layout.sh && git diff --check                # ok / exit 0
+```
+
+### K3 acceptance evidence
+
+| Case | Before (base `d64f9b1`) | After |
+|---|---|---|
+| K0 fidelity matrix | K2C `100/100` | `fidelity` still `100/100`; exact 100-name allowlist unchanged |
+| Simultaneous Sessions | K2C xsession A `3/3`, B `8/8` | xsession A `3/3`, B `9/9`; B also refuses A's vault directory path; host `/home` absent; A vault removed after exit |
+| Concurrent writers | No cross-process vault lock or reload before write | `concurrent_writers_serialize_same_owner_updates_across_processes`: two child processes update the same alias and create 16 unique aliases; result is 17 valid records, one per alias, no temp files, shared alias generation advanced and GCM roundtrip passes. `keystore.rs` adds exclusive directory `flock` plus reload under lock for every mutation. |
+| Same-package secondary process | Reload test existed, no secondary PID crypto control | `same_package_secondary_process_and_restart_preserve_owner_aliases`: PID 2002 reads and performs GCM roundtrip while PID 2001 owns; fresh controller PID 3001 reloads the alias, recovers secret bytes and performs GCM roundtrip |
+| Other-UID denial | Cross-package test existed | `foreign_uid_is_denied_all_owner_alias_operations`: foreign UID cannot claim owner package (`EX_SECURITY`), sees empty own namespace, cannot probe/rotate/delete/operate owner handle (`EX_SECURITY`/`EX_FOREIGN`), owner vault bytes are unchanged and owner GCM works; foreign package may only create its own separate alias |
+| Process restart and `scope: task` | Reload test existed | Same test proves fresh owner reload preserves aliases/secrets across restart; `keystore-isolation` scenario proof: first launch `phase=fresh`, `scope: task` reset relaunch reports `phase=resumed previous_alias=true persisted=true` and decrypts the saved ciphertext |
+| Crash during write and orphan temp cleanup | Vault ignored non-`.key` names and did not remove orphan temp files | `crash_and_sigkill_recovery_clean_orphans_and_keep_complete_entries`: planted `.tmp.4194303.1` and `.op-key-4194303-1.tmp` removed on reload; existing record bytes unchanged; no ghost alias; next write clean |
+| SIGKILL recovery | No owner test | Same test kills a child writer mid-loop with signal 9; all surviving `.key` records parse completely; reload cleans temp files; `k3_sigkill` alias is usable with GCM roundtrip |
+| Fresh Session, reset, destroy, cleanup | SessionData vault cleanup existed; no owner test or reset scenario | `fresh_session_reset_and_destroy_leave_no_vault_residuals`: second Session sees no alias/key; removing vault (app reset/destroy path) is not recreated by reads, leaves only `app-data` in root, and a new key creates one private `0700/0600` record with no old secret. Scenario `scope: app` reset reports `phase=fresh previous_alias=false marker_absent=true` with `fail=0`. K5b fidelity and xsession assert host vault is gone after launch cleanup. |
+| New scenario pair | No isolation pair | `scenarios/keystore-isolation.yaml` PASS (own alias create/use, `guest_backing=[]`, `raw_vault.denied refused=4/4 leaks=[]`, task persistence, app reset cleanup); `scenarios/negative/keystore-isolation-wrong.yaml` pinned-failed with exact `ASSERTION_FAILED` |
+| Private-path boundary | K2C host vault checks | K5b fidelity checks vault `700`, record `600`, no group/world bits, no guest backing, cleanup; xsession adds host vault dir denial and cleanup; scenario probe checks no `acos-keystore`/`entries.properties`/`*.key` under guest app-data and denies raw storage paths |
+
+### Design and key decisions
+
+- **Same-owner serialization:** `KeystoreOwnerService` takes an exclusive `flock` on the opened vault directory fd (no sidecar lock file) and rescans persisted records before every mutation. Two `ServiceHost` instances in separate OS processes therefore serialize same-alias replacement and retain one handle record per alias. Read-only load also locks while scanning.
+- **Crash/SIGKILL recovery:** `reload_from_dir` ignores non-`.key` temporary names except orphaned `.tmp.<pid>.<seq>` and `.op-key-<pid>-<seq>.tmp` files whose PID is no longer alive; those are unlinked under the vault lock. Atomic temp write with `fchmod 0600`, `sync_all`, `renameat`, and directory `fsync` is unchanged. Secret rotations preserve the empty public field so reloaded records stay valid.
+- **Probe and scenario:** `KeystoreProbe.java` adds adaptive `isolation` mode. A fresh launch creates `isolation_aes`, encrypts a private marker, checks own alias opacity/use, scans guest app-data for backing, and denies raw paths. Task reset decrypts the marker with the persisted alias; app reset requires the marker and alias to be absent and creates a fresh key. `tools/keystore-k5b/summarise.py` now also rejects duplicate check names, non-boolean `ok`, missing mode, and malformed entries.
+- **Private-path assertions:** K5b fidelity remains `100/100`. `xsession` adds the vault directory to the five denied path probes. K3 tests use disposable owned fixtures only.
+
+### Preserved failures and fixes
+
+- **First fidelity run:** `summarise.py` raised `TypeError: 'int' object is not iterable` after the probe passed `100/100`; the log is preserved at `/home/user/acos-evidence/v0100/K3/fidelity-first-failure.log`. Fixed by validating the retained check-entry list; the rerun passed `100/100`.
+- **First scenario run:** positive `keystore-isolation` failed at the post-task-reset log assertion because a `wait_for` step consumed the log window before `assert_log`. Evidence is preserved at `/home/user/acos-evidence/v0100/K3/scenarios-first-failure.json` and `scenarios-first-failure.log`. Moving `assert_log` directly after `reset` (matching existing reset scenarios) fixed it; the negative twin stayed pinned-failed.
+- **Owner test regression during implementation:** stricter reload exposed a rotated secret record with non-empty public bytes and absent-vault error ordering in session B. Fixed by preserving the empty public field on secret rotation and preserving foreign-handle refusal before storage-unavailable checks. All 31 Rust tests then passed.
+
+### Unresolved failures and limitations
+
+- No failed named Rust test, release build, fixture build, K5b phase, scenario, doc check, layout check, or diff check remains.
+- Directory `flock` is advisory and local to the Host filesystem; it serializes same-vault cooperative writers only. Cross-process reload clears in-memory active operation state, which is conservative for stale operations.
+- Orphan temp cleanup checks `/proc/<pid>`; a live process's temp file is never removed. A killed process's temp file is removed on the next owner load.
+- Software-only limits remain unchanged: no TEE, StrongBox, attestation, or user-auth/biometric-bound keys.
+- No full tier-2 scenario sweep or release metric run was performed. No K4 auto-attach work was started.
+
+### Metrics impact
+
+- No release metric table or baseline changed and no performance claim is made. Vault mutations add one directory `open`/`flock` and one small directory rescan per write; reads keep the one-time load scan. No extra OS process or thread is added. Raw evidence remains under `/home/user/acos-evidence/v0100/K3/`, and only this worktree's `.cache/target` is removed after evidence collection.

@@ -18,7 +18,10 @@ use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use acos_parcel::registry::{pop_calling_identity, push_calling_identity};
 use acos_parcel::{BinderId, Parcel};
@@ -85,8 +88,8 @@ impl Drop for Scratch {
     }
 }
 
-fn attach_real(scratch: &Scratch) -> SessionModules {
-    let vault = scratch.vault.to_string_lossy().into_owned();
+fn attach_real_at(vault: &Path) -> SessionModules {
+    let vault = vault.to_string_lossy().into_owned();
     let config = ModuleConfig::from_json(MODULE_ID, &json!({VAULT_DIR_KEY: vault}))
         .expect("keystore config");
     let mut session = SessionModules::new();
@@ -99,6 +102,10 @@ fn attach_real(scratch: &Scratch) -> SessionModules {
         }])
         .expect("attach security.keystore real");
     session
+}
+
+fn attach_real(scratch: &Scratch) -> SessionModules {
+    attach_real_at(&scratch.vault)
 }
 
 fn attach_off(scratch: &Scratch) -> SessionModules {
@@ -5232,5 +5239,663 @@ fn operations_bind_owner_package_pid_and_generation_and_clean_up() {
         EX_ILLEGAL_STATE,
         MSG_STALE,
     );
+    assert_no_operation_temp_files(&scratch.vault);
+}
+
+
+// ============================ K3 isolation and retention ================
+
+fn k3_aes_parcel(alias: &str, secret: &[u8]) -> Parcel {
+    import_parcel(
+        OWNER_PKG,
+        alias,
+        1,
+        "AES",
+        256,
+        3,
+        &["GCM"],
+        &["NoPadding"],
+        &[],
+        &[],
+        true,
+        test_validity(),
+        secret,
+        &[],
+        &[],
+    )
+}
+
+fn k3_gcm_roundtrip(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    info: &Info,
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let enc_begin = expect_op_status(
+        owner_begin(
+            session,
+            binder,
+            uid,
+            pid,
+            OWNER_PKG,
+            info.handle_id,
+            info.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        op_status::OK,
+    );
+    let iv = enc_begin.data.clone();
+    let encrypted = expect_op_status(
+        owner_finish(
+            session,
+            binder,
+            uid,
+            pid,
+            OWNER_PKG,
+            enc_begin.op_id,
+            plaintext,
+        ),
+        op_status::OK,
+    );
+    let dec_begin = expect_op_status(
+        owner_begin(
+            session,
+            binder,
+            uid,
+            pid,
+            OWNER_PKG,
+            info.handle_id,
+            info.generation,
+            2,
+            "AES/GCM/NoPadding",
+            &iv,
+            128,
+        ),
+        op_status::OK,
+    );
+    let decrypted = expect_op_status(
+        owner_finish(
+            session,
+            binder,
+            uid,
+            pid,
+            OWNER_PKG,
+            dec_begin.op_id,
+            &encrypted.data,
+        ),
+        op_status::OK,
+    );
+    assert_eq!(encrypted.data.len(), plaintext.len() + 16);
+    decrypted.data
+}
+
+/// Child process body for the cross-process concurrent-writer test. It is a
+/// no-op under ordinary discovery; the parent sets the vault/id env vars.
+#[test]
+fn k3_child_writer_process() {
+    let Ok(vault) = std::env::var("ACOS_K3_CHILD_VAULT") else {
+        return;
+    };
+    let id = std::env::var("ACOS_K3_CHILD_ID").expect("child id");
+    let mut session = attach_real_at(Path::new(&vault));
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+    for iter in 0..8u8 {
+        let shared = [0x40u8 + iter; 32];
+        owner_import(
+            &mut session,
+            binder,
+            OWNER_UID,
+            5001,
+            k3_aes_parcel("k3_shared", &shared),
+        );
+        let alias = format!("k3_worker_{id}_{iter}");
+        let secret = [0x80u8.wrapping_add(iter); 32];
+        owner_import(
+            &mut session,
+            binder,
+            OWNER_UID,
+            5001,
+            k3_aes_parcel(&alias, &secret),
+        );
+    }
+}
+
+/// Child process body for the SIGKILL recovery test: repeatedly replaces one
+/// alias with atomic writes until the parent kills the process.
+#[test]
+fn k3_sigkill_writer_process() {
+    let Ok(vault) = std::env::var("ACOS_K3_SIGKILL_VAULT") else {
+        return;
+    };
+    let mut session = attach_real_at(Path::new(&vault));
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+    for iter in 0..100_000u32 {
+        let mut secret = [0u8; 32];
+        secret[..4].copy_from_slice(&iter.to_le_bytes());
+        secret[31] = (iter & 0xff) as u8;
+        owner_import(
+            &mut session,
+            binder,
+            OWNER_UID,
+            5002,
+            k3_aes_parcel("k3_sigkill", &secret),
+        );
+    }
+}
+
+#[test]
+fn concurrent_writers_serialize_same_owner_updates_across_processes() {
+    let scratch = Scratch::new("k3-concurrent");
+    let exe = std::env::current_exe().expect("test executable");
+    let spawn_child = |id: &str| {
+        Command::new(&exe)
+            .args(["--exact", "k3_child_writer_process", "--nocapture"])
+            .env("ACOS_K3_CHILD_VAULT", &scratch.vault)
+            .env("ACOS_K3_CHILD_ID", id)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child writer")
+    };
+    let mut left = spawn_child("a");
+    let mut right = spawn_child("b");
+    let left_status = left.wait().expect("wait left writer");
+    let right_status = right.wait().expect("wait right writer");
+    assert!(
+        left_status.success() && right_status.success(),
+        "child writers failed: left={left_status:?} right={right_status:?}"
+    );
+
+    // One persisted record per alias and no half-written or temporary files.
+    assert_eq!(key_files(&scratch.vault).len(), 17);
+    assert_no_temp_files(&scratch.vault);
+    assert_no_operation_temp_files(&scratch.vault);
+    for name in key_files(&scratch.vault) {
+        read_vault_record(&scratch.vault.join(&name));
+    }
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+    let aliases = owner_list(&mut session, binder, OWNER_UID, 6001, OWNER_PKG);
+    assert!(aliases.contains(&"k3_shared".to_string()));
+    assert_eq!(aliases.len(), 17, "aliases={aliases:?}");
+    let shared = owner_lookup(
+        &mut session,
+        binder,
+        OWNER_UID,
+        6001,
+        OWNER_PKG,
+        "k3_shared",
+    )
+    .expect("shared alias after concurrent writers");
+    assert!(shared.generation > 1, "shared alias was updated repeatedly");
+    assert_eq!(
+        k3_gcm_roundtrip(&mut session, binder, OWNER_UID, 6001, &shared, b"concurrent"),
+        b"concurrent"
+    );
+}
+
+#[test]
+fn same_package_secondary_process_and_restart_preserve_owner_aliases() {
+    let scratch = Scratch::new("k3-restart");
+    let secret = [0x33u8; 32];
+    {
+        let mut first = attach_real(&scratch);
+        let binder = keystore_binder(&mut first);
+        set_packages(&mut first, &[(OWNER_UID, OWNER_PKG)]);
+        owner_import(
+            &mut first,
+            binder,
+            OWNER_UID,
+            2001,
+            k3_aes_parcel("k3_restart", &secret),
+        );
+        // Same-package secondary process while the first owner still lives.
+        let secondary = owner_lookup(
+            &mut first,
+            binder,
+            OWNER_UID,
+            2002,
+            OWNER_PKG,
+            "k3_restart",
+        )
+        .expect("secondary process reads same-package alias");
+        assert_eq!(
+            k3_gcm_roundtrip(&mut first, binder, OWNER_UID, 2002, &secondary, b"secondary"),
+            b"secondary"
+        );
+    }
+    // Fresh Session Controller (owner restart) over the same Session vault.
+    let mut restarted = attach_real(&scratch);
+    let binder = keystore_binder(&mut restarted);
+    set_packages(&mut restarted, &[(OWNER_UID, OWNER_PKG)]);
+    let info = owner_lookup(
+        &mut restarted,
+        binder,
+        OWNER_UID,
+        3001,
+        OWNER_PKG,
+        "k3_restart",
+    )
+    .expect("alias survives owner restart");
+    assert_eq!(vault_secret(&scratch, &info), secret);
+    assert_eq!(
+        k3_gcm_roundtrip(&mut restarted, binder, OWNER_UID, 3001, &info, b"restart"),
+        b"restart"
+    );
+    assert!(owner_delete_alias(
+        &mut restarted,
+        binder,
+        OWNER_UID,
+        3001,
+        OWNER_PKG,
+        "k3_restart"
+    ));
+    assert!(key_files(&scratch.vault).is_empty());
+    assert_no_temp_files(&scratch.vault);
+}
+
+#[test]
+fn foreign_uid_is_denied_all_owner_alias_operations() {
+    let scratch = Scratch::new("k3-other-uid");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(
+        &mut session,
+        &[(OWNER_UID, OWNER_PKG), (OTHER_UID, OTHER_PKG)],
+    );
+    let secret = [0x55u8; 32];
+    let (owner, _) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        k3_aes_parcel("k3_foreign", &secret),
+    );
+    let before = fs::read(scratch.vault.join(format!("{:016x}.key", owner.handle_id as u64)))
+        .expect("owner record bytes");
+
+    // Foreign UID cannot even claim the owner package, and cannot read,
+    // overwrite, delete or operate the owner handle through its own package.
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::LOOKUP_ALIAS,
+            alias_parcel(OWNER_PKG, "k3_foreign"),
+            OTHER_UID,
+            2002,
+        ),
+        EX_SECURITY,
+        MSG_SECURITY,
+    );
+    assert!(owner_lookup(
+        &mut session,
+        binder,
+        OTHER_UID,
+        2002,
+        OTHER_PKG,
+        "k3_foreign"
+    )
+    .is_none());
+    assert!(!owner_contains(
+        &mut session,
+        binder,
+        OTHER_UID,
+        2002,
+        OTHER_PKG,
+        "k3_foreign"
+    ));
+    assert!(!owner_delete_alias(
+        &mut session,
+        binder,
+        OTHER_UID,
+        2002,
+        OTHER_PKG,
+        "k3_foreign"
+    ));
+    for (code, parcel, message) in [
+        (
+            op::GET_INFO,
+            info_parcel(OWNER_PKG, owner.handle_id, owner.generation),
+            MSG_SECURITY,
+        ),
+        (
+            op::GET_INFO,
+            info_parcel(OTHER_PKG, owner.handle_id, owner.generation),
+            MSG_FOREIGN,
+        ),
+        (
+            op::PROBE,
+            probe_parcel(Some(OWNER_PKG), owner.handle_id, owner.generation),
+            MSG_SECURITY,
+        ),
+        (
+            op::ROTATE,
+            rotate_parcel(Some(OWNER_PKG), owner.handle_id, owner.generation, &[1u8; 32], &[]),
+            MSG_SECURITY,
+        ),
+        (
+            op::DELETE,
+            delete_parcel(Some(OWNER_PKG), owner.handle_id, owner.generation),
+            MSG_SECURITY,
+        ),
+    ] {
+        expect_exception(
+            transact(&mut session, binder, code, parcel, OTHER_UID, 2002),
+            EX_SECURITY,
+            message,
+        );
+    }
+    match transact(
+        &mut session,
+        binder,
+        op::BEGIN,
+        begin_parcel(
+            OWNER_PKG,
+            owner.handle_id,
+            owner.generation,
+            1,
+            "AES/GCM/NoPadding",
+            &[],
+            128,
+        ),
+        OTHER_UID,
+        2002,
+    ) {
+        Outcome::Exception { code, message, .. } => {
+            assert_eq!(code, EX_SECURITY);
+            assert_eq!(message, MSG_SECURITY);
+        }
+        Outcome::Ok { .. } => panic!("foreign UID operation unexpectedly succeeded"),
+    }
+
+    // Foreign package may create its own namespace alias, but the owner's
+    // record, alias, handle and bytes remain unchanged and usable.
+    let other_secret = [0x66u8; 32];
+    let (foreign, _) = owner_import(
+        &mut session,
+        binder,
+        OTHER_UID,
+        2002,
+        import_parcel(
+            OTHER_PKG,
+            "k3_foreign",
+            1,
+            "AES",
+            256,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            &other_secret,
+            &[],
+            &[],
+        ),
+    );
+    assert_ne!(foreign.handle_id, owner.handle_id);
+    assert_eq!(key_files(&scratch.vault).len(), 2);
+    let after = fs::read(scratch.vault.join(format!("{:016x}.key", owner.handle_id as u64)))
+        .expect("owner record bytes after foreign attempts");
+    assert_eq!(after, before);
+    let owner_now = owner_lookup(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2003,
+        OWNER_PKG,
+        "k3_foreign",
+    )
+    .expect("owner alias intact");
+    assert_eq!(owner_now.handle_id, owner.handle_id);
+    assert_eq!(owner_now.generation, owner.generation);
+    assert_eq!(
+        k3_gcm_roundtrip(&mut session, binder, OWNER_UID, 2003, &owner_now, b"owner"),
+        b"owner"
+    );
+}
+
+#[test]
+fn crash_and_sigkill_recovery_clean_orphans_and_keep_complete_entries() {
+    let scratch = Scratch::new("k3-crash");
+    let secret = [0x77u8; 32];
+    let (owner, _) = {
+        let mut session = attach_real(&scratch);
+        let binder = keystore_binder(&mut session);
+        set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+        owner_import(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            k3_aes_parcel("k3_keep", &secret),
+        )
+    };
+    let owner_path = scratch
+        .vault
+        .join(format!("{:016x}.key", owner.handle_id as u64));
+    let before = fs::read(&owner_path).expect("owner record");
+    // Crash during write: orphaned atomic temp and operation-key temp from a
+    // dead PID, never a visible partial alias.
+    fs::write(scratch.vault.join(".tmp.4194303.1"), b"partial-ghost-record")
+        .expect("plant partial temp");
+    fs::write(
+        scratch.vault.join(".op-key-4194303-1.tmp"),
+        b"partial-op-key",
+    )
+    .expect("plant partial op-key temp");
+
+    let mut recovered = attach_real(&scratch);
+    let binder = keystore_binder(&mut recovered);
+    set_packages(&mut recovered, &[(OWNER_UID, OWNER_PKG)]);
+    assert!(owner_contains(
+        &mut recovered,
+        binder,
+        OWNER_UID,
+        3001,
+        OWNER_PKG,
+        "k3_keep"
+    ));
+    assert!(!owner_contains(
+        &mut recovered,
+        binder,
+        OWNER_UID,
+        3001,
+        OWNER_PKG,
+        "ghost"
+    ));
+    assert_eq!(fs::read(&owner_path).expect("owner record after reload"), before);
+    assert_no_temp_files(&scratch.vault);
+    assert_no_operation_temp_files(&scratch.vault);
+    // A later write succeeds cleanly and leaves the previous alias intact.
+    let after_secret = [0x78u8; 32];
+    owner_import(
+        &mut recovered,
+        binder,
+        OWNER_UID,
+        3001,
+        k3_aes_parcel("k3_after", &after_secret),
+    );
+    assert_eq!(key_files(&scratch.vault).len(), 2);
+    assert_no_temp_files(&scratch.vault);
+    assert_no_operation_temp_files(&scratch.vault);
+    let kept = owner_lookup(
+        &mut recovered,
+        binder,
+        OWNER_UID,
+        3001,
+        OWNER_PKG,
+        "k3_keep",
+    )
+    .expect("previous alias intact");
+    assert_eq!(vault_secret(&scratch, &kept), secret);
+    assert_eq!(
+        k3_gcm_roundtrip(&mut recovered, binder, OWNER_UID, 3001, &kept, b"keep"),
+        b"keep"
+    );
+
+    // SIGKILL a child writer mid-loop on a disposable owned fixture. Every
+    // surviving record must be complete and the orphan temp list cleaned.
+    let exe = std::env::current_exe().expect("test executable");
+    let mut child = Command::new(&exe)
+        .args(["--exact", "k3_sigkill_writer_process", "--nocapture"])
+        .env("ACOS_K3_SIGKILL_VAULT", &scratch.vault)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn SIGKILL writer");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut saw_key = false;
+    while Instant::now() < deadline {
+        if key_files(&scratch.vault).iter().any(|name| {
+            fs::read(scratch.vault.join(name))
+                .map(|bytes| bytes.windows(10).any(|w| w == b"k3_sigkill"))
+                .unwrap_or(false)
+        }) {
+            saw_key = true;
+            break;
+        }
+        if let Some(status) = child.try_wait().expect("poll child") {
+            panic!("SIGKILL writer exited before kill: {status:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_key, "SIGKILL writer never produced a key before deadline");
+    // Wait briefly for at least one child write, then SIGKILL.
+    thread::sleep(Duration::from_millis(10));
+    child.kill().expect("SIGKILL writer");
+    let status = child.wait().expect("wait SIGKILL writer");
+    assert!(!status.success(), "killed child must not exit success");
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(status.signal(), Some(9), "child must die from SIGKILL");
+
+    for name in key_files(&scratch.vault) {
+        read_vault_record(&scratch.vault.join(&name));
+    }
+    let mut after_kill = attach_real(&scratch);
+    let binder = keystore_binder(&mut after_kill);
+    set_packages(&mut after_kill, &[(OWNER_UID, OWNER_PKG)]);
+    let sigkill = owner_lookup(
+        &mut after_kill,
+        binder,
+        OWNER_UID,
+        4001,
+        OWNER_PKG,
+        "k3_sigkill",
+    )
+    .expect("SIGKILL left a complete key entry");
+    assert_no_temp_files(&scratch.vault);
+    assert_no_operation_temp_files(&scratch.vault);
+    for name in key_files(&scratch.vault) {
+        read_vault_record(&scratch.vault.join(&name));
+    }
+    assert_eq!(
+        k3_gcm_roundtrip(&mut after_kill, binder, OWNER_UID, 4001, &sigkill, b"sigkill"),
+        b"sigkill"
+    );
+}
+
+#[test]
+fn fresh_session_reset_and_destroy_leave_no_vault_residuals() {
+    let scratch = Scratch::new("k3-fresh");
+    let secret = [0x91u8; 32];
+    let (owner, _) = {
+        let mut session = attach_real(&scratch);
+        let binder = keystore_binder(&mut session);
+        set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+        owner_import(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            k3_aes_parcel("k3_owned", &secret),
+        )
+    };
+    assert_eq!(mode(&scratch.vault), 0o700);
+    let key_name = format!("{:016x}.key", owner.handle_id as u64);
+    assert_eq!(mode(&scratch.vault.join(&key_name)), 0o600);
+    assert_eq!(key_files(&scratch.vault).len(), 1);
+    assert_eq!(vault_entry_names(&scratch.vault), BTreeSet::from([key_name.clone()]));
+
+    // A fresh Session has a different vault and sees no aliases or handles.
+    let fresh = Scratch::new("k3-fresh-other");
+    let mut other = attach_real(&fresh);
+    let binder = keystore_binder(&mut other);
+    set_packages(&mut other, &[(OWNER_UID, OWNER_PKG)]);
+    assert!(!owner_contains(
+        &mut other,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "k3_owned"
+    ));
+    assert!(owner_lookup(
+        &mut other,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "k3_owned"
+    )
+    .is_none());
+    assert!(!fresh.vault.join(&key_name).exists());
+
+    // `scope: app` reset / Session destroy clears the SessionData vault. The
+    // owner must not recreate storage or resurrect aliases on the next access.
+    fs::remove_dir_all(&scratch.vault).expect("clear vault as SessionData reset does");
+    assert!(!scratch.vault.exists());
+    let mut cleared = attach_real(&scratch);
+    let binder = keystore_binder(&mut cleared);
+    set_packages(&mut cleared, &[(OWNER_UID, OWNER_PKG)]);
+    assert!(!owner_contains(
+        &mut cleared,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "k3_owned"
+    ));
+    assert!(owner_lookup(
+        &mut cleared,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "k3_owned"
+    )
+    .is_none());
+    assert!(!scratch.vault.exists(), "read-only access must not recreate vault");
+    assert_eq!(
+        fs::read_dir(&scratch.root)
+            .expect("scratch root")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>(),
+        vec![std::ffi::OsString::from("app-data")]
+    );
+    // A new key after reset recreates only the private vault, with no old
+    // residual record.
+    let new_secret = [0x92u8; 32];
+    owner_import(
+        &mut cleared,
+        binder,
+        OWNER_UID,
+        2001,
+        k3_aes_parcel("k3_owned", &new_secret),
+    );
+    assert_eq!(mode(&scratch.vault), 0o700);
+    assert_eq!(key_files(&scratch.vault).len(), 1);
+    assert_ne!(vault_secret(&scratch, &owner_lookup(&mut cleared, binder, OWNER_UID, 2001, OWNER_PKG, "k3_owned").unwrap()), secret);
+    assert_no_temp_files(&scratch.vault);
     assert_no_operation_temp_files(&scratch.vault);
 }

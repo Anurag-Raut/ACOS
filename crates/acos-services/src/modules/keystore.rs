@@ -690,13 +690,7 @@ impl KeystoreOwnerService {
         let secret = Self::read_bytes(data, true)?;
         let public = Self::read_bytes(data, false)?;
         let (owner_uid, owner_pkg, owner_pid) = self.resolve_caller(&claimed)?;
-        self.ensure_loaded()?;
-        let vault = self
-            .state
-            .vault
-            .clone()
-            .ok_or_else(storage_unavailable_error)?;
-        let dir = open_vault_dir(&vault, true).map_err(|_| storage_unavailable_error())?;
+        let dir = self.lock_vault_for_write()?;
         let mut meta = KeyMeta::generic();
         meta.created_at = now_ms();
         let record = HandleRecord {
@@ -751,24 +745,35 @@ impl KeystoreOwnerService {
         let secret = Self::read_bytes(data, true)?;
         let public = Self::read_bytes(data, false)?;
         let (owner_uid, owner_pkg, _pid) = self.resolve_caller(&claimed)?;
-        self.ensure_loaded()?;
-        let current = self
-            .authorize(handle_id, generation, owner_uid, &owner_pkg)?
-            .clone();
-        let next_generation = current
-            .generation
-            .checked_add(1)
-            .ok_or_else(stale_handle_error)?;
         let vault = self
             .state
             .vault
             .clone()
             .ok_or_else(storage_unavailable_error)?;
-        let dir = open_vault_dir(&vault, false).map_err(|_| storage_unavailable_error())?;
+        let dir = if vault.exists() {
+            Some(self.lock_vault_existing()?)
+        } else {
+            self.ensure_loaded()?;
+            None
+        };
+        let current = self
+            .authorize(handle_id, generation, owner_uid, &owner_pkg)?
+            .clone();
+        let dir = dir.ok_or_else(storage_unavailable_error)?;
+        let next_generation = current
+            .generation
+            .checked_add(1)
+            .ok_or_else(stale_handle_error)?;
         let updated = HandleRecord {
             generation: next_generation,
             secret,
-            public,
+            // Secret records never carry public bytes on disk; preserve the
+            // stored empty value so an atomic rotation reloads cleanly.
+            public: if current.kind == ENTRY_SECRET {
+                current.public.clone()
+            } else {
+                public
+            },
             ..current
         };
         write_handle_file(&dir, &updated).map_err(|_| storage_unavailable_error())?;
@@ -784,16 +789,21 @@ impl KeystoreOwnerService {
         let handle_id = data.read_int64().map_err(|_| invalid_request_error())?;
         let generation = data.read_int32().map_err(|_| invalid_request_error())?;
         let (owner_uid, owner_pkg, _pid) = self.resolve_caller(&claimed)?;
-        self.ensure_loaded()?;
-        let record = self
-            .authorize(handle_id, generation, owner_uid, &owner_pkg)?
-            .clone();
         let vault = self
             .state
             .vault
             .clone()
             .ok_or_else(storage_unavailable_error)?;
-        let dir = open_vault_dir(&vault, false).map_err(|_| storage_unavailable_error())?;
+        let dir = if vault.exists() {
+            Some(self.lock_vault_existing()?)
+        } else {
+            self.ensure_loaded()?;
+            None
+        };
+        let record = self
+            .authorize(handle_id, generation, owner_uid, &owner_pkg)?
+            .clone();
+        let dir = dir.ok_or_else(storage_unavailable_error)?;
         unlink_handle_file(&dir, handle_id).map_err(|_| storage_unavailable_error())?;
         let _ = rustix::fs::fsync(&dir);
         self.state.handles.remove(&handle_id);
@@ -970,30 +980,41 @@ impl KeystoreOwnerService {
         Ok(record)
     }
 
-    fn ensure_loaded(&mut self) -> Result<()> {
-        if self.state.loaded {
-            return Ok(());
-        }
-        let Some(vault) = self.state.vault.clone() else {
-            self.state.loaded = true;
-            return Ok(());
-        };
-        if !vault.exists() {
-            self.state.loaded = true;
-            return Ok(());
-        }
-        let dir = open_vault_dir(&vault, false).map_err(|_| storage_unavailable_error())?;
+    /// Lock the vault directory and reload every persisted record. The
+    /// exclusive directory flock serializes same-vault writers in this and
+    /// other processes; no sidecar lock file is ever written into the vault.
+    fn lock_vault(&self, create: bool) -> Result<OwnedFd> {
+        let vault = self
+            .state
+            .vault
+            .clone()
+            .ok_or_else(storage_unavailable_error)?;
+        let dir = open_vault_dir(&vault, create).map_err(|_| storage_unavailable_error())?;
+        rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(|_| storage_unavailable_error())?;
+        Ok(dir)
+    }
+
+    /// Scan `dir` into the in-memory handle table, removing orphaned atomic
+    /// write and operation-key temporary files left by a crashed writer.
+    fn reload_from_dir(&mut self, dir: &OwnedFd) -> Result<()> {
         let mut names = Vec::new();
+        let mut orphans = Vec::new();
         {
             let mut entries =
-                rustix::fs::Dir::read_from(&dir).map_err(|_| storage_unavailable_error())?;
+                rustix::fs::Dir::read_from(dir).map_err(|_| storage_unavailable_error())?;
             while let Some(entry) = entries.read() {
                 let entry = entry.map_err(|_| storage_unavailable_error())?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.ends_with(".key") {
                     names.push(name);
+                } else if is_orphaned_temp(&name) {
+                    orphans.push(name);
                 }
             }
+        }
+        for orphan in orphans {
+            let _ = rustix::fs::unlinkat(dir, &orphan, rustix::fs::AtFlags::empty());
         }
         names.sort();
         let mut records = Vec::with_capacity(names.len());
@@ -1001,7 +1022,7 @@ impl KeystoreOwnerService {
             let Some(id) = parse_handle_file_name(&name) else {
                 return Err(storage_unavailable_error());
             };
-            let record = read_handle_file(&dir, id).map_err(|_| storage_unavailable_error())?;
+            let record = read_handle_file(dir, id).map_err(|_| storage_unavailable_error())?;
             if record.handle_id != id || !record_meta_valid(&record.meta) {
                 return Err(storage_unavailable_error());
             }
@@ -1029,17 +1050,50 @@ impl KeystoreOwnerService {
             if caller_pid > 0 {
                 fresh.owner_pid = caller_pid;
             }
-            write_handle_file(&dir, &fresh).map_err(|_| storage_unavailable_error())?;
-            unlink_handle_file(&dir, old_id).map_err(|_| storage_unavailable_error())?;
+            write_handle_file(dir, &fresh).map_err(|_| storage_unavailable_error())?;
+            unlink_handle_file(dir, old_id).map_err(|_| storage_unavailable_error())?;
             self.state.handles.insert(fresh.handle_id, fresh);
         }
-        let _ = rustix::fs::fsync(&dir);
+        let _ = rustix::fs::fsync(dir);
         // Any persisted key that was re-homed or reloaded keeps its current
         // generation; operations can only reference live handles, so clear
         // stale operation state after a vault reload.
         self.state.operations.clear();
+        Ok(())
+    }
+
+    fn ensure_loaded(&mut self) -> Result<()> {
+        if self.state.loaded {
+            return Ok(());
+        }
+        let Some(vault) = self.state.vault.clone() else {
+            self.state.loaded = true;
+            return Ok(());
+        };
+        if !vault.exists() {
+            self.state.loaded = true;
+            return Ok(());
+        }
+        let dir = self.lock_vault(false)?;
+        self.reload_from_dir(&dir)?;
         self.state.loaded = true;
         Ok(())
+    }
+
+    /// Take the vault lock, rescan persisted state, and return the open vault
+    /// directory for one atomic mutation. The lock drops with the returned fd.
+    fn lock_vault_for_write(&mut self) -> Result<OwnedFd> {
+        let dir = self.lock_vault(true)?;
+        self.reload_from_dir(&dir)?;
+        self.state.loaded = true;
+        Ok(dir)
+    }
+
+    fn lock_vault_existing(&mut self) -> Result<OwnedFd> {
+        let dir = self.lock_vault(false)?;
+        self.reload_from_dir(&dir)?;
+        self.state.loaded = true;
+        Ok(dir)
     }
 
     fn op_generate_symmetric(&mut self, data: &mut Parcel) -> Result<OwnerReply> {
@@ -1050,13 +1104,7 @@ impl KeystoreOwnerService {
             return Err(invalid_request_error());
         }
         let (owner_uid, owner_pkg, owner_pid) = self.resolve_caller(&claimed)?;
-        self.ensure_loaded()?;
-        let vault = self
-            .state
-            .vault
-            .clone()
-            .ok_or_else(storage_unavailable_error)?;
-        let dir = open_vault_dir(&vault, true).map_err(|_| storage_unavailable_error())?;
+        let dir = self.lock_vault_for_write()?;
         let secret = random_bytes((meta.key_size / 8) as usize)?;
         let record = HandleRecord {
             handle_id: 0,
@@ -1082,13 +1130,7 @@ impl KeystoreOwnerService {
             return Err(invalid_request_error());
         }
         let (owner_uid, owner_pkg, owner_pid) = self.resolve_caller(&claimed)?;
-        self.ensure_loaded()?;
-        let vault = self
-            .state
-            .vault
-            .clone()
-            .ok_or_else(storage_unavailable_error)?;
-        let dir = open_vault_dir(&vault, true).map_err(|_| storage_unavailable_error())?;
+        let dir = self.lock_vault_for_write()?;
         let alias = meta.alias.clone().ok_or_else(invalid_request_error)?;
         let (secret, public, cert) =
             generate_asymmetric_material(&meta.alg, meta.key_size, &alias, &meta)?;
@@ -1186,13 +1228,7 @@ impl KeystoreOwnerService {
         }
         validate_meta(&meta)?;
         let (owner_uid, owner_pkg, owner_pid) = self.resolve_caller(&claimed)?;
-        self.ensure_loaded()?;
-        let vault = self
-            .state
-            .vault
-            .clone()
-            .ok_or_else(storage_unavailable_error)?;
-        let dir = open_vault_dir(&vault, true).map_err(|_| storage_unavailable_error())?;
+        let dir = self.lock_vault_for_write()?;
         let record = HandleRecord {
             handle_id: 0,
             generation: 0,
@@ -1236,19 +1272,22 @@ impl KeystoreOwnerService {
         let claimed = Self::read_claimed_package(data)?;
         let alias = Self::read_alias(data)?;
         let (owner_uid, owner_pkg, _pid) = self.resolve_caller(&claimed)?;
-        self.ensure_loaded()?;
+        let vault = self
+            .state
+            .vault
+            .clone()
+            .ok_or_else(storage_unavailable_error)?;
+        if !vault.exists() {
+            self.ensure_loaded()?;
+            return Ok(OwnerReply::DeletedAlias(false));
+        }
+        let dir = self.lock_vault_existing()?;
         let Some(record) = self
             .find_alias_handle(owner_uid, &owner_pkg, &alias)
             .cloned()
         else {
             return Ok(OwnerReply::DeletedAlias(false));
         };
-        let vault = self
-            .state
-            .vault
-            .clone()
-            .ok_or_else(storage_unavailable_error)?;
-        let dir = open_vault_dir(&vault, false).map_err(|_| storage_unavailable_error())?;
         unlink_handle_file(&dir, record.handle_id).map_err(|_| storage_unavailable_error())?;
         let _ = rustix::fs::fsync(&dir);
         self.state.handles.remove(&record.handle_id);
@@ -2723,6 +2762,22 @@ fn execute_operation(
         OpKind::Mac => hmac_tag(&record.secret, &record.meta.alg, input),
         OpKind::Sign => execute_sign(record, op, input, vault),
     }
+}
+
+/// True when `name` is a crashed-writer temp (`<pid>` is no longer alive).
+/// Live-process temp files are never removed by another reader.
+fn is_orphaned_temp(name: &str) -> bool {
+    let pid = if let Some(rest) = name.strip_prefix(".tmp.") {
+        rest.split('.').next()
+    } else if let Some(rest) = name.strip_prefix(".op-key-") {
+        rest.split('-').next()
+    } else {
+        return false;
+    };
+    let Some(pid) = pid.and_then(|value| value.parse::<u32>().ok()) else {
+        return false;
+    };
+    pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists()
 }
 
 fn handle_file_name(handle_id: i64) -> String {
