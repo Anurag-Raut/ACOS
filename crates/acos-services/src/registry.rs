@@ -784,9 +784,16 @@ pub fn install_with_handles_and_insets(
     host.register(
         "appops",
         "com.android.internal.app.IAppOpsService",
-        move |_w| {
-            Box::new(crate::declared::AppOpsService::new(Arc::clone(&appops)))
-                as Box<dyn ServiceObject>
+        {
+            // AppOps checks answer from the session's one live permission table,
+            // not the legacy empty manifest list.
+            let core_store = Arc::clone(&permissions);
+            move |_w| {
+                Box::new(crate::declared::AppOpsService::with_store(
+                    Arc::clone(&appops),
+                    Arc::clone(&core_store),
+                )) as Box<dyn ServiceObject>
+            }
         },
     );
     host.register(

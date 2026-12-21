@@ -1,0 +1,451 @@
+//! MG2: `IAppOpsService` checks use the live permission table and API-34 op
+//! metadata.
+//!
+//! These are full AIDL round trips through [`ServiceHost`] and the standard
+//! registry, so they exercise the same live `PermissionStore` wiring a Session
+//! uses. `shouldCollectNotes` follows Android 14 r75 `AppOpsService` policy; it
+//! is metadata policy and is distinct from grants and callback delivery.
+
+use std::sync::{Arc, Mutex};
+
+use acos_aidl::MethodInfo;
+use acos_parcel::Parcel;
+use acos_services::declared::{
+    should_collect_notes_with, AppOpsService, AppOpsState, MODE_ALLOWED, MODE_ERRORED,
+    MODE_IGNORED,
+};
+use acos_services::exception::EX_ILLEGAL_ARGUMENT;
+use acos_services::host::{ServiceHost, ServiceObject};
+use acos_services::permissions::PermissionStore;
+use acos_services::value::Value;
+use acos_services::ServiceError;
+
+const IFACE: &str = "com.android.internal.app.IAppOpsService";
+const APP_UID: i32 = 10_192;
+const PKG: &str = "dev.acos.fixtures.helloviews";
+
+const COARSE: &str = "android.permission.ACCESS_COARSE_LOCATION";
+const FINE: &str = "android.permission.ACCESS_FINE_LOCATION";
+const BODY_SENSORS: &str = "android.permission.BODY_SENSORS";
+const CAMERA: &str = "android.permission.CAMERA";
+const READ_PHONE_STATE: &str = "android.permission.READ_PHONE_STATE";
+const GET_ACCOUNTS: &str = "android.permission.GET_ACCOUNTS";
+const READ_MEDIA_IMAGES: &str = "android.permission.READ_MEDIA_IMAGES";
+const LOCATION_BYPASS: &str = "android.permission.LOCATION_BYPASS";
+
+struct IdentityGuard;
+
+impl IdentityGuard {
+    fn app() -> Self {
+        acos_parcel::push_calling_identity(APP_UID as u32, 2000);
+        Self
+    }
+}
+
+impl Drop for IdentityGuard {
+    fn drop(&mut self) {
+        acos_parcel::registry::pop_calling_identity();
+    }
+}
+
+fn method(name: &str) -> &'static MethodInfo {
+    acos_aidl::lookup_by_name(IFACE, name)
+        .unwrap_or_else(|| panic!("{IFACE}::{name} is in the image table"))
+}
+
+fn store_of(host: &ServiceHost) -> Arc<Mutex<PermissionStore>> {
+    host.permission_store()
+        .expect("registry publishes the session permission table")
+}
+
+fn session() -> ServiceHost {
+    let mut host = ServiceHost::new();
+    acos_services::registry::install(&mut host);
+    {
+        let store = store_of(&host);
+        let mut store = store.lock().unwrap();
+        store.set_install_time(PKG, &[]);
+        store.set_uid_grants(vec![(APP_UID, PKG.to_string(), Vec::new())]);
+    }
+    host
+}
+
+fn call(
+    host: &mut ServiceHost,
+    method_name: &str,
+    args: &[Value],
+) -> Result<Vec<Value>, ServiceError> {
+    let binder = host
+        .check_service("appops")
+        .expect("service lookup")
+        .expect("appops is registered by the core registry");
+    let m = method(method_name);
+    let mut data =
+        acos_services::codec::build_request(IFACE, m, args).expect("request encodes");
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    host.transact(binder, m.code, &mut data, &mut reply, 0)?;
+    reply.set_data_position(0);
+    let exception = reply.read_int32().unwrap_or(0);
+    assert_eq!(exception, 0, "{IFACE}::{method_name} returned ok");
+    let mut values = Vec::new();
+    for op in &m.reply {
+        values.push(acos_services::codec::read_op(&mut reply, op).expect("reply decodes"));
+    }
+    Ok(values)
+}
+
+fn check_mode(host: &mut ServiceHost, code: i32, uid: i32, package: &str) -> i32 {
+    let reply = call(
+        host,
+        "checkOperation",
+        &[
+            Value::Int(code),
+            Value::Int(uid),
+            Value::Str(Some(package.to_string())),
+        ],
+    )
+    .expect("checkOperation replies");
+    match reply.first() {
+        Some(Value::Int(mode)) => *mode,
+        other => panic!("checkOperation reply was {other:?}"),
+    }
+}
+
+fn collect_notes(host: &mut ServiceHost, code: i32) -> bool {
+    let reply = call(host, "shouldCollectNotes", &[Value::Int(code)])
+        .expect("shouldCollectNotes replies");
+    match reply.first() {
+        Some(Value::Bool(value)) => *value,
+        other => panic!("shouldCollectNotes reply was {other:?}"),
+    }
+}
+
+fn set_grant(host: &ServiceHost, permission: &str, granted: bool) {
+    let store = store_of(host);
+    let mut store = store.lock().unwrap();
+    if granted {
+        store.grant(permission);
+    } else {
+        store.revoke(permission);
+    }
+}
+
+#[test]
+fn grants_and_revocation_use_the_live_permission_store() {
+    let mut host = session();
+    let _caller = IdentityGuard::app();
+
+    assert_eq!(check_mode(&mut host, 26, APP_UID, PKG), MODE_ERRORED);
+    set_grant(&host, CAMERA, true);
+    assert_eq!(check_mode(&mut host, 26, APP_UID, PKG), MODE_ALLOWED);
+    set_grant(&host, CAMERA, false);
+    assert_eq!(check_mode(&mut host, 26, APP_UID, PKG), MODE_ERRORED);
+    set_grant(&host, CAMERA, true);
+    assert_eq!(check_mode(&mut host, 26, APP_UID, PKG), MODE_ALLOWED);
+}
+
+#[test]
+fn coarse_fine_sensors_and_location_switches_use_real_grants() {
+    let mut host = session();
+    let _caller = IdentityGuard::app();
+
+    // No grants: nothing location- or sensor-gated is allowed.
+    for code in [0, 1, 41, 42, 56] {
+        assert_eq!(
+            check_mode(&mut host, code, APP_UID, PKG),
+            MODE_ERRORED,
+            "op {code} without grants"
+        );
+    }
+
+    // Coarse grant allows OP_COARSE_LOCATION and the two location monitor
+    // switches (41, 42), but not fine location or body sensors.
+    set_grant(&host, COARSE, true);
+    assert_eq!(check_mode(&mut host, 0, APP_UID, PKG), MODE_ALLOWED);
+    assert_eq!(check_mode(&mut host, 41, APP_UID, PKG), MODE_ALLOWED);
+    assert_eq!(check_mode(&mut host, 42, APP_UID, PKG), MODE_ALLOWED);
+    assert_eq!(check_mode(&mut host, 1, APP_UID, PKG), MODE_ERRORED);
+    assert_eq!(check_mode(&mut host, 56, APP_UID, PKG), MODE_ERRORED);
+
+    // Body sensors is its own grant and has no relation to location ops.
+    set_grant(&host, BODY_SENSORS, true);
+    assert_eq!(check_mode(&mut host, 56, APP_UID, PKG), MODE_ALLOWED);
+    assert_eq!(check_mode(&mut host, 41, APP_UID, PKG), MODE_ALLOWED);
+
+    // Fine location does not substitute for coarse location, and revoking
+    // coarse withdraws the switched ops.
+    set_grant(&host, FINE, true);
+    assert_eq!(check_mode(&mut host, 1, APP_UID, PKG), MODE_ALLOWED);
+    set_grant(&host, COARSE, false);
+    assert_eq!(check_mode(&mut host, 0, APP_UID, PKG), MODE_ERRORED);
+    assert_eq!(check_mode(&mut host, 41, APP_UID, PKG), MODE_ERRORED);
+    assert_eq!(check_mode(&mut host, 42, APP_UID, PKG), MODE_ERRORED);
+    assert_eq!(check_mode(&mut host, 1, APP_UID, PKG), MODE_ALLOWED);
+
+    // Revocation of body sensors is visible immediately.
+    set_grant(&host, BODY_SENSORS, false);
+    assert_eq!(check_mode(&mut host, 56, APP_UID, PKG), MODE_ERRORED);
+}
+
+#[test]
+fn forged_package_and_uid_are_rejected_for_checks_and_check_package() {
+    let mut host = session();
+    set_grant(&host, CAMERA, true);
+    let _caller = IdentityGuard::app();
+
+    // The live caller may check its own package.
+    assert_eq!(check_mode(&mut host, 26, APP_UID, PKG), MODE_ALLOWED);
+    let valid = call(
+        &mut host,
+        "checkPackage",
+        &[Value::Int(APP_UID), Value::Str(Some(PKG.to_string()))],
+    )
+    .expect("checkPackage replies");
+    assert_eq!(valid, vec![Value::Int(MODE_ALLOWED)]);
+
+    // A forged package name for the same uid is not allowed, even when the
+    // permission grant is present.
+    assert_eq!(
+        check_mode(&mut host, 26, APP_UID, "com.example.forged"),
+        MODE_ERRORED
+    );
+    let forged_package = call(
+        &mut host,
+        "checkPackage",
+        &[
+            Value::Int(APP_UID),
+            Value::Str(Some("com.example.forged".to_string())),
+        ],
+    )
+    .expect("checkPackage replies");
+    assert_eq!(forged_package, vec![Value::Int(MODE_ERRORED)]);
+
+    // An authenticated app caller cannot ask for another uid.
+    assert_eq!(
+        check_mode(&mut host, 26, APP_UID + 1, PKG),
+        MODE_ERRORED
+    );
+    let forged_uid = call(
+        &mut host,
+        "checkPackage",
+        &[Value::Int(APP_UID + 1), Value::Str(Some(PKG.to_string()))],
+    )
+    .expect("checkPackage replies");
+    assert_eq!(forged_uid, vec![Value::Int(MODE_ERRORED)]);
+
+    // Missing package names fail closed for checkPackage and checks.
+    let missing_package = call(
+        &mut host,
+        "checkPackage",
+        &[Value::Int(APP_UID), Value::Str(None)],
+    )
+    .expect("checkPackage replies");
+    assert_eq!(missing_package, vec![Value::Int(MODE_ERRORED)]);
+    assert_eq!(check_mode(&mut host, 26, APP_UID, ""), MODE_ERRORED);
+}
+
+#[test]
+fn unmodelled_sensitive_operations_do_not_fall_back_to_allowed() {
+    let mut host = session();
+    let _caller = IdentityGuard::app();
+
+    // These ops were absent or mis-mapped by the old hand-written table. Each
+    // must use its real API-34 permission.
+    for code in [51, 62, 85, 147] {
+        assert_eq!(
+            check_mode(&mut host, code, APP_UID, PKG),
+            MODE_ERRORED,
+            "sensitive op {code} must not be allowed without its grant"
+        );
+    }
+
+    // Granting READ_PHONE_STATE must not allow GET_ACCOUNTS (op 62), which is a
+    // different permission in API 34.
+    set_grant(&host, READ_PHONE_STATE, true);
+    assert_eq!(check_mode(&mut host, 51, APP_UID, PKG), MODE_ALLOWED);
+    assert_eq!(check_mode(&mut host, 62, APP_UID, PKG), MODE_ERRORED);
+
+    set_grant(&host, GET_ACCOUNTS, true);
+    assert_eq!(check_mode(&mut host, 62, APP_UID, PKG), MODE_ALLOWED);
+
+    set_grant(&host, READ_MEDIA_IMAGES, true);
+    assert_eq!(check_mode(&mut host, 85, APP_UID, PKG), MODE_ALLOWED);
+
+    set_grant(&host, LOCATION_BYPASS, true);
+    assert_eq!(check_mode(&mut host, 147, APP_UID, PKG), MODE_ALLOWED);
+
+    // OP_NONE (the reserved slot at index 96) is ignored, not allowed.
+    assert_eq!(check_mode(&mut host, 96, APP_UID, PKG), MODE_IGNORED);
+}
+
+#[test]
+fn should_collect_notes_follows_android_14_r75_policy() {
+    let mut host = session();
+    let _caller = IdentityGuard::app();
+
+    // Force-collect op 120 is true even with no permission mapping or grant.
+    assert!(collect_notes(&mut host, 120));
+
+    // Dangerous protection: CAMERA is dangerous even while its runtime grant is
+    // denied. Collection policy is distinct from grants.
+    set_grant(&host, CAMERA, false);
+    assert!(collect_notes(&mut host, 26));
+    set_grant(&host, CAMERA, true);
+    assert!(collect_notes(&mut host, 26));
+    set_grant(&host, CAMERA, false);
+
+    // PROTECTION_FLAG_APPOP: ACCESS_NOTIFICATIONS has protection level 0x52
+    // (signature|privileged|appop), so it is collected without a grant.
+    assert!(collect_notes(&mut host, 25));
+
+    // Absent permission mapping (OP_PLAY_AUDIO = 28, no permission) is false.
+    assert!(!collect_notes(&mut host, 28));
+
+    // Normal/signature metadata without dangerous or appop flags is false.
+    assert!(!collect_notes(&mut host, 40));
+    assert!(!collect_notes(&mut host, 91));
+
+    // The forced and switched location checks are separate from collection.
+    assert!(!collect_notes(&mut host, 41));
+    assert!(!collect_notes(&mut host, 42));
+}
+
+#[test]
+fn malformed_operation_codes_raise_illegal_argument() {
+    let mut host = session();
+    let _caller = IdentityGuard::app();
+
+    for bad in [-1, 148, i32::MAX] {
+        let result = call(
+            &mut host,
+            "checkOperation",
+            &[
+                Value::Int(bad),
+                Value::Int(APP_UID),
+                Value::Str(Some(PKG.to_string())),
+            ],
+        );
+        match result {
+            Err(ServiceError::Android { code, .. }) => assert_eq!(code, EX_ILLEGAL_ARGUMENT),
+            other => panic!("checkOperation({bad}) was {other:?}"),
+        }
+
+        let raw = call(
+            &mut host,
+            "checkOperationRaw",
+            &[
+                Value::Int(bad),
+                Value::Int(APP_UID),
+                Value::Str(Some(PKG.to_string())),
+                Value::Str(None),
+            ],
+        );
+        match raw {
+            Err(ServiceError::Android { code, .. }) => assert_eq!(code, EX_ILLEGAL_ARGUMENT),
+            other => panic!("checkOperationRaw({bad}) was {other:?}"),
+        }
+
+        let audio = call(
+            &mut host,
+            "checkAudioOperation",
+            &[
+                Value::Int(bad),
+                Value::Int(0),
+                Value::Int(APP_UID),
+                Value::Str(Some(PKG.to_string())),
+            ],
+        );
+        match audio {
+            Err(ServiceError::Android { code, .. }) => assert_eq!(code, EX_ILLEGAL_ARGUMENT),
+            other => panic!("checkAudioOperation({bad}) was {other:?}"),
+        }
+
+        let notes = call(&mut host, "shouldCollectNotes", &[Value::Int(bad)]);
+        match notes {
+            Err(ServiceError::Android { code, .. }) => assert_eq!(code, EX_ILLEGAL_ARGUMENT),
+            other => panic!("shouldCollectNotes({bad}) was {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn unsupported_operations_are_rejected_explicitly() {
+    let mut svc = AppOpsService::new(Arc::new(Mutex::new(AppOpsState::new())));
+    for name in [
+        "noteOperation",
+        "startOperation",
+        "noteProxyOperation",
+        "startProxyOperation",
+        "finishOperation",
+        "finishProxyOperation",
+        "setMode",
+        "setUidMode",
+        "startWatchingMode",
+        "startWatchingModeWithFlags",
+        "startWatchingNoted",
+        "startWatchingAsyncNoted",
+        "getHistoricalOps",
+        "collectRuntimeAppOpAccessMessage",
+    ] {
+        let err = svc
+            .call(IFACE, method(name), &[])
+            .err()
+            .unwrap_or_else(|| panic!("{name} must be rejected"));
+        match err {
+            ServiceError::UnsupportedAndroidApi {
+                interface, method: ref rejected, ..
+            } => {
+                assert_eq!(interface, IFACE);
+                assert_eq!(rejected, name);
+            }
+            other => panic!("{name} returned {other:?}"),
+        }
+    }
+
+    // The implemented queries are not rejected.
+    let reply = svc
+        .call(IFACE, method("shouldCollectNotes"), &[Value::Int(26)])
+        .expect("shouldCollectNotes is implemented");
+    assert_eq!(reply.reply, vec![Value::Bool(true)]);
+}
+
+#[test]
+fn permission_metadata_lookup_reports_platform_and_catalog_levels() {
+    let host = session();
+    let store = store_of(&host);
+    let store = store.lock().unwrap();
+
+    // Dangerous catalog entry (CAMERA = 0x1001: dangerous flag bit 1 plus a
+    // non-dangerous flag bit 12).
+    assert_eq!(store.permission_protection_level(CAMERA), Some(0x1001));
+    // PROTECTION_FLAG_APPOP platform entry (0x52).
+    assert_eq!(
+        store.permission_protection_level("android.permission.ACCESS_NOTIFICATIONS"),
+        Some(0x52)
+    );
+    // Normal/signature platform entry without dangerous or appop flags.
+    assert_eq!(
+        store.permission_protection_level("android.permission.WAKE_LOCK"),
+        Some(0x1000)
+    );
+    // Unknown permission has no metadata.
+    assert_eq!(
+        store.permission_protection_level("com.example.NOT_DECLARED"),
+        None
+    );
+}
+
+#[test]
+fn missing_permission_metadata_collects_no_notes_and_invalid_codes_fail() {
+    // Op 26 has a permission mapping, but a missing metadata lookup must
+    // return false just like Android's NameNotFoundException path.
+    assert_eq!(should_collect_notes_with(26, |_| None), Ok(false));
+
+    for bad in [-1, 148] {
+        match should_collect_notes_with(bad, |_| Some(0x1)) {
+            Err(ServiceError::Android { code, .. }) => assert_eq!(code, EX_ILLEGAL_ARGUMENT),
+            other => panic!("shouldCollectNotes({bad}) was {other:?}"),
+        }
+    }
+}

@@ -3411,3 +3411,72 @@ The archived `LaunchMain.java` hunk replaces each bind-list `ProviderInfo.applic
 ### Metrics impact
 
 No production source or runtime change; only the K5b driver, the probe fixture, and this report changed. No release metric table was updated and no performance claim is made. The only recorded wall times are the incremental release build (`16.63s`) and the K5b phase runs; the guarded K5b runs passed without unexpected resource pressure (root filesystem 78% used, below the 85% limit).
+
+## MG2 · Correct AppOps checks (`v0100/finish-mg2`)
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mg2` |
+| Base | `4c05f1d64c20606332c67403d7b050a54ae7b94d` |
+| Behavior tests | `9 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --test appops_checks`) |
+| Services lib tests | `485 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --lib`) |
+| Existing honesty test | `2 passed; 0 failed; 0 ignored` (`--test declared_honesty`) |
+| Runtime AppOps test | `1 passed; 0 failed; 0 ignored` (`acos-runtime --test services_t38 app_ops...`) |
+| Docs and layout | MCP docs `1` + `4` + `14` passed, `modules_doc` `2` passed, `check-layout: ok` |
+| Limitations | No unmodelled sensitive op falls back to allowed; note/start/finish/mutation/watching/history rejected explicitly; no callback delivery claimed |
+
+### Implementation
+
+- `crates/acos-services/src/declared.rs`: Replaced the partial AppOps table with all `148` API-34 `sAppOpInfos` rows (index `96` is the `OP_NONE` slot), including permission mapping, switch op, default mode and `forceCollectNotes`. Switched ops resolve through their switch: `OP_MONITOR_LOCATION` (`41`) and `OP_MONITOR_HIGH_POWER_LOCATION` (`42`) use `OP_COARSE_LOCATION` (`0`); `OP_BODY_SENSORS` (`56`) uses `android.permission.BODY_SENSORS`. `OP_COARSE_LOCATION` (`0`) and `OP_FINE_LOCATION` (`1`) answer from the real grant for their own permission. All mapped sensitive ops resolve to their actual API-34 permission, so unmodelled ops cannot default to allowed.
+- `crates/acos-services/src/declared.rs`: Added `AppOpsService::with_store` and `should_collect_notes_with`. Live checks validate the authenticated caller UID (self, root/system app id, or `UPDATE_APP_OPS_STATS`) and require the requested package to belong to the requested UID for `checkOperation`, `checkOperationRaw`, `checkAudioOperation` and `checkPackage`. Invalid UID/package checks return `MODE_ERRORED`. Malformed op codes outside `0..148` raise Android `IllegalArgumentException` (`EX_ILLEGAL_ARGUMENT`).
+- `crates/acos-services/src/declared.rs`: Implemented pinned Android 14 r75 `AppOpsService.shouldCollectNotes` policy: validate op range, honor `forceCollectNotes` (`120`), return false when the op has no permission mapping or permission metadata is missing, otherwise return dangerous protection or `PROTECTION_FLAG_APPOP`. Collection policy is independent of grants. `finishOperation`, `finishProxyOperation`, proxy note/start, mode mutation, watchers and history are rejected with `UNSUPPORTED_ANDROID_API`; no callback delivery is claimed.
+- `crates/acos-services/src/registry.rs`: `appops` registration now creates `AppOpsService::with_store(Arc::clone(&appops), Arc::clone(&permissions))` from the session's live `PermissionStore`, replacing the empty standalone grant list.
+- `crates/acos-services/src/permissions.rs`: Added `PermissionStore::permission_protection_level` (catalog/declared metadata first, then the complete platform protection-level table) and `PermissionStore::package_belongs_to_uid`.
+- `crates/acos-services/tests/appops_checks.rs`: Added `9` full AIDL round-trip tests through `ServiceHost` and `registry::install` covering grant revocation, forged package/UID, coarse/fine/sensor switches, collection policy (forced, dangerous, appop, absent mapping, missing metadata, invalid code), malformed codes, unmodelled sensitive ops and explicit unsupported operations.
+- `crates/acos-runtime/tests/services_t38.rs`: Updated the stale AppOps assertion that used invalid op `9999` as benign. It now checks a real no-permission allowed op (`28`, `root` uid) and asserts op `9999` raises `IllegalArgumentException`, matching the MG2 malformed-code requirement.
+- `COMPATIBILITY.md`: Updated §4 with the AppOps partial capability row, including the implemented policy and unsupported collection/callback behavior.
+
+### Commands and counts
+
+All builds and tests used `source tools/dev/agent-env.sh`, private `CARGO_TARGET_DIR="$PWD/.cache/target"`, `TMPDIR=/tmp`, private session/broker sockets, `finish_capacity`, and `release_guard` (`run-exclusive.sh --task v0100-finish-mg2` + `guarded.sh --mem 12G --time 1800`).
+
+| Command | Result |
+|---|---|
+| `release_guard cargo test -p acos-services --test appops_checks` (baseline before code edits) | `0 passed; 7 failed; 0 ignored` (expected baseline; log `.cache/MG2.7Czpmg/baseline-appops-checks-2.log`) |
+| `release_guard cargo test -p acos-services --test appops_checks` | `9 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-services --lib` | `485 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-services --test declared_honesty` | `2 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-runtime --test services_t38 app_ops_check_operation_is_denied_without_a_grant` | `1 passed; 0 failed; 0 ignored; 12 filtered out` |
+| `release_guard cargo build --release -p acos-cli` | Exit 0; `Finished release profile [optimized] target(s) in 1m 03s` (needed for MCP guide tests) |
+| `release_docs` (`acos-mcp --test docs --test guide --test documentation_args`, `acos-services --test modules_doc`, `check-layout.sh`) | `docs` `1 passed`, `documentation_args` `4 passed`, `guide` `14 passed`, `modules_doc` `2 passed`, `check-layout: ok` |
+| `tools/verify/check-layout.sh` | Exit 0; `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### Before and after evidence
+
+Before at base `4c05f1d64c20606332c67403d7b050a54ae7b94d` (baseline `7` tests failed for the expected old behavior):
+
+- `grants_and_revocation_use_the_live_permission_store` failed with `left: 2 right: 0`: live `PermissionStore` grants were invisible because the service read an empty standalone list.
+- `coarse_fine_sensors_and_location_switches_use_real_grants` failed at `op 42 without grants` with `left: 0 right: 2`: op `41`/`42` were mapped to sensors and allowed; op `0`/`1` did not use real grants.
+- `forged_package_and_uid_are_rejected_for_checks_and_check_package` failed because the live grant check/path was wrong (valid check returned `2` instead of `0`).
+- `unmodelled_sensitive_operations_do_not_fall_back_to_allowed` failed at `sensitive op 51 must not be allowed without its grant` with `left: 0`: the old partial table allowed op `51` (and other unmapped sensitive ops) with no grant.
+- `malformed_operation_codes_raise_illegal_argument` failed with `checkOperation(-1) was Ok([Int(0)])`: malformed codes were answered instead of raising `IllegalArgumentException`.
+- `shouldCollectNotes` failed with `UnsupportedAndroidApi ... code: 9, method: "shouldCollectNotes"`.
+- `unsupported_operations_are_rejected_explicitly` failed with `finishOperation must be rejected`: `finishOperation` returned an empty success reply.
+
+After:
+
+- All `9` appops behavior tests pass, including `PermissionStore` metadata lookup and missing-metadata collection returning false; `shouldCollectNotes(26)` is true for dangerous `CAMERA` metadata without a grant, `shouldCollectNotes(25)` is true for appop metadata, ops `41`/`42` collection is false, and `shouldCollectNotes(120)` is true.
+- `cargo test -p acos-services --lib` passes `485/485`; existing legacy `declared_honesty.rs` still passes `2/2` through standalone `AppOpsService::new`.
+- MCP docs, guide, argument schema, `modules_doc` and layout checks all pass.
+
+### Unresolved failures and limitations
+
+- `shouldCollectNotes` is metadata policy only. ACOS does not collect asynchronous app-op notes, deliver `IAppOpsCallback` notifications, run watchers, mutate modes or persist history. `noteOperation`/`startOperation` and `setMode`/`setUidMode` record their request fields in `AppOpsState` before returning `UNSUPPORTED_ANDROID_API`; `finishOperation`, `finishProxyOperation`, proxy note/start, watchers and history return `UNSUPPORTED_ANDROID_API` directly. Never claim actual callback delivery.
+- Checks validate the authenticated caller UID and package against the published UID table, but ACOS does not model per-package attribution sources, proxy UID chains or stored app-op modes. Root/system special package names follow AOSP.
+- Legacy standalone `AppOpsService::new` and `grant_permission` are retained for direct harnesses and existing tests; the standard registry always uses the live `PermissionStore`.
+- No live ART/Session scenario replay was run for AppOps in this slice; acceptance evidence is the full AIDL wire tests through `ServiceHost` and the services lib suite.
+
+### Metrics impact
+
+No release metric table update and no production performance claim. AppOps behavior tests finish in `0.00s`; the services lib suite finished in `2.15s`. Raw logs stay untracked under `.cache/MG2.7Czpmg/`. The disposable `.cache/target` was removed after evidence collection; shared caches, sysroots and other worktrees were untouched.
