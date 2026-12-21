@@ -763,6 +763,15 @@ attaches eagerly; explicit `off` (or inherited disabling/unknown non-empty
 values) installs no host `acos.keystore` node and keeps the honest
 `AndroidKeyStore not found` diagnostic breadcrumb.
 
+With `media.session` omitted (no spec, no manual attach), the module stays
+`off` with a lightweight `ISessionManager.createSession` first-use hook and
+zero session state. The first valid authenticated `createSession` transaction
+attaches `media.session: scripted` once, reports `auto: first media.session
+transaction`, and validates the `packageName` claim against the calling UID.
+Malformed wire shapes or unrelated calls leave it `off`; explicit specs
+(including `off`), manual attach and detach always win. See the separate
+first-use measurements in the `gms` section below.
+
 **Driving a scripted module mid-run (`service_ctl`).** `service_ctl` is the
 scenario spelling of `acos_services {op: attach|detach}` and
 `acos_service_ctl {module, op, args}` (MCP): it attaches/detaches a module or
@@ -1351,6 +1360,107 @@ acos_service_ctl {"module": "gms", "op": "push", "args": {"data": {"alpha": "one
 **Queued, acknowledged and app-observed are separate.** `push` returning `matched > 0` proves only that the Session Controller queued a RECEIVE transaction for a live receiver. An accepted `what=2` ack (matching `google.message_id`, top-level `ack:true`) proves the app's receiver sent a matching ack for a queued ID once; replay, unknown and wrong-caller IDs get `ack:false` and increment `rejected_acks`. An app's own UI or log after processing the broadcast proves app-observed delivery; neither a queue count nor an ack alone proves display or `onMessageReceived`. Assert the app-side effect separately.
 
 **Unsupported and limits.** The scripted module does not implement legacy `com.google.iid.TOKEN_REQUEST`, `com.google.android.gms.iid.IMessengerCompat`, RPCs `what=3/4/5` or unknown `what`, notification messages, notification display/click/dismiss handling, real FCM/GCM transport, Firebase Installations (FIS) IDs/auth tokens/app IDs, Google signature validity, Play Integrity/SafetyNet, Play Billing, Play Store/Review/Asset Delivery or other genuine Google services. Real `FirebaseMessaging.getToken()` needs an HTTPS FIS exchange to Google and stays unsupported offline; the framework-only probe exercises the scripted Messenger reply, not real SDK registration. `isGooglePlayServicesAvailable` stays `9` (`SERVICE_INVALID`). See `docs/PLAY_SERVICES_PLAN.md`.
+
+#### Opt-in stock microG profile (`gms: microg`)
+
+`gms: microg` is explicit opt-in and never the default. Fetch the stock pair with
+`tools/gms/fetch-microg.sh`: microG Services `v0.3.18.252432`
+(`com.google.android.gms-252432036.apk`, package `com.google.android.gms`, versionCode
+`252432036`, versionName `0.3.18.252432`, SHA-256
+`1094fa60ace2367ac52bd08d1bd4f33fa8144ba930e355121b28234b8ebbf382`) and microG Companion
+(`com.android.vending-84022636.apk`, package `com.android.vending`, versionCode `84022636`,
+versionName `0.3.18.40226`, SHA-256
+`3f1bde2f72bca746fbb53b61a32c2a85fcb026f886ee96d6fe9a05de9a6c6d5b`). Both APKs must carry
+exactly one signer certificate with SHA-256
+`9bd06727e62796c0130eb6dab39b73157451582cbd138e86c468acc395d14165`. The script validates
+signer, package, version and digest in full before it publishes to the private cache. ACOS
+never ships or enables these APKs, and no default Session reads the microG cache.
+
+- **Offline and exclusive:** `gms: microg` requires `network: off`. ACOS rejects
+  `gms: microg` while `network` is attached, and rejects `network` while `gms: microg` is
+  attached, in both directions for launch and live attach (`attach`/`attach_live`), before
+  APK inspection or state mutation. It rejects multiple `gms: microg` entries, any other
+  `gms` profile in the same Session in either order, and any `microg` config or FCM token.
+- **Identity before activation:** ACOS inspects both APKs before host mutation: exact
+  package pair, version floor (`252432036` / `84022636`), full v2 signature verification
+  against the pinned release signer, and approved `fake-signature` metadata resolved from
+  resources. Activation requires both verified packages installed with matching installed
+  UID, file SHA-256 and single stored signer certificate digest. Missing, untrusted,
+  rolled-back, substituted or forged records fail closed. A single pending package never
+  activates or spoofs. Detach removes both packages and restores prior permission state.
+- **Labelled reply-only signature emulation:** when active, `getPackageInfo` and
+  `getInstalledPackages` return the approved fake certificate only for
+  `com.google.android.gms` and `com.android.vending`, only to the nonzero primary package
+  UID, and only with a signing flag (`GET_SIGNATURES` or `GET_SIGNING_CERTIFICATES`).
+  Stored PMS records, package tables and `checkSignatures` stay real. Every verdict row for
+  the active module carries `fidelity_label: gms:microg+spoofed-signature`, including failed
+  operations. Ordinary and `scripted` Sessions never spoof and carry no microG label.
+- **Narrow verified broker grant:** verified active `com.google.android.gms` receives
+  `android.permission.UPDATE_APP_OPS_STATS` only when its manifest declares it.
+  `com.android.vending` never receives it, and ACOS clears the grant on deactivation or
+  detach. The grant supports verified microG cross-UID AppOps proxy attribution for fused
+  location; it never bypasses the client app's own location permission.
+- **Failure modes:** absent or untrusted pairs fail closed (`isGooglePlayServicesAvailable`
+  returns `9` / `SERVICE_INVALID`, no fused bind or location delivery, no microG verdict
+  label). Active microG without the client app's location grant returns `SecurityException`;
+  a Session location permission `none` or a disabled location setting returns `last=null`
+  and no updates. A concurrent two-Session proof passed `34/34` steps per Session with no
+  cross-delivery, label leak, egress, check-in or retry. Scripted FCM remains unchanged
+  (`total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 false_pass=0
+  expectation_mismatch=0`).
+
+```
+acos_launch {"apk": "...", "services": [{"id": "gms", "profile": "microg"}]}
+acos_services {"op": "attach", "id": "gms", "profile": "microg"}
+```
+
+Isolated measurements (MG8, container tier: `12/12` batches, `300/300` valid samples, `0`
+failures, `off_work=0`, `egress_attempts=0`, `retries=0` at `c=1` and `c=5`):
+
+| arm | key measurements |
+|---|---|
+| `reference` vs `scripted-fcm` | No regression: `c=1` launch `372.77` vs `371.99` ms, warm callback `18` vs `18` ms, 60 s idle CPU `13` vs `13` ticks; `c=5` launch `381.94` vs `376.46` ms, warm callback `18` vs `18` ms. |
+| `microg-installed-unused` | `gms:off`, zero off-work; install cost `792.43` ms (`c=1`) / `1192.39` ms (`c=5`); 60 s idle CPU `7` (`c=1`) / `19` (`c=5`) ticks. |
+| `microg-active` | Cold first fix `2558.58` ms (`c=1`) / `3126.18` ms (`c=5`); warm dispatch-to-callback `2.00` ms median / `3.00` ms p95 across `120` (`c=1`) and `600` (`c=5`) updates; 60 s idle CPU `7` (`c=1`) / `23` (`c=5`) ticks; idle PSS `141.1` (`c=1`) / `309.7` (`c=5`) MiB; `0` egress attempts, `0` retries. |
+
+Limits: microG is offline-only; there is no Play Store or networked GMS. The container
+sampler reports `wakeups: null` because the counter is unavailable and reports voluntary
+context switches instead. Callback timings use ms-resolution logcat stamps. The 60 s idle
+phase covers batch 1 rep 5 per concurrency.
+
+#### Separate first-use service disclosures (`media.session`, `security.keystore`)
+
+The first-use auto-attach of `media.session` and `security.keystore` is independent of
+microG and of `gms`. Neither service attaches `gms`, and neither is a microG feature. Both
+are proven in their own isolated container batches (MA: `4/4` batches — `media/c1`,
+`media/c5`, `keystore/c1`, `keystore/c5` — `100/100` valid samples, `off_work=0`, `0`
+failures):
+
+- **`media.session`:** an omitted module stays `off` with zero session state. The first
+  valid authenticated `ISessionManager.createSession` transaction attaches it `scripted`
+  once and reports `auto: first media.session transaction`. Malformed or unrelated calls
+  leave it `off`; explicit specs (including `off`), manual attach and detach always win.
+  Unused arms report `media.session:off`, `off_work=0`, zero active events, and do no module
+  work. Omitted first-use matches explicit-attached: `c=1` first-call median `462.70` vs
+  `453.97` ms, warm CPU `26` vs `25` ticks, PSS `231.27` vs `231.55` MiB; `c=5` first-call
+  median `454.32` vs `454.62` ms, warm CPU `164` vs `165` ticks, PSS `376.72` vs `378.64`
+  MiB. Explicit-off refusal latency is kept separate from active latency: `462.79` ms
+  median (`c=1`) and `454.50` ms (`c=5`).
+- **`security.keystore`:** an omitted module with no inherited `ACOS_ART_KEYSTORE` stays
+  `off` with a lightweight `AndroidKeyStore` first-use hook and zero vault, file, crypto or
+  owner work. The first authenticated `acos.keystore` transaction attaches it `real` once
+  and reports `auto: first security.keystore transaction`. Explicit `real`/`off` or
+  inherited values always win. Unused arms report `security.keystore:off`, `off_work=0`,
+  and zero vault directories/files/bytes. Omitted first-use matches explicit-attached:
+  `c=1` launch/first-use median `320.45` vs `321.50` ms, warm PSS `208.30` vs `209.93` MiB,
+  one `221`-byte vault file per Session; `c=5` median `338.89` vs `332.97` ms, warm PSS
+  `352.65` vs `351.73` MiB, `25` vault files and `5525` bytes across five Sessions.
+  Explicit-off refusal latency is kept separate: `315.19` ms median (`c=1`) and `331.76` ms
+  (`c=5`).
+
+Both explicit-off negative twin scenarios fail with the expected `ASSERTION_FAILED`.
+`wakeups` is `null` in the container sampler; voluntary context switches are reported
+instead.
 
 ### Clipboard (`core` controls)
 

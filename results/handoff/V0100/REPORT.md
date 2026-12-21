@@ -6047,3 +6047,58 @@ Every batch has 25 valid samples (5 reps x 5 arms), and all 12 batches are archi
 - `microg-active` attaches the real microG profile with `fidelity_label=gms:microg+spoofed-signature`. Cold first fix median is 2558.58 ms (`c=1`) and 3126.18 ms (`c=5`); cold tap-to-callback median is 48.03 ms (`c=1`) and 183.38 ms (`c=5`). Warm track dispatch-to-callback is 2.00 ms median (3.00 ms p95) at both concurrencies. After stop, setting point E and waiting 1.8 s leaves `LOC updates=count=4` (silence median 1800.07 ms).
 - Warm updates exceed the requirement: active arms produce 120 updates each at `c=1` (360 total) and 600 each at `c=5` (1800 total), from 30 fresh reps per arm per concurrency.
 - Limitations: `wakeups` is `null` with the sampler reason in every phase; callback timings use ms-resolution logcat timestamps converted to monotonic time with one per-run offset, so sub-millisecond callback differences are not resolved. The idle phase is recorded only on batch 1 rep 5 as specified. Raw evidence stays outside git under `/home/user/acos-evidence/v0100/MG8/`. Only this report file is committed; disposable worktree `.cache/target` is removed after evidence collection and shared module inputs remain intact.
+
+## MG9 · Publish opt-in contract in release docs
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mg9` |
+| Base | `149597e0531a59e92c683cd19c7545e6f5e1bfa8` |
+| Head | This commit (docs and report) |
+| Scope | Publish the exact opt-in microG contract, separate first-use disclosures, and explorer updates in release docs |
+| Docs-only change | Yes. No Rust, Java, runner, or fixture changes |
+| Generated docs | `docs/MODULES.md` regenerated from `acos-services`; no diff |
+| Unit and module tests | `acos-services --lib` `488 passed`; `gms_module` `52 passed`; 0 failed, 0 ignored |
+| Release build and fixtures | `release_build` exit 0; `gms-probe` and `gms-fcm-probe` APKs built |
+| GMS scenarios | `tier=2 profile=release ok=True total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0 partial=True interrupted=False` |
+| Docs checks | MCP `docs` 1, `documentation_args` 4, `guide` 14, `modules_doc` 2 passed; `check-layout: ok` |
+| Explorer validation | `#app-data` JSON valid; 21 components, 84 glossary concepts, 23 ADRs; 0 missing `repo_refs`; 0 external URLs; 0 external scripts; no literal `</script>` inside app data |
+| Hygiene and diff | Changed docs have 0 personal-path or private-cache matches; `git diff --check` exit 0 |
+| Evidence logs | Local `.cache/MG9-*.log` files only; raw logs are not committed |
+
+### Changed files
+
+- `docs/PLAY_SERVICES_PLAN.md`: replaces the stale "microG excluded" text with the opt-in contract: pinned fetch script and exact APK hashes, offline and exclusive profile rules, identity verification before activation, labelled reply-only signature emulation, narrow `UPDATE_APP_OPS_STATS` broker grant, failure controls, MG8 measurements and limits, separate `media.session` and `security.keystore` first-use disclosures, and updated decisions, slice plan, and repro steps.
+- `docs/AGENT_GUIDE.md`: adds the opt-in `gms: microg` profile subsection with exact pins, hashes, rules, costs, limits, and `acos_launch` / `acos_services` examples. Adds separate first-use disclosures for `media.session` and `security.keystore` with MA parity and refusal numbers.
+- `docs/explorer/explorer.html`: adds `servicehost/opt-in-microg-profile`, `servicehost/appops-proxy-attribution`, and `verification/isolated-module-measurement`; amends ADR-0029 title, summary, and rationale; updates history entries.
+- `docs/MODULES.md`: regenerated with `gen-modules-docs`; produced no diff and remains unchanged.
+- `results/handoff/V0100/REPORT.md`: appends this MG9 section.
+
+### Verification commands and counts
+
+All commands ran in the slice worktree with the finish guard functions from the MG9 brief.
+
+| Command | Result |
+|---|---|
+| `release_guard cargo test -p acos-services --lib` | Exit 0; `488 passed; 0 failed; 0 ignored` (`2.56s`) |
+| `release_guard cargo test -p acos-services --test gms_module` | Exit 0; `52 passed; 0 failed; 0 ignored` (`0.08s`) |
+| `release_guard cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md` | Exit 0; no diff |
+| `release_build` | Exit 0; release profile finished in `1m 06s` |
+| `ACOS_APP_ONLY="gms-probe gms-fcm-probe" release_guard tools/build/build-apps.sh` | Exit 0; `gms-probe.apk` `29140` bytes, `gms-fcm-probe.apk` `16852` bytes |
+| `release_scenarios "scenario:gms-*,scenario:negative/gms-*"` | Exit 0; 8 total, 3 passed, 5 expected pinned failures, 0 failed, 0 false pass, 0 expectation mismatch |
+| `release_docs` | Exit 0; MCP `docs` 1, `documentation_args` 4, `guide` 14, `modules_doc` 2 passed; `check-layout: ok` |
+| Explorer `#app-data` validation | Exit 0; valid JSON; 0 missing refs; 0 external URLs; 0 external scripts |
+| Hygiene grep on changed docs | 0 matches for `/home/`, `.cache/v0100`, `acos-evidence`, or the local user name |
+| `git diff --check` | Exit 0 |
+
+Before evidence: the base docs said microG was deferred and excluded from v0.10.0 and did not publish the opt-in profile, measurements, or separate first-use disclosures. After evidence: the release docs publish the verified contract, exact pins, costs, limits, and disclosures, and all doc and layout checks pass.
+
+### Limitations and metric impact
+
+- No product code, runner code, fixture source, or shared module input changed. This slice has no runtime cost change and adds no new measurements.
+- Quoted costs and limits come from MG8 and MA evidence already recorded in this report: one isolated MG8 matrix (`12/12` batches, `300/300` valid samples, `0` failures) and compared `reference` and `scripted-fcm` arms with no regression; active microG cold first fix and warm callback numbers; separate MA `media.session` and `security.keystore` first-use parity and refusal numbers.
+- The documented microG profile remains offline-only (`network: off`) and exclusive with `gms: scripted`. Container sampler `wakeups` is `null` and callback timestamps use ms-resolution logcat stamps. These limits are stated in the updated docs.
+- The local explorer validation script checked JSON shape, repository reference paths, external URLs, external scripts, and embedded `</script>` text. It did not render the page in a browser.
+- Unresolved failures: none.
