@@ -10007,27 +10007,27 @@ fn active_orientation_process_tags(
     tags.into_iter().collect()
 }
 
-/// U3: drain app-originated orientation requests and apply the effective
-/// (highest-generation) one to every active process. Requests for a secondary
-/// process that has not spawned yet are deferred up to 10 s and reported when
-/// they expire. Returns whether any queued target was taken.
-fn drain_orientation_requests(
-    live: &acos_services::registry::LiveHandles,
-    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
-    shared_rotation: &AtomicU8,
-    guest_stdin: &mut Option<GuestProbeChannel>,
-    primary_child: &mut std::process::Child,
-    secondary: &mut SecondaryPool,
+/// Reconcile newly queued orientation targets with deferred work and select the
+/// effective highest-generation target.
+///
+/// A deferred target is reconsidered on every drain even when the queue is
+/// empty, so a process that spawns later receives its rotation without another
+/// `setRequestedOrientation` call. A newer published generation supersedes
+/// older deferred work; released tokens are dropped silently; expired deferred
+/// entries emit timeout evidence. Returns the target to apply, or `None` when
+/// nothing is ready or the effective target is still waiting for its process.
+fn select_orientation_target(
+    queued: Vec<acos_services::atms::OrientationTarget>,
+    token_is_live: impl Fn(u64) -> bool,
+    process_spawned: impl Fn(u32) -> bool,
     deferred: &mut std::collections::BTreeMap<u32, DeferredOrientation>,
     evidence: &mut Vec<serde_json::Value>,
-    frame_wait: Duration,
-) -> bool {
-    reconcile_dead_window_input(&live.wms, &live.input);
-    let now = Instant::now();
+    now: Instant,
+) -> Option<acos_services::atms::OrientationTarget> {
     // U4: a released token's deferred work is stale, not a timeout failure.
     let released: Vec<u32> = deferred
         .iter()
-        .filter(|(_, item)| !orientation_token_is_live(live, item.target.token))
+        .filter(|(_, item)| !token_is_live(item.target.token))
         .map(|(tag, _)| *tag)
         .collect();
     for tag in released {
@@ -10060,26 +10060,67 @@ fn drain_orientation_requests(
             evidence.push(record);
         }
     }
-    let targets = take_orientation_targets(live);
-    let Some(effective) = targets
+    let fresh: Vec<acos_services::atms::OrientationTarget> = queued
         .into_iter()
-        .filter(|target| orientation_token_is_live(live, target.token))
-        .max_by_key(|target| target.generation)
-    else {
+        .filter(|target| token_is_live(target.token))
+        .collect();
+    let newest_fresh = fresh.iter().map(|target| target.generation).max();
+    if let Some(newest) = newest_fresh {
+        deferred.retain(|_, item| item.target.generation > newest);
+    }
+    let effective = fresh
+        .into_iter()
+        .chain(deferred.values().map(|item| item.target))
+        .max_by_key(|target| target.generation)?;
+    let target_tag = effective.process_tag;
+    let deferred_match = deferred
+        .get(&target_tag)
+        .is_some_and(|item| item.target.generation == effective.generation);
+    if target_tag != 0 && !process_spawned(target_tag) {
+        if !deferred_match {
+            deferred.insert(
+                target_tag,
+                DeferredOrientation {
+                    target: effective,
+                    deadline: now + Duration::from_secs(10),
+                },
+            );
+        }
+        return None;
+    }
+    deferred.remove(&target_tag);
+    deferred.retain(|_, item| item.target.generation > effective.generation);
+    Some(effective)
+}
+
+/// U3: drain app-originated orientation requests and apply the effective
+/// (highest-generation) one to every active process. Requests for a secondary
+/// process that has not spawned yet are deferred up to 10 s and reported when
+/// they expire. Returns whether a target was applied.
+fn drain_orientation_requests(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    shared_rotation: &AtomicU8,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    primary_child: &mut std::process::Child,
+    secondary: &mut SecondaryPool,
+    deferred: &mut std::collections::BTreeMap<u32, DeferredOrientation>,
+    evidence: &mut Vec<serde_json::Value>,
+    frame_wait: Duration,
+) -> bool {
+    reconcile_dead_window_input(&live.wms, &live.input);
+    let targets = take_orientation_targets(live);
+    let Some(effective) = select_orientation_target(
+        targets,
+        |token| orientation_token_is_live(live, token),
+        |tag| tag == 0 || secondary.guests.contains_key(&tag),
+        deferred,
+        evidence,
+        Instant::now(),
+    ) else {
         return false;
     };
     let target_tag = effective.process_tag;
-    if target_tag != 0 && !secondary.guests.contains_key(&target_tag) {
-        deferred.insert(
-            target_tag,
-            DeferredOrientation {
-                target: effective,
-                deadline: Instant::now() + Duration::from_secs(10),
-            },
-        );
-        return true;
-    }
-    deferred.remove(&target_tag);
     let mut tags = active_orientation_process_tags(live, secondary);
     if !tags.contains(&target_tag)
         && (target_tag == 0 || secondary.guests.contains_key(&target_tag))
@@ -16853,6 +16894,10 @@ mod network_join_tests;
 #[cfg(test)]
 #[path = "activity_theme_tests.rs"]
 mod activity_theme_tests;
+
+#[cfg(test)]
+#[path = "orientation_deferred_tests.rs"]
+mod orientation_deferred_tests;
 
 #[cfg(test)]
 #[path = "seccomp_bind_tests.rs"]

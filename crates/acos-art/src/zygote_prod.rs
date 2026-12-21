@@ -1602,12 +1602,13 @@ static void emit_selected_mounts(void) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 6) return 10;
+  if (argc != 7) return 10;
   int tag = atoi(argv[1]);
   const char *pkg = argv[2];
-  const char *sib = argv[3];
-  const char *data_name = argv[4];
-  const char *other = argv[5];
+  const char *sibling_guest_secret = argv[3];
+  const char *sibling_guest_files = argv[4];
+  const char *shared_sibling_secret = argv[5];
+  const char *other = argv[6];
 
   void *lib = dlopen("/data/shim/libz2fork.so", RTLD_NOW | RTLD_LOCAL);
   if (!lib) return 11;
@@ -1641,12 +1642,8 @@ int main(int argc, char **argv) {
   snprintf(path, sizeof path,
            "/storage/emulated/0/Android/data/%s/parent.txt", pkg);
   deny_open("parent_write", path, O_WRONLY | O_CREAT);
-  snprintf(path, sizeof path,
-           "/storage/emulated/0/Android/data/%s/files/secret.txt", sib);
-  deny_open("sibling_read", path, O_RDONLY);
-  snprintf(path, sizeof path,
-           "/storage/emulated/0/Android/data/%s/files", sib);
-  deny_open("sibling_list", path, O_RDONLY | O_DIRECTORY);
+  deny_open("sibling_read", sibling_guest_secret, O_RDONLY);
+  deny_open("sibling_list", sibling_guest_files, O_RDONLY | O_DIRECTORY);
   snprintf(path, sizeof path,
            "/storage/emulated/0/Android/data/%s/files/escape_sibling.txt", pkg);
   deny_open("link_read", path, O_RDONLY);
@@ -1659,9 +1656,7 @@ int main(int argc, char **argv) {
   deny_open("cross_session_write", path, O_WRONLY | O_CREAT);
   snprintf(path, sizeof path, "/sessions/%d/binds", tag);
   deny_open("shared_sessions_read", path, O_RDONLY);
-  snprintf(path, sizeof path,
-           "/session-data/%s.storage/%s/files/secret.txt", data_name, sib);
-  deny_open("shared_storage_read", path, O_RDONLY);
+  deny_open("shared_storage_read", shared_sibling_secret, O_RDONLY);
   close(out_fd);
   out_fd = -1;
   return failed ? 1 : 0;
@@ -1740,16 +1735,58 @@ int main(int argc, char **argv) {
             crate::session_data::provision_package_storage(&app_data, sibling)
                 .expect("sibling storage")
                 .commit();
-        fs::write(
-            sibling_storage.files.join("secret.txt"),
+        // X1Z review fix #4: derive the shared-storage sentinel from the
+        // provisioned sibling directory, not a hand-written partial path. The
+        // Host sentinel must exist and be readable before the child masks the
+        // source tree; otherwise a bad fixture path could look like a denial.
+        let sibling_secret_host = sibling_storage.files.join("secret.txt");
+        fs::write(&sibling_secret_host, b"sibling-secret").unwrap();
+        assert!(
+            sibling_secret_host.is_file(),
+            "sibling sentinel must exist on the Host: {}",
+            sibling_secret_host.display()
+        );
+        assert_eq!(
+            fs::read(&sibling_secret_host).unwrap(),
             b"sibling-secret",
-        )
-        .unwrap();
+            "sibling sentinel must be readable on the Host"
+        );
+        let storage_name = storage_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("storage root has a UTF-8 name");
+        let sibling_rel = sibling_storage
+            .files
+            .strip_prefix(&storage_root)
+            .expect("sibling files live under the same storage root");
+        let shared_sibling_files = format!(
+            "/session-data/{storage_name}/{}",
+            sibling_rel.to_str().expect("UTF-8 sibling storage path")
+        );
+        assert!(
+            shared_sibling_files.ends_with(&format!("/Android/data/{sibling}/files")),
+            "shared sibling path must come from the provisioned directory: {shared_sibling_files}"
+        );
+        let shared_sibling_secret = format!("{shared_sibling_files}/secret.txt");
+        assert_eq!(
+            shared_sibling_secret,
+            format!(
+                "/session-data/{data_name}.storage/{sibling}/Android/data/{sibling}/files/secret.txt"
+            )
+        );
+        let sibling_guest_files =
+            format!("/storage/emulated/0/Android/data/{sibling}/files");
+        let sibling_guest_secret = format!("{sibling_guest_files}/secret.txt");
         symlink(
-            format!("/session-data/{data_name}.storage/{sibling}/files/secret.txt"),
+            &shared_sibling_secret,
             files.join("escape_sibling.txt"),
         )
         .unwrap();
+        assert_eq!(
+            fs::read_link(files.join("escape_sibling.txt")).unwrap(),
+            PathBuf::from(&shared_sibling_secret),
+            "escape symlink must target the real provisioned sibling sentinel"
+        );
         symlink(
             format!("/storage/emulated/0/Android/data/{package}"),
             files.join("escape_parent"),
@@ -1893,8 +1930,9 @@ int main(int argc, char **argv) {
             .args(["--", "/z2probe"])
             .arg(tag.to_string())
             .arg(package)
-            .arg(sibling)
-            .arg(&data_name)
+            .arg(&sibling_guest_secret)
+            .arg(&sibling_guest_files)
+            .arg(&shared_sibling_secret)
             .arg(&other_name);
         let _fifo = OpenOptions::new()
             .read(true)
@@ -1952,26 +1990,32 @@ int main(int argc, char **argv) {
                 "source tree {hidden:?} must be hidden by tmpfs: {line}"
             );
         }
-        for denied in [
-            "parent_write",
-            "sibling_read",
-            "sibling_list",
-            "link_read",
-            "link_write",
-            "cross_session_read",
-            "cross_session_write",
-            "shared_sessions_read",
-            "shared_storage_read",
+        // Each denial has its own exact expectation from the real mount mask:
+        // writes to the read-only package view are EROFS; paths under the
+        // masked `/sessions` and `/session-data` trees (including the symlink
+        // escape target and the provisioned sibling sentinel) are ENOENT; a
+        // sibling package path absent from the package view is ENOENT. An
+        // arbitrary positive errno could hide a fixture path that never existed.
+        for (denied, expected_errno) in [
+            ("parent_write", libc::EROFS),
+            ("sibling_read", libc::ENOENT),
+            ("sibling_list", libc::ENOENT),
+            ("link_read", libc::ENOENT),
+            ("link_write", libc::EROFS),
+            ("cross_session_read", libc::ENOENT),
+            ("cross_session_write", libc::ENOENT),
+            ("shared_sessions_read", libc::ENOENT),
+            ("shared_storage_read", libc::ENOENT),
         ] {
             let line = result
                 .lines()
                 .find(|line| line.starts_with(&format!("{denied}=")))
                 .unwrap_or_else(|| panic!("missing {denied:?}:\n{result}"));
-            let errno = line
-                .strip_prefix(&format!("{denied}=denied:"))
-                .and_then(|value| value.parse::<i32>().ok())
-                .unwrap_or_else(|| panic!("{denied} was not denied: {line}\n{result}"));
-            assert!(errno > 0, "{denied} errno must be positive: {line}");
+            let expected_line = format!("{denied}=denied:{expected_errno}");
+            assert_eq!(
+                line, expected_line,
+                "{denied} must be denied with exact errno {expected_errno}:\n{result}"
+            );
         }
         assert!(
             guard_log.contains("OK landlock=active"),
