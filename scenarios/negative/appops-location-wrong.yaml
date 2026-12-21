@@ -1,0 +1,24 @@
+version: 1
+name: appops-location-wrong
+description: "NEGATIVE: wrong expected granted location mode must fail with ASSERTION_FAILED."
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.ACCESS_FINE_LOCATION
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.compatcalls/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: appops_report}, timeout_ms: 20000}
+  - assert_text:
+      selector: {id: appops_report}
+      text: {exact: "appops note_location=2 start_location=2 note_camera=2 start_camera=2"}

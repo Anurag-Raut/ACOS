@@ -1,0 +1,30 @@
+version: 1
+name: appops-location
+description: >-
+  MG4: public AppOpsManager proxy calls for a granted op (fine location) allow
+  both actors, and an ungranted op (camera) returns MODE_ERRORED.
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.ACCESS_FINE_LOCATION
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.compatcalls/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: appops_report}, timeout_ms: 20000}
+  - assert_text:
+      selector: {id: appops_report}
+      text: {exact: "appops note_location=0 start_location=0 note_camera=2 start_camera=2"}
+  - assert_log:
+      tag: W2Probe
+      patterns:
+        - '^appops note_location=0 start_location=0 note_camera=2 start_camera=2$'
+  - assert_no_crash: {}

@@ -2,6 +2,7 @@ package dev.acos.fixtures.compatcalls;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.AppOpsManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -14,6 +15,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.Process;
 import android.os.UserManager;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
@@ -84,6 +86,7 @@ public class MainActivity extends Activity {
         checkTasks((TextView) findViewById(R.id.tasks_report));
         checkTaskDescription((TextView) findViewById(R.id.taskdesc_report));
         checkProvider((TextView) findViewById(R.id.provider_report));
+        checkAppOpsProxy((TextView) findViewById(R.id.appops_report));
     }
 
     @Override
@@ -735,6 +738,42 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             Log.e(TAG, "taskdesc FAIL " + t, t);
             out.setText("taskdesc FAIL " + t);
+        }
+    }
+
+    private void checkAppOpsProxy(TextView out) {
+        try {
+            AppOpsManager ops = (AppOpsManager) getSystemService(Context.APP_OPS_SERVICE);
+            if (ops == null) {
+                throw new IllegalStateException("AppOpsManager returned null");
+            }
+            int uid = Process.myUid();
+            String pkg = getPackageName();
+            int noteLocation = ops.noteProxyOpNoThrow(
+                    AppOpsManager.OPSTR_FINE_LOCATION, pkg, uid, null,
+                    "compat proxy location");
+            int startLocation = ops.startProxyOpNoThrow(
+                    AppOpsManager.OPSTR_FINE_LOCATION, uid, pkg, null,
+                    "compat proxy location start");
+            int noteCamera = ops.noteProxyOpNoThrow(
+                    AppOpsManager.OPSTR_CAMERA, pkg, uid, null,
+                    "compat proxy camera");
+            int startCamera = ops.startProxyOpNoThrow(
+                    AppOpsManager.OPSTR_CAMERA, uid, pkg, null,
+                    "compat proxy camera start");
+            if (startLocation == AppOpsManager.MODE_ALLOWED) {
+                ops.finishProxyOp(AppOpsManager.OPSTR_FINE_LOCATION, uid, pkg, null);
+            }
+            String report = "appops note_location=" + noteLocation
+                    + " start_location=" + startLocation
+                    + " note_camera=" + noteCamera
+                    + " start_camera=" + startCamera;
+            Log.i(TAG, report);
+            out.setText(report);
+        } catch (Throwable t) {
+            String report = "appops FAIL " + t;
+            Log.e(TAG, report, t);
+            out.setText(report);
         }
     }
 
