@@ -121,6 +121,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         theme: 0,
         app_flags: -1,
         config_changes: 0,
+        activity_themes: "dev.acos.fixtures.permprobe.Main=305419896".to_string(),
         app_label: (0, String::new()),
         activity_label: (0, String::new()),
         activity_target: String::new(),
@@ -158,6 +159,11 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
     assert_eq!(program, "bwrap");
     assert_ne!(args.first().map(String::as_str), Some("join"));
     assert!(args.iter().any(|a| a == "--unshare-net"));
+    assert!(args.windows(3).any(|w| {
+        w[0] == "--setenv"
+            && w[1] == "ACOSLAUNCH_ACTIVITY_THEMES"
+            && w[2] == "dev.acos.fixtures.permprobe.Main=305419896"
+    }));
 
     if saved_profile == Profile::Off {
         acos_services::network::clear();
