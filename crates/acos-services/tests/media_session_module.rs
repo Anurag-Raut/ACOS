@@ -432,6 +432,89 @@ fn unmodelled_calls_and_the_router_are_structured_unsupported() {
 }
 
 #[test]
+fn attached_bookkeeping_reports_profile_session_count_and_status_rows() {
+    let (mut host, mut registry) = start();
+    let row = |registry: &ModuleRegistry, field: &str| {
+        registry
+            .verdict_modules()
+            .into_iter()
+            .find(|row| row["id"] == MODULE)
+            .expect("media.session row")[field]
+            .clone()
+    };
+    let report = |registry: &ModuleRegistry| {
+        registry
+            .reports()
+            .into_iter()
+            .find(|report| report.id == MODULE)
+            .expect("media.session report")
+    };
+
+    let initial = report(&registry);
+    assert!(initial.attached);
+    assert_eq!(initial.profile, Some(Profile::Scripted));
+    let initial_reason = initial.reason.expect("attached report has a reason");
+    assert!(initial_reason.contains("scripted profile"), "{initial_reason}");
+    assert!(initial_reason.contains("0 session(s) so far"), "{initial_reason}");
+    assert_eq!(row(&registry, "profile"), "scripted");
+    assert_eq!(row(&registry, "state"), "attached");
+    assert_eq!(row(&registry, "fidelity"), "scripted");
+    assert!(row(&registry, "auto").is_null());
+    assert!(row(&registry, "reason")
+        .as_str()
+        .unwrap_or_default()
+        .contains("0 session(s) so far"));
+    let status = registry.status_json();
+    let module = status["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == MODULE)
+        .unwrap();
+    assert_eq!(module["attached"], true);
+    assert_eq!(module["profile"], "scripted");
+    assert!(module.get("auto").is_none());
+
+    create_session(&mut host, guest(41), "acos-music");
+    let after_create = report(&registry);
+    assert!(after_create
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("1 session(s) so far"));
+    assert!(row(&registry, "reason")
+        .as_str()
+        .unwrap_or_default()
+        .contains("1 session(s) so far"));
+
+    registry.detach(&mut host, MODULE).expect("detach");
+    let detached = report(&registry);
+    assert!(!detached.attached);
+    assert_eq!(detached.profile, None);
+    assert!(detached
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("module is off"));
+    assert_eq!(row(&registry, "profile"), "off");
+    assert_eq!(row(&registry, "state"), "off");
+    assert!(row(&registry, "auto").is_null());
+    let status = registry.status_json();
+    let module = status["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == MODULE)
+        .unwrap();
+    assert_eq!(module["attached"], false);
+    assert_eq!(module["profile"], "off");
+    let error = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .expect_err("detached control refuses");
+    assert!(error.to_string().contains("module is off"), "{error}");
+}
+
+#[test]
 fn detach_returns_the_tombstone_and_a_held_session_answers_module_off() {
     let (mut host, mut registry) = start();
     let created = create_session(&mut host, guest(41), "acos-music");

@@ -485,6 +485,26 @@ impl Default for Wiring {
 
 type Factory = Arc<dyn Fn(Wiring) -> Box<dyn ServiceObject> + Send + Sync>;
 
+/// What a host first-use hook decided for the transaction it saw.
+///
+/// The hook runs before normal dispatch on the binder it is installed on. The
+/// request `Parcel` is read-only: the hook cannot consume it, so the original
+/// call is forwarded unchanged exactly once.
+pub enum FirstUseHookOutcome {
+    /// This transaction is not the first use the hook serves. Keep the hook
+    /// installed and let the original service answer the call.
+    Keep,
+    /// The hook handled first use (for example by attaching a module). Drop the
+    /// hook and forward the original transaction once.
+    Handled,
+    /// First use was attempted but failed. Drop the hook and return this
+    /// structured error instead of forwarding the call.
+    Failed(ServiceError),
+}
+
+type FirstUseHook =
+    Box<dyn Fn(&mut ServiceHost, u32, &Parcel) -> FirstUseHookOutcome + Send + Sync>;
+
 /// `(sender binder, code, fill-in) -> evidence` for one `IIntentSender.send`.
 ///
 /// The delivery is `AmsState::send_pending_intent_with_fill_in`, which owns the
@@ -662,6 +682,10 @@ pub struct ServiceHost {
     /// Binders created while answering a transaction (the `IBulkCursor` a
     /// `query` hands back), keyed by binder id.
     dynamic: HashMap<u64, Box<dyn ServiceObject>>,
+    /// One-shot first-use hooks keyed by binder handle (`media.session` owns the
+    /// manager tombstone's hook). The hook sees the request before normal
+    /// dispatch and may attach a module; it never consumes the request.
+    first_use_hooks: HashMap<u64, FirstUseHook>,
 
     /// `ServiceManager` names a shipped module may provide later: AOSP's VINTF
     /// declaration (`isDeclared`), which is what lets `waitForService` wait for a
@@ -757,6 +781,11 @@ pub struct ServiceHost {
     webview_gate: Option<WebviewGate>,
     /// Overwrite logs, one per open [`RegistrationScope`].
     overwrites: Vec<Vec<(&'static str, BinderId, Factory)>>,
+    /// Dynamic-node overwrites, one per open [`RegistrationScope`]. A module
+    /// attaching over a dynamic tombstone replaces its object in place (the
+    /// guest may already hold the binder); `end_scope` restores the old object
+    /// and keeps the binder handle.
+    dynamic_overwrites: Vec<Vec<(&'static str, BinderId, Box<dyn ServiceObject>)>>,
     /// Where a producer signals that it queued a `system -> app` delivery with
     /// no transaction to ride (see [`DeliveryWake`]). `None` keeps the host
     /// synchronous-only: the VM transport never has an idle peer to wake.
@@ -1061,6 +1090,7 @@ impl ServiceHost {
             names: HashMap::new(),
             aux: HashMap::new(),
             dynamic: HashMap::new(),
+            first_use_hooks: HashMap::new(),
 
             declared: Vec::new(),
             notifications: Vec::new(),
@@ -1084,6 +1114,7 @@ impl ServiceHost {
             atms: None,
             webview_gate: None,
             overwrites: Vec::new(),
+            dynamic_overwrites: Vec::new(),
             delivery_wake: None,
             wms: None,
             settings: None,
@@ -1138,6 +1169,7 @@ impl ServiceHost {
     /// fails structurally instead of reaching a stale object.
     pub fn drop_dynamic_node(&mut self, binder: BinderId) -> bool {
         self.binder_descriptors.remove(&binder.0);
+        self.first_use_hooks.remove(&binder.0);
         self.registry.remove(binder);
         let Some(mut object) = self.dynamic.remove(&binder.0) else {
             return false;
@@ -1233,16 +1265,51 @@ impl ServiceHost {
         object: Box<dyn ServiceObject>,
     ) -> BinderId {
         // One node per descriptor: a module taking over a name `core` serves
-        // (`location`) replaces that node instead of adding a second binder with
-        // the same descriptor, which would make `checkService` ambiguous and
-        // leave a stray binder behind when one of them is removed.
-        if self.dynamic_descriptor(descriptor).is_some() {
-            self.remove_descriptor(descriptor);
+        // (`location`) or a tombstone (`media.session`) replaces that node
+        // instead of adding a second binder with the same descriptor, which
+        // would make `checkService` ambiguous and leave a stray binder behind
+        // when one of them is removed. Replacing in place keeps the binder
+        // handle a guest proxy already holds; an open scope restores the old
+        // object on rollback/detach.
+        if let Some(id) = self.dynamic_descriptor(descriptor) {
+            let binder = BinderId(id);
+            if let Some(previous) = self.dynamic.insert(id, object) {
+                if let Some(log) = self.dynamic_overwrites.last_mut() {
+                    log.push((descriptor, binder, previous));
+                }
+            }
+            self.first_use_hooks.remove(&id);
+            self.names.insert(name, descriptor);
+            self.notify_registered(name);
+            return binder;
         }
         let binder = self.register_dynamic(descriptor, object);
         self.names.insert(name, descriptor);
         self.notify_registered(name);
         binder
+    }
+
+    /// Install the one-shot first-use hook for `binder`.
+    pub fn set_first_use_hook(
+        &mut self,
+        binder: BinderId,
+        hook: impl Fn(&mut ServiceHost, u32, &Parcel) -> FirstUseHookOutcome
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        self.first_use_hooks.insert(binder.0, Box::new(hook));
+    }
+
+    /// Remove the first-use hook from `binder`, if one is installed.
+    pub fn clear_first_use_hook(&mut self, binder: BinderId) {
+        self.first_use_hooks.remove(&binder.0);
+    }
+
+    /// Whether `binder` currently has a first-use hook (diagnostics/tests).
+    #[must_use]
+    pub fn has_first_use_hook(&self, binder: BinderId) -> bool {
+        self.first_use_hooks.contains_key(&binder.0)
     }
 
     /// Drop any dynamic node registered under `descriptor` (there is at most one
@@ -1258,6 +1325,7 @@ impl ServiceHost {
     fn remove_descriptor(&mut self, descriptor: &'static str) -> Option<BinderId> {
         let id = self.dynamic_descriptor(descriptor)?;
         self.dynamic.remove(&id);
+        self.first_use_hooks.remove(&id);
         self.binder_descriptors.remove(&id);
         self.registry.remove(BinderId(id));
         Some(BinderId(id))
@@ -1484,12 +1552,14 @@ impl ServiceHost {
     pub fn remove_service(&mut self, name: &str) -> Option<BinderId> {
         let descriptor = self.names.remove(name)?;
         if let Some(entry) = self.entries.remove(descriptor) {
+            self.first_use_hooks.remove(&entry.binder.0);
             self.binder_descriptors.remove(&entry.binder.0);
             self.registry.remove(entry.binder);
             return Some(entry.binder);
         }
         let binder = self.binder_for_descriptor(descriptor)?;
         self.dynamic.remove(&binder.0);
+        self.first_use_hooks.remove(&binder.0);
         self.aux.remove(descriptor);
         self.binder_descriptors.remove(&binder.0);
         self.registry.remove(binder);
@@ -1615,6 +1685,7 @@ impl ServiceHost {
     #[must_use]
     pub fn begin_scope(&mut self) -> RegistrationScope {
         self.overwrites.push(Vec::new());
+        self.dynamic_overwrites.push(Vec::new());
         RegistrationScope {
             entries: self.entries.keys().copied().collect(),
             names: self.names.clone(),
@@ -1697,6 +1768,22 @@ impl ServiceHost {
             );
             self.binder_descriptors.insert(binder.0, descriptor);
         }
+        let mut dynamic_overwritten: Vec<(&'static str, BinderId, Box<dyn ServiceObject>)> =
+            Vec::new();
+        if self.dynamic_overwrites.len() > scope.depth {
+            for mut log in self.dynamic_overwrites.split_off(scope.depth) {
+                dynamic_overwritten.append(&mut log);
+            }
+        }
+        for (descriptor, binder, previous) in dynamic_overwritten {
+            if let Some(mut current) = self.dynamic.insert(binder.0, previous) {
+                for held in current.release_all_refs() {
+                    self.release_binder(held);
+                }
+            }
+            self.binder_descriptors.insert(binder.0, descriptor);
+            self.first_use_hooks.remove(&binder.0);
+        }
         let added_names: Vec<&'static str> = self
             .names
             .keys()
@@ -1741,6 +1828,7 @@ impl ServiceHost {
                     self.release_binder(held);
                 }
             }
+            self.first_use_hooks.remove(&id);
             freed.push(BinderId(id));
         }
         let added_descriptors: Vec<u64> = self
@@ -1756,6 +1844,7 @@ impl ServiceHost {
             }
         }
         self.overwrites.truncate(scope.depth);
+        self.dynamic_overwrites.truncate(scope.depth);
         if !scope.notification.as_ref().is_some_and(|before| {
             self.notification
                 .as_ref()
@@ -3916,7 +4005,25 @@ impl ServiceHost {
     ) -> Result<()> {
         let oneway = flags & 1 != 0;
         let started = trace::start();
-        let result = self.transact_inner(binder, code, data, reply, oneway);
+        let hook_error = match self.first_use_hooks.remove(&binder.0) {
+            Some(hook) => match hook(self, code, data) {
+                FirstUseHookOutcome::Keep => {
+                    if !self.first_use_hooks.contains_key(&binder.0)
+                        && self.binder_descriptors.contains_key(&binder.0)
+                    {
+                        self.first_use_hooks.insert(binder.0, hook);
+                    }
+                    None
+                }
+                FirstUseHookOutcome::Handled => None,
+                FirstUseHookOutcome::Failed(error) => Some(error),
+            },
+            None => None,
+        };
+        let result = match hook_error {
+            Some(error) => Err(error),
+            None => self.transact_inner(binder, code, data, reply, oneway),
+        };
         if result.is_ok() {
             self.install_pending_nodes();
         }

@@ -37,12 +37,15 @@
 //!
 //! [`ServiceManager`]: https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-14.0.0_r1/core/java/android/os/ServiceManager.java
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use serde_json::{json, Value};
 
 use crate::error::{Result, ServiceError};
-use crate::host::{RegistrationScope, ServiceHost, ServiceObject};
+use crate::host::{
+    FirstUseHookOutcome, RegistrationScope, ServiceHost, ServiceObject,
+};
 
 /// The four profiles a module can be attached with (ADR-0029 item 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1459,72 +1462,41 @@ struct Entry {
     auto: Option<String>,
 }
 
-/// The per-session module registry: the one source of truth for which modules
-/// exist, what they provide and what is attached (ADR-0029 items 1, 6).
-pub struct ModuleRegistry {
+/// The per-session module registry state behind [`ModuleRegistry`]'s mutex.
+struct RegistryState {
     entries: Vec<Entry>,
     /// Runtime-added module ids, for diagnostics.
     attached_order: Vec<&'static str>,
     /// Service name -> module id, from the manifests.
     providers: HashMap<&'static str, &'static str>,
-    /// Tombstones registered by [`Self::install_tombstones`].
+    /// Tombstones registered by [`ModuleRegistry::install_tombstones`].
     tombstoned: Vec<&'static str>,
     /// Off-node service names currently registered.
     off_nodes_installed: Vec<&'static str>,
+    /// Modules the caller configured explicitly (attach/detach/off spec). An
+    /// explicit choice always wins over first-use auto attach.
+    explicit: HashSet<&'static str>,
+    /// Modules whose one-shot first-use attach was already attempted.
+    first_use_attempted: HashSet<&'static str>,
+    /// Binder handle the media first-use hook is installed on.
+    first_use_hook: Option<acos_parcel::BinderId>,
+    /// Weak self-reference so the host hook can lock this state without a cycle.
+    self_weak: Weak<Mutex<RegistryState>>,
 }
 
-impl ModuleRegistry {
-    /// An empty registry.
-    #[must_use]
-    pub fn new() -> Self {
+impl RegistryState {
+    fn new(self_weak: Weak<Mutex<RegistryState>>) -> Self {
         Self {
             entries: Vec::new(),
             attached_order: Vec::new(),
             providers: HashMap::new(),
             tombstoned: Vec::new(),
             off_nodes_installed: Vec::new(),
+            explicit: HashSet::new(),
+            first_use_attempted: HashSet::new(),
+            first_use_hook: None,
+            self_weak,
         }
-    }
-
-    /// The standard registry: `core` (always attached) plus the modules this
-    /// build ships.
-    #[must_use]
-    pub fn standard() -> Self {
-        let mut registry = Self::new();
-        for module in [
-            Box::new(crate::core_module::CoreModule::new()) as Box<dyn Module>,
-            Box::new(crate::modules::accessibility::AccessibilityModule::new()),
-            Box::new(crate::modules::permissions::PermissionsModule::new()),
-            Box::new(crate::modules::notifications::NotificationsModule::new()),
-            Box::new(crate::modules::sensors::SensorsModule::new()),
-            Box::new(crate::modules::vibrator::VibratorModule::new()),
-            Box::new(crate::modules::location::LocationModule::new()),
-            Box::new(crate::modules::telephony::TelephonyModule::new()),
-            Box::new(crate::modules::bluetooth::BluetoothModule::new()),
-            Box::new(crate::modules::biometric::BiometricModule::new()),
-            Box::new(crate::modules::network::NetworkModule::new()),
-            Box::new(crate::modules::webview::WebviewModule::new()),
-            Box::new(crate::modules::wifi::WifiModule::new()),
-            Box::new(crate::modules::media_playback::MediaPlaybackModule::new()),
-            Box::new(crate::modules::media_session::MediaSessionModule::new()),
-            Box::new(crate::modules::camera::CameraModule::new()),
-            Box::new(crate::modules::multiwindow::MultiwindowModule::new()),
-            Box::new(crate::modules::launcher::LauncherModule::new()),
-            Box::new(crate::modules::settings::SettingsModule::new()),
-            Box::new(crate::modules::keystore::KeystoreModule::new()),
-            Box::new(crate::modules::jobs::JobsModule::new()),
-            Box::new(crate::modules::battery::BatteryModule::new()),
-            Box::new(crate::modules::gms::GmsModule::new()),
-            Box::new(crate::modules::time::TimeModule::new()),
-        ]
-        .into_iter()
-        .chain(crate::modules::tail_stubs::modules())
-        {
-            if let Err(error) = registry.add(module) {
-                panic!("standard module set is invalid: {error}");
-            }
-        }
-        registry
     }
 
     /// Add a module. Returns the manifest-validation error when the manifest is
@@ -1641,47 +1613,68 @@ impl ModuleRegistry {
                     self.ids().join(", ")
                 ),
             })?;
-        {
-            let manifest = self.entries[index].module.manifest();
-            if !manifest.supports(profile) {
-                return Err(ServiceError::ModuleRejected {
+        let id_static = self.entries[index].module.manifest().id;
+        self.explicit.insert(id_static);
+        self.clear_first_use_hook(host);
+        let manifest = self.entries[index].module.manifest();
+        if !manifest.supports(profile) {
+            let result = Err(ServiceError::ModuleRejected {
+                module: manifest.id,
+                detail: format!(
+                    "profile {profile:?} is not implemented; this module implements {}",
+                    manifest
+                        .profiles_with_off()
+                        .iter()
+                        .map(|p| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            });
+            self.sync_media_first_use_hook(host);
+            return result;
+        }
+        for required in manifest.requires {
+            let attached = self
+                .entries
+                .iter()
+                .find(|entry| entry.module.manifest().id == *required)
+                .map(|entry| entry.profile.is_attached())
+                .unwrap_or(false);
+            if !attached {
+                let result = Err(ServiceError::ModuleRejected {
                     module: manifest.id,
                     detail: format!(
-                        "profile {profile:?} is not implemented; this module implements {}",
-                        manifest
-                            .profiles_with_off()
-                            .iter()
-                            .map(|p| p.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        "requires module {required:?}, which is not attached; attach it first: {}",
+                        attach_call(required, Profile::Real)
                     ),
                 });
-            }
-            for required in manifest.requires {
-                let attached = self
-                    .entries
-                    .iter()
-                    .find(|entry| entry.module.manifest().id == *required)
-                    .map(|entry| entry.profile.is_attached())
-                    .unwrap_or(false);
-                if !attached {
-                    return Err(ServiceError::ModuleRejected {
-                        module: manifest.id,
-                        detail: format!(
-                            "requires module {required:?}, which is not attached; attach it first: {}",
-                            attach_call(required, Profile::Real)
-                        ),
-                    });
-                }
+                self.sync_media_first_use_hook(host);
+                return result;
             }
         }
+        let result = self.attach_inner(host, index, profile, config, None);
+        self.sync_media_first_use_hook(host);
+        result
+    }
+
+    /// Shared attach path for explicit/live calls and one-shot first-use auto
+    /// attach. `auto_reason` is set on the attached entry after success.
+    fn attach_inner(
+        &mut self,
+        host: &mut ServiceHost,
+        index: usize,
+        profile: Profile,
+        config: &ModuleConfig,
+        auto_reason: Option<String>,
+    ) -> Result<()> {
+        let id_for_attach = self.entries[index].module.manifest().id;
         if !profile.is_attached() {
-            return self.detach(host, id);
+            return self.detach_inner(host, id_for_attach);
         }
         if self.entries[index].profile.is_attached() {
             // Re-attach with a different profile: detach first so the module's
             // registrations are always covered by exactly one scope.
-            self.detach(host, id)?;
+            self.detach_inner(host, id_for_attach)?;
         }
         let off_services: Vec<&'static str> = self.entries[index]
             .module
@@ -1705,12 +1698,18 @@ impl ModuleRegistry {
             names
         };
         let scope = host.begin_scope();
+        // `media.session` keeps its cached tombstone binders: the module
+        // overwrites the dynamic objects in place and the scope restores them.
+        let preserve_tombstone_binders =
+            id_for_attach == crate::modules::media_session::MODULE_ID;
         for name in &replaced {
+            if preserve_tombstone_binders && self.tombstoned.contains(name) {
+                continue;
+            }
             host.remove_service(name);
             self.tombstoned.retain(|tombstoned| tombstoned != name);
             self.off_nodes_installed.retain(|installed| installed != name);
         }
-        let id_for_attach = self.entries[index].module.manifest().id;
         host.clear_detached_binders(id_for_attach);
         let attach_result = self.entries[index].module.attach(host, profile, config);
         match attach_result {
@@ -1733,7 +1732,7 @@ impl ModuleRegistry {
                 let id = self.entries[index].module.manifest().id;
                 self.entries[index].profile = profile;
                 self.entries[index].scope = Some(scope);
-                self.entries[index].auto = None;
+                self.entries[index].auto = auto_reason;
                 self.attached_order.push(id);
                 Ok(())
             }
@@ -1745,8 +1744,23 @@ impl ModuleRegistry {
         }
     }
 
-    /// Detach `id`, removing every registration it made.
+    /// Mark `id` explicitly detached and apply the detach path.
     pub fn detach(&mut self, host: &mut ServiceHost, id: &str) -> Result<()> {
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.module.manifest().id == id)
+        {
+            self.explicit.insert(entry.module.manifest().id);
+        }
+        self.clear_first_use_hook(host);
+        let result = self.detach_inner(host, id);
+        self.sync_media_first_use_hook(host);
+        result
+    }
+
+    /// Detach `id`, removing every registration it made.
+    fn detach_inner(&mut self, host: &mut ServiceHost, id: &str) -> Result<()> {
         let index = self
             .entries
             .iter()
@@ -1883,7 +1897,9 @@ impl ModuleRegistry {
                 module: "<launch>",
                 detail: format!("unknown module {id:?}"),
             })?;
+        let id_static = self.entries[index].module.manifest().id;
         self.entries[index].profile = profile;
+        self.explicit.insert(id_static);
         Ok(())
     }
 
@@ -1912,6 +1928,7 @@ impl ModuleRegistry {
                 entry.auto = spec.auto.clone();
             }
         }
+        self.sync_media_first_use_hook(host);
         Ok(self.attached())
     }
 
@@ -2117,6 +2134,7 @@ impl ModuleRegistry {
             installed.push(tombstone.name);
         }
         self.install_off_nodes(host);
+        self.sync_media_first_use_hook(host);
         installed
     }
 
@@ -2143,6 +2161,99 @@ impl ModuleRegistry {
             self.entries[index].module.on_off(host);
         }
         installed
+    }
+
+    /// Remove the registered first-use hook from the host, if any.
+    fn clear_first_use_hook(&mut self, host: &mut ServiceHost) {
+        if let Some(binder) = self.first_use_hook.take() {
+            host.clear_first_use_hook(binder);
+        }
+    }
+
+    /// Keep the media.session first-use hook installed exactly when the module
+    /// is on its default detached tombstone: off, not explicitly configured,
+    /// not attempted, and the manager name still resolves to the tombstone.
+    fn sync_media_first_use_hook(&mut self, host: &mut ServiceHost) {
+        use crate::modules::media_session::{MANAGER_DESCRIPTOR, MANAGER_NAME, MODULE_ID};
+        let desired = self
+            .entries
+            .iter()
+            .find(|entry| entry.module.manifest().id == MODULE_ID)
+            .and_then(|entry| {
+                let manifest = entry.module.manifest();
+                if entry.profile.is_attached()
+                    || !manifest.supports(Profile::Scripted)
+                    || self.explicit.contains(MODULE_ID)
+                    || self.first_use_attempted.contains(MODULE_ID)
+                    || !self.tombstoned.contains(&MANAGER_NAME)
+                {
+                    return None;
+                }
+                let binder = host.check_service(MANAGER_NAME).ok().flatten()?;
+                (host.descriptor_of(binder) == Some(MANAGER_DESCRIPTOR)).then_some(binder)
+            });
+        if self.first_use_hook == desired {
+            return;
+        }
+        self.clear_first_use_hook(host);
+        let Some(binder) = desired else {
+            return;
+        };
+        let state = self.self_weak.clone();
+        host.set_first_use_hook(binder, move |host, code, data| {
+            let Some(state) = state.upgrade() else {
+                return FirstUseHookOutcome::Keep;
+            };
+            let mut state = lock_state(&state);
+            state.handle_media_first_use(host, code, data)
+        });
+        self.first_use_hook = Some(binder);
+    }
+
+    /// One-shot first-use path for media.session. The request has already been
+    /// authenticated read-only by the hook; mark the attempt, attach scripted
+    /// once through the normal attach path, and preserve structured errors.
+    fn handle_media_first_use(
+        &mut self,
+        host: &mut ServiceHost,
+        code: u32,
+        data: &acos_parcel::Parcel,
+    ) -> FirstUseHookOutcome {
+        use crate::modules::media_session::{is_valid_create_session, MODULE_ID};
+        if !is_valid_create_session(code, data) {
+            return FirstUseHookOutcome::Keep;
+        }
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.module.manifest().id == MODULE_ID)
+        else {
+            return FirstUseHookOutcome::Keep;
+        };
+        let manifest = self.entries[index].module.manifest();
+        if self.entries[index].profile.is_attached()
+            || !manifest.supports(Profile::Scripted)
+            || self.explicit.contains(MODULE_ID)
+            || self.first_use_attempted.contains(MODULE_ID)
+        {
+            return FirstUseHookOutcome::Keep;
+        }
+        self.first_use_attempted.insert(MODULE_ID);
+        self.clear_first_use_hook(host);
+        let reason = crate::modules::auto_attach::MEDIA_FIRST_USE_AUTO.to_string();
+        // Record the attempt reason before attaching so a refusal is still
+        // reported as the first-use attempt; the profile stays/returns to off.
+        self.entries[index].auto = Some(reason.clone());
+        match self.attach_inner(
+            host,
+            index,
+            Profile::Scripted,
+            &ModuleConfig::default(),
+            Some(reason),
+        ) {
+            Ok(()) => FirstUseHookOutcome::Handled,
+            Err(error) => FirstUseHookOutcome::Failed(error),
+        }
     }
 
     /// The tombstone names currently registered.
@@ -2229,6 +2340,7 @@ impl ModuleRegistry {
                 "system.permissions": "auto-attached at launch as real when the APK manifest declares a dangerous permission (including an app-declared dangerous permission) and no services spec names system.permissions; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto",
                 "webview": "auto-attached at launch as real when the APK manifest declares feature android.software.webview or its DEX references android.webkit.WebView/WebViewClient/WebChromeClient/WebSettings and no services spec names webview; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto (an explicit real spec still refuses with SYSTEM_APK_MISSING)",
                 "accessibility": "auto-attached at launch as real with config introspection:true when the APK bundles lib/x86_64/libflutter.so (Flutter semantics) and no services spec names accessibility; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto",
+                "media.session": "auto-attached as scripted on the first valid ISessionManager.createSession transaction when the module is off and no explicit services spec or manual attach/detach names it; malformed or unrelated calls leave it off; the one-shot attach reports auto: first media.session transaction on success and never claims playback",
             },
         })
     }
@@ -2274,7 +2386,11 @@ impl ModuleRegistry {
              The launch reply's `modules[]` row carries `auto` with the reason \
              (for example `manifest declares android.permission.CAMERA`), and \
              `off` hardware modules answer Android's no-hardware path through \
-             their off nodes.\n\n",
+             their off nodes. On the first valid `ISessionManager.createSession` \
+             transaction, a default detached `media.session` module attaches \
+             once as `scripted` with `auto: first media.session transaction`; an \
+             explicit `services` spec (including `off`), manual attach or detach \
+             always wins, and malformed or unrelated calls leave it off.\n\n",
         );
         out.push_str("## Modules\n\n");
         out.push_str(
@@ -2417,7 +2533,10 @@ impl ModuleRegistry {
              always wins, and an auto-attached module whose system APK is missing is \
              skipped as `off` with the reason added to `auto` in the launch reply's \
              `modules[]` row (an explicit `real` spec still refuses with \
-             `SYSTEM_APK_MISSING`).\n\n",
+             `SYSTEM_APK_MISSING`). The first valid `ISessionManager.createSession` \
+             transaction auto-attaches a default detached `media.session` once as \
+             `scripted` with `auto: first media.session transaction`; an explicit \
+             spec (including `off`), manual attach or detach always wins.\n\n",
         );
         out.push_str("| module | profiles | attach | RAM | what it provides |\n");
         out.push_str("|---|---|---|---|---|\n");
@@ -2472,6 +2591,247 @@ impl ModuleRegistry {
             ));
         }
         out
+    }
+}
+
+/// The per-session module registry: the one source of truth for which modules
+/// exist, what they provide and what is attached (ADR-0029 items 1, 6).
+///
+/// The state lives behind an `Arc<Mutex<...>>` so the host's first-use hook can
+/// call the same attach path while a transaction is in flight, without
+/// recursive registry locking.
+pub struct ModuleRegistry {
+    state: Arc<Mutex<RegistryState>>,
+}
+
+fn lock_state(state: &Arc<Mutex<RegistryState>>) -> MutexGuard<'_, RegistryState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl ModuleRegistry {
+    /// An empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        let state = Arc::new_cyclic(|weak| {
+            Mutex::new(RegistryState::new(weak.clone()))
+        });
+        Self { state }
+    }
+
+    /// The standard registry: `core` (always attached) plus the modules this
+    /// build ships.
+    #[must_use]
+    pub fn standard() -> Self {
+        let mut registry = Self::new();
+        for module in [
+            Box::new(crate::core_module::CoreModule::new()) as Box<dyn Module>,
+            Box::new(crate::modules::accessibility::AccessibilityModule::new()),
+            Box::new(crate::modules::permissions::PermissionsModule::new()),
+            Box::new(crate::modules::notifications::NotificationsModule::new()),
+            Box::new(crate::modules::sensors::SensorsModule::new()),
+            Box::new(crate::modules::vibrator::VibratorModule::new()),
+            Box::new(crate::modules::location::LocationModule::new()),
+            Box::new(crate::modules::telephony::TelephonyModule::new()),
+            Box::new(crate::modules::bluetooth::BluetoothModule::new()),
+            Box::new(crate::modules::biometric::BiometricModule::new()),
+            Box::new(crate::modules::network::NetworkModule::new()),
+            Box::new(crate::modules::webview::WebviewModule::new()),
+            Box::new(crate::modules::wifi::WifiModule::new()),
+            Box::new(crate::modules::media_playback::MediaPlaybackModule::new()),
+            Box::new(crate::modules::media_session::MediaSessionModule::new()),
+            Box::new(crate::modules::camera::CameraModule::new()),
+            Box::new(crate::modules::multiwindow::MultiwindowModule::new()),
+            Box::new(crate::modules::launcher::LauncherModule::new()),
+            Box::new(crate::modules::settings::SettingsModule::new()),
+            Box::new(crate::modules::keystore::KeystoreModule::new()),
+            Box::new(crate::modules::jobs::JobsModule::new()),
+            Box::new(crate::modules::battery::BatteryModule::new()),
+            Box::new(crate::modules::gms::GmsModule::new()),
+            Box::new(crate::modules::time::TimeModule::new()),
+        ]
+        .into_iter()
+        .chain(crate::modules::tail_stubs::modules())
+        {
+            if let Err(error) = registry.add(module) {
+                panic!("standard module set is invalid: {error}");
+            }
+        }
+        registry
+    }
+
+    /// Add a module. Returns the manifest-validation error when the manifest is
+    /// invalid; a module with an invalid manifest is never installed.
+    pub fn add(&mut self, module: Box<dyn Module>) -> std::result::Result<(), String> {
+        lock_state(&self.state).add(module)
+    }
+
+    /// Every manifest, in registration order.
+    #[must_use]
+    pub fn manifests(&self) -> Vec<&'static ModuleManifest> {
+        lock_state(&self.state).manifests()
+    }
+
+    /// The manifest for `id`.
+    #[must_use]
+    pub fn manifest(&self, id: &str) -> Option<&'static ModuleManifest> {
+        lock_state(&self.state).manifest(id)
+    }
+
+    /// The module id that provides a `ServiceManager` name.
+    #[must_use]
+    pub fn module_of_service(&self, name: &str) -> Option<&'static str> {
+        lock_state(&self.state).module_of_service(name)
+    }
+
+    /// The current profile of `id` (`Off` when it does not exist).
+    #[must_use]
+    pub fn profile(&self, id: &str) -> Option<Profile> {
+        lock_state(&self.state).profile(id)
+    }
+
+    /// True when the module exists.
+    #[must_use]
+    pub fn contains(&self, id: &str) -> bool {
+        lock_state(&self.state).contains(id)
+    }
+
+    /// Every id, in registration order.
+    #[must_use]
+    pub fn ids(&self) -> Vec<&'static str> {
+        lock_state(&self.state).ids()
+    }
+
+    /// Attach `id` with `profile`.
+    pub fn attach(
+        &mut self,
+        host: &mut ServiceHost,
+        id: &str,
+        profile: Profile,
+        config: &ModuleConfig,
+    ) -> Result<()> {
+        lock_state(&self.state).attach(host, id, profile, config)
+    }
+
+    /// Detach `id`, removing every registration it made.
+    pub fn detach(&mut self, host: &mut ServiceHost, id: &str) -> Result<()> {
+        lock_state(&self.state).detach(host, id)
+    }
+
+    /// Attach a module to a **live** session (`acos_services {op: "attach"}`).
+    pub fn attach_live(
+        &mut self,
+        host: &mut ServiceHost,
+        id: &str,
+        profile: Profile,
+        config: &ModuleConfig,
+    ) -> Result<()> {
+        lock_state(&self.state).attach_live(host, id, profile, config)
+    }
+
+    /// Detach a module from a **live** session.
+    pub fn detach_live(&mut self, host: &mut ServiceHost, id: &str) -> Result<()> {
+        lock_state(&self.state).detach_live(host, id)
+    }
+
+    /// Record that a module is already installed on the host.
+    pub fn adopt_attached(&mut self, id: &str, profile: Profile) -> Result<()> {
+        lock_state(&self.state).adopt_attached(id, profile)
+    }
+
+    /// Attach every requested spec, in order.
+    pub fn attach_session(
+        &mut self,
+        host: &mut ServiceHost,
+        specs: &[ModuleSpec],
+    ) -> Result<Vec<(&'static str, Profile)>> {
+        lock_state(&self.state).attach_session(host, specs)
+    }
+
+    /// The attached modules and their profiles, in attach order.
+    #[must_use]
+    pub fn attached(&self) -> Vec<(&'static str, Profile)> {
+        lock_state(&self.state).attached()
+    }
+
+    /// Every module's honest report, attached or not.
+    #[must_use]
+    pub fn reports(&self) -> Vec<ModuleReport> {
+        lock_state(&self.state).reports()
+    }
+
+    /// Take the session handles a module published at attach (`core` only).
+    pub fn take_session_handles(&mut self) -> Option<crate::registry::LiveHandles> {
+        lock_state(&self.state).take_session_handles()
+    }
+
+    /// Every `ServiceManager` name some module in this registry can provide.
+    #[must_use]
+    pub fn provided_names(&self) -> Vec<&'static str> {
+        lock_state(&self.state).provided_names()
+    }
+
+    /// The framework initializers the guest process must run before app boot.
+    #[must_use]
+    pub fn process_initializers(&self) -> Vec<ProcessInitializer> {
+        lock_state(&self.state).process_initializers()
+    }
+
+    /// The attached set as the `verdict.json` / launch-reply rows.
+    #[must_use]
+    pub fn verdict_modules(&self) -> Vec<Value> {
+        lock_state(&self.state).verdict_modules()
+    }
+
+    /// Drive scripted state on an attached module.
+    pub fn control(
+        &mut self,
+        host: &mut ServiceHost,
+        id: &str,
+        op: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        lock_state(&self.state).control(host, id, op, args)
+    }
+
+    /// Run `f` with the module object for `id` (tests and the launch reply).
+    pub fn with_module<R>(&mut self, id: &str, f: impl FnOnce(&mut dyn Module) -> R) -> Option<R> {
+        lock_state(&self.state).with_module(id, f)
+    }
+
+    /// Register a tombstone for every gap-list name whose module is not attached.
+    pub fn install_tombstones(&mut self, host: &mut ServiceHost) -> Vec<&'static str> {
+        lock_state(&self.state).install_tombstones(host)
+    }
+
+    /// Install the honest "off" nodes of every module that is not attached.
+    pub fn install_off_nodes(&mut self, host: &mut ServiceHost) -> Vec<&'static str> {
+        lock_state(&self.state).install_off_nodes(host)
+    }
+
+    /// The tombstone names currently registered.
+    #[must_use]
+    pub fn tombstoned(&self) -> Vec<&'static str> {
+        lock_state(&self.state).tombstoned().to_vec()
+    }
+
+    /// The generated capability payload.
+    #[must_use]
+    pub fn status_json(&self) -> Value {
+        lock_state(&self.state).status_json()
+    }
+
+    /// The generated `docs/MODULES.md` body.
+    #[must_use]
+    pub fn modules_markdown(&self) -> String {
+        lock_state(&self.state).modules_markdown()
+    }
+
+    /// The generated "service modules" section of the `acos_help` limits topic.
+    #[must_use]
+    pub fn limits_markdown(&self) -> String {
+        lock_state(&self.state).limits_markdown()
     }
 }
 

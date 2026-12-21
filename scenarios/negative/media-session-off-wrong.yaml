@@ -10,6 +10,9 @@ fallback: forbid
 api_level: 34
 isolation: process
 display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+services:
+  - id: media.session
+    profile: off
 expectation: fail
 expect_error: {code: ASSERTION_FAILED}
 budgets: {memory_mib: 512, wall_ms: 120000}

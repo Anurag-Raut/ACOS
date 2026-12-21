@@ -248,6 +248,61 @@ fn unavailable(interface: &str) -> ServiceError {
     }
 }
 
+/// Authenticate an incoming `ISessionManager` transaction before first-use
+/// auto attachment. It works on a clone so the original request can be
+/// forwarded unchanged exactly once. It accepts only code 1 with the exact
+/// interface token, a non-null callback binder, a well-formed typed Bundle
+/// marker and the exact end of the transaction.
+#[must_use]
+pub fn is_valid_create_session(code: u32, data: &acos_parcel::Parcel) -> bool {
+    if code != 1 {
+        return false;
+    }
+    let mut parcel = data.clone();
+    parcel.set_data_position(0);
+    if !matches!(
+        parcel.peek_interface_token(),
+        Ok(Some(descriptor)) if descriptor == MANAGER_DESCRIPTOR
+    ) {
+        return false;
+    }
+    // Consume the token prefix (`peek_interface_token` leaves the position at
+    // its start): strict policy, work-source uid, header, descriptor.
+    for _ in 0..3 {
+        if parcel.read_int32().is_err() {
+            return false;
+        }
+    }
+    if !matches!(
+        parcel.read_string16(),
+        Ok(Some(descriptor)) if descriptor == MANAGER_DESCRIPTOR
+    ) {
+        return false;
+    }
+    if parcel.read_string16().is_err() {
+        return false;
+    }
+    if !matches!(parcel.read_strong_binder(), Ok(Some(_))) {
+        return false;
+    }
+    if parcel.read_string16().is_err() {
+        return false;
+    }
+    match parcel.read_int32() {
+        Ok(0) => {}
+        Ok(1) => {
+            if parcelable::read_bundle(&mut parcel).is_err() {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    if parcel.read_int32().is_err() {
+        return false;
+    }
+    parcel.data_position() == parcel.data_size()
+}
+
 // ---------------------------------------------------------------------------
 // Decoding what the app published
 // ---------------------------------------------------------------------------
@@ -872,6 +927,14 @@ impl ServiceObject for SessionNode {
         std::mem::take(&mut self.queued)
     }
 
+    fn drain_retained(&mut self) -> Vec<acos_parcel::BinderId> {
+        lock(&self.state).refs.drain_retained()
+    }
+
+    fn drain_released(&mut self) -> Vec<acos_parcel::BinderId> {
+        lock(&self.state).refs.drain_released()
+    }
+
     fn raw_transact(
         &mut self,
         interface: &str,
@@ -938,8 +1001,11 @@ impl ServiceObject for SessionNode {
                     session.destroyed = true;
                     session.active = false;
                     refs.release(acos_parcel::BinderId(session.callback));
-                    session
-                        .controller_callbacks
+                    let callbacks = std::mem::take(&mut session.controller_callbacks);
+                    for callback in &callbacks {
+                        refs.release(acos_parcel::BinderId(*callback));
+                    }
+                    callbacks
                         .iter()
                         .filter_map(|callback| {
                             controller_callback_delivery(
