@@ -215,10 +215,12 @@ reads `smaps_rollup` PSS, anonymous, shared and private memory, CPU ticks and
 voluntary context switches. A snapshot verifies `(pid, start_time)` before and
 after the reads and against the registered Session identity. The sampler
 discards ticks before Session registration, ticks with zero PIDs and ticks
-without complete concurrent PID coverage for all `concurrency` Sessions. Cold
-and warm phase metrics use only valid ticks inside the phase bounds; CPU ticks
-and voluntary context switches are interval deltas between in-phase
-observations per process identity. Lifecycle totals sum each process final
+without complete concurrent PID coverage for all `concurrency` Sessions. Cold and warm phase metrics use only valid ticks inside the phase bounds;
+CPU ticks and voluntary context switches are interval deltas between
+consecutive complete ticks with matching `(pid, start_time)` identities and
+positive elapsed time. Every Session needs at least one measurable interval
+per phase, or the phase counters are rejected as incomplete. A measured zero
+delta remains valid. Lifecycle totals sum each process final
 cumulative counters, including exited processes, and keep memory peaks
 separate. `wakeups` is always null with a `wakeups_unavailable_reason`;
 `nonvoluntary_ctxt_switches` is reported separately and is never counted as

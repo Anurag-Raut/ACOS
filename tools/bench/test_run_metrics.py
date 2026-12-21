@@ -514,8 +514,10 @@ class ModuleManifestTest(unittest.TestCase):
 
     def test_missing_manifest_is_rejected(self):
         with tempfile.TemporaryDirectory() as empty:
-            manifest, path, errors = mod.load_module_manifest(empty, arm="matrix")
+            manifest, path, inputs, errors = mod.load_module_manifest(
+                empty, arm="matrix")
         self.assertIsNone(manifest)
+        self.assertEqual(inputs, {})
         self.assertIn("missing module inputs manifest", " ".join(errors))
 
     def test_rejects_manifest_command_hook(self):
@@ -545,6 +547,100 @@ class ModuleManifestTest(unittest.TestCase):
                         "--out", str(Path(empty) / "report.json")])
             self.assertEqual(rc, 2)
             self.assertIn("missing module inputs manifest", stderr.getvalue())
+
+    def test_real_loader_passing_gate_reaches_collection_and_succeeds(self):
+        out = self.root / "report-pass.json"
+        artifacts = self.root / "artifacts-pass"
+        samples = [make_sample(control, self.workload_sha, mode="media")
+                   for control in mod.MODULE_FIRST_USE_ARMS]
+        with mock.patch.object(mod, "MODULE_INPUTS_ROOT", self.root), \
+                mock.patch.object(mod.benchlib, "isolation_mode",
+                                  return_value="container"), \
+                mock.patch.object(mod, "wait_host",
+                                  return_value=container_gate(ok=True)) as gate, \
+                mock.patch.object(mod.benchlib, "provenance",
+                                  return_value={}), \
+                mock.patch.object(mod, "collect_module_samples",
+                                  return_value=(samples, [])) as collect, \
+                mock.patch.object(mod, "run_module_workload",
+                                  side_effect=AssertionError("workload started")) as run_wl:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = mod.main([
+                    "--tier", "modules", "--arm", "media", "--batch", "1",
+                    "--concurrency", "1", "--reps", "1",
+                    "--artifacts", str(artifacts), "--out", str(out)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(gate.call_count, 1)
+        self.assertEqual(collect.call_count, 1)
+        self.assertEqual(run_wl.call_count, 0)
+        report = json.loads(out.read_text())
+        self.assertTrue(report["complete"], report["errors"])
+        self.assertEqual(report["identity"]["workload_sha256"], self.workload_sha)
+        self.assertEqual(
+            report["identity"]["binary_sha256s"]["reference-acos"],
+            hex_sha("reference-binary"))
+
+    def test_real_loader_failed_gate_stops_before_collection(self):
+        out = self.root / "report-fail-gate.json"
+        artifacts = self.root / "artifacts-fail-gate"
+        with mock.patch.object(mod, "MODULE_INPUTS_ROOT", self.root), \
+                mock.patch.object(mod.benchlib, "isolation_mode",
+                                  return_value="container"), \
+                mock.patch.object(mod, "wait_host",
+                                  return_value=container_gate(ok=False)) as gate, \
+                mock.patch.object(mod.benchlib, "provenance",
+                                  return_value={}), \
+                mock.patch.object(mod, "collect_module_samples",
+                                  side_effect=AssertionError("collect called")) as collect, \
+                mock.patch.object(mod, "run_module_workload",
+                                  side_effect=AssertionError("workload started")) as run_wl:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = mod.main([
+                    "--tier", "modules", "--arm", "media", "--batch", "1",
+                    "--concurrency", "1", "--reps", "1",
+                    "--artifacts", str(artifacts), "--out", str(out)])
+        self.assertEqual(rc, 2)
+        self.assertEqual(gate.call_count, 1)
+        self.assertEqual(collect.call_count, 0)
+        self.assertEqual(run_wl.call_count, 0)
+        report = json.loads(out.read_text())
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["overall_verdict"], "INCONCLUSIVE")
+        self.assertTrue(any("host gate failed" in e for e in report["errors"]),
+                        report["errors"])
+        self.assertEqual(report["identity"]["workload_sha256"], self.workload_sha)
+
+    def test_real_loader_invalid_manifest_stops_before_host_gate(self):
+        manifest_path = self.root / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["workload_sha256"] = "bad"
+        manifest_path.write_text(json.dumps(manifest))
+        out = self.root / "report-bad-manifest.json"
+        artifacts = self.root / "artifacts-bad-manifest"
+        stderr = io.StringIO()
+        with mock.patch.object(mod, "MODULE_INPUTS_ROOT", self.root), \
+                mock.patch.object(mod.benchlib, "isolation_mode",
+                                  return_value="container"), \
+                mock.patch.object(mod, "wait_host",
+                                  side_effect=AssertionError("wait_host called")) as gate, \
+                mock.patch.object(mod, "collect_module_samples",
+                                  side_effect=AssertionError("collect called")) as collect, \
+                mock.patch.object(mod, "run_module_workload",
+                                  side_effect=AssertionError("workload started")) as run_wl:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(stderr):
+                rc = mod.main([
+                    "--tier", "modules", "--arm", "media", "--batch", "1",
+                    "--concurrency", "1", "--reps", "1",
+                    "--artifacts", str(artifacts), "--out", str(out)])
+        self.assertEqual(rc, 2)
+        self.assertIn("workload_sha256", stderr.getvalue())
+        self.assertEqual(gate.call_count, 0)
+        self.assertEqual(collect.call_count, 0)
+        self.assertEqual(run_wl.call_count, 0)
+        self.assertFalse(out.exists())
 
     def test_collect_rejects_non_executable_workload(self):
         args = module_args(arm="matrix", batch="1", concurrency=1, reps=1)
@@ -1005,17 +1101,31 @@ class ModuleAggregationTest(unittest.TestCase):
         self.assert_incomplete_with(
             report, "unexpected events for silence arm pre-auto-unused")
 
+    def test_rejects_array_arm_without_type_error(self):
+        self.assertIsNone(mod._arm_expectation("media", ["bad"]))
+        self.assertIsNone(mod._arm_expectation("media", {"x": 1}))
+        sample = make_sample("omitted-first-use", self.workload_sha)
+        sample["arm"] = ["not", "a", "string"]
+        sample["requested"]["arm"] = ["not", "a", "string"]
+        report = self.build(arm="media", samples=[sample])
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["overall_verdict"], "INCONCLUSIVE")
+        self.assertEqual(report["exit_code"], 2)
+        self.assertTrue(any("unknown or missing arm" in e
+                            for e in report["errors"]), report["errors"])
+        self.assertTrue(any("no module expectation for arm" in e
+                            for e in report["errors"]), report["errors"])
+
     def test_host_gate_failure_returns_before_collection(self):
         out = self.root / "report.json"
         artifacts = self.root / "artifacts"
         args = module_args(arm="media", batch="1", concurrency=1, reps=1)
         with mock.patch.object(mod.benchlib, "isolation_mode", return_value="container"), \
                 mock.patch.object(mod, "load_module_manifest",
-                                  return_value=(self.manifest, self.manifest_path, [])), \
+                                  return_value=(self.manifest, self.manifest_path,
+                                                self.inputs, [])), \
                 mock.patch.object(mod, "wait_host",
                                   return_value=container_gate(ok=False)), \
-                mock.patch.object(mod, "validate_module_manifest",
-                                  return_value=([], self.inputs)), \
                 mock.patch.object(mod, "module_identity",
                                   return_value=fixture_identity(self.workload_sha)), \
                 mock.patch.object(mod.benchlib, "provenance", return_value={}), \
@@ -1321,8 +1431,8 @@ class ModuleSamplerTest(unittest.TestCase):
         sampler = mod.ModuleSampler(
             cgroup_root=self.cgroup_root, proc_root=self.proc_root)
         self.assertTrue(sampler.poll_progress(progress, concurrency=1))
-        sampler.sample_once(now_ns=1200)
-        sampler.sample_once(now_ns=2000)
+        for now in (950, 1200, 1650, 2000):
+            sampler.sample_once(now_ns=now)
         self.assertEqual(sampler.errors, [])
         sample = self.build(sampler, self.result_doc())
         self.assertTrue(sample["pid_set_complete"])
@@ -1524,6 +1634,115 @@ class ModuleSamplerTest(unittest.TestCase):
         errors = self.validate(sample, concurrency=2)
         self.assertTrue(any("empty cold phase sample set" in e
                             for e in errors), errors)
+
+    def test_single_complete_tick_phase_counters_are_incomplete(self):
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [100])
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10,
+                        utime=4, stime=3, voluntary=6)
+        sampler = self.sampler()
+        sampler.sample_once(now_ns=1200)
+        sampler.sample_once(now_ns=1650)
+        sampler.sample_once(now_ns=2000)
+        self.assertEqual(sampler.errors, [])
+        sample = self.build(sampler, self.result_doc())
+        cold = sample["phases"]["cold"]
+        self.assertEqual(cold["samples"], 1)
+        self.assertFalse(cold["counters_complete"])
+        self.assertIsNone(cold["cpu_ticks"])
+        self.assertIsNone(cold["voluntary_ctxt_switches"])
+        warm = sample["phases"]["warm"]
+        self.assertTrue(warm["counters_complete"])
+        self.assertEqual(warm["cpu_ticks"], 0)
+        self.assertEqual(warm["voluntary_ctxt_switches"], 0)
+        errors = self.validate(sample)
+        self.assertTrue(any("incomplete cold phase counter coverage" in e
+                            for e in errors), errors)
+        self.assertTrue(any("invalid cold phase cpu_ticks" in e
+                            for e in errors), errors)
+
+    def test_process_turnover_phase_counters_are_incomplete(self):
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [100])
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10,
+                        utime=1, stime=1, voluntary=1)
+        sampler = self.sampler()
+        sampler.sample_once(now_ns=950)
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [200])
+        write_fake_proc(self.proc_root, 200, "bench/s0", start_time=20,
+                        utime=5, stime=5, voluntary=5)
+        sampler.sample_once(now_ns=1200)
+        sampler.sample_once(now_ns=1650)
+        sampler.sample_once(now_ns=2000)
+        self.assertEqual(sampler.errors, [])
+        sample = self.build(sampler, self.result_doc())
+        cold = sample["phases"]["cold"]
+        self.assertEqual(cold["samples"], 2)
+        self.assertFalse(cold["counters_complete"])
+        self.assertIsNone(cold["cpu_ticks"])
+        self.assertIsNone(cold["voluntary_ctxt_switches"])
+        warm = sample["phases"]["warm"]
+        self.assertTrue(warm["counters_complete"])
+        self.assertEqual(warm["cpu_ticks"], 0)
+        errors = self.validate(sample)
+        self.assertTrue(any("incomplete cold phase counter coverage" in e
+                            for e in errors), errors)
+
+    def test_mixed_incomplete_tick_is_excluded_from_phase_deltas(self):
+        for index in range(4):
+            rel = "bench/s%d" % index
+            pid = 100 + index
+            write_fake_cgroup(self.cgroup_root, rel, [pid])
+            write_fake_proc(self.proc_root, pid, rel, start_time=10 + index,
+                            utime=0, stime=0, voluntary=0)
+        write_fake_cgroup(self.cgroup_root, "bench/s4", [])
+        sampler = self.sampler(
+            cgroups=("bench/s0", "bench/s1", "bench/s2", "bench/s3",
+                     "bench/s4"),
+            concurrency=5)
+        sampler.sample_once(now_ns=950)
+        write_fake_cgroup(self.cgroup_root, "bench/s4", [104])
+        write_fake_proc(self.proc_root, 104, "bench/s4", start_time=14,
+                        utime=4, stime=6, voluntary=1)
+        for index in range(4):
+            rel = "bench/s%d" % index
+            pid = 100 + index
+            write_fake_proc(self.proc_root, pid, rel, start_time=10 + index,
+                            utime=30, stime=20, voluntary=5)
+        sampler.sample_once(now_ns=1200)
+        write_fake_proc(self.proc_root, 104, "bench/s4", start_time=14,
+                        utime=8, stime=7, voluntary=3)
+        for index in range(4):
+            rel = "bench/s%d" % index
+            pid = 100 + index
+            write_fake_proc(self.proc_root, pid, rel, start_time=10 + index,
+                            utime=40, stime=20, voluntary=7)
+        sampler.sample_once(now_ns=1450)
+        sampler.sample_once(now_ns=1650)
+        sampler.sample_once(now_ns=2000)
+        self.assertEqual(sampler.errors, [])
+        sample = self.build(sampler, self.result_doc(concurrency=5),
+                            concurrency=5)
+        cold = sample["phases"]["cold"]
+        self.assertEqual(cold["samples"], 2)
+        self.assertTrue(cold["counters_complete"])
+        self.assertEqual(cold["cpu_ticks"], 45)
+        self.assertEqual(cold["voluntary_ctxt_switches"], 10)
+        self.assertEqual(self.validate(sample, concurrency=5), [])
+
+    def test_measured_zero_phase_delta_is_accepted(self):
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [100])
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10,
+                        utime=4, stime=3, voluntary=6)
+        sampler = self.sampler()
+        for now in (950, 1200, 1650, 2000):
+            sampler.sample_once(now_ns=now)
+        self.assertEqual(sampler.errors, [])
+        sample = self.build(sampler, self.result_doc())
+        for phase in ("cold", "warm"):
+            entry = sample["phases"][phase]
+            self.assertTrue(entry["counters_complete"])
+            self.assertEqual(entry["cpu_ticks"], 0)
+            self.assertEqual(entry["voluntary_ctxt_switches"], 0)
+        self.assertEqual(self.validate(sample), [])
 
     def test_read_process_snapshot_checks_start_time(self):
         write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10)
