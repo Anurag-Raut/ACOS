@@ -4669,3 +4669,79 @@ No release metric table or baseline changed. The WorkSource codec adds fixed par
 ### Metrics impact
 
 - No release metric table or baseline changed and no performance claim is made. `security.keystore` remains opt-in; owner mode adds one lazy `ServiceManager` lookup on first provider use and one Binder transaction per lifecycle operation. No secret material is written to guest storage in owner mode. Raw evidence remains under `/home/user/acos-evidence/v0100/K2B/`; the worktree's disposable `.cache/target` is removed after evidence collection, and no shared cache, sysroot, broker or other builder target is touched.
+## MG7N
+
+Dispatch: `v0.10.0` finish slice MG7N (verify negative twins, isolation, and FCM). This is a proof-only slice.
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mg7n` |
+| Base | `b2088e81609235f7f79eb96503fef04bd89be4c6` (`origin/release/0.10.0`) |
+| Head (code) | `b2088e81609235f7f79eb96503fef04bd89be4c6` (no product code change) |
+| Scope | `results/handoff/V0100/REPORT.md` only; probe, YAML controls, and pair driver remain outside Git under `.cache/` and are archived |
+| Named behavior tests | `microg_identity` `13`, `microg_signature_scope` `5`, `gms_module` `52` passed; `0` failed |
+| Negative twins | `absent` `22/22`, `untrusted` `22/22`, `denied` `21/21`, `session-denied` `19/19`, `disabled` `21/21` passed |
+| Positive and changed-A controls | `positive` `34/34`, `changed-a` `34/34` passed |
+| Wrong point | `fail`, `ASSERTION_FAILED`, step `8` `assert_text` (pinned) |
+| Two-Session pair driver | Exit `0`; `ok=true`, `overlap=true`; `alpha` and `beta` `34/34` steps; no cross-delivery, label leak, network egress, check-in, or retry |
+| Ordinary Session | `scenarios/location-probe.yaml` `12/12` passed; `0` label occurrences in all artifacts |
+| Non-pair audit | `ok=true`, `0` errors; active label only on `gms`; `network=off/off`; `0` forbidden log lines |
+| Scripted FCM scenarios | `total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0` |
+| Layout and diff | `check-layout: ok`; `git diff --check` clean |
+| Raw evidence | `/home/user/acos-evidence/v0100/MG7N/raw/` |
+| Archived probe | `/home/user/acos-evidence/v0100/MG7N/probe/` |
+| Local report | `results/handoff/V0100/REPORT.md` |
+
+### Commands and counts
+
+- `ACOS_APP_ONLY="counter hello-views" release_guard tools/build/build-apps.sh` exited `0`. It built the two missing fixtures, `fixtures/build/apps/counter.apk` and `fixtures/build/apps/hello-views.apk`.
+- `release_guard cargo test -p acos-services --test microg_identity --test microg_signature_scope --test gms_module` returned `70 passed; 0 failed; 0 ignored` (`13 + 5 + 52`). Log: `raw/test_named_after_fixtures.log`.
+- `art_run acos verify .cache/gms-fused-positive.yaml --artifacts "$run/positive" --json` exited `0`; `verdict=pass`, `34` steps, `fidelity_label=gms:microg+spoofed-signature` on `gms` only, `network=off/off`.
+- `art_run acos verify .cache/gms-fused-{absent,untrusted,denied,session-denied,disabled,changed-a}.yaml --artifacts "$run/<variant>" --json` exited `0` for each with `verdict=pass`.
+- `art_run acos verify .cache/gms-fused-wrong-point.yaml --artifacts "$run/wrong-point" --json` exited `1`; `verdict=fail`, `failure.code=ASSERTION_FAILED`, `failure.step_index=8`, last step `assert_text`. Actual text: `last=12.971600,77.594600 provider=fused acc=4.0 hasAcc=true t=1797858034507 ert=9238665187259 elapsedMs=832 at=806`; expected substring: `last=12.971601,77.594600 provider=fused`.
+- `art_run python3 .cache/gms-fused-pair.py --out "$run/pair"` exited `0` inside one `art_run` guard without nested locks. Report: `raw/pair/pair-report.json`.
+- `art_run acos verify scenarios/location-probe.yaml --artifacts "$run/ordinary" --json` exited `0`; `verdict=pass`, `12` steps, `0` label occurrences in the artifact tree.
+- `tools/verify/workability.sh --tier 2 --profile release --no-build --only "scenario:gms-*,scenario:negative/gms-*"` exited `0`; `total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 false_passed=0 expectation_mismatch=0 partial=true`; report copied to `raw/workability.json`.
+- `python3 .cache/mg7n_audit.py "$run"` exited `0`; report `raw/nonpair-audit.json`.
+- `tools/verify/check-layout.sh` printed `check-layout: ok`; `git diff --check` was clean.
+
+### Negative twins and denial evidence
+
+- `absent` (`gms:microg` selected, stock pair missing): `avail=9 success=0 msg=SERVICE_INVALID`; `GooglePlayServicesUtil: dev.acos.fixtures.gmsfused requires the Google Play Store, but it is missing.`; `last` and register return `SERVICE_INVALID` (`ConnectionResult`); injected track delivers `updates=none`; `location delivered` returns `count=0, registrations=0`; `0` label occurrences in the verdict.
+- `untrusted` (signed-invalid stock pair staged as extra APKs with `gms` off): `avail=9 success=0 msg=SERVICE_INVALID`; `GooglePlayServicesUtil: dev.acos.fixtures.gmsfused requires Google Play services, but their signature is invalid.`; `last` and register return `SERVICE_INVALID`; injected track delivers `updates=none`; `location delivered` returns `count=0, registrations=0`; no fused client bind; `0` label occurrences in the verdict.
+- `denied` (active microG, no app location grant): availability succeeds; `last` returns `last=FAIL:java.lang.SecurityException:dev.acos.fixtures.gmsfused does not have any of `; register returns the same `SecurityException`; injected track delivers `updates=none`; `location delivered` returns `count=0, registrations=0`; active label present on `gms` only.
+- `session-denied` (active microG, Session location permission `none`): `last=null`; register returns `status=registered`; `location delivered` returns `count=0, registrations=0`; injected track delivers `updates=none`; no later callback; active label present on `gms` only.
+- `disabled` (active microG, location setting off): `set_location_enabled false` returns `location_enabled=false`; `last=null`; register returns `status=registered`; `location delivered` returns `count=0, registrations=1`; injected track delivers `updates=none`; no later callback; active label present on `gms` only.
+- `changed-a` (active microG, fresh A-E `13.010600..13.011000`): availability `0`; A returns `13.010600,77.610600`; fresh track B/C/D delivers `updates=count=3 mono=true`; removal gives `status=removed count=3`; E `13.011000,77.611000` is silent; active label present on `gms` only.
+
+### Isolation and label evidence
+
+- The pair driver started `alpha` (`.cache/gms-fused-positive.yaml`, A-E `12.971600..12.972000`) and `beta` (`.cache/gms-fused-changed-a.yaml`, A-E `13.010600..13.011000`) concurrently inside one guard. Each child used a private `ACOS_SESSION_SOCKET` and `ACOS_WEBVIEW_BROKER_SOCKET` under `/run/user/1000/mg7n-pair-*`, a private `ACOS_ART_DATA` subdirectory, and its own artifact directory. Both children exited `0` with `34/34` passing steps.
+- Pair overlap: `alpha` `2026-12-21T13:01:49.217Z..13:02:00.878Z`; `beta` `2026-12-21T13:01:49.216Z..13:02:00.873Z`; overlap was `true`.
+- Pair audit found no foreign coordinate in either log or artifact tree, no cross-delivery, no label on any non-`gms` module or top-level verdict, and no forbidden network, check-in, or retry log line. URLs appeared only in microG `parseOnlineSources` log lines. Each Session observed its own `updates=count=3 mono=true`, `status=removed count=3`, and max update count `3`.
+- Non-pair audit verified every active verdict (`positive`, `changed-a`, `denied`, `session-denied`, `disabled`) carries `gms:microg+spoofed-signature` only on `gms`, with `network=off/off`, zero forbidden log lines, and URLs only on `parseOnlineSources`. It verified `absent`, `untrusted`, and `ordinary` have `0` label occurrences and `network=off/off`. For `ordinary`, all artifact files contain `0` occurrences.
+- No network egress, device check-in, or retry was observed in any log. The `gms` module verdict lists service declarations such as `org.microg.gms.checkin.CheckinService`; the audit checks log lines and observed zero check-in/network activity.
+
+### Scripted FCM and signature scope
+
+- Workability scenarios: `scenario:gms-absent`, `scenario:gms-fcm-push`, and `scenario:gms-fcm-token` PASS. Pinned negatives: `negative/gms-absent-wrong` (`ASSERTION_FAILED`), `negative/gms-fcm-off` (`INVALID_ARGUMENT`), `negative/gms-fcm-protected-wrong` (`ASSERTION_FAILED`), `negative/gms-fcm-push-wrong` (`ASSERTION_FAILED`), and `negative/gms-fcm-token-wrong` (`ASSERTION_FAILED`). Counts: `failed=0`, `false_pass=0`, `expectation_mismatch=0`.
+- Sender denial: `gms_module::sender_mismatch_and_spoofed_identities_are_dropped_but_caller_package_is_accepted` passed.
+- Both backend rejection orders: `microg_signature_scope::microg_profile_is_explicit_rejects_conflicts_and_never_defaults` passed; it tests `microg`+`scripted` and `scripted`+`microg`, plus `microg`+`network` and `network`+`microg`. `gms_module::microg_rejects_mixed_gms_orders_duplicates_and_network_before_staging` also passed.
+- Unrelated callers read real signatures: `microg_signature_scope::microg_signature_replies_are_scoped_to_active_primary_pair_and_signing_flags` passed. It checks unrelated UID `20000`, microG UID, and UID `0` reads for both synthetic packages, and unrelated target reads for the primary package.
+
+### Before and after evidence
+
+- Before this slice, MG7 had a positive fused-location probe, one wrong-count twin, and five scripted FCM/absent scenarios. No split negative twins existed for missing package, invalid signature, caller denial, Session-wide denial, disabled location, or changed A. No two-Session pair proof existed.
+- Initial named-test run before fixture build failed in `microg_signature_scope` (`4 passed; 1 failed` at `microg_signature_scope.rs:492`) and `gms_module` (`48 passed; 4 failed`: three `counter.apk is not built` at `gms_module.rs:46` and one at `gms_module.rs:1174`). Root cause: only probe fixtures were built in this worktree. The fallback `hello-views` primary record had empty signatures (`Some([])`), so `SigningInfo` was absent. Building `counter.apk` and `hello-views.apk` resolved all five failures; no product code changed. First-failure logs remain in `raw/test_microg_signature_scope.log` and `raw/test_gms_module.log`.
+- After this slice, all seven single-Session controls, the wrong-point control, the two-Session pair, the ordinary Session, the scripted FCM scenarios, and the named behavior tests produce the expected results with zero failures.
+
+### Unresolved failures and limitations
+
+- No final named test, probe, pair audit, scenario, layout check, or diff check failed.
+- No genuine runtime or service failure appeared. The five initial named-test failures came from unbuilt fixtures; they are preserved as first evidence and resolved by building the fixtures.
+- The pair proof covers two concurrent Sessions on this Host. It does not claim multi-Host or larger concurrency coverage.
+- The new split controls remain private under `.cache/` and are archived outside Git. No product source, tracked fixture, tracked scenario, proprietary APK, or `.cache/` file was committed.
+
+### Metrics impact
+
+No release metric table or baseline changed. This proof-only slice adds no product code, service module, host daemon, or startup work. No performance claim is made. Raw evidence is under `/home/user/acos-evidence/v0100/MG7N/raw/`; archived probe files, split YAMLs, and pair driver are under `/home/user/acos-evidence/v0100/MG7N/probe/`. The disposable `.cache/target` is removed after evidence collection. Local report path: `results/handoff/V0100/REPORT.md`.
