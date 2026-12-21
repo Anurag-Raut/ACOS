@@ -17,8 +17,27 @@ import benchlib
 import metrics_compare
 
 SCHEMA = "acos-metrics-report/1"
+MODULE_SCHEMA = "acos-module-metrics-report/1"
+MODULE_INPUTS_SCHEMA = "acos-module-inputs/1"
 APPS = REPO / "fixtures/build/apps"
 BINARIES = ("acos", "acos-art", "acos-mcp", "acos-netd", "acos-webview")
+
+MODULE_INPUTS_ROOT = REPO / ".cache/module-inputs"
+MODULE_ARMS = ("matrix", "media", "keystore")
+MODULE_MATRIX_ARMS = ("reference", "candidate-off", "scripted-fcm",
+                      "microg-installed-unused", "microg-active")
+MODULE_FIRST_USE_ARMS = ("pre-auto-unused", "candidate-omitted-unused",
+                         "explicit-off", "omitted-first-use",
+                         "explicit-attached")
+MODULE_RUN_ARMS = {
+    "matrix": MODULE_MATRIX_ARMS,
+    "media": MODULE_FIRST_USE_ARMS,
+    "keystore": MODULE_FIRST_USE_ARMS,
+}
+MODULE_BATCHES = ("1", "2", "3", "4", "5", "6")
+MODULE_CONCURRENCIES = (1, 5)
+MODULE_REPS = (1, 2, 3, 4, 5)
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def utc_stamp():
@@ -660,7 +679,562 @@ def print_summary(report):
         print("  ERROR: %s" % error)
 
 
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_hex64(value):
+    return isinstance(value, str) and bool(HEX64_RE.match(value))
+
+
+def validate_module_relative_path(root, value):
+    """Validate one relative module input path under root; reject escapes."""
+    if not isinstance(value, str) or not value.strip():
+        return None, "input path must be a nonempty string"
+    raw = Path(value)
+    if raw.is_absolute():
+        return None, "input path must be relative: %s" % value
+    if any(part == ".." for part in raw.parts):
+        return None, "input path must not contain '..': %s" % value
+    root_resolved = Path(root).resolve()
+    resolved = (root_resolved / raw).resolve()
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError:
+        return None, "input path escapes %s: %s" % (root_resolved, value)
+    if resolved == root_resolved:
+        return None, "input path must name a file: %s" % value
+    return resolved, None
+
+
+def _validate_module_input_spec(name, spec, root, require_files):
+    errors = []
+    if not isinstance(spec, dict):
+        return ["input %s must be an object with path and sha256" % name], None
+    resolved, path_error = validate_module_relative_path(root, spec.get("path"))
+    if path_error:
+        errors.append("input %s: %s" % (name, path_error))
+    sha = spec.get("sha256")
+    if not _is_hex64(sha):
+        errors.append("input %s: sha256 must be 64 lowercase hex characters" % name)
+    if resolved is not None:
+        if require_files and not resolved.is_file():
+            errors.append("input %s: missing file %s" % (name, resolved))
+        elif resolved.is_file() and _is_hex64(sha):
+            actual = benchlib.sha256_file(resolved)
+            if actual != sha:
+                errors.append("input %s: sha256 mismatch (%s != %s)"
+                              % (name, actual, sha))
+    info = {"path": str(resolved) if resolved else None, "sha256": sha}
+    return errors, info
+
+
+def validate_module_manifest(manifest, root=MODULE_INPUTS_ROOT, arm=None,
+                             require_files=False):
+    """Validate the private module-inputs manifest and all relative inputs.
+
+    Returns ``(errors, validated_inputs)``. Rejects unknown arms, wrong arm
+    inventories, non-relative or escaping paths, missing files and bad hashes.
+    """
+    errors = []
+    inputs = {}
+    if not isinstance(manifest, dict):
+        return ["module manifest must be a JSON object"], inputs
+    if manifest.get("schema") != MODULE_INPUTS_SCHEMA:
+        errors.append("module manifest schema must be %s" % MODULE_INPUTS_SCHEMA)
+    if not _is_hex64(manifest.get("workload_sha256")):
+        errors.append("module manifest workload_sha256 must be 64 lowercase hex characters")
+    raw_inputs = manifest.get("inputs")
+    if not isinstance(raw_inputs, dict) or not raw_inputs:
+        errors.append("module manifest inputs must be a nonempty object")
+    else:
+        for name in sorted(raw_inputs):
+            if not isinstance(name, str) or not name.strip():
+                errors.append("module manifest input name must be nonempty")
+                continue
+            item_errors, info = _validate_module_input_spec(
+                name, raw_inputs[name], root, require_files)
+            errors.extend(item_errors)
+            inputs[name] = info
+    if "workload" in manifest:
+        item_errors, info = _validate_module_input_spec(
+            "workload", manifest["workload"], root, require_files)
+        errors.extend(item_errors)
+        if (isinstance(manifest["workload"], dict)
+                and _is_hex64(manifest.get("workload_sha256"))
+                and manifest["workload"].get("sha256") != manifest.get("workload_sha256")):
+            errors.append("module manifest workload sha256 does not match workload_sha256")
+        inputs["workload"] = info
+    raw_arms = manifest.get("arms")
+    if not isinstance(raw_arms, dict):
+        errors.append("module manifest arms must be an object")
+        raw_arms = {}
+    for key in sorted(raw_arms):
+        if key not in MODULE_ARMS:
+            errors.append("unknown module arm in manifest: %s" % key)
+            continue
+        value = raw_arms[key]
+        expected = MODULE_RUN_ARMS[key]
+        if (not isinstance(value, list)
+                or any(not isinstance(v, str) for v in value)
+                or len(value) != len(set(value))
+                or sorted(value) != sorted(expected)):
+            errors.append("module arm %s inventory mismatch: got %r expected %r"
+                          % (key, value, list(expected)))
+    if arm is not None:
+        if arm not in MODULE_ARMS:
+            errors.append("unknown module arm: %s" % arm)
+        elif arm not in raw_arms:
+            errors.append("module manifest does not define arm: %s" % arm)
+    return errors, inputs
+
+
+def load_module_manifest(root=MODULE_INPUTS_ROOT, arm=None, require_files=True):
+    path = Path(root) / "manifest.json"
+    if not path.is_file():
+        return None, path, ["missing module inputs manifest: %s" % path]
+    try:
+        manifest = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        return None, path, ["cannot read module inputs manifest %s: %s" % (path, exc)]
+    errors, inputs = validate_module_manifest(
+        manifest, root=root, arm=arm, require_files=require_files)
+    if errors:
+        return None, path, errors
+    return manifest, path, inputs
+
+
+def validate_module_args(args):
+    errors = []
+    arm = getattr(args, "arm", None)
+    if arm not in MODULE_ARMS:
+        errors.append("--arm must be one of: %s" % ", ".join(MODULE_ARMS))
+    batch = getattr(args, "batch", None)
+    batch_id = str(batch).strip() if batch is not None else ""
+    if not batch_id:
+        errors.append("--batch must be a nonempty batch ID")
+    elif arm == "matrix" and batch_id not in MODULE_BATCHES:
+        errors.append("--batch for --arm matrix must be 1..6 (got %r)" % batch_id)
+    concurrency = getattr(args, "concurrency", None)
+    if concurrency not in MODULE_CONCURRENCIES:
+        errors.append("--concurrency must be 1 or 5 (got %r)" % (concurrency,))
+    reps = getattr(args, "reps", None)
+    if not _is_int(reps) or reps not in MODULE_REPS:
+        errors.append("--reps must be 1..5 (got %r)" % (reps,))
+    if getattr(args, "compare", None):
+        errors.append("--compare is not supported for --tier modules")
+    if getattr(args, "baseline_acos", None):
+        errors.append("--baseline-acos is not supported for --tier modules")
+    if getattr(args, "phases", None):
+        errors.append("--phases is not supported for --tier modules")
+    return errors
+
+
+def validate_module_isolation(mode=None, host_gate=None):
+    errors = []
+    gate = host_gate if isinstance(host_gate, dict) else None
+    if mode is None and gate is not None:
+        info = gate.get("isolation")
+        mode = info.get("mode") if isinstance(info, dict) else None
+    elif mode is None:
+        mode = benchlib.isolation_mode()
+    if benchlib.normalize_isolation(mode) != "container":
+        errors.append("modules tier requires container isolation; Host mode is rejected")
+    if gate is not None:
+        info = gate.get("isolation")
+        gate_mode = info.get("mode") if isinstance(info, dict) else None
+        if gate_mode != "container":
+            errors.append("modules tier host gate is not container-isolated")
+        if gate.get("ok") is not True:
+            errors.append("modules tier host gate failed: %s"
+                          % "; ".join(gate.get("reasons") or []))
+    return errors
+
+
+def validate_module_identity(identity):
+    errors = []
+    if not isinstance(identity, dict) or not identity:
+        return ["missing module identity tuple"]
+    for key in ("runner_commit", "runner_sha256", "manifest_sha256",
+                "workload_sha256"):
+        value = identity.get(key)
+        if not isinstance(value, str) or not value.strip():
+            errors.append("module identity %s must be nonempty" % key)
+    binaries = identity.get("binary_sha256s")
+    if not isinstance(binaries, dict) or not binaries:
+        errors.append("module identity binary_sha256s must be a nonempty object")
+    else:
+        for name, sha in sorted(binaries.items()):
+            if not isinstance(name, str) or not name.strip() or not _is_hex64(sha):
+                errors.append("module identity binary_sha256s entry invalid: %s" % name)
+    return errors
+
+
+def module_identity(manifest_path, manifest, inputs):
+    binary_hashes = {}
+    for name, info in sorted((inputs or {}).items()):
+        if isinstance(info, dict) and _is_hex64(info.get("sha256")):
+            binary_hashes[name] = info["sha256"]
+    return {
+        "runner_commit": git_value("rev-parse", "HEAD") or "",
+        "runner_sha256": benchlib.sha256_file(Path(__file__).resolve()) or "",
+        "manifest_sha256": benchlib.sha256_file(manifest_path) or "",
+        "workload_sha256": (manifest or {}).get("workload_sha256") or "",
+        "binary_sha256s": binary_hashes,
+        "image": os.environ.get("ACOS_ISO_IMAGE", "acos-iso-base"),
+    }
+
+
+def validate_module_sample(sample, *, arm, concurrency, reps, workload_sha256,
+                           batch_id, expected_arms):
+    """Validate one module sample: labels, verdict, timings, PIDs, hash, costs."""
+    errors = []
+    if not isinstance(sample, dict):
+        return ["sample is not an object"]
+    sample_arm = sample.get("arm")
+    if sample_arm not in expected_arms:
+        errors.append("unknown or missing arm: %r" % (sample_arm,))
+    if "batch_id" in sample and str(sample.get("batch_id") or "").strip() != batch_id:
+        errors.append("sample batch_id %r does not match report batch_id %r"
+                      % (sample.get("batch_id"), batch_id))
+    sample_concurrency = sample.get("concurrency")
+    if not _is_int(sample_concurrency) or sample_concurrency not in MODULE_CONCURRENCIES:
+        errors.append("invalid or missing sample concurrency: %r" % (sample_concurrency,))
+    elif sample_concurrency != concurrency:
+        errors.append("mixed concurrency: sample %r != report %r"
+                      % (sample_concurrency, concurrency))
+    rep = sample.get("rep")
+    if not _is_int(rep) or rep < 1 or rep > reps:
+        errors.append("invalid or missing rep: %r" % (rep,))
+    if sample.get("verdict") != "PASS":
+        errors.append("failed verdict: %r" % (sample.get("verdict"),))
+    label = sample.get("label")
+    if not isinstance(label, str) or not label.strip():
+        errors.append("missing label")
+    sample_hash = sample.get("workload_sha256")
+    if not _is_hex64(sample_hash):
+        errors.append("bad workload hash: %r" % (sample_hash,))
+    elif sample_hash != workload_sha256:
+        errors.append("workload hash mismatch: %s != %s"
+                      % (sample_hash, workload_sha256))
+    timings = sample.get("timings")
+    if not isinstance(timings, dict):
+        errors.append("missing timing")
+    else:
+        inject = timings.get("inject_monotonic_ns")
+        app = timings.get("app_monotonic_ns")
+        if not _is_int(inject) or inject < 0:
+            errors.append("missing or invalid inject_monotonic_ns")
+        if not _is_int(app) or app < 0:
+            errors.append("missing or invalid app_monotonic_ns")
+        if _is_int(inject) and _is_int(app) and app < inject:
+            errors.append("negative timing: app_monotonic_ns %d < inject_monotonic_ns %d"
+                          % (app, inject))
+    pids = sample.get("pids")
+    if not isinstance(pids, list) or not pids:
+        errors.append("incomplete PID set: missing or empty pids")
+    else:
+        seen = set()
+        sessions_seen = set()
+        for index, entry in enumerate(pids):
+            if not isinstance(entry, dict):
+                errors.append("incomplete PID set: entry %d is not an object" % index)
+                continue
+            pid = entry.get("pid")
+            start = entry.get("start_time")
+            session = entry.get("session")
+            if not _is_int(pid) or pid <= 0:
+                errors.append("incomplete PID set: bad pid at entry %d" % index)
+            if not _is_int(start) or start <= 0:
+                errors.append("incomplete PID set: missing start_time at entry %d" % index)
+            if not _is_int(session) or session < 0 or session >= concurrency:
+                errors.append("incomplete PID set: bad session at entry %d" % index)
+            else:
+                sessions_seen.add(session)
+            key = (pid, start)
+            if key in seen:
+                errors.append("incomplete PID set: duplicate pid/start_time %r" % (key,))
+            seen.add(key)
+        missing_sessions = [s for s in range(concurrency) if s not in sessions_seen]
+        if missing_sessions:
+            errors.append("incomplete PID set: missing session(s) %s" % missing_sessions)
+    if sample.get("pid_set_complete") is not True:
+        errors.append("incomplete PID set: pid_set_complete is not true")
+    session_rows = sample.get("sessions")
+    if not isinstance(session_rows, list) or len(session_rows) != concurrency:
+        errors.append("incomplete per-Session metrics: expected %d session rows"
+                      % concurrency)
+    else:
+        seen_rows = set()
+        for row in session_rows:
+            if not isinstance(row, dict):
+                errors.append("invalid per-Session metrics row")
+                continue
+            session = row.get("session")
+            metrics = row.get("metrics")
+            if not _is_int(session) or session < 0 or session >= concurrency:
+                errors.append("invalid session index in metrics: %r" % (session,))
+            else:
+                if session in seen_rows:
+                    errors.append("duplicate per-Session metrics: %d" % session)
+                seen_rows.add(session)
+            if not isinstance(metrics, dict) or not metrics:
+                errors.append("missing per-Session metrics for session %r" % (session,))
+            elif "host" in metrics or "host_costs" in metrics:
+                errors.append("Host costs must be separate from Session metrics")
+        missing_rows = [s for s in range(concurrency) if s not in seen_rows]
+        if missing_rows:
+            errors.append("incomplete per-Session metrics: missing session(s) %s"
+                          % missing_rows)
+    host_costs = sample.get("host_costs", sample.get("host"))
+    if not isinstance(host_costs, dict) or not host_costs:
+        errors.append("missing separate Host costs")
+    for key in ("off_work", "egress_attempts"):
+        value = sample.get(key)
+        if not _is_int(value) or value < 0:
+            errors.append("missing or invalid %s: %r" % (key, value))
+    failures = sample.get("failures", [])
+    if not isinstance(failures, list):
+        errors.append("failures must be a list")
+    elif failures:
+        errors.append("sample failures: %s" % "; ".join(str(f) for f in failures))
+    return errors
+
+
+def validate_module_report(report):
+    errors = []
+    if not isinstance(report, dict):
+        return ["module report is not an object"]
+    if report.get("schema") != MODULE_SCHEMA:
+        errors.append("bad module report schema: %r" % (report.get("schema"),))
+    if report.get("tier") != "modules":
+        errors.append("module report tier must be modules")
+    if report.get("isolation") != "container":
+        errors.append("Host mode rejected: isolation is %r, require 'container'"
+                      % (report.get("isolation"),))
+    batch_id = report.get("batch_id")
+    if not isinstance(batch_id, str) or not batch_id.strip():
+        errors.append("missing batch_id")
+    errors.extend(validate_module_identity(report.get("identity")))
+    if not _is_hex64(report.get("workload_sha256")):
+        errors.append("bad workload hash in report: %r" % (report.get("workload_sha256"),))
+    for key in ("complete", "errors", "failures", "off_work", "egress_attempts",
+                "arms", "arm", "concurrency", "reps"):
+        if key not in report:
+            errors.append("missing module report field: %s" % key)
+    if "errors" in report and not isinstance(report.get("errors"), list):
+        errors.append("module report errors must be a list")
+    arms = report.get("arms")
+    if not isinstance(arms, dict):
+        errors.append("module report arms must be an object")
+    else:
+        for control in MODULE_RUN_ARMS.get(report.get("arm"), ()):
+            entry = arms.get(control)
+            if not isinstance(entry, dict) or not isinstance(entry.get("samples"), list):
+                errors.append("missing arm samples: %s" % control)
+    return errors
+
+
+def build_module_report(args, manifest, host_gate, identity, samples,
+                        collection_errors=None, provenance=None):
+    """Aggregate fixture or live module samples into one honest MI report."""
+    errors = list(collection_errors or [])
+    errors.extend(validate_module_args(args))
+    arm = getattr(args, "arm", None)
+    batch_id = str(getattr(args, "batch", "") or "").strip()
+    concurrency = getattr(args, "concurrency", None)
+    reps = getattr(args, "reps", None)
+    expected_arms = MODULE_RUN_ARMS.get(arm, ())
+    manifest = manifest if isinstance(manifest, dict) else {}
+    workload_sha256 = manifest.get("workload_sha256")
+    if not _is_hex64(workload_sha256):
+        errors.append("bad workload hash in manifest: %r" % (workload_sha256,))
+    gate = host_gate if isinstance(host_gate, dict) else {}
+    gate_info = gate.get("isolation") if isinstance(gate.get("isolation"), dict) else {}
+    gate_mode = gate_info.get("mode")
+    isolation = gate_mode if gate_mode else "host"
+    errors.extend(validate_module_isolation(host_gate=gate))
+    errors.extend(validate_module_identity(identity))
+    arms_out = {}
+    for control in expected_arms:
+        arms_out[control] = {
+            "arm": control,
+            "samples": [],
+            "valid_samples": 0,
+            "required_samples": reps if _is_int(reps) else None,
+            "complete": False,
+        }
+    off_work = 0
+    egress_attempts = 0
+    failures = []
+    if not isinstance(samples, list):
+        errors.append("module samples must be a list")
+        samples = []
+    if not samples:
+        errors.append("no module samples")
+    valid_reps = {control: [] for control in expected_arms}
+    for index, sample in enumerate(samples):
+        sample_errors = validate_module_sample(
+            sample, arm=arm, concurrency=concurrency, reps=reps,
+            workload_sha256=workload_sha256, batch_id=batch_id,
+            expected_arms=expected_arms)
+        sample_arm = sample.get("arm") if isinstance(sample, dict) else None
+        record = dict(sample) if isinstance(sample, dict) else {"value": sample}
+        record["valid"] = not sample_errors
+        if sample_errors:
+            record["validation_errors"] = list(sample_errors)
+            for error in sample_errors:
+                errors.append("sample %d (%s): %s" % (index, sample_arm, error))
+        if sample_arm in arms_out:
+            arms_out[sample_arm]["samples"].append(record)
+        if not sample_errors and sample_arm in arms_out:
+            arms_out[sample_arm]["valid_samples"] += 1
+            valid_reps[sample_arm].append(sample.get("rep"))
+        if isinstance(sample, dict):
+            for key in ("off_work", "egress_attempts"):
+                value = sample.get(key)
+                if _is_int(value) and value >= 0:
+                    if key == "off_work":
+                        off_work += value
+                    else:
+                        egress_attempts += value
+            sample_failures = sample.get("failures", [])
+            if isinstance(sample_failures, list):
+                failures.extend(sample_failures)
+    for control in expected_arms:
+        entry = arms_out[control]
+        reps_seen = valid_reps[control]
+        exact_reps = (len(reps_seen) == reps
+                      and len(set(reps_seen)) == len(reps_seen)
+                      and set(reps_seen) == set(range(1, (reps or 0) + 1)))
+        entry["complete"] = exact_reps and entry["valid_samples"] == reps
+        if not entry["complete"]:
+            errors.append("arm %s: %d/%s verified samples (reps=%r)"
+                          % (control, entry["valid_samples"], reps, reps_seen))
+    if off_work:
+        errors.append("off_work is %d, require 0" % off_work)
+    if egress_attempts:
+        errors.append("egress_attempts is %d, require 0" % egress_attempts)
+    report = {
+        "schema": MODULE_SCHEMA,
+        "acos_version": read_version(),
+        "commit": git_value("rev-parse", "HEAD"),
+        "branch": git_value("rev-parse", "--abbrev-ref", "HEAD"),
+        "utc": benchlib.utc_now(),
+        "tier": "modules",
+        "arm": arm,
+        "batch_id": batch_id,
+        "concurrency": concurrency,
+        "reps": reps,
+        "identity": identity,
+        "workload_sha256": workload_sha256,
+        "host_gate": host_gate,
+        "provenance": provenance,
+        "isolation": isolation,
+        "complete": False,
+        "errors": errors,
+        "failures": failures,
+        "off_work": off_work,
+        "egress_attempts": egress_attempts,
+        "arms": arms_out,
+        "metrics": {},
+        "comparison": None,
+        "comparison_summary": None,
+        "overall_verdict": "INCONCLUSIVE",
+        "exit_code": 2,
+        "notes": [
+            "Measured by tools/bench/run-metrics.py; schema %s." % MODULE_SCHEMA,
+            "Module tier keeps release metrics separate; complete requires all "
+            "required verified samples, container isolation, zero off_work and zero egress_attempts.",
+            "Raw module inputs and reports stay under .cache/ and are never committed.",
+        ],
+        "artifacts": (str(Path(args.artifacts).resolve())
+                      if getattr(args, "artifacts", None) else None),
+    }
+    report_errors = validate_module_report(report)
+    for error in report_errors:
+        if error not in report["errors"]:
+            report["errors"].append(error)
+    arms_complete = bool(expected_arms) and all(
+        arms_out[control]["complete"] for control in expected_arms)
+    complete = (not report["errors"] and arms_complete
+                and isolation == "container" and bool(batch_id.strip())
+                and not off_work and not egress_attempts)
+    report["complete"] = complete
+    report["overall_verdict"] = "PASS" if complete else "INCONCLUSIVE"
+    report["exit_code"] = 0 if complete else 2
+    return report
+
+
+def collect_module_samples(args, manifest, inputs_root=MODULE_INPUTS_ROOT):
+    """MI2 owns live module sampling; MI emits an incomplete report until then."""
+    return [], ["module workload sampling is not implemented in this slice; MI2 owns live collection"]
+
+
+def run_modules_tier(args, out_path, base_artifacts):
+    arg_errors = validate_module_args(args)
+    if arg_errors:
+        for error in arg_errors:
+            print("run-metrics: %s" % error, file=sys.stderr)
+        return 2
+    iso_errors = validate_module_isolation(mode=benchlib.isolation_mode())
+    if iso_errors:
+        for error in iso_errors:
+            print("run-metrics: %s" % error, file=sys.stderr)
+        return 2
+    manifest, manifest_path, manifest_errors = load_module_manifest(
+        MODULE_INPUTS_ROOT, arm=args.arm, require_files=True)
+    if manifest_errors:
+        for error in manifest_errors:
+            print("run-metrics: %s" % error, file=sys.stderr)
+        return 2
+    check_lock = os.environ.get("ACOS_ART_LOCK_SLOT") != "all"
+    host_gate = wait_host(args.wait_host, check_lock)
+    gate_errors = validate_module_isolation(
+        mode=benchlib.isolation_mode(), host_gate=host_gate)
+    inputs = validate_module_manifest(
+        manifest, root=MODULE_INPUTS_ROOT, arm=args.arm,
+        require_files=True)[1]
+    identity = module_identity(manifest_path, manifest, inputs)
+    samples, collection_errors = collect_module_samples(args, manifest)
+    provenance = benchlib.provenance(
+        REPO, binaries=[], profile="release", gate=host_gate, engine="art",
+        extra={"tier": "modules", "arm": args.arm, "batch_id": str(args.batch),
+               "concurrency": args.concurrency, "reps": args.reps,
+               "artifacts": str(base_artifacts),
+               "wait_host_s": host_gate.get("wait_host_s"),
+               "wait_attempts": host_gate.get("wait_attempts")})
+    report = build_module_report(
+        args, manifest, host_gate, identity, samples,
+        collection_errors=list(gate_errors) + list(collection_errors),
+        provenance=provenance)
+    benchlib.write_json(out_path, report)
+    refused = []
+    if getattr(args, "accept_baseline", None):
+        reason = publication_refusal(report, args, "accept-baseline")
+        if reason:
+            refused.append(reason)
+    if getattr(args, "emit_release", None):
+        reason = publication_refusal(report, args, "emit-release")
+        if reason:
+            refused.append(reason)
+    if refused:
+        for reason in refused:
+            print("run-metrics: %s" % reason, file=sys.stderr)
+        report["errors"].extend(refused)
+        report["complete"] = False
+        report["overall_verdict"] = "INCONCLUSIVE"
+        report["exit_code"] = 2
+        benchlib.write_json(out_path, report)
+    print_summary(report)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+    return int(report.get("exit_code", 2))
+
+
 def publication_refusal(report, args, kind):
+    if report.get("tier") == "modules":
+        return "%s refused: tier modules never publishes release artifacts" % kind
     if report.get("errors"):
         return "%s refused: report has errors (%s)" % (kind, report["errors"][0])
     if report.get("overall_verdict") != "PASS":
@@ -692,9 +1266,10 @@ def publication_refusal(report, args, kind):
     return None
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description="ACOS unified metrics runner")
-    parser.add_argument("--tier", choices=["pr", "release", "ab"], default="pr")
+    parser.add_argument("--tier", choices=["pr", "release", "ab", "modules"],
+                        default="pr")
     parser.add_argument("--acos")
     parser.add_argument("--acos-art")
     parser.add_argument("--acos-mcp")
@@ -705,6 +1280,9 @@ def main(argv=None):
     parser.add_argument("--accept-baseline")
     parser.add_argument("--emit-release")
     parser.add_argument("--allow-partial-baseline", action="store_true")
+    parser.add_argument("--arm", choices=MODULE_ARMS)
+    parser.add_argument("--batch")
+    parser.add_argument("--concurrency", type=int)
     parser.add_argument("--out")
     parser.add_argument("--artifacts")
     parser.add_argument("--wait-host", type=float, default=120.0)
@@ -720,12 +1298,18 @@ def main(argv=None):
     parser.add_argument("--m11-concurrency", type=int, default=10)
     parser.add_argument("--ab-pairs", type=int, default=3)
     parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     stamp = utc_stamp()
     base_artifacts = Path(args.artifacts) if args.artifacts else (REPO / ".cache/metrics" / stamp)
     base_artifacts.mkdir(parents=True, exist_ok=True)
     args.artifacts = str(base_artifacts)
     out_path = Path(args.out) if args.out else (base_artifacts / "report.json")
+    if args.tier == "modules":
+        return run_modules_tier(args, out_path, base_artifacts)
     acos = resolve_binary("acos", args.acos)
     acos_art = resolve_binary("acos-art", args.acos_art, sibling=acos)
     acos_mcp = resolve_binary("acos-mcp", args.acos_mcp, sibling=acos)
