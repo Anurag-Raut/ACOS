@@ -1728,7 +1728,7 @@
           "type": "string"
         },
         "profile": {
-          "description": "Profile for `attach` (`off`/`stub`/`scripted`/`real`).",
+          "description": "Profile for `attach` (`off`/`stub`/`scripted`/`real`/`microg`).",
           "type": [
             "string",
             "null"

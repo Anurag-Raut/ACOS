@@ -53,6 +53,7 @@ fn encode(profile: Profile) -> u8 {
         Profile::Stub => 1,
         Profile::Scripted => 2,
         Profile::Real => 3,
+        Profile::Microg => 4,
     }
 }
 
@@ -60,6 +61,7 @@ fn decode(value: u8) -> Profile {
     match value {
         1 => Profile::Stub,
         2 => Profile::Scripted,
+        4 => Profile::Microg,
         _ => Profile::Real,
     }
 }
@@ -162,6 +164,11 @@ mod tests {
         // gate asks for `real`, so a stray `stub` can never fake one.
         set_profile(Profile::Stub);
         assert!(!networked());
+
+        set_profile(Profile::Microg);
+        assert_eq!(profile(), Profile::Microg);
+        assert!(!networked());
+        assert!(!session_has_network());
 
         // NET6: the offline control is process-wide like the profile, and detach
         // clears it (a detached module cannot leave a session resolving names it

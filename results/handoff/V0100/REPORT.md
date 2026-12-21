@@ -3945,3 +3945,73 @@ Vinyl Music Player 1.11.0 (`e387f130f269d64334882bc71a4c8610124cf53f8312b91568b0
 - Measured host transaction overhead: first auto-attach `createSession` median `2.234 µs`, warm `0.651 µs`, explicit-off refusal `18.225 µs`.
 - Replay metrics: Fossify `launch_wall_ms=4268`, `peak_rss_mib=65`; Vinyl `launch_wall_ms=4169`, `peak_rss_mib=73`; scenario pair positive `2541 ms`, negative twin `1824 ms`, explicit-off negative `1235 ms`.
 - Only this worktree's disposable `.cache/target` is removed after evidence collection. Shared caches, sysroots, and other worktrees were not modified.
+
+## MG0B · Stage exclusive opt-in microG profile without trust shortcuts
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mg0b` |
+| Base | `24da4ef44386b687cf4dc616be4ebfe484eefee7` |
+| Scope | `Profile::Microg` parsing, validated module selection, launch staging resolution, closed scenario/MCP surfaces, provider `ApplicationInfo` metadata copy fix; activation fails closed until MG5/MG6 |
+| Behavior tests | `release_guard cargo test -p acos-services --test gms_module` → `52 passed; 0 failed; 0 ignored` (`45` before, `7` new tests) |
+| Protocol tests | `release_guard cargo test -p acos-protocol --lib` → `147 passed; 0 failed; 0 ignored` |
+| Services lib tests | `release_guard cargo test -p acos-services --lib` → `485 passed; 0 failed; 0 ignored` |
+| Schema and docs | `scenario.json` regenerated; `schemas` `2 passed`; `release_docs` → MCP `docs` `1`, `documentation_args` `4`, `guide` `14`, `modules_doc` `2` passed |
+| Layout | `tools/verify/check-layout.sh` → `check-layout: ok`; `git diff --check` clean |
+| Default unchanged | `gms` default stays `scripted`; `Profile::Microg` is never a default; unused specs resolve no cache paths and stage nothing |
+| Raw evidence | `/home/user/acos-evidence/v0100/MG0B/` (untracked outside Git) |
+
+### Changes
+
+- `crates/acos-services/src/module.rs`: Added `Profile::Microg` (`microg`). `validate_specs` now rejects unknown module ids, unsupported profiles, invalid `gms` configs, `gms:microg` with any config or scripted FCM token, multiple `microg` specs or `microg` mixed with any other `gms` profile in both orders, and `gms:microg` with an attached `network` spec. `ModuleSpec::parse_list` and `ModuleRegistry::attach_session` call `validate_specs` before staging or attach. `system_apks` and `missing_system_apk` include `Microg`; `default_profile` and conformance prefer `Real`, `Scripted`, `Stub`, then `Microg`, with `Stub` fallback. Added runtime live-attach mutual exclusion for `gms` backends.
+- `crates/acos-services/src/modules/gms.rs`: Added `VENDING_PACKAGE`, `is_microg_package`, `microg_cache_dir`, highest-numeric-version `microg_apk_path_in`, and `system_app_apk`. Manifest now lists `system_apps = [com.google.android.gms, com.android.vending]`, profiles `[stub, scripted, microg]`, and honest staged/fail-closed summary. Added `validate_config`. `attach` for `Microg` validates config then returns `ModuleRejected` with `profile microg is staged but not active: authenticated microG activation is not installed` before any host mutation. Controls reject `Microg`, and `report` presents the unattached/off state with no details.
+- `crates/acos-services/src/modules/mod.rs`: Added `system_app_apk_for_profile` so only `Real` and `Microg` resolve manifest `system_apps`.
+- `crates/acos-services/src/modules/media_playback.rs`: Added `Profile::Microg` arms for fidelity label, zero budget and unreachable report reason.
+- `crates/acos-services/src/network.rs`: Encoded and decoded `Profile::Microg` as `4`; `networked()` remains `Real`-only; added round-trip test coverage.
+- `crates/acos-protocol/src/scenario.rs`: Added `microg` to `SERVICE_PROFILES` and `ServiceCtlStep.profile` docs; added `microg_profile_is_a_closed_scenario_surface`. Regenerated `crates/acos-protocol/schema/scenario.json`.
+- `crates/acos-mcp/src/descriptors.rs`, `crates/acos-mcp/tests/guide.rs`: Added `microg` to both closed profile enums and asserted both `acos_launch` and `acos_services` profile surfaces.
+- `crates/acos-cli/src/verify.rs`: Updated the invalid scenario profile hint to include `microg`.
+- `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`: Copied the provider `ApplicationInfo` with `metaData = null` (`providerAi`) before assigning `pi.applicationInfo`, preserving each provider's own `metaData` while avoiding the 1 MB binder overflow.
+- `crates/acos-services/tests/gms_module.rs`: Updated manifest expectations and added `7` tests covering `Profile::Microg` creation/default exclusion, missing/partial APK pair and script hint plus highest-version selection, scripted FCM/bad-config/token-leak rejection before attach, both mixed `gms` orders/duplicates/network rejection, fail-closed attach and off-only report/verdict/snapshot, ordinary scripted FCM isolation and runtime mutual exclusion, and no microg cache read/staging when unused.
+- `docs/MODULES.md`: Regenerated with `cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md`.
+
+### Commands and counts
+
+All build, test, generator and layout commands used `source tools/dev/agent-env.sh`, `CARGO_TARGET_DIR=$PWD/.cache/target`, `TMPDIR=/tmp`, private session/broker sockets, `release_guard` (`run-exclusive.sh --task v0100-finish-mg0b` + `guarded.sh --mem 12G --time 1800`), and `release_docs`.
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` | Linked `.cache` prerequisites; exit `1` only because `.cache/arm64-guard/libacos_seccomp_guard.so` was absent with guard build disabled. Linked `.cache/webview` to `/home/user/acos/.cache/webview` and git-ignored `fixtures/build` to `/home/user/acos/fixtures/build`. |
+| `release_guard cargo test -p acos-services --test gms_module` (first run before fixture link) | `46 passed; 6 failed`; all `6` failed at `fixture()` because `fixtures/build/apps/counter.apk` or `gms-probe.apk` was missing. After the local fixture link the same command passed. |
+| `release_guard cargo test -p acos-services --test gms_module` | `52 passed; 0 failed; 0 ignored` |
+| `release_guard env UPDATE_SCHEMA=1 cargo test -p acos-protocol --test schemas` | `2 passed; 0 failed; 0 ignored` (refreshed `scenario.json`) |
+| `release_guard cargo test -p acos-protocol --test schemas` | `2 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-protocol --lib` | `147 passed; 0 failed; 0 ignored` |
+| `release_guard cargo run -q -p acos-services --example gen-modules-docs > docs/MODULES.md` | Updated the `gms` row (`microg` profile, staged/fail-closed summary and app pair) |
+| `release_guard cargo run -q -p acos-mcp --example gen-tools-docs` | Generated `32`-line tool table; matched checked-in `docs/MCP.md` block, no doc edit |
+| `release_guard cargo test -p acos-services --lib` | `485 passed; 0 failed; 0 ignored` |
+| `release_guard cargo build --release -p acos-cli` | Succeeded (`1m 04s`); required by MCP guide tests |
+| `release_docs` (first run before release build) | MCP docs `1` and `documentation_args` `4` passed; `guide` `6 passed; 8 failed` because the release `acos` binary was absent. After the release build: all passed. |
+| `release_docs` (final) | `docs` `1 passed`, `documentation_args` `4 passed`, `guide` `14 passed`, `modules_doc` `2 passed`; `check-layout: ok` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Clean (no output) |
+
+### Before and after evidence
+
+- Before MG0B, `Profile` had `4` variants, `SERVICE_PROFILES` had `4` entries, the `gms` manifest profiles were `[stub, scripted]` with `system_apps = []`, both MCP profile enums had `4` values, and `gms_module` had `45` tests. After MG0B, `Profile::Microg` is parsed and represented in scenario and MCP closed surfaces, the manifest has `[stub, scripted, microg]` and the two APK identities, and `gms_module` has `52` tests.
+- A valid `gms:microg` spec resolves both cache paths (`com.google.android.gms-<n>.apk` and `com.android.vending-<n>.apk`, highest numeric version), returns no missing APK when both exist, and reports the first missing package with the `tools/gms/fetch-microg.sh` hint and resolved path when the pair is absent or partial. Resolution and missing-pair checks create no cache files.
+- Invalid lists fail before staging: scripted FCM token or even empty `fcm` config on `microg`, unknown config keys, bad types, empty token on ordinary scripted config, mixed `gms:microg` with `scripted`/`stub` in both orders, duplicate `gms:microg`, and `network` (`real`, omitted default, or `microg`) with `gms:microg` in both orders. Host snapshot is unchanged, cache files are unchanged, and error text never leaks the token.
+- `gms:microg` attach returns `ModuleRejected` with `profile microg is staged but not active: authenticated microG activation is not installed` before host mutation for both live attach and launch attach. Subsequent `status`/`set_token`/`push` fail as `module is off`; report remains unattached with no details; the verdict row stays `state=off`, `profile=off` with no `microg` text. Neither `com.google.android.gms` nor `com.android.vending` is installed, no SEND permission/grants are added, and no signature reply changes occur.
+- Ordinary `gms:scripted` FCM still installs the synthetic package and reports exact `gms:scripted(fcm)` status with `spoofed_signature=false`; `com.android.vending` is absent, the microG cache is untouched, and switching the attached scripted backend to `microg` is refused with the mutual-exclusion error while scripted remains active.
+- Unused specs (`gms:scripted`) return empty `system_apks` and no missing system APK even after the microG cache exists; validating/resolving a microG spec does not create or read staging output into an absent cache directory.
+
+### Unresolved failures and limitations
+
+- No unresolved code, test, schema, documentation, layout or diff-check failures in MG0B scope.
+- Activation stays deliberately fail-closed: signature emulation, location permission provisioning, PMS status fields, guest installation/activation and `gms:microg+spoofed-signature` fidelity labeling are MG5/MG6 scope and are not exposed or pretended in this slice. `gms:microg` cannot attach or control a module until authenticated microG activation is installed.
+- No executable microG scenario or workability run was added: MG0B adds no public activation surface and its brief rejects intermediate state; scenario parsing/MCP closed surfaces and fail-closed attach are tested directly. The provider metadata copy change in `LaunchMain.java` is a direct port of the archived fix; no Java compile or ART launch was run for this slice.
+- The local `.cache/webview` and git-ignored `fixtures/build` links plus the shared `fixtures/build` fixture were required test prerequisites. `link-worktree-prereqs.sh` returned `1` only for the intentionally unbuilt per-worktree seccomp guard (`ACOS_NO_GUARD_BUILD=1`).
+
+### Metrics impact
+
+- No runtime performance metric claimed and no release metric table update. Default Sessions attach no microG module, select no `Microg` default, read no microG cache and stage no microG APK; the new tests prove the unused path leaves the cache untouched. The worktree's disposable `.cache/target` was removed after evidence collection; shared caches and other worktrees were not touched.
