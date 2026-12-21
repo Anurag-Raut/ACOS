@@ -1,5 +1,7 @@
 package dev.acos.art;
 
+import android.os.IBinder;
+import android.os.Parcel;
 import android.security.KeyStoreParameter;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProtection;
@@ -150,13 +152,19 @@ public final class SoftwareKeyStore extends Provider {
             new java.util.concurrent.atomic.AtomicBoolean(false);
     /** Set by {@link #install(String)}; the session's private storage. */
     private static File sDir;
+    private static File sDataDir;
+    private static File sLegacyDir;
     private static boolean sInstalled;
+    private static boolean sOwnerResolved;
+    private static boolean sMarkerPrinted;
 
     private SoftwareKeyStore() {
         super(NAME, 2.0, "ACOS session-private software keystore");
         put("KeyStore." + NAME, Store.class.getName());
         put("KeyGenerator.AES", AesKeyGen.class.getName());
         put("KeyGenerator.HmacSHA256", HmacSHA256KeyGen.class.getName());
+        put("KeyGenerator.HmacSHA384", HmacSHA384KeyGen.class.getName());
+        put("KeyGenerator.HmacSHA512", HmacSHA512KeyGen.class.getName());
         put("KeyGenerator.HmacSHA1", HmacSHA1KeyGen.class.getName());
         put("KeyPairGenerator.RSA", RsaKeyPairGen.class.getName());
         put("KeyPairGenerator.EC", EcKeyPairGen.class.getName());
@@ -164,6 +172,8 @@ public final class SoftwareKeyStore extends Provider {
         // only job is to answer KeyInfo for a key of this keystore.
         put("SecretKeyFactory.AES", SecretKeyInfoFactory.class.getName());
         put("SecretKeyFactory.HmacSHA256", HmacSHA256InfoFactory.class.getName());
+        put("SecretKeyFactory.HmacSHA384", HmacSHA384InfoFactory.class.getName());
+        put("SecretKeyFactory.HmacSHA512", HmacSHA512InfoFactory.class.getName());
         put("SecretKeyFactory.HmacSHA1", HmacSHA1InfoFactory.class.getName());
         put("KeyFactory.RSA", RsaKeyInfoFactory.class.getName());
         put("KeyFactory.EC", EcKeyInfoFactory.class.getName());
@@ -178,8 +188,18 @@ public final class SoftwareKeyStore extends Provider {
     public static synchronized void install(String dataDir) {
         if (sInstalled) return;
         File dir = new File(dataDir, "acos-keystore");
-        mkdirsPrivate(dir);
-        sDir = dir;
+        // Owner lookup needs the framework ServiceManager, whose native
+        // methods are registered in LaunchMain.run after this call. Resolve
+        // the owner on first provider use and never create the legacy
+        // app-data directory until that resolution says owner is absent.
+        sDataDir = new File(dataDir);
+        sLegacyDir = dir;
+        sDir = null;
+        sOwnerBinder = null;
+        sOwnerPackage = null;
+        sOwnerMode = false;
+        sOwnerResolved = false;
+        sMarkerPrinted = false;
         if (Security.getProvider(DIAGNOSTIC_NAME) != null) {
             Security.removeProvider(DIAGNOSTIC_NAME);
         }
@@ -191,11 +211,59 @@ public final class SoftwareKeyStore extends Provider {
             // Conscrypt directly. Same position here, same reason: the purpose
             // and validity checks have to run before any crypto does.
             Security.insertProviderAt(new GuardProvider(), 1);
-            System.out.println("ACOSLAUNCH MARK keystore provider=software dir=" + dir);
-        } else {
-            System.out.println("ACOSLAUNCH MARK keystore provider=present dir=" + dir);
         }
         sInstalled = true;
+    }
+
+    /**
+     * Resolve the Session owner on first use, once LaunchMain has registered
+     * framework natives. Prints the provider marker once with the resolved
+     * storage mode. A missing owner keeps the legacy app-data directory.
+     */
+    private static synchronized void ensureOwnerResolved() {
+        if (sOwnerResolved) return;
+        IBinder owner = findKeyOwnerBinder();
+        if (owner != null) {
+            String pkg = sDataDir == null ? null : sDataDir.getName();
+            if (pkg == null || pkg.isEmpty() || ".".equals(pkg) || "..".equals(pkg)) {
+                throw new ProviderException(
+                        "ACOS keystore: cannot derive package name from " + sDataDir);
+            }
+            sOwnerBinder = owner;
+            sOwnerPackage = pkg;
+            sOwnerMode = true;
+            sDir = null;
+        } else {
+            sOwnerBinder = null;
+            sOwnerPackage = null;
+            sOwnerMode = false;
+            sDir = sLegacyDir;
+            if (sDir != null) mkdirsPrivate(sDir);
+        }
+        sOwnerResolved = true;
+        if (!sMarkerPrinted) {
+            sMarkerPrinted = true;
+            System.out.println("ACOSLAUNCH MARK keystore provider=software "
+                    + (sOwnerMode ? "owner=session" : "dir=" + sDir));
+            System.out.flush();
+        }
+    }
+
+    private static synchronized boolean ownerMode() {
+        ensureOwnerResolved();
+        return sOwnerMode;
+    }
+
+    private static IBinder findKeyOwnerBinder() {
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            java.lang.reflect.Method get = sm.getDeclaredMethod("getService", String.class);
+            get.setAccessible(true);
+            Object binder = get.invoke(null, "acos.keystore");
+            return binder instanceof IBinder ? (IBinder) binder : null;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /**
@@ -264,11 +332,16 @@ public final class SoftwareKeyStore extends Provider {
     }
 
     private static synchronized File dir() {
+        ensureOwnerResolved();
+        if (ownerMode()) {
+            throw new ProviderException("ACOS keystore: legacy directory requested in owner mode");
+        }
         if (sDir == null) {
             // Defensive: install() normally ran before any app code. A provider
             // without a directory would silently lose keys, so keep it inside
             // the session's private data root.
-            sDir = new File("/data/app-data/acos-keystore");
+            sDir = sLegacyDir != null
+                    ? sLegacyDir : new File("/data/app-data/acos-keystore");
             mkdirsPrivate(sDir);
         }
         return sDir;
@@ -362,6 +435,10 @@ public final class SoftwareKeyStore extends Provider {
     /** One stored alias: a secret key, a key pair or a certificate. */
     private static final class Entry {
         String type; // "secret" | "private" | "certificate"
+        String alias;
+        long handleId;
+        int generation;
+        boolean ownerBacked;
         String alg = "";
         byte[] material = new byte[0];
         byte[] publicMaterial = new byte[0];
@@ -409,6 +486,23 @@ public final class SoftwareKeyStore extends Provider {
         static final String PADDING_OAEP = "OAEPPadding";
     }
 
+    private static final String OWNER_DESCRIPTOR = "dev.acos.keystore.IAcosKeyOwner";
+    private static final int OP_GENERATE_SYMMETRIC = 5;
+    private static final int OP_GENERATE_ASYMMETRIC = 6;
+    private static final int OP_IMPORT_ENTRY = 7;
+    private static final int OP_LOOKUP_ALIAS = 8;
+    private static final int OP_GET_INFO = 9;
+    private static final int OP_DELETE_ALIAS = 10;
+    private static final int OP_LIST_ALIASES = 11;
+    private static final int OP_CONTAINS_ALIAS = 12;
+    private static final int ENTRY_SECRET = 1;
+    private static final int ENTRY_PRIVATE = 2;
+    private static final int ENTRY_CERTIFICATE = 3;
+
+    private static IBinder sOwnerBinder;
+    private static String sOwnerPackage;
+    private static boolean sOwnerMode;
+
     private static final String STORE_FILE = "entries.properties";
     private static final String STORE_TMP_PREFIX = "entries.properties.tmp";
     private static final int STORE_FILE_MODE = 0600;
@@ -426,7 +520,13 @@ public final class SoftwareKeyStore extends Provider {
      * no product path calls this.
      */
     public static synchronized void resetForTest(File dir) {
+        sOwnerMode = false;
+        sOwnerResolved = true;
+        sOwnerBinder = null;
+        sOwnerPackage = null;
         sDir = dir;
+        sLegacyDir = dir;
+        sDataDir = dir == null ? null : dir.getParentFile();
         sLoaded = false;
         sPersistenceFault = null;
         ENTRIES.clear();
@@ -442,6 +542,256 @@ public final class SoftwareKeyStore extends Provider {
             sPersistenceFault = null;
             throw new java.io.IOException("ACOS keystore injected fault: " + point);
         }
+    }
+
+    // ----------------------------------------------------- session owner wire
+
+    private static Parcel ownerNewParcel() {
+        Parcel p = Parcel.obtain();
+        p.writeInterfaceToken(OWNER_DESCRIPTOR);
+        p.writeString(sOwnerPackage);
+        return p;
+    }
+
+    private static Parcel ownerTransact(int code, Parcel data) {
+        Parcel reply = Parcel.obtain();
+        try {
+            if (sOwnerBinder == null) {
+                throw new ProviderException("ACOS keystore: owner binder is unavailable");
+            }
+            if (!sOwnerBinder.transact(code, data, reply, 0)) {
+                throw new ProviderException(
+                        "ACOS keystore: owner transact " + code + " returned false");
+            }
+            reply.readException();
+            return reply;
+        } catch (RuntimeException e) {
+            reply.recycle();
+            throw e;
+        } catch (Throwable t) {
+            reply.recycle();
+            throw new ProviderException("ACOS keystore: owner transact failed", t);
+        } finally {
+            data.recycle();
+        }
+    }
+
+    private static void ownerWriteList(Parcel p, String[] values) {
+        p.writeStringArray(values == null ? new String[0] : values);
+    }
+
+    private static void ownerWriteSpec(Parcel p, String alias, String algorithm,
+            SpecConstraints c) {
+        p.writeString(alias);
+        p.writeString(algorithm);
+        p.writeInt(c.keySize);
+        p.writeInt(c.purposes);
+        ownerWriteList(p, c.blockModes);
+        ownerWriteList(p, c.encPaddings);
+        ownerWriteList(p, c.sigPaddings);
+        ownerWriteList(p, c.digests);
+        p.writeInt(c.randomizedEncryptionRequired ? 1 : 0);
+        p.writeLong(c.validStart);
+        p.writeLong(c.validEndOrigination);
+        p.writeLong(c.validEndConsumption);
+    }
+
+    private static String[] ownerReadList(Parcel reply) {
+        String[] values = reply.createStringArray();
+        return values == null ? new String[0] : values;
+    }
+
+    private static Entry ownerReadInfo(Parcel reply) {
+        Entry e = new Entry();
+        e.ownerBacked = true;
+        e.handleId = reply.readLong();
+        e.generation = reply.readInt();
+        int entryType = reply.readInt();
+        if (entryType == ENTRY_SECRET) e.type = "secret";
+        else if (entryType == ENTRY_PRIVATE) e.type = "private";
+        else if (entryType == ENTRY_CERTIFICATE) e.type = "certificate";
+        else e.type = "generic";
+        int hasAlias = reply.readInt();
+        e.alias = hasAlias != 0 ? reply.readString() : null;
+        String alg = reply.readString();
+        e.alg = alg == null ? "" : alg;
+        e.keySize = reply.readInt();
+        e.purposes = reply.readInt();
+        e.origin = reply.readInt();
+        e.validStart = reply.readLong();
+        e.validEndOrigination = reply.readLong();
+        e.validEndConsumption = reply.readLong();
+        e.blockModes = ownerReadList(reply);
+        e.encPaddings = ownerReadList(reply);
+        e.sigPaddings = ownerReadList(reply);
+        e.digests = ownerReadList(reply);
+        e.randomizedEncryptionRequired = reply.readInt() != 0;
+        e.createdAt = reply.readLong();
+        byte[] pub = reply.createByteArray();
+        e.publicMaterial = pub == null ? new byte[0] : pub;
+        int chainCount = reply.readInt();
+        if (chainCount < 0) {
+            throw new ProviderException("ACOS keystore: owner returned a negative chain");
+        }
+        e.chain = new byte[chainCount][];
+        for (int i = 0; i < chainCount; i++) {
+            byte[] cert = reply.createByteArray();
+            if (cert == null) {
+                throw new ProviderException("ACOS keystore: owner returned a null certificate");
+            }
+            e.chain[i] = cert;
+        }
+        if ("certificate".equals(e.type)) {
+            e.material = e.chain.length == 0 ? new byte[0] : e.chain[0].clone();
+        }
+        return e;
+    }
+
+    private static Entry ownerStored(int code, Parcel data) {
+        Parcel reply = ownerTransact(code, data);
+        try {
+            return ownerReadInfo(reply);
+        } finally {
+            reply.recycle();
+        }
+    }
+
+    private static Entry ownerGenerate(String alias, String algorithm, SpecConstraints c,
+            int code) {
+        if (alias == null || alias.isEmpty()) {
+            throw new ProviderException("ACOS keystore: alias is empty");
+        }
+        Parcel data = ownerNewParcel();
+        ownerWriteSpec(data, alias, algorithm, c);
+        return ownerStored(code, data);
+    }
+
+    private static Entry ownerLookup(String alias) {
+        if (alias == null || alias.isEmpty()) {
+            throw new ProviderException("ACOS keystore: alias is empty");
+        }
+        Parcel data = ownerNewParcel();
+        data.writeString(alias);
+        Parcel reply = ownerTransact(OP_LOOKUP_ALIAS, data);
+        try {
+            int found = reply.readInt();
+            if (found == 0) return null;
+            return ownerReadInfo(reply);
+        } finally {
+            reply.recycle();
+        }
+    }
+
+    private static Entry ownerGetInfo(long handleId, int generation) {
+        Parcel data = ownerNewParcel();
+        data.writeLong(handleId);
+        data.writeInt(generation);
+        Parcel reply = ownerTransact(OP_GET_INFO, data);
+        try {
+            return ownerReadInfo(reply);
+        } finally {
+            reply.recycle();
+        }
+    }
+
+    private static boolean ownerDeleteAlias(String alias) {
+        if (alias == null || alias.isEmpty()) {
+            throw new ProviderException("ACOS keystore: alias is empty");
+        }
+        Parcel data = ownerNewParcel();
+        data.writeString(alias);
+        Parcel reply = ownerTransact(OP_DELETE_ALIAS, data);
+        try {
+            return reply.readInt() != 0;
+        } finally {
+            reply.recycle();
+        }
+    }
+
+    private static boolean ownerContainsAlias(String alias) {
+        if (alias == null || alias.isEmpty()) {
+            throw new ProviderException("ACOS keystore: alias is empty");
+        }
+        Parcel data = ownerNewParcel();
+        data.writeString(alias);
+        Parcel reply = ownerTransact(OP_CONTAINS_ALIAS, data);
+        try {
+            return reply.readInt() != 0;
+        } finally {
+            reply.recycle();
+        }
+    }
+
+    private static String[] ownerListAliases() {
+        Parcel data = ownerNewParcel();
+        Parcel reply = ownerTransact(OP_LIST_ALIASES, data);
+        try {
+            int count = reply.readInt();
+            if (count < 0) {
+                throw new ProviderException("ACOS keystore: owner returned a negative alias count");
+            }
+            String[] out = new String[count];
+            for (int i = 0; i < count; i++) {
+                out[i] = reply.readString();
+            }
+            return out;
+        } finally {
+            reply.recycle();
+        }
+    }
+
+    private static Entry ownerImport(String alias, int entryType, String algorithm,
+            int keySize, int purposes, String[] blockModes, String[] encPaddings,
+            String[] sigPaddings, String[] digests, boolean randomized,
+            long validStart, long validEndOrigination, long validEndConsumption,
+            byte[] secret, byte[] publicMaterial, byte[][] chain) {
+        if (alias == null || alias.isEmpty()) {
+            throw new ProviderException("ACOS keystore: alias is empty");
+        }
+        Parcel data = ownerNewParcel();
+        data.writeString(alias);
+        data.writeInt(entryType);
+        data.writeString(algorithm == null ? "" : algorithm);
+        data.writeInt(keySize);
+        data.writeInt(purposes);
+        ownerWriteList(data, blockModes);
+        ownerWriteList(data, encPaddings);
+        ownerWriteList(data, sigPaddings);
+        ownerWriteList(data, digests);
+        data.writeInt(randomized ? 1 : 0);
+        data.writeLong(validStart);
+        data.writeLong(validEndOrigination);
+        data.writeLong(validEndConsumption);
+        data.writeByteArray(secret == null ? new byte[0] : secret);
+        data.writeByteArray(publicMaterial == null ? new byte[0] : publicMaterial);
+        byte[][] certs = chain == null ? new byte[0][] : chain;
+        data.writeInt(certs.length);
+        for (byte[] cert : certs) {
+            data.writeByteArray(cert == null ? new byte[0] : cert);
+        }
+        return ownerStored(OP_IMPORT_ENTRY, data);
+    }
+
+    private static void ownerImportSecret(String alias, String algorithm, byte[] material,
+            SpecConstraints c) {
+        ownerImport(alias, ENTRY_SECRET, algorithm, material.length * 8, c.purposes,
+                c.blockModes, c.encPaddings, c.sigPaddings, c.digests,
+                c.randomizedEncryptionRequired, c.validStart, c.validEndOrigination,
+                c.validEndConsumption, material, new byte[0], new byte[0][]);
+    }
+
+    private static void ownerImportPrivate(String alias, String algorithm, byte[] encoded,
+            byte[] publicMaterial, byte[][] chainBytes, int keySize, SpecConstraints c) {
+        ownerImport(alias, ENTRY_PRIVATE, algorithm, keySize, c.purposes,
+                c.blockModes, c.encPaddings, c.sigPaddings, c.digests,
+                c.randomizedEncryptionRequired, c.validStart, c.validEndOrigination,
+                c.validEndConsumption, encoded, publicMaterial, chainBytes);
+    }
+
+    private static void ownerImportCertificate(String alias, byte[] certBytes) {
+        ownerImport(alias, ENTRY_CERTIFICATE, "", 0, 0,
+                new String[0], new String[0], new String[0], new String[0], true,
+                0, 0, 0, new byte[0], new byte[0], new byte[][] {certBytes});
     }
 
     /**
@@ -976,6 +1326,14 @@ public final class SoftwareKeyStore extends Provider {
     private static Entry entryOf(Key key) {
         if (!(key instanceof SoftwareKey)) return null;
         SoftwareKey k = (SoftwareKey) key;
+        if (k.entry != null && k.entry.ownerBacked) {
+            if (!ownerMode()) return null;
+            try {
+                return ownerGetInfo(k.entry.handleId, k.entry.generation);
+            } catch (Throwable t) {
+                return null;
+            }
+        }
         synchronized (SoftwareKeyStore.class) {
             ensureLoaded();
             Entry cur = ENTRIES.get(k.alias);
@@ -996,9 +1354,13 @@ public final class SoftwareKeyStore extends Provider {
      * GuardSignature}): the material never leaves the process through the
      * {@link Key} interface, which is what keeps a refused operation refused.
      */
-    static SecretKey materialSecret(Key key) {
+    static SecretKey materialSecret(Key key) throws InvalidKeyException {
         Entry e = entryOf(key);
         if (e == null || !"secret".equals(e.type)) return null;
+        if (e.ownerBacked) {
+            throw new InvalidKeyException("Keystore operation failed: owner-backed key "
+                    + "operations are not available until K2C");
+        }
         return new SecretKeySpec(e.material, e.alg.length() > 0 ? e.alg : "AES");
     }
 
@@ -1006,6 +1368,10 @@ public final class SoftwareKeyStore extends Provider {
     static PrivateKey materialPrivate(Key key) throws InvalidKeyException {
         Entry e = entryOf(key);
         if (e == null || !"private".equals(e.type)) return null;
+        if (e.ownerBacked) {
+            throw new InvalidKeyException("Keystore operation failed: owner-backed key "
+                    + "operations are not available until K2C");
+        }
         try {
             KeyFactory kf = KeyFactory.getInstance(e.alg.length() > 0 ? e.alg : "RSA");
             return kf.generatePrivate(new PKCS8EncodedKeySpec(e.material));
@@ -1219,21 +1585,27 @@ public final class SoftwareKeyStore extends Provider {
 
     private static boolean isKnownAlgorithm(String algorithm) {
         return "AES".equals(algorithm) || "RSA".equals(algorithm) || "EC".equals(algorithm)
-                || "HmacSHA1".equals(algorithm) || "HmacSHA256".equals(algorithm);
+                || isHmac(algorithm);
     }
 
     private static boolean isHmac(String algorithm) {
-        return "HmacSHA1".equals(algorithm) || "HmacSHA256".equals(algorithm);
+        return "HmacSHA1".equals(algorithm) || "HmacSHA256".equals(algorithm)
+                || "HmacSHA384".equals(algorithm) || "HmacSHA512".equals(algorithm);
     }
 
     private static String impliedHmacDigest(String algorithm) {
         if ("HmacSHA1".equals(algorithm)) return "SHA-1";
         if ("HmacSHA256".equals(algorithm)) return "SHA-256";
+        if ("HmacSHA384".equals(algorithm)) return "SHA-384";
+        if ("HmacSHA512".equals(algorithm)) return "SHA-512";
         return null;
     }
 
     private static int hmacDefaultSize(String algorithm) {
-        return "HmacSHA1".equals(algorithm) ? 160 : 256;
+        if ("HmacSHA1".equals(algorithm)) return 160;
+        if ("HmacSHA384".equals(algorithm)) return 384;
+        if ("HmacSHA512".equals(algorithm)) return 512;
+        return 256;
     }
 
     private static String canonicalDigest(String digest) throws InvalidAlgorithmParameterException {
@@ -1572,6 +1944,13 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         public Key engineGetKey(String alias, char[] password) {
             synchronized (SoftwareKeyStore.class) {
+                if (ownerMode()) {
+                    Entry e = ownerLookup(alias);
+                    if (e == null) return null;
+                    if ("secret".equals(e.type)) return asSecret(alias, e);
+                    if ("private".equals(e.type)) return asPrivate(alias, e);
+                    return null;
+                }
                 ensureLoaded();
                 Entry e = ENTRIES.get(alias);
                 if (e == null) return null;
@@ -1588,6 +1967,11 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         public Certificate[] engineGetCertificateChain(String alias) {
             synchronized (SoftwareKeyStore.class) {
+                if (ownerMode()) {
+                    Entry e = ownerLookup(alias);
+                    if (e == null || "certificate".equals(e.type)) return null;
+                    return asChain(e);
+                }
                 ensureLoaded();
                 return asChain(ENTRIES.get(alias));
             }
@@ -1596,8 +1980,13 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         public Certificate engineGetCertificate(String alias) {
             synchronized (SoftwareKeyStore.class) {
-                ensureLoaded();
-                Entry e = ENTRIES.get(alias);
+                Entry e;
+                if (ownerMode()) {
+                    e = ownerLookup(alias);
+                } else {
+                    ensureLoaded();
+                    e = ENTRIES.get(alias);
+                }
                 if (e == null) return null;
                 if ("certificate".equals(e.type) && e.material.length > 0) {
                     try {
@@ -1616,8 +2005,13 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         public Date engineGetCreationDate(String alias) {
             synchronized (SoftwareKeyStore.class) {
-                ensureLoaded();
-                Entry e = ENTRIES.get(alias);
+                Entry e;
+                if (ownerMode()) {
+                    e = ownerLookup(alias);
+                } else {
+                    ensureLoaded();
+                    e = ENTRIES.get(alias);
+                }
                 if (e == null || e.createdAt == 0) return null;
                 return new Date(e.createdAt);
             }
@@ -1660,19 +2054,30 @@ public final class SoftwareKeyStore extends Provider {
         public void engineSetCertificateEntry(String alias, Certificate cert)
                 throws KeyStoreException {
             synchronized (SoftwareKeyStore.class) {
-                ensureLoaded();
-                Entry existing = ENTRIES.get(alias);
+                Entry existing;
+                if (ownerMode()) {
+                    existing = ownerLookup(alias);
+                } else {
+                    ensureLoaded();
+                    existing = ENTRIES.get(alias);
+                }
                 if (existing != null && !"certificate".equals(existing.type)) {
                     throw new KeyStoreException(
                             "Entry exists and is not a trusted certificate");
                 }
                 if (cert == null) throw new NullPointerException("cert == null");
-                Entry e = newEntry("certificate", "", new byte[0]);
+                byte[] encoded;
                 try {
-                    e.material = cert.getEncoded();
+                    encoded = cert.getEncoded();
                 } catch (Throwable t) {
                     throw new KeyStoreException("certificate encoding failed", t);
                 }
+                if (ownerMode()) {
+                    ownerImportCertificate(alias, encoded);
+                    return;
+                }
+                Entry e = newEntry("certificate", "", new byte[0]);
+                e.material = encoded;
                 e.origin = KeyPropertiesConstants.ORIGIN_IMPORTED;
                 store(alias, e);
             }
@@ -1680,12 +2085,20 @@ public final class SoftwareKeyStore extends Provider {
 
         @Override
         public void engineDeleteEntry(String alias) {
+            if (ownerMode()) {
+                ownerDeleteAlias(alias);
+                return;
+            }
             delete(alias);
         }
 
         @Override
         public Enumeration<String> engineAliases() {
             synchronized (SoftwareKeyStore.class) {
+                if (ownerMode()) {
+                    return new Vector<>(
+                            java.util.Arrays.asList(ownerListAliases())).elements();
+                }
                 ensureLoaded();
                 return new Vector<>(ENTRIES.keySet()).elements();
             }
@@ -1694,6 +2107,7 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         public boolean engineContainsAlias(String alias) {
             synchronized (SoftwareKeyStore.class) {
+                if (ownerMode()) return ownerContainsAlias(alias);
                 ensureLoaded();
                 return ENTRIES.containsKey(alias);
             }
@@ -1702,6 +2116,7 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         public int engineSize() {
             synchronized (SoftwareKeyStore.class) {
+                if (ownerMode()) return ownerListAliases().length;
                 ensureLoaded();
                 return ENTRIES.size();
             }
@@ -1710,8 +2125,13 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         public boolean engineIsKeyEntry(String alias) {
             synchronized (SoftwareKeyStore.class) {
-                ensureLoaded();
-                Entry e = ENTRIES.get(alias);
+                Entry e;
+                if (ownerMode()) {
+                    e = ownerLookup(alias);
+                } else {
+                    ensureLoaded();
+                    e = ENTRIES.get(alias);
+                }
                 return e != null && !"certificate".equals(e.type);
             }
         }
@@ -1719,10 +2139,20 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         public String engineGetCertificateAlias(Certificate cert) {
             synchronized (SoftwareKeyStore.class) {
-                ensureLoaded();
                 if (cert == null) return null;
                 try {
                     byte[] want = cert.getEncoded();
+                    if (ownerMode()) {
+                        for (String alias : ownerListAliases()) {
+                            Entry e = ownerLookup(alias);
+                            if (e != null && "certificate".equals(e.type)
+                                    && java.util.Arrays.equals(want, e.material)) {
+                                return alias;
+                            }
+                        }
+                        return null;
+                    }
+                    ensureLoaded();
                     for (java.util.Map.Entry<String, Entry> me : ENTRIES.entrySet()) {
                         Entry e = me.getValue();
                         if ("certificate".equals(e.type)
@@ -1739,8 +2169,13 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         public boolean engineIsCertificateEntry(String alias) {
             synchronized (SoftwareKeyStore.class) {
-                ensureLoaded();
-                Entry e = ENTRIES.get(alias);
+                Entry e;
+                if (ownerMode()) {
+                    e = ownerLookup(alias);
+                } else {
+                    ensureLoaded();
+                    e = ENTRIES.get(alias);
+                }
                 return e != null && "certificate".equals(e.type);
             }
         }
@@ -1748,8 +2183,13 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         public KeyStore.Entry engineGetEntry(String alias, KeyStore.ProtectionParameter protParam) {
             synchronized (SoftwareKeyStore.class) {
-                ensureLoaded();
-                Entry e = ENTRIES.get(alias);
+                Entry e;
+                if (ownerMode()) {
+                    e = ownerLookup(alias);
+                } else {
+                    ensureLoaded();
+                    e = ENTRIES.get(alias);
+                }
                 if (e == null) return null;
                 try {
                     if ("secret".equals(e.type)) {
@@ -1786,12 +2226,18 @@ public final class SoftwareKeyStore extends Provider {
                         (KeyStore.TrustedCertificateEntry) entry;
                 Certificate cert = tr.getTrustedCertificate();
                 if (cert == null) throw new KeyStoreException("cert == null");
-                Entry e = newEntry("certificate", "", new byte[0]);
+                byte[] encoded;
                 try {
-                    e.material = cert.getEncoded();
+                    encoded = cert.getEncoded();
                 } catch (Throwable t) {
                     throw new KeyStoreException("certificate encoding failed", t);
                 }
+                if (ownerMode()) {
+                    ownerImportCertificate(alias, encoded);
+                    return;
+                }
+                Entry e = newEntry("certificate", "", new byte[0]);
+                e.material = encoded;
                 e.origin = KeyPropertiesConstants.ORIGIN_IMPORTED;
                 store(alias, e);
                 return;
@@ -1913,6 +2359,10 @@ public final class SoftwareKeyStore extends Provider {
                 throw new KeyStoreException("Unsupported HMAC key size: " + bits);
             }
             SpecConstraints c = importConstraints(algorithm, protParam);
+            if (ownerMode()) {
+                ownerImportSecret(alias, algorithm, material.clone(), c);
+                return;
+            }
             Entry e = newEntry("secret", algorithm, material.clone());
             e.keySize = bits;
             e.origin = KeyPropertiesConstants.ORIGIN_IMPORTED;
@@ -1959,10 +2409,17 @@ public final class SoftwareKeyStore extends Provider {
                 }
             }
             SpecConstraints c = importConstraints(algorithm, protParam);
+            int keySize = keySizeOf(chain[0].getPublicKey(), 0);
+            byte[] publicMaterial = chain[0].getPublicKey().getEncoded();
+            if (ownerMode()) {
+                ownerImportPrivate(alias, algorithm, encoded.clone(), publicMaterial,
+                        chainBytes, keySize, c);
+                return;
+            }
             Entry e = newEntry("private", algorithm, encoded.clone());
-            e.publicMaterial = chain[0].getPublicKey().getEncoded();
+            e.publicMaterial = publicMaterial;
             e.chain = chainBytes;
-            e.keySize = keySizeOf(chain[0].getPublicKey(), 0);
+            e.keySize = keySize;
             e.origin = KeyPropertiesConstants.ORIGIN_IMPORTED;
             copyConstraints(e, c);
             store(alias, e);
@@ -1985,8 +2442,13 @@ public final class SoftwareKeyStore extends Provider {
 
         private static String typeOf(String alias) {
             synchronized (SoftwareKeyStore.class) {
-                ensureLoaded();
-                Entry e = ENTRIES.get(alias);
+                Entry e;
+                if (ownerMode()) {
+                    e = ownerLookup(alias);
+                } else {
+                    ensureLoaded();
+                    e = ENTRIES.get(alias);
+                }
                 return e == null ? null : e.type;
             }
         }
@@ -1999,6 +2461,7 @@ public final class SoftwareKeyStore extends Provider {
             if (password != null) {
                 throw new IllegalArgumentException("password not supported");
             }
+            if (ownerMode()) return;
             synchronized (SoftwareKeyStore.class) {
                 ensureLoaded();
             }
@@ -2010,6 +2473,7 @@ public final class SoftwareKeyStore extends Provider {
                 throw new IllegalArgumentException(
                         "Unsupported param type: " + param.getClass());
             }
+            if (ownerMode()) return;
             synchronized (SoftwareKeyStore.class) {
                 ensureLoaded();
             }
@@ -2092,6 +2556,11 @@ public final class SoftwareKeyStore extends Provider {
                 throw new IllegalStateException("Not initialized");
             }
             String algorithm = jcaAlgorithm();
+            String alias = s.getKeystoreAlias();
+            if (ownerMode()) {
+                Entry e = ownerGenerate(alias, algorithm, c, OP_GENERATE_SYMMETRIC);
+                return new StoreSecretKey(alias, algorithm, e);
+            }
             int bits = c.keySize;
             byte[] material = new byte[(bits + 7) / 8];
             random.nextBytes(material);
@@ -2099,7 +2568,6 @@ public final class SoftwareKeyStore extends Provider {
             e.keySize = bits;
             e.origin = KeyPropertiesConstants.ORIGIN_GENERATED;
             Store.copyConstraints(e, c);
-            String alias = s.getKeystoreAlias();
             store(alias, e);
             return new StoreSecretKey(alias, algorithm, e);
         }
@@ -2118,6 +2586,22 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         String jcaAlgorithm() {
             return "HmacSHA256";
+        }
+    }
+
+    /** {@code KeyGenerator} for {@code HmacSHA384}. */
+    public static final class HmacSHA384KeyGen extends Gen {
+        @Override
+        String jcaAlgorithm() {
+            return "HmacSHA384";
+        }
+    }
+
+    /** {@code KeyGenerator} for {@code HmacSHA512}. */
+    public static final class HmacSHA512KeyGen extends Gen {
+        @Override
+        String jcaAlgorithm() {
+            return "HmacSHA512";
         }
     }
 
@@ -2193,6 +2677,22 @@ public final class SoftwareKeyStore extends Provider {
             }
             String algorithm = keyAlgorithm();
             int bits = c.keySize;
+            String alias = s.getKeystoreAlias();
+            if (ownerMode()) {
+                try {
+                    Entry e = ownerGenerate(alias, algorithm, c, OP_GENERATE_ASYMMETRIC);
+                    PublicKey pub = asPublic(e);
+                    if (pub == null || e.publicMaterial.length == 0) {
+                        throw new ProviderException("ACOS keystore: owner returned no public key");
+                    }
+                    return new KeyPair(new StorePublicKey(e.publicMaterial, pub),
+                            new StorePrivateKey(alias, algorithm, e));
+                } catch (ProviderException ex) {
+                    throw ex;
+                } catch (Throwable t) {
+                    throw new ProviderException("key pair generation failed: " + t, t);
+                }
+            }
             try {
                 KeyPairGenerator kpg = null;
                 for (Provider p : Security.getProviders()) {
@@ -2225,8 +2725,7 @@ public final class SoftwareKeyStore extends Provider {
                 e.keySize = keySizeOf(kp.getPublic(), bits);
                 e.origin = KeyPropertiesConstants.ORIGIN_GENERATED;
                 Store.copyConstraints(e, c);
-                e.chain = new byte[][] {selfSigned(s.getKeystoreAlias(), kp)};
-                String alias = s.getKeystoreAlias();
+                e.chain = new byte[][] {selfSigned(alias, kp)};
                 store(alias, e);
                 return new KeyPair(new StorePublicKey(e.publicMaterial, kp.getPublic()),
                         new StorePrivateKey(alias, algorithm, e));
@@ -2397,6 +2896,14 @@ public final class SoftwareKeyStore extends Provider {
     public static final class HmacSHA256InfoFactory extends SecretKeyInfoFactory {
     }
 
+    /** {@code SecretKeyFactory} for {@code HmacSHA384}. */
+    public static final class HmacSHA384InfoFactory extends SecretKeyInfoFactory {
+    }
+
+    /** {@code SecretKeyFactory} for {@code HmacSHA512}. */
+    public static final class HmacSHA512InfoFactory extends SecretKeyInfoFactory {
+    }
+
     /** {@code SecretKeyFactory} for {@code HmacSHA1}. */
     public static final class HmacSHA1InfoFactory extends SecretKeyInfoFactory {
     }
@@ -2558,6 +3065,10 @@ public final class SoftwareKeyStore extends Provider {
             }
             putService(new GuardService(this, "Mac", "HmacSHA256",
                     GuardHmacSHA256.class.getName(), null, null));
+            putService(new GuardService(this, "Mac", "HmacSHA384",
+                    GuardHmacSHA384.class.getName(), null, null));
+            putService(new GuardService(this, "Mac", "HmacSHA512",
+                    GuardHmacSHA512.class.getName(), null, null));
             putService(new GuardService(this, "Mac", "HmacSHA1",
                     GuardHmacSHA1.class.getName(), null, null));
             // Signature is guarded too: our private keys are opaque (AOSP
@@ -3268,7 +3779,11 @@ public final class SoftwareKeyStore extends Provider {
                         "key \"" + ((SoftwareKey) key).alias + "\" algorithm " + e.alg
                                 + " cannot perform " + algorithm);
             }
-            String implied = "HmacSHA256".equals(algorithm) ? "SHA-256" : "SHA-1";
+            String implied;
+            if ("HmacSHA256".equals(algorithm)) implied = "SHA-256";
+            else if ("HmacSHA384".equals(algorithm)) implied = "SHA-384";
+            else if ("HmacSHA512".equals(algorithm)) implied = "SHA-512";
+            else implied = "SHA-1";
             if (e.digests.length == 0 || !containsIgnoreCase(e.digests, implied)) {
                 throw invalidKeyException(KM_ERROR_INCOMPATIBLE_DIGEST,
                         "digest " + implied + " is not permitted for key \""
@@ -3306,6 +3821,20 @@ public final class SoftwareKeyStore extends Provider {
     public static final class GuardHmacSHA256 extends GuardMac {
         public GuardHmacSHA256() {
             super("HmacSHA256");
+        }
+    }
+
+    /** {@code Mac.HmacSHA384} under the guard. */
+    public static final class GuardHmacSHA384 extends GuardMac {
+        public GuardHmacSHA384() {
+            super("HmacSHA384");
+        }
+    }
+
+    /** {@code Mac.HmacSHA512} under the guard. */
+    public static final class GuardHmacSHA512 extends GuardMac {
+        public GuardHmacSHA512() {
+            super("HmacSHA512");
         }
     }
 

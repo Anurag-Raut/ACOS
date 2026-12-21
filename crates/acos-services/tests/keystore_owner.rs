@@ -514,7 +514,7 @@ fn real_without_vault_config_registers_but_refuses_operations() {
 }
 
 #[test]
-fn caller_identity_comes_from_transport_and_spoofed_package_is_ignored() {
+fn caller_identity_comes_from_transport_and_untrusted_package_is_refused() {
     let scratch = Scratch::new("auth");
     let mut session = attach_real(&scratch);
     let binder = keystore_binder(&mut session);
@@ -524,31 +524,63 @@ fn caller_identity_comes_from_transport_and_spoofed_package_is_ignored() {
     );
     let secret = b"transport-only-secret-material";
 
-    // The claimed package is deliberately another package: authentication
-    // must resolve the owner from the calling uid through PMS.
+    // A claimed package that is not mapped to the calling uid is refused even
+    // when the uid itself is known. Authentication never trusts the string.
+    for parcel in [
+        create_parcel(Some("com.evil.spoofed"), 11, secret, b"public-auth"),
+        create_parcel(Some(OTHER_PKG), 11, secret, b"public-auth"),
+    ] {
+        let raw = expect_exception(
+            transact(&mut session, binder, op::CREATE, parcel, OWNER_UID, 2001),
+            EX_SECURITY,
+            MSG_SECURITY,
+        );
+        assert!(!contains_subslice(&raw, secret));
+        assert!(!contains_subslice(&raw, OWNER_PKG.as_bytes()));
+        assert!(!contains_subslice(&raw, OTHER_PKG.as_bytes()));
+    }
+    assert!(
+        !scratch.vault.exists(),
+        "refused package claims must fail before touching the vault"
+    );
+
+    // The caller's own package resolves from transport uid through PMS.
     let (handle_id, generation) = create_key(
         &mut session,
         binder,
         OWNER_UID,
         2001,
-        "com.evil.spoofed",
+        OWNER_PKG,
         11,
         secret,
         b"public-auth",
     );
-    // A different claimed package still probes the transport-owned handle.
     let (kind, public) = probe_key(
         &mut session,
         binder,
         OWNER_UID,
         2001,
-        "com.evil.spoofed",
+        OWNER_PKG,
         handle_id,
         generation,
         secret,
     );
     assert_eq!(kind, 11);
     assert_eq!(public, b"public-auth");
+
+    // Another claimed package still cannot touch the transport-owned handle.
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::PROBE,
+            probe_parcel(Some(OTHER_PKG), handle_id, generation),
+            OWNER_UID,
+            2001,
+        ),
+        EX_SECURITY,
+        MSG_SECURITY,
+    );
 
     // Unknown uid with a valid claimed package is refused.
     let raw = expect_exception(
@@ -613,8 +645,39 @@ fn foreign_handles_and_remapped_owner_package_are_refused() {
         b"public-owner",
     );
 
-    // Another uid, even claiming the owner's package, is denied on every op.
+    // Another uid, claiming its own trusted package, is denied on every op.
     for outcome in [
+        transact(
+            &mut session,
+            binder,
+            op::PROBE,
+            probe_parcel(Some(OTHER_PKG), handle_id, generation),
+            OTHER_UID,
+            2002,
+        ),
+        transact(
+            &mut session,
+            binder,
+            op::ROTATE,
+            rotate_parcel(Some(OTHER_PKG), handle_id, generation, new_secret, b"pub2"),
+            OTHER_UID,
+            2002,
+        ),
+        transact(
+            &mut session,
+            binder,
+            op::DELETE,
+            delete_parcel(Some(OTHER_PKG), handle_id, generation),
+            OTHER_UID,
+            2002,
+        ),
+    ] {
+        let raw = expect_exception(outcome, EX_SECURITY, MSG_FOREIGN);
+        assert!(!contains_subslice(&raw, secret));
+    }
+
+    // Claiming the owner package from another uid is an untrusted package.
+    expect_exception(
         transact(
             &mut session,
             binder,
@@ -623,26 +686,9 @@ fn foreign_handles_and_remapped_owner_package_are_refused() {
             OTHER_UID,
             2002,
         ),
-        transact(
-            &mut session,
-            binder,
-            op::ROTATE,
-            rotate_parcel(Some(OWNER_PKG), handle_id, generation, new_secret, b"pub2"),
-            OTHER_UID,
-            2002,
-        ),
-        transact(
-            &mut session,
-            binder,
-            op::DELETE,
-            delete_parcel(Some(OWNER_PKG), handle_id, generation),
-            OTHER_UID,
-            2002,
-        ),
-    ] {
-        let raw = expect_exception(outcome, EX_SECURITY, MSG_FOREIGN);
-        assert!(!contains_subslice(&raw, secret));
-    }
+        EX_SECURITY,
+        MSG_SECURITY,
+    );
 
     // A different uid mapped to the same package is still foreign by uid.
     expect_exception(
@@ -658,7 +704,9 @@ fn foreign_handles_and_remapped_owner_package_are_refused() {
         MSG_FOREIGN,
     );
 
-    // Same uid but PMS now maps it to a different package: owner binding fails.
+    // Same uid but PMS now maps it to a different package: the old claimed
+    // package is untrusted, and the new trusted package still cannot bind the
+    // old owner's handle.
     set_packages(
         &mut session,
         &[(OWNER_UID, OTHER_PKG), (OTHER_UID, OWNER_PKG)],
@@ -669,6 +717,18 @@ fn foreign_handles_and_remapped_owner_package_are_refused() {
             binder,
             op::PROBE,
             probe_parcel(Some(OWNER_PKG), handle_id, generation),
+            OWNER_UID,
+            2001,
+        ),
+        EX_SECURITY,
+        MSG_SECURITY,
+    );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::PROBE,
+            probe_parcel(Some(OTHER_PKG), handle_id, generation),
             OWNER_UID,
             2001,
         ),
@@ -1249,4 +1309,1465 @@ fn launcher_injection_always_overwrites_a_requested_vault_path() {
         Some("/tmp/genuine-session-vault"),
         "failed injection leaves the previous config intact"
     );
+}
+
+// ---------------------------------------------------------------- K2B helpers
+
+const NOW_MS: i64 = 1_700_000_000_000;
+
+fn write_list(data: &mut Parcel, items: &[&str]) {
+    data.write_string16_array(Some(items)).expect("string list");
+}
+
+fn write_key_spec(
+    data: &mut Parcel,
+    alias: &str,
+    alg: &str,
+    key_size: i32,
+    purposes: i32,
+    block_modes: &[&str],
+    enc_paddings: &[&str],
+    sig_paddings: &[&str],
+    digests: &[&str],
+    randomized: bool,
+    valid_start: i64,
+    valid_end_origination: i64,
+    valid_end_consumption: i64,
+) {
+    data.write_string16(alias).expect("alias");
+    data.write_string16(alg).expect("algorithm");
+    data.write_int32(key_size);
+    data.write_int32(purposes);
+    write_list(data, block_modes);
+    write_list(data, enc_paddings);
+    write_list(data, sig_paddings);
+    write_list(data, digests);
+    data.write_int32(if randomized { 1 } else { 0 });
+    data.write_int64(valid_start);
+    data.write_int64(valid_end_origination);
+    data.write_int64(valid_end_consumption);
+}
+
+fn generate_parcel(
+    claimed: &str,
+    code: u32,
+    alias: &str,
+    alg: &str,
+    key_size: i32,
+    purposes: i32,
+    block_modes: &[&str],
+    enc_paddings: &[&str],
+    sig_paddings: &[&str],
+    digests: &[&str],
+    randomized: bool,
+    validity: (i64, i64, i64),
+) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(SERVICE_DESCRIPTOR)
+        .expect("interface token");
+    data.write_string16(claimed).expect("claimed package");
+    write_key_spec(
+        &mut data,
+        alias,
+        alg,
+        key_size,
+        purposes,
+        block_modes,
+        enc_paddings,
+        sig_paddings,
+        digests,
+        randomized,
+        validity.0,
+        validity.1,
+        validity.2,
+    );
+    data.set_data_position(0);
+    assert!(code == op::GENERATE_SYMMETRIC || code == op::GENERATE_ASYMMETRIC);
+    data
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_parcel(
+    claimed: &str,
+    alias: &str,
+    entry_type: i32,
+    alg: &str,
+    key_size: i32,
+    purposes: i32,
+    block_modes: &[&str],
+    enc_paddings: &[&str],
+    sig_paddings: &[&str],
+    digests: &[&str],
+    randomized: bool,
+    validity: (i64, i64, i64),
+    secret: &[u8],
+    public: &[u8],
+    chain: &[&[u8]],
+) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(SERVICE_DESCRIPTOR)
+        .expect("interface token");
+    data.write_string16(claimed).expect("claimed package");
+    data.write_string16(alias).expect("alias");
+    data.write_int32(entry_type);
+    data.write_string16(alg).expect("algorithm");
+    data.write_int32(key_size);
+    data.write_int32(purposes);
+    write_list(&mut data, block_modes);
+    write_list(&mut data, enc_paddings);
+    write_list(&mut data, sig_paddings);
+    write_list(&mut data, digests);
+    data.write_int32(if randomized { 1 } else { 0 });
+    data.write_int64(validity.0);
+    data.write_int64(validity.1);
+    data.write_int64(validity.2);
+    data.write_byte_array(Some(secret)).expect("secret");
+    data.write_byte_array(Some(public)).expect("public");
+    data.write_int32(chain.len() as i32);
+    for cert in chain {
+        data.write_byte_array(Some(cert)).expect("chain cert");
+    }
+    data.set_data_position(0);
+    data
+}
+
+fn alias_parcel(claimed: &str, alias: &str) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(SERVICE_DESCRIPTOR)
+        .expect("interface token");
+    data.write_string16(claimed).expect("claimed package");
+    data.write_string16(alias).expect("alias");
+    data.set_data_position(0);
+    data
+}
+
+fn pkg_parcel(claimed: &str) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(SERVICE_DESCRIPTOR)
+        .expect("interface token");
+    data.write_string16(claimed).expect("claimed package");
+    data.set_data_position(0);
+    data
+}
+
+fn info_parcel(claimed: &str, handle_id: i64, generation: i32) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(SERVICE_DESCRIPTOR)
+        .expect("interface token");
+    data.write_string16(claimed).expect("claimed package");
+    data.write_int64(handle_id);
+    data.write_int32(generation);
+    data.set_data_position(0);
+    data
+}
+
+fn read_string_list(body: &mut Parcel) -> Vec<String> {
+    let items = body
+        .read_string16_array()
+        .expect("string list")
+        .expect("non-null string list");
+    items
+        .into_iter()
+        .map(|item| item.expect("non-null string"))
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Info {
+    handle_id: i64,
+    generation: i32,
+    entry_type: i32,
+    alias: Option<String>,
+    alg: String,
+    key_size: i32,
+    purposes: i32,
+    origin: i32,
+    valid_start: i64,
+    valid_end_origination: i64,
+    valid_end_consumption: i64,
+    block_modes: Vec<String>,
+    enc_paddings: Vec<String>,
+    sig_paddings: Vec<String>,
+    digests: Vec<String>,
+    randomized: bool,
+    created_at: i64,
+    public: Vec<u8>,
+    chain: Vec<Vec<u8>>,
+}
+
+fn read_info(body: &mut Parcel) -> Info {
+    let handle_id = body.read_int64().expect("handle id");
+    let generation = body.read_int32().expect("generation");
+    let entry_type = body.read_int32().expect("entry type");
+    let has_alias = body.read_int32().expect("has alias");
+    let alias = match has_alias {
+        0 => None,
+        1 => Some(
+            body.read_string16()
+                .expect("alias read")
+                .expect("non-null alias"),
+        ),
+        other => panic!("bad has_alias {other}"),
+    };
+    let alg = body
+        .read_string16()
+        .expect("alg read")
+        .expect("non-null alg");
+    let key_size = body.read_int32().expect("key size");
+    let purposes = body.read_int32().expect("purposes");
+    let origin = body.read_int32().expect("origin");
+    let valid_start = body.read_int64().expect("valid start");
+    let valid_end_origination = body.read_int64().expect("valid end origination");
+    let valid_end_consumption = body.read_int64().expect("valid end consumption");
+    let block_modes = read_string_list(body);
+    let enc_paddings = read_string_list(body);
+    let sig_paddings = read_string_list(body);
+    let digests = read_string_list(body);
+    let randomized = body.read_int32().expect("randomized") != 0;
+    let created_at = body.read_int64().expect("created at");
+    let public = body
+        .read_byte_array()
+        .expect("public read")
+        .expect("non-null public");
+    let chain_count = body.read_int32().expect("chain count");
+    assert!(chain_count >= 0, "negative chain count");
+    let mut chain = Vec::with_capacity(chain_count as usize);
+    for _ in 0..chain_count {
+        chain.push(
+            body.read_byte_array()
+                .expect("cert read")
+                .expect("non-null cert"),
+        );
+    }
+    Info {
+        handle_id,
+        generation,
+        entry_type,
+        alias,
+        alg,
+        key_size,
+        purposes,
+        origin,
+        valid_start,
+        valid_end_origination,
+        valid_end_consumption,
+        block_modes,
+        enc_paddings,
+        sig_paddings,
+        digests,
+        randomized,
+        created_at,
+        public,
+        chain,
+    }
+}
+
+fn expect_stored(mut body: Parcel) -> Info {
+    let info = read_info(&mut body);
+    assert_eq!(body.data_avail(), 0, "stored reply trailing bytes");
+    info
+}
+
+fn owner_generate(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+    code: u32,
+    alias: &str,
+    alg: &str,
+    key_size: i32,
+    purposes: i32,
+    block_modes: &[&str],
+    enc_paddings: &[&str],
+    sig_paddings: &[&str],
+    digests: &[&str],
+    randomized: bool,
+    validity: (i64, i64, i64),
+) -> (Info, Vec<u8>) {
+    let parcel = generate_parcel(
+        claimed,
+        code,
+        alias,
+        alg,
+        key_size,
+        purposes,
+        block_modes,
+        enc_paddings,
+        sig_paddings,
+        digests,
+        randomized,
+        validity,
+    );
+    let (body, raw) = expect_ok(transact(session, binder, code, parcel, uid, pid));
+    (expect_stored(body), raw)
+}
+
+fn owner_import(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    parcel: Parcel,
+) -> (Info, Vec<u8>) {
+    let (body, raw) = expect_ok(transact(
+        session,
+        binder,
+        op::IMPORT_ENTRY,
+        parcel,
+        uid,
+        pid,
+    ));
+    (expect_stored(body), raw)
+}
+
+fn owner_lookup(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+    alias: &str,
+) -> Option<Info> {
+    let (mut body, _raw) = expect_ok(transact(
+        session,
+        binder,
+        op::LOOKUP_ALIAS,
+        alias_parcel(claimed, alias),
+        uid,
+        pid,
+    ));
+    let found = body.read_int32().expect("found flag");
+    match found {
+        0 => {
+            assert_eq!(body.data_avail(), 0);
+            None
+        }
+        1 => {
+            let info = read_info(&mut body);
+            assert_eq!(body.data_avail(), 0);
+            Some(info)
+        }
+        other => panic!("bad found flag {other}"),
+    }
+}
+
+fn owner_info(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+    handle_id: i64,
+    generation: i32,
+) -> Info {
+    let (mut body, _raw) = expect_ok(transact(
+        session,
+        binder,
+        op::GET_INFO,
+        info_parcel(claimed, handle_id, generation),
+        uid,
+        pid,
+    ));
+    let info = read_info(&mut body);
+    assert_eq!(body.data_avail(), 0);
+    info
+}
+
+fn owner_list(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+) -> Vec<String> {
+    let (mut body, _raw) = expect_ok(transact(
+        session,
+        binder,
+        op::LIST_ALIASES,
+        pkg_parcel(claimed),
+        uid,
+        pid,
+    ));
+    let count = body.read_int32().expect("alias count");
+    assert!(count >= 0);
+    let mut aliases = Vec::new();
+    for _ in 0..count {
+        aliases.push(
+            body.read_string16()
+                .expect("alias read")
+                .expect("non-null alias"),
+        );
+    }
+    assert_eq!(body.data_avail(), 0);
+    aliases
+}
+
+fn owner_contains(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+    alias: &str,
+) -> bool {
+    let (mut body, _raw) = expect_ok(transact(
+        session,
+        binder,
+        op::CONTAINS_ALIAS,
+        alias_parcel(claimed, alias),
+        uid,
+        pid,
+    ));
+    let value = body.read_int32().expect("contains flag");
+    assert_eq!(body.data_avail(), 0);
+    value != 0
+}
+
+fn owner_delete_alias(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+    alias: &str,
+) -> bool {
+    let (mut body, _raw) = expect_ok(transact(
+        session,
+        binder,
+        op::DELETE_ALIAS,
+        alias_parcel(claimed, alias),
+        uid,
+        pid,
+    ));
+    let value = body.read_int32().expect("deleted flag");
+    assert_eq!(body.data_avail(), 0);
+    value != 0
+}
+
+/// Minimal parser for the `ACOSK002` vault record, used to prove that secret
+/// and private material stays in the vault and never appears in a Binder reply.
+fn read_vault_record(path: &Path) -> (Vec<u8>, Vec<u8>, Vec<Vec<u8>>) {
+    let bytes = fs::read(path).expect("vault record");
+    assert_eq!(&bytes[..8], b"ACOSK002");
+    let mut pos = 8usize;
+    let take = |pos: &mut usize, len: usize| -> &[u8] {
+        let out = &bytes[*pos..*pos + len];
+        *pos += len;
+        out
+    };
+    take(&mut pos, 8 + 4 + 4 + 4 + 4); // handle, gen, kind, uid, pid
+    let pkg_len = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
+    take(&mut pos, pkg_len);
+    // meta: entry_type i32, has_alias u8, [alias], alg string, 3 i32,
+    // 3 i64, 4 string lists, randomized u8, created i64
+    take(&mut pos, 4);
+    let has_alias = take(&mut pos, 1)[0];
+    if has_alias == 1 {
+        let len = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
+        take(&mut pos, len);
+    }
+    let alg_len = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
+    take(&mut pos, alg_len);
+    take(&mut pos, 12 + 24);
+    for _ in 0..4 {
+        let count = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
+        for _ in 0..count {
+            let len = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
+            take(&mut pos, len);
+        }
+    }
+    take(&mut pos, 1 + 8);
+    let secret_len = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
+    let secret = take(&mut pos, secret_len).to_vec();
+    let public_len = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
+    let public = take(&mut pos, public_len).to_vec();
+    let chain_count = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
+    let mut chain = Vec::new();
+    for _ in 0..chain_count {
+        let len = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
+        chain.push(take(&mut pos, len).to_vec());
+    }
+    assert_eq!(pos, bytes.len());
+    (secret, public, chain)
+}
+
+fn run_openssl(args: &[&str], stdin: Option<&[u8]>) -> Vec<u8> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("openssl");
+    cmd.args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn openssl");
+    if let Some(input) = stdin {
+        child
+            .stdin
+            .take()
+            .expect("openssl stdin")
+            .write_all(input)
+            .expect("write openssl stdin");
+    }
+    let out = child.wait_with_output().expect("openssl output");
+    assert!(
+        out.status.success(),
+        "openssl {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+fn verify_self_signed(scratch: &Scratch, label: &str, cert_der: &[u8], public_der: &[u8]) {
+    let cert = scratch.root.join(format!("{label}.der"));
+    let pem = scratch.root.join(format!("{label}.pem"));
+    fs::write(&cert, cert_der).expect("write cert der");
+    run_openssl(
+        &[
+            "x509",
+            "-inform",
+            "DER",
+            "-in",
+            cert.to_str().unwrap(),
+            "-out",
+            pem.to_str().unwrap(),
+        ],
+        None,
+    );
+    let pub_pem = run_openssl(
+        &[
+            "x509",
+            "-inform",
+            "DER",
+            "-in",
+            cert.to_str().unwrap(),
+            "-pubkey",
+            "-noout",
+        ],
+        None,
+    );
+    let pub_der = run_openssl(
+        &["pkey", "-pubin", "-outform", "DER"],
+        Some(pub_pem.as_slice()),
+    );
+    assert_eq!(pub_der, public_der, "cert public key matches GET_INFO public key");
+    let verify = run_openssl(
+        &[
+            "verify",
+            "-CAfile",
+            pem.to_str().unwrap(),
+            pem.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(
+        String::from_utf8_lossy(&verify).contains(": OK"),
+        "certificate must verify against itself"
+    );
+}
+
+fn test_validity() -> (i64, i64, i64) {
+    (NOW_MS, 0, 0)
+}
+
+#[test]
+fn typed_symmetric_and_asymmetric_generation_returns_only_public_metadata() {
+    let scratch = Scratch::new("typedgen");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+
+    // Symmetric algorithms.
+    for (alg, bits, digests) in [
+        ("AES", 256, vec![]),
+        ("HmacSHA1", 160, vec!["SHA-1"]),
+        ("HmacSHA256", 256, vec!["SHA-256"]),
+        ("HmacSHA384", 384, vec!["SHA-384"]),
+        ("HmacSHA512", 512, vec!["SHA-512"]),
+    ] {
+        let alias = format!("gen-{alg}-{bits}");
+        let (modes, enc, sig, purposes) = if alg == "AES" {
+            (
+                vec!["GCM", "CBC"],
+                vec!["NoPadding", "PKCS7Padding"],
+                vec![],
+                3, // ENCRYPT | DECRYPT
+            )
+        } else {
+            (vec![], vec![], vec![], 4) // SIGN
+        };
+        let digest_refs: Vec<&str> = digests.clone();
+        let (info, raw) = owner_generate(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            op::GENERATE_SYMMETRIC,
+            &alias,
+            alg,
+            bits,
+            purposes,
+            &modes,
+            &enc,
+            &sig,
+            &digest_refs,
+            true,
+            test_validity(),
+        );
+        assert_eq!(info.alias.as_deref(), Some(alias.as_str()));
+        assert_eq!(info.entry_type, 1, "secret entry type");
+        assert_eq!(info.alg, alg);
+        assert_eq!(info.key_size, bits);
+        assert_eq!(info.purposes, purposes);
+        assert_eq!(info.origin, 1, "generated origin");
+        assert_eq!(info.valid_start, NOW_MS);
+        assert_eq!(info.randomized, true);
+        assert!(info.created_at > 0);
+        assert!(info.public.is_empty(), "secret metadata has no public key");
+        assert!(info.chain.is_empty());
+        assert_eq!(info.block_modes, modes);
+        assert_eq!(info.enc_paddings, enc);
+        assert_eq!(info.sig_paddings, sig);
+        assert_eq!(info.digests, digests);
+        // Vault holds the secret; the Binder reply does not.
+        let path = scratch
+            .vault
+            .join(format!("{:016x}.key", info.handle_id as u64));
+        let (secret, _, _) = read_vault_record(&path);
+        assert_eq!(secret.len(), (bits / 8) as usize);
+        assert!(
+            !contains_subslice(&raw, &secret),
+            "{alg} generation reply leaked secret bytes"
+        );
+        // Lookup returns the same opaque handle and public metadata only.
+        let looked = owner_lookup(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            &alias,
+        )
+        .expect("alias lookup");
+        assert_eq!(looked.handle_id, info.handle_id);
+        assert_eq!(looked.generation, info.generation);
+    }
+
+    // RSA self-signed certificate, validity window and public verification.
+    let rsa_start = 1_700_000_000_000i64; // 2023-11-14T22:13:20Z
+    let rsa_end = 1_800_000_000_000i64; // 2027-01-15T08:00:00Z
+    let (rsa, raw) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_ASYMMETRIC,
+        "gen-rsa",
+        "RSA",
+        2048,
+        12, // SIGN | VERIFY
+        &[],
+        &[],
+        &["PKCS1"],
+        &["SHA-256", "SHA-384"],
+        true,
+        (rsa_start, rsa_end, 0),
+    );
+    assert_eq!(rsa.entry_type, 2, "private entry type");
+    assert_eq!(rsa.alg, "RSA");
+    assert_eq!(rsa.key_size, 2048);
+    assert_eq!(rsa.origin, 1);
+    assert_eq!(rsa.valid_start, rsa_start);
+    assert_eq!(rsa.valid_end_origination, rsa_end);
+    assert_eq!(rsa.valid_end_consumption, 0);
+    assert_eq!(rsa.chain.len(), 1, "generated RSA gets one self-signed cert");
+    assert!(!rsa.public.is_empty());
+    let rsa_path = scratch
+        .vault
+        .join(format!("{:016x}.key", rsa.handle_id as u64));
+    let (rsa_secret, _, _) = read_vault_record(&rsa_path);
+    assert!(!rsa_secret.is_empty());
+    assert!(!contains_subslice(&raw, &rsa_secret), "RSA reply leaked private key");
+    verify_self_signed(&scratch, "rsa", &rsa.chain[0], &rsa.public);
+    let cert_dates = run_openssl(
+        &[
+            "x509",
+            "-inform",
+            "DER",
+            "-in",
+            scratch.root.join("rsa.der").to_str().unwrap(),
+            "-noout",
+            "-startdate",
+            "-enddate",
+        ],
+        None,
+    );
+    let dates = String::from_utf8_lossy(&cert_dates);
+    assert!(dates.contains("notBefore=Nov 14 22:13:20 2023 GMT"), "{dates}");
+    assert!(dates.contains("notAfter=Jan 15 08:00:00 2027 GMT"), "{dates}");
+
+    // EC curves P-256, P-384, P-521.
+    for bits in [256, 384, 521] {
+        let alias = format!("gen-ec-{bits}");
+        let (ec, raw) = owner_generate(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            op::GENERATE_ASYMMETRIC,
+            &alias,
+            "EC",
+            bits,
+            12, // SIGN | VERIFY
+            &[],
+            &[],
+            &[],
+            &["SHA-256"],
+            true,
+            test_validity(),
+        );
+        assert_eq!(ec.alg, "EC");
+        assert_eq!(ec.key_size, bits);
+        assert_eq!(ec.chain.len(), 1);
+        let path = scratch
+            .vault
+            .join(format!("{:016x}.key", ec.handle_id as u64));
+        let (secret, _, _) = read_vault_record(&path);
+        assert!(!secret.is_empty());
+        assert!(!contains_subslice(&raw, &secret), "EC reply leaked private key");
+        verify_self_signed(&scratch, &format!("ec{bits}"), &ec.chain[0], &ec.public);
+    }
+}
+
+#[test]
+fn import_lifecycle_and_duplicate_alias_overwrite_are_atomic() {
+    let scratch = Scratch::new("import");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+
+    // Import a secret key with known bytes.
+    let secret1 = b"import-secret-one-0123456789abcd";
+    let (imported, raw) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "imp-aes",
+            1,
+            "AES",
+            256,
+            3,
+            &["GCM", "CBC"],
+            &["NoPadding", "PKCS7Padding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            secret1,
+            &[],
+            &[],
+        ),
+    );
+    assert_eq!(imported.alias.as_deref(), Some("imp-aes"));
+    assert_eq!(imported.entry_type, 1);
+    assert_eq!(imported.origin, 2, "imported origin");
+    assert_eq!(imported.key_size, 256);
+    assert!(!contains_subslice(&raw, secret1), "import reply leaked secret");
+    assert_eq!(key_files(&scratch.vault).len(), 1);
+
+    // Duplicate alias overwrite reuses the handle ID, advances generation and
+    // atomically replaces the single vault record.
+    let secret2 = b"import-secret-two-fedcba98765432";
+    let (overwritten, raw) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "imp-aes",
+            1,
+            "AES",
+            256,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            secret2,
+            &[],
+            &[],
+        ),
+    );
+    assert_eq!(overwritten.handle_id, imported.handle_id);
+    assert_eq!(overwritten.generation, imported.generation + 1);
+    assert!(!contains_subslice(&raw, secret2));
+    assert_eq!(key_files(&scratch.vault).len(), 1);
+    let path = scratch
+        .vault
+        .join(format!("{:016x}.key", imported.handle_id as u64));
+    let (vault_secret, _, _) = read_vault_record(&path);
+    assert_eq!(vault_secret, secret2, "old secret must be gone after overwrite");
+    assert_no_temp_files(&scratch.vault);
+    // Old generation is stale for metadata and new generation is current.
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::GET_INFO,
+            info_parcel(OWNER_PKG, imported.handle_id, imported.generation),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+    let current = owner_info(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        overwritten.handle_id,
+        overwritten.generation,
+    );
+    assert_eq!(current.generation, overwritten.generation);
+    assert_eq!(current.block_modes, vec!["GCM".to_string()]);
+
+    // Import a private key pair and a trusted certificate, then exercise
+    // lookup, contains, list, delete and stale-handle re-create.
+    let platform = run_openssl(
+        &[
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+            "-outform",
+            "DER",
+        ],
+        None,
+    );
+    let pub_der = run_openssl(
+        &["pkey", "-inform", "DER", "-in", "/dev/stdin", "-pubout", "-outform", "DER"],
+        Some(platform.as_slice()),
+    );
+    let cert_der = run_openssl(
+        &[
+            "req",
+            "-new",
+            "-x509",
+            "-key",
+            "/dev/stdin",
+            "-subj",
+            "/CN=imported-rsa",
+            "-set_serial",
+            "0x1234",
+            "-not_before",
+            "20231114221320Z",
+            "-not_after",
+            "20270115080000Z",
+            "-sha256",
+            "-outform",
+            "DER",
+        ],
+        Some(platform.as_slice()),
+    );
+    let (private, raw) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "imp-rsa",
+            2,
+            "RSA",
+            2048,
+            12,
+            &[],
+            &[],
+            &["PKCS1"],
+            &["SHA-256"],
+            true,
+            test_validity(),
+            &platform,
+            &pub_der,
+            &[&cert_der],
+        ),
+    );
+    assert_eq!(private.entry_type, 2);
+    assert_eq!(private.origin, 2);
+    assert_eq!(private.public, pub_der);
+    assert_eq!(private.chain, vec![cert_der.clone()]);
+    assert!(!contains_subslice(&raw, &platform), "private import leaked key");
+    verify_self_signed(&scratch, "imported-rsa", &private.chain[0], &private.public);
+
+    let (cert, raw) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "imp-cert",
+            3,
+            "",
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &[],
+            true,
+            (0, 0, 0),
+            &[],
+            &[],
+            &[&cert_der],
+        ),
+    );
+    assert_eq!(cert.entry_type, 3);
+    assert_eq!(cert.origin, 2);
+    assert_eq!(cert.chain, vec![cert_der.clone()]);
+    assert!(cert.public.is_empty());
+    assert!(!contains_subslice(&raw, &platform));
+
+    assert!(owner_contains(&mut session, binder, OWNER_UID, 2001, OWNER_PKG, "imp-rsa"));
+    assert!(!owner_contains(&mut session, binder, OWNER_UID, 2001, OWNER_PKG, "missing"));
+    assert_eq!(
+        owner_list(&mut session, binder, OWNER_UID, 2001, OWNER_PKG),
+        vec![
+            "imp-aes".to_string(),
+            "imp-cert".to_string(),
+            "imp-rsa".to_string()
+        ]
+    );
+    let looked = owner_lookup(&mut session, binder, OWNER_UID, 2001, OWNER_PKG, "imp-cert")
+        .expect("certificate lookup");
+    assert_eq!(looked.handle_id, cert.handle_id);
+    assert_eq!(looked.generation, 1);
+
+    // Delete alias retires the handle and unlinks the vault record.
+    assert!(owner_delete_alias(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "imp-rsa"
+    ));
+    assert!(!owner_contains(&mut session, binder, OWNER_UID, 2001, OWNER_PKG, "imp-rsa"));
+    assert!(!owner_delete_alias(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "imp-rsa"
+    ));
+    assert_eq!(key_files(&scratch.vault).len(), 2);
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::GET_INFO,
+            info_parcel(OWNER_PKG, private.handle_id, private.generation),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+
+    // Re-create under the deleted alias mints a new handle ID; the old handle
+    // stays stale.
+    let (recreated, _) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "imp-rsa",
+            1,
+            "AES",
+            128,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            b"0123456789abcdef",
+            &[],
+            &[],
+        ),
+    );
+    assert_ne!(recreated.handle_id, private.handle_id);
+    assert_eq!(recreated.generation, 1);
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::GET_INFO,
+            info_parcel(OWNER_PKG, private.handle_id, private.generation),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+    assert_eq!(key_files(&scratch.vault).len(), 3);
+}
+
+#[test]
+fn cross_package_access_and_untrusted_packages_are_denied() {
+    let scratch = Scratch::new("crosspkg");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(
+        &mut session,
+        &[(OWNER_UID, OWNER_PKG), (OTHER_UID, OTHER_PKG)],
+    );
+    let secret = b"owner-only-secret-material-00000";
+    let (owner, raw) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "shared-alias",
+            1,
+            "AES",
+            256,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            secret,
+            &[],
+            &[],
+        ),
+    );
+    assert!(!contains_subslice(&raw, secret));
+
+    // Another trusted package sees an empty namespace, cannot read metadata,
+    // and importing the same alias creates its own handle without overwriting.
+    assert!(owner_lookup(
+        &mut session,
+        binder,
+        OTHER_UID,
+        2002,
+        OTHER_PKG,
+        "shared-alias"
+    )
+    .is_none());
+    assert!(owner_list(&mut session, binder, OTHER_UID, 2002, OTHER_PKG).is_empty());
+    assert!(!owner_contains(
+        &mut session,
+        binder,
+        OTHER_UID,
+        2002,
+        OTHER_PKG,
+        "shared-alias"
+    ));
+    assert!(!owner_delete_alias(
+        &mut session,
+        binder,
+        OTHER_UID,
+        2002,
+        OTHER_PKG,
+        "shared-alias"
+    ));
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::GET_INFO,
+            info_parcel(OTHER_PKG, owner.handle_id, owner.generation),
+            OTHER_UID,
+            2002,
+        ),
+        EX_SECURITY,
+        MSG_FOREIGN,
+    );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::GET_INFO,
+            info_parcel(OWNER_PKG, owner.handle_id, owner.generation),
+            OTHER_UID,
+            2002,
+        ),
+        EX_SECURITY,
+        MSG_SECURITY,
+    );
+    let other_secret = b"other-package-secret-material-11";
+    let (other, _) = owner_import(
+        &mut session,
+        binder,
+        OTHER_UID,
+        2002,
+        import_parcel(
+            OTHER_PKG,
+            "shared-alias",
+            1,
+            "AES",
+            256,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            other_secret,
+            &[],
+            &[],
+        ),
+    );
+    assert_ne!(other.handle_id, owner.handle_id);
+    assert_eq!(key_files(&scratch.vault).len(), 2);
+    let owner_now = owner_lookup(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "shared-alias",
+    )
+    .expect("owner alias intact");
+    assert_eq!(owner_now.handle_id, owner.handle_id);
+    assert_eq!(owner_now.generation, owner.generation);
+
+    // Other-package typed requests claiming the owner package are untrusted.
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::GENERATE_SYMMETRIC,
+            generate_parcel(
+                OWNER_PKG,
+                op::GENERATE_SYMMETRIC,
+                "evil",
+                "AES",
+                256,
+                3,
+                &["GCM"],
+                &["NoPadding"],
+                &[],
+                &[],
+                true,
+                test_validity(),
+            ),
+            OTHER_UID,
+            2002,
+        ),
+        EX_SECURITY,
+        MSG_SECURITY,
+    );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::IMPORT_ENTRY,
+            import_parcel(
+                OWNER_PKG,
+                "evil",
+                1,
+                "AES",
+                256,
+                3,
+                &["GCM"],
+                &["NoPadding"],
+                &[],
+                &[],
+                true,
+                test_validity(),
+                secret,
+                &[],
+                &[],
+            ),
+            OTHER_UID,
+            2002,
+        ),
+        EX_SECURITY,
+        MSG_SECURITY,
+    );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::LOOKUP_ALIAS,
+            alias_parcel(OWNER_PKG, "shared-alias"),
+            OTHER_UID,
+            2002,
+        ),
+        EX_SECURITY,
+        MSG_SECURITY,
+    );
+    assert_eq!(key_files(&scratch.vault).len(), 2);
+}
+
+#[test]
+fn vault_reload_and_process_death_preserve_scope_task_aliases() {
+    let scratch = Scratch::new("reload");
+    let secret = b"scope-task-secret-material-00000";
+    let (handle_id, generation, alias) = {
+        let mut session = attach_real(&scratch);
+        let binder = keystore_binder(&mut session);
+        set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+        let (info, _) = owner_import(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            import_parcel(
+                OWNER_PKG,
+                "task-alias",
+                1,
+                "AES",
+                256,
+                3,
+                &["GCM"],
+                &["NoPadding"],
+                &[],
+                &[],
+                true,
+                test_validity(),
+                secret,
+                &[],
+                &[],
+            ),
+        );
+        (info.handle_id, info.generation, "task-alias")
+    };
+
+    // A fresh controller over the same Session vault recovers the alias and
+    // handle without any guest-side key file.
+    let mut reloaded = attach_real(&scratch);
+    let binder = keystore_binder(&mut reloaded);
+    set_packages(&mut reloaded, &[(OWNER_UID, OWNER_PKG)]);
+    assert!(owner_contains(
+        &mut reloaded,
+        binder,
+        OWNER_UID,
+        3001,
+        OWNER_PKG,
+        alias
+    ));
+    let looked = owner_lookup(
+        &mut reloaded,
+        binder,
+        OWNER_UID,
+        3001,
+        OWNER_PKG,
+        alias,
+    )
+    .expect("alias after reload");
+    assert_eq!(looked.handle_id, handle_id);
+    assert_eq!(looked.generation, generation);
+    let info = owner_info(
+        &mut reloaded,
+        binder,
+        OWNER_UID,
+        3001,
+        OWNER_PKG,
+        handle_id,
+        generation,
+    );
+    assert_eq!(info.alias.as_deref(), Some(alias));
+    assert_eq!(info.alg, "AES");
+    let path = scratch.vault.join(format!("{:016x}.key", handle_id as u64));
+    assert_eq!(read_vault_record(&path).0, secret);
+
+    // Owner-process death retires the dead PID's handle. The next call
+    // rescans the vault, re-homes the persisted alias to a fresh handle and
+    // leaves the old handle stale.
+    reloaded.host_mut().objects_process_died(2001);
+    expect_exception(
+        transact(
+            &mut reloaded,
+            binder,
+            op::GET_INFO,
+            info_parcel(OWNER_PKG, handle_id, generation),
+            OWNER_UID,
+            4001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+    let fresh = owner_lookup(
+        &mut reloaded,
+        binder,
+        OWNER_UID,
+        4001,
+        OWNER_PKG,
+        alias,
+    )
+    .expect("re-homed alias after process death");
+    assert_ne!(fresh.handle_id, handle_id);
+    assert_eq!(fresh.generation, 1);
+    assert_eq!(fresh.alg, "AES");
+    assert_eq!(key_files(&scratch.vault).len(), 1);
+    let fresh_path = scratch
+        .vault
+        .join(format!("{:016x}.key", fresh.handle_id as u64));
+    assert_eq!(read_vault_record(&fresh_path).0, secret);
+    assert!(!path.exists(), "old vault record unlinked after re-home");
+    expect_exception(
+        transact(
+            &mut reloaded,
+            binder,
+            op::GET_INFO,
+            info_parcel(OWNER_PKG, handle_id, generation),
+            OWNER_UID,
+            4001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+}
+
+#[test]
+fn typed_requests_reject_invalid_metadata_and_aliases() {
+    let scratch = Scratch::new("invalidtyped");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+    let bad_requests = vec![
+        (
+            op::GENERATE_SYMMETRIC,
+            generate_parcel(
+                OWNER_PKG,
+                op::GENERATE_SYMMETRIC,
+                "",
+                "AES",
+                256,
+                3,
+                &["GCM"],
+                &["NoPadding"],
+                &[],
+                &[],
+                true,
+                test_validity(),
+            ),
+        ),
+        (
+            op::GENERATE_SYMMETRIC,
+            generate_parcel(
+                OWNER_PKG,
+                op::GENERATE_SYMMETRIC,
+                "bad-ecb",
+                "AES",
+                256,
+                3,
+                &["ECB"],
+                &["NoPadding"],
+                &[],
+                &[],
+                true,
+                test_validity(),
+            ),
+        ),
+        (
+            op::GENERATE_SYMMETRIC,
+            generate_parcel(
+                OWNER_PKG,
+                op::GENERATE_SYMMETRIC,
+                "bad-hmac",
+                "HmacSHA256",
+                256,
+                4,
+                &[],
+                &[],
+                &[],
+                &["SHA-512"],
+                true,
+                test_validity(),
+            ),
+        ),
+        (
+            op::GENERATE_ASYMMETRIC,
+            generate_parcel(
+                OWNER_PKG,
+                op::GENERATE_ASYMMETRIC,
+                "bad-curve",
+                "EC",
+                300,
+                12,
+                &[],
+                &[],
+                &[],
+                &["SHA-256"],
+                true,
+                test_validity(),
+            ),
+        ),
+        (
+            op::GENERATE_ASYMMETRIC,
+            generate_parcel(
+                OWNER_PKG,
+                op::GENERATE_ASYMMETRIC,
+                "bad-purpose",
+                "EC",
+                256,
+                1,
+                &[],
+                &[],
+                &[],
+                &["SHA-256"],
+                true,
+                test_validity(),
+            ),
+        ),
+        (
+            op::IMPORT_ENTRY,
+            import_parcel(
+                OWNER_PKG,
+                "bad-import",
+                1,
+                "AES",
+                128,
+                3,
+                &["GCM"],
+                &["NoPadding"],
+                &[],
+                &[],
+                true,
+                test_validity(),
+                b"short",
+                &[],
+                &[],
+            ),
+        ),
+    ];
+    for (code, parcel) in bad_requests {
+        expect_exception(
+            transact(&mut session, binder, code, parcel, OWNER_UID, 2001),
+            EX_ILLEGAL_ARGUMENT,
+            MSG_INVALID,
+        );
+    }
+    assert!(!scratch.vault.exists(), "invalid typed requests create no vault");
 }

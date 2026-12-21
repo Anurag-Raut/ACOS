@@ -24,7 +24,12 @@ public final class MainActivity extends Activity {
         TextView v = new TextView(this);
         v.setId(android.R.id.text1);
         setContentView(v);
-        String mode = System.getenv("ACOS_ART_KEYPROBE_MODE");
+        String extra = getIntent() == null ? null
+                : getIntent().getStringExtra("keystore_mode");
+        String mode = extra;
+        if (mode == null || mode.trim().isEmpty()) {
+            mode = System.getenv("ACOS_ART_KEYPROBE_MODE");
+        }
         if (mode == null || mode.trim().isEmpty()) {
             mode = java.security.Security.getProvider("AndroidKeyStore") != null
                     ? "launch_fidelity" : "default_off";
