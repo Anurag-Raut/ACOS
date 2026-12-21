@@ -3,12 +3,16 @@ package dev.acos.art;
 import android.security.KeyStoreParameter;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProtection;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
 import android.util.Base64;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
@@ -270,19 +274,87 @@ public final class SoftwareKeyStore extends Provider {
         return sDir;
     }
 
-    /** {@code mkdir -p} + 0700 (a keystore directory is owner-only). */
+    /**
+     * {@code mkdir -p} + exact 0700, verified through a nofollow directory fd.
+     * A keystore directory is owner-only and never a symlink.
+     */
     private static void mkdirsPrivate(File dir) {
-        //noinspection ResultOfMethodCallIgnored
-        dir.mkdirs();
-        if (!dir.isDirectory()) {
-            throw new ProviderException("ACOS keystore: cannot create " + dir);
+        File parent = dir.getParentFile();
+        if (parent != null && !parent.exists()) {
+            mkdirsPrivate(parent);
         }
-        dir.setReadable(false, false);
-        dir.setWritable(false, false);
-        dir.setExecutable(false, false);
-        dir.setReadable(true, true);
-        dir.setWritable(true, true);
-        dir.setExecutable(true, true);
+        try {
+            Os.mkdir(dir.getPath(), STORE_DIR_MODE);
+        } catch (ErrnoException e) {
+            if (e.errno != OsConstants.EEXIST) {
+                throw new ProviderException(
+                        "ACOS keystore: cannot create " + dir + ": " + e, e);
+            }
+        }
+        FileDescriptor fd = null;
+        try {
+            fd = Os.open(dir.getPath(), OsConstants.O_RDONLY
+                    | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0);
+            StructStat st = Os.fstat(fd);
+            requireDirOwner(st, dir);
+            Os.fchmod(fd, STORE_DIR_MODE);
+            st = Os.fstat(fd);
+            requireDirPrivate(st, dir, true);
+        } catch (ErrnoException e) {
+            throw new ProviderException(
+                    "ACOS keystore: cannot secure directory " + dir + ": " + e, e);
+        } finally {
+            closeQuietly(fd);
+        }
+    }
+
+    private static void requireDirOwner(StructStat st, File dir) {
+        if ((st.st_mode & OsConstants.S_IFMT) != OsConstants.S_IFDIR) {
+            throw new ProviderException(
+                    "ACOS keystore: " + dir + " is not a directory (mode=0"
+                            + Integer.toOctalString(st.st_mode) + ")");
+        }
+        if (st.st_uid != Os.geteuid()) {
+            throw new ProviderException(
+                    "ACOS keystore: " + dir + " is not owned by uid " + Os.geteuid());
+        }
+    }
+
+    private static void requireDirPrivate(StructStat st, File dir, boolean exact) {
+        requireDirOwner(st, dir);
+        int mode = st.st_mode & 0777;
+        if ((mode & (OsConstants.S_IRWXG | OsConstants.S_IRWXO)) != 0) {
+            throw new ProviderException(
+                    "ACOS keystore: " + dir + " has group/world permissions: 0"
+                            + Integer.toOctalString(mode));
+        }
+        if (exact && mode != STORE_DIR_MODE) {
+            throw new ProviderException(
+                    "ACOS keystore: " + dir + " mode is 0"
+                            + Integer.toOctalString(mode) + ", expected 0700");
+        }
+    }
+
+    private static void validateDirNoFollow(File dir, boolean exact) {
+        FileDescriptor fd = null;
+        try {
+            fd = Os.open(dir.getPath(), OsConstants.O_RDONLY
+                    | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0);
+            requireDirPrivate(Os.fstat(fd), dir, exact);
+        } catch (ErrnoException e) {
+            throw new ProviderException(
+                    "ACOS keystore: cannot validate directory " + dir + ": " + e, e);
+        } finally {
+            closeQuietly(fd);
+        }
+    }
+
+    private static void closeQuietly(FileDescriptor fd) {
+        if (fd == null) return;
+        try {
+            Os.close(fd);
+        } catch (Throwable ignored) {
+        }
     }
 
     // ---------------------------------------------------------------- entries
@@ -337,75 +409,262 @@ public final class SoftwareKeyStore extends Provider {
         static final String PADDING_OAEP = "OAEPPadding";
     }
 
+    private static final String STORE_FILE = "entries.properties";
+    private static final String STORE_TMP_PREFIX = "entries.properties.tmp";
+    private static final int STORE_FILE_MODE = 0600;
+    private static final int STORE_DIR_MODE = 0700;
+    private static long sTmpSequence;
+    private static volatile String sPersistenceFault;
+
     // Static so every KeyStore instance a process creates sees the same store.
     private static final LinkedHashMap<String, Entry> ENTRIES = new LinkedHashMap<>();
     private static boolean sLoaded;
 
+    /**
+     * Test-only state reset for the atomic-persistence probe. Clears the
+     * in-memory cache and points the provider at a private scratch directory;
+     * no product path calls this.
+     */
+    public static synchronized void resetForTest(File dir) {
+        sDir = dir;
+        sLoaded = false;
+        sPersistenceFault = null;
+        ENTRIES.clear();
+    }
+
+    /** Test-only one-shot fault point; see {@link #checkInjectedFault}. */
+    public static synchronized void injectPersistenceFaultForTest(String point) {
+        sPersistenceFault = point;
+    }
+
+    private static void checkInjectedFault(String point) throws java.io.IOException {
+        if (point.equals(sPersistenceFault)) {
+            sPersistenceFault = null;
+            throw new java.io.IOException("ACOS keystore injected fault: " + point);
+        }
+    }
+
+    /**
+     * Load the property file into temporary state, validate every entry, and
+     * publish it only after the whole read succeeded. A failed read or a
+     * malformed entry leaves {@code sLoaded} false and the previous entries
+     * untouched so the next call retries from disk.
+     */
     private static synchronized void ensureLoaded() {
         if (sLoaded) return;
-        sLoaded = true;
-        File f = new File(dir(), "entries.properties");
-        if (!f.isFile()) return;
-        Properties p = new Properties();
-        try (InputStream in = new FileInputStream(f)) {
-            p.load(in);
-        } catch (Throwable t) {
-            throw new ProviderException("ACOS keystore: cannot read " + f + ": " + t);
+        File d = dir();
+        if (!d.exists()) {
+            mkdirsPrivate(d);
+        } else {
+            validateDirNoFollow(d, true);
         }
+        cleanupStaleTemps(d);
+        LinkedHashMap<String, Entry> loaded = new LinkedHashMap<>();
+        File f = new File(d, STORE_FILE);
+        try {
+            StructStat st = Os.lstat(f.getPath());
+            if ((st.st_mode & OsConstants.S_IFMT) != OsConstants.S_IFREG) {
+                throw new ProviderException(
+                        "ACOS keystore: " + f + " is not a regular file"
+                                + " (mode=0" + Integer.toOctalString(st.st_mode) + ")");
+            }
+            loaded = readEntries(f);
+        } catch (ErrnoException e) {
+            if (e.errno != OsConstants.ENOENT) {
+                throw new ProviderException("ACOS keystore: cannot read " + f + ": " + e, e);
+            }
+        }
+        publishEntries(loaded);
+        sLoaded = true;
+    }
+
+    private static LinkedHashMap<String, Entry> readEntries(File f) {
+        FileDescriptor fd = null;
+        try {
+            fd = Os.open(f.getPath(), OsConstants.O_RDONLY
+                    | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0);
+            StructStat st = Os.fstat(fd);
+            requireStoreFileStat(st, f);
+            if (st.st_size <= 0) {
+                throw new ProviderException("ACOS keystore: " + f + " is empty");
+            }
+            checkInjectedFault("read");
+            Properties p = new Properties();
+            FileInputStream in = new FileInputStream(fd);
+            fd = null;
+            try (InputStream stream = in) {
+                try {
+                    p.load(stream);
+                } catch (Throwable t) {
+                    throw new ProviderException(
+                            "ACOS keystore: malformed store " + f + ": " + t, t);
+                }
+            }
+            return parseEntries(p, f);
+        } catch (ErrnoException e) {
+            if (e.errno == OsConstants.ELOOP) {
+                throw new ProviderException(
+                        "ACOS keystore: refusing symlink " + f + ": " + e, e);
+            }
+            throw new ProviderException("ACOS keystore: cannot read " + f + ": " + e, e);
+        } catch (ProviderException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new ProviderException("ACOS keystore: cannot read " + f + ": " + t, t);
+        } finally {
+            closeQuietly(fd);
+        }
+    }
+
+    private static void requireStoreFileStat(StructStat st, File f) {
+        if ((st.st_mode & OsConstants.S_IFMT) != OsConstants.S_IFREG) {
+            throw new ProviderException(
+                    "ACOS keystore: " + f + " is not a regular file"
+                            + " (mode=0" + Integer.toOctalString(st.st_mode) + ")");
+        }
+        if (st.st_uid != Os.geteuid()) {
+            throw new ProviderException(
+                    "ACOS keystore: " + f + " is not owned by uid " + Os.geteuid());
+        }
+        int mode = st.st_mode & 0777;
+        if (mode != STORE_FILE_MODE) {
+            throw new ProviderException(
+                    "ACOS keystore: " + f + " mode is 0"
+                            + Integer.toOctalString(mode) + ", expected 0600");
+        }
+    }
+
+    private static LinkedHashMap<String, Entry> parseEntries(Properties p, File f) {
+        LinkedHashMap<String, Entry> parsed = new LinkedHashMap<>();
         for (String k : p.stringPropertyNames()) {
             if (!k.endsWith(".type")) continue;
             String alias = k.substring(0, k.length() - ".type".length());
+            if (alias.isEmpty()) {
+                throw malformed(f, alias, "empty alias");
+            }
+            String type = p.getProperty(k);
+            if (!"secret".equals(type) && !"private".equals(type)
+                    && !"certificate".equals(type)) {
+                throw malformed(f, alias, "invalid type " + type);
+            }
             Entry e = new Entry();
-            e.type = p.getProperty(k);
-            e.alg = p.getProperty(alias + ".alg", "");
-            e.material = decode(p.getProperty(alias + ".material"));
-            e.publicMaterial = decode(p.getProperty(alias + ".public"));
-            e.keySize = parseInt(p.getProperty(alias + ".keysize"), 0);
-            e.purposes = parseInt(p.getProperty(alias + ".purposes"), 0);
-            e.origin = parseInt(p.getProperty(alias + ".origin"),
-                    KeyPropertiesConstants.ORIGIN_GENERATED);
-            e.validStart = parseLong(p.getProperty(alias + ".validstart"), 0);
-            long legacyEnd = parseLong(p.getProperty(alias + ".validend"), 0);
+            e.type = type;
+            e.alg = requireProp(p, f, alias, "alg");
+            e.material = decodeStrict(requireProp(p, f, alias, "material"), f, alias, "material");
+            e.publicMaterial = decodeStrict(
+                    requireProp(p, f, alias, "public"), f, alias, "public");
+            e.keySize = parseStrictInt(
+                    requireProp(p, f, alias, "keysize"), f, alias, "keysize");
+            e.purposes = parseStrictInt(
+                    requireProp(p, f, alias, "purposes"), f, alias, "purposes");
+            e.origin = parseStrictInt(
+                    requireProp(p, f, alias, "origin"), f, alias, "origin");
+            e.validStart = parseStrictLong(
+                    requireProp(p, f, alias, "validstart"), f, alias, "validstart");
+            long legacyEnd = parseStrictLong(
+                    requireProp(p, f, alias, "validend"), f, alias, "validend");
             String origEnd = p.getProperty(alias + ".origend");
             String consEnd = p.getProperty(alias + ".consend");
-            e.validEndOrigination = origEnd != null ? parseLong(origEnd, 0) : legacyEnd;
-            e.validEndConsumption = consEnd != null ? parseLong(consEnd, 0) : legacyEnd;
-            e.blockModes = split(p.getProperty(alias + ".blockmodes"));
-            e.encPaddings = split(p.getProperty(alias + ".encpaddings"));
-            e.sigPaddings = split(p.getProperty(alias + ".sigpaddings"));
-            e.digests = split(p.getProperty(alias + ".digests"));
-            e.randomizedEncryptionRequired =
-                    !"false".equals(p.getProperty(alias + ".randomized"));
-            e.createdAt = parseLong(p.getProperty(alias + ".created"), 0);
-            String chain = p.getProperty(alias + ".chain", "");
-            if (chain.length() > 0) {
-                String[] parts = chain.split(",");
-                e.chain = new byte[parts.length][];
-                for (int i = 0; i < parts.length; i++) e.chain[i] = decode(parts[i]);
+            e.validEndOrigination = origEnd != null
+                    ? parseStrictLong(origEnd, f, alias, "origend") : legacyEnd;
+            e.validEndConsumption = consEnd != null
+                    ? parseStrictLong(consEnd, f, alias, "consend") : legacyEnd;
+            e.blockModes = splitStrict(
+                    requireProp(p, f, alias, "blockmodes"), f, alias, "blockmodes");
+            e.encPaddings = splitStrict(
+                    requireProp(p, f, alias, "encpaddings"), f, alias, "encpaddings");
+            e.sigPaddings = splitStrict(
+                    requireProp(p, f, alias, "sigpaddings"), f, alias, "sigpaddings");
+            e.digests = splitStrict(
+                    requireProp(p, f, alias, "digests"), f, alias, "digests");
+            String randomized = requireProp(p, f, alias, "randomized");
+            if (!"true".equals(randomized) && !"false".equals(randomized)) {
+                throw malformed(f, alias, "randomized=" + randomized);
             }
-            ENTRIES.put(alias, e);
+            e.randomizedEncryptionRequired = "true".equals(randomized);
+            e.createdAt = parseStrictLong(
+                    requireProp(p, f, alias, "created"), f, alias, "created");
+            if (e.keySize < 0 || e.purposes < 0 || e.origin < 0 || e.validStart < 0
+                    || e.validEndOrigination < 0 || e.validEndConsumption < 0
+                    || e.createdAt < 0) {
+                throw malformed(f, alias, "negative numeric field");
+            }
+            String chain = requireProp(p, f, alias, "chain");
+            if (!chain.isEmpty()) {
+                String[] parts = chain.split(",", -1);
+                e.chain = new byte[parts.length][];
+                for (int i = 0; i < parts.length; i++) {
+                    if (parts[i].isEmpty()) {
+                        throw malformed(f, alias, "empty chain element");
+                    }
+                    e.chain[i] = decodeStrict(parts[i], f, alias, "chain");
+                }
+            }
+            if ("secret".equals(type)) {
+                if (e.material.length == 0) {
+                    throw malformed(f, alias, "secret material is empty");
+                }
+                if (!"AES".equals(e.alg) && !isHmac(e.alg)) {
+                    throw malformed(f, alias, "unsupported secret algorithm " + e.alg);
+                }
+                if (e.keySize == 0) {
+                    throw malformed(f, alias, "secret keySize is zero");
+                }
+            } else if ("private".equals(type)) {
+                if (e.material.length == 0 || e.publicMaterial.length == 0
+                        || e.chain.length == 0) {
+                    throw malformed(f, alias, "private entry is incomplete");
+                }
+                if (!"RSA".equals(e.alg) && !"EC".equals(e.alg)) {
+                    throw malformed(f, alias, "unsupported private algorithm " + e.alg);
+                }
+                if (e.keySize == 0) {
+                    throw malformed(f, alias, "private keySize is zero");
+                }
+            } else if (e.material.length == 0) {
+                throw malformed(f, alias, "certificate material is empty");
+            }
+            parsed.put(alias, e);
         }
+        return parsed;
     }
 
-    private static int parseInt(String s, int dflt) {
+    private static String requireProp(Properties p, File f, String alias, String suffix) {
+        String v = p.getProperty(alias + "." + suffix);
+        if (v == null) throw malformed(f, alias, "missing " + suffix);
+        return v;
+    }
+
+    private static ProviderException malformed(File f, String alias, String why) {
+        return new ProviderException("ACOS keystore: malformed entry in " + f
+                + (alias == null ? "" : " alias=" + alias) + ": " + why);
+    }
+
+    private static int parseStrictInt(String s, File f, String alias, String field) {
         try {
-            return s == null ? dflt : Integer.parseInt(s.trim());
+            return Integer.parseInt(s.trim());
         } catch (NumberFormatException e) {
-            return dflt;
+            throw malformed(f, alias, "invalid " + field + "=" + s);
         }
     }
 
-    private static long parseLong(String s, long dflt) {
+    private static long parseStrictLong(String s, File f, String alias, String field) {
         try {
-            return s == null ? dflt : Long.parseLong(s.trim());
+            return Long.parseLong(s.trim());
         } catch (NumberFormatException e) {
-            return dflt;
+            throw malformed(f, alias, "invalid " + field + "=" + s);
         }
     }
 
-    private static String[] split(String s) {
-        if (s == null || s.length() == 0) return new String[0];
-        return s.split(",");
+    private static String[] splitStrict(String s, File f, String alias, String field) {
+        if (s.isEmpty()) return new String[0];
+        String[] parts = s.split(",", -1);
+        for (int i = 0; i < parts.length; i++) {
+            if (parts[i].isEmpty()) {
+                throw malformed(f, alias, "empty " + field + " element");
+            }
+        }
+        return parts;
     }
 
     private static String join(String[] a) {
@@ -418,12 +677,12 @@ public final class SoftwareKeyStore extends Provider {
         return sb.toString();
     }
 
-    private static byte[] decode(String s) {
-        if (s == null || s.length() == 0) return new byte[0];
+    private static byte[] decodeStrict(String s, File f, String alias, String field) {
+        if (s.isEmpty()) return new byte[0];
         try {
-            return Base64.decode(s, Base64.NO_WRAP);
-        } catch (Throwable t) {
-            return new byte[0];
+            return java.util.Base64.getDecoder().decode(s);
+        } catch (IllegalArgumentException e) {
+            throw malformed(f, alias, "invalid base64 in " + field);
         }
     }
 
@@ -432,15 +691,9 @@ public final class SoftwareKeyStore extends Provider {
         return Base64.encodeToString(b, Base64.NO_WRAP);
     }
 
-    /**
-     * Write the store and return normally only when the bytes really are on
-     * disk with owner-only permissions. A failure is a failure: the K5 advisor
-     * called out log-and-succeed persistence explicitly.
-     */
-    private static synchronized void persist() {
-        ensureLoaded();
+    private static byte[] serializeEntries(LinkedHashMap<String, Entry> entries) {
         Properties p = new Properties();
-        for (java.util.Map.Entry<String, Entry> me : ENTRIES.entrySet()) {
+        for (java.util.Map.Entry<String, Entry> me : entries.entrySet()) {
             String alias = me.getKey();
             Entry e = me.getValue();
             p.setProperty(alias + ".type", e.type);
@@ -472,34 +725,163 @@ public final class SoftwareKeyStore extends Provider {
             }
             p.setProperty(alias + ".chain", chain.toString());
         }
-        File f = new File(dir(), "entries.properties");
-        File tmp = new File(dir(), "entries.properties.tmp");
-        try (OutputStream out = new FileOutputStream(tmp)) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (OutputStream out = bytes) {
             p.store(out, "ACOS session-private software keystore");
         } catch (Throwable t) {
-            throw new ProviderException("ACOS keystore: cannot write " + tmp + ": " + t);
+            throw new ProviderException("ACOS keystore: cannot serialize store: " + t, t);
         }
-        restrictToOwner(tmp);
-        if (!tmp.renameTo(f)) {
-            //noinspection ResultOfMethodCallIgnored
-            f.delete();
-            if (!tmp.renameTo(f)) {
-                throw new ProviderException("ACOS keystore: cannot install " + f);
+        return bytes.toByteArray();
+    }
+
+    /**
+     * Stage a complete new generation in a unique 0600 temporary file in the
+     * same directory, fsync it, atomically replace the old file with rename,
+     * fsync the directory and verify the result. No failure deletes or rewrites
+     * the previous generation: the commit point is the single rename.
+     */
+    private static void persistEntries(LinkedHashMap<String, Entry> entries) {
+        File d = dir();
+        validateDirNoFollow(d, false);
+        File f = new File(d, STORE_FILE);
+        validateExistingTarget(f);
+        cleanupStaleTemps(d);
+        byte[] bytes = serializeEntries(entries);
+        if (bytes.length == 0) {
+            throw new ProviderException("ACOS keystore: refusing to write an empty store");
+        }
+        String name = STORE_TMP_PREFIX + "." + android.os.Process.myPid()
+                + "." + (++sTmpSequence) + "." + System.nanoTime();
+        File tmp = new File(d, name);
+        FileDescriptor fd = null;
+        boolean renamed = false;
+        try {
+            fd = Os.open(tmp.getPath(), OsConstants.O_WRONLY | OsConstants.O_CREAT
+                    | OsConstants.O_EXCL | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC,
+                    0600);
+            Os.fchmod(fd, STORE_FILE_MODE);
+            requireStoreFileStat(Os.fstat(fd), tmp);
+            checkInjectedFault("write");
+            writeAll(fd, bytes);
+            checkInjectedFault("fsync");
+            Os.fsync(fd);
+            Os.close(fd);
+            fd = null;
+            verifyStoreFile(tmp, bytes.length, true);
+            validateExistingTarget(f);
+            checkInjectedFault("rename");
+            Os.rename(tmp.getPath(), f.getPath());
+            renamed = true;
+            verifyStoreFile(f, bytes.length, false);
+            fsyncDirectory(d);
+            validateDirNoFollow(d, true);
+        } catch (Throwable t) {
+            closeQuietly(fd);
+            if (!renamed) {
+                removeQuietly(tmp);
             }
-        }
-        restrictToOwner(f);
-        if (!f.isFile() || f.length() == 0) {
-            throw new ProviderException("ACOS keystore: " + f + " is missing after write");
+            if (t instanceof ProviderException) throw (ProviderException) t;
+            throw new ProviderException("ACOS keystore: cannot write " + f + ": " + t, t);
         }
     }
 
-    /** 0600: the key material is readable and writable by its owner only. */
-    private static void restrictToOwner(File f) {
-        f.setReadable(false, false);
-        f.setWritable(false, false);
-        f.setExecutable(false, false);
-        f.setReadable(true, true);
-        f.setWritable(true, true);
+    private static void validateExistingTarget(File f) {
+        try {
+            StructStat st = Os.lstat(f.getPath());
+            requireStoreFileStat(st, f);
+        } catch (ErrnoException e) {
+            if (e.errno != OsConstants.ENOENT) {
+                throw new ProviderException(
+                        "ACOS keystore: cannot inspect " + f + ": " + e, e);
+            }
+        }
+    }
+
+    private static void verifyStoreFile(File f, int expectedSize, boolean exactSize) {
+        FileDescriptor fd = null;
+        try {
+            fd = Os.open(f.getPath(), OsConstants.O_RDONLY
+                    | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0);
+            StructStat st = Os.fstat(fd);
+            requireStoreFileStat(st, f);
+            if (st.st_size <= 0 || (exactSize && st.st_size != expectedSize)) {
+                throw new ProviderException(
+                        "ACOS keystore: " + f + " has size " + st.st_size
+                                + ", expected " + expectedSize);
+            }
+        } catch (ErrnoException e) {
+            throw new ProviderException(
+                    "ACOS keystore: cannot verify " + f + ": " + e, e);
+        } finally {
+            closeQuietly(fd);
+        }
+    }
+
+    private static void fsyncDirectory(File d) {
+        FileDescriptor fd = null;
+        try {
+            fd = Os.open(d.getPath(), OsConstants.O_RDONLY
+                    | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0);
+            requireDirPrivate(Os.fstat(fd), d, true);
+            Os.fsync(fd);
+        } catch (ErrnoException e) {
+            throw new ProviderException(
+                    "ACOS keystore: cannot fsync directory " + d + ": " + e, e);
+        } finally {
+            closeQuietly(fd);
+        }
+    }
+
+    private static void writeAll(FileDescriptor fd, byte[] data)
+            throws ErrnoException, java.io.InterruptedIOException {
+        int off = 0;
+        while (off < data.length) {
+            int n = Os.write(fd, data, off, data.length - off);
+            if (n <= 0) {
+                throw new ProviderException("ACOS keystore: short store write");
+            }
+            off += n;
+        }
+    }
+
+    private static void cleanupStaleTemps(File d) {
+        File[] children = d.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (!child.getName().startsWith(STORE_TMP_PREFIX)) continue;
+            try {
+                StructStat st = Os.lstat(child.getPath());
+                int kind = st.st_mode & OsConstants.S_IFMT;
+                if (kind == OsConstants.S_IFREG || kind == OsConstants.S_IFLNK) {
+                    Os.remove(child.getPath());
+                }
+            } catch (ErrnoException e) {
+                if (e.errno != OsConstants.ENOENT) {
+                    throw new ProviderException(
+                            "ACOS keystore: cannot clean stale temp " + child + ": " + e, e);
+                }
+            }
+        }
+    }
+
+    private static void removeQuietly(File f) {
+        try {
+            Os.remove(f.getPath());
+        } catch (ErrnoException e) {
+            if (e.errno != OsConstants.ENOENT) {
+                // Preserve the primary failure; the next load cleans stale temps.
+            }
+        }
+    }
+
+    private static void publishEntries(LinkedHashMap<String, Entry> entries) {
+        ENTRIES.clear();
+        ENTRIES.putAll(entries);
+    }
+
+    private static void commitEntries(LinkedHashMap<String, Entry> candidate) {
+        persistEntries(candidate);
+        publishEntries(candidate);
     }
 
     // ------------------------------------------------------------- key views
@@ -1150,10 +1532,27 @@ public final class SoftwareKeyStore extends Provider {
     }
 
     private static void store(String alias, Entry e) {
+        if (alias == null || alias.isEmpty()) {
+            throw new ProviderException("ACOS keystore: alias is empty");
+        }
         synchronized (SoftwareKeyStore.class) {
             ensureLoaded();
-            ENTRIES.put(alias, e);
-            persist();
+            LinkedHashMap<String, Entry> candidate = new LinkedHashMap<>(ENTRIES);
+            candidate.put(alias, e);
+            commitEntries(candidate);
+        }
+    }
+
+    private static void delete(String alias) {
+        if (alias == null || alias.isEmpty()) {
+            throw new ProviderException("ACOS keystore: alias is empty");
+        }
+        synchronized (SoftwareKeyStore.class) {
+            ensureLoaded();
+            if (!ENTRIES.containsKey(alias)) return;
+            LinkedHashMap<String, Entry> candidate = new LinkedHashMap<>(ENTRIES);
+            candidate.remove(alias);
+            commitEntries(candidate);
         }
     }
 
@@ -1281,10 +1680,7 @@ public final class SoftwareKeyStore extends Provider {
 
         @Override
         public void engineDeleteEntry(String alias) {
-            synchronized (SoftwareKeyStore.class) {
-                ensureLoaded();
-                if (ENTRIES.remove(alias) != null) persist();
-            }
+            delete(alias);
         }
 
         @Override
@@ -1388,8 +1784,16 @@ public final class SoftwareKeyStore extends Provider {
             if (entry instanceof KeyStore.TrustedCertificateEntry) {
                 KeyStore.TrustedCertificateEntry tr =
                         (KeyStore.TrustedCertificateEntry) entry;
-                engineDeleteEntry(alias);
-                engineSetCertificateEntry(alias, tr.getTrustedCertificate());
+                Certificate cert = tr.getTrustedCertificate();
+                if (cert == null) throw new KeyStoreException("cert == null");
+                Entry e = newEntry("certificate", "", new byte[0]);
+                try {
+                    e.material = cert.getEncoded();
+                } catch (Throwable t) {
+                    throw new KeyStoreException("certificate encoding failed", t);
+                }
+                e.origin = KeyPropertiesConstants.ORIGIN_IMPORTED;
+                store(alias, e);
                 return;
             }
             if (protParam != null && !(protParam instanceof KeyProtection)

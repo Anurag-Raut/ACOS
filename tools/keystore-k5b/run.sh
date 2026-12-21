@@ -213,6 +213,21 @@ FIDELITY = [
     "fidelity.k1.alias_replacement.old_private_invalidated",
     "fidelity.k1.alias_replacement.public_usable",
     "fidelity.k1.alias_replacement.chain_replaced",
+    "fidelity.k2.load.failed_read_retry",
+    "fidelity.k2.load.malformed_rejected_retry",
+    "fidelity.k2.permissions.unsafe_load_rejected",
+    "fidelity.k2.compat.legacy_entries_load",
+    "fidelity.k2.write.denied_rollback",
+    "fidelity.k2.write.unsafe_target_rejected",
+    "fidelity.k2.write.rename_failure_preserves_old",
+    "fidelity.k2.write.interruption_previous_generation",
+    "fidelity.k2.nofollow.symlink_rejected",
+    "fidelity.k2.alias.failed_replacement_keeps_old_handle",
+    "fidelity.k2.alias.replacement_invalidates_stale_handle",
+    "fidelity.k2.alias.failed_delete_keeps_handle",
+    "fidelity.k2.alias.delete_invalidates_stale_handle",
+    "fidelity.k2.alias.edge_cases_roundtrip",
+    "fidelity.k2.modes.exact_0700_0600",
 ]
 XSESSION_A = ["create.key", "create.private_file", "create.paths"]
 XSESSION_B_FIXED = [

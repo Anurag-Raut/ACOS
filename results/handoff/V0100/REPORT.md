@@ -3604,3 +3604,58 @@ No release metric table update and no production performance claim. `appops_dire
 ### Metric impact
 
 - No release metric table or performance baseline changed. The slice changes a guest Java provider and its fixture/probe plus scenario wiring. Recorded wall times are the guarded incremental release build (`1m05s`), final K5b fidelity phase, and the two named scenarios (`911 ms` positive, `5883 ms` pinned negative); no performance claim is made. Only this worktree's disposable `.cache/target` is removed after evidence collection.
+
+## K2 · Make K5b persistence atomic and fail closed
+
+| Branch | `v0100/finish-k2` |
+| Base | `f4cd48dd51ff499cad6e1f175bd3a025eae15008` |
+| Scope | Atomic, fail-closed software keystore persistence, fixture probe checks, K5b driver, named scenario pair, and this report |
+| Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` exit `0` (`18.46s` incremental) |
+| Fixture APK | `fixtures/build/apps/keystore-probe.apk` (`45459` bytes, sha256 `039308bee6fb3a0a74b8974859018fc4f7c0440f7591792ce96054bfd0c37456`) |
+| Keystore module test | `cargo test -p acos-services --test keystore_module` → `5 passed; 0 failed; 0 ignored` |
+| K5b fidelity suite | `100/100` checks pass (`45` K0 + `40` K1 + `15` K2), exact named check set, exit `0` |
+| Named scenario pair | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0` |
+| Negative twin cause | `ASSERTION_FAILED`: `log assertion did not hold` on `failed_write_visible=true` |
+| Layout check | `check-layout: ok` |
+| Whitespace check | `git diff --check` clean |
+| Raw evidence | `~/acos-evidence/v0100/K2/` (not committed) |
+
+### Changes
+
+- `crates/acos-art/guest/java/dev/acos/art/SoftwareKeyStore.java`: replaced eager loading and in-place mutation with validated temporary state and transactional persistence. `ensureLoaded` now parses and validates every entry into temporary state before publishing it and setting `sLoaded`; read, malformed-entry and permission failures fail closed and allow retry. Persistence uses `android.system.Os` operations with nofollow opens, regular-file and owner checks, exact `0700` directory and `0600` file modes, temporary-file write, `fsync`, atomic `rename` and directory `fsync`. Failed writes preserve the previous generation, leave no temporary files after cleanup, and roll back candidate entries. Alias handles become stale only after a successful replacement or delete. Legacy `.validend` fallback remains supported. Test seams `resetForTest` and `injectPersistenceFaultForTest` support read, write, fsync and rename faults.
+- `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`: added `15` K2 fidelity checks through reflection on the installed provider class. Checks cover failed read retry, malformed entry rejection and retry, unsafe file/directory permissions, legacy entry loading, denied-write rollback, unsafe target rejection, rename failure preserving the old generation, interrupted temporary-file cleanup, nofollow symlink refusal, stale-handle behavior after failed and successful replacement or delete, alias edge cases, and exact `0700`/`0600` modes.
+- `tools/keystore-k5b/run.sh`: expanded the exact `FIDELITY` check list from `85` to `100` names, including all `15` `fidelity.k2.*` checks.
+- `scenarios/keystore-atomic-write.yaml`: named positive scenario requiring `fail=0`, the K2 rollback line with `failed_write_visible=false`, and `security.keystore` status.
+- `scenarios/negative/keystore-atomic-write-wrong.yaml`: named negative twin asserting the incorrect `failed_write_visible=true` value and requiring `ASSERTION_FAILED`.
+- `results/handoff/V0100/REPORT.md`: appended this `## K2` section; earlier sections are preserved.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `release_build` under `guarded.sh --mem 12G --time 1800` | Exit `0`; `Finished release profile [optimized] target(s) in 18.46s` |
+| `ACOS_APP_ONLY=keystore-probe release_guard tools/build/build-apps.sh` | Exit `0`; final `keystore-probe.apk` is `45459` bytes |
+| `release_guard cargo test -p acos-services --test keystore_module` | Exit `0`; `5 passed; 0 failed; 0 ignored` |
+| `tools/keystore-k5b/run.sh "$run/fidelity" fidelity` | Final run exit `0`; `100/100` checks pass, exact named set, `RESULT (fidelity): PASS` |
+| `release_scenarios "scenario:keystore-atomic-write,scenario:negative/keystore-atomic-write-wrong"` | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0` |
+| `tools/verify/check-layout.sh` | Exit `0`; `check-layout: ok` |
+| `git diff --check` | Exit `0`; no output |
+
+### Before and after evidence
+
+- **Before (K1 baseline, `~/acos-evidence/v0100/K1/final-fidelity/fidelity/fidelity.jsonl`):** `85/85` checks passed with `45` K0 and `40` K1 checks and no K2 checks.
+- **Preserved K2 first failure (`~/acos-evidence/v0100/K2/k5b-fidelity-first.log`):** The first launch failed with `launch rc=1` because directory creation rejected the initial `0755` mode before `fchmod`. The implementation now creates and chmods the private directory before verifying exact `0700`.
+- **Preserved K2 second failure (`~/acos-evidence/v0100/K2/k5b-fidelity-first-k2-failure.log`):** The run reported one failed check, `fidelity.k2.permissions.unsafe_load_rejected`. The probe now tests group/world rejection (`0755`) and exact-mode rejection (`0500`) separately.
+- **After (`~/acos-evidence/v0100/K2/k5b-fidelity-final.log`, `fidelity-final.jsonl`):** `100/100` checks pass with `expected 100 named checks present` and `RESULT (fidelity): PASS`. All `85` K0/K1 checks remain passing; all `15` new K2 checks pass. The rollback detail records `failed_write_visible=false` and unchanged bytes; the rename-failure detail records `new_visible=false old_visible=true bytes_unchanged=true temps=0`; the interruption detail records `temps_before=2 old_visible=true ghost_visible=false bytes_unchanged=true temps_after=0`; symlink refusal records `ELOOP` and `outside_intact=true`; exact mode check records owner-only `0700` and `0600` with `temps=0`.
+- **Scenario pair (`~/acos-evidence/v0100/K2/scenarios.log`, `workability.json`):** `scenario:keystore-atomic-write` passed in `177 ms` with `ok=true`; `scenario:negative/keystore-atomic-write-wrong` failed in `10207 ms` with pinned `ASSERTION_FAILED` and `log assertion did not hold`.
+
+### Unresolved failures and limitations
+
+- No unexpected K2 acceptance failures remain. The two initial K2 failures were an implementation permission-ordering bug and a probe coverage gap; both were fixed before the final run.
+- Legacy `entries.properties` files with `.validend` validity ends load without migration. Malformed or unsafe files fail closed instead of being repaired or rewritten.
+- The software store remains readable by the owning app process and does not claim hardware-backed security.
+- Fault seams are test-only public static methods on the provider class; the probe reaches them through the installed provider class and does not link directly to `dev.acos.art` classes.
+
+### Metric impact
+
+- No release metric table or performance baseline changed. Recorded wall times are the guarded incremental release build (`18.46s`) and the two named scenarios (`177 ms` positive, `10207 ms` pinned negative); the fidelity run completed with `100` named checks. Only this worktree's disposable `.cache/target` is removed after evidence collection.
