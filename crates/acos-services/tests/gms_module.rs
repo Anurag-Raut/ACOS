@@ -4936,6 +4936,7 @@ fn resource_objects_process_died(session: &mut SessionModules, pid: i32) {
 
 #[test]
 fn microg_profile_is_explicit_and_never_the_default() {
+    assert_eq!(Profile::parse("microg"), Some(Profile::Microg));
     assert_eq!(Profile::Microg.as_str(), "microg");
     assert_eq!(
         Profile::ALL,
@@ -5284,6 +5285,7 @@ fn microg_attach_fails_closed_and_exposes_only_off_state() {
     assert_eq!(row.get("state"), Some(&json!("off")));
     assert_eq!(row.get("profile"), Some(&json!("off")));
     assert_eq!(row.get("details"), Some(&JsonValue::Null));
+    assert!(row.get("fidelity_label").is_none());
     assert!(!row.to_string().contains("microg"), "{row}");
 
     assert_no_microg_installed(&mut session);
@@ -5341,12 +5343,16 @@ fn ordinary_scripted_fcm_is_unchanged_and_conflicts_with_microg_backend() {
         .control(MODULE_ID, "status", &JsonValue::Null)
         .expect("scripted remains active");
     assert_eq!(status, expected_status(Profile::Scripted, true));
-    assert!(session
+    let row = session
         .registry()
         .verdict_modules()
-        .iter()
+        .into_iter()
         .find(|row| row.get("id") == Some(&json!(MODULE_ID)))
-        .is_some_and(|row| row.get("state") == Some(&json!("attached"))));
+        .expect("scripted gms verdict row");
+    assert_eq!(row.get("state"), Some(&json!("attached")));
+    assert_eq!(row.get("profile"), Some(&json!("scripted")));
+    assert!(row.get("fidelity_label").is_none());
+    assert!(!row.to_string().contains("microg"));
     assert!(
         !cache.microg_dir().exists(),
         "ordinary FCM did not touch the microg cache"

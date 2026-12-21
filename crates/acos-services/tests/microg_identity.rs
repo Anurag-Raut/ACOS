@@ -504,7 +504,11 @@ fn microg_verifies_stock_pair_and_defers_activation_until_both_installed() {
         .control(MODULE_ID, "status", &serde_json::Value::Null)
         .expect("microg status");
     assert_eq!(status.get("profile"), Some(&json!("microg")));
-    assert_eq!(status.get("spoofed_signature"), Some(&json!(false)));
+    assert_eq!(
+        status.get("label"),
+        Some(&json!("gms:microg+spoofed-signature"))
+    );
+    assert_eq!(status.get("spoofed_signature"), Some(&json!(true)));
     for op in ["set_token", "push"] {
         let error = expect_error(session.control(
             MODULE_ID,

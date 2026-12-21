@@ -4230,3 +4230,65 @@ All build, test, generator and layout commands used `source tools/dev/agent-env.
 ### Metrics impact
 
 - No release metric table or baseline changed. No runtime performance claim is made. The microG verification path runs only for an explicit `microg` profile attach and adds no work to default Sessions. The worktree's disposable `.cache/target` was removed after evidence collection; shared caches, sysroots, and other worktrees were not touched.
+
+## MG6 · Limit microG signature replies and status
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mg6` |
+| Base | `78407d77001446bff979805bf14fffed1922b6d6` |
+| Scope | `pms.rs`, `modules/gms.rs`, `module.rs`, `tests/gms_module.rs`, `tests/microg_identity.rs`, new `tests/microg_signature_scope.rs` |
+| New behavior tests | `release_guard cargo test -p acos-services --test microg_signature_scope` → `5 passed; 0 failed; 0 ignored` |
+| Existing module tests | `release_guard cargo test -p acos-services --test gms_module` → `52 passed; 0 failed; 0 ignored` |
+| MG5 rerun against final profile | `release_guard cargo test -p acos-services --test microg_identity` → `9 passed; 0 failed; 0 ignored` |
+| Release build | `release_guard cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` → succeeded (`2m 46s`) |
+| Scripted FCM scenarios | `release_scenarios "scenario:gms-*,scenario:negative/gms-*"` → `ok=True total=8 passed=3 pinned_failed=5 failed=0 false_pass=0`; `.cache/verify/workability-20261221T115032Z.json` |
+| Schema and docs | `release_docs` → MCP `docs` `1`, `documentation_args` `4`, `guide` `14`, `modules_doc` `2` passed; `check-layout: ok` |
+| Layout and diff | `tools/verify/check-layout.sh` → `check-layout: ok`; `git diff --check` clean |
+| Raw evidence | `/home/user/acos-evidence/v0100/MG6/` (untracked outside Git) |
+
+### Changes
+
+- `crates/acos-services/src/pms.rs`: Added `GET_SIGNATURES = 0x40` and one reply-only signature helper for `getPackageInfo` and `getInstalledPackages`. The helper returns the approved fake certificate only when all conditions hold together: a signing flag (`GET_SIGNATURES` or `GET_SIGNING_CERTIFICATES`) is set, the caller UID equals the nonzero primary package UID, the active microG pair has exactly two packages with no pending pair, each expected pair package has the pinned release signer, the installed package UID equals the verified UID, the stored single certificate digest equals the verified signer, the target is one of the pair packages, and the approved fake DER is available. Stored package records, `checkSignatures`, and package tables are never changed; replies clone the package record and patch only the reply copy.
+- `crates/acos-services/src/modules/gms.rs`: Added `is_microg_release_signer` and `approved_microg_fake_signature_der`, and made `fake_signature_metadata` use the approved DER helper. Added the `pms` handle to `GmsModule` for status reads and cleared it on reset/detach. `status_json` for `Profile::Microg` now reports `packages` with each installed package's `package`, `version_code`, and `version_name`, reports flat `services` from the installed PMS service records, keeps the microG metadata and counters, and emits `label`/`fidelity` `gms:microg+spoofed-signature` with `spoofed_signature: true`. Stub, scripted and off status shapes are unchanged. The microG report reason names the scoped signature replies and label.
+- `crates/acos-services/src/module.rs`: `verdict_modules` adds `fidelity_label` when the module report details carry a fidelity label different from the profile string. This emits `gms:microg+spoofed-signature` on the active microG row for every outcome, including failed operations, and adds no label on ordinary Sessions.
+- `crates/acos-services/tests/microg_signature_scope.rs`: New target with `5` tests. Covers explicit `Profile::Microg` selection, no default, both exclusion orders, config rejection without token leak, scoped legacy signatures and `signingInfo` for both flag forms, unrelated UID/zero UID/microG UID callers, unrelated targets, `getInstalledPackages`, real `checkSignatures`, immutable stored signers, tampered stored signer and UID rejection, pending/detach/default-Session namesakes, scripted FCM status and unsigned replies unchanged, installed versions/services in status and registry status, active verdict label, and failed-control rows that keep the label.
+- `crates/acos-services/tests/microg_identity.rs`: Updated the MG5 status assertion for the MG6 active label and `spoofed_signature: true`; all `9` MG5 identity tests pass unchanged otherwise, including bad signer and forged metadata rejection.
+- `crates/acos-services/tests/gms_module.rs`: Added explicit `Profile::parse("microg")` assertion, no-label assertions on off and scripted verdict rows, and scripted verdict row/profile checks. All `52` existing module tests pass unchanged.
+
+### Commands and counts
+
+All build and test commands used `source tools/dev/agent-env.sh`, `CARGO_TARGET_DIR=$PWD/.cache/target`, `TMPDIR=/tmp`, `ACOS_ART_SLOTS=2`, private session and broker sockets, `run-exclusive.sh`, and `guarded.sh --mem 12G --time 1800`. Host RAM and disk stayed below 85%.
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` | Linked shared prerequisites; guard not built by instruction |
+| `ln -sfn /home/user/acos/.cache/webview .cache/webview` | Linked shared webview cache |
+| `release_guard cargo test -p acos-services --test microg_signature_scope` | First compile had test-only import/borrow fixes; first behavioral run `4 passed; 1 failed` because the omitted-profile test assumed scripted; corrected the test; final `5 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-services --test gms_module` | `52 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-services --test microg_identity` | `9 passed; 0 failed; 0 ignored` |
+| `release_guard cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0 (`2m 46s`) |
+| `ACOS_APP_ONLY="gms-probe gms-fcm-probe" release_guard tools/build/build-apps.sh` | Built and verified `gms-probe.apk` (29140 bytes) and `gms-fcm-probe.apk` (16852 bytes) |
+| `release_scenarios "scenario:gms-*,scenario:negative/gms-*"` | `ok=True total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 false_pass=0`; report `.cache/verify/workability-20261221T115032Z.json` |
+| `release_docs` | MCP tests `docs` `1`, `documentation_args` `4`, `guide` `14`; `modules_doc` `2`; `check-layout: ok` |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Clean (no output) |
+
+### Before and after evidence
+
+- Before MG6, the microG signature path returned the fake certificate to every caller for pair packages, `status_json` for `microg` kept stale synthetic fields (`synthetic_package`, `version_code: 230000000`, `version_name: "23.0.0"`, `AcosFcmService`) and `spoofed_signature: false`, and verdict rows had no `fidelity_label`. After MG6, only the primary test UID under signing flags reaches the active pair with the fake signer, while other callers and targets read the real stored signer; status reports installed versions/services and `gms:microg+spoofed-signature`; verdict rows carry the label.
+- Scoped replies: `GET_SIGNATURES`, `GET_SIGNING_CERTIFICATES`, and both flags return the approved fake DER for `com.google.android.gms` and `com.android.vending` with legacy `PackageInfo.signatures` and `signingInfo` agreeing; flag `0` returns the real signer with no `signingInfo`; unrelated UID `20000`, UID `0`, and microG's own UID read the real signer; unrelated package targets and packages outside the pair read the real signer; tampered stored certificate or UID mismatch is returned as stored and prevents the fake reply; `checkSignatures` reports `SIGNATURE_MATCH` for the verified pair and the real comparison for the primary app.
+- Session isolation: pending one-package microG never spoofs; detached microG clears active state and the verdict label; a default Session with the same package names reads real release signers and carries no microG label; scripted FCM keeps its old status shape and unsigned synthetic package.
+- Status and labels: microG status reports installed `version_code` `252432036` and `84022636` records and actual service names, never the synthetic FCM version/service; verdict row and failed `set_token`/`push` rows keep `fidelity_label: gms:microg+spoofed-signature`; off/scripted/ordinary rows have no `fidelity_label`.
+- Scripted FCM scenarios: `3` positives pass and `5` pinned negatives fail with their expected negative causes; `0` false passes.
+
+### Unresolved failures and limitations
+
+- No failed named test, release build, scenario, doc check, layout check, or diff check remains in MG6 scope.
+- A full microG scenario fail/timeout run is not part of this slice; MG7 owns the executable microG scenario. The services row emits the label for every active outcome, and failed microG control operations are tested here. The sibling launch path owns copying rows into failed or timed-out verdicts.
+- `docs/MODULES.md` did not change because the `gms` manifest summary and control schema are unchanged; `release_docs` verified the generated docs stay current.
+- Stock APK tests require the local `.cache/microg` link to `/home/user/acos/.cache/microg`; no stock file was modified or committed.
+
+### Metrics impact
+
+No release metric table or baseline changed. Scoped reply logic runs only on `getPackageInfo`/`getInstalledPackages` when the microG profile is active and no work is added to default Sessions. Status reads only run for `Profile::Microg`. Raw evidence remains under `/home/user/acos-evidence/v0100/MG6/`; the worktree's disposable `.cache/target` is removed after evidence collection, and no shared cache, sysroot, broker, or other builder target is touched.
