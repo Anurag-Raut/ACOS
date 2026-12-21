@@ -1,0 +1,41 @@
+# U3 negative twin: after the portrait request relaunches RelaunchActivity, its
+# display bounds are 1080x2400. Asserting the stale landscape bounds must fail
+# with ASSERTION_FAILED.
+version: 1
+name: requested-orientation-rotate-wrong
+description: >-
+  Portable negative twin for requested-orientation-rotate: after the portrait
+  relaunch the Activity reports portrait bounds, so asserting the stale
+  landscape bounds must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/emu-config-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.emuconfigprobe/.MainActivity
+      extras: {u3: handler}
+      clear_state: true
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "event=config create=1 resume=1 dup=0 cb=1 ori=land"}
+      timeout_ms: 15000
+  - tap: {selector: {id: start_second}}
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "event=resume create=1 resume=1 dup=0 cfg=0 restored=false state=0 ori=land"}
+      timeout_ms: 10000
+  - tap: {selector: {id: request_portrait}}
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "event=resume create=2 resume=2 dup=0 cfg=0 restored=true state=0 ori=port"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: label}
+      text: {contains: "bounds=0,0,2400,1080 win=0,0,2400,1080"}
+      timeout_ms: 2000

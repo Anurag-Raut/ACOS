@@ -1,0 +1,70 @@
+# U3: app-originated display orientation requests during launch and live use.
+#
+# The handler Activity (MainActivity, configChanges includes all four rotation
+# bits) requests landscape in onCreate. The host drains that request during
+# startup, rotates the display, and delivers one onConfigurationChanged. The
+# no-op control requests landscape again while already landscape: no extra
+# config callback, resume, or relaunch may occur. Start Relaunch then opens a
+# second Activity that declares no rotation configChanges: it starts in the
+# current landscape configuration, keeps state=1 across a portrait request,
+# and is relaunched exactly once with saved state restored (create=2, resume=2,
+# dup=0, cfg=0). Every state line reports current bounds and system-bar insets.
+version: 1
+name: requested-orientation-rotate
+description: >-
+  Apply app-requested orientation during launch and live use: one
+  onConfigurationChanged for the handler Activity, a same-rotation no-op, and
+  one relaunch with restored state and current bounds/insets for the
+  non-handler Activity.
+app: fixtures/build/apps/emu-config-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.emuconfigprobe/.MainActivity
+      extras: {u3: handler}
+      clear_state: true
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "event=config create=1 resume=1 dup=0 cb=1 ori=land bounds=0,0,2400,1080 win=0,0,2400,1080 bars=128,63,0,63"}
+      timeout_ms: 15000
+  - tap: {selector: {id: noop}}
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "event=noop-check create=1 resume=1 dup=0 cb=1 ori=land bounds=0,0,2400,1080 win=0,0,2400,1080 bars=128,63,0,63"}
+      timeout_ms: 5000
+  - tap: {selector: {id: start_second}}
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "event=resume create=1 resume=1 dup=0 cfg=0 restored=false state=0 ori=land bounds=0,0,2400,1080 win=0,0,2400,1080 bars=128,63,0,63"}
+      timeout_ms: 10000
+  - tap: {selector: {id: inc}}
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "event=inc create=1 resume=1 dup=0 cfg=0 restored=false state=1 ori=land"}
+      timeout_ms: 5000
+  - tap: {selector: {id: request_portrait}}
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "event=resume create=2 resume=2 dup=0 cfg=0 restored=true state=1 ori=port bounds=0,0,1080,2400 win=0,0,1080,2400 bars=0,128,0,63"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: label}
+      text: {contains: "bounds=0,0,1080,2400 win=0,0,1080,2400 bars=0,128,0,63"}
+  - assert_log:
+      tag: AcosEmuConfig
+      since_previous_step: false
+      patterns:
+        - '^u3 main event=create create=1 resume=0 dup=0 cb=0 ori=port bounds=0,0,1080,2400 win=0,0,1080,2400 bars=0,128,0,63$'
+        - '^u3 main event=config create=1 resume=1 dup=0 cb=1 ori=land bounds=0,0,2400,1080 win=0,0,2400,1080 bars=128,63,0,63$'
+        - '^u3 main event=noop-check create=1 resume=1 dup=0 cb=1 ori=land bounds=0,0,2400,1080 win=0,0,2400,1080 bars=128,63,0,63$'
+        - '^u3 rel event=create create=1 resume=0 dup=0 cfg=0 restored=false state=0 ori=land bounds=0,0,2400,1080 win=0,0,2400,1080 bars=128,63,0,63$'
+        - '^u3 rel event=create create=2 resume=1 dup=0 cfg=0 restored=true state=1 ori=port bounds=0,0,1080,2400 win=0,0,1080,2400 bars=0,128,0,63$'
+        - '^u3 rel event=resume create=2 resume=2 dup=0 cfg=0 restored=true state=1 ori=port bounds=0,0,1080,2400 win=0,0,1080,2400 bars=0,128,0,63$'
+  - assert_no_crash:
+      allow_anr: false

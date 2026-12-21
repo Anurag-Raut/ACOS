@@ -185,6 +185,12 @@ fn identity_sample(seq: u64, session: &str, tag: u32, generation: u64) -> ProbeS
         animations_on: None,
         window_cmd: None,
         time_cmd: None,
+        rotation: Some(0),
+        rotation_cmd: Some(RotationCmdCounters {
+            done: 1,
+            failed: 0,
+            error: String::new(),
+        }),
     }
 }
 
@@ -307,17 +313,24 @@ fn stale_rotate_acknowledgement_is_rejected() {
         guard.process_instances.insert(1, 7);
         guard.by_process.insert(1, stale);
     }
+    let expectation = RotateExpectation {
+        identity: identity.clone(),
+        rotation: 0,
+        after_seq: 10,
+        after_done: 0,
+        after_failed: 0,
+    };
     let result = wait_for_rotate_sample(
         &state,
-        &identity,
-        10,
+        &expectation,
         Instant::now() + Duration::from_millis(60),
         || None,
     );
     assert!(matches!(result, RotateWait::Timeout), "stale sample timed out");
 
     let drain = "ACOSPROBE {\"seq\":11,\"tree\":{\"nodes\":[]},\"session\":\"session-u2\",\
-                 \"process_tag\":1,\"generation\":7}\n";
+                 \"process_tag\":1,\"generation\":7,\"rotation\":0,\
+                 \"rotation_cmd\":{\"done\":1,\"failed\":0,\"error\":\"\"}}\n";
     drain_tee_lines(
         drain.as_bytes(),
         4096,
@@ -329,8 +342,7 @@ fn stale_rotate_acknowledgement_is_rejected() {
     );
     let result = wait_for_rotate_sample(
         &state,
-        &identity,
-        10,
+        &expectation,
         Instant::now() + Duration::from_millis(60),
         || None,
     );
@@ -342,6 +354,118 @@ fn stale_rotate_acknowledgement_is_rejected() {
         }
         other => panic!("expected fresh sample, got {other:?}"),
     }
+}
+
+/// U3: a fresh identity sample only acknowledges the requested rotation when
+/// the guest's rotation matches, its done counter advanced, and no new failure
+/// was recorded. A stale rotation, an un-incremented done counter, or a guest
+/// failure can never satisfy the ack.
+#[test]
+fn rotation_ack_requires_new_rotation_done_counter_and_no_guest_failure() {
+    let identity = RotateIdentity {
+        session: "session-u3".to_string(),
+        tag: 0,
+        generation: 0,
+    };
+    let expectation = RotateExpectation {
+        identity,
+        rotation: 1,
+        after_seq: 10,
+        after_done: 3,
+        after_failed: 0,
+    };
+    let mut sample = identity_sample(11, "session-u3", 0, 0);
+    // Stale rotation (same seq/done): pending, never applied.
+    sample.rotation = Some(0);
+    sample.rotation_cmd = Some(RotationCmdCounters {
+        done: 4,
+        failed: 0,
+        error: String::new(),
+    });
+    assert_eq!(
+        rotate_ack_result(&sample, &expectation, Some(0)),
+        RotateAck::Pending
+    );
+    // Correct rotation but the command counter did not advance: pending.
+    sample.rotation = Some(1);
+    sample.rotation_cmd = Some(RotationCmdCounters {
+        done: 3,
+        failed: 0,
+        error: String::new(),
+    });
+    assert_eq!(
+        rotate_ack_result(&sample, &expectation, Some(0)),
+        RotateAck::Pending
+    );
+    // A new guest failure is reported with its own detail.
+    sample.rotation = Some(0);
+    sample.rotation_cmd = Some(RotationCmdCounters {
+        done: 4,
+        failed: 1,
+        error: "relaunch failed".to_string(),
+    });
+    assert_eq!(
+        rotate_ack_result(&sample, &expectation, Some(0)),
+        RotateAck::Failed("relaunch failed".to_string())
+    );
+    // Matching rotation, incremented done, no failed increment: applied.
+    sample.rotation = Some(1);
+    sample.rotation_cmd = Some(RotationCmdCounters {
+        done: 4,
+        failed: 0,
+        error: String::new(),
+    });
+    assert_eq!(
+        rotate_ack_result(&sample, &expectation, Some(0)),
+        RotateAck::Applied
+    );
+    // A sample that is not newer than the request cannot ack it at all.
+    sample.seq = 10;
+    assert_eq!(
+        rotate_ack_result(&sample, &expectation, Some(0)),
+        RotateAck::Pending
+    );
+}
+
+/// U3: a same-rotation no-op still completes the guest command and produces a
+/// fresh sample at the requested rotation, so it is a valid acknowledgement.
+#[test]
+fn same_rotation_noop_acknowledges_with_advanced_done_counter() {
+    let identity = RotateIdentity {
+        session: "session-u3".to_string(),
+        tag: 0,
+        generation: 0,
+    };
+    let expectation = RotateExpectation {
+        identity,
+        rotation: 1,
+        after_seq: 5,
+        after_done: 2,
+        after_failed: 0,
+    };
+    let mut sample = identity_sample(6, "session-u3", 0, 0);
+    sample.rotation = Some(1);
+    sample.rotation_cmd = Some(RotationCmdCounters {
+        done: 3,
+        failed: 0,
+        error: String::new(),
+    });
+    assert_eq!(
+        rotate_ack_result(&sample, &expectation, Some(0)),
+        RotateAck::Applied
+    );
+}
+
+/// U3: stale or wrong-size C1 frames are rejected as rotation binding; only a
+/// newer generation whose newest frame matches the rotated display bounds
+/// counts as the bound frame.
+#[test]
+fn stale_or_wrong_size_frame_is_rejected_for_rotation() {
+    assert!(!rotated_frame_bound(4, Some((1080, 2400)), 4, (2400, 1080)));
+    assert!(!rotated_frame_bound(5, Some((1080, 2400)), 4, (2400, 1080)));
+    assert!(!rotated_frame_bound(5, None, 4, (2400, 1080)));
+    assert!(!rotated_frame_bound(4, Some((2400, 1080)), 4, (2400, 1080)));
+    assert!(rotated_frame_bound(5, Some((2400, 1080)), 4, (2400, 1080)));
 }
 
 /// U2: missing and closed writers are refused before the WMS action runs.
@@ -388,10 +512,16 @@ fn rotate_wait_reports_child_death_without_a_fresh_sample() {
         .arg("exit 3")
         .spawn()
         .expect("spawn exiting child");
+    let expectation = RotateExpectation {
+        identity: identity.clone(),
+        rotation: 1,
+        after_seq: 0,
+        after_done: 0,
+        after_failed: 0,
+    };
     let result = wait_for_rotate_sample(
         &state,
-        &identity,
-        0,
+        &expectation,
         Instant::now() + Duration::from_secs(2),
         || child.try_wait().ok().flatten(),
     );

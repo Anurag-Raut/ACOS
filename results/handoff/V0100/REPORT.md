@@ -3049,6 +3049,20 @@ The first three attempts failed in test setup, not in WebView behavior. Their lo
 | Acceptance | Named fetch checks (`8` cases), live pinned fetch, `bash -n`, layout check and `git diff --check` passed |
 | Rust tests | `acos-services --lib`: `485 passed`; `gms_module`: `45 passed`; docs/guide/documentation_args/modules_doc: `1 + 4 + 14 + 2 passed` |
 | Raw evidence | `~/acos-evidence/v0100/MG0/` (logs outside Git); private recovery copy under ignored `.cache/MG0-recovery/` |
+
+## U3 · Apply orientation during launch and live use
+
+| Item | Result |
+|---|---|
+| Slice | U3 (restart r2) |
+| Branch | `v0100/finish-u3-r2` |
+| Base | `fca1cbbcf0d6a174db3154fbc22df2f73e1367f4` |
+| Scope | Host drains app-originated orientation requests at startup and live use, shares WMS rotation and bounded-frame checks with CLI rotate, guest dispatches config once per live Activity, fixture activities handle and relaunch cases, named positive and negative scenarios |
+| Changed files | `crates/acos-art/src/launch.rs`, `crates/acos-art/src/probe_channel_tests.rs`, `crates/acos-art/src/probe_line_tests.rs`, `crates/acos-art/src/backsettle_tests.rs`, `crates/acos-art/src/network_join_tests.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `fixtures/apps/emu-config-probe/AndroidManifest.xml`, `fixtures/apps/emu-config-probe/res/layout/main.xml`, `fixtures/apps/emu-config-probe/res/layout/relaunch.xml`, `fixtures/apps/emu-config-probe/res/values/strings.xml`, `fixtures/apps/emu-config-probe/src/dev/acos/fixtures/emuconfigprobe/MainActivity.java`, `fixtures/apps/emu-config-probe/src/dev/acos/fixtures/emuconfigprobe/RelaunchActivity.java`, `scenarios/requested-orientation-rotate.yaml`, `scenarios/negative/requested-orientation-rotate-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
+| Named pair | `scenario:requested-orientation-rotate` PASS (`2774 ms`); `scenario:negative/requested-orientation-rotate-wrong` FAIL(pinned) with `ASSERTION_FAILED` (`3867 ms`) |
+| Regressions | `scenario:emu-config-probe` PASS (`2240 ms`); `scenario:rot1-rotate` PASS (`2007 ms`) |
+| Host lib tests | `307 passed; 0 failed; 1 ignored` |
+| Raw evidence | `~/acos-evidence/v0100/U3/` (outside Git) |
 | Local report | `results/handoff/V0100/REPORT.md` (this section) |
 
 ### Implementation
@@ -3449,6 +3463,27 @@ All builds and tests used `source tools/dev/agent-env.sh`, private `CARGO_TARGET
 | `release_guard cargo test -p acos-runtime --test services_t38 app_ops_check_operation_is_denied_without_a_grant` | `1 passed; 0 failed; 0 ignored; 12 filtered out` |
 | `release_guard cargo build --release -p acos-cli` | Exit 0; `Finished release profile [optimized] target(s) in 1m 03s` (needed for MCP guide tests) |
 | `release_docs` (`acos-mcp --test docs --test guide --test documentation_args`, `acos-services --test modules_doc`, `check-layout.sh`) | `docs` `1 passed`, `documentation_args` `4 passed`, `guide` `14 passed`, `modules_doc` `2 passed`, `check-layout: ok` |
+
+- Host `launch.rs` drains startup orientation requests independently of CLI input, queues requests across attach, applies the effective request before first stable presentation, and uses one shared rotation path for the CLI op and app requests: refuse a missing/closed guest control channel, send `ROTATE`, rotate WMS/ATMS/shared rotation, require a fresh guest rotation ack and a newer C1 frame at the rotated bounds, and roll back geometry on failure.
+- Guest `LaunchMain.java` reads control lines before the watcher runs, supports queued rotation before Activity records exist, detects same-rotation no-op with no lifecycle callback, dispatches configuration once per live Activity, preserves saved state, bounds repeated create-time requests, and reports `rotation`/`rotation_cmd` counters in probe samples. Rotation dispatch uses a fresh per-Activity override so a stale host relayout override cannot relaunch an Activity into the old orientation. A live rotation also reports each existing window's requested visible types to WMS before forced relayout, so an in-place `onConfigurationChanged` window receives the rotated system bars.
+- `emu-config-probe` adds a handler Activity path (`MainActivity`, `configChanges` includes rotation bits) and a non-handler `RelaunchActivity`. Lifecycle events log after layout with current configuration bounds, window bounds, and system-bar insets. `MainActivity` waits past a stale all-zero first insets callback (bounded retry) so logged state reports current bars.
+- Positive scenario asserts landscape during `onCreate`, one `onConfigurationChanged`, same-rotation no-op with no extra callback, one relaunch of `RelaunchActivity` with `state=1` restored, `create=2 resume=2 dup=0`, current bounds and insets, and no crash. The negative twin asserts stale landscape bounds after portrait relaunch and fails with `ASSERTION_FAILED` on step 6.
+
+### Commands and counts
+
+All builds and tests ran with private `ACOS_SESSION_SOCKET` and `ACOS_WEBVIEW_BROKER_SOCKET`, `CARGO_TARGET_DIR=$PWD/.cache/target`, under `tools/art-runtime/run-exclusive.sh --task v0100-finish-u3-r2` and `tools/guard/guarded.sh --mem 12G --time 1800`.
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` | Exit 0 |
+| `release_guard env -u ACOS_WEBVIEW_BROKER_SOCKET cargo test -p acos-art --lib` | Exit 0; `307 passed; 0 failed; 1 ignored` in `10.99 s` |
+| `release_guard cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0 |
+| `ACOS_APP_ONLY="emu-config-probe" release_guard tools/build/build-apps.sh` | Exit 0; `emu-config-probe.apk` `21017` bytes, SHA-256 `bc97f5525eb48de87e794075480b3283c21e5c29a8787336f82e4c1408dded98` |
+| `release_scenarios "scenario:requested-orientation-rotate,scenario:negative/requested-orientation-rotate-wrong"` | Exit 0; `ok=True total=2 passed=1 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0` |
+| `ACOS_APP_ONLY="counter" release_guard tools/build/build-apps.sh` | Exit 0; built missing regression prerequisite `fixtures/build/apps/counter.apk` |
+| `release_scenarios "scenario:emu-config-probe,scenario:rot1-rotate"` | Exit 0; `ok=True total=2 passed=2 failed=0` |
+| `release_guard cargo test -p acos-mcp --test docs --test guide --test documentation_args` | Exit 0; `1 passed`, `4 passed`, `14 passed` |
+| `release_guard cargo test -p acos-services --test modules_doc` | Exit 0; `2 passed` |
 | `tools/verify/check-layout.sh` | Exit 0; `check-layout: ok` |
 | `git diff --check` | Exit 0 |
 
@@ -3796,3 +3831,21 @@ Manual CLI probe evidence is in `/home/user/acos-evidence/v0100/MEDIA/fossify-la
 ### Metrics impact
 
 No release metric table update and no production performance claim. Raw replay output, logs and workability JSON stay untracked under `/home/user/acos-evidence/v0100/MEDIA/`. The worktree's disposable `.cache/target` was removed after evidence collection; shared caches, sysroots, fixtures and other worktrees were untouched.
+
+- Before the final guest changes, positive `requested-orientation-rotate` failed `assert_log` with the handler Activity reporting `bars=0,0,0,0` at `event=config` while the fixture already reported correct landscape bounds `0,0,2400,1080`; new `RelaunchActivity` window reported correct `bars=128,63,0,63` and portrait `bars=0,128,0,63`. Diagnostic logcat showed the first in-place rotation layout delivered an all-zero `InsetsState` and a later traversal delivered `128,63,0,63`.
+- Recovery also fixed relaunch behavior during this dispatch: before the fresh per-Activity override, portrait relaunch produced a spurious `onConfigurationChanged` on `RelaunchActivity`; after the change, relaunch logs only `create`/`resume` with `create=2 resume=2 dup=0 cfg=0 restored=true state=1` and no extra `event=config` or relaunch loop.
+- After the final changes, positive scenario passes all steps, including `assert_text` on portrait `bounds=0,0,1080,2400 win=0,0,1080,2400 bars=0,128,0,63` and `assert_log` patterns for initial portrait, landscape config, noop-check, relaunch landscape, and relaunch portrait `resume`. Negative twin fails with `ASSERTION_FAILED`: expected stale `bounds=0,0,2400,1080 win=0,0,2400,1080`, got portrait `bounds=0,0,1080,2400 win=0,0,1080,2400 bars=0,128,0,63`.
+- Unit tests cover fresh rotation ack with done counter and failure rejection, same-rotation no-op ack, stale/wrong-size C1 frame rejection, and missing/closed rotate writer refusal before WMS changes.
+
+### Unresolved failures and limitations
+
+- No unresolved failures in the scoped named scenarios, regressions, host lib tests, docs checks, layout check, or `git diff --check`.
+- `release_guard cargo test -p acos-art --lib` ran with `env -u ACOS_WEBVIEW_BROKER_SOCKET`: with the exported private WebView broker socket, one unrelated environment-only lib test fails; the U3 tests and the suite pass without that inherited variable.
+- Host WMS rotation does not refresh existing window `InsetsState`; the guest harness compensates by calling the existing `updateRequestedVisibleTypes` path after rotation. This change stays inside the dispatched `acos-art` scope; a future WMS rotate change should refresh all window inset states directly.
+- The named scenario pair and regression runs report `partial=True` because `--only` selected a subset. `rot1-rotate` initially failed with `APK_IO` because the regression APK `counter.apk` was absent after the emu-config-probe-only build; the counter fixture build and rerun passed.
+- Raw evidence is in `~/acos-evidence/v0100/U3/` and is not committed. Only this worktree's disposable `.cache/target` is removed after evidence collection.
+
+### Metric impact
+
+- No runtime performance metric claimed. Changes add host orientation request draining, one shared rotation apply path, guest rotation/config counters, and fixture logging.
+- Named positive scenario wall `2774 ms`; negative scenario wall `3867 ms`; regressions `emu-config-probe` `2240 ms` and `rot1-rotate` `2007 ms`; host lib tests `307 passed` in `10.99 s`.
