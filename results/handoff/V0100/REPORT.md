@@ -4745,3 +4745,53 @@ Dispatch: `v0.10.0` finish slice MG7N (verify negative twins, isolation, and FCM
 ### Metrics impact
 
 No release metric table or baseline changed. This proof-only slice adds no product code, service module, host daemon, or startup work. No performance claim is made. Raw evidence is under `/home/user/acos-evidence/v0100/MG7N/raw/`; archived probe files, split YAMLs, and pair driver are under `/home/user/acos-evidence/v0100/MG7N/probe/`. The disposable `.cache/target` is removed after evidence collection. Local report path: `results/handoff/V0100/REPORT.md`.
+
+## MR-fix-rust
+
+Finish slice `MR-fix-rust`: resolve Astra 6.3 medium `MR-code` findings #1, #2 and #8 in `acos-services`.
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mr-fix-rust` |
+| Base | `8919b0744f6f92bf386f62db51132c75ba46d99b` |
+| Head | This commit (report committed with the scoped work) |
+| Scope | Findings #1, #2 and #8 only in `crates/acos-services`; no edits to `tools/bench/*`, keystore or `keystore-probe` |
+| Targeted integration tests | `105 passed; 0 failed` (`appops_checks` `9`, `appops_direct_notes` `10`, `appops_proxy_notes` `12`, `gms_module` `52`, `microg_identity` `17`, `microg_signature_scope` `5`) |
+| Library tests | `485 passed; 0 failed` |
+| Docs and layout | `docs` `1`, `documentation_args` `4`, `guide` `14`, `modules_doc` `2` passed; `check-layout: ok` |
+| Diff check | `git diff --check` clean |
+| Raw evidence | `/home/user/acos-evidence/v0100/MR-fix-rust/` |
+| Local report | `results/handoff/V0100/REPORT.md` |
+
+### Changes
+
+- Finding #1: `RegistryState::check_microg_network_exclusion` in `crates/acos-services/src/module.rs` rejects `gms:microg` while non-`off` `network` is attached, and rejects non-`off` `network` while `gms:Microg` is attached. Both `attach` and `attach_live` call it before `explicit.insert`, APK inspection or state mutation.
+- Finding #2: `InstalledPackage.file_sha256: [u8; 32]` records the SHA-256 of exact `apk.raw_bytes()` in `crates/acos-services/src/pms.rs`. `verify_installed_microg_record` requires the installed UID, file digest and single stored signature certificate digest to match the verified identity before `prepare_microg`/`try_activate_microg` changes grants or activation. Reply signature checks also reject a stale installed record digest.
+- Finding #8: `verify_incoming_proxy_pid` in `crates/acos-services/src/declared.rs` applies the AOSP outer caller PID rule before state mutation in `noteProxyOperation`, `startProxyOperation` and `finishProxyOperation`. It accepts `Process.INVALID_PID` (`-1`) and one-way calls (`calling_pid == 0`), rejects every other mismatch with `SecurityException`, and does not exempt system UID.
+- Tests added in `crates/acos-services/tests/microg_identity.rs` and `crates/acos-services/tests/appops_proxy_notes.rs`.
+
+### Before and after proof
+
+- Before-fix probe temporarily disabled the three guards while keeping the new tests; the worktree source was restored and checked by SHA-256 before the final rerun.
+- Finding #1 live attach with networked Session (`microg_live_attach_rejects_attached_network_before_inspecting_apks_or_grants`): before, live attach reached APK inspection and failed with `service module gms: missing staged microG APK ...` instead of the offline-Session error. After, it fails before inspection; state, UID grants and verified records stay unchanged and no location or `UPDATE_APP_OPS_STATS` grant appears.
+- Finding #1 reverse direction (`microg_attached_rejects_network_until_gms_is_detached`): before, `network` attach succeeded (`expected failure: ()`). After, both launch `attach` and live `attach_live` reject `network` while `gms:Microg` stays active and all grants remain unchanged.
+- Finding #2 (`microg_live_attach_rejects_replaced_untrusted_namesake_installed_record`): before, live attach succeeded (`expected failure: ()`) after replacing an untrusted namesake's backing file with the stock APK. After, the installed digest/certificate mismatch fails closed with no activation and no location or broker `UPDATE_APP_OPS_STATS` grants; `microg_live_attach_rejects_installed_record_with_forged_identity_fields` also covers a forged stored certificate and forged digest.
+- Finding #8 (`proxy_operations_reject_mismatched_outer_caller_pid_before_state_change`): before, `noteProxyOperation` with a mismatched positive outer PID returned `Ok(...)` at the assertion. After, all three proxy methods return `EX_SECURITY` with notes and active starts unchanged. `proxy_operations_accept_invalid_pid_and_one_way_and_enforce_system_pid` covers `-1`, one-way `calling_pid == 0`, and system UID PID enforcement.
+
+### Commands and counts
+
+- `release_guard cargo test -p acos-services --test microg_identity --test microg_signature_scope --test gms_module --test appops_checks --test appops_direct_notes --test appops_proxy_notes` exited `0`: `appops_checks` `9`, `appops_direct_notes` `10`, `appops_proxy_notes` `12`, `gms_module` `52`, `microg_identity` `17`, `microg_signature_scope` `5`; `105 passed; 0 failed`.
+- `release_guard cargo test -p acos-services --lib` exited `0`: `485 passed; 0 failed`.
+- `release_docs` (guarded `cargo test -p acos-mcp --test docs --test guide --test documentation_args`, guarded `cargo test -p acos-services --test modules_doc`, then `tools/verify/check-layout.sh`) exited `0`: `docs` `1`, `documentation_args` `4`, `guide` `14`, `modules_doc` `2` passed; `check-layout: ok`.
+- `tools/build/build-apps.sh` built `counter`, `hello-views`, `gms-probe`, `gms-fcm-probe`, then `launcher` and `service-provider` for the library fixture tests. `cargo build -p acos-cli` built the debug test CLI required by `guide`.
+- After restoring the guards, the four finding-specific tests were rerun by exact name; all reported `1 passed; 0 failed`.
+
+### Unresolved failures and limitations
+
+- No final test, docs, layout or diff check failed.
+- The first library run failed two unrelated fixture tests (`launcher.apk` and `service-provider.apk` missing); building those fixtures resolved them. The first docs run failed `guide` because the `acos` test binary was missing; building `acos-cli` resolved it.
+- This slice adds unit/integration coverage only. No runtime scenario sweep, release metric run or internet egress proof was performed; finding #1's original evidence gap remains a runtime proof task outside this Rust fix slice.
+
+### Metrics impact
+
+No release metric table or baseline changed and no performance claim is made. Raw evidence logs are archived at `/home/user/acos-evidence/v0100/MR-fix-rust/`. The disposable `.cache/target` is removed after evidence collection; no shared cache, sysroot or other builder target is touched.

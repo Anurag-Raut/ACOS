@@ -1325,6 +1325,9 @@ pub struct InstalledPackage {
     pub installer_package: Option<String>,
     /// `sourceDir` the state was built from.
     pub apk_path: PathBuf,
+    /// SHA-256 of the exact APK bytes used to build this record (`[0; 32]`
+    /// for a synthetic record that has no backing APK).
+    pub file_sha256: [u8; 32],
     /// The reduced manifest (`ams::PackageRecord`): the intent filters the
     /// package declared. `queryIntentActivities`/`resolveIntent` match against
     /// this table, the same one ATMS resolves `startActivity` with.
@@ -1336,6 +1339,7 @@ impl InstalledPackage {
     /// package's own uid (`PackageManagerService` allocates one per package).
     pub fn from_opened(path: impl AsRef<Path>, apk: &acos_apk::Apk, uid: i32) -> Result<Self> {
         let path = path.as_ref();
+        let file_sha256: [u8; 32] = Sha256::digest(apk.raw_bytes()).into();
         let manifest = apk
             .manifest()
             .map_err(|e| ServiceError::Internal(format!("manifest: {e}")))?;
@@ -1464,6 +1468,7 @@ impl InstalledPackage {
             declared_permissions: manifest.permissions.clone(),
             installer_package: None,
             apk_path: path.to_path_buf(),
+            file_sha256,
             manifest: crate::ams::PackageRecord::from_manifest(&manifest, uid),
         })
     }
@@ -1532,6 +1537,7 @@ impl InstalledPackage {
             declared_permissions: manifest.permissions.clone(),
             installer_package: None,
             apk_path: PathBuf::new(),
+            file_sha256: [0; 32],
             manifest: crate::ams::PackageRecord::from_manifest(manifest, uid),
         })
     }
@@ -1562,6 +1568,51 @@ impl InstalledPackage {
             app.native_library_dir = guest.to_string();
         }
     }
+}
+
+/// Require an already-installed package record to carry the exact verified
+/// microG identity: same exact APK bytes recorded at install, same single
+/// stored signing certificate, and same UID. A reopened file at the old path
+/// must never authorize a different installed record.
+fn verify_installed_microg_record(
+    record: &InstalledPackage,
+    verified: &MicrogVerifiedPackage,
+) -> std::result::Result<(), String> {
+    if record.app.uid != verified.uid {
+        return Err(format!(
+            "microG package {} uid changed before activation (installed {} != verified {})",
+            verified.package, record.app.uid, verified.uid
+        ));
+    }
+    if record.file_sha256 != verified.file_sha256 {
+        return Err(format!(
+            "installed microG APK {} record bytes do not match verified identity (sha256 {} != {})",
+            verified.package,
+            crate::modules::gms::hex_encode(&record.file_sha256),
+            crate::modules::gms::hex_encode(&verified.file_sha256)
+        ));
+    }
+    match record.package.signatures.as_slice() {
+        [certificate] => {
+            let digest: [u8; 32] = Sha256::digest(certificate).into();
+            if digest != verified.signer_sha256 {
+                return Err(format!(
+                    "installed microG APK {} stored certificate does not match verified signer (sha256 {} != {})",
+                    verified.package,
+                    crate::modules::gms::hex_encode(&digest),
+                    crate::modules::gms::hex_encode(&verified.signer_sha256)
+                ));
+            }
+        }
+        signatures => {
+            return Err(format!(
+                "installed microG APK {} must carry one stored certificate, found {}",
+                verified.package,
+                signatures.len()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One microG APK verified against the pinned release identity.
@@ -1684,6 +1735,7 @@ impl PmsState {
                 declared_permissions: Vec::new(),
                 installer_package: None,
                 apk_path: apk,
+                file_sha256: [0; 32],
                 manifest,
             }],
             primary: 0,
@@ -1833,6 +1885,9 @@ impl PmsState {
             if installed.app.uid != verified.uid {
                 return None;
             }
+            if installed.file_sha256 != verified.file_sha256 {
+                return None;
+            }
             let [certificate] = installed.package.signatures.as_slice() else {
                 return None;
             };
@@ -1849,7 +1904,7 @@ impl PmsState {
             .packages
             .iter()
             .find(|package| package.package.package_name == name)?;
-        if installed.app.uid != verified.uid {
+        if installed.app.uid != verified.uid || installed.file_sha256 != verified.file_sha256 {
             return None;
         }
         Some(fake)
@@ -1927,14 +1982,17 @@ impl PmsState {
                     ),
                 ));
             }
-            verified.push(MicrogVerifiedPackage {
+            let verified_package = MicrogVerifiedPackage {
                 package: identity.package.clone(),
                 uid: record.app.uid,
                 file_sha256: opened.file_sha256,
                 signer_sha256: opened.signer_sha256,
                 location_permissions: opened.location_permissions,
                 broker_permissions: opened.broker_permissions,
-            });
+            };
+            verify_installed_microg_record(record, &verified_package)
+                .map_err(|detail| pms_bad_request("installPackage", detail))?;
+            verified.push(verified_package);
         }
         self.microg_active = None;
         self.microg_pending = Some(MicrogPending { identities, verified });
@@ -1990,15 +2048,8 @@ impl PmsState {
             else {
                 return Ok(());
             };
-            if record.app.uid != verified.uid {
-                return Err(pms_bad_request(
-                    "installPackage",
-                    format!(
-                        "microG package {} uid changed before activation",
-                        verified.package
-                    ),
-                ));
-            }
+            verify_installed_microg_record(record, verified)
+                .map_err(|detail| pms_bad_request("installPackage", detail))?;
         }
         let mut prior_location_grants = Vec::new();
         for verified in &pending.verified {

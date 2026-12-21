@@ -1691,6 +1691,37 @@ impl RegistryState {
             .collect()
     }
 
+    /// The microG/network mutual exclusion checked at launch and re-checked
+    /// before every attach (including live hot attachment), so an attached
+    /// network backend can never authorize microG activation and vice versa.
+    fn check_microg_network_exclusion(&self, id: &str, profile: Profile) -> Result<()> {
+        if id == crate::modules::gms::MODULE_ID && profile == Profile::Microg {
+            let network_attached = self.entries.iter().any(|entry| {
+                entry.module.manifest().id == crate::modules::network::MODULE_ID
+                    && entry.profile.is_attached()
+            });
+            if network_attached {
+                return Err(ServiceError::ModuleRejected {
+                    module: crate::modules::gms::MODULE_ID,
+                    detail: "gms:microg requires an offline Session: keep the network module off and remove the network spec".to_string(),
+                });
+            }
+        }
+        if id == crate::modules::network::MODULE_ID && profile.is_attached() {
+            let microg_attached = self.entries.iter().any(|entry| {
+                entry.module.manifest().id == crate::modules::gms::MODULE_ID
+                    && entry.profile == Profile::Microg
+            });
+            if microg_attached {
+                return Err(ServiceError::ModuleRejected {
+                    module: crate::modules::gms::MODULE_ID,
+                    detail: "network is mutually exclusive with an attached gms:microg backend: gms:microg requires an offline Session; detach gms first and use a separate Session for network".to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Attach `id` with `profile`.
     ///
     /// * `off` detaches (a requested `off` is remembered so the reply can say it
@@ -1717,6 +1748,7 @@ impl RegistryState {
                 ),
             })?;
         let id_static = self.entries[index].module.manifest().id;
+        self.check_microg_network_exclusion(id, profile)?;
         if id == crate::modules::gms::MODULE_ID && profile.is_attached() {
             let current = self.entries[index].profile;
             if current.is_attached()
@@ -1971,6 +2003,7 @@ impl RegistryState {
                     self.ids().join(", ")
                 ),
             })?;
+        self.check_microg_network_exclusion(id, profile)?;
         if manifest.attach != AttachMode::Hot {
             return Err(ServiceError::ModuleRejected {
                 module: manifest.id,

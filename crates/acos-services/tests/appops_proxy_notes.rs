@@ -35,7 +35,11 @@ struct IdentityGuard;
 
 impl IdentityGuard {
     fn as_uid(uid: u32) -> Self {
-        acos_parcel::push_calling_identity(uid, CALLER_PID);
+        Self::as_identity(uid, CALLER_PID)
+    }
+
+    fn as_identity(uid: u32, pid: i32) -> Self {
+        acos_parcel::push_calling_identity(uid, pid);
         Self
     }
 }
@@ -51,8 +55,9 @@ fn method(name: &str) -> &'static MethodInfo {
         .unwrap_or_else(|| panic!("{IFACE}::{name} is in the image table"))
 }
 
-fn hop(
+fn hop_with_pid(
     class: &str,
+    pid: i32,
     uid: i32,
     package: Option<&str>,
     tag: Option<&str>,
@@ -62,7 +67,7 @@ fn hop(
         class,
         vec![
             Value::Int(0),
-            Value::Int(CALLER_PID),
+            Value::Int(pid),
             Value::Int(uid),
             Value::Str(package.map(str::to_string)),
             Value::Str(tag.map(str::to_string)),
@@ -73,7 +78,18 @@ fn hop(
     )
 }
 
-fn attribution_source(
+fn hop(
+    class: &str,
+    uid: i32,
+    package: Option<&str>,
+    tag: Option<&str>,
+    next: Value,
+) -> Parcelable {
+    hop_with_pid(class, CALLER_PID, uid, package, tag, next)
+}
+
+fn attribution_source_with_pid(
+    pid: i32,
     uid: i32,
     package: Option<&str>,
     tag: Option<&str>,
@@ -89,13 +105,23 @@ fn attribution_source(
             Value::List(None),
         ))])),
     };
-    Value::TypedObject(hop(
+    Value::TypedObject(hop_with_pid(
         "android.content.AttributionSource",
+        pid,
         uid,
         package,
         tag,
         next_value,
     ))
+}
+
+fn attribution_source(
+    uid: i32,
+    package: Option<&str>,
+    tag: Option<&str>,
+    next: Option<(i32, Option<&str>, Option<&str>)>,
+) -> Value {
+    attribution_source_with_pid(CALLER_PID, uid, package, tag, next)
 }
 
 fn valid_source() -> Value {
@@ -858,4 +884,146 @@ fn runtime_access_message_config_disables_collection_and_round_trips() {
             Value::Long(i64::MAX),
         ]
     );
+}
+
+fn source_with_matching_proxied(pid: i32, uid: i32, package: Option<&str>, tag: Option<&str>) -> Value {
+    attribution_source_with_pid(
+        pid,
+        uid,
+        package,
+        tag,
+        Some((PROXIED_UID, Some(PROXIED_PKG), Some("proxied-tag"))),
+    )
+}
+
+#[test]
+fn proxy_operations_reject_mismatched_outer_caller_pid_before_state_change() {
+    let (state, mut svc, _store) = service(&[WAKE_LOCK], &[WAKE_LOCK]);
+    let _caller = IdentityGuard::as_uid(PROXY_UID as u32);
+    direct_call(
+        &mut svc,
+        "startProxyOperation",
+        &start_proxy_args(0xc0, WAKE_LOCK_OP, valid_source(), false, 0, 0, -1),
+    )
+    .expect("valid start seeds state");
+    let notes_before = state.lock().unwrap().notes.clone();
+    let starts_before = state.lock().unwrap().active_starts.clone();
+    assert_eq!(starts_before.len(), 2);
+
+    let wrong_pid = source_with_matching_proxied(
+        CALLER_PID + 1,
+        PROXY_UID,
+        Some(PROXY_PKG),
+        Some("proxy-tag"),
+    );
+    for (name, args) in [
+        (
+            "noteProxyOperation",
+            note_proxy_args(WAKE_LOCK_OP, wrong_pid.clone(), false),
+        ),
+        (
+            "startProxyOperation",
+            start_proxy_args(0xc1, WAKE_LOCK_OP, wrong_pid.clone(), false, 0, 0, -1),
+        ),
+        (
+            "finishProxyOperation",
+            finish_proxy_args(0xc0, WAKE_LOCK_OP, wrong_pid, false),
+        ),
+    ] {
+        expect_android_error(direct_call(&mut svc, name, &args), EX_SECURITY, name);
+    }
+    let state = state.lock().unwrap();
+    assert_eq!(state.notes, notes_before);
+    assert_eq!(state.active_starts, starts_before);
+}
+
+#[test]
+fn proxy_operations_accept_invalid_pid_and_one_way_and_enforce_system_pid() {
+    let (state, mut svc, _store) = service(&[WAKE_LOCK], &[WAKE_LOCK]);
+    {
+        let _caller = IdentityGuard::as_uid(PROXY_UID as u32);
+        let invalid_pid = source_with_matching_proxied(
+            -1,
+            PROXY_UID,
+            Some(PROXY_PKG),
+            Some("proxy-tag"),
+        );
+        let noted = direct_call(
+            &mut svc,
+            "noteProxyOperation",
+            &note_proxy_args(WAKE_LOCK_OP, invalid_pid.clone(), false),
+        )
+        .expect("invalid source pid is accepted");
+        assert_eq!(parse_noted_op(&noted[0]).1, MODE_ALLOWED);
+        direct_call(
+            &mut svc,
+            "startProxyOperation",
+            &start_proxy_args(0xd0, WAKE_LOCK_OP, invalid_pid.clone(), false, 0, 0, -1),
+        )
+        .expect("start with invalid source pid is accepted");
+        assert_eq!(state.lock().unwrap().active_starts.len(), 2);
+        direct_call(
+            &mut svc,
+            "finishProxyOperation",
+            &finish_proxy_args(0xd0, WAKE_LOCK_OP, invalid_pid, false),
+        )
+        .expect("finish with invalid source pid is accepted");
+        assert!(state.lock().unwrap().active_starts.is_empty());
+    }
+    {
+        let _caller = IdentityGuard::as_identity(PROXY_UID as u32, 0);
+        let oneway = source_with_matching_proxied(
+            CALLER_PID + 7,
+            PROXY_UID,
+            Some(PROXY_PKG),
+            Some("proxy-tag"),
+        );
+        direct_call(
+            &mut svc,
+            "noteProxyOperation",
+            &note_proxy_args(WAKE_LOCK_OP, oneway.clone(), false),
+        )
+        .expect("one-way call accepts the source pid");
+        direct_call(
+            &mut svc,
+            "startProxyOperation",
+            &start_proxy_args(0xd1, WAKE_LOCK_OP, oneway.clone(), false, 0, 0, -1),
+        )
+        .expect("one-way start accepts the source pid");
+        assert_eq!(state.lock().unwrap().active_starts.len(), 2);
+        direct_call(
+            &mut svc,
+            "finishProxyOperation",
+            &finish_proxy_args(0xd1, WAKE_LOCK_OP, oneway, false),
+        )
+        .expect("one-way finish accepts the source pid");
+        assert!(state.lock().unwrap().active_starts.is_empty());
+    }
+    {
+        let _caller = IdentityGuard::as_uid(1000);
+        let wrong_system_pid = source_with_matching_proxied(
+            CALLER_PID + 1,
+            1000,
+            Some("android"),
+            None,
+        );
+        expect_android_error(
+            direct_call(
+                &mut svc,
+                "noteProxyOperation",
+                &note_proxy_args(WAKE_LOCK_OP, wrong_system_pid.clone(), true),
+            ),
+            EX_SECURITY,
+            "system caller still enforces pid",
+        );
+        let invalid_system_pid =
+            source_with_matching_proxied(-1, 1000, Some("android"), None);
+        let noted = direct_call(
+            &mut svc,
+            "noteProxyOperation",
+            &note_proxy_args(WAKE_LOCK_OP, invalid_system_pid, true),
+        )
+        .expect("system caller with invalid pid is accepted");
+        assert_eq!(parse_noted_op(&noted[0]).1, MODE_ALLOWED);
+    }
 }
