@@ -108,6 +108,13 @@ pub enum FieldOp {
     /// A `writeParcelableList` argument: an int count then each element's
     /// class name + payload (`ClientTransaction.mCallbacks`).
     ParcelableList(&'static str),
+    /// `android.os.WorkSource.mChains`: an `int` pre-allocation count (`-1` for
+    /// null) followed, when non-negative, by a `writeParcelableList` (its own
+    /// `int` count plus class name + payload per element). `WorkSource.writeToParcel`
+    /// writes both ints on the wire (`WorkSource.java:1174-1178`), and
+    /// `WorkSource(Parcel)` reads the pre-allocation count before
+    /// `readParcelableList` reads the list count.
+    OptParcelableList(&'static str),
     /// The *static* `ComponentName.writeToParcel(ComponentName, Parcel)`: a null
     /// component is one null `String16` (no presence word), a non-null one is
     /// the package then the class as two `String16`s. The value is a
@@ -2595,6 +2602,32 @@ pub static SPECS: &[ParcelableSpec] = &[
         // against the image's `UserHandle(Parcel)`.
         verification: Verification::Curated,
     },
+    // `android.os.WorkSource.writeToParcel` (`WorkSource.java:1165-1179`):
+    // `mNum`, `int[] mUids`, `String[] mNames`, then the `mChains` pre-allocation
+    // count (`-1` for null) and, when non-null, `writeParcelableList(mChains)`.
+    // `WorkSource(Parcel)` (`:125-135`) reads the same shape. microG passes a
+    // `WorkSource` extra in the location service start Intent.
+    ParcelableSpec {
+        class: "android.os.WorkSource",
+        fields: &[
+            FieldOp::Int,                                                // mNum
+            FieldOp::IntArray,                                           // mUids
+            FieldOp::StringArray,                                        // mNames
+            FieldOp::OptParcelableList("android.os.WorkSource$WorkChain"), // mChains
+        ],
+        verification: Verification::Full,
+    },
+    // `android.os.WorkSource$WorkChain.writeToParcel` (`WorkSource.java:1097-1102`):
+    // `mSize`, `int[] mUids`, `String[] mTags`.
+    ParcelableSpec {
+        class: "android.os.WorkSource$WorkChain",
+        fields: &[
+            FieldOp::Int,         // mSize
+            FieldOp::IntArray,    // mUids
+            FieldOp::StringArray, // mTags
+        ],
+        verification: Verification::Full,
+    },
     ParcelableSpec {
         class: "android.media.AudioAttributes",
         fields: &[
@@ -3254,6 +3287,39 @@ fn read_field(field: FieldOp, parcel: &mut Parcel) -> Result<Value> {
                 Value::List(Some(out))
             }
         }
+        FieldOp::OptParcelableList(class) => {
+            let prealloc = parcel.read_int32()?;
+            if prealloc < 0 {
+                Value::List(None)
+            } else {
+                let n = parcel.read_int32()?;
+                if n < 0 {
+                    return Err(bad(format!(
+                        "optional parcelable list has a negative list count ({n})"
+                    )));
+                }
+                let n = n as usize;
+                if n > parcel.remaining() {
+                    return Err(ParcelError::BadLength {
+                        len: n,
+                        max: parcel.remaining(),
+                    }
+                    .into());
+                }
+                let mut out = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let name = parcel.read_string16()?;
+                    match name {
+                        None => out.push(Value::Parcelable(Parcelable::Null)),
+                        Some(actual) => {
+                            let _ = class;
+                            out.push(Value::Parcelable(read_payload(&actual, parcel)?));
+                        }
+                    }
+                }
+                Value::List(Some(out))
+            }
+        }
         FieldOp::SizedBlob => {
             let size = parcel.read_int32()?;
             if size < 0 {
@@ -3677,6 +3743,28 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
                 parcel.write_int32(
                     i32::try_from(items.len()).map_err(|_| bad("parcelable list too large"))?,
                 );
+                for item in items {
+                    let p = expect_parcelable(item)?;
+                    match p {
+                        Parcelable::Null => parcel.write_string16_opt(None)?,
+                        Parcelable::Ordered { class, .. } => {
+                            let _ = class;
+                            parcel.write_string16(class)?;
+                            write_payload(parcel, p)?;
+                        }
+                        Parcelable::Fd(_) => return Err(bad("parcelable list element is an fd")),
+                    }
+                }
+            }
+            _ => return Err(bad(format!("expected parcelable list, got {value:?}"))),
+        },
+        FieldOp::OptParcelableList(_class) => match value {
+            Value::List(None) | Value::Skipped => parcel.write_int32(-1),
+            Value::List(Some(items)) => {
+                let n =
+                    i32::try_from(items.len()).map_err(|_| bad("parcelable list too large"))?;
+                parcel.write_int32(n);
+                parcel.write_int32(n);
                 for item in items {
                     let p = expect_parcelable(item)?;
                     match p {
@@ -5920,7 +6008,7 @@ fn field_matches(field: FieldOp, call: &str) -> bool {
         FieldOp::Binder => call == "writeStrongBinder",
         FieldOp::TypedArray(_) => call == "writeTypedArray",
         FieldOp::Nested(_) => call == "writeParcelable",
-        FieldOp::ParcelableList(_) => call == "writeParcelableList",
+        FieldOp::ParcelableList(_) | FieldOp::OptParcelableList(_) => call == "writeParcelableList",
         FieldOp::Dynamic => call == "writeValue",
         FieldOp::PersistableBundle => {
             // `Parcel.writePersistableBundle`, or a direct nested
@@ -6039,6 +6127,15 @@ fn field_consumes(field: FieldOp, calls: &[String]) -> usize {
                 n += c;
             }
             n
+        }
+        FieldOp::OptParcelableList(_) => {
+            if first != "writeInt" {
+                return 0;
+            }
+            match calls.get(1).map(String::as_str) {
+                Some("writeParcelableList") => 2,
+                _ => 1,
+            }
         }
         FieldOp::CountedTyped(_) => {
             if first != "writeInt" {
