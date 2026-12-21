@@ -2617,6 +2617,132 @@ pub fn has_codec(class: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// `android.app.SyncNotedAppOp` (MG3 direct AppOps notes and starts)
+// ---------------------------------------------------------------------------
+
+/// `android.app.SyncNotedAppOp`: the reply of `IAppOpsService.noteOperation` /
+/// `startOperation`. Its `DataClass` payload is one flag byte, mode, op code
+/// and the two optional String16 fields the flag byte gates.
+pub const SYNC_NOTED_APP_OP_CLASS: &str = "android.app.SyncNotedAppOp";
+/// `SyncNotedAppOp.writeToParcel`: `mAttributionTag != null`.
+pub const SYNC_NOTED_APP_OP_TAG_FLAG: u8 = 0x04;
+/// `SyncNotedAppOp.writeToParcel`: `mPackageName != null`.
+pub const SYNC_NOTED_APP_OP_PACKAGE_FLAG: u8 = 0x08;
+const SYNC_NOTED_APP_OP_FLAGS: u8 = SYNC_NOTED_APP_OP_TAG_FLAG | SYNC_NOTED_APP_OP_PACKAGE_FLAG;
+/// `AppOpsManager._NUM_OP` in API 34: `SyncNotedAppOp` validates this range.
+const SYNC_NOTED_APP_OP_CODES: i32 = 148;
+
+/// Build the `android.app.SyncNotedAppOp` parcelable reply for the direct
+/// `IAppOpsService` note/start calls.
+#[must_use]
+pub fn sync_noted_app_op(
+    mode: i32,
+    code: i32,
+    attribution_tag: Option<&str>,
+    package_name: Option<&str>,
+) -> Parcelable {
+    let mut flags = 0u8;
+    if attribution_tag.is_some() {
+        flags |= SYNC_NOTED_APP_OP_TAG_FLAG;
+    }
+    if package_name.is_some() {
+        flags |= SYNC_NOTED_APP_OP_PACKAGE_FLAG;
+    }
+    Parcelable::ordered(
+        SYNC_NOTED_APP_OP_CLASS,
+        vec![
+            Value::Byte(flags as i8),
+            Value::Int(mode),
+            Value::Int(code),
+            Value::Str(attribution_tag.map(str::to_string)),
+            Value::Str(package_name.map(str::to_string)),
+        ],
+    )
+}
+
+fn read_sync_noted_app_op(parcel: &mut Parcel) -> Result<Parcelable> {
+    let flags = parcel.read_byte()? as u8;
+    if flags & !SYNC_NOTED_APP_OP_FLAGS != 0 {
+        return Err(bad(format!(
+            "SyncNotedAppOp has unknown flag bits 0x{flags:02x}"
+        )));
+    }
+    let mode = parcel.read_int32()?;
+    let code = parcel.read_int32()?;
+    if !(0..SYNC_NOTED_APP_OP_CODES).contains(&code) {
+        return Err(bad(format!("SyncNotedAppOp op code {code} is outside 0..147")));
+    }
+    let attribution_tag = if flags & SYNC_NOTED_APP_OP_TAG_FLAG != 0 {
+        Some(
+            parcel
+                .read_string16()?
+                .ok_or_else(|| bad("SyncNotedAppOp tag flag set but string is null"))?,
+        )
+    } else {
+        None
+    };
+    let package_name = if flags & SYNC_NOTED_APP_OP_PACKAGE_FLAG != 0 {
+        Some(
+            parcel
+                .read_string16()?
+                .ok_or_else(|| bad("SyncNotedAppOp package flag set but string is null"))?,
+        )
+    } else {
+        None
+    };
+    Ok(Parcelable::ordered(
+        SYNC_NOTED_APP_OP_CLASS,
+        vec![
+            Value::Byte(flags as i8),
+            Value::Int(mode),
+            Value::Int(code),
+            Value::Str(attribution_tag),
+            Value::Str(package_name),
+        ],
+    ))
+}
+
+fn write_sync_noted_app_op(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad("SyncNotedAppOp payload is not an ordered parcelable"));
+    };
+    if class != SYNC_NOTED_APP_OP_CLASS || values.len() != 5 {
+        return Err(bad(format!(
+            "expected {SYNC_NOTED_APP_OP_CLASS} with 5 fields, got {class} with {}",
+            values.len()
+        )));
+    }
+    let flags = expect_byte(&values[0])? as u8;
+    if flags & !SYNC_NOTED_APP_OP_FLAGS != 0 {
+        return Err(bad(format!(
+            "SyncNotedAppOp has unknown flag bits 0x{flags:02x}"
+        )));
+    }
+    let mode = expect_int(&values[1])?;
+    let code = expect_int(&values[2])?;
+    if !(0..SYNC_NOTED_APP_OP_CODES).contains(&code) {
+        return Err(bad(format!("SyncNotedAppOp op code {code} is outside 0..147")));
+    }
+    let attribution_tag = expect_str(&values[3])?;
+    let package_name = expect_str(&values[4])?;
+    if (flags & SYNC_NOTED_APP_OP_TAG_FLAG != 0) != attribution_tag.is_some()
+        || (flags & SYNC_NOTED_APP_OP_PACKAGE_FLAG != 0) != package_name.is_some()
+    {
+        return Err(bad("SyncNotedAppOp flags do not match string presence"));
+    }
+    parcel.write_byte(flags as i8);
+    parcel.write_int32(mode);
+    parcel.write_int32(code);
+    if let Some(tag) = attribution_tag {
+        parcel.write_string16(tag)?;
+    }
+    if let Some(package) = package_name {
+        parcel.write_string16(package)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // `android.media.AudioAttributes` (MODNOTIF3 transcription, corrected)
 // ---------------------------------------------------------------------------
 
@@ -2759,6 +2885,9 @@ pub fn read_payload(class: &str, parcel: &mut Parcel) -> Result<Parcelable> {
     if class == AUDIO_ATTRIBUTES_CLASS {
         return read_audio_attributes(parcel);
     }
+    if class == SYNC_NOTED_APP_OP_CLASS {
+        return read_sync_noted_app_op(parcel);
+    }
     // PIFILLIN: a `Location` travels in a `PendingIntent` fill-in's extras
     // (`LocationManager.KEY_LOCATION_CHANGED`), so the codec has to read and
     // write it. The layout lives in the `location` module next to the writer the
@@ -2833,6 +2962,9 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     }
     if class == AUDIO_ATTRIBUTES_CLASS {
         return write_audio_attributes(parcel, value);
+    }
+    if class == SYNC_NOTED_APP_OP_CLASS {
+        return write_sync_noted_app_op(parcel, value);
     }
     if class == crate::modules::location::LOCATION_CLASS {
         return crate::modules::location::write_location_value(parcel, value);

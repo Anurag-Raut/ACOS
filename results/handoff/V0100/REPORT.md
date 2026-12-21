@@ -3480,3 +3480,72 @@ After:
 ### Metrics impact
 
 No release metric table update and no production performance claim. AppOps behavior tests finish in `0.00s`; the services lib suite finished in `2.15s`. Raw logs stay untracked under `.cache/MG2.7Czpmg/`. The disposable `.cache/target` was removed after evidence collection; shared caches, sysroots and other worktrees were untouched.
+
+## MG3 · Encode direct notes and starts (`v0100/finish-mg3`)
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mg3` |
+| Base | `2f21d90e780bde35b7d108ddc3067be284780199` |
+| Direct AppOps tests | `10 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --test appops_direct_notes`) |
+| MG2 AppOps tests | `9 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --test appops_checks`) |
+| Services lib tests | `485 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --lib`) |
+| Docs and layout | MCP `docs` `1`, `documentation_args` `4`, `guide` `14` passed; `modules_doc` `2` passed; `check-layout: ok` |
+| Limitations | Proxy note/start/finish, mode mutation, watchers and history stay `UNSUPPORTED_ANDROID_API`; no callback delivery claimed |
+
+### Implementation
+
+- `crates/acos-services/src/parcelable.rs`: Added the `android.app.SyncNotedAppOp` parcelable codec. The ordered payload is `[flags, mode, op, tag, package]`; the flag byte accepts only `0x4` (tag present) and `0x8` (package present). The reader and writer validate unknown flag bits, op code `0..148`, flag/string presence consistency and strict parcel bounds. Malformed values return `ServiceError::BadReply` (or `ServiceError::Parcel` for truncation).
+- `crates/acos-services/src/declared.rs`: Added `AppOpStart` and `AppOpsState::active_starts`. Direct `noteOperation` (`code, uid, package, tag` at `0..3`), `startOperation` (token then `1..4`) and `finishOperation` (token then `1..4`) parse strict AIDL arguments and return `BadRequest` for missing or wrong-type arguments and null tokens. All three reuse the MG2 op-range and live `PermissionStore` caller/package checks; invalid op codes raise `EX_ILLEGAL_ARGUMENT`. `noteOperation` and `startOperation` return one typed `SyncNotedAppOp` presence marker with the resolved mode. Only `MODE_ALLOWED` starts enter `active_starts`. A matching authorized finish removes one exact `(token, code, uid, package, tag)` entry; a wrong owner, forged package, wrong token/code/tag or repeated finish is a no-op. Denied calls do not grant permissions.
+- `crates/acos-services/src/declared.rs`: Proxy note/start/finish and `setMode`/`setUidMode`, watchers and history remain explicitly unsupported; `setMode`/`setUidMode` keep recording requested fields before rejection.
+- `crates/acos-services/tests/appops_direct_notes.rs`: Added `10` tests covering real parcel bytes with absent and present strings, single typed-presence encoding, full AIDL `ServiceHost` round trip, denied mode without grant mutation, malformed direct op codes, malformed direct arguments, owner/token start tracking, wrong-owner and mismatched finish no-ops, denied start not tracked and malformed parcel payloads.
+- `crates/acos-services/tests/appops_checks.rs`: Removed direct `noteOperation`, `startOperation` and `finishOperation` from the explicit unsupported list; proxy calls, mode mutation, watchers and history remain listed.
+- `COMPATIBILITY.md`: Updated the AppOps row for direct notes/starts and the new test/report references.
+
+### Commands and counts
+
+All builds and tests used `source tools/dev/agent-env.sh`, `TMPDIR=/tmp`, private `CARGO_TARGET_DIR="$PWD/.cache/target"`, private session/broker sockets, `finish_capacity`, and `release_guard` (`run-exclusive.sh --task v0100-finish-mg3` + `guarded.sh --mem 12G --time 1800`).
+
+| Command | Result |
+|---|---|
+| `release_guard cargo test -p acos-services --test appops_direct_notes` (baseline before code edits, 6 tests) | `0 passed; 6 failed; 0 ignored` (expected baseline; log `.cache/MG3.Em6T6H/baseline-appops-direct-notes.log`) |
+| `release_guard cargo test -p acos-services --test appops_direct_notes` | `10 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-services --test appops_checks` | `9 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-services --lib` (first run) | `482 passed; 3 failed; 0 ignored`; all 3 failures were missing `fixtures/build` fixture APKs, not AppOps regressions |
+| `release_guard cargo test -p acos-services --lib` (after linking shared `fixtures/build`) | `485 passed; 0 failed; 0 ignored` |
+| `release_guard cargo build --release -p acos-cli` | Exit 0; `Finished release profile [optimized] target(s) in 1m 02s` (needed for MCP guide tests) |
+| `release_docs` | MCP `docs` `1 passed`, `documentation_args` `4 passed`, `guide` `14 passed`; `modules_doc` `2 passed`; `check-layout: ok` |
+| `tools/verify/check-layout.sh` | Exit 0; `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+### Before and after evidence
+
+Before at base `2f21d90e780bde35b7d108ddc3067be284780199`, the baseline `6` appops tests failed for the expected missing behavior:
+
+- `sync_noted_app_op_round_trips_real_parcel_bytes` failed with `UnsupportedParcelable { class: "android.app.SyncNotedAppOp" }`.
+- `typed_sync_noted_app_op_reply_has_one_presence_marker` failed with `UnsupportedParcelable { class: "android.app.SyncNotedAppOp" }`.
+- `direct_note_and_start_round_trip_through_service_host` failed with `UnsupportedAndroidApi ... code: 2, method: "noteOperation"`.
+- `direct_note_and_start_deny_without_a_grant` failed with `UnsupportedAndroidApi ... code: 2, method: "noteOperation"`.
+- `malformed_direct_operation_codes_raise_illegal_argument` failed with `noteOperation(-1) was Err(UnsupportedAndroidApi ...)` instead of `EX_ILLEGAL_ARGUMENT`.
+- `direct_note_and_start_reject_malformed_direct_arguments` failed with `expected BadRequest, got UnsupportedAndroidApi ...`.
+
+After:
+
+- All `10` `appops_direct_notes` tests pass. Real parcel bytes round trip for flags `0x00`, `0x04`, `0x08` and `0x0c`; the typed reply has one presence marker; `noteOperation`/`startOperation` return `SyncNotedAppOp`; denied calls return `MODE_ERRORED` and leave `PermissionStore` denied; malformed payloads and arguments fail with the exact expected error; allowed starts are tracked and cleared only by a matching owner finish.
+- All `9` MG2 `appops_checks` tests still pass, including the updated unsupported-operations list.
+- Services lib suite passes `485/485` once the git-ignored shared fixture APKs are linked at `fixtures/build`.
+- MCP docs, guide, argument schema, `modules_doc` and layout checks all pass.
+
+### Unresolved failures and limitations
+
+- `noteProxyOperation`, `startProxyOperation`, `finishProxyOperation`, `setMode`, `setUidMode`, watchers and history remain `UNSUPPORTED_ANDROID_API`. No `IAppOpsCallback` delivery, asynchronous note collection, attribution-source chains or persistent history is claimed.
+- `active_starts` is in-memory service state for one Session and is not persisted across Session restarts. Finish matching uses exact `(token, code, uid, package, tag)` equality and the same caller/package checks as note/start.
+- A null package can be encoded and echoed in `SyncNotedAppOp`, but it resolves to `MODE_ERRORED` under the package validation check. A missing grant is never mutated by a denied note or start.
+- The only test-environment failure was the first `acos-services --lib` run without shared fixture APKs; after linking `/home/user/acos/fixtures/build` to the git-ignored `fixtures/build`, the suite passed `485/485`.
+- No live ART/Session scenario replay was run for AppOps in this slice; acceptance evidence is the full AIDL wire tests through `ServiceHost`, the direct `with_store` service tests and the services lib suite.
+
+### Metrics impact
+
+No release metric table update and no production performance claim. `appops_direct_notes` finished in `0.00s`, and the services lib suite finished in `2.11s`. Raw logs stay untracked under `.cache/MG3.Em6T6H/`. The disposable `.cache/target` was removed after evidence collection; shared caches, sysroots and other worktrees were untouched.

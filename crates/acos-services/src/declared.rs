@@ -21,7 +21,11 @@
 //! * `IAppOpsService.shouldCollectNotes` → the pinned Android 14 r75 policy
 //!   over API-34 permission metadata. It is independent of grants and never
 //!   implies asynchronous note collection or callback delivery.
-//! * `note*`/`start*`/`finish*`/`set*`/watching/history calls are rejected with
+//! * `IAppOpsService.noteOperation` / `startOperation` use the same checks and
+//!   return `android.app.SyncNotedAppOp` with the resolved mode. A denied call
+//!   does not grant anything; an allowed `startOperation` is tracked by owner
+//!   and binder token until a matching `finishOperation`. Proxy note/start/
+//!   finish, `set*`/watching/history calls stay rejected with
 //!   [`ServiceError::UnsupportedAndroidApi`]; no callback is delivered.
 //! * `IPermissionManager.getPermissionFlags` → 0, `shouldShowRequestPermission-
 //!   Rationale` → false, and the runtime-permission mutators are **recorded**
@@ -79,6 +83,57 @@ fn str_arg(args: &[Value], i: usize) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
+}
+
+fn direct_bad_arg(
+    interface: &str,
+    method: &MethodInfo,
+    index: usize,
+    expected: &str,
+    actual: Option<&Value>,
+) -> ServiceError {
+    let actual = actual.map_or_else(|| "missing".to_string(), |value| format!("{value:?}"));
+    ServiceError::BadRequest {
+        interface: interface.to_string(),
+        method: method.name.clone(),
+        detail: format!("argument {index} expects {expected}, got {actual}"),
+    }
+}
+
+fn direct_int_arg(
+    args: &[Value],
+    index: usize,
+    interface: &str,
+    method: &MethodInfo,
+) -> Result<i32> {
+    match args.get(index) {
+        Some(Value::Int(value)) => Ok(*value),
+        other => Err(direct_bad_arg(interface, method, index, "int", other)),
+    }
+}
+
+fn direct_nullable_str_arg(
+    args: &[Value],
+    index: usize,
+    interface: &str,
+    method: &MethodInfo,
+) -> Result<Option<String>> {
+    match args.get(index) {
+        Some(Value::Str(value)) | Some(Value::Str8(value)) => Ok(value.clone()),
+        other => Err(direct_bad_arg(interface, method, index, "string", other)),
+    }
+}
+
+fn direct_token_arg(
+    args: &[Value],
+    index: usize,
+    interface: &str,
+    method: &MethodInfo,
+) -> Result<BinderId> {
+    match args.get(index) {
+        Some(Value::Binder(Some(token))) if !token.is_null() => Ok(*token),
+        other => Err(direct_bad_arg(interface, method, index, "binder token", other)),
+    }
 }
 
 /// Read an AIDL nullable `CharSequence` argument.
@@ -333,6 +388,21 @@ where
     Ok((level & 0x0f) == 0x01 || (level & 0x40) != 0)
 }
 
+/// One allowed `startOperation` call awaiting a matching `finishOperation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppOpStart {
+    /// Binder token supplied by the caller.
+    pub token: BinderId,
+    /// App-op code.
+    pub code: i32,
+    /// Owner UID.
+    pub uid: i32,
+    /// Owner package.
+    pub package: String,
+    /// Optional attribution tag.
+    pub attribution_tag: Option<String>,
+}
+
 /// `IAppOpsService` state: the recorded app-op calls, per `(uid, op, package)`.
 #[derive(Debug, Default)]
 pub struct AppOpsState {
@@ -340,6 +410,8 @@ pub struct AppOpsState {
     pub checks: Vec<(i32, i32, String)>,
     /// `noteOperation`/`startOperation` calls (recorded, not applied).
     pub notes: Vec<(i32, i32, String)>,
+    /// Allowed starts still open, keyed by owner and binder token on finish.
+    pub active_starts: Vec<AppOpStart>,
     /// Explicit `setMode`/`setUidMode` requests.
     pub mode_changes: Vec<(i32, i32, i32, String)>,
     /// Legacy standalone grant list. The standard registry attaches the live
@@ -567,34 +639,96 @@ impl ServiceObject for AppOpsService {
                 };
                 vec![Value::Bool(collect)]
             }
-            // State-changing calls: Android would record/mutate. ACOS refuses
-            // them explicitly instead of pretending they happened.
+            // Direct note/start answer with SyncNotedAppOp. Proxy calls and
+            // mode mutation remain explicitly unsupported in this slice.
             "noteOperation" => {
-                let code = int_arg(args, 0);
-                let uid = int_arg(args, 1);
-                let package = str_arg(args, 2);
+                let code = direct_int_arg(args, 0, interface, method)?;
+                let uid = direct_int_arg(args, 1, interface, method)?;
+                let package = direct_nullable_str_arg(args, 2, interface, method)?;
+                let attribution_tag = direct_nullable_str_arg(args, 3, interface, method)?;
+                check_operation_range(code)?;
+                let mode = self.check_mode(code, uid, package.as_deref().unwrap_or(""));
                 self.state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .notes
-                    .push((code, uid, package));
-                return Err(unsupported(interface, method));
+                    .push((code, uid, package.clone().unwrap_or_default()));
+                vec![Value::TypedObject(crate::parcelable::sync_noted_app_op(
+                    mode,
+                    code,
+                    attribution_tag.as_deref(),
+                    package.as_deref(),
+                ))]
             }
             "startOperation" => {
-                let code = int_arg(args, 1);
-                let uid = int_arg(args, 2);
-                let package = str_arg(args, 3);
-                self.state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .notes
-                    .push((code, uid, package));
+                let token = direct_token_arg(args, 0, interface, method)?;
+                let code = direct_int_arg(args, 1, interface, method)?;
+                let uid = direct_int_arg(args, 2, interface, method)?;
+                let package = direct_nullable_str_arg(args, 3, interface, method)?;
+                let attribution_tag = direct_nullable_str_arg(args, 4, interface, method)?;
+                check_operation_range(code)?;
+                let mode = self.check_mode(code, uid, package.as_deref().unwrap_or(""));
+                {
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.notes
+                        .push((code, uid, package.clone().unwrap_or_default()));
+                    if mode == MODE_ALLOWED {
+                        st.active_starts.push(AppOpStart {
+                            token,
+                            code,
+                            uid,
+                            package: package.clone().unwrap_or_default(),
+                            attribution_tag: attribution_tag.clone(),
+                        });
+                    }
+                }
+                vec![Value::TypedObject(crate::parcelable::sync_noted_app_op(
+                    mode,
+                    code,
+                    attribution_tag.as_deref(),
+                    package.as_deref(),
+                ))]
+            }
+            "finishOperation" => {
+                let token = direct_token_arg(args, 0, interface, method)?;
+                let code = direct_int_arg(args, 1, interface, method)?;
+                let uid = direct_int_arg(args, 2, interface, method)?;
+                let package = direct_nullable_str_arg(args, 3, interface, method)?;
+                let attribution_tag = direct_nullable_str_arg(args, 4, interface, method)?;
+                check_operation_range(code)?;
+                let package_key = package.clone().unwrap_or_default();
+                let authorized = if let Some(store) = &self.store {
+                    let store = store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    caller_may_act_for(uid, &store)
+                        && package_valid_for_uid(&store, uid, &package_key)
+                } else {
+                    true
+                };
+                if authorized {
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(index) = st.active_starts.iter().rposition(|open| {
+                        open.token == token
+                            && open.code == code
+                            && open.uid == uid
+                            && open.package == package_key
+                            && open.attribution_tag == attribution_tag
+                    }) {
+                        st.active_starts.remove(index);
+                    }
+                }
+                Vec::new()
+            }
+            "noteProxyOperation" | "startProxyOperation" | "finishProxyOperation" => {
                 return Err(unsupported(interface, method));
             }
-            "noteProxyOperation" | "startProxyOperation" => {
-                return Err(unsupported(interface, method));
-            }
-            "finishOperation" | "finishProxyOperation" => return Err(unsupported(interface, method)),
             "setMode" => {
                 let code = int_arg(args, 0);
                 let uid = int_arg(args, 1);
