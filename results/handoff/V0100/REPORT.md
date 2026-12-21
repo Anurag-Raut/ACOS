@@ -6109,3 +6109,84 @@ Following the Astra 6.3 (`medium`) `MR-docs` delta review (`.cache/v0100/reviews
 1. **MA `c=5` shared-root file and vault totals withdrawn:** In the archived `MA` `c=5` batches, all five workers scanned and summed one shared `ACOS_ART_DATA` root. Non-zero `c=5` `files med` and active `vault dirs/files/bytes` totals (`25/25/5525`) are withdrawn in `## MA` and `docs/AGENT_GUIDE.md` rather than inferred by division; unique vault counts (`1` dir / `1` file / `221` bytes per Session) remain established at `c=1` and zero unused vault counts (`0/0/0`) remain verified at both `c=1` and `c=5`.
 2. **MG8 `c=5` timings recomputed across all 150 recorded Sessions / 600 warm operations:** Replaced Session-0-only `c=5` values in `## MG8`, `docs/PLAY_SERVICES_PLAN.md`, and `docs/AGENT_GUIDE.md` with exact pooled medians and p95s across all 5 recorded Sessions (`N=150` Sessions, `N=600` warm ops), explicitly labeled populations at both `c=1` and `c=5`, and scoped regression statements to the evaluated metrics and gate criteria.
 3. **Hygiene scope note:** Zero personal or private cache paths appear in the v0.10.0 release delta (`docs/PLAY_SERVICES_PLAN.md`, `docs/AGENT_GUIDE.md`, `docs/MODULES.md`, `docs/explorer/explorer.html`). The six pre-existing docs flagged by directory-wide grep belong to the separate open-source prep release (`OSS-AUDIT.md` B2, excluded from v0.10.0 by owner decision).
+
+## Q-fix-media · Restore launch PendingIntent storage (`v0100/finish-q-fix-media`)
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Base | `df8ddf127f873a2c8d87bfd8aebabd009ea498e6` (`origin/release/0.10.0`) |
+| Branch | `v0100/finish-q-fix-media` |
+| Root cause | `KR-fix-media` (`8a3cb3206`) made `ISession.setLaunchPendingIntent` (code `7`) refuse every non-null `PendingIntent` with `UNSUPPORTED_ANDROID_API`. Q then failed Fossify Music Player 1.8.6 and Plain 3.3.25 at `PlaybackService.onCreate` / `MediaSession.setSessionActivity`. |
+| Fix | Store the `IIntentSender` strong binder from a non-null launch `PendingIntent` with a host reference (`GuestRefs::hold`), replay it through `getLaunchPendingIntent`, clear/release on null, overwrite, `destroySession` and module detach, and reject malformed presence/binder payloads with `BadRequest`. |
+| Wire contract | AOSP API 34 `ISession.aidl` / `ISessionController.aidl`: nullable `PendingIntent` is one `int` presence marker plus `PendingIntent.writeToParcel` (one `writeStrongBinder`). `getLaunchPendingIntent` is `ISessionController` transaction code `8` in the AIDL/framework (code `37` is `getRatingType`); the fix uses code `8`. |
+| Before | Q: Fossify Music Player 1.8.6 `crash`/`APP_CRASHED` (`UnsupportedOperationException: android.media.session.ISession code 7 ... setLaunchPendingIntent cannot represent a non-null PendingIntent`); Plain 3.3.25 `crash`/`APP_CRASHED` with the same code `7` refusal. |
+| After | Generic `run-app-set.py`: Plain 3.3.25 `works` (tree 13 nodes, 2 taps OK, `launch_wall_ms=4410`, `first_frame_ms=4295`, peak RSS 161 MiB, 4 unsupported APIs, none media.session); Fossify Music Player 1.8.6 `works` (tree 6 nodes, 2 taps OK, `launch_wall_ms=808`, `first_frame_ms=482`, peak RSS 87 MiB, 5 unsupported APIs, none media.session). |
+| Fossify live main UI | Explicit `Allow` for `READ_MEDIA_AUDIO` and `POST_NOTIFICATIONS` reached Fossify main UI (`All tracks`, `0 Tracks`), tapped `Albums` and observed `No items found.` (`albums_placeholder`). `guest_exit=0`, `wall_ms=6661`, 9 unsupported APIs, `FATAL EXCEPTION=0`, `ISession code 7=0`, `setLaunchPendingIntent=0`. |
+| Unit tests | `media_session_module` 17 passed, `media_session_first_use` 13 passed, `acos-services --lib` 488 passed, all 0 failed. |
+| Scenario tests | `total=3 passed=1 pinned_failed=2 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0`. |
+| Doc tests | MCP `docs` 1, `documentation_args` 4, `guide` 14 passed; `acos-services` `modules_doc` 2 passed; `check-layout: ok`; `git diff --check` exit 0. |
+| Changed files | `crates/acos-services/src/modules/media_session.rs`, `crates/acos-services/tests/media_session_module.rs`, `crates/acos-services/tests/media_session_first_use.rs` (`docs/MODULES.md` regeneration produced no diff). |
+| Evidence root | `/home/user/acos-evidence/v0100/Q-fix-media/` (local, untracked) |
+
+### Implementation
+
+- `crates/acos-services/src/modules/media_session.rs`:
+  - `SessionRecord` stores `launch_pending_intent: Option<u64>` (the `IIntentSender` binder id).
+  - `ISession.setLaunchPendingIntent` (code `7`) reads the nullable parcelable frame: marker `0` clears; marker `1` reads a strong binder, rejects null with `BadRequest`, and stores it with `GuestRefs::hold`; any other marker returns `BadRequest`. Overwriting releases the previous binder (re-setting the same binder is a no-op); clearing releases it.
+  - `ISessionController.getLaunchPendingIntent` (code `8`) replays marker `1` plus `write_strong_binder` for a stored sender or marker `0` for null.
+  - `destroySession` and module `detach` clear the stored field; `destroySession` releases the binder reference, and module teardown releases all shared host references through the existing manager `release_all_refs` path.
+  - Module docs updated to describe the stored sender and malformed-payload refusal.
+- `crates/acos-services/tests/media_session_module.rs`: replaced the old refusal test with round-trip, overwrite/clear reference-lifecycle, malformed-payload (`present=1` + null binder, `present=2`) preservation, and destroy-release tests.
+- `crates/acos-services/tests/media_session_first_use.rs`: added destroy and detach launch `PendingIntent` reference-release coverage.
+
+### Commands and counts
+
+```bash
+ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh   # reported missing per-worktree arm64 guard; prerequisites linked
+ln -sfn /home/user/acos/.cache/webview .cache/webview
+source tools/dev/agent-env.sh
+export CARGO_TARGET_DIR="$PWD/.cache/target" TMPDIR=/tmp ACOS_ART_SLOTS=2
+release_guard cargo test -p acos-services --test media_session_module launch_pending_intent_round_trips_overwrites_and_clears
+  # expected failure before fix: ISession code 7 UnsupportedAndroidApi
+release_guard cargo test -p acos-services --test media_session_module --test media_session_first_use
+  # media_session_module 17 passed; media_session_first_use 13 passed
+release_guard cargo test -p acos-services --lib
+  # after building required fixtures: 488 passed; 0 failed
+release_guard cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview
+  # success (1m 04s)
+ACOS_APP_ONLY="permissioncontroller systemui launcher settings webview-provider media-probe" ACOS_GUARDED=1 release_guard tools/build/build-apps.sh
+  # success; permissioncontroller 16865 bytes, media-probe 16787 bytes
+ACOS_APP_ONLY="counter service-provider" ACOS_GUARDED=1 release_guard tools/build/build-apps.sh
+ACOS_APP_ONLY="hello-views" ACOS_GUARDED=1 release_guard tools/build/build-apps.sh
+  # extra fixtures required by acos-services --lib tests
+release_guard cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md
+  # no diff
+release_guard tools/verify/workability.sh --tier 2 --profile release --no-build --only "scenario:media-session-*,scenario:negative/media-session-*"
+  # total=3 passed=1 pinned_failed=2 failed=0 expectation_mismatch=0
+release_guard python3 tools/compat/run-app-set.py --acos "$CARGO_TARGET_DIR/release/acos" \
+  --manifest /home/user/acos-evidence/v0100/sweep/apps.tsv \
+  --apk-dir /home/user/acos/.cache/compat-apks --timeout 180 --keep-scratch \
+  --json-out /home/user/acos-evidence/v0100/Q-fix-media/fossify-plain-sweep.json \
+  --only "Fossify Music,Plain"
+  # Plain 3.3.25 works; Fossify Music Player 1.8.6 works
+release_guard bash /home/user/acos-evidence/v0100/Q-fix-media/live-fossify/run-live.sh <live-root>
+  # Fossify explicit Allow path reaches main UI and tap response
+release_guard cargo test -p acos-mcp --test docs --test guide --test documentation_args
+  # 1 + 14 + 4 passed; 0 failed
+release_guard cargo test -p acos-services --test modules_doc
+  # 2 passed; 0 failed
+tools/verify/check-layout.sh   # check-layout: ok
+git diff --check             # exit 0
+```
+
+Raw logs and outputs: `/home/user/acos-evidence/v0100/Q-fix-media/logs/`, replay copies in `replay-plain/` and `replay-fossify/`, Fossify live run in `live-fossify/`, sweep JSON in `fossify-plain-sweep.json`, scenario report in `workability-media-session.json`.
+
+### Limitations and metrics impact
+
+- No classifier threshold, service default, or unrelated behavior changed.
+- `getLaunchPendingIntent` stays transaction code `8` as defined by the API-34 AIDL and framework; the dispatch text named code `37`, which is `getRatingType` in the same AIDL.
+- The generic runner's Fossify result stops on the permission dialog with 6 tree nodes; the explicit live run is the proof that Fossify reaches its own main UI after `Allow`.
+- The release build binaries differ from the Q binary by this scoped change; no release metrics table or baseline was changed.
+- Unresolved failures in this slice: none.

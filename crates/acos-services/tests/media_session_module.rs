@@ -918,40 +918,136 @@ fn create_session_rejects_null_empty_foreign_and_shared_uid_claims() {
 }
 
 #[test]
-fn launch_pending_intent_null_is_accepted_and_non_null_is_unsupported() {
+fn launch_pending_intent_round_trips_overwrites_and_clears() {
     let (mut host, mut registry) = start();
     let created = create_session(&mut host, guest(41), "acos-music");
     let controller = controller_of(&mut host, created.session);
+    let first = guest(58);
+    let second = guest(59);
 
-    // A null PendingIntent clears the unset value and is accepted.
+    // Initially unset: a null PendingIntent is one presence word.
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 0, "initial launch intent is null");
+    assert_eq!(reply.data_position(), reply.data_size());
+
+    // A published PendingIntent round-trips its IIntentSender binder.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(first);
+    transact(&mut host, created.session, 7, data);
+    assert_eq!(host.held_refs(first), 1);
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 1, "present marker");
+    assert_eq!(reply.read_strong_binder().unwrap(), Some(first));
+    assert_eq!(reply.data_position(), reply.data_size());
+
+    // Re-setting the same sender does not drop and re-take the reference.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(first);
+    transact(&mut host, created.session, 7, data);
+    assert_eq!(host.held_refs(first), 1);
+    assert!(host.take_released_binders().is_empty());
+
+    // Overwriting with a second sender releases the first reference.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(second);
+    transact(&mut host, created.session, 7, data);
+    assert_eq!(host.held_refs(first), 0);
+    assert_eq!(host.held_refs(second), 1);
+    assert_eq!(host.take_released_binders(), vec![first]);
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 1);
+    assert_eq!(reply.read_strong_binder().unwrap(), Some(second));
+
+    // Null clears the stored sender and releases its reference.
     let mut data = token(SESSION);
     data.write_int32(0);
     transact(&mut host, created.session, 7, data);
-    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
-    assert_eq!(reply.read_int32().unwrap(), 0, "getLaunchPendingIntent is null");
-
-    // A published non-null PendingIntent cannot be represented: structured refusal.
-    let mut data = token(SESSION);
-    data.write_int32(1);
-    data.write_strong_binder(guest(58));
-    let error = transact_err(&mut host, created.session, 7, data);
-    assert!(
-        matches!(error, ServiceError::UnsupportedAndroidApi { interface: ref iface, code: 7, .. } if iface == SESSION),
-        "{error:?}"
-    );
-
-    // getter still answers null; the unsupported setter was not recorded as ignored.
+    assert_eq!(host.held_refs(second), 0);
+    assert_eq!(host.take_released_binders(), vec![second]);
     let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
     assert_eq!(reply.read_int32().unwrap(), 0);
+    assert_eq!(reply.data_position(), reply.data_size());
     let state = registry
         .control(&mut host, MODULE, "sessions", &json!({}))
         .unwrap();
     assert!(
-        !state["sessions"][0]["ignored"]
+        state["sessions"][0]["ignored"]
             .as_array()
             .unwrap()
-            .iter()
-            .any(|entry| entry == "setLaunchPendingIntent"),
-        "silent unsupported write must not be recorded as ignored: {state}"
+            .is_empty(),
+        "setLaunchPendingIntent is a recorded write, not ignored: {state}"
     );
+}
+
+#[test]
+fn launch_pending_intent_rejects_malformed_payloads_without_mutating_state() {
+    let (mut host, _registry) = start();
+    let created = create_session(&mut host, guest(41), "acos-music");
+    let controller = controller_of(&mut host, created.session);
+    let stored = guest(58);
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(stored);
+    transact(&mut host, created.session, 7, data);
+
+    // present == 1 with a null IIntentSender binder is malformed.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder_opt(None);
+    let error = transact_err(&mut host, created.session, 7, data);
+    assert!(
+        matches!(
+            error,
+            ServiceError::BadRequest { interface: ref iface, ref method, .. }
+                if iface == SESSION && method == "setLaunchPendingIntent"
+        ),
+        "{error:?}"
+    );
+
+    // Any presence marker other than 0 or 1 is malformed.
+    let mut data = token(SESSION);
+    data.write_int32(2);
+    let error = transact_err(&mut host, created.session, 7, data);
+    assert!(
+        matches!(
+            error,
+            ServiceError::BadRequest { interface: ref iface, ref method, .. }
+                if iface == SESSION && method == "setLaunchPendingIntent"
+        ),
+        "{error:?}"
+    );
+
+    // Neither refusal replaced or cleared the stored sender.
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 1);
+    assert_eq!(reply.read_strong_binder().unwrap(), Some(stored));
+}
+
+#[test]
+fn destroy_session_releases_and_clears_launch_pending_intent() {
+    let (mut host, _registry) = start();
+    let callback = guest(41);
+    let created = create_session(&mut host, callback, "acos-music");
+    let controller = controller_of(&mut host, created.session);
+    let pending = guest(58);
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(pending);
+    transact(&mut host, created.session, 7, data);
+    assert_eq!(host.held_refs(pending), 1);
+
+    transact(&mut host, created.session, 8, token(SESSION));
+    assert_eq!(host.held_refs(callback), 0);
+    assert_eq!(host.held_refs(pending), 0);
+    let released = host.take_released_binders();
+    assert!(
+        released.contains(&callback) && released.contains(&pending),
+        "{released:?}"
+    );
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 0, "destroyed session has no launch intent");
+    assert_eq!(reply.data_position(), reply.data_size());
 }

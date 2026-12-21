@@ -447,6 +447,35 @@ fn destroy_and_detach_release_their_held_callback_references() {
 }
 
 #[test]
+fn destroy_and_detach_release_their_held_launch_pending_intent_references() {
+    let mut first = start_default();
+    let manager = manager_of(&mut first);
+    let created = create_session_on(first.host_mut(), manager, guest(73), "destroy-launch");
+    let pending = guest(93);
+    let mut data = token(SESSION_DESCRIPTOR);
+    data.write_int32(1);
+    data.write_strong_binder(pending);
+    transact(first.host_mut(), created, 7, data);
+    assert_eq!(first.host().held_refs(pending), 1);
+    transact(first.host_mut(), created, 8, token(SESSION_DESCRIPTOR));
+    assert_eq!(first.host().held_refs(pending), 0);
+    assert!(first.host_mut().take_released_binders().contains(&pending));
+
+    let mut second = start_default();
+    let manager2 = manager_of(&mut second);
+    let created2 = create_session_on(second.host_mut(), manager2, guest(74), "detach-launch");
+    let pending2 = guest(94);
+    let mut data = token(SESSION_DESCRIPTOR);
+    data.write_int32(1);
+    data.write_strong_binder(pending2);
+    transact(second.host_mut(), created2, 7, data);
+    assert_eq!(second.host().held_refs(pending2), 1);
+    second.detach_live(MODULE_ID).expect("detach");
+    assert_eq!(second.host().held_refs(pending2), 0);
+    assert!(second.host_mut().take_released_binders().contains(&pending2));
+}
+
+#[test]
 fn failed_first_use_rolls_back_partial_state_and_keeps_structured_error() {
     set_process_identity(1000, PID);
     let attempts = Arc::new(AtomicUsize::new(0));

@@ -32,14 +32,14 @@
 //! `sendEvent`, `setPlaybackToLocal/Remote`, `setCurrentVolume` and
 //! `resetQueue` are accepted and listed under `ignored` in `state` — ACOS has
 //! no media-key router or volume UI to give them meaning.
-//! `setLaunchPendingIntent(null)` is accepted as clearing the unset value;
-//! a non-null `PendingIntent` returns structured `UNSUPPORTED_ANDROID_API` so
-//! `getLaunchPendingIntent` cannot contradict a recorded write.
+//! `setLaunchPendingIntent` stores the `PendingIntent`'s `IIntentSender` binder
+//! with a host strong reference (`null` clears it); a non-null `PendingIntent`
+//! without a sender binder is malformed.
 //!
 //! `ISessionController` (one node per session): `getPlaybackState`,
 //! `getMetadata`, `getQueue` (null: queue items are not modelled),
 //! `getQueueTitle`, `getExtras`, `getSessionInfo`, `getLaunchPendingIntent`
-//! (null: no launch intent is set), `getPackageName`, `getTag`, `getFlags`,
+//! (the stored sender binder or null), `getPackageName`, `getTag`, `getFlags`,
 //! `getRatingType`, `registerCallback`/`unregisterCallback` (a registered
 //! `ISessionControllerCallback` is told `onPlaybackStateChanged`,
 //! `onMetadataChanged`, `onQueueTitleChanged`, `onExtrasChanged`,
@@ -171,6 +171,8 @@ struct SessionRecord {
     destroyed: bool,
     flags: i64,
     rating_type: i32,
+    /// The `IIntentSender` binder inside the launch `PendingIntent`, if set.
+    launch_pending_intent: Option<u64>,
     metadata: Option<Stored>,
     playback: Option<Stored>,
     queue_title: Option<Stored>,
@@ -985,6 +987,7 @@ impl ServiceObject for ManagerService {
                         destroyed: false,
                         flags: 0,
                         rating_type: 0,
+                        launch_pending_intent: None,
                         metadata: None,
                         playback: None,
                         queue_title: None,
@@ -1226,20 +1229,16 @@ impl ServiceObject for SessionNode {
                 ignored("setMediaButtonBroadcastReceiver"),
             )?,
             7 => {
-                let present = data.read_int32()?;
-                match present {
-                    0 => {
-                        with_session(&self.state, self.id, interface, |_, _| {})?;
-                    }
-                    1 => {
-                        return Err(ServiceError::UnsupportedAndroidApi {
+                let pending = match data.read_int32()? {
+                    0 => None,
+                    1 => Some(data.read_strong_binder()?.ok_or_else(|| {
+                        ServiceError::BadRequest {
                             interface: interface.to_string(),
-                            code,
-                            method: format!(
-                                "{MODULE_ID}: ISession.setLaunchPendingIntent cannot represent a non-null PendingIntent"
-                            ),
-                        });
-                    }
+                            method: "setLaunchPendingIntent".to_string(),
+                            detail: "non-null PendingIntent has a null IIntentSender binder"
+                                .to_string(),
+                        }
+                    })?),
                     other => {
                         return Err(ServiceError::BadRequest {
                             interface: interface.to_string(),
@@ -1249,7 +1248,19 @@ impl ServiceObject for SessionNode {
                             ),
                         });
                     }
-                }
+                };
+                with_session(&self.state, self.id, interface, |session, refs| {
+                    let new_id = pending.map(|id| id.0);
+                    if session.launch_pending_intent != new_id {
+                        if let Some(old) = session.launch_pending_intent {
+                            refs.release(acos_parcel::BinderId(old));
+                        }
+                        session.launch_pending_intent = new_id;
+                        if let Some(id) = pending {
+                            refs.hold(id);
+                        }
+                    }
+                })?;
             }
             // void destroySession()
             8 => {
@@ -1260,6 +1271,9 @@ impl ServiceObject for SessionNode {
                     let callbacks = std::mem::take(&mut session.controller_callbacks);
                     for callback in &callbacks {
                         refs.release(acos_parcel::BinderId(*callback));
+                    }
+                    if let Some(pending) = session.launch_pending_intent.take() {
+                        refs.release(acos_parcel::BinderId(pending));
                     }
                     callbacks
                         .iter()
@@ -1505,11 +1519,22 @@ impl ServiceObject for ControllerNode {
                 )?;
                 return Ok(true);
             }
-            // PendingIntent getLaunchPendingIntent(): no launch intent is set
-            // (a non-null setLaunchPendingIntent is refused as unsupported).
+            // PendingIntent getLaunchPendingIntent(): the stored IIntentSender
+            // binder or null, in the AIDL nullable-parcelable framing.
             8 => {
+                let pending = with_session(&state, id, interface, |session, _| {
+                    session.launch_pending_intent
+                })?;
                 write_no_exception(reply);
-                reply.write_int32(0);
+                match pending {
+                    Some(pending) => {
+                        reply.write_int32(1);
+                        reply.write_strong_binder(acos_parcel::BinderId(pending));
+                    }
+                    None => {
+                        reply.write_int32(0);
+                    }
+                }
                 return Ok(true);
             }
             // long getFlags()
@@ -1632,7 +1657,11 @@ impl Module for MediaSessionModule {
 
     fn detach(&mut self, _host: &mut ServiceHost) -> Result<()> {
         if let Some(state) = self.state.take() {
-            lock(&state).detached = true;
+            let mut guard = lock(&state);
+            guard.detached = true;
+            for session in &mut guard.sessions {
+                session.launch_pending_intent = None;
+            }
         }
         self.profile = Profile::Off;
         Ok(())
