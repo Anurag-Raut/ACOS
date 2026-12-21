@@ -47,13 +47,15 @@ import javax.crypto.spec.SecretKeySpec;
  * a real ART session (this Activity runs under LaunchMain, exactly like the
  * rest of the corpus).
  *
- * <p>Mode comes from {@code ACOS_ART_KEYPROBE_MODE}:
+ * <p>Mode comes from {@code ACOS_ART_KEYPROBE_MODE} (forwarded by
+ * {@code acos-art launch}):
  * <ul>
  *   <li>{@code fidelity} — the AOSP-behaviour assertions (KeyInfo, purposes,
- *       validity, import, certificate chain, attestation refusal, file modes);</li>
- *   <li>{@code create} — session A: mint a key and a private file, then report
- *       the paths (the driver holds the process with
- *       {@code ACOSLAUNCH_HOLD_MS});</li>
+ *       validity, import, certificate chain, attestation refusal, file modes),
+ *       then a short hold so the host can measure the live keystore file;</li>
+ *   <li>{@code launch_fidelity} — the same assertions with no hold;</li>
+ *   <li>{@code create} — session A: mint a key and a private file, then hold
+ *       the process alive while session B runs;</li>
  *   <li>{@code probe} — session B: try to reach A's alias and files by path;</li>
  *   <li>{@code default_off} — with the shim not requested, the honest
  *       {@code AndroidKeyStore not found} failure must still be the result.</li>
@@ -101,9 +103,16 @@ public final class KeystoreProbe {
         System.out.flush();
         // The provider install call is the same one LaunchMain.main makes
         // before app code, with the same session-private directory.
-        // In `launch_fidelity`, LaunchMain must have already installed it via
-        // the `security.keystore` module — never call install() ourselves there.
-        if (!"default_off".equals(mode) && !"launch_fidelity".equals(mode)) {
+        // In the app path (`acos-art launch --service security.keystore:real`)
+        // LaunchMain installs it before app code; under explicit off it
+        // installs the diagnostic-off provider. Never self-install over either
+        // of those: only the plain-DEX vehicle has neither provider.
+        boolean providerPresent =
+                java.security.Security.getProvider("AndroidKeyStore") != null;
+        boolean diagnosticPresent =
+                java.security.Security.getProvider("ACOSKeyStoreDiagnostic") != null;
+        if (!"default_off".equals(mode) && !"launch_fidelity".equals(mode)
+                && !providerPresent && !diagnosticPresent) {
             mkdirs(dataDir);
             dev.acos.art.SoftwareKeyStore.install(dataDir.getParentFile().getPath());
         }
@@ -708,12 +717,80 @@ public final class KeystoreProbe {
             ua.generateKey();
             check("fidelity.userauth.refused", false, "accepted user-auth requirement");
         } catch (java.security.InvalidAlgorithmParameterException e) {
-            check("fidelity.userauth.refused", true, e.getMessage());
+            check("fidelity.userauth.refused",
+                    e.getMessage() != null
+                            && e.getMessage().contains("user authentication"),
+                    e.getMessage());
+        }
+        try {
+            KeyGenerator sb = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            sb.init(new KeyGenParameterSpec.Builder("k_strongbox",
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setKeySize(256)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setIsStrongBoxBacked(true)
+                    .build());
+            sb.generateKey();
+            check("fidelity.strongbox.refused", false, "accepted StrongBox request");
+        } catch (java.security.InvalidAlgorithmParameterException e) {
+            check("fidelity.strongbox.refused",
+                    e.getMessage() != null
+                            && e.getMessage().contains("no StrongBox"),
+                    e.getMessage());
+        } catch (Throwable t) {
+            check("fidelity.strongbox.refused", false, describe(t));
         }
 
-        // --- on-disk material is owner-only -------------------------------
+        // --- JCA opacity is not storage opacity ---------------------------
+        // The JCA key handle is opaque, but this is an in-process software
+        // keystore: the app process can read its own backing file and the
+        // material property inside it. Measure both facts separately.
         File storeDir = new File(dataDir.getParentFile(), "acos-keystore");
         File storeFile = new File(storeDir, "entries.properties");
+        Properties onDisk = new Properties();
+        boolean backingReadable;
+        boolean materialPresent;
+        int materialLength = 0;
+        try (InputStream in = new FileInputStream(storeFile)) {
+            onDisk.load(in);
+            backingReadable = true;
+            String material = onDisk.getProperty("k_aes.material", "");
+            materialLength = material.length();
+            materialPresent = materialLength > 0;
+        } catch (Throwable t) {
+            backingReadable = false;
+            materialPresent = false;
+        }
+        check("fidelity.storage.app_readable_backing",
+                aes.getEncoded() == null && aes.getFormat() == null
+                        && backingReadable && materialPresent,
+                "jca_encoded=" + (aes.getEncoded() == null ? "null" : "BYTES")
+                        + " jca_format=" + aes.getFormat()
+                        + " backing_readable=" + backingReadable
+                        + " k_aes.material=" + (materialPresent ? "present" : "absent")
+                        + " base64_chars=" + materialLength);
+        // The detailed `describeLimits()` helper lives in the guest harness
+        // classloader, which app code cannot load. Measure the boundary through
+        // the public provider identity instead: the provider is the session
+        // software keystore, not a hardware-backed device provider.
+        java.security.Provider provider =
+                java.security.Security.getProvider("AndroidKeyStore");
+        String limits = provider == null ? "null"
+                : "name=" + provider.getName()
+                        + " version=" + provider.getVersion()
+                        + " info=" + provider.getInfo()
+                        + " class=" + provider.getClass().getName();
+        check("fidelity.limits.provider_boundary",
+                provider != null
+                        && "AndroidKeyStore".equals(provider.getName())
+                        && provider.getInfo() != null
+                        && provider.getInfo().contains("software keystore")
+                        && "dev.acos.art.SoftwareKeyStore"
+                                .equals(provider.getClass().getName()),
+                limits);
+
+        // --- on-disk material is owner-only -------------------------------
         Set<PosixFilePermission> filePerms = posix(storeFile);
         Set<PosixFilePermission> dirPerms = posix(storeDir);
         check("fidelity.persist.mode_0600",
@@ -737,7 +814,13 @@ public final class KeystoreProbe {
                             && ks.isCertificateEntry("k_cert")
                             && ks.entryInstanceOf("k_cert", KeyStore.TrustedCertificateEntry.class)
                             && certEntry instanceof KeyStore.TrustedCertificateEntry,
-                    String.valueOf(certEntry));
+                    "entry=" + (certEntry == null ? "null"
+                            : certEntry.getClass().getSimpleName())
+                            + " fetched=" + (fetchedCert != null)
+                            + " certEntry=" + ks.isCertificateEntry("k_cert")
+                            + " instanceOf="
+                            + ks.entryInstanceOf("k_cert",
+                                    KeyStore.TrustedCertificateEntry.class));
         }
 
         // --- absence is structured, not a crash --------------------------
