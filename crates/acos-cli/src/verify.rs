@@ -543,7 +543,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                     ProtocolBackend::AcosNative,
                     Fidelity::StaticAnalysis,
                     ProtocolError::new(ErrorCode::InvalidScenario, error.to_string())
-                        .with_hint("Fix the scenario `services:` entry; the profile must be one of off, stub, scripted, real.")
+                        .with_hint("Fix the scenario `services:` entry; the profile must be one of off, stub, scripted, real, microg.")
                         .with_details(serde_json::json!({"field": "services", "value": service})),
                     Metrics::wall_ms(0),
                 );

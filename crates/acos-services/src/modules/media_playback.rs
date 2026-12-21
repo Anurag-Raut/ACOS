@@ -1282,12 +1282,13 @@ fn fidelity_label(profile: Profile) -> &'static str {
         Profile::Scripted => "scripted",
         Profile::Stub => "stub",
         Profile::Off => "off",
+        Profile::Microg => "microg",
     }
 }
 
 fn profile_budget(profile: Profile) -> Budget {
     match profile {
-        Profile::Off => Budget {
+        Profile::Off | Profile::Microg => Budget {
             ram_mib: 0,
             startup_ms: 0,
         },
@@ -3591,6 +3592,7 @@ impl Module for MediaPlaybackModule {
                 Profile::Scripted => "scripted: simulated audio policy/flinger/track sink and focus".to_string(),
                 Profile::Stub => "stub: fixed answers only; focus always granted without tracking, createTrack answers NO_INIT (no PCM sink, no live descriptors)".to_string(),
                 Profile::Off => unreachable!(),
+                Profile::Microg => unreachable!(),
             });
             report.details = details;
         }

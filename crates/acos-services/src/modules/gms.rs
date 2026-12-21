@@ -4,9 +4,13 @@
 //! The module installs the unsigned synthetic package, its SEND permission and
 //! the exported FCM service record. It answers scripted `IMessenger` token and
 //! acknowledgement requests, delivers data-only RECEIVE pushes through the
-//! protected broadcast path, and exposes `status`, `set_token` and `push`.
+//! protected broadcast path, and exposes `status`, `set_token` and `push`. The
+//! opt-in `microg` profile selects and stages the stock microG Services and
+//! Companion APK pair; activation stays fail-closed until authenticated
+//! microG activation is installed.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -27,6 +31,7 @@ use crate::value::{Bundle, Value as WireValue};
 
 pub const MODULE_ID: &str = "gms";
 pub const SYNTHETIC_PACKAGE: &str = "com.google.android.gms";
+pub const VENDING_PACKAGE: &str = "com.android.vending";
 pub const SEND_PERMISSION: &str = "com.google.android.c2dm.permission.SEND";
 pub const ACTION_C2DM_RECEIVE: &str = "com.google.android.c2dm.intent.RECEIVE";
 pub const ACTION_C2DM_REGISTER: &str = "com.google.android.c2dm.intent.REGISTER";
@@ -61,6 +66,64 @@ const RESERVED_PUSH_KEYS: &[&str] = &[
 
 static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);
 
+#[must_use]
+pub fn is_microg_package(package: &str) -> bool {
+    package == SYNTHETIC_PACKAGE || package == VENDING_PACKAGE
+}
+
+#[must_use]
+pub fn microg_cache_dir() -> PathBuf {
+    if let Some(cache) = std::env::var_os("ACOS_CACHE") {
+        if !cache.is_empty() {
+            return PathBuf::from(cache).join(".cache/microg");
+        }
+    }
+    crate::workspace_path(".cache/microg").unwrap_or_else(|| PathBuf::from(".cache/microg"))
+}
+
+fn microg_apk_path_in(dir: &std::path::Path, package: &str) -> PathBuf {
+    let prefix = format!("{package}-");
+    let mut best: Option<(u64, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(version) = rest.strip_suffix(".apk") else {
+                continue;
+            };
+            let Ok(version) = version.parse::<u64>() else {
+                continue;
+            };
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(best_version, _)| version > *best_version)
+            {
+                best = Some((version, path));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+        .unwrap_or_else(|| dir.join(format!("{package}.apk")))
+}
+
+fn microg_apk_path(package: &str) -> PathBuf {
+    microg_apk_path_in(&microg_cache_dir(), package)
+}
+
+#[must_use]
+pub fn system_app_apk(module: &str, app: &str, _config: &ModuleConfig) -> Option<PathBuf> {
+    (module == MODULE_ID && is_microg_package(app)).then(|| microg_apk_path(app))
+}
+
 const BROADCASTS: &[&str] = &[ACTION_C2DM_RECEIVE];
 
 const CONTROL_OPS: [ControlOp; 3] = [
@@ -82,10 +145,11 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "0.1.0",
-        summary: "synthetic unsigned com.google.android.gms package (versionCode 230000000, \
-                  targetSdk 34), SEND permission reservation and exported AcosFcmService; fcm \
-                  token config, scripted IMessenger token/ack replies, data-only push and \
-                  status/set_token/push controls",
+        summary: "optional Play services backend: synthetic unsigned com.google.android.gms \
+                  package (versionCode 230000000, targetSdk 34), SEND permission reservation and \
+                  exported AcosFcmService with scripted FCM tokens/acks/push (stub/scripted); \
+                  the opt-in microg profile stages the stock microG Services and Companion APK \
+                  pair and fails closed until authenticated activation is installed",
         services: &[],
         replaces: &[],
         process_initializers: &[],
@@ -93,10 +157,10 @@ fn manifest_ref() -> &'static ModuleManifest {
         providers: &[],
         broadcasts: BROADCASTS,
         windows: &[],
-        system_apps: &[],
+        system_apps: &[SYNTHETIC_PACKAGE, VENDING_PACKAGE],
         requires: &[],
         requires_host_tools: &[],
-        profiles: &[Profile::Stub, Profile::Scripted],
+        profiles: &[Profile::Stub, Profile::Scripted, Profile::Microg],
         budget: Budget {
             ram_mib: 1,
             startup_ms: 5,
@@ -238,6 +302,21 @@ fn parse_config(config: &ModuleConfig) -> Result<Option<String>> {
             validate_token("fcm.token", text)?;
             token = Some(text.clone());
         }
+    }
+    Ok(token)
+}
+
+/// Validate a `gms` module config for `profile` without leaking token values.
+///
+/// `stub`/`scripted` accept the optional `fcm.token` config. `microg` has no
+/// scripted FCM config: any non-empty config (including an empty `fcm` object)
+/// is refused before launch staging or attach.
+pub fn validate_config(profile: Profile, config: &ModuleConfig) -> Result<Option<String>> {
+    let token = parse_config(config)?;
+    if profile == Profile::Microg && (!config.is_empty() || token.is_some()) {
+        return Err(rejected(
+            "profile microg has no FCM token or module config; remove the fcm config",
+        ));
     }
     Ok(token)
 }
@@ -914,12 +993,17 @@ impl Module for GmsModule {
         profile: Profile,
         config: &ModuleConfig,
     ) -> Result<()> {
-        if profile != Profile::Stub && profile != Profile::Scripted {
+        if !matches!(profile, Profile::Stub | Profile::Scripted | Profile::Microg) {
             return Err(rejected(format!(
-                "profile {profile} is not implemented; gms implements stub and scripted"
+                "profile {profile} is not implemented; gms implements stub, scripted and microg"
             )));
         }
-        let token = parse_config(config)?;
+        let token = validate_config(profile, config)?;
+        if profile == Profile::Microg {
+            return Err(rejected(
+                "profile microg is staged but not active: authenticated microG activation is not installed",
+            ));
+        }
         let manifest = synthetic_manifest();
         let uid = match host.install_synthetic_package(&manifest) {
             Ok(uid) => uid,
@@ -978,16 +1062,22 @@ impl Module for GmsModule {
                 "module is off, so {op:?} was not applied; attach gms:scripted"
             )));
         }
+        if self.profile == Profile::Microg {
+            return Err(rejected(
+                "profile microg is staged but not active: authenticated microG activation is not installed",
+            ));
+        }
         match op {
             "status" => {
                 ensure_empty_args("status", args)?;
                 Ok(self.status_json())
             }
             "set_token" => {
-                if self.profile == Profile::Stub {
-                    return Err(rejected(
-                        "profile stub rejects set_token; attach gms:scripted",
-                    ));
+                if self.profile != Profile::Scripted {
+                    return Err(rejected(format!(
+                        "profile {} rejects set_token; attach gms:scripted",
+                        self.profile
+                    )));
                 }
                 let token = parse_set_token_args(args)?;
                 if let Some(shared) = &self.shared {
@@ -1000,8 +1090,11 @@ impl Module for GmsModule {
                 Ok(self.status_json())
             }
             "push" => {
-                if self.profile == Profile::Stub {
-                    return Err(rejected("profile stub rejects push; attach gms:scripted"));
+                if matches!(self.profile, Profile::Stub | Profile::Microg) {
+                    return Err(rejected(format!(
+                        "profile {} rejects push; attach gms:scripted",
+                        self.profile
+                    )));
                 }
                 self.execute_push(host, args)
             }
@@ -1012,6 +1105,14 @@ impl Module for GmsModule {
     }
 
     fn report(&self) -> ModuleReport {
+        if self.profile == Profile::Microg {
+            let mut report = ModuleReport::of(manifest_ref(), Profile::Off);
+            report.reason = Some(
+                "profile microg is staged but not active: authenticated microG activation is not installed"
+                    .to_string(),
+            );
+            return report;
+        }
         let mut report = ModuleReport::of(manifest_ref(), self.profile);
         if self.profile == Profile::Off {
             report.reason = Some(
@@ -1201,7 +1302,10 @@ mod tests {
         manifest.validate().expect("valid manifest");
         assert_eq!(manifest.id, "gms");
         assert_eq!(manifest.version, "0.1.0");
-        assert_eq!(manifest.profiles, &[Profile::Stub, Profile::Scripted]);
+        assert_eq!(
+            manifest.profiles,
+            &[Profile::Stub, Profile::Scripted, Profile::Microg]
+        );
         assert_eq!(
             crate::module::default_profile(manifest),
             Profile::Scripted

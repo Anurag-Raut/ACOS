@@ -8418,6 +8418,13 @@ public final class LaunchMain {
     static Object providerList(ApplicationInfo ai) throws Throwable {
         java.util.List<android.content.pm.ProviderInfo> list =
                 new java.util.ArrayList<android.content.pm.ProviderInfo>();
+        // AOSP's `queryContentProviders` uses `STOCK_PM_FLAGS` without
+        // `GET_META_DATA`, so every provider's nested `ApplicationInfo.metaData`
+        // is null. Copying the full bind `ApplicationInfo` would repeat the
+        // application's meta-data inside each ProviderInfo and overflow the
+        // `publishContentProviders` binder transaction (1 MB).
+        ApplicationInfo providerAi = new ApplicationInfo(ai);
+        providerAi.metaData = null;
         String spec = System.getenv("ACOSLAUNCH_PROVIDERS");
         if (spec != null && spec.length() > 0) {
             for (String rec : spec.split("\n")) {
@@ -8433,7 +8440,7 @@ public final class LaunchMain {
                 pi.exported = "1".equals(f[3]);
                 pi.grantUriPermissions = f.length > 4 && "1".equals(f[4]);
                 pi.processName = sPkg;
-                pi.applicationInfo = ai;
+                pi.applicationInfo = providerAi;
                 pi.enabled = true;
                 int initOrder = 0;
                 if (f.length > 6 && f[6].length() > 0) {

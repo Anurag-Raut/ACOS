@@ -1,6 +1,8 @@
 //! v0.10.0 G1: the optional synthetic `com.google.android.gms` package lifecycle.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use acos_parcel::{BinderId, BinderKind, Parcel};
 use acos_services::ams::{
@@ -8,13 +10,16 @@ use acos_services::ams::{
     ReceiverFilter, RECEIVER_EXPORTED, RECEIVER_NOT_EXPORTED,
 };
 use acos_services::host::PendingDelivery;
-use acos_services::module::{Module, ModuleConfig, Profile, SessionModules};
+use acos_services::module::{
+    missing_system_apk, system_apks, validate_specs, Module, ModuleConfig, ModuleSpec, Profile,
+    SessionModules,
+};
 use acos_services::modules::gms::{
-    synthetic_manifest, GmsModule, ACTION_C2DM_RECEIVE, ACTION_C2DM_REGISTER,
+    microg_cache_dir, synthetic_manifest, GmsModule, ACTION_C2DM_RECEIVE, ACTION_C2DM_REGISTER,
     ERROR_SERVICE_NOT_AVAILABLE, FCM_SERVICE, GMS_VERSION_CODE, GMS_VERSION_NAME, IMESSENGER_SEND,
     MAX_PENDING_ACKS, MAX_PUSH_DATA_BYTES, MAX_PUSH_FROM_BYTES, MAX_PUSH_ID_BYTES, MAX_TOKEN_BYTES,
-    MESSENGER_DESCRIPTOR, MODULE_ID, SEND_PERMISSION, SYNTHETIC_PACKAGE, WHAT_ACK_REQUEST,
-    WHAT_TOKEN_REQUEST,
+    MESSENGER_DESCRIPTOR, MODULE_ID, SEND_PERMISSION, SYNTHETIC_PACKAGE, VENDING_PACKAGE,
+    WHAT_ACK_REQUEST, WHAT_TOKEN_REQUEST,
 };
 use acos_services::parcelable;
 use acos_services::permissions::{
@@ -79,6 +84,87 @@ fn attach_gms_json(
 
 fn module_config(value: &JsonValue) -> ModuleConfig {
     ModuleConfig::from_json(MODULE_ID, value).expect("config object or null")
+}
+
+static CACHE_ENV_LOCK: Mutex<()> = Mutex::new(());
+static CACHE_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Isolate `ACOS_CACHE` for one test and restore it on drop. The lock
+/// serializes tests because the environment is process-wide.
+struct CacheEnv {
+    _lock: MutexGuard<'static, ()>,
+    root: PathBuf,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl CacheEnv {
+    fn new() -> Self {
+        let lock = CACHE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "acos-mg0b-{}-{}",
+            std::process::id(),
+            CACHE_DIR_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&root).expect("create temp cache root");
+        let previous = std::env::var_os("ACOS_CACHE");
+        std::env::set_var("ACOS_CACHE", &root);
+        CacheEnv {
+            _lock: lock,
+            root,
+            previous,
+        }
+    }
+
+    fn microg_dir(&self) -> PathBuf {
+        self.root.join(".cache/microg")
+    }
+
+    fn stage_file(&self, name: &str) -> PathBuf {
+        std::fs::create_dir_all(self.microg_dir()).expect("create microg cache dir");
+        let path = self.microg_dir().join(name);
+        std::fs::write(&path, b"").expect("write cache placeholder");
+        path
+    }
+}
+
+impl Drop for CacheEnv {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var("ACOS_CACHE", value),
+            None => std::env::remove_var("ACOS_CACHE"),
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn spec_from_json(value: JsonValue) -> ModuleSpec {
+    ModuleSpec::from_json(&value).expect("one service spec object")
+}
+
+fn assert_no_microg_installed(session: &mut SessionModules) {
+    with_pms(session, |state| {
+        assert!(state.lookup(Some(SYNTHETIC_PACKAGE)).is_none());
+        assert!(state.lookup(Some(VENDING_PACKAGE)).is_none());
+    });
+    with_atms(session, |state| {
+        assert!(state.ams.manifests.package(SYNTHETIC_PACKAGE).is_none());
+        assert!(state.ams.manifests.package(VENDING_PACKAGE).is_none());
+        assert!(!state
+            .ams
+            .manifests
+            .synthetic_packages
+            .contains(SYNTHETIC_PACKAGE));
+    });
+    with_store(session, |store| {
+        assert!(store.entry(SEND_PERMISSION).is_none());
+        assert!(!store.uid_grants.iter().any(|(_, package, grants)| {
+            package == SYNTHETIC_PACKAGE
+                || package == VENDING_PACKAGE
+                || grants.iter().any(|grant| grant == SEND_PERMISSION)
+        }));
+    });
 }
 
 fn expected_status(profile: Profile, token_set: bool) -> JsonValue {
@@ -550,7 +636,14 @@ fn off_module_adds_nothing_and_only_adds_a_catalog_row() {
         .expect("gms catalog row");
     assert_eq!(manifest.id, MODULE_ID);
     assert_eq!(manifest.version, "0.1.0");
-    assert_eq!(manifest.profiles, &[Profile::Stub, Profile::Scripted]);
+    assert_eq!(
+        manifest.profiles,
+        &[Profile::Stub, Profile::Scripted, Profile::Microg]
+    );
+    assert_eq!(
+        manifest.system_apps,
+        &[SYNTHETIC_PACKAGE, VENDING_PACKAGE]
+    );
     assert_eq!(
         manifest.broadcasts,
         &[ACTION_C2DM_RECEIVE],
@@ -4839,4 +4932,485 @@ fn target_death_clears_pending_ack_state_for_service_and_objects_paths() {
 
 fn resource_objects_process_died(session: &mut SessionModules, pid: i32) {
     session.host_mut().objects_process_died(pid);
+}
+
+#[test]
+fn microg_profile_is_explicit_and_never_the_default() {
+    assert_eq!(Profile::Microg.as_str(), "microg");
+    assert_eq!(
+        Profile::ALL,
+        [
+            Profile::Off,
+            Profile::Stub,
+            Profile::Scripted,
+            Profile::Real,
+            Profile::Microg
+        ]
+    );
+
+    let registry = acos_services::module::ModuleRegistry::standard();
+    let manifest = registry.manifest(MODULE_ID).expect("gms manifest");
+    assert_eq!(
+        manifest.profiles,
+        &[Profile::Stub, Profile::Scripted, Profile::Microg]
+    );
+    assert_eq!(
+        manifest.system_apps,
+        &[SYNTHETIC_PACKAGE, VENDING_PACKAGE]
+    );
+    assert_eq!(
+        acos_services::module::default_profile(manifest),
+        Profile::Scripted
+    );
+    assert_ne!(
+        acos_services::module::default_profile(manifest),
+        Profile::Microg
+    );
+
+    let spec = ModuleSpec::parse("gms:microg").expect("microg spec parses");
+    assert_eq!(spec.id, MODULE_ID);
+    assert_eq!(spec.profile, Profile::Microg);
+    validate_specs(&[spec]).expect("valid microg spec");
+    let empty_config = ModuleSpec::parse_list(&json!([{
+        "id": MODULE_ID,
+        "profile": "microg",
+        "config": {},
+    }]))
+    .expect("microg empty config is valid");
+    validate_specs(&empty_config).expect("microg empty config validates");
+}
+
+#[test]
+fn microg_missing_pair_reports_script_hint_and_selects_highest_version() {
+    let cache = CacheEnv::new();
+    let specs = ModuleSpec::parse_list(&json!([{"id": MODULE_ID, "profile": "microg"}]))
+        .expect("valid microg specs");
+    assert_eq!(microg_cache_dir(), cache.microg_dir());
+    assert!(!cache.microg_dir().exists());
+
+    let missing = missing_system_apk(&specs).expect("missing gms APK");
+    assert_eq!(missing.module, MODULE_ID);
+    assert_eq!(missing.app, SYNTHETIC_PACKAGE);
+    assert_eq!(
+        missing.path,
+        cache.microg_dir().join(format!("{SYNTHETIC_PACKAGE}.apk"))
+    );
+    assert!(missing.staging.contains("tools/gms/fetch-microg.sh"));
+    assert!(
+        missing.staging.contains(&missing.path.display().to_string()),
+        "{}",
+        missing.staging
+    );
+    assert!(
+        !cache.microg_dir().exists(),
+        "missing APK check must not create or stage cache files"
+    );
+
+    let expected_pair = vec![
+        cache.microg_dir().join(format!("{SYNTHETIC_PACKAGE}.apk")),
+        cache.microg_dir().join(format!("{VENDING_PACKAGE}.apk")),
+    ];
+    assert_eq!(system_apks(&specs), expected_pair);
+    assert!(
+        !cache.microg_dir().exists(),
+        "resolving paths must not create or stage cache files"
+    );
+
+    cache.stage_file("com.google.android.gms-9.apk");
+    let gms10 = cache.stage_file("com.google.android.gms-10.apk");
+    let missing = missing_system_apk(&specs).expect("missing vending APK");
+    assert_eq!(missing.app, VENDING_PACKAGE);
+    assert_eq!(
+        missing.path,
+        cache.microg_dir().join(format!("{VENDING_PACKAGE}.apk"))
+    );
+    assert!(missing.staging.contains("tools/gms/fetch-microg.sh"));
+
+    let vending9 = cache.stage_file("com.android.vending-9.apk");
+    let vending10 = cache.stage_file("com.android.vending-10.apk");
+    cache.stage_file("com.android.vending-bad.apk");
+    assert_ne!(vending9, vending10);
+    assert_eq!(system_apks(&specs), vec![gms10, vending10]);
+    assert!(missing_system_apk(&specs).is_none());
+}
+
+#[test]
+fn microg_rejects_fcm_config_bad_configs_and_token_leak_before_attach() {
+    let cache = CacheEnv::new();
+    let mut session = core_session();
+    let baseline = snapshot(session.host_mut());
+    let secret = "mg0b-secret-token";
+    let bad_configs = [
+        (json!({"fcm": {"token": secret}}), "profile microg has no FCM token"),
+        (json!({"fcm": {}}), "profile microg has no FCM token"),
+        (json!({"fcm": {"token": ""}}), "must not be empty"),
+        (json!({"fcm": []}), "fcm config must be an object"),
+        (json!({"unknown": true}), "unknown config key"),
+    ];
+    for (config, expected) in bad_configs {
+        let value = json!([{
+            "id": MODULE_ID,
+            "profile": "microg",
+            "config": config,
+        }]);
+        let error = ModuleSpec::parse_list(&value)
+            .expect_err("parse_list rejects bad microg config")
+            .to_string();
+        assert!(error.contains(expected), "{config}: {error}");
+        assert!(!error.contains(secret), "parse_list leaked token: {error}");
+
+        let spec = spec_from_json(json!({
+            "id": MODULE_ID,
+            "profile": "microg",
+            "config": config,
+        }));
+        let error = expect_module_rejected(
+            session.attach(std::slice::from_ref(&spec)),
+            "attach_session rejects bad microg config",
+        );
+        assert!(error.contains(expected), "{config}: {error}");
+        assert!(!error.contains(secret), "attach leaked token: {error}");
+        assert_eq!(
+            snapshot(session.host_mut()),
+            baseline,
+            "bad microg config changed the host: {config}"
+        );
+    }
+
+    let ordinary = ModuleSpec::parse_list(&json!([{
+        "id": MODULE_ID,
+        "profile": "scripted",
+        "config": {"fcm": {"token": secret}},
+    }]))
+    .expect("ordinary scripted FCM config is accepted");
+    validate_specs(&ordinary).expect("ordinary scripted FCM validates");
+    let bad_scripted = ModuleSpec::parse_list(&json!([{
+        "id": MODULE_ID,
+        "profile": "scripted",
+        "config": {"fcm": {"token": ""}},
+    }]));
+    assert!(bad_scripted.is_err(), "empty token is still rejected");
+    assert!(!cache.microg_dir().exists());
+    assert_no_microg_installed(&mut session);
+    assert_eq!(snapshot(session.host_mut()), baseline);
+}
+
+#[test]
+fn microg_rejects_mixed_gms_orders_duplicates_and_network_before_staging() {
+    let cache = CacheEnv::new();
+    let gms_apk = cache.stage_file("com.google.android.gms-10.apk");
+    let vending_apk = cache.stage_file("com.android.vending-10.apk");
+    let mut session = core_session();
+    let baseline = snapshot(session.host_mut());
+    let cases = vec![
+        (
+            json!([
+                {"id": MODULE_ID, "profile": "microg"},
+                {"id": MODULE_ID, "profile": "scripted"}
+            ]),
+            "mutually exclusive",
+        ),
+        (
+            json!([
+                {"id": MODULE_ID, "profile": "scripted"},
+                {"id": MODULE_ID, "profile": "microg"}
+            ]),
+            "mutually exclusive",
+        ),
+        (
+            json!([
+                {"id": MODULE_ID, "profile": "microg"},
+                {"id": MODULE_ID, "profile": "stub"}
+            ]),
+            "mutually exclusive",
+        ),
+        (
+            json!([
+                {"id": MODULE_ID, "profile": "stub"},
+                {"id": MODULE_ID, "profile": "microg"}
+            ]),
+            "mutually exclusive",
+        ),
+        (
+            json!([
+                {"id": MODULE_ID, "profile": "microg"},
+                {"id": MODULE_ID, "profile": "microg"}
+            ]),
+            "mutually exclusive",
+        ),
+        (
+            json!([
+                {"id": MODULE_ID, "profile": "microg"},
+                {"id": "network", "profile": "real"}
+            ]),
+            "offline Session",
+        ),
+        (
+            json!([
+                {"id": "network", "profile": "real"},
+                {"id": MODULE_ID, "profile": "microg"}
+            ]),
+            "offline Session",
+        ),
+        (
+            json!([
+                {"id": MODULE_ID, "profile": "microg"},
+                {"id": "network"}
+            ]),
+            "offline Session",
+        ),
+        (
+            json!([
+                {"id": "network"},
+                {"id": MODULE_ID, "profile": "microg"}
+            ]),
+            "offline Session",
+        ),
+        (
+            json!([
+                {"id": MODULE_ID, "profile": "microg"},
+                {"id": "network", "profile": "microg"}
+            ]),
+            "profile microg is not implemented",
+        ),
+        (
+            json!([
+                {"id": "network", "profile": "microg"},
+                {"id": MODULE_ID, "profile": "microg"}
+            ]),
+            "profile microg is not implemented",
+        ),
+    ];
+    for (value, expected) in cases {
+        let error = ModuleSpec::parse_list(&value)
+            .expect_err("invalid spec list is rejected")
+            .to_string();
+        assert!(error.contains(expected), "{value}: {error}");
+
+        let specs: Vec<ModuleSpec> = value
+            .as_array()
+            .expect("array")
+            .iter()
+            .cloned()
+            .map(spec_from_json)
+            .collect();
+        let error = session
+            .attach(&specs)
+            .expect_err("attach_session rejects invalid combination")
+            .to_string();
+        assert!(error.contains(expected), "{value}: {error}");
+        assert_eq!(
+            snapshot(session.host_mut()),
+            baseline,
+            "rejected combination changed the host: {value}"
+        );
+    }
+
+    let microg_specs = ModuleSpec::parse_list(&json!([{"id": MODULE_ID, "profile": "microg"}]))
+        .expect("valid microg list");
+    assert_eq!(system_apks(&microg_specs), vec![gms_apk, vending_apk]);
+    assert_no_microg_installed(&mut session);
+    assert_eq!(snapshot(session.host_mut()), baseline);
+}
+
+#[test]
+fn microg_attach_fails_closed_and_exposes_only_off_state() {
+    let cache = CacheEnv::new();
+    let gms_apk = cache.stage_file("com.google.android.gms-10.apk");
+    let vending_apk = cache.stage_file("com.android.vending-10.apk");
+    assert!(gms_apk.is_file() && vending_apk.is_file());
+    let mut session = core_session();
+    let baseline = snapshot(session.host_mut());
+
+    let error = expect_module_rejected(
+        session.attach_live(MODULE_ID, Profile::Microg, &ModuleConfig::default()),
+        "microg live attach",
+    );
+    assert!(error.contains("staged but not active"), "{error}");
+    assert!(
+        error.contains("authenticated microG activation is not installed"),
+        "{error}"
+    );
+    assert_eq!(
+        snapshot(session.host_mut()),
+        baseline,
+        "failed microg live attach changed the host"
+    );
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
+
+    let specs = ModuleSpec::parse_list(&json!([{"id": MODULE_ID, "profile": "microg"}]))
+        .expect("valid microg spec list");
+    let error = expect_module_rejected(
+        session.attach(&specs),
+        "microg launch attach fails closed",
+    );
+    assert!(error.contains("staged but not active"), "{error}");
+    assert!(
+        error.contains("authenticated microG activation is not installed"),
+        "{error}"
+    );
+    assert_eq!(
+        snapshot(session.host_mut()),
+        baseline,
+        "failed launch microg attach changed the host"
+    );
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
+
+    for op in ["status", "set_token", "push"] {
+        let error = expect_module_rejected(
+            session.control(
+                MODULE_ID,
+                op,
+                &json!({"token": "x", "data": {"k": "v"}}),
+            ),
+            "microg control refused",
+        );
+        assert!(error.contains("module is off"), "{op}: {error}");
+    }
+
+    let report = gms_report(&session);
+    assert!(!report.attached);
+    assert_eq!(report.profile, None);
+    assert!(
+        report
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("module is off")),
+        "{:?}",
+        report.reason
+    );
+    assert!(report.details.is_none());
+
+    let row = session
+        .registry()
+        .verdict_modules()
+        .into_iter()
+        .find(|row| row.get("id") == Some(&json!(MODULE_ID)))
+        .expect("gms verdict row");
+    assert_eq!(row.get("state"), Some(&json!("off")));
+    assert_eq!(row.get("profile"), Some(&json!("off")));
+    assert_eq!(row.get("details"), Some(&JsonValue::Null));
+    assert!(!row.to_string().contains("microg"), "{row}");
+
+    assert_no_microg_installed(&mut session);
+    assert_eq!(snapshot(session.host_mut()), baseline);
+}
+
+#[test]
+fn ordinary_scripted_fcm_is_unchanged_and_conflicts_with_microg_backend() {
+    let cache = CacheEnv::new();
+    let mut session = core_session();
+    let spec = spec_from_json(json!({
+        "id": MODULE_ID,
+        "profile": "scripted",
+        "config": {"fcm": {"token": "ordinary-token"}},
+    }));
+    session
+        .attach(&[spec])
+        .expect("ordinary scripted FCM attaches");
+    assert_eq!(
+        session.registry().profile(MODULE_ID),
+        Some(Profile::Scripted)
+    );
+    assert_eq!(gms_report(&session).profile, Some(Profile::Scripted));
+
+    let status = session
+        .control(MODULE_ID, "status", &JsonValue::Null)
+        .expect("ordinary FCM status");
+    assert_eq!(status, expected_status(Profile::Scripted, true));
+    assert_eq!(status.get("spoofed_signature"), Some(&json!(false)));
+    assert!(!status.to_string().contains("microg"));
+    assert!(!status.to_string().contains("ordinary-token"));
+    with_pms(&mut session, |state| {
+        assert!(state.lookup(Some(SYNTHETIC_PACKAGE)).is_some());
+        assert!(state.lookup(Some(VENDING_PACKAGE)).is_none());
+    });
+    let before = snapshot(session.host_mut());
+
+    for config in [
+        ModuleConfig::default(),
+        module_config(&json!({"fcm": {"token": "x"}})),
+    ] {
+        let error = expect_module_rejected(
+            session.attach_live(MODULE_ID, Profile::Microg, &config),
+            "microg over scripted is mutually exclusive",
+        );
+        assert!(error.contains("mutually exclusive"), "{error}");
+        assert_eq!(
+            snapshot(session.host_mut()),
+            before,
+            "failed microg switch changed the scripted host"
+        );
+    }
+
+    let status = session
+        .control(MODULE_ID, "status", &JsonValue::Null)
+        .expect("scripted remains active");
+    assert_eq!(status, expected_status(Profile::Scripted, true));
+    assert!(session
+        .registry()
+        .verdict_modules()
+        .iter()
+        .find(|row| row.get("id") == Some(&json!(MODULE_ID)))
+        .is_some_and(|row| row.get("state") == Some(&json!("attached"))));
+    assert!(
+        !cache.microg_dir().exists(),
+        "ordinary FCM did not touch the microg cache"
+    );
+}
+
+#[test]
+fn unused_gms_profiles_never_resolve_or_stage_the_microg_cache() {
+    let cache = CacheEnv::new();
+    let ordinary = ModuleSpec::parse_list(&json!([{
+        "id": MODULE_ID,
+        "profile": "scripted",
+        "config": {"fcm": {"token": "ordinary"}},
+    }]))
+    .expect("ordinary gms spec parses");
+    validate_specs(&ordinary).expect("ordinary specs valid");
+    assert!(system_apks(&ordinary).is_empty());
+    assert!(missing_system_apk(&ordinary).is_none());
+    assert!(
+        !cache.microg_dir().exists(),
+        "unused profiles must not create or read the microg cache"
+    );
+
+    let mut session = core_session();
+    session.attach(&ordinary).expect("ordinary specs attach");
+    with_pms(&mut session, |state| {
+        assert!(state.lookup(Some(SYNTHETIC_PACKAGE)).is_some());
+        assert!(state.lookup(Some(VENDING_PACKAGE)).is_none());
+    });
+    assert!(!cache.microg_dir().exists());
+
+    let microg = ModuleSpec::parse_list(&json!([{"id": MODULE_ID, "profile": "microg"}]))
+        .expect("microg spec parses");
+    validate_specs(&microg).expect("microg spec validates without cache access");
+    assert!(
+        !cache.microg_dir().exists(),
+        "validation must not read or create the microg cache"
+    );
+    let _ = system_apks(&microg);
+    let missing = missing_system_apk(&microg).expect("missing microg pair");
+    assert!(missing.staging.contains("tools/gms/fetch-microg.sh"));
+    assert!(
+        !cache.microg_dir().exists(),
+        "resolution must not stage or create the microg cache"
+    );
+
+    let gms_apk = cache.stage_file("com.google.android.gms-10.apk");
+    let vending_apk = cache.stage_file("com.android.vending-10.apk");
+    let before: Vec<_> = std::fs::read_dir(cache.microg_dir())
+        .expect("microg cache dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert!(system_apks(&ordinary).is_empty());
+    assert!(missing_system_apk(&ordinary).is_none());
+    let after: Vec<_> = std::fs::read_dir(cache.microg_dir())
+        .expect("microg cache dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(before, after);
+    assert!(gms_apk.is_file() && vending_apk.is_file());
 }

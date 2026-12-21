@@ -1336,7 +1336,7 @@ pub struct ServiceCtlStep {
     pub module: String,
     /// `attach`, `detach`, or a module control op (`set_value`, `play`, ...).
     pub op: String,
-    /// Profile for `attach` (`off`/`stub`/`scripted`/`real`).
+    /// Profile for `attach` (`off`/`stub`/`scripted`/`real`/`microg`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     /// Module config for `attach`.
@@ -1795,7 +1795,7 @@ pub struct ServiceRequest {
 }
 
 /// The profiles a service module implements (plus `off`).
-pub const SERVICE_PROFILES: &[&str] = &["off", "stub", "scripted", "real"];
+pub const SERVICE_PROFILES: &[&str] = &["off", "stub", "scripted", "real", "microg"];
 
 /// One validation error with a stable path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -4583,5 +4583,38 @@ steps:
         ))
         .expect("valid");
         assert!(after_attach.validate().is_ok(), "{:?}", after_attach.validate());
+    }
+
+    #[test]
+    fn microg_profile_is_a_closed_scenario_surface() {
+        assert_eq!(
+            SERVICE_PROFILES,
+            &["off", "stub", "scripted", "real", "microg"]
+        );
+        let scenario = Scenario::from_yaml_str(
+            "version: 1\nname: mg\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nservices:\n  - id: gms\n    profile: microg\nsteps:\n  - launch: {activity: a.b/.Main}\n",
+        )
+        .expect("microg service scenario parses");
+        assert!(scenario.validate().is_ok(), "{:?}", scenario.validate());
+
+        let ctl_head = "version: 1\nname: mgctl\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - launch: {activity: a.b/.Main}\n";
+        let attached = Scenario::from_yaml_str(&format!(
+            "{ctl_head}  - service_ctl: {{module: gms, op: attach, profile: microg}}\n"
+        ))
+        .expect("microg service_ctl parses");
+        assert!(attached.validate().is_ok(), "{:?}", attached.validate());
+
+        let rejected = Scenario::from_yaml_str(
+            "version: 1\nname: bad\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nservices:\n  - id: gms\n    profile: microgx\nsteps:\n  - launch: {activity: a.b/.Main}\n",
+        )
+        .expect_err("unknown profile is rejected");
+        assert!(
+            rejected
+                .errors
+                .iter()
+                .any(|error| error.path == "$.services[0].profile"
+                    && error.message.contains("microg")),
+            "{rejected:?}"
+        );
     }
 }

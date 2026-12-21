@@ -47,7 +47,7 @@ use crate::host::{
     FirstUseHookOutcome, RegistrationScope, ServiceHost, ServiceObject,
 };
 
-/// The four profiles a module can be attached with (ADR-0029 item 2).
+/// The five profiles a module can be attached with (ADR-0029 item 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Profile {
     /// Not attached: the framework takes its real "missing" path and every reply
@@ -59,15 +59,20 @@ pub enum Profile {
     Scripted,
     /// A real implementation.
     Real,
+    /// Opt-in stock microG Services and Companion profile. Staging is
+    /// reserved; activation stays fail-closed until authenticated activation is
+    /// installed.
+    Microg,
 }
 
 impl Profile {
     /// Every profile, weakest first.
-    pub const ALL: [Profile; 4] = [
+    pub const ALL: [Profile; 5] = [
         Profile::Off,
         Profile::Stub,
         Profile::Scripted,
         Profile::Real,
+        Profile::Microg,
     ];
 
     /// The wire/CLI spelling.
@@ -78,6 +83,7 @@ impl Profile {
             Profile::Stub => "stub",
             Profile::Scripted => "scripted",
             Profile::Real => "real",
+            Profile::Microg => "microg",
         }
     }
 
@@ -637,16 +643,18 @@ impl ModuleSpec {
         Ok(spec)
     }
 
-    /// Parse a JSON array of specs (`services: [...]`).
+    /// Parse a JSON array of specs (`services: [...]`) and validate the set.
     pub fn parse_list(value: &Value) -> Result<Vec<Self>> {
-        match value {
+        let specs = match value {
             Value::Null => Ok(Vec::new()),
             Value::Array(items) => items.iter().map(Self::from_json).collect(),
             other => Err(ServiceError::ModuleRejected {
                 module: "<launch>",
                 detail: format!("`services` must be an array, got {other}"),
             }),
-        }
+        }?;
+        validate_specs(&specs)?;
+        Ok(specs)
     }
 
     /// The launch-reply / verdict row for this request.
@@ -668,8 +676,77 @@ impl ModuleSpec {
     }
 }
 
-/// The host APK files a session must install for the `real` modules in `specs`
-/// (ADR-0029: a manifest's `system_apps`).
+/// Validate a service spec set before launch staging or session attach.
+///
+/// Refuses unknown modules, unsupported profiles, invalid `gms` config
+/// (including scripted FCM config on the microG profile), and the exclusive
+/// `gms`/`network` combinations. This is a pure read of the registry: it reads
+/// no APK cache and makes no host change, so a refused launch stages nothing.
+pub fn validate_specs(specs: &[ModuleSpec]) -> Result<()> {
+    let registry = ModuleRegistry::standard();
+    for spec in specs {
+        let Some(manifest) = registry.manifest(&spec.id) else {
+            return Err(ServiceError::ModuleRejected {
+                module: "<launch>",
+                detail: format!(
+                    "unknown module {:?}; known modules: {}",
+                    spec.id,
+                    registry.ids().join(", ")
+                ),
+            });
+        };
+        if !manifest.supports(spec.profile) {
+            return Err(ServiceError::ModuleRejected {
+                module: manifest.id,
+                detail: format!(
+                    "profile {} is not implemented; this module implements {}",
+                    spec.profile,
+                    manifest
+                        .profiles_with_off()
+                        .iter()
+                        .map(|profile| profile.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            });
+        }
+        if spec.id == crate::modules::gms::MODULE_ID {
+            crate::modules::gms::validate_config(spec.profile, &spec.config)?;
+        }
+    }
+    let gms_specs: Vec<&ModuleSpec> = specs
+        .iter()
+        .filter(|spec| spec.id == crate::modules::gms::MODULE_ID)
+        .collect();
+    let microg_count = gms_specs
+        .iter()
+        .filter(|spec| spec.profile == Profile::Microg)
+        .count();
+    if microg_count > 1 || (microg_count == 1 && gms_specs.len() > 1) {
+        return Err(ServiceError::ModuleRejected {
+            module: crate::modules::gms::MODULE_ID,
+            detail: format!(
+                "gms:microg is mutually exclusive with another gms profile (or another gms:microg entry) in one Session; select one gms spec per Session (got {} gms specs, {} microg)",
+                gms_specs.len(),
+                microg_count
+            ),
+        });
+    }
+    if microg_count == 1
+        && specs.iter().any(|spec| {
+            spec.id == crate::modules::network::MODULE_ID && spec.profile.is_attached()
+        })
+    {
+        return Err(ServiceError::ModuleRejected {
+            module: crate::modules::gms::MODULE_ID,
+            detail: "gms:microg requires an offline Session: keep the network module off and remove the network spec".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// The host APK files a session must install for the `real` and `microg`
+/// modules in `specs` (ADR-0029: a manifest's `system_apps`).
 ///
 /// A module that owns a system app names it in its manifest; the launcher needs
 /// the **file** before the guest boots (the package table is how the framework
@@ -683,7 +760,7 @@ impl ModuleSpec {
 pub fn system_apks(specs: &[ModuleSpec]) -> Vec<std::path::PathBuf> {
     let mut out: Vec<std::path::PathBuf> = Vec::new();
     for spec in specs {
-        if spec.profile != Profile::Real {
+        if !matches!(spec.profile, Profile::Real | Profile::Microg) {
             continue;
         }
         let Some(manifest) = ModuleRegistry::standard()
@@ -694,7 +771,12 @@ pub fn system_apks(specs: &[ModuleSpec]) -> Vec<std::path::PathBuf> {
             continue;
         };
         for app in manifest.system_apps {
-            let resolved = crate::modules::system_app_apk(&spec.id, app, &spec.config);
+            let resolved = crate::modules::system_app_apk_for_profile(
+                &spec.id,
+                spec.profile,
+                app,
+                &spec.config,
+            );
             if let Some(path) = resolved {
                 if !out.contains(&path) {
                     out.push(path);
@@ -705,7 +787,8 @@ pub fn system_apks(specs: &[ModuleSpec]) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// One `real` module's declared system app whose host APK is not staged.
+/// One `real` or `microg` module's declared system app whose host APK is not
+/// staged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingSystemApk {
     /// Module that needs it.
@@ -718,7 +801,8 @@ pub struct MissingSystemApk {
     pub staging: String,
 }
 
-/// Return the first `real` module system APK that is missing from disk.
+/// Return the first `real` or `microg` module system APK that is missing from
+/// disk.
 ///
 /// The launcher calls this before staging anything else, so a missing
 /// `com.android.permissioncontroller` or `com.android.webview` provider is a
@@ -728,14 +812,19 @@ pub struct MissingSystemApk {
 pub fn missing_system_apk(specs: &[ModuleSpec]) -> Option<MissingSystemApk> {
     let registry = ModuleRegistry::standard();
     for spec in specs {
-        if spec.profile != Profile::Real {
+        if !matches!(spec.profile, Profile::Real | Profile::Microg) {
             continue;
         }
         let Some(manifest) = registry.manifests().into_iter().find(|m| m.id == spec.id) else {
             continue;
         };
         for app in manifest.system_apps {
-            let resolved = crate::modules::system_app_apk(&spec.id, app, &spec.config);
+            let resolved = crate::modules::system_app_apk_for_profile(
+                &spec.id,
+                spec.profile,
+                app,
+                &spec.config,
+            );
             let missing = resolved
                 .as_ref()
                 .is_none_or(|path| !path.is_file());
@@ -763,6 +852,15 @@ fn staging_hint(module: &str, app: &str, path: &std::path::Path) -> String {
              `tools/release/install.sh`), or point ACOS_PERMISSION_CONTROLLER_APK at \
              a built permissioncontroller.apk, or set services config {{\"apk\": \"...\"}}; \
              the session needs the {} system app to answer requestPermissions",
+            path.display(),
+            app
+        );
+    }
+    if module == crate::modules::gms::MODULE_ID {
+        return format!(
+            "stage the microG APKs at {}: run `tools/gms/fetch-microg.sh` to download and \
+             verify the official microG Services and Companion releases into the host cache; \
+             the session needs the {} package for the microg gms profile",
             path.display(),
             app
         );
@@ -937,12 +1035,17 @@ impl ModuleReport {
 /// name one: the strongest profile it implements.
 #[must_use]
 pub fn default_profile(manifest: &ModuleManifest) -> Profile {
-    manifest
-        .profiles
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(Profile::Stub)
+    for candidate in [
+        Profile::Real,
+        Profile::Scripted,
+        Profile::Stub,
+        Profile::Microg,
+    ] {
+        if manifest.profiles.contains(&candidate) {
+            return candidate;
+        }
+    }
+    Profile::Stub
 }
 
 /// The exact call that attaches a module, embedded in every tombstone.
@@ -1614,6 +1717,19 @@ impl RegistryState {
                 ),
             })?;
         let id_static = self.entries[index].module.manifest().id;
+        if id == crate::modules::gms::MODULE_ID && profile.is_attached() {
+            let current = self.entries[index].profile;
+            if current.is_attached()
+                && (current == Profile::Microg) != (profile == Profile::Microg)
+            {
+                return Err(ServiceError::ModuleRejected {
+                    module: crate::modules::gms::MODULE_ID,
+                    detail: format!(
+                        "gms:{profile} is mutually exclusive with the attached gms:{current} backend in one Session; detach gms first and use a separate Session for each backend"
+                    ),
+                });
+            }
+        }
         self.explicit.insert(id_static);
         self.clear_first_use_hook(host);
         let manifest = self.entries[index].module.manifest();
@@ -1913,6 +2029,7 @@ impl RegistryState {
         host: &mut ServiceHost,
         specs: &[ModuleSpec],
     ) -> Result<Vec<(&'static str, Profile)>> {
+        validate_specs(specs)?;
         // `core` is attached once. A host that already carries it (the zygote
         // host template) is adopted, not installed twice.
         if self.contains("core") && !self.profile("core").is_some_and(Profile::is_attached) {
@@ -3188,7 +3305,14 @@ pub mod conformance {
         // the kit's attach half becomes "every non-off profile is refused". The
         // alternative (falling back to `Stub`) would demand a profile the
         // manifest itself says does not exist.
-        let implemented: Option<Profile> = manifest.profiles.iter().copied().max();
+        let implemented: Option<Profile> = [
+            Profile::Real,
+            Profile::Scripted,
+            Profile::Stub,
+            Profile::Microg,
+        ]
+        .into_iter()
+        .find(|profile| manifest.supports(*profile));
         let default_profile = implemented.unwrap_or(Profile::Off);
         let provides: Vec<&'static str> = manifest.services.iter().map(|s| s.name).collect();
 
@@ -3266,7 +3390,12 @@ pub mod conformance {
             // `off`-only module: attaching it at any profile must be refused by
             // name (never a silent success), a detach is a no-op, and the
             // report says why the module exists at all.
-            for profile in [Profile::Stub, Profile::Scripted, Profile::Real] {
+            for profile in [
+                Profile::Stub,
+                Profile::Scripted,
+                Profile::Real,
+                Profile::Microg,
+            ] {
                 match registry.attach(&mut host, module_id, profile, &ModuleConfig::default()) {
                     Err(ServiceError::ModuleRejected { .. }) => {}
                     other => {

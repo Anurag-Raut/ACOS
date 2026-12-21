@@ -785,7 +785,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                         "required": ["id"],
                         "properties": {
                             "id": {"type": "string", "minLength": 1, "description": "Module id, e.g. `feedback.vibrator` (see acos_capabilities.modules.modules)."},
-                            "profile": {"type": "string", "enum": ["off", "stub", "scripted", "real"], "description": "Requested profile; omit for the module's strongest implemented profile. `off` detaches and the reply says so."},
+                            "profile": {"type": "string", "enum": ["off", "stub", "scripted", "real", "microg"], "description": "Requested profile; omit for the module's strongest implemented profile. `off` detaches and the reply says so."},
                             "config": {"type": "object", "description": "Module configuration object (scripted state, launch config)."}
                         }
                     }
@@ -1236,7 +1236,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                         "description": "`list`/`status` are read-only. `attach`/`detach`/`ctl` need `id`; `replay_intent` needs `intent_id`; `attach`/`detach` are refused for an `at-launch` module."
                     },
                     "id": {"type": "string", "minLength": 1, "description": "Module id for attach/detach/ctl (`location`, `system.settings`, `accessibility`)."},
-                    "profile": {"type": "string", "enum": ["off", "stub", "scripted", "real"], "description": "attach: requested profile; omit for the module's default."},
+                    "profile": {"type": "string", "enum": ["off", "stub", "scripted", "real", "microg"], "description": "attach: requested profile; omit for the module's default."},
                     "config": {"type": "object", "description": "attach: module configuration object."},
                     "ctl_op": {"type": "string", "minLength": 1, "description": "ctl: the module control operation (`set_location`). The module's `controls` in `acos_capabilities` lists them."},
                     "args": {"type": "object", "description": "ctl: operation arguments (`{lat, lng}` for `set_location`)."},
