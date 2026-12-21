@@ -750,6 +750,19 @@ A step that declares `requires_services` is `unsupported` (with
 behaviour the session does not have. The scenario `services:` block needs
 `--engine art`; the Rust VM refuses it.
 
+With `security.keystore` omitted (no spec, no inherited `ACOS_ART_KEYSTORE`),
+the module stays `off` with a lightweight `AndroidKeyStore` first-use provider
+hook and zero vault, file, crypto or owner work. The first authenticated
+`acos.keystore` transaction from a real `KeyStore` or provider-first
+`KeyGenerator`/`KeyPairGenerator`/`SecretKeyFactory`/`KeyFactory` use attaches
+`security.keystore: real` once, reports `auto: first security.keystore
+transaction` on success and failure verdicts, and includes
+`SECURITY_LEVEL_SOFTWARE` in status/report details without exposing any Host
+vault path. Explicit `real` (or inherited enabling values `on|1|software`)
+attaches eagerly; explicit `off` (or inherited disabling/unknown non-empty
+values) installs no host `acos.keystore` node and keeps the honest
+`AndroidKeyStore not found` diagnostic breadcrumb.
+
 **Driving a scripted module mid-run (`service_ctl`).** `service_ctl` is the
 scenario spelling of `acos_services {op: attach|detach}` and
 `acos_service_ctl {module, op, args}` (MCP): it attaches/detaches a module or

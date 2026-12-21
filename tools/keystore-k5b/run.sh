@@ -6,7 +6,9 @@
 #     activity-resumed` (LaunchMain, the same app path the corpus uses).
 #     `security.keystore:real` attaches the software AndroidKeyStore provider
 #     before app code; `security.keystore:off` suppresses any inherited
-#     ACOS_ART_KEYSTORE; omitting the module preserves the legacy env opt-in.
+#     ACOS_ART_KEYSTORE and installs only the diagnostic-off provider; omitting
+#     the module installs the lightweight first-use hook and reconciles
+#     inherited legacy ACOS_ART_KEYSTORE values into the effective spec.
 #   * `fidelity` uses mode `fidelity` (checks then a 15 s hold) so the host can
 #     measure the on-disk keystore file mode and copy it while the guest is
 #     alive. `explicit_real` runs the same checks under a clean environment
@@ -16,8 +18,9 @@
 #     separate `/data/app-data` binds. A's app-data is copied out while A is
 #     alive; B probes A's alias and files by path.
 #   * `default_off` runs the probe APK through `acos launch --engine art` with
-#     no keystore module and no inherited ACOS_ART_KEYSTORE: the real app
-#     session keeps the honest `AndroidKeyStore not found` failure.
+#     explicit `--service security.keystore:off` and no inherited
+#     ACOS_ART_KEYSTORE: the real app session keeps the honest
+#     `AndroidKeyStore not found` failure.
 #   * `explicit_off` runs the app path with `security.keystore:off` and an
 #     inherited ACOS_ART_KEYSTORE=on to prove explicit off wins.
 #   * `inherited_on` runs the app path with the module omitted and an inherited
@@ -475,6 +478,7 @@ phase_default_off() {
     "$ACOS" session destroy > /dev/null 2>&1
     env -u ACOS_ART_KEYSTORE -u ACOS_ART_KEYPROBE_MODE -u ACOS_ART_KEYPROBE_TARGETS \
         "$ACOS" launch "$APK" --engine art --keep --json \
+            --service security.keystore:off \
         > "$dir/launch.json" 2> "$dir/launch.err"
     local rc=$?
     echo "default-off launch rc=$rc" >> "$PROGRESS"

@@ -159,6 +159,9 @@ public final class SoftwareKeyStore extends Provider {
     private static boolean sInstalled;
     private static boolean sOwnerResolved;
     private static boolean sMarkerPrinted;
+    /** True while the omitted-default lightweight first-use provider is installed. */
+    private static boolean sFirstUse;
+    private static final Object sFirstUseLock = new Object();
 
     private SoftwareKeyStore() {
         super(NAME, 2.0, "ACOS session-private software keystore");
@@ -281,6 +284,140 @@ public final class SoftwareKeyStore extends Provider {
      * catch the exception can still see the cause and attach call in
      * {@code acos_logs}.
      */
+    /**
+     * Install the omitted-default lightweight first-use hook (K4).
+     *
+     * <p>Registers only a named {@code AndroidKeyStore} provider whose service
+     * factories activate on the first real JCA use. Nothing else happens here:
+     * no vault or legacy directory is created, no Binder lookup or transaction
+     * runs, and no key material exists until the app asks for a real service.
+     */
+    public static synchronized void installFirstUse(String dataDir) {
+        if (sInstalled) return;
+        sDataDir = new File(dataDir);
+        sLegacyDir = new File(dataDir, "acos-keystore");
+        sDir = null;
+        sOwnerBinder = null;
+        sOwnerPackage = null;
+        sOwnerMode = false;
+        sOwnerResolved = false;
+        sMarkerPrinted = false;
+        sFirstUse = true;
+        if (Security.getProvider(DIAGNOSTIC_NAME) != null) {
+            Security.removeProvider(DIAGNOSTIC_NAME);
+        }
+        if (Security.getProvider(NAME) == null) {
+            Security.addProvider(new FirstUseProvider());
+        }
+        sInstalled = true;
+    }
+
+    private static final class FirstUseProvider extends Provider {
+        private static final long serialVersionUID = 1L;
+
+        FirstUseProvider() {
+            super(NAME, 2.0, "ACOS AndroidKeyStore lightweight first-use hook");
+            putService(new FirstUseService(this, "KeyStore", NAME));
+            putService(new FirstUseService(this, "KeyGenerator", "AES"));
+            putService(new FirstUseService(this, "KeyGenerator", "HmacSHA256"));
+            putService(new FirstUseService(this, "KeyGenerator", "HmacSHA384"));
+            putService(new FirstUseService(this, "KeyGenerator", "HmacSHA512"));
+            putService(new FirstUseService(this, "KeyGenerator", "HmacSHA1"));
+            putService(new FirstUseService(this, "KeyPairGenerator", "RSA"));
+            putService(new FirstUseService(this, "KeyPairGenerator", "EC"));
+            putService(new FirstUseService(this, "SecretKeyFactory", "AES"));
+            putService(new FirstUseService(this, "SecretKeyFactory", "HmacSHA256"));
+            putService(new FirstUseService(this, "SecretKeyFactory", "HmacSHA384"));
+            putService(new FirstUseService(this, "SecretKeyFactory", "HmacSHA512"));
+            putService(new FirstUseService(this, "SecretKeyFactory", "HmacSHA1"));
+            putService(new FirstUseService(this, "KeyFactory", "RSA"));
+            putService(new FirstUseService(this, "KeyFactory", "EC"));
+        }
+    }
+
+    private static final class FirstUseService extends Provider.Service {
+        private final String serviceType;
+        private final String serviceAlgorithm;
+
+        FirstUseService(Provider provider, String type, String algorithm) {
+            super(provider, type, algorithm, SoftwareKeyStore.class.getName(), null, null);
+            this.serviceType = type;
+            this.serviceAlgorithm = algorithm;
+        }
+
+        @Override
+        public Object newInstance(Object parameter) throws java.security.NoSuchAlgorithmException {
+            Provider real = activateFirstUse();
+            Provider.Service service = real.getService(serviceType, serviceAlgorithm);
+            if (service == null) {
+                throw new java.security.NoSuchAlgorithmException(
+                        "AndroidKeyStore has no " + serviceType + "." + serviceAlgorithm);
+            }
+            return service.newInstance(parameter);
+        }
+    }
+
+    /**
+     * First real use: send ONE authenticated owner transaction to the
+     * Session Controller first-use hook, then swap the lightweight provider for
+     * the real software provider. Any failure fails closed: no guest app-data
+     * fallback directory is created and no fake success is returned.
+     */
+    private static Provider activateFirstUse() {
+        synchronized (sFirstUseLock) {
+            if (!sFirstUse) {
+                Provider existing = Security.getProvider(NAME);
+                if (existing instanceof SoftwareKeyStore) return existing;
+                throw new ProviderException("ACOS keystore: first-use provider is inconsistent");
+            }
+            String pkg = sDataDir == null ? null : sDataDir.getName();
+            if (pkg == null || pkg.isEmpty() || ".".equals(pkg) || "..".equals(pkg)) {
+                throw new ProviderException("ACOS keystore: cannot derive package name from " + sDataDir);
+            }
+            IBinder owner = findKeyOwnerBinder();
+            if (owner == null) {
+                throw new ProviderException(
+                        "ACOS keystore: first-use owner acos.keystore is unavailable");
+            }
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(OWNER_DESCRIPTOR);
+                data.writeString(pkg);
+                if (!owner.transact(OP_LIST_ALIASES, data, reply, 0)) {
+                    throw new ProviderException(
+                            "ACOS keystore: first-use owner transaction returned false");
+                }
+                reply.readException();
+                int count = reply.readInt();
+                if (count < 0 || count > 1024) {
+                    throw new ProviderException("ACOS keystore: malformed first-use owner reply");
+                }
+                for (int i = 0; i < count; i++) {
+                    reply.readString();
+                }
+            } catch (ProviderException e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new ProviderException("ACOS keystore: first-use activation failed", t);
+            } finally {
+                reply.recycle();
+                data.recycle();
+            }
+            SoftwareKeyStore real = new SoftwareKeyStore();
+            Security.removeProvider(NAME);
+            Security.addProvider(real);
+            Security.insertProviderAt(new GuardProvider(), 1);
+            sFirstUse = false;
+            sInstalled = true;
+            sOwnerBinder = null;
+            sOwnerPackage = null;
+            sOwnerMode = false;
+            sOwnerResolved = false;
+            return real;
+        }
+    }
+
     public static synchronized void installDiagnosticOff() {
         if (Security.getProvider(NAME) != null || Security.getProvider(DIAGNOSTIC_NAME) != null) {
             return;
@@ -669,6 +806,7 @@ public final class SoftwareKeyStore extends Provider {
      * no product path calls this.
      */
     public static synchronized void resetForTest(File dir) {
+        sFirstUse = false;
         sOwnerMode = false;
         sOwnerResolved = true;
         sOwnerBinder = null;
@@ -692,6 +830,7 @@ public final class SoftwareKeyStore extends Provider {
      * next call resolves the Session owner again.
      */
     public static synchronized void restoreOwnerModeForTest(File appDataDir) {
+        sFirstUse = false;
         sDataDir = appDataDir;
         sLegacyDir = appDataDir == null ? null : new File(appDataDir, "acos-keystore");
         sDir = null;

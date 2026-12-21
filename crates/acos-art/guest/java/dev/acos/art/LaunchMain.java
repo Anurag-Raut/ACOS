@@ -290,18 +290,23 @@ public final class LaunchMain {
         // A device's zygote installs the AndroidKeyStore provider once, before
         // any app process exists (ZygoteInit.warmUpJcaProviders). ACOS starts
         // dalvikvm64 directly, so the software provider is installed here —
-        // before app code, which is where the platform has it. Session-private
-        // storage: keys live under this run's /data/app-data only.
+        // before app code, which is where the platform has it.
         //
-        // OPT-IN: the provider is a compatibility shim (exportable software
-        // keys, no KeyInfo/attestation claims), not device security. It is off
-        // unless `ACOS_ART_KEYSTORE=on` so a normal run keeps the honest
-        // "AndroidKeyStore not found" failure until the K5b fix list lands.
+        // Three modes (K4):
+        //  - explicit real / legacy enabling (`on|1|software`): eager real
+        //    provider backed by the Session-private vault (ACOS_ART_KEYSTORE=on).
+        //  - explicit off (ACOS_ART_KEYSTORE=off): diagnostic-off provider only,
+        //    `AndroidKeyStore not found` plus the loud logcat breadcrumb.
+        //  - omitted default (unset/empty/auto): lightweight first-use provider
+        //    hook with zero vault/Binder/crypto work until the app really uses
+        //    AndroidKeyStore; then it attaches the real provider once.
         try {
             String ks = System.getenv("ACOS_ART_KEYSTORE");
             String mode = ks == null ? "" : ks.trim();
             if ("on".equalsIgnoreCase(mode) || "1".equals(mode) || "software".equalsIgnoreCase(mode)) {
                 SoftwareKeyStore.install("/data/app-data/" + sPkg);
+            } else if (mode.length() == 0 || "auto".equalsIgnoreCase(mode)) {
+                SoftwareKeyStore.installFirstUse("/data/app-data/" + sPkg);
             } else {
                 SoftwareKeyStore.installDiagnosticOff();
             }

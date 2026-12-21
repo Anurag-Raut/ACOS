@@ -5191,3 +5191,76 @@ All heavy builds, tests, and guest runs used `TMPDIR=/tmp`, `source tools/dev/ag
 ### Metrics impact
 
 No release metric table, baseline, module count, or startup-path baseline changed. Finding #6 adds one helper and deferred map reconciliation on orientation drains; finding #7 only changes stale-session sweep ordering and owner liveness decisions. #9 measured existing T2 env value size and existing X storage mount/disk behavior without altering either path. No performance claim is made. Raw evidence stays under `/home/user/acos-evidence/v0100/SJ-fix-art/`; the worktree's disposable `.cache/target` is removed after evidence collection, and no shared cache, sysroot, broker, or other builder target is touched.
+
+## K4 · Activate software keystore on first use (`v0100/finish-k4`)
+
+| Item | Result |
+|---|---|
+| Slice | K4 PASS |
+| Branch | `v0100/finish-k4` |
+| Base | `0b32c1534d8be503efea9d3b44be979a864e78de` (`origin/release/0.10.0`) |
+| Head | This commit (report committed with scoped work) |
+| Changed files | `crates/acos-services/src/module.rs`, `crates/acos-services/src/modules/auto_attach.rs`, `crates/acos-services/src/modules/keystore.rs`, `crates/acos-services/tests/keystore_module.rs`, `crates/acos-services/tests/keystore_owner.rs`, `crates/acos-art/src/launch.rs`, `crates/acos-art/src/lib.rs`, `crates/acos-art/src/panel_touch_tests.rs`, `crates/acos-art/src/zygote_prod.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-art/guest/java/dev/acos/art/SoftwareKeyStore.java`, `research/zygote-proto/shim/z2fork.c`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`, `scenarios/keystore-first-use.yaml`, `scenarios/negative/keystore-first-use-wrong.yaml`, `scenarios/keystore-off.yaml`, `scenarios/negative/security-keystore-off-wrong.yaml`, `tools/keystore-k5b/run.sh`, `docs/AGENT_GUIDE.md`, `docs/MODULES.md`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
+| Rust tests | `release_guard cargo test -p acos-services --test keystore_module`: `9 passed; 0 failed` (4 new K4 tests + 5 existing); `--test keystore_owner`: `26 passed; 0 failed`; `--test modules_doc`: `2 passed; 0 failed`; acos-art `resolve_keystore_env_handles_real_explicit_off_and_inherited`: `1 passed`; `zygote_session_launcher_publishes_keystore_mode_on_off_auto`: `1 passed` |
+| K5b regression | `fidelity`: PASS, exact `100/100` named checks unchanged; `default_off`: PASS, `2/2` (`default_off.not_found`, `default_off.provider_absent` with `ACOSKeyStoreDiagnostic` only) |
+| Scenario pair (new) | `ok=True total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0`; `keystore-first-use` PASS (`KEYPROBE mode=first_use pass=4 fail=0`); `negative/keystore-first-use-wrong` failed with exact `ASSERTION_FAILED` (`expected text exactly "KEYPROBE mode=first_use pass=4 fail=1", got text "KEYPROBE mode=first_use pass=4 fail=0"`) |
+| Scenario pair (updated) | `ok=True total=4 passed=3 pinned_failed=1 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0`; `keystore-off` PASS (explicit `off`, host no node, honest failure + `ACOSKeyStore` diagnostic log), `keystore-software` and `keystore-software-limits` PASS, `negative/security-keystore-off-wrong` failed with exact `ASSERTION_FAILED` |
+| Docs, layout, diff | MCP docs `1`, `documentation_args` `4`, `guide` `14` passed; `modules_doc` `2` passed; `tools/verify/check-layout.sh`: `check-layout: ok`; `git diff --check`: exit 0; explorer JSON valid, zero `</script>` in `#app-data`, 170 `repo_refs` all exist, `node --check` exit 0 |
+| Release / fixture build | `release_build`: exit 0 (warnings only); `ACOS_APP_ONLY=keystore-probe tools/build/build-apps.sh`: exit 0, `keystore-probe.apk` 49,555 bytes |
+| Raw evidence | `/home/user/acos-evidence/v0100/K4/` (test logs, K5b logs, scenario logs, workability JSON, host/startup measurement logs; outside Git) |
+| Report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Commands and counts
+
+```bash
+source tools/dev/agent-env.sh; export CARGO_TARGET_DIR="$PWD/.cache/target"
+release_build                                                      # exit 0
+ACOS_APP_ONLY=keystore-probe release_guard tools/build/build-apps.sh # exit 0, 49,555 bytes
+release_guard cargo test -p acos-services --test keystore_module   # 9 passed; 0 failed
+cargo test -p acos-services --test keystore_owner --test modules_doc # 26 + 2 passed; 0 failed
+cargo test -p acos-art --lib resolve_keystore_env_handles_real_explicit_off_and_inherited # 1 passed
+cargo test -p acos-art --lib zygote_session_launcher_publishes_keystore_mode_on_off_auto # 1 passed
+tools/keystore-k5b/run.sh "$run/fidelity" fidelity                 # PASS 100/100 exact named checks
+tools/keystore-k5b/run.sh "$run/default_off" default_off           # PASS 2/2
+release_guard cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md # exit 0
+cargo test -p acos-mcp --test docs --test guide --test documentation_args # 1 + 14 + 4 passed
+release_scenarios "scenario:keystore-first-use,scenario:negative/keystore-first-use-wrong" # passed=1 pinned_failed=1
+release_scenarios "scenario:keystore-off,scenario:negative/security-keystore-off-wrong,scenario:keystore-software" # passed=3 pinned_failed=1
+tools/verify/check-layout.sh && git diff --check                  # ok / exit 0
+```
+
+All heavy builds and runs used the brief's `release_guard`/`art_run` wrappers (`run-exclusive.sh` plus `guarded.sh --mem 12G --time 1800`), private sockets, and disposable target `.cache/target`.
+
+### Behavior and design
+
+- **Three `security.keystore` launch states:** explicit `real` or inherited enabling (`on|1|software`) attaches the Session-private vault provider eagerly (`ACOS_ART_KEYSTORE=on`, reconciled into `Profile::Real`). Explicit `off` or any inherited non-empty, non-enabling value attaches the diagnostic-off guest provider only (`ACOS_ART_KEYSTORE=off`, reconciled into `Profile::Off`), installs no host `acos.keystore` node and keeps the honest `AndroidKeyStore not found` plus `ACOSKeyStore` `UNSUPPORTED_ANDROID_API` log. Omitted default (no spec, blank/absent inherited variable) resolves to `auto`: host installs a lightweight `acos.keystore` node + one-shot hook carrying the Session-private vault path, while guest installs `FirstUseProvider`. No vault directory, file, crypto, owner state or Binder lookup/transaction happens until real JCA use.
+- **First real use:** `KeyStore.getInstance("AndroidKeyStore")` or explicit provider-first `KeyGenerator`/`KeyPairGenerator`/`SecretKeyFactory`/`KeyFactory` access calls `FirstUseProvider` service `newInstance`, which sends exactly one authenticated `acos.keystore` `OP_LIST_ALIASES` transaction and validates the reply. The host hook validates exact owner descriptor/code/package/trailing bytes and authenticates caller UID/PID through `PmsState::packages_for_uid`, then marks the attempt and calls `attach_inner(Profile::Real)` with the injected vault config before serving the transaction. The guest swaps in the real `SoftwareKeyStore` provider + `GuardProvider` at position 1 and clears owner state for lazy resolution. Report/status rows carry `auto: first security.keystore transaction` and `details.security_level: SECURITY_LEVEL_SOFTWARE`, and never contain the Host vault path.
+- **Atomic failure:** a failed backend/config attach records the attempt + exact `auto` label on the failure verdict/status, returns the error and leaves the profile `off`; the lightweight node remains without a hook for structured `UNSUPPORTED_ANDROID_API`, and the guest throws `ProviderException` without app-data fallback or fake success. The label is also preserved on failure verdicts.
+- **Zygote and secondary paths:** `write_zygote_session_keystore` publishes `keystore.env` (`on|off|auto`, mode 0600, atomic) and `z2fork.c` reads it fail-closed before hiding `/sessions`, exporting `ACOS_ART_KEYSTORE`. Secondary processes use the same resolved env. No DEX scan or forged log message can trigger attach.
+- **Scenario/fixture updates:** `keystore-off.yaml` and its negative twin now declare explicit `services: [{id: security.keystore, profile: off}]`; `tools/keystore-k5b/run.sh` `default_off` passes `--service security.keystore:off`; `keystore-probe` adds `first_use` (4 checks) while all 100 K5b fidelity checks stayed intact.
+
+### Measurements (unused default vs diagnostic-off path)
+
+- Host attach, 2,000 iterations after 50 warmups per mode (`host_attach_measure.log`):
+
+| Mode | Mean ns/attach | Vault created |
+|---|---:|---|
+| Omitted default (lightweight node + hook) | 86,856.3 | no |
+| Explicit off (no node/hook) | 89,048.3 | no |
+| Explicit real (owner + vault config) | 91,453.7 | no |
+
+  The omitted-default hook is within measurement noise of the explicit-off path (about `-2.2 µs`, ~2.5%); no named lookup or eager startup work occurs.
+
+- Guest startup, `counter.apk` (does not touch AndroidKeyStore), 20 alternating `acos-art launch --until activity-resumed` runs per mode under exclusive guard (`launch_startup_measure.log`): explicit off median 135.5 ms (range 115–157 ms), omitted default median 133.5 ms (range 115–152 ms); all 40 runs had `outcome=ok`, `guest_exit=0`, and created zero `.keystore-vault` or `acos-keystore` directories. No startup regression; zero unused vault/file/crypto/owner work.
+
+### Unresolved failures and limitations
+
+- No failing named Rust test, release build, fixture build, K5b phase, scenario, doc check, layout check, or diff check remains.
+- Software backing only: no TEE/StrongBox, attestation, or user-auth/biometric-bound keys; unchanged from K2C/K5b.
+- Read-only first use (`LIST_ALIASES`) attaches lazily without creating the vault directory; the vault is created on the first write, matching owner laziness.
+- Full tier-3 sweep and release metric runs were not part of this slice; no release metric table changed.
+- Raw evidence stays under `/home/user/acos-evidence/v0100/K4/`; the temporary measurement example and fixture were not committed, and only this worktree's disposable `.cache/target` is removed after evidence collection.
+
+### Metrics impact
+
+No release metric table, baseline, module count, or startup-path baseline changed. The omitted-default hook adds one lightweight host node + one-shot hook only while unused and adds no measurable startup cost versus explicit off; explicit real and K5b fidelity behavior are unchanged. Raw evidence remains outside Git.

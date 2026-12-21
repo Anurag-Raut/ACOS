@@ -126,6 +126,7 @@ public final class KeystoreProbe {
         boolean diagnosticPresent =
                 java.security.Security.getProvider("ACOSKeyStoreDiagnostic") != null;
         if (!"default_off".equals(mode) && !"launch_fidelity".equals(mode)
+                && !"first_use".equals(mode)
                 && !providerPresent && !diagnosticPresent) {
             mkdirs(dataDir);
             dev.acos.art.SoftwareKeyStore.install(dataDir.getParentFile().getPath());
@@ -141,6 +142,8 @@ public final class KeystoreProbe {
                 retention();
             } else if ("launch_fidelity".equals(mode)) {
                 fidelityChecks();
+            } else if ("first_use".equals(mode)) {
+                firstUse();
             } else if ("owner".equals(mode)) {
                 ownerMode();
             } else if ("isolation".equals(mode)) {
@@ -265,6 +268,41 @@ public final class KeystoreProbe {
     }
 
     /** Item 3: with no ACOS_ART_KEYSTORE the honest failure must survive. */
+    /**
+     * K4 first-use: the omitted-default lightweight provider activates on the
+     * first real JCA use. This mode uses a direct provider-first
+     * {@code KeyGenerator} call first (no {@code KeyStore.getInstance} before
+     * it), then verifies the real store and software security level.
+     */
+    private void firstUse() throws Exception {
+        check("first_use.provider",
+                java.security.Security.getProvider("AndroidKeyStore") != null,
+                "providers=" + providerNames());
+        KeyGenerator kg = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        kg.init(new KeyGenParameterSpec.Builder("first_use_aes",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build());
+        SecretKey key = kg.generateKey();
+        check("first_use.generator_key", key != null && key.getAlgorithm() != null,
+                "key=" + key);
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        check("first_use.keystore_alias",
+                ks.containsAlias("first_use_aes")
+                        && ks.getKey("first_use_aes", null) != null,
+                "alias=first_use_aes");
+        SecretKeyFactory skf = SecretKeyFactory.getInstance("AES", "AndroidKeyStore");
+        KeyInfo info = (KeyInfo) skf.getKeySpec(key, KeyInfo.class);
+        check("first_use.security_level_software",
+                !info.isInsideSecureHardware()
+                        && info.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_SOFTWARE,
+                "insideSecureHardware=" + info.isInsideSecureHardware()
+                        + " securityLevel=" + info.getSecurityLevel());
+    }
+
     private void defaultOff() {
         String outcome;
         boolean honest;

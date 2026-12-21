@@ -9,6 +9,10 @@ use crate::permissions::{protection_bits, PermissionStore};
 /// valid `ISessionManager.createSession` transaction.
 pub const MEDIA_FIRST_USE_AUTO: &str = "first media.session transaction";
 
+/// The exact `auto` reason recorded when `security.keystore` attaches on its
+/// first authenticated `acos.keystore` transaction.
+pub const KEYSTORE_FIRST_USE_AUTO: &str = "first security.keystore transaction";
+
 pub fn dangerous_permission_reason(manifest: &Manifest) -> Option<String> {
     let declared_dangerous: Vec<&str> = manifest
         .permissions

@@ -619,6 +619,46 @@ static long z4_elf_symbol(u64 map_start, const char *name, u64 *addr_out) {
   return -ENOENT;
 }
 
+/* K4: read `/sessions/<tag>/keystore.env` (exactly `on`, `off`, or `auto`).
+ * Missing file means omitted-default `auto`; malformed content fails closed. */
+static long z4_apply_keystore(int tag) {
+  char path[64];
+  char buf[16];
+  char *p = z2_append(path, "/sessions/");
+  p = z4_append_int(p, tag);
+  p = z2_append(p, "/keystore.env");
+  *p = 0;
+  long fd = z2_sys4(SYS_openat, AT_FDCWD, (long)path, O_CLOEXEC | O_NOFOLLOW, 0);
+  long mode_len = 0;
+  const char *mode = "auto";
+  if (fd >= 0) {
+    long n = z2_sys3(SYS_read, fd, (long)buf, (long)sizeof(buf) - 1);
+    z2_sys1(SYS_close, fd);
+    if (n < 0) return n;
+    if (n >= (long)sizeof(buf) - 1) return -EINVAL;
+    if (n > 0 && buf[n - 1] == '\n') n--;
+    if (n == 2 && buf[0] == 'o' && buf[1] == 'n') mode = "on";
+    else if (n == 3 && buf[0] == 'o' && buf[1] == 'f' && buf[2] == 'f') mode = "off";
+    else if (n == 4 && buf[0] == 'a' && buf[1] == 'u' && buf[2] == 't'
+             && buf[3] == 'o') mode = "auto";
+    else return -EINVAL;
+    mode_len = n;
+  } else if (fd != -ENOENT) {
+    return fd;
+  }
+  (void)mode_len;
+  u64 libc_base = 0;
+  long r = z4_libc_base(&libc_base);
+  if (r < 0) return r;
+  u64 setenv_addr = 0;
+  r = z4_elf_symbol(libc_base, "setenv", &setenv_addr);
+  if (r < 0) return r;
+  typedef int (*z4_setenv_fn)(const char *, const char *, int);
+  z4_setenv_fn fn = (z4_setenv_fn)(u64)setenv_addr;
+  if (fn("ACOS_ART_KEYSTORE", mode, 1) != 0) return -EINVAL;
+  return 0;
+}
+
 /* X1Z: export the session's launch Intent bytes in the child process before
  * the app runs. `LaunchMain.hostLaunchIntent()` reads this environment variable
  * at call time. Missing file means no Intent. Malformed content fails closed. */
@@ -1117,6 +1157,8 @@ EXPORT jint Java_dev_acos_z1_Nat_spawnSession(void *env, void *cls, jint tag) {
     z2_sys1(SYS_close, ffd);
     long intent_rc = z4_apply_intent(tag);
     if (intent_rc < 0) return (jint)intent_rc;
+    long keystore_rc = z4_apply_keystore(tag);
+    if (keystore_rc < 0) return (jint)keystore_rc;
     /* X1Z: the shared source trees are no longer needed; hide them before any
      * app code runs. `/session-data` is optional only when absent (older Z4). */
     z2_rc[9] = z4_hide_source("/sessions", 0);

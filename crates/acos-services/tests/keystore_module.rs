@@ -175,3 +175,322 @@ fn registry_refuses_live_attach_and_reports_at_launch() {
         "live attach refusal must direct caller to acos_launch: {msg:?}"
     );
 }
+
+// ---------------------------------------------------------------- K4 first use
+
+use std::sync::{Arc, Barrier, Mutex};
+
+use acos_parcel::registry::{pop_calling_identity, push_calling_identity};
+use acos_parcel::Parcel;
+use acos_services::module::SessionModules;
+use acos_services::modules::keystore::{
+    op, SERVICE_DESCRIPTOR, SERVICE_NAME, VAULT_DIR_KEY,
+};
+use acos_services::ServiceError;
+
+const K4_AUTO: &str = "first security.keystore transaction";
+const K4_UID: u32 = 10_450;
+const K4_PKG: &str = "dev.acos.fixtures.keystoreprobe";
+
+struct K4Identity;
+
+impl K4Identity {
+    fn enter(uid: u32, pid: i32) -> Self {
+        push_calling_identity(uid, pid);
+        Self
+    }
+}
+
+impl Drop for K4Identity {
+    fn drop(&mut self) {
+        let _ = pop_calling_identity();
+    }
+}
+
+fn k4_bind_packages(session: &mut SessionModules, entries: &[(u32, &str)]) {
+    let pms = session.host_mut().pms_state().expect("pms state");
+    let mut state = pms.lock().expect("lock pms");
+    state.uid_packages = entries
+        .iter()
+        .map(|(uid, pkg)| (*uid as i32, (*pkg).to_string()))
+        .collect();
+}
+
+fn k4_list_aliases(package: &str) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_interface_token(SERVICE_DESCRIPTOR)
+        .expect("interface token");
+    data.write_string16(package).expect("package");
+    data.set_data_position(0);
+    data
+}
+
+fn k4_attach_omitted(vault: &std::path::Path) -> SessionModules {
+    let mut session = SessionModules::new();
+    session.set_keystore_vault(Some(vault.to_path_buf()));
+    session.attach(&[]).expect("omitted default attaches");
+    session
+}
+
+fn k4_send(
+    session: &mut SessionModules,
+    package: &str,
+) -> Result<(), ServiceError> {
+    let binder = session
+        .host_mut()
+        .check_service(SERVICE_NAME)
+        .expect("lookup")
+        .expect("acos.keystore binder");
+    let mut data = k4_list_aliases(package);
+    let mut reply = Parcel::new();
+    session
+        .host_mut()
+        .transact(binder, op::LIST_ALIASES, &mut data, &mut reply, 0)
+        .map(|_| ())
+}
+
+fn k4_status_row(status: &serde_json::Value) -> &serde_json::Value {
+    status["modules"]
+        .as_array()
+        .expect("modules array")
+        .iter()
+        .find(|row| row["id"].as_str() == Some(MODULE_ID))
+        .expect("keystore status row")
+}
+
+fn k4_verdict_row(rows: &[serde_json::Value]) -> &serde_json::Value {
+    rows.iter()
+        .find(|row| row["id"].as_str() == Some(MODULE_ID))
+        .expect("keystore verdict row")
+}
+
+#[test]
+fn k4_unused_default_keeps_no_vault_work_until_first_real_use() {
+    let root = std::env::temp_dir().join(format!(
+        "acos-k4-unused-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("root");
+    let app_data = root.join("app-data");
+    std::fs::create_dir_all(&app_data).expect("app-data");
+    let vault = k4_vault_path(&app_data);
+    let mut session = k4_attach_omitted(&vault);
+
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
+    assert!(!vault.exists(), "unused default must not create the vault");
+    let files: Vec<_> = std::fs::read_dir(&app_data)
+        .expect("app-data")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert!(files.is_empty(), "no guest app-data files: {files:?}");
+    let binder = session
+        .host_mut()
+        .check_service(SERVICE_NAME)
+        .expect("lookup")
+        .expect("lightweight node");
+    assert_eq!(session.host().descriptor_of(binder), Some(SERVICE_DESCRIPTOR));
+    assert!(session.host().has_first_use_hook(binder));
+    let verdict = session.registry().verdict_modules();
+    let row = k4_verdict_row(&verdict);
+    assert!(row["auto"].is_null());
+    assert_eq!(row["state"], "off");
+    let status = session.registry().status_json();
+    let status_row = k4_status_row(&status);
+    assert_eq!(status_row["details"]["security_level"], "SECURITY_LEVEL_SOFTWARE");
+    assert!(
+        !status_row.to_string().contains(&vault.to_string_lossy().to_string()),
+        "status must never expose the Host vault path: {status_row}"
+    );
+
+    // Unauthenticated traffic does not attach and gets the structured refusal
+    // from the lightweight node.
+    k4_bind_packages(&mut session, &[(K4_UID, K4_PKG)]);
+    let error = {
+        let _identity = K4Identity::enter(K4_UID, 4100);
+        k4_send(&mut session, "other.package").expect_err("foreign package")
+    };
+    assert!(
+        matches!(
+            error,
+            ServiceError::ModuleUnavailable { module: MODULE_ID, .. }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
+    assert!(k4_verdict_row(&session.registry().verdict_modules())["auto"].is_null());
+    assert!(!vault.exists());
+
+    // First authenticated use attaches real once with the exact auto label.
+    {
+        let _identity = K4Identity::enter(K4_UID, 4100);
+        k4_send(&mut session, K4_PKG).expect("first authenticated use");
+    }
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Real));
+    let verdict = session.registry().verdict_modules();
+    let row = k4_verdict_row(&verdict);
+    assert_eq!(row["auto"], K4_AUTO);
+    assert_eq!(row["profile"], "real");
+    assert_eq!(row["details"]["security_level"], "SECURITY_LEVEL_SOFTWARE");
+    assert!(
+        !verdict.iter().any(|r| r.to_string().contains(&vault.to_string_lossy().to_string())),
+        "verdict must never expose the Host vault path"
+    );
+    let status = session.registry().status_json();
+    let status_row = k4_status_row(&status);
+    assert_eq!(status_row["auto"], K4_AUTO);
+    assert_eq!(status_row["details"]["security_level"], "SECURITY_LEVEL_SOFTWARE");
+    assert!(
+        !status_row.to_string().contains(&vault.to_string_lossy().to_string()),
+        "status must never expose the Host vault path"
+    );
+    // LIST_ALIASES is read-only: the vault is still created only on a write.
+    assert!(!vault.exists(), "first read attaches lazily without creating the vault");
+    assert_eq!(session.host().descriptor_of(binder), Some(SERVICE_DESCRIPTOR));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn k4_vault_path(app_data: &std::path::Path) -> std::path::PathBuf {
+    let name = app_data
+        .file_name()
+        .expect("name")
+        .to_string_lossy()
+        .into_owned();
+    app_data.with_file_name(format!("{name}.keystore-vault"))
+}
+
+#[test]
+fn k4_explicit_off_has_no_node_or_hook_and_explicit_real_has_no_auto_label() {
+    let mut off = SessionModules::new();
+    off.set_keystore_vault(Some(std::path::PathBuf::from("/tmp/never-created-k4")));
+    off.attach(&[ModuleSpec::new(MODULE_ID, Profile::Off)])
+        .expect("explicit off");
+    assert!(
+        off.host_mut()
+            .check_service(SERVICE_NAME)
+            .expect("lookup")
+            .is_none(),
+        "explicit off must install no acos.keystore node"
+    );
+    assert!(k4_verdict_row(&off.registry().verdict_modules())["auto"].is_null());
+
+    let vault = std::path::PathBuf::from("/tmp/acos-k4-explicit-real-never-created");
+    let config = ModuleConfig::from_json(
+        MODULE_ID,
+        &json!({VAULT_DIR_KEY: vault.to_string_lossy()}),
+    )
+    .expect("config");
+    let mut real = SessionModules::new();
+    real.set_keystore_vault(Some(vault.clone()));
+    real.attach(&[ModuleSpec {
+        id: MODULE_ID.to_string(),
+        profile: Profile::Real,
+        config,
+        auto: None,
+    }])
+    .expect("explicit real");
+    assert_eq!(real.registry().profile(MODULE_ID), Some(Profile::Real));
+    let binder = real
+        .host_mut()
+        .check_service(SERVICE_NAME)
+        .expect("lookup")
+        .expect("real node");
+    assert_eq!(real.host().descriptor_of(binder), Some(SERVICE_DESCRIPTOR));
+    assert!(!real.host().has_first_use_hook(binder));
+    assert!(k4_verdict_row(&real.registry().verdict_modules())["auto"].is_null());
+    assert!(!vault.exists());
+}
+
+#[test]
+fn k4_concurrent_first_use_across_threads_serializes_once() {
+    let root = std::env::temp_dir().join(format!(
+        "acos-k4-concurrent-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("root");
+    let app_data = root.join("app-data");
+    std::fs::create_dir_all(&app_data).expect("app-data");
+    let vault = k4_vault_path(&app_data);
+    let mut session = k4_attach_omitted(&vault);
+    k4_bind_packages(&mut session, &[(K4_UID, K4_PKG), (K4_UID, "dev.acos.fixtures.second")]);
+    let shared = Arc::new(Mutex::new(session));
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for (package, pid) in [(K4_PKG, 4201), ("dev.acos.fixtures.second", 4202)] {
+        let shared = Arc::clone(&shared);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let _identity = K4Identity::enter(K4_UID, pid);
+            barrier.wait();
+            let mut session = shared.lock().expect("session lock");
+            k4_send(&mut session, package)
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("thread").expect("first use succeeds");
+    }
+    let session = shared.lock().expect("session lock");
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Real));
+    assert_eq!(
+        k4_verdict_row(&session.registry().verdict_modules())["auto"],
+        K4_AUTO
+    );
+    assert!(!vault.exists(), "read-only first use creates no vault");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn k4_failed_first_use_fails_atomically_with_label_and_no_fallback() {
+    use std::os::unix::ffi::OsStringExt;
+    let bad_vault = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', b'b', 0xff]));
+    let mut session = SessionModules::new();
+    session.set_keystore_vault(Some(bad_vault));
+    session.attach(&[]).expect("omitted default");
+    k4_bind_packages(&mut session, &[(K4_UID, K4_PKG)]);
+    let error = {
+        let _identity = K4Identity::enter(K4_UID, 4301);
+        k4_send(&mut session, K4_PKG).expect_err("first use fails closed")
+    };
+    assert!(
+        matches!(
+            error,
+            ServiceError::ModuleRejected { module: MODULE_ID, ref detail }
+                if detail.contains("not valid UTF-8")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
+    let verdict = session.registry().verdict_modules();
+    let row = k4_verdict_row(&verdict);
+    assert_eq!(row["auto"], K4_AUTO, "failure verdict carries the exact label");
+    assert_eq!(row["state"], "off");
+    assert_eq!(row["details"]["security_level"], "SECURITY_LEVEL_SOFTWARE");
+    let binder = session
+        .host_mut()
+        .check_service(SERVICE_NAME)
+        .expect("lookup")
+        .expect("lightweight node remains");
+    assert_eq!(session.host().descriptor_of(binder), Some(SERVICE_DESCRIPTOR));
+    assert!(!session.host().has_first_use_hook(binder), "one attempt only");
+    // Subsequent traffic is refused by the lightweight node; no retry, no fallback.
+    let error = {
+        let _identity = K4Identity::enter(K4_UID, 4301);
+        k4_send(&mut session, K4_PKG).expect_err("no fake success after failure")
+    };
+    assert!(
+        matches!(error, ServiceError::ModuleUnavailable { module: MODULE_ID, .. }),
+        "{error:?}"
+    );
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
+    assert_eq!(
+        k4_verdict_row(&session.registry().verdict_modules())["auto"],
+        K4_AUTO
+    );
+}

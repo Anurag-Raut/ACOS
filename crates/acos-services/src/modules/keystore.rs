@@ -229,9 +229,12 @@ fn manifest_ref() -> &'static ModuleManifest {
                   non-hardware-backed): AES-256-GCM/CBC/CTR/ECB, HmacSHA1/256/384/512, RSA/EC \
                   keys and self-signed X.509 chains with typed key lifecycle and metadata owned \
                   by the Session-private host vault outside guest mounts (no \
-                  /data/app-data/<pkg>/acos-keystore key files when acos.keystore is bound); no \
-                  TEE/StrongBox, no attestation, no user-auth/biometric-bound keys (`off` fails \
-                  honestly with AndroidKeyStore not found + diagnostic log breadcrumb)",
+                  /data/app-data/<pkg>/acos-keystore key files when acos.keystore is bound); \
+                  when omitted, a lightweight first-use hook waits with zero vault work and \
+                  attaches real on the first authenticated acos.keystore transaction \
+                  (auto: first security.keystore transaction); explicit off fails honestly \
+                  with AndroidKeyStore not found + diagnostic log breadcrumb; no TEE/StrongBox, \
+                  no attestation, no user-auth/biometric-bound keys",
         services: &[],
         replaces: &[],
         process_initializers: &[],
@@ -305,6 +308,71 @@ pub fn inject_vault_dir(specs: &mut [ModuleSpec], vault: &Path) -> Result<()> {
         spec.config = ModuleConfig::from_json(MODULE_ID, &value)?;
     }
     Ok(())
+}
+
+/// Reconcile this module's wire-level first-use trigger: the exact owner
+/// interface token, `OP_LIST_ALIASES (11)`, and one non-empty claimed package
+/// with no trailing bytes. Malformed or unrelated requests return `None` and
+/// are forwarded to the lightweight node unchanged.
+#[must_use]
+pub fn parse_first_use_claim(data: &acos_parcel::Parcel) -> Option<String> {
+    let mut token_check = data.clone();
+    token_check.set_data_position(0);
+    if !matches!(
+        token_check.peek_interface_token(),
+        Ok(Some(descriptor)) if descriptor == SERVICE_DESCRIPTOR
+    ) {
+        return None;
+    }
+    let mut parcel = data.clone();
+    parcel.set_data_position(0);
+    parcel.enforce_interface(SERVICE_DESCRIPTOR).ok()?;
+    let claimed = parcel.read_string16().ok().flatten()?;
+    if claimed.is_empty() || claimed.len() > MAX_PACKAGE_LEN {
+        return None;
+    }
+    (parcel.data_position() == parcel.data_size()).then_some(claimed)
+}
+
+/// True when `code` is the owner transaction that triggers lazy first use.
+#[must_use]
+pub fn is_first_use_op(code: u32) -> bool {
+    code == op::LIST_ALIASES
+}
+
+/// Lightweight `acos.keystore` node installed while the omitted module waits
+/// for its first real use. Before first use it answers the honest structured
+/// `UNSUPPORTED_ANDROID_API`; after attach the real owner replaces it in place.
+pub struct KeystoreFirstUseNode;
+
+impl ServiceObject for KeystoreFirstUseNode {
+    fn call(
+        &mut self,
+        interface: &str,
+        /*method*/ _method: &acos_aidl::MethodInfo,
+        /*args*/ _args: &[crate::value::Value],
+    ) -> Result<CallResult> {
+        Err(first_use_unavailable(interface))
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        _code: u32,
+        _data: &mut acos_parcel::Parcel,
+        _reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        Err(first_use_unavailable(interface))
+    }
+}
+
+fn first_use_unavailable(interface: &str) -> ServiceError {
+    ServiceError::ModuleUnavailable {
+        service: SERVICE_NAME.to_string(),
+        interface: interface.to_string(),
+        module: MODULE_ID,
+        attach: crate::module::attach_call(MODULE_ID, Profile::Real),
+    }
 }
 
 fn security_error() -> ServiceError {
@@ -3827,20 +3895,20 @@ impl Module for KeystoreModule {
                  /data/app-data/<pkg>/{KEYSTORE_DIR_SUFFIX} key files when acos.keystore is bound); \
                  no TEE/StrongBox, no attestation, no user-auth/biometric-bound keys"
             ));
-            report.details = Some(json!({
-                "provider": PROVIDER_NAME,
-                "backing": "software",
-                "security_level": "SECURITY_LEVEL_SOFTWARE",
-                "inside_secure_hardware": false,
-                "strongbox": false,
-                "attestation": false,
-                "user_auth": false,
-                "storage": format!(
-                    "Session-private host vault outside guest mounts (no \
-                     /data/app-data/<package>/{KEYSTORE_DIR_SUFFIX} key files)"
-                ),
-            }));
         }
+        report.details = Some(json!({
+            "provider": PROVIDER_NAME,
+            "backing": "software",
+            "security_level": "SECURITY_LEVEL_SOFTWARE",
+            "inside_secure_hardware": false,
+            "strongbox": false,
+            "attestation": false,
+            "user_auth": false,
+            "storage": format!(
+                "Session-private host vault outside guest mounts (no \
+                 /data/app-data/<package>/{KEYSTORE_DIR_SUFFIX} key files)"
+            ),
+        }));
         report
     }
 }
