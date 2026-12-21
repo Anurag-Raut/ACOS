@@ -5264,3 +5264,112 @@ All heavy builds and runs used the brief's `release_guard`/`art_run` wrappers (`
 ### Metrics impact
 
 No release metric table, baseline, module count, or startup-path baseline changed. The omitted-default hook adds one lightweight host node + one-shot hook only while unused and adds no measurable startup cost versus explicit off; explicit real and K5b fidelity behavior are unchanged. Raw evidence remains outside Git.
+
+## K5 · Require Element X and Wire to work (`v0100/finish-k5`)
+
+| Item | Result |
+|---|---|
+| Slice | K5 PASS |
+| Branch | `v0100/finish-k5` |
+| Base | `a3c35939dc942da0cff48b234b7e98bf96407d6a` (`origin/release/0.10.0`) |
+| Head | This commit (report committed with scoped work) |
+| Changed files | `results/handoff/V0100/REPORT.md` |
+| Proof scope | Evidence and report only; no Rust or Java product code changed |
+| Release build | `release_build`: exit 0 (warnings only); binaries archived with SHA-256 |
+| Fixture build | `ACOS_APP_ONLY="keystore-probe counter permissioncontroller systemui launcher settings" release_guard tools/build/build-apps.sh`: exit 0 |
+| Named tests | `release_guard cargo test -p acos-services --test keystore_module --test keystore_owner`: `9 passed; 0 failed` + `26 passed; 0 failed` |
+| K5b production matrix | `fidelity`: PASS, exact `100/100` named checks; `xsession`: PASS, `3/3` A checks + `9/9` B checks |
+| Scenarios | `ok=True total=8 passed=5 pinned_failed=3 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0 partial=True interrupted=False` |
+| Mandatory replay | Element X 26.12.0 `works`; Wire 4.36.0 `works`; both exact SHA-256s match; exact `jq` schema/log assertions all `true` |
+| Explicit live runs | Element X 26.12.0 and Wire 4.36.0 both launched on default omitted profile, auto-attached `security.keystore` with `auto="first security.keystore transaction"` and `SECURITY_LEVEL_SOFTWARE`, rendered own UI, accepted a visible interaction on non-blank changed frames, and exited cleanly (`outcome=ok`, `guest_exit=0`) |
+| Unused control | `counter.apk` on default omitted profile kept `security.keystore` `state=off`/`profile=off`/`auto=null`; zero vault or backing files; zero auto label |
+| Failed verdict label | `negative/keystore-first-use-wrong` `verdict.json` retains `auto="first security.keystore transaction"` and `SECURITY_LEVEL_SOFTWARE` on the failed verdict |
+| Layout / whitespace | `tools/verify/check-layout.sh`: `check-layout: ok`; `git diff --check`: exit 0 |
+| Raw evidence | `/home/user/acos-evidence/v0100/K5/` (outside Git) |
+| Local report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Commands and counts
+
+```bash
+export TMPDIR=/tmp; source tools/dev/agent-env.sh
+export CARGO_TARGET_DIR="$PWD/.cache/target"
+ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh
+ln -sfn /home/user/acos/.cache/webview .cache/webview
+finish_capacity                                            # RAM and disk below 85%
+release_build                                              # exit 0
+ACOS_APP_ONLY="keystore-probe counter permissioncontroller systemui launcher settings" \
+  release_guard tools/build/build-apps.sh                  # exit 0
+release_guard cargo test -p acos-services --test keystore_module --test keystore_owner
+                                                           # 9 passed; 0 failed; 26 passed; 0 failed
+tools/keystore-k5b/run.sh "$run/fidelity" fidelity         # PASS: 100/100 exact named checks
+tools/keystore-k5b/run.sh "$run/xsession" xsession         # PASS: 3/3 + 9/9 checks
+release_scenarios "scenario:keystore-first-use,scenario:negative/keystore-first-use-wrong,scenario:keystore-isolation,scenario:negative/keystore-isolation-wrong,scenario:keystore-software,scenario:keystore-off,scenario:negative/security-keystore-off-wrong"
+                                                           # total=8 passed=5 pinned_failed=3 failed=0
+art_run python3 tools/compat/run-app-set.py --acos "$CARGO_TARGET_DIR/release/acos" \
+  --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch \
+  --json-out "$run/sweep.json" --only "Element X,Wire 4.36.0"   # 2 apps, both works
+# exact K5.md jq hash/schema/log/result checks              # all true
+release_guard python3 /tmp/opencode/k5_live.py ...         # explicit live Default-profile runs
+release_guard python3 /tmp/opencode/k5_timing.py ...       # first-use and warm timing
+tools/verify/check-layout.sh && git diff --check           # ok / exit 0
+```
+
+All heavy builds and runs used the brief's `release_guard` / `art_run` wrappers (`run-exclusive.sh` plus `guarded.sh --mem 12G --time 1800`), `TMPDIR=/tmp`, private sockets, and disposable target `.cache/target`. Host RAM available stayed above 15%, and filesystem use stayed at 81% (below 85%).
+
+### Before and after replay evidence
+
+Pinned inputs:
+- Element X 26.12.0 — `e5108e9a64f5746eedab1192f24258daf02cf812c43982bad06c768221babdae`
+- Wire 4.36.0 — `213aec73871210e267b96fd287a9f30dee179805a5c23b9fe9b487d0afd9b085`
+
+Before (archived baseline under `/home/user/acos-evidence/v0100/sweep/compat-run/132572/`):
+- Element X 26.12.0 and Wire 4.36.0 both scored `crash` / `APP_CRASHED`; each failed with `java.security.KeyStoreException: AndroidKeyStore not found` at `MainActivity.onCreate` and `WireApplication` respectively (the documented pre-activation baseline).
+
+After (this slice, `compat-run/1036438`):
+- Runner row Element X 26.12.0: `works`, `code="-"`, `cause="launched, tree 6 nodes, 2 tap(s) OK"`, `launch_wall_ms=5739`, `first_frame_ms=4707`, `peak_rss_mib=130`, `guest_exit=0`, `unsupported_api_count=3` (`IActivityClientController` `57`, `10`, `6`).
+- Runner row Wire 4.36.0: `works`, `code="-"`, `cause="launched, tree 4 nodes, 2 tap(s) OK"`, `launch_wall_ms=1474`, `first_frame_ms=866`, `peak_rss_mib=132`, `guest_exit=0`, `unsupported_api_count=2` (`IActivityManager:224`, `IAutoFillManager:11`). Two non-fatal warnings remain (`UnknownHostException`, `UnsupportedOperationException` from `Parcel.createExceptionOrNull`).
+- Exact `jq` assertions from `K5.md` (names, sorted SHA-256s, required string/array fields, no `SHA256_MISMATCH`/`HARNESS_ERROR`, no `AndroidKeyStore not found` or `security.keystore module is off` in cause/unsupported/exit/log, no forbidden unsupported keys, and both `.result=="works"`) returned `true`.
+- Replay PIDs: scratch runner PID `1036438`; `acos serve` daemon PID `1036440`; Element X guest/launcher PID `1036612`, cgroup `run-p1036612-i1082234.scope`; Wire guest/launcher PID `1036741`, cgroup `run-p1036741-i1071001.scope`.
+- Replay artifacts: `.cache/compat-run/1036438/sessions/s_cli-af632d1fa65f2186` (Element X), `s_cli-1d66bdb031c86155` (Wire); archived under `/home/user/acos-evidence/v0100/K5/replay/`.
+
+### Explicit live verification (default profile, both apps)
+
+Both apps used `acos launch --engine art --keep --json` with the default omitted profile (no explicit `security.keystore` service) in a private daemon/runtime directory.
+
+Element X 26.12.0:
+- Launch: `ok=true`, `launch_wall_ms=5819.4`, `first_frame_ms=4722`, daemon PID `1054678`, guest/process-group PID `1054911` (host `acos-art` launcher `1054688`, outer `bwrap` `1054911`, inner `bwrap` `1054936`, `dalvikvm64` `1054937`), cgroup `run-p1054911-i1054125.scope`.
+- Module evidence: refreshed `acos session status --json` reports `modules_summary.attached` including `{"id":"security.keystore","profile":"real"}`; the final live-session `services` rows report `state="attached"`, `profile="real"`, `fidelity="real"`, `attach="at-launch"`, `auto="first security.keystore transaction"`, `details.security_level="SECURITY_LEVEL_SOFTWARE"`, `backing="software"`, `inside_secure_hardware=false`, `strongbox=false`, `user_auth=false`. The launcher log has `ACOSLAUNCH MARK keystore provider=software owner=session`.
+- First-use and warm latency: cold first-use launch wall `5819.4 ms` (`first_frame_ms=4722`; timing rerun `5794.3 ms` / `4726 ms`), with auto-attach completed during process startup before `activity-resumed`; warm relaunch of the same Session after attach (`session reset --scope task --apk`) `1930.0 ms`; warm `session status` median `35.3 ms` (min `34.5`, max `37.1`), warm `core` ctl median `35.5 ms`, combined round-trip `71.0 ms`.
+- UI and interaction: initial tree is Element's own welcome UI (`Be in your element`, `Sign in with QR code`, `Sign in manually`, `Create account`, `Version 26.12.0`; no dialog was shown in this path). Tapped `Sign in manually`; resulting tree is Element's account-provider screen (`Enter your account provider`, `matrix.org`, `Account provider`, `Continue`).
+- Frames: before `10_before_interaction.png` `1,375,606` bytes, SHA-256 `42381573a16683fd1091a8fdff33fddf286cb3103650a3641af849c89977e525`; after `20_after_interaction.png` `148,092` bytes, SHA-256 `59c51b3853cace8cd79a0a2f87d9f6b91b15d590d913e156b79a32fb62d5ae2c`; `acos frame-diff` reports `2,221,366` differing pixels (`85.70%`), `2,244` changed blocks, `global_ssim=-0.143`.
+- Shutdown: `outcome=ok`, `guest_exit=0`, `guest_signal=null`, `guest_crash=null`, `wall_ms=3046`, `FATAL EXCEPTION=0`, `AndroidKeyStore not found=0`, `security.keystore module is off=0`; one unsupported API (`IActivityClientController.setRecentsScreenshotEnabled`).
+
+Wire 4.36.0:
+- Launch: `ok=true`, `launch_wall_ms=5273.2`, `first_frame_ms=4625`, daemon PID `1055052`, guest/process-group PID `1055265` (host `acos-art` launcher `1055062`, outer `bwrap` `1055265`, inner `bwrap` `1055267`, `dalvikvm64` `1055271`), cgroup `run-p1055265-i1098516.scope`.
+- Module evidence: refreshed `acos session status --json` reports `modules_summary.attached` including `{"id":"security.keystore","profile":"real"}`; final live-session `services` rows report `state="attached"`, `profile="real"`, `fidelity="real"`, `attach="at-launch"`, `auto="first security.keystore transaction"`, `details.security_level="SECURITY_LEVEL_SOFTWARE"`, `backing="software"`, `inside_secure_hardware=false`, `strongbox=false`; launcher log has `ACOSLAUNCH MARK keystore provider=software owner=session`. Logcat also shows `WireApplication startup:application.onCreate.begin` to `afterSetup (+203ms)`, covering the first-use window.
+- First-use and warm latency: cold first-use launch wall `5273.2 ms` (`first_frame_ms=4625`; timing rerun `5258.1 ms` / `4651 ms`), with auto-attach completed during process startup before `activity-resumed`; warm relaunch of the same Session after attach (`session reset --scope task --apk`) `1457.6 ms`; warm `session status` median `35.7 ms` (min `34.8`, max `36.5`), warm `core` ctl median `36.1 ms`, combined round-trip `71.5 ms`.
+- UI and interaction: initial tree is Wire's own onboarding UI (`EMAIL OR SSO CODE`, `Next`, `Enter your email to start!`; no dialog was shown in this path). Tapped the email field and typed `operator@example.com`; resulting tree shows the visible text `operator@example.com` in the same app UI and an enabled state change.
+- Frames: before `10_before_interaction.png` `152,592` bytes, SHA-256 `7f08c3955ee6b80e0b081854dda664d70f9150070bb6997363f75b796f5061d5`; after `20_after_interaction.png` `155,786` bytes, SHA-256 `1f1c92397f951bdf6674d5cd9379587b6dbd6daf0d5b8aee31185f853fec6625`; `acos frame-diff` reports `361,623` differing pixels (`13.95%`), `607` changed blocks, `global_ssim=0.825`.
+- Shutdown: `outcome=ok`, `guest_exit=0`, `guest_signal=null`, `guest_crash=null`, `wall_ms=5733`, `FATAL EXCEPTION=0`, `AndroidKeyStore not found=0`, `security.keystore module is off=0`; two unsupported APIs (`IActivityManager:224`, `IAutoFillManager:11`).
+
+### Unused control and failed verdict label
+
+- Unused control (`fixtures/build/apps/counter.apk`, default omitted profile, private daemon PID `1054292`, guest PID `1054540`, launcher `1054302`, `bwrap` `1054540` -> `1054545`, `dalvikvm64` `1054546`, cgroup `run-p1054540-i916552.scope`): launch `ok=true` (`launch_wall_ms=4150.9`, `first_frame_ms=3928`), `security.keystore` row remained `state="off"`, `profile="off"`, `fidelity="off"`, `auto=null`; refreshed `status` attached list contained only `core`; `auto_label_count=0`; alive and post-destroy scans of runtime, cache, sessions, and app-data paths found zero `.keystore-vault`, `acos-keystore`, or `entries.properties` files; `outcome=ok`, `guest_exit=0`, `FATAL EXCEPTION=0`.
+- Failed verdict label retention: `negative/keystore-first-use-wrong` failed with exact `ASSERTION_FAILED` (`expected text exactly "KEYPROBE mode=first_use pass=4 fail=1", got text "KEYPROBE mode=first_use pass=4 fail=0"`, `rc=1`), and its `verdict.json` contains the attached module row with `auto="first security.keystore transaction"` and `details.security_level="SECURITY_LEVEL_SOFTWARE"`.
+- Scenario outcomes (workability report `.cache/verify/workability-20261221T150218Z.json`): `keystore-first-use` PASS, `keystore-isolation` PASS, `keystore-off` PASS, `keystore-software-limits` PASS, `keystore-software` PASS; three negative twins `FAIL(pinned)` with `error_code=ASSERTION_FAILED` (`negative/keystore-first-use-wrong`, `negative/keystore-isolation-wrong`, `negative/security-keystore-off-wrong`). The run also auto-selected the existing `keystore-software-limits` scenario, so `total=8`.
+
+### K5b production matrix after lazy activation
+
+- `fidelity`: PASS, `100/100` named checks present and passing, including persistence `0600`/`0700`, `no_group_world`, cross-check control, unsupported algorithm/digest/attestation/user-auth refusals, and K1/K2 fault-injection checks.
+- `xsession`: PASS, Session A `3/3` (`create.key`, `create.private_file`, `create.paths`), Session B `9/9` including controls `control.own_alias_readable` and `control.own_file_readable`, `xsession.alias_absent`, four `xsession.path_absent[...]` checks, and `xsession.host_root_absent`. Session A remained alive during B (`pid=1034776`), live copy `copy_rc=0`, keystore file mode `600`, and A's vault was cleaned after exit.
+
+### Unresolved failures and limitations
+
+- No failing named test, release build, fixture build, K5b phase, scenario, replay assertion, live interaction, layout check, or diff check remains. No downstream blocker blocked K5.
+- Observation only (no product change in this proof slice): `acos session status --json` reports `modules_summary` from the launch-time module snapshot until a live services refresh occurs; the first status poll after launch omitted the late-attached `security.keystore` row, and after `acos session ctl` (or normal session close) the refreshed status listed `security.keystore` attached. Full row details (`auto` and `SECURITY_LEVEL_SOFTWARE`) are in the session's final `live-session.json` services rows and in `verdict.json` for scenario failures.
+- Software backing only remains unchanged: no TEE, StrongBox, attestation, or user-auth/biometric-bound keys. No speedup or microbenchmark claim is made beyond the measured launch/status timings above.
+- Raw evidence stays outside Git under `/home/user/acos-evidence/v0100/K5/`; only this worktree's disposable `.cache/target` is removed after evidence collection.
+
+### Metrics impact
+
+No release metric table, baseline, module count, or startup-path baseline changed. K5 adds proof-only evidence and report text; no Rust or Java product code changed. Measured replay timing: Element X `launch_wall_ms=5739`, `first_frame_ms=4707`, `peak_rss_mib=130`; Wire `launch_wall_ms=1474`, `first_frame_ms=866`, `peak_rss_mib=132`. Explicit live first-use launch/first-frame/warm-relaunch: Element X `5819.4/4722/1930.0 ms`, Wire `5273.2/4625/1457.6 ms`; warm status median `35.3/35.7 ms`. Raw evidence remains outside Git.
