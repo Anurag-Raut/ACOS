@@ -5790,3 +5790,140 @@ These were present before this slice and blocked the live `ACOS_ART_ZYGOTE=on` s
 ### Metrics impact
 
 No release metric table, baseline, module count, or startup-path baseline changed. This slice adds one startup control-file handshake and one log-sink reset call in the Host Zygote path. Raw evidence remains outside Git. Only this worktree's `.cache/target` was removed after evidence collection.
+
+## MA · Prove unused and first-use costs
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch / base | `v0100/finish-ma` at `5f2fe951d04403a42b1f5c4acbcbebf33472be94` |
+| Reference commit | `1441c20863b05f81aa84aa569c60e65e40a2fd09` |
+| Canonical batches | 4/4 PASS, in order: `media/c1`, `media/c5`, `keystore/c1`, `keystore/c5` |
+| Samples | 5/5 valid reps for each arm in each batch (100 valid module samples) |
+| Contract checks | `.complete==true`, `.isolation=="container"`, `.errors==[]`, `.off_work==0` for all four batches |
+| Unused work | `off_work==0`; unused arms report `media.session:off` or `security.keystore:off`; zero vault files, dirs, or bytes |
+| First-use labels | `media.session:scripted` and `security.keystore:real`; omitted-first-use and explicit-attached match |
+| First-use parity | Media and keystore omitted-first-use latency, CPU, RSS, and all-PID PSS match explicit-attached within run spread |
+| Explicit-off controls | Both wrong final assertions fail with `ASSERTION_FAILED` |
+| Named behavior tests | 71 + 4 + 65 assertions PASS |
+| Changed file | `results/handoff/V0100/REPORT.md` only |
+| Evidence root | `/home/user/acos-evidence/v0100/MA/` |
+
+### Inputs, commands, and counts
+
+The shared frozen inputs live under `/home/user/acos/.cache/module-inputs/` and are reachable through the worktree symlink `.cache/module-inputs`. The manifest has schema `acos-module-inputs/1`, the exact five arms for each module, relative input paths with SHA-256 values, and no command hooks. Candidate and reference binaries are the release builds for the base and reference commits. The workload manifest SHA-256 is `5fa3a687dff0b9f94b69df564f0fe283690ef6cb1fea1ca1ee63b1a98e05d114`.
+
+Each batch used:
+
+```bash
+tools/bench/isolated/run.sh --tier modules --arm <media|keystore> --concurrency <1|5> --batch 1 --reps 5 --out "$PWD/.cache/ma-results/<tag>/first-use.json"
+jq -e '.complete==true and .isolation=="container" and (.errors|length)==0 and .off_work==0' "$PWD/.cache/ma-results/<tag>/first-use.json"
+```
+
+Batch JSON reports, stdout logs, manifest copies, and raw `modules` trees are archived at `/home/user/acos-evidence/v0100/MA/<tag>/`. The four report UTC stamps were `17:31:50Z`, `17:32:48Z`, `17:33:44Z`, and `17:34:24Z`; total batch wall time was about 3 minutes 15 seconds. No retries, egress attempts, errors, or failed samples occurred in the canonical batches.
+
+Named behavior tests:
+
+```bash
+python3 tools/bench/test_run_metrics.py            # 71 tests OK
+python3 tools/bench/test_metrics_truth.py          # 4 tests OK
+python3 tools/tests/test-metrics-compare.py        # 65 passed, 0 failed
+```
+
+### Preserved first failures and workload-input correction
+
+The first runs are preserved unchanged:
+
+- `/home/user/acos-evidence/v0100/MA/media-c1-first-failure/`: `media:candidate-omitted-unused:c1:r1` failed sampler completeness with `missing host PID 620: missing smaps_rollup ... No such process`; 4/5 valid samples for that arm.
+- `/home/user/acos-evidence/v0100/MA/keystore-c5-first-failure/`: `keystore:explicit-attached:c5:r2` (`PID 3144`) and `keystore:explicit-off:c5:r4` (`PID 5458`) failed with the same host-exit race; 4/5 valid samples for each arm.
+
+Root cause was the sampler reading `/proc/<root_pid>/smaps_rollup` while the short-lived Python workload root PID was in exit teardown. The product and runner were not changed. The workload input was revised to use a tiny `/bin/sh` wrapper as the sampler root PID plus `workload_impl.py`; this changed `workload_sha256` and the manifest identity, so all four canonical batches were rerun against the final manifest. Earlier passing batches under the prior workload hash are kept as `*-prev-workload` in the evidence root. No failed sample was replaced inside a batch.
+
+### Physical meaning and measurement notes
+
+- `launch_ms` is the raw socket launch request latency. `first/refusal ms` is the first active operation latency for active arms, or the explicit refusal latency for `explicit-off`; keystore probe reports its mode during launch, so its refusal latency equals launch latency and is recorded separately in that column.
+- `cold` and `warm` phase rows report median tick counts and medians of sampled phase metrics. `warm op ms` covers the repeated warm operation (`Publish` for media, `Increment` tap for counter, `acos_service_ctl status` for keystore probe). Media and counter warm operations are UI taps; keystore warm operations are serviced socket calls.
+- `wakeups` is `null` with `wakeups_unavailable_reason` in every sample. The sampler does not fabricate zero. `vol ctxt` reports `/proc/<pid>/status` voluntary context switches as the available proxy. CPU uses cgroup CPU ticks.
+- RSS, PSS, anonymous/file/shmem PSS, and CPU totals cover all sampled host PIDs in each Session cgroup; every sample has `pid_set_complete=true`. `files` is total files under `ACOS_ART_DATA`; vault columns count `.keystore-vault` directories, files, and bytes.
+
+### Results by batch
+
+#### media, concurrency 1
+
+`complete=true isolation=container off_work=0 errors=[] failures=[] reps=5 retries=0 egress_attempts=0`
+
+| arm | n | fail | launch ms med/p95 | first/refusal ms med/p95 | warm op ms med/p95 | cold ticks med/range | warm ticks med/range | cold CPU ticks med | warm CPU ticks med | warm RSS MiB med | warm all-PID PSS MiB med | PSS anon/file/shmem med | vol ctxt cold/warm med | wakeups | files med | vault dirs/files/bytes med | modules | off_work |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| pre-auto-unused | 5 | 0 | 369.24/380.15 | -/- | 466.45/480.60 | 5.00/4-5 | 26.00/25-26 | 9.00 | 24.00 | 230.78 | 225.08 | 35.23/180.68/9.97 | 248/615 | null | 36 | 0/0/0 | media.session:off attached=False | 0 |
+| candidate-omitted-unused | 5 | 0 | 380.51/382.80 | -/- | 467.64/478.95 | 5.00/5-5 | 26.00/25-26 | 10.00 | 24.00 | 236.23 | 230.29 | 35.45/180.47/14.86 | 323/886 | null | 36 | 0/0/0 | media.session:off attached=False | 0 |
+| explicit-off | 5 | 0 | 374.67/387.76 | 462.79/464.26 | 473.30/480.37 | 13.00/13-14 | 27.00/26-27 | 19.00 | 29.00 | 229.66 | 223.72 | 36.53/181.57/9.68 | 643/1529 | null | 36 | 0/0/0 | media.session:off attached=False | 0 |
+| omitted-first-use | 5 | 0 | 367.38/428.17 | 462.70/464.46 | 474.20/480.62 | 13.00/13-14 | 26.00/26-27 | 17.00 | 26.00 | 237.14 | 231.27 | 38.60/181.11/17.28 | 708/845 | null | 36 | 0/0/0 | media.session:scripted attached=True | 0 |
+| explicit-attached | 5 | 0 | 366.30/386.48 | 453.97/463.75 | 473.41/481.26 | 13.00/13-14 | 26.00/26-27 | 17.00 | 25.00 | 237.32 | 231.55 | 35.21/181.42/16.18 | 648/687 | null | 36 | 0/0/0 | media.session:scripted attached=True | 0 |
+
+#### media, concurrency 5
+
+`complete=true isolation=container off_work=0 errors=[] failures=[] reps=5 retries=0 egress_attempts=0`
+
+| arm | n | fail | launch ms med/p95 | first/refusal ms med/p95 | warm op ms med/p95 | cold ticks med/range | warm ticks med/range | cold CPU ticks med | warm CPU ticks med | warm RSS MiB med | warm all-PID PSS MiB med | PSS anon/file/shmem med | vol ctxt cold/warm med | wakeups | files med | vault dirs/files/bytes med | modules | off_work |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| pre-auto-unused | 5 | 0 | 359.41/395.18 | -/- | 472.82/483.29 | 4.00/4-5 | 23.00/22-23 | 45.00 | 147.00 | 1099.07 | 374.64 | 172.09/186.85/19.65 | 1024/3001 | null | 360 | 0/0/0 | media.session:off attached=False | 0 |
+| candidate-omitted-unused | 5 | 0 | 379.12/387.20 | -/- | 471.82/479.23 | 4.00/4-5 | 22.00/22-28 | 56.00 | 154.00 | 1094.34 | 375.12 | 172.48/186.91/20.20 | 1463/3102 | null | 360 | 0/0/0 | media.session:off attached=False | 0 |
+| explicit-off | 5 | 0 | 378.02/379.11 | 454.50/455.57 | 475.69/480.83 | 12.00/11-12 | 22.00/22-23 | 107.00 | 177.00 | 1106.32 | 377.81 | 174.27/188.17/20.18 | 2658/4154 | null | 360 | 0/0/0 | media.session:off attached=False | 0 |
+| omitted-first-use | 5 | 0 | 363.81/383.05 | 454.32/455.63 | 477.55/481.87 | 11.00/11-12 | 22.00/22-23 | 97.00 | 164.00 | 1107.64 | 376.72 | 174.55/187.60/18.73 | 2279/3173 | null | 360 | 0/0/0 | media.session:scripted attached=True | 0 |
+| explicit-attached | 5 | 0 | 368.25/392.84 | 454.62/455.69 | 476.77/484.84 | 12.00/11-12 | 23.00/22-28 | 98.00 | 165.00 | 1109.60 | 378.64 | 175.16/187.59/20.20 | 1966/3238 | null | 360 | 0/0/0 | media.session:scripted attached=True | 0 |
+
+#### keystore, concurrency 1
+
+`complete=true isolation=container off_work=0 errors=[] failures=[] reps=5 retries=0 egress_attempts=0`
+
+| arm | n | fail | launch ms med/p95 | first/refusal ms med/p95 | warm op ms med/p95 | cold ticks med/range | warm ticks med/range | cold CPU ticks med | warm CPU ticks med | warm RSS MiB med | warm all-PID PSS MiB med | PSS anon/file/shmem med | vol ctxt cold/warm med | wakeups | files med | vault dirs/files/bytes med | modules | off_work |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| pre-auto-unused | 5 | 0 | 348.67/366.20 | -/- | 467.94/492.10 | 4.00/4-5 | 26.00/26-27 | 6.00 | 21.00 | 227.27 | 221.48 | 34.58/177.30/10.59 | 200/389 | null | 36 | 0/0/0 | security.keystore:off attached=False | 0 |
+| candidate-omitted-unused | 5 | 0 | 357.36/379.81 | -/- | 466.43/475.59 | 5.00/5-5 | 26.00/25-26 | 7.00 | 20.00 | 230.38 | 224.67 | 34.74/177.52/12.56 | 177/486 | null | 36 | 0/0/0 | security.keystore:off attached=False | 0 |
+| explicit-off | 5 | 0 | 315.19/338.51 | 315.19/338.51 | 0.21/0.26 | 4.00/4-4 | 17.00/17-17 | 6.00 | 0.00 | 212.79 | 207.19 | 32.66/174.40/0.05 | 203/0 | null | 37 | 0/0/0 | security.keystore:off attached=False | 0 |
+| omitted-first-use | 5 | 0 | 320.45/339.12 | 320.45/339.12 | 0.36/0.44 | 4.00/4-4 | 17.00/17-18 | 6.00 | 0.00 | 213.97 | 208.30 | 33.04/175.78/0.05 | 149/0 | null | 38 | 1/1/221 | security.keystore:real attached=True | 0 |
+| explicit-attached | 5 | 0 | 321.50/345.10 | 321.50/345.10 | 0.29/0.43 | 4.00/4-4 | 17.00/17-17 | 7.00 | 0.00 | 215.51 | 209.93 | 34.64/175.64/0.05 | 146/0 | null | 38 | 1/1/221 | security.keystore:real attached=True | 0 |
+
+#### keystore, concurrency 5
+
+`complete=true isolation=container off_work=0 errors=[] failures=[] reps=5 retries=0 egress_attempts=0`
+
+| arm | n | fail | launch ms med/p95 | first/refusal ms med/p95 | warm op ms med/p95 | cold ticks med/range | warm ticks med/range | cold CPU ticks med | warm CPU ticks med | warm RSS MiB med | warm all-PID PSS MiB med | PSS anon/file/shmem med | vol ctxt cold/warm med | wakeups | files med | vault dirs/files/bytes med | modules | off_work |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| pre-auto-unused | 5 | 0 | 368.32/383.67 | -/- | 470.51/482.21 | 4.00/4-5 | 22.00/22-23 | 44.00 | 140.00 | 1083.89 | 369.03 | 170.06/183.72/18.70 | 976/1724 | null | 360 | 0/0/0 | security.keystore:off attached=False | 0 |
+| candidate-omitted-unused | 5 | 0 | 366.53/759.08 | -/- | 472.28/494.54 | 4.00/4-5 | 22.00/22-23 | 42.00 | 127.00 | 1083.40 | 370.64 | 172.05/183.40/20.08 | 758/1549 | null | 360 | 0/0/0 | security.keystore:off attached=False | 0 |
+| explicit-off | 5 | 0 | 331.76/352.79 | 331.76/352.79 | 0.38/0.64 | 4.00/4-4 | 15.00/15-15 | 36.00 | 0.00 | 1050.55 | 346.22 | 165.15/181.23/0.23 | 799/0 | null | 385 | 0/0/0 | security.keystore:off attached=False | 0 |
+| omitted-first-use | 5 | 0 | 338.89/341.41 | 338.89/341.41 | 0.39/0.63 | 4.00/4-4 | 15.00/14-15 | 36.00 | 0.00 | 1058.37 | 352.65 | 170.48/181.93/0.23 | 907/0 | null | 410 | 25/25/5525 | security.keystore:real attached=True | 0 |
+| explicit-attached | 5 | 0 | 332.97/352.25 | 332.97/352.25 | 0.39/0.68 | 4.00/4-4 | 15.00/15-15 | 36.00 | 0.00 | 1059.71 | 351.73 | 169.48/181.94/0.23 | 846/0 | null | 410 | 25/25/5525 | security.keystore:real attached=True | 0 |
+
+### Raw sample counts and failures
+
+Every arm has 5 valid samples per batch (20 arm groups, 100 valid samples). Failures per canonical arm: 0. The only preserved failures are the first-failure batches listed above; they remain archived with their original incomplete status and are not counted in these canonical tables. Each valid sample retains `sampler_ticks` nonzero, all-PID PID accounting complete, zero `sampler_errors`, zero `off_work`, and the exact module label row shown above. Active media samples include the `media-create` dispatch/callback pair; active keystore samples include the `keystore-first-use` dispatch/callback pair. Silence arms have `events=[]`.
+
+### Explicit-off negative controls
+
+Commands ran with the release binaries, task-scoped sockets, fonts, and webview cache:
+
+```bash
+acos verify scenarios/negative/media-session-off-wrong.yaml --engine art --json
+acos verify scenarios/negative/security-keystore-off-wrong.yaml --engine art --json
+```
+
+| Scenario | Exit | Error code | Result |
+|---|---|---|---|
+| `media-session-off-wrong` | 1 | `ASSERTION_FAILED` | Expected `CREATE ok tag=acos-music`; actual `CREATE threw=java.lang.UnsupportedOperationException: "media_session" is provided by se...` |
+| `security-keystore-off-wrong` | 1 | `ASSERTION_FAILED` | Expected `KEYPROBE mode=launch_fidelity ...`; actual `KEYPROBE mode=default_off pass=2 fail=0` |
+
+Raw JSON and stderr captures are at `/home/user/acos-evidence/v0100/MA/negative/`. Both failures are assertion failures, not crashes or timeouts.
+
+### Regression, metrics impact, and limitations
+
+- No product code or runner code changed. `tools/bench/run-metrics.py` and `tools/bench/isolated/run.sh` were not edited.
+- Unused media and keystore arms do no module work: zero vault files and bytes, `off_work=0`, module profile `off`, and no active module events.
+- Omitted first-use matches explicit attached for media: c1 first-call med 462.70 vs 453.97 ms, warm CPU 26 vs 25 ticks, PSS 231.27 vs 231.55 MiB; c5 first-call med 454.32 vs 454.62 ms, warm CPU 164 vs 165 ticks, PSS 376.72 vs 378.64 MiB.
+- Omitted first-use matches explicit attached for keystore: c1 launch/first-use med 320.45 vs 321.50 ms, warm PSS 208.30 vs 209.93 MiB, one 221-byte vault file per Session; c5 med 338.89 vs 332.97 ms, warm PSS 352.65 vs 351.73 MiB, 25 vault files and 5525 bytes across five Sessions. Both active arms show zero warm CPU ticks because the probe warm status call is served without guest CPU work.
+- Explicit-off adds refusal latency of 462.79 ms median (media c1), 454.50 ms (media c5), 315.19 ms (keystore c1), and 331.76 ms (keystore c5), kept separate from active first-call latency.
+- Wakeups are not directly available in this container sampler; every row records `null` plus the reason. Voluntary context switches are reported instead.
+- One keystore c5 unused launch sample has a 759 ms launch outlier; the median remains 366.53 ms and no sample failed. Raw arrays remain in the archived batch JSON.
+- Layout check and `git diff --check` validation are recorded in the final task response. Only this report file is committed. Local disposable `.cache/target` is removed after evidence collection; shared module inputs remain intact.
