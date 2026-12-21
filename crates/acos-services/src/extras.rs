@@ -210,21 +210,18 @@ fn parse_app_storage_path(raw: &str) -> std::result::Result<(String, Vec<String>
     ))
 }
 
-/// Whether the calling Binder UID is the session's root or system identity.
-fn caller_is_root_or_system(uid: u32) -> bool {
-    if uid / 100_000 != crate::declared::USER_SYSTEM as u32 {
-        return false;
-    }
-    let app_id = uid % 100_000;
-    app_id == 0 || app_id == 1000
-}
-
 /// Whether `calling_uid()` owns `package` in the session's package table.
+///
+/// Root/system uids get no implicit authority: the caller must have a valid
+/// nonzero verified uid that the package manager maps to `package` in user 0.
 fn caller_owns_package(pms: Option<&Arc<Mutex<PmsState>>>, package: &str) -> bool {
     let Some(pms) = pms else {
         return false;
     };
     let caller_uid = acos_parcel::calling_uid();
+    if caller_uid == 0 || caller_uid == acos_parcel::UNAUTHENTICATED_UID {
+        return false;
+    }
     if caller_uid / 100_000 != crate::declared::USER_SYSTEM as u32 {
         return false;
     }
@@ -240,7 +237,7 @@ fn caller_owns_package(pms: Option<&Arc<Mutex<PmsState>>>, package: &str) -> boo
 
 /// Authenticate a Binder caller for operations on `package`.
 fn caller_may_act_for_package(pms: Option<&Arc<Mutex<PmsState>>>, package: &str) -> bool {
-    caller_is_root_or_system(acos_parcel::calling_uid()) || caller_owns_package(pms, package)
+    caller_owns_package(pms, package)
 }
 
 enum StorageWalkError {
@@ -623,7 +620,9 @@ impl ShortcutService {
             _ => return Err(bad_request("arg 4 (userId) must be an int".into())),
         };
         let caller_uid = acos_parcel::calling_uid();
-        if user_id != crate::declared::USER_SYSTEM
+        if caller_uid == 0
+            || caller_uid == acos_parcel::UNAUTHENTICATED_UID
+            || user_id != crate::declared::USER_SYSTEM
             || caller_uid / 100_000 != crate::declared::USER_SYSTEM as u32
         {
             return Err(ServiceError::android(

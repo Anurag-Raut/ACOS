@@ -214,6 +214,10 @@ pub struct ProcessConn {
     /// `SO_PEERCRED` on the accepted socket. `0` until the serve loop records
     /// it (a peer driven directly by tests has no socket).
     pub pid: i32,
+    /// The connection was admitted by the serve loop (a socket-backed caller).
+    served: bool,
+    /// The verified app uid bound by the launcher authority, when present.
+    verified_uid: Option<u32>,
     launch: LaunchState,
 }
 
@@ -225,6 +229,8 @@ impl ProcessConn {
             java_binders: HashMap::new(),
             connected: true,
             pid: 0,
+            served: false,
+            verified_uid: None,
             launch: LaunchState::default(),
         }
     }
@@ -242,6 +248,17 @@ impl ProcessConn {
     }
 }
 
+/// A caller identity verified by the session's process authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedProcess {
+    /// The process tag the launcher bound to this package.
+    pub tag: u32,
+    /// The package the launcher assigned to the process.
+    pub package: String,
+    /// The app uid the package manager allocated for that package.
+    pub uid: u32,
+}
+
 /// Why a connection handshake was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagRefusal {
@@ -251,6 +268,35 @@ pub enum TagRefusal {
     AlreadyConnected(u32),
     /// Every process slot is taken.
     TooManyProcesses(usize),
+    /// No process authority entry authorizes this tag.
+    Unauthorized(u32),
+    /// The handshake named a different package than the authorized one.
+    PackageMismatch {
+        /// Tag the connection claimed.
+        tag: u32,
+        /// Name supplied by the handshake.
+        claimed: String,
+        /// Package bound to the process by the launcher.
+        authorized: String,
+    },
+    /// The listener that accepted the connection is bound to another tag.
+    ListenerMismatch {
+        /// Listener's authorized tag.
+        listener_tag: u32,
+        /// Tag claimed by the handshake.
+        claimed_tag: u32,
+    },
+    /// The peer process id does not match the spawned child or its descendants.
+    PidMismatch {
+        /// Expected spawned process id.
+        expected: i32,
+        /// Kernel-reported peer process id.
+        observed: i32,
+    },
+    /// The connection sent no handshake while strict process authorization is on.
+    HandshakeRequired,
+    /// The process has no valid nonzero uid in the package manager.
+    UnverifiedUid(u32),
 }
 
 impl TagRefusal {
@@ -261,6 +307,12 @@ impl TagRefusal {
             Self::OutOfRange(_) => "PROCESS_TAG_OUT_OF_RANGE",
             Self::AlreadyConnected(_) => "PROCESS_TAG_IN_USE",
             Self::TooManyProcesses(_) => "PROCESS_TABLE_FULL",
+            Self::Unauthorized(_) => "PROCESS_NOT_AUTHORIZED",
+            Self::PackageMismatch { .. } => "PROCESS_PACKAGE_MISMATCH",
+            Self::ListenerMismatch { .. } => "PROCESS_LISTENER_MISMATCH",
+            Self::PidMismatch { .. } => "PROCESS_PID_MISMATCH",
+            Self::HandshakeRequired => "PROCESS_HANDSHAKE_REQUIRED",
+            Self::UnverifiedUid(_) => "PROCESS_UID_UNVERIFIED",
         }
     }
 }
@@ -279,6 +331,35 @@ impl std::fmt::Display for TagRefusal {
             Self::TooManyProcesses(limit) => {
                 write!(f, "the process table is full ({limit} processes)")
             }
+            Self::Unauthorized(tag) => {
+                write!(f, "process tag {tag} has no launcher authorization")
+            }
+            Self::PackageMismatch {
+                tag,
+                claimed,
+                authorized,
+            } => write!(
+                f,
+                "process tag {tag} claimed package {claimed:?}, authorized for {authorized:?}"
+            ),
+            Self::ListenerMismatch {
+                listener_tag,
+                claimed_tag,
+            } => write!(
+                f,
+                "connection on listener for tag {listener_tag} claimed tag {claimed_tag}"
+            ),
+            Self::PidMismatch { expected, observed } => write!(
+                f,
+                "peer pid {observed} is not spawned process {expected} or a descendant"
+            ),
+            Self::HandshakeRequired => {
+                write!(f, "connection sent no handshake for an authorized process")
+            }
+            Self::UnverifiedUid(tag) => write!(
+                f,
+                "process tag {tag} has no matching nonzero package uid"
+            ),
         }
     }
 }
@@ -356,6 +437,10 @@ pub struct Peer {
     pub foreign_dead: u64,
     /// Synthetic nodes freed because no holder process is left.
     pub foreign_released: u64,
+    /// Launcher-bound process identities, keyed by tag.
+    authorized: HashMap<u32, AuthorizedProcess>,
+    /// When true, connections must present a launcher-authorized identity.
+    enforce_authorized_processes: bool,
 }
 
 impl std::fmt::Debug for Peer {
@@ -420,6 +505,8 @@ impl Peer {
             foreign_forwards: 0,
             foreign_dead: 0,
             foreign_released: 0,
+            authorized: HashMap::new(),
+            enforce_authorized_processes: false,
         }
     }
 
@@ -694,6 +781,62 @@ impl Peer {
             .map(|c| &mut c.launch)
     }
 
+    /// Turn on strict process authorization. When enabled, a connection is
+    /// admitted only through a launcher-authorized listener and identity, and
+    /// `caller_identity` never trusts a frame-supplied uid.
+    pub fn set_enforce_authorized_processes(&mut self, enforce: bool) {
+        self.enforce_authorized_processes = enforce;
+    }
+
+    /// Whether strict process authorization is enabled.
+    #[must_use]
+    pub fn enforce_authorized_processes(&self) -> bool {
+        self.enforce_authorized_processes
+    }
+
+    /// Bind `(package, uid)` to process `tag` from trusted launcher state.
+    pub fn authorize_process(
+        &mut self,
+        tag: u32,
+        package: impl Into<String>,
+        uid: u32,
+    ) -> Result<(), TagRefusal> {
+        let package = package.into();
+        if tag > crate::protocol::MAX_PROCESS_TAG {
+            return Err(TagRefusal::OutOfRange(tag));
+        }
+        if package.is_empty() || uid == 0 || uid == acos_parcel::UNAUTHENTICATED_UID {
+            return Err(TagRefusal::UnverifiedUid(tag));
+        }
+        self.authorized.insert(
+            tag,
+            AuthorizedProcess {
+                tag,
+                package,
+                uid,
+            },
+        );
+        Ok(())
+    }
+
+    /// Remove a tag's launcher authorization (the process instance ended).
+    pub fn revoke_authorized_process(&mut self, tag: u32) {
+        self.authorized.remove(&tag);
+    }
+
+    /// The launcher authorization bound to `tag`, when present.
+    #[must_use]
+    pub fn authorized_process(&self, tag: u32) -> Option<&AuthorizedProcess> {
+        self.authorized.get(&tag)
+    }
+
+    /// Mark the process connection admitted by the serve loop.
+    pub fn mark_process_served(&mut self, tag: u32) {
+        if let Some(conn) = self.conns.get_mut(tag as usize).and_then(Option::as_mut) {
+            conn.served = true;
+        }
+    }
+
     /// Register a driver connection's process tag (the `F_HELLO` handshake).
     ///
     /// Tag 0 is the primary process and always exists; a hello for it only
@@ -719,6 +862,32 @@ impl Peer {
         if tag > crate::protocol::MAX_PROCESS_TAG {
             return Err(TagRefusal::OutOfRange(tag));
         }
+        let auth = if self.enforce_authorized_processes {
+            let Some(auth) = self.authorized.get(&tag).cloned() else {
+                return Err(TagRefusal::Unauthorized(tag));
+            };
+            if !name.is_empty() && name != auth.package {
+                return Err(TagRefusal::PackageMismatch {
+                    tag,
+                    claimed: name.to_string(),
+                    authorized: auth.package.clone(),
+                });
+            }
+            if auth.uid == 0 || auth.uid == acos_parcel::UNAUTHENTICATED_UID {
+                return Err(TagRefusal::UnverifiedUid(tag));
+            }
+            if !self.host.package_uid_authorized(&auth.package, auth.uid) {
+                return Err(TagRefusal::UnverifiedUid(tag));
+            }
+            Some(auth)
+        } else {
+            None
+        };
+        let resolved_name = match &auth {
+            Some(auth) => auth.package.clone(),
+            None if name.is_empty() => format!("process-{tag}"),
+            None => name.to_string(),
+        };
         if self.conns.len() < crate::protocol::MAX_PROCESSES {
             self.conns
                 .resize_with(crate::protocol::MAX_PROCESSES, || None);
@@ -726,15 +895,21 @@ impl Peer {
         let slot = &mut self.conns[tag as usize];
         match slot {
             Some(conn) if conn.connected => {
+                if auth.is_some() && conn.served {
+                    return Err(TagRefusal::AlreadyConnected(tag));
+                }
                 if tag == crate::protocol::TAG_PRIMARY {
                     // The primary process re-announcing itself (a driver that
                     // reconnects after a restart) keeps its state and just
                     // updates the name / pid.
-                    if !name.is_empty() {
-                        conn.name = name.to_string();
+                    if !resolved_name.is_empty() {
+                        conn.name = resolved_name.clone();
                     }
                     if pid != 0 {
                         conn.pid = pid;
+                    }
+                    if let Some(auth) = &auth {
+                        conn.verified_uid = Some(auth.uid);
                     }
                     let package = conn.name.clone();
                     self.record_process_started(tag, &package, pid);
@@ -743,23 +918,21 @@ impl Peer {
                 Err(TagRefusal::AlreadyConnected(tag))
             }
             _ => {
-                let name = if name.is_empty() {
-                    format!("process-{tag}")
-                } else {
-                    name.to_string()
-                };
                 eprintln!(
-                    "acos-binder-peer: process tag {tag} connected ({name}, host pid {pid})"
+                    "acos-binder-peer: process tag {tag} connected ({resolved_name}, host pid {pid})"
                 );
-                let mut conn = ProcessConn::new(tag, name.clone());
+                let mut conn = ProcessConn::new(tag, resolved_name.clone());
                 conn.pid = pid;
+                if let Some(auth) = &auth {
+                    conn.verified_uid = Some(auth.uid);
+                }
                 *slot = Some(conn);
                 // MPROC4 step 3b: a process exists from the moment its guest
                 // connects, exactly where `ActivityManagerService
                 // .startProcessLocked` creates the record on a device. The
                 // activity manager's `ProcessRecord` is per tag, so the attach
                 // and the process list name the right package.
-                self.record_process_started(tag, &name, pid);
+                self.record_process_started(tag, &resolved_name, pid);
                 Ok(())
             }
         }
@@ -791,7 +964,14 @@ impl Peer {
     /// differs per app in a multi-process session — the socket's uid is the
     /// sandbox's mapped 1000 and says nothing about the app.
     fn record_process_started(&mut self, tag: u32, package: &str, pid: i32) {
-        let uid = self.host.package_uid(package).unwrap_or(0);
+        let (uid, package) = if self.enforce_authorized_processes {
+            let Some(auth) = self.authorized.get(&tag).cloned() else {
+                return;
+            };
+            (auth.uid as i32, auth.package)
+        } else {
+            (self.host.package_uid(package).unwrap_or(0), package.to_string())
+        };
         let Ok(object) = self.host.ensure("android.app.IActivityTaskManager") else {
             return;
         };
@@ -799,7 +979,7 @@ impl Peer {
             .as_any_mut()
             .and_then(|any| any.downcast_mut::<acos_services::atms::AtmsService>())
         {
-            atms.note_process_started(tag, package, uid, pid);
+            atms.note_process_started(tag, &package, uid, pid);
         }
     }
 
@@ -835,18 +1015,35 @@ impl Peer {
     /// unknown sender `(0, 0)` exactly as before — never a fabricated one.
     #[must_use]
     pub fn caller_identity(&mut self, tag: u32, frame: &Frame) -> (u32, i32) {
+        let tracked = self
+            .process(tag)
+            .is_some_and(|c| c.connected && (c.served || self.enforce_authorized_processes));
         let conn_pid = self
             .process(tag)
             .map(|c| c.pid)
             .filter(|pid| *pid != 0);
-        let uid = self.process_uid(tag).map(|uid| uid as u32);
-        // `process_uid` locks the activity manager; `process_pid` reuses the
-        // peer's own record when the serve loop has one (the common case), so
-        // only the fallback path asks the activity manager.
+        let serviced = self.process_uid(tag).map(|uid| uid as u32);
+        let verified = self.process(tag).and_then(|c| c.verified_uid);
+        if self.enforce_authorized_processes || tracked {
+            // A socket-backed connection (or any connection under strict
+            // authorization) has no frame fallback: an unverified process is
+            // denied, never given uid 0/1000 or the frame's claimed uid.
+            let uid = verified
+                .or(serviced)
+                .filter(|uid| *uid != 0 && *uid != acos_parcel::UNAUTHENTICATED_UID)
+                .unwrap_or(acos_parcel::UNAUTHENTICATED_UID);
+            let pid = conn_pid
+                .or_else(|| self.process_pid(tag))
+                .unwrap_or(0);
+            return (uid, pid);
+        }
         let pid = conn_pid
             .or_else(|| self.process_pid(tag))
             .unwrap_or_else(|| frame.sender_pid as i32);
-        let euid = uid.unwrap_or(frame.sender_euid);
+        let euid = verified
+            .filter(|uid| *uid != 0 && *uid != acos_parcel::UNAUTHENTICATED_UID)
+            .or(serviced)
+            .unwrap_or(frame.sender_euid);
         (euid, pid)
     }
 
@@ -1069,7 +1266,7 @@ impl Peer {
                             "handshake for tag {hello_tag} on the connection of tag {tag}"
                         ),
                     });
-                } else if !name.is_empty() {
+                } else if !name.is_empty() && !self.enforce_authorized_processes {
                     if let Some(conn) = self.conns.get_mut(tag as usize).and_then(Option::as_mut) {
                         conn.name = name;
                     }

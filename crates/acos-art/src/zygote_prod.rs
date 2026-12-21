@@ -1604,13 +1604,17 @@ static void emit_selected_mounts(void) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 7) return 10;
+  if (argc != 11) return 10;
   int tag = atoi(argv[1]);
   const char *pkg = argv[2];
   const char *sibling_guest_secret = argv[3];
   const char *sibling_guest_files = argv[4];
   const char *shared_sibling_secret = argv[5];
   const char *other = argv[6];
+  const char *host_storage_root = argv[7];
+  const char *host_storage_secret = argv[8];
+  const char *host_plan_dir = argv[9];
+  const char *host_sessions_root = argv[10];
 
   void *lib = dlopen("/data/shim/libz2fork.so", RTLD_NOW | RTLD_LOCAL);
   if (!lib) return 11;
@@ -1659,6 +1663,14 @@ int main(int argc, char **argv) {
   snprintf(path, sizeof path, "/sessions/%d/binds", tag);
   deny_open("shared_sessions_read", path, O_RDONLY);
   deny_open("shared_storage_read", shared_sibling_secret, O_RDONLY);
+  // Finding B: mountinfo field 4 can name Host mount sources. Those Host
+  // paths are not mounted in this namespace and remain unreachable.
+  deny_open("host_storage_secret_read", host_storage_secret, O_RDONLY);
+  deny_open("host_storage_root_list", host_storage_root, O_RDONLY | O_DIRECTORY);
+  snprintf(path, sizeof path, "%s/write-escape.txt", host_storage_root);
+  deny_open("host_storage_root_write", path, O_WRONLY | O_CREAT);
+  deny_open("host_plan_dir_list", host_plan_dir, O_RDONLY | O_DIRECTORY);
+  deny_open("host_sessions_root_list", host_sessions_root, O_RDONLY | O_DIRECTORY);
   close(out_fd);
   out_fd = -1;
   return failed ? 1 : 0;
@@ -1935,7 +1947,11 @@ int main(int argc, char **argv) {
             .arg(&sibling_guest_secret)
             .arg(&sibling_guest_files)
             .arg(&shared_sibling_secret)
-            .arg(&other_name);
+            .arg(&other_name)
+            .arg(&storage_root)
+            .arg(&sibling_secret_host)
+            .arg(&plan_dir)
+            .arg(&sessions_root);
         let _fifo = OpenOptions::new()
             .read(true)
             .write(true)
@@ -2017,6 +2033,26 @@ int main(int argc, char **argv) {
             assert_eq!(
                 line, expected_line,
                 "{denied} must be denied with exact errno {expected_errno}:\n{result}"
+            );
+        }
+        for host_denied in [
+            "host_storage_secret_read",
+            "host_storage_root_list",
+            "host_storage_root_write",
+            "host_plan_dir_list",
+            "host_sessions_root_list",
+        ] {
+            let line = result
+                .lines()
+                .find(|line| line.starts_with(&format!("{host_denied}=")))
+                .unwrap_or_else(|| panic!("missing {host_denied:?}:\n{result}"));
+            let errno = line
+                .rsplit_once("=denied:")
+                .and_then(|(_, raw)| raw.parse::<i32>().ok())
+                .unwrap_or_else(|| panic!("{host_denied:?} was not denied: {line}"));
+            assert!(
+                errno == libc::EACCES || errno == libc::ENOENT,
+                "{host_denied:?} must fail with EACCES or ENOENT, saw {errno}:\n{result}"
             );
         }
         assert!(

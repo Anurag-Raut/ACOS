@@ -535,7 +535,9 @@ static long z4_libc_base(u64 *base_out) {
           for (const char *s = path; *s; s++) {
             if (s[0] == 'l' && z2_starts_with(s, "libc.so")) tail = s;
           }
-          if (tail && z2_streq(tail, "libc.so")) {
+          if (tail && z2_starts_with(tail, "libc.so") &&
+              (tail[7] == 0 || tail[7] == '.' ||
+               (tail[7] >= '0' && tail[7] <= '9'))) {
             *base_out = start;
             *end = saved;
             return 0;

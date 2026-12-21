@@ -28,6 +28,10 @@ const CODE_CREATE_RESULT_INTENT: u32 = 7;
 const CODE_DISABLE_SHORTCUTS: u32 = 8;
 const OWN_PACKAGE: &str = "org.joinmastodon.android";
 const OTHER_PACKAGE: &str = "com.example.other";
+const UID_OWN: u32 = 10192;
+const UID_OTHER: u32 = 10193;
+const PID_OWN: i32 = 2;
+const PID_OTHER: i32 = 3;
 
 struct CallingGuard;
 
@@ -48,7 +52,11 @@ fn host_with_shortcuts(
     dynamic: &[(&str, &str)],
     immutable: &[(&str, &str)],
 ) -> (ServiceHost, BinderId, Arc<Mutex<ShortcutState>>) {
-    host_with_shortcuts_service(dynamic, immutable, None)
+    let pms = pms_for_uids(&[
+        (UID_OWN as i32, OWN_PACKAGE),
+        (UID_OTHER as i32, OTHER_PACKAGE),
+    ]);
+    host_with_shortcuts_service(dynamic, immutable, Some(pms))
 }
 
 fn host_with_shortcuts_service(
@@ -130,9 +138,24 @@ fn transact_disable(
 #[test]
 fn standard_host_accepts_disable_shortcuts_wire_call() {
     let mut host = ServiceHost::standard();
+    {
+        let object = host
+            .ensure("android.content.pm.IPackageManager")
+            .expect("package manager");
+        let pms = object
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<acos_services::pms::PmsService>())
+            .expect("PmsService");
+        pms.shared_state()
+            .lock()
+            .unwrap()
+            .uid_packages
+            .push((UID_OWN as i32, OWN_PACKAGE.to_string()));
+    }
     let binder = host
         .binder_for_descriptor(ISHORTCUT_SERVICE)
         .expect("IShortcutService node");
+    let _guard = CallingGuard::enter(UID_OWN, PID_OWN);
     let mut data = disable_parcel(
         Some(OWN_PACKAGE),
         Some(&[Some("acct-1")]),
@@ -145,6 +168,7 @@ fn standard_host_accepts_disable_shortcuts_wire_call() {
 
 #[test]
 fn disable_shortcuts_removes_existing_dynamic_entry_and_handles_repeat_empty_and_unknown() {
+    let _guard = CallingGuard::enter(UID_OWN, PID_OWN);
     let (mut host, binder, state) = host_with_shortcuts(
         &[(OWN_PACKAGE, "s1"), (OWN_PACKAGE, "s2")],
         &[],
@@ -191,6 +215,7 @@ fn disable_shortcuts_removes_existing_dynamic_entry_and_handles_repeat_empty_and
 
 #[test]
 fn disable_shortcuts_scopes_removal_and_immutability_to_publisher_package() {
+    let _guard = CallingGuard::enter(UID_OWN, PID_OWN);
     let (mut host, binder, state) = host_with_shortcuts(
         &[
             (OWN_PACKAGE, "shared"),
@@ -215,6 +240,7 @@ fn disable_shortcuts_scopes_removal_and_immutability_to_publisher_package() {
 
 #[test]
 fn disable_shortcuts_rejects_immutable_manifest_id_and_preserves_state() {
+    let _guard = CallingGuard::enter(UID_OWN, PID_OWN);
     let (mut host, binder, state) = host_with_shortcuts(
         &[(OWN_PACKAGE, "dyn-1"), (OWN_PACKAGE, "dyn-2")],
         &[(OWN_PACKAGE, "manifest-1")],
@@ -238,6 +264,7 @@ fn disable_shortcuts_rejects_immutable_manifest_id_and_preserves_state() {
 
 #[test]
 fn disable_shortcuts_rejects_empty_string_and_missing_ids_separately_and_preserves_state() {
+    let _guard = CallingGuard::enter(UID_OWN, PID_OWN);
     let (mut host, binder, state) = host_with_shortcuts(
         &[(OWN_PACKAGE, "dyn-1"), (OWN_PACKAGE, "dyn-2")],
         &[],
@@ -290,6 +317,7 @@ fn disable_shortcuts_rejects_empty_string_and_missing_ids_separately_and_preserv
 
 #[test]
 fn disable_shortcuts_rejects_bad_package_user_spanned_message_and_truncated_parcel() {
+    let _guard = CallingGuard::enter(UID_OWN, PID_OWN);
     let (mut host, binder, state) = host_with_shortcuts(&[(OWN_PACKAGE, "dyn-1")], &[]);
     let before = remaining(&state);
 
@@ -321,7 +349,8 @@ fn disable_shortcuts_rejects_bad_package_user_spanned_message_and_truncated_parc
     }
 
     // Spanned CharSequence (outer 1, inner 0) is rejected honestly.
-    let mut service = ShortcutService::new(Arc::clone(&state));
+    let pms = pms_for_uids(&[(UID_OWN as i32, OWN_PACKAGE)]);
+    let mut service = ShortcutService::with_pms(Arc::clone(&state), pms);
     let method = lookup_by_name(ISHORTCUT_SERVICE, "disableShortcuts").expect("method info");
     let err = service
         .call(
@@ -413,8 +442,6 @@ fn pms_for_uids(entries: &[(i32, &str)]) -> Arc<Mutex<acos_services::pms::PmsSta
 
 #[test]
 fn disable_shortcuts_rejects_same_user_sibling_uid_and_preserves_state() {
-    const UID_OWN: u32 = 10192;
-    const UID_OTHER: u32 = 10193;
     let pms = pms_for_uids(&[(UID_OWN as i32, OWN_PACKAGE), (UID_OTHER as i32, OTHER_PACKAGE)]);
     let (mut host, binder, state) = host_with_shortcuts_service(
         &[
@@ -493,7 +520,7 @@ fn disable_shortcuts_rejects_same_user_sibling_uid_and_preserves_state() {
 
     // The sibling UID likewise disables only its own shortcut.
     {
-        let _guard = CallingGuard::enter(UID_OTHER, 3);
+        let _guard = CallingGuard::enter(UID_OTHER, PID_OTHER);
         let mut data = disable_parcel(Some(OTHER_PACKAGE), Some(&[Some("v-1")]), None, 0, 0);
         transact_disable(&mut host, binder, &mut data).expect("sibling own disable ok");
     }

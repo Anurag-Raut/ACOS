@@ -76,7 +76,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         gralloc: data.join("gralloc.so"),
         native_lib_root: data.join("native"),
         sockets: root_dir.join("sockets"),
-        sock: root_dir.join("peer.sock"),
+        listeners: acos_binder_peer::AuthorizedListeners::new().expect("listeners"),
         overlays: String::new(),
         resume_ms: 0,
         geometry: [
@@ -130,7 +130,10 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
     };
 
     acos_services::network::set_profile(Profile::Real);
-    let joined = shared.command(&spec, "", "").expect("joined command");
+    let peer_sock = root_dir.join("peer.sock");
+    let joined = shared
+        .command(&spec, "", "", &peer_sock)
+        .expect("joined command");
     let program = joined.get_program().to_string_lossy().to_string();
     let args: Vec<String> = joined
         .get_args()
@@ -150,7 +153,9 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
     assert!(!args.iter().any(|a| a == "--unshare-net"));
 
     acos_services::network::clear();
-    let direct = shared.command(&spec, "", "").expect("direct command");
+    let direct = shared
+        .command(&spec, "", "", &peer_sock)
+        .expect("direct command");
     let program = direct.get_program().to_string_lossy().to_string();
     let args: Vec<String> = direct
         .get_args()

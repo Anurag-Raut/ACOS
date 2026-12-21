@@ -3942,6 +3942,40 @@ impl ServiceHost {
         atms.open_url(url, package, mime_type, flags)
     }
 
+    /// Whether the package manager binds `package` to `uid`.
+    ///
+    /// Prefers the installed record when present; otherwise accepts an exact
+    /// `packages_for_uid` mapping so a Session authority table and PMS agree on
+    /// one nonzero uid for one package.
+    pub fn package_uid_authorized(&mut self, package: &str, uid: u32) -> bool {
+        if package.is_empty() {
+            return false;
+        }
+        let Ok(uid_i) = i32::try_from(uid) else {
+            return false;
+        };
+        let Ok(object) = self.ensure("android.content.pm.IPackageManager") else {
+            return false;
+        };
+        let Some(service) = object
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<crate::pms::PmsService>())
+        else {
+            return false;
+        };
+        let state = service.shared_state();
+        let state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(record) = state.lookup(Some(package)) {
+            return record.app.uid == uid_i;
+        }
+        state
+            .packages_for_uid(uid_i)
+            .iter()
+            .any(|name| name == package)
+    }
+
     /// The uid the package manager allocated for `package` in this session.
     ///
     /// `None` when the package manager is not registered or the package is not
