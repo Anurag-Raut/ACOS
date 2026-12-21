@@ -180,28 +180,67 @@ the Session cgroup membership in `/proc/<pid>/cgroup` and identifies it by
 The workload writes one result JSON to `--out` (schema
 `acos-module-workload-result/1`) with:
 
+- Invocation identity: `mode`, `arm`, `batch_id`, `concurrency` and `rep`.
+  Every field must match the runner request. Swapped or mislabeled results
+  are rejected.
 - `verdict` and `label`; successful measurements require `PASS`.
-- `workload_sha256`.
+- `workload_sha256`, required in the result and never backfilled by the
+  sampler. Optional `apk_sha256` or `input_hash` are validated when present
+  and required when the manifest defines them.
 - `timings` with `inject_monotonic_ns`, `app_monotonic_ns` and separate `cold`
   and `warm` phase bounds.
-- `events` with paired `dispatch` and `callback` IDs and monotonic times.
+- `events` array with paired `dispatch` and `callback` IDs and monotonic times.
 - `modules` status for the target module (`matrix`: `gms`, `media`:
-  `media.session`, `keystore`: `security.keystore`), with label and profile.
-- `retries`, `off_work`, `egress_attempts` and `failures`.
+  `media.session`, `keystore`: `security.keystore`), with label, profile,
+  `attached`, optional `fidelity_label`, optional `auto` and, for
+  `microg-installed-unused`, `installed_packages`.
+- `network` state string; every arm requires `off`.
+- `retries`, `off_work`, `egress_attempts` and a `failures` array.
+
+Each arm requires an exact observed module state. `matrix`: `reference` and
+`scripted-fcm` attach `gms` with profile `scripted` and no fidelity label;
+`candidate-off` is detached with profile `off`; `microg-installed-unused` is
+detached with profile `off` and installed packages
+`com.android.vending` and `com.google.android.gms`; `microg-active` attaches
+profile `microg` with fidelity label `gms:microg+spoofed-signature`. For
+`media` and `keystore`, unused and off arms are detached with profile `off`;
+`omitted-first-use` attaches the module with `auto` set to the first-use
+transaction reason; `explicit-attached` attaches it with no `auto` reason.
+Silence arms (`candidate-off`, `microg-installed-unused`, `pre-auto-unused`,
+`candidate-omitted-unused`, `explicit-off`) must report zero events. Active
+arms must report at least one paired dispatch/callback event.
 
 The sampler emits `acos-module-sample/1` records. For every Session process it
-captures `smaps_rollup` PSS, anonymous, shared and private memory, CPU ticks and
-wakeups. It tags cold and warm phase metrics separately. It records lifecycle
-peaks (`memory.peak`, `pids.peak` and per-metric peaks) and keeps Host costs
-separate from Session metrics.
+reads `smaps_rollup` PSS, anonymous, shared and private memory, CPU ticks and
+voluntary context switches. A snapshot verifies `(pid, start_time)` before and
+after the reads and against the registered Session identity. The sampler
+discards ticks before Session registration, ticks with zero PIDs and ticks
+without complete concurrent PID coverage for all `concurrency` Sessions. Cold
+and warm phase metrics use only valid ticks inside the phase bounds; CPU ticks
+and voluntary context switches are interval deltas between in-phase
+observations per process identity. Lifecycle totals sum each process final
+cumulative counters, including exited processes, and keep memory peaks
+separate. `wakeups` is always null with a `wakeups_unavailable_reason`;
+`nonvoluntary_ctxt_switches` is reported separately and is never counted as
+wakeups. Host costs stay separate from Session metrics.
 
-Validation rejects missing PIDs, recycled PIDs, duplicate PIDs, wrong cgroup
-membership, negative or non-monotonic timing, unpaired dispatch/callback IDs,
-nonzero retries or egress, failed verdicts, absent modules, wrong labels, arm
-or mode mismatches, missing manifests, non-executable workloads and all-empty
-sample sets. A report is complete only when every required arm/repetition
-sample is valid, isolation is container and the counters are zero. Module
-reports never publish release baselines or metrics.
+The runner polls for workload exit before each new tick. A clean exit zero
+during collection ignores missing process files without adding errors, but
+phase coverage still must be complete for the sample to validate. If the Host
+gate fails, the runner writes an incomplete report and returns before starting
+any workload.
+
+Validation rejects missing or mismatched invocation identity, missing workload
+hashes, non-list `failures`, missing `events`, empty events on active arms,
+events on silence arms, wrong per-arm module/attachment/fidelity/network
+state, missing PIDs, recycled PIDs, duplicate PIDs, wrong cgroup membership,
+incomplete phase coverage, negative or non-monotonic timing, unpaired
+dispatch/callback IDs, numeric wakeups, nonzero retries or egress, failed
+verdicts, absent modules, wrong labels, arm or mode mismatches, missing
+manifests, non-executable workloads and all-empty sample sets. A report is
+complete only when every required arm/repetition sample is valid, isolation is
+container and the counters are zero. Module reports never publish release
+baselines or metrics.
 
 Run `python3 tools/bench/test_run_metrics.py` before MA and MG8 measurement
 dispatches. Both slices gate on successful sampler tests. They also require

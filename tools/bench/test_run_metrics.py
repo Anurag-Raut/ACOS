@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -97,10 +98,30 @@ def module_args(arm="matrix", batch="1", concurrency=1, reps=1):
         arm=arm, batch=batch, concurrency=concurrency, reps=reps,
         compare=None, baseline_acos=None, phases=None,
         accept_baseline=None, emit_release=None, json=False,
+        wait_host=0,
         artifacts="/tmp/acos-mi-fixture-artifacts")
 
 
-def make_sample(arm, workload_sha, concurrency=1, rep=1):
+def make_sample(arm, workload_sha, concurrency=1, rep=1, mode=None):
+    if mode is None:
+        mode = "matrix" if arm in mod.MODULE_MATRIX_ARMS else "media"
+    expectation = mod._arm_expectation(mode, arm)
+    target = mod.MODULE_TARGET_MODULES[mode]
+    label = ("gms:microg+spoofed-signature"
+             if expectation["fidelity_label"] else "%s:%s" % (target, expectation["profile"]))
+    module_entry = {
+        "id": target,
+        "attached": expectation["attached"],
+        "profile": expectation["profile"],
+        "label": label,
+    }
+    if expectation["fidelity_label"]:
+        module_entry["fidelity_label"] = expectation["fidelity_label"]
+    if expectation["auto"]:
+        module_entry["auto"] = expectation["auto"]
+    if "installed_packages" in expectation:
+        module_entry["installed_packages"] = list(expectation["installed_packages"])
+    modules = {target: module_entry}
     timings = {
         "inject_monotonic_ns": 1000,
         "app_monotonic_ns": 1500,
@@ -109,45 +130,65 @@ def make_sample(arm, workload_sha, concurrency=1, rep=1):
             "warm": {"start_monotonic_ns": 1300, "end_monotonic_ns": 1500},
         },
     }
-    modules = {
-        target: {
-            "id": target,
-            "attached": True,
-            "profile": "scripted",
-            "label": "%s:label" % target,
-        }
-        for target in mod.MODULE_TARGET_MODULES.values()
+    memory = {
+        "pss_mib": 20.0,
+        "anonymous_mib": 12.0,
+        "shared_mib": 4.0,
+        "private_mib": 10.0,
+        "pss_anon_mib": 12.0,
+        "pss_file_mib": 8.0,
+        "pss_shmem_mib": 0.0,
+        "rss_mib": 24.0,
     }
     phases = {
         phase: {
             "start_monotonic_ns": timings["phases"][phase]["start_monotonic_ns"],
             "end_monotonic_ns": timings["phases"][phase]["end_monotonic_ns"],
             "samples": 1,
-            "pss_mib": 20.0 + 0.0,
-            "anonymous_mib": 12.0,
-            "shared_mib": 4.0,
-            "private_mib": 10.0,
+            **memory,
             "cpu_ticks": 5,
-            "wakeups": 2,
+            "voluntary_ctxt_switches": 2,
+            "wakeups": None,
+            "wakeups_unavailable_reason": mod.WAKEUPS_UNAVAILABLE_REASON,
         }
         for phase in mod.MODULE_PHASES
     }
+    events = []
+    if not expectation["silence"]:
+        events = [
+            {"kind": "dispatch", "id": "d-%d" % rep, "monotonic_ns": 1100},
+            {"kind": "callback", "id": "d-%d" % rep, "monotonic_ns": 1400},
+        ]
+    pid_metrics = dict(memory)
+    pid_metrics.update({
+        "cpu_ticks": 5,
+        "voluntary_ctxt_switches": 2,
+        "nonvoluntary_ctxt_switches": 0,
+        "wakeups": None,
+        "wakeups_unavailable_reason": mod.WAKEUPS_UNAVAILABLE_REASON,
+    })
     return {
         "sample_schema": mod.MODULE_SAMPLE_SCHEMA,
+        "mode": mode,
         "arm": arm,
         "batch_id": "1",
         "concurrency": concurrency,
         "rep": rep,
+        "requested": {
+            "mode": mode,
+            "arm": arm,
+            "batch_id": "1",
+            "concurrency": concurrency,
+            "rep": rep,
+        },
         "verdict": "PASS",
         "label": "label-%s" % arm,
         "workload_sha256": workload_sha,
         "timings": timings,
-        "events": [
-            {"kind": "dispatch", "id": "d-%d" % rep, "monotonic_ns": 1100},
-            {"kind": "callback", "id": "d-%d" % rep, "monotonic_ns": 1400},
-        ],
+        "events": events,
         "phases": phases,
         "modules": modules,
+        "network": "off",
         "retries": 0,
         "pids": [
             {
@@ -155,14 +196,7 @@ def make_sample(arm, workload_sha, concurrency=1, rep=1):
                 "start_time": 10 + i,
                 "session": i,
                 "samples": 2,
-                "metrics": {
-                    "pss_mib": 20.0 + i,
-                    "anonymous_mib": 12.0,
-                    "shared_mib": 4.0,
-                    "private_mib": 10.0,
-                    "cpu_ticks": 5,
-                    "wakeups": 2,
-                },
+                "metrics": dict(pid_metrics, pss_mib=20.0 + i),
             }
             for i in range(concurrency)
         ],
@@ -170,13 +204,19 @@ def make_sample(arm, workload_sha, concurrency=1, rep=1):
         "sessions": [
             {
                 "session": i,
-                "metrics": {
-                    "pss_mib": 20.0 + i,
-                    "anonymous_mib": 12.0,
-                    "shared_mib": 4.0,
-                    "private_mib": 10.0,
-                    "cpu_ticks": 5,
-                    "wakeups": 2,
+                "metrics": dict(memory, pss_mib=20.0 + i),
+                "lifecycle": {
+                    "pss_peak_mib": 20.0 + i,
+                    "anonymous_peak_mib": 12.0,
+                    "shared_peak_mib": 4.0,
+                    "private_peak_mib": 10.0,
+                    "cpu_ticks_total": 5,
+                    "voluntary_ctxt_switches_total": 2,
+                    "wakeups_total": None,
+                    "wakeups_unavailable_reason": mod.WAKEUPS_UNAVAILABLE_REASON,
+                    "max_processes": 1,
+                    "first_seen_ns": 1000,
+                    "last_seen_ns": 1500,
                 },
             }
             for i in range(concurrency)
@@ -185,7 +225,9 @@ def make_sample(arm, workload_sha, concurrency=1, rep=1):
             "cpu_ticks": 5,
             "rss_mib": 3.0,
             "pss_mib": 2.0,
-            "wakeups": 1,
+            "voluntary_ctxt_switches": 1,
+            "wakeups": None,
+            "wakeups_unavailable_reason": mod.WAKEUPS_UNAVAILABLE_REASON,
         },
         "off_work": 0,
         "egress_attempts": 0,
@@ -197,7 +239,7 @@ def write_fake_proc(proc_root, pid, cgroup_rel, start_time=10, ppid=1,
                     utime=3, stime=2, pss_kib=5120, anon_kib=3072,
                     shared_clean_kib=512, shared_dirty_kib=256,
                     private_clean_kib=1024, private_dirty_kib=2048,
-                    rss_kib=6144, wakeups=4, comm=None):
+                    rss_kib=6144, voluntary=4, nonvoluntary=0, comm=None):
     p = Path(proc_root) / str(pid)
     p.mkdir(parents=True, exist_ok=True)
     fields = ["S", str(ppid)] + ["0"] * 9
@@ -215,8 +257,9 @@ def write_fake_proc(proc_root, pid, cgroup_rel, start_time=10, ppid=1,
            private_dirty_kib, anon_kib))
     (p / "status").write_text(
         "Name:\t%s\nRssAnon:\t%d kB\nvoluntary_ctxt_switches:\t%d\n"
-        "nonvoluntary_ctxt_switches:\t0\n" % (comm or ("proc%d" % pid),
-                                               anon_kib, wakeups))
+        "nonvoluntary_ctxt_switches:\t%d\n" % (comm or ("proc%d" % pid),
+                                                anon_kib, voluntary,
+                                                nonvoluntary))
 
 
 def write_fake_cgroup(cgroup_root, rel, pids, memory_peak=None, pids_peak=None):
@@ -554,7 +597,7 @@ class ModuleAggregationTest(unittest.TestCase):
               batch="1", gate=None, identity=None, errors=None):
         if samples is None:
             samples = [
-                make_sample(control, self.workload_sha,
+                make_sample(control, self.workload_sha, mode=arm,
                             concurrency=concurrency, rep=rep)
                 for control in mod.MODULE_RUN_ARMS[arm]
                 for rep in range(1, reps + 1)
@@ -609,7 +652,7 @@ class ModuleAggregationTest(unittest.TestCase):
         self.assertEqual(report["isolation"], "host")
 
     def test_rejects_incomplete_pid_sets(self):
-        base = make_sample("reference", self.workload_sha)
+        base = make_sample("pre-auto-unused", self.workload_sha)
         variants = []
         sample = copy.deepcopy(base)
         sample["pids"] = []
@@ -628,12 +671,12 @@ class ModuleAggregationTest(unittest.TestCase):
             self.assert_incomplete_with(report, "incomplete PID set")
 
     def test_rejects_missing_and_negative_timing(self):
-        sample = make_sample("reference", self.workload_sha)
+        sample = make_sample("pre-auto-unused", self.workload_sha)
         sample.pop("timings")
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "missing timing")
 
-        sample = make_sample("reference", self.workload_sha)
+        sample = make_sample("pre-auto-unused", self.workload_sha)
         sample["timings"] = {
             "inject_monotonic_ns": 2000,
             "app_monotonic_ns": 1000,
@@ -641,17 +684,17 @@ class ModuleAggregationTest(unittest.TestCase):
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "negative timing")
 
-        sample = make_sample("reference", self.workload_sha)
+        sample = make_sample("pre-auto-unused", self.workload_sha)
         sample["timings"].pop("app_monotonic_ns")
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "missing or invalid app_monotonic_ns")
 
     def test_rejects_bad_workload_hashes(self):
-        sample = make_sample("reference", "0" * 64)
+        sample = make_sample("pre-auto-unused", "0" * 64)
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "workload hash mismatch")
 
-        sample = make_sample("reference", "not-a-hash")
+        sample = make_sample("pre-auto-unused", "not-a-hash")
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "bad workload hash")
 
@@ -664,28 +707,28 @@ class ModuleAggregationTest(unittest.TestCase):
         self.assert_incomplete_with(report, "bad workload hash in manifest")
 
     def test_rejects_failed_verdicts_and_absent_labels(self):
-        sample = make_sample("reference", self.workload_sha)
+        sample = make_sample("pre-auto-unused", self.workload_sha)
         sample["verdict"] = "FAIL"
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "failed verdict")
 
-        sample = make_sample("reference", self.workload_sha)
+        sample = make_sample("pre-auto-unused", self.workload_sha)
         sample["label"] = "  "
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "missing label")
 
     def test_rejects_mixed_concurrency(self):
-        sample = make_sample("reference", self.workload_sha, concurrency=5)
+        sample = make_sample("pre-auto-unused", self.workload_sha, concurrency=5)
         report = self.build(arm="media", samples=[sample], concurrency=1)
         self.assert_incomplete_with(report, "mixed concurrency")
 
     def test_rejects_missing_host_costs_and_mixed_host_metrics(self):
-        sample = make_sample("reference", self.workload_sha)
+        sample = make_sample("pre-auto-unused", self.workload_sha)
         sample.pop("host_costs")
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "missing separate Host costs")
 
-        sample = make_sample("reference", self.workload_sha)
+        sample = make_sample("pre-auto-unused", self.workload_sha)
         sample["sessions"][0]["metrics"]["host_costs"] = {"cpu": 1}
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "Host costs must be separate")
@@ -781,13 +824,13 @@ class ModuleAggregationTest(unittest.TestCase):
         self.assert_incomplete_with(report, "duplicate pid/start_time")
 
     def test_rejects_unpaired_dispatch_callback_and_bad_event_timing(self):
-        sample = make_sample("pre-auto-unused", self.workload_sha)
+        sample = make_sample("omitted-first-use", self.workload_sha)
         sample["events"] = [{"kind": "dispatch", "id": "d1",
                              "monotonic_ns": 1100}]
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "unpaired dispatch ID")
 
-        sample = make_sample("pre-auto-unused", self.workload_sha)
+        sample = make_sample("omitted-first-use", self.workload_sha)
         sample["events"] = [
             {"kind": "callback", "id": "d1", "monotonic_ns": 1100},
             {"kind": "dispatch", "id": "d1", "monotonic_ns": 1200},
@@ -795,7 +838,7 @@ class ModuleAggregationTest(unittest.TestCase):
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "unpaired callback ID")
 
-        sample = make_sample("pre-auto-unused", self.workload_sha)
+        sample = make_sample("omitted-first-use", self.workload_sha)
         sample["events"] = [
             {"kind": "dispatch", "id": "d1", "monotonic_ns": 1200},
             {"kind": "callback", "id": "d1", "monotonic_ns": 1100},
@@ -819,12 +862,12 @@ class ModuleAggregationTest(unittest.TestCase):
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "missing module label")
 
-        sample = make_sample("pre-auto-unused", self.workload_sha)
+        sample = make_sample("omitted-first-use", self.workload_sha)
         sample["modules"]["media.session"]["label"] = "off"
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "wrong label")
 
-        sample = make_sample("pre-auto-unused", self.workload_sha)
+        sample = make_sample("omitted-first-use", self.workload_sha)
         sample["modules"]["media.session"]["profile"] = "off"
         report = self.build(arm="media", samples=[sample])
         self.assert_incomplete_with(report, "wrong label")
@@ -858,6 +901,138 @@ class ModuleAggregationTest(unittest.TestCase):
         report = self.build(arm="media", identity={})
         self.assert_incomplete_with(report, "missing module identity tuple")
 
+    def test_rejects_all_scripted_matrix_and_swapped_results(self):
+        samples = []
+        for control in mod.MODULE_MATRIX_ARMS:
+            sample = make_sample("reference", self.workload_sha)
+            sample["arm"] = control
+            sample["requested"]["arm"] = control
+            sample["label"] = "label-%s" % control
+            samples.append(sample)
+        report = self.build(arm="matrix", samples=samples)
+        self.assertFalse(report["complete"])
+        self.assert_incomplete_with(
+            report, "arm candidate-off: module gms attached=True expected False")
+        self.assert_incomplete_with(
+            report, "arm microg-active: module gms profile='scripted' expected 'microg'")
+        self.assertEqual(report["arms"]["candidate-off"]["valid_samples"], 0)
+        self.assertEqual(report["arms"]["microg-active"]["valid_samples"], 0)
+
+        sample = make_sample("reference", self.workload_sha)
+        sample["arm"] = "scripted-fcm"
+        report = self.build(arm="matrix", samples=[sample])
+        self.assert_incomplete_with(report, "swapped result")
+
+    def test_rejects_per_arm_state_mismatches(self):
+        sample = make_sample("candidate-off", self.workload_sha)
+        entry = sample["modules"]["gms"]
+        entry["attached"] = True
+        entry["profile"] = "scripted"
+        entry["label"] = "gms:scripted"
+        report = self.build(arm="matrix", samples=[sample])
+        self.assert_incomplete_with(
+            report, "arm candidate-off: module gms attached=True expected False")
+
+        sample = make_sample("microg-active", self.workload_sha)
+        entry = sample["modules"]["gms"]
+        entry["profile"] = "scripted"
+        entry.pop("fidelity_label", None)
+        entry["label"] = "gms:scripted"
+        sample["network"] = "on"
+        report = self.build(arm="matrix", samples=[sample])
+        self.assert_incomplete_with(
+            report, "arm microg-active: module gms profile='scripted' expected 'microg'")
+        self.assert_incomplete_with(
+            report, "arm microg-active: module gms fidelity_label=None expected")
+        self.assert_incomplete_with(
+            report, "arm microg-active: network state 'on' expected 'off'")
+
+        sample = make_sample("microg-installed-unused", self.workload_sha)
+        sample["modules"]["gms"].pop("installed_packages")
+        report = self.build(arm="matrix", samples=[sample])
+        self.assert_incomplete_with(
+            report, "arm microg-installed-unused: module gms installed_packages=None expected")
+
+        sample = make_sample("omitted-first-use", self.workload_sha)
+        sample["modules"]["media.session"]["auto"] = "manual"
+        report = self.build(arm="media", samples=[sample])
+        self.assert_incomplete_with(
+            report, "arm omitted-first-use: module media.session auto='manual' expected")
+
+        sample = make_sample("explicit-attached", self.workload_sha)
+        sample["modules"]["media.session"]["auto"] = mod.MODULE_MEDIA_AUTO
+        report = self.build(arm="media", samples=[sample])
+        self.assert_incomplete_with(report, "unexpected auto reason")
+
+        sample = make_sample("pre-auto-unused", self.workload_sha)
+        sample.pop("requested")
+        report = self.build(arm="media", samples=[sample])
+        self.assert_incomplete_with(report, "missing requested invocation")
+
+        sample = make_sample("pre-auto-unused", self.workload_sha)
+        sample["requested"].pop("batch_id")
+        report = self.build(arm="media", samples=[sample])
+        self.assert_incomplete_with(report, "missing requested invocation field: batch_id")
+
+    def test_rejects_missing_evidence_and_event_inventory(self):
+        sample = make_sample("omitted-first-use", self.workload_sha)
+        sample.pop("workload_sha256")
+        report = self.build(arm="media", samples=[sample])
+        self.assert_incomplete_with(report, "bad workload hash")
+
+        sample = make_sample("omitted-first-use", self.workload_sha)
+        sample["failures"] = "boom"
+        report = self.build(arm="media", samples=[sample])
+        self.assert_incomplete_with(report, "failures must be a list")
+
+        sample = make_sample("omitted-first-use", self.workload_sha)
+        sample.pop("events")
+        report = self.build(arm="media", samples=[sample])
+        self.assert_incomplete_with(report, "missing events array")
+
+        sample = make_sample("omitted-first-use", self.workload_sha)
+        sample["events"] = []
+        report = self.build(arm="media", samples=[sample])
+        self.assert_incomplete_with(
+            report, "empty events for active arm omitted-first-use")
+
+        sample = make_sample("pre-auto-unused", self.workload_sha)
+        sample["events"] = [
+            {"kind": "dispatch", "id": "d1", "monotonic_ns": 1100},
+            {"kind": "callback", "id": "d1", "monotonic_ns": 1200},
+        ]
+        report = self.build(arm="media", samples=[sample])
+        self.assert_incomplete_with(
+            report, "unexpected events for silence arm pre-auto-unused")
+
+    def test_host_gate_failure_returns_before_collection(self):
+        out = self.root / "report.json"
+        artifacts = self.root / "artifacts"
+        args = module_args(arm="media", batch="1", concurrency=1, reps=1)
+        with mock.patch.object(mod.benchlib, "isolation_mode", return_value="container"), \
+                mock.patch.object(mod, "load_module_manifest",
+                                  return_value=(self.manifest, self.manifest_path, [])), \
+                mock.patch.object(mod, "wait_host",
+                                  return_value=container_gate(ok=False)), \
+                mock.patch.object(mod, "validate_module_manifest",
+                                  return_value=([], self.inputs)), \
+                mock.patch.object(mod, "module_identity",
+                                  return_value=fixture_identity(self.workload_sha)), \
+                mock.patch.object(mod.benchlib, "provenance", return_value={}), \
+                mock.patch.object(mod, "collect_module_samples",
+                                  side_effect=AssertionError("collect called")) as collect, \
+                mock.patch.object(mod, "run_module_workload",
+                                  side_effect=AssertionError("workload started")) as run_wl:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = mod.run_modules_tier(args, out, artifacts)
+        self.assertEqual(rc, 2)
+        self.assertEqual(collect.call_count, 0)
+        self.assertEqual(run_wl.call_count, 0)
+        report = json.loads(out.read_text())
+        self.assertFalse(report["complete"])
+        self.assertTrue(any("host gate failed" in e for e in report["errors"]),
+                        report["errors"])
+
 
 class ModuleSamplerTest(unittest.TestCase):
     def setUp(self):
@@ -884,9 +1059,38 @@ class ModuleSamplerTest(unittest.TestCase):
         return sampler
 
     def result_doc(self, *, mode="media", arm="omitted-first-use",
-                   label="label-omitted-first-use"):
+                   label="label-omitted-first-use", batch_id="b1",
+                   concurrency=1, rep=1):
+        expectation = mod._arm_expectation(mode, arm)
+        target = mod.MODULE_TARGET_MODULES[mode]
+        module_entry = {
+            "id": target,
+            "attached": expectation["attached"],
+            "profile": expectation["profile"],
+            "label": ("gms:microg+spoofed-signature"
+                      if expectation["fidelity_label"]
+                      else "%s:%s" % (target, expectation["profile"])),
+        }
+        if expectation["fidelity_label"]:
+            module_entry["fidelity_label"] = expectation["fidelity_label"]
+        if expectation["auto"]:
+            module_entry["auto"] = expectation["auto"]
+        if "installed_packages" in expectation:
+            module_entry["installed_packages"] = list(
+                expectation["installed_packages"])
+        events = []
+        if not expectation["silence"]:
+            events = [
+                {"kind": "dispatch", "id": "d1", "monotonic_ns": 1100},
+                {"kind": "callback", "id": "d1", "monotonic_ns": 2400},
+            ]
         return {
             "schema": mod.MODULE_RESULT_SCHEMA,
+            "mode": mode,
+            "arm": arm,
+            "batch_id": batch_id,
+            "concurrency": concurrency,
+            "rep": rep,
             "verdict": "PASS",
             "label": label,
             "workload_sha256": self.workload_sha,
@@ -900,35 +1104,26 @@ class ModuleSamplerTest(unittest.TestCase):
                              "end_monotonic_ns": 2500},
                 },
             },
-            "events": [
-                {"kind": "dispatch", "id": "d1", "monotonic_ns": 1100},
-                {"kind": "callback", "id": "d1", "monotonic_ns": 2400},
-            ],
-            "modules": {
-                target: {
-                    "id": target,
-                    "attached": True,
-                    "profile": "scripted",
-                    "label": "%s:label" % target,
-                }
-                for target in mod.MODULE_TARGET_MODULES.values()
-            },
+            "events": events,
+            "modules": {target: module_entry},
+            "network": "off",
             "retries": 0,
             "off_work": 0,
             "egress_attempts": 0,
             "failures": [],
         }
 
-    def build(self, sampler, result, *, arm="omitted-first-use"):
+    def build(self, sampler, result, *, mode="media", arm="omitted-first-use",
+              batch_id="b1", concurrency=1, rep=1):
         return sampler.build_sample(
-            result, mode="media", arm=arm, batch_id="b1", concurrency=1,
-            rep=1, workload_sha256=self.workload_sha)
+            result, mode=mode, arm=arm, batch_id=batch_id, concurrency=concurrency,
+            rep=rep, workload_sha256=self.workload_sha)
 
-    def validate(self, sample, *, concurrency=1):
+    def validate(self, sample, *, concurrency=1, mode="media"):
         return mod.validate_module_sample(
-            sample, arm="media", concurrency=concurrency, reps=1,
+            sample, arm=mode, concurrency=concurrency, reps=1,
             workload_sha256=self.workload_sha, batch_id="b1",
-            expected_arms=mod.MODULE_RUN_ARMS["media"])
+            expected_arms=mod.MODULE_RUN_ARMS[mode])
 
     def test_samples_cgroup_process_metrics_phases_and_host_costs(self):
         write_fake_cgroup(
@@ -938,26 +1133,34 @@ class ModuleSamplerTest(unittest.TestCase):
             self.proc_root, 100, "bench/s0", start_time=77, ppid=1,
             utime=3, stime=2, pss_kib=5120, anon_kib=3072,
             shared_clean_kib=512, shared_dirty_kib=256,
-            private_clean_kib=1024, private_dirty_kib=2048, wakeups=4)
+            private_clean_kib=1024, private_dirty_kib=2048, voluntary=4,
+            nonvoluntary=0)
         write_fake_proc(
             self.proc_root, 300, "host/root", start_time=5, ppid=1,
             utime=10, stime=1, pss_kib=2048, anon_kib=1024, rss_kib=2048,
             shared_clean_kib=0, shared_dirty_kib=0,
-            private_clean_kib=512, private_dirty_kib=512, wakeups=6)
+            private_clean_kib=512, private_dirty_kib=512, voluntary=6)
         write_fake_proc(
             self.proc_root, 301, "host/child", start_time=6, ppid=300,
             utime=2, stime=1, pss_kib=1024, anon_kib=512, rss_kib=1024,
             shared_clean_kib=0, shared_dirty_kib=0,
-            private_clean_kib=256, private_dirty_kib=256, wakeups=2)
+            private_clean_kib=256, private_dirty_kib=256, voluntary=2)
         sampler = self.sampler()
         sampler.host_pid = 300
 
+        sampler.sample_once(now_ns=950)
+        write_fake_proc(
+            self.proc_root, 100, "bench/s0", start_time=77, ppid=1,
+            utime=5, stime=2, pss_kib=6144, anon_kib=4096,
+            shared_clean_kib=512, shared_dirty_kib=256,
+            private_clean_kib=1024, private_dirty_kib=3072, voluntary=5)
         sampler.sample_once(now_ns=1200)
+        sampler.sample_once(now_ns=1650)
         write_fake_proc(
             self.proc_root, 100, "bench/s0", start_time=77, ppid=1,
             utime=7, stime=2, pss_kib=8192, anon_kib=4096,
             shared_clean_kib=512, shared_dirty_kib=256,
-            private_clean_kib=1024, private_dirty_kib=3072, wakeups=7)
+            private_clean_kib=1024, private_dirty_kib=3072, voluntary=7)
         sampler.sample_once(now_ns=2000)
         self.assertEqual(sampler.errors, [])
 
@@ -969,8 +1172,8 @@ class ModuleSamplerTest(unittest.TestCase):
             "session": 0,
             "comm": "proc100",
             "cgroup": "bench/s0",
-            "samples": 2,
-            "first_seen_ns": 1200,
+            "samples": 4,
+            "first_seen_ns": 950,
             "last_seen_ns": 2000,
             "metrics": {
                 "pss_mib": 8.0,
@@ -982,7 +1185,10 @@ class ModuleSamplerTest(unittest.TestCase):
                 "pss_shmem_mib": 0.0,
                 "rss_mib": 6.0,
                 "cpu_ticks": 9,
-                "wakeups": 7,
+                "voluntary_ctxt_switches": 7,
+                "nonvoluntary_ctxt_switches": 0,
+                "wakeups": None,
+                "wakeups_unavailable_reason": mod.WAKEUPS_UNAVAILABLE_REASON,
             },
         }])
         self.assertTrue(sample["pid_set_complete"])
@@ -991,40 +1197,48 @@ class ModuleSamplerTest(unittest.TestCase):
         self.assertEqual(session["metrics"]["anonymous_mib"], 4.0)
         self.assertEqual(session["metrics"]["shared_mib"], 0.75)
         self.assertEqual(session["metrics"]["private_mib"], 4.0)
-        self.assertEqual(session["metrics"]["cpu_ticks"], 9)
-        self.assertEqual(session["metrics"]["wakeups"], 7)
+        self.assertNotIn("cpu_ticks", session["metrics"])
+        self.assertNotIn("wakeups", session["metrics"])
         lifecycle = session["lifecycle"]
         self.assertEqual(lifecycle["memory_peak_mib"], 16.0)
         self.assertEqual(lifecycle["pids_peak"], 3)
         self.assertEqual(lifecycle["pss_peak_mib"], 8.0)
         self.assertEqual(lifecycle["max_processes"], 1)
         self.assertEqual(lifecycle["cpu_ticks_total"], 9)
-        self.assertEqual(lifecycle["wakeups_total"], 7)
-        self.assertEqual(lifecycle["first_seen_ns"], 1200)
+        self.assertEqual(lifecycle["voluntary_ctxt_switches_total"], 7)
+        self.assertIsNone(lifecycle["wakeups_total"])
+        self.assertEqual(lifecycle["wakeups_unavailable_reason"],
+                         mod.WAKEUPS_UNAVAILABLE_REASON)
+        self.assertEqual(lifecycle["first_seen_ns"], 950)
         self.assertEqual(lifecycle["last_seen_ns"], 2000)
 
         cold = sample["phases"]["cold"]
-        self.assertEqual(cold["samples"], 1)
-        self.assertEqual(cold["pss_mib"], 5.0)
-        self.assertEqual(cold["anonymous_mib"], 3.0)
+        self.assertEqual(cold["samples"], 2)
+        self.assertEqual(cold["pss_mib"], 6.0)
+        self.assertEqual(cold["anonymous_mib"], 4.0)
         self.assertEqual(cold["shared_mib"], 0.75)
-        self.assertEqual(cold["private_mib"], 3.0)
-        self.assertEqual(cold["cpu_ticks"], 5)
-        self.assertEqual(cold["wakeups"], 4)
+        self.assertEqual(cold["private_mib"], 4.0)
+        self.assertEqual(cold["cpu_ticks"], 2)
+        self.assertEqual(cold["voluntary_ctxt_switches"], 1)
+        self.assertIsNone(cold["wakeups"])
+        self.assertEqual(cold["wakeups_unavailable_reason"],
+                         mod.WAKEUPS_UNAVAILABLE_REASON)
         warm = sample["phases"]["warm"]
-        self.assertEqual(warm["samples"], 1)
+        self.assertEqual(warm["samples"], 2)
         self.assertEqual(warm["pss_mib"], 8.0)
         self.assertEqual(warm["anonymous_mib"], 4.0)
         self.assertEqual(warm["private_mib"], 4.0)
-        self.assertEqual(warm["cpu_ticks"], 9)
-        self.assertEqual(warm["wakeups"], 7)
+        self.assertEqual(warm["cpu_ticks"], 2)
+        self.assertEqual(warm["voluntary_ctxt_switches"], 2)
+        self.assertIsNone(warm["wakeups"])
 
         host = sample["host_costs"]
         self.assertEqual(host["pids"], 2)
         self.assertEqual(host["pss_mib"], 3.0)
         self.assertEqual(host["rss_mib"], 3.0)
         self.assertEqual(host["cpu_ticks"], 14)
-        self.assertEqual(host["wakeups"], 8)
+        self.assertEqual(host["voluntary_ctxt_switches"], 8)
+        self.assertIsNone(host["wakeups"])
         self.assertEqual(self.validate(sample), [])
 
     def test_missing_pid_is_rejected(self):
@@ -1113,6 +1327,300 @@ class ModuleSamplerTest(unittest.TestCase):
         sample = self.build(sampler, self.result_doc())
         self.assertTrue(sample["pid_set_complete"])
         self.assertEqual(self.validate(sample), [])
+
+    def valid_sampler(self, *, utime=3, stime=2, voluntary=4,
+                      nonvoluntary=0, start_time=10, pid=100):
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [pid])
+        write_fake_proc(self.proc_root, pid, "bench/s0",
+                        start_time=start_time, utime=utime, stime=stime,
+                        voluntary=voluntary, nonvoluntary=nonvoluntary)
+        sampler = self.sampler()
+        for now in (950, 1200, 1650, 2000):
+            sampler.sample_once(now_ns=now)
+        self.assertEqual(sampler.errors, [])
+        return sampler
+
+    def test_raw_result_validation_and_no_hash_backfill(self):
+        sampler = self.valid_sampler()
+        result = self.result_doc()
+        result.pop("workload_sha256")
+        result["failures"] = "boom"
+        result["events"] = []
+        sample = self.build(sampler, result)
+        self.assertIsNone(sample["workload_sha256"])
+        self.assertTrue(any("missing workload_sha256" in f
+                            for f in sample["failures"]), sample["failures"])
+        self.assertTrue(any("failures must be a list" in f
+                            for f in sample["failures"]), sample["failures"])
+        errors = self.validate(sample)
+        self.assertTrue(any("empty events for active arm" in e
+                            for e in errors), errors)
+
+        result = self.result_doc()
+        result.pop("arm")
+        result.pop("network")
+        errors = mod.validate_raw_module_result(
+            result, mode="media", arm="omitted-first-use", batch_id="b1",
+            concurrency=1, rep=1, workload_sha256=self.workload_sha)
+        self.assertTrue(any("missing invocation field: arm" in e
+                            for e in errors), errors)
+        self.assertTrue(any("missing network state" in e
+                            for e in errors), errors)
+
+        sampler = self.valid_sampler()
+        sample = sampler.build_sample(
+            self.result_doc(), mode="media", arm="omitted-first-use",
+            batch_id="b1", concurrency=1, rep=1,
+            workload_sha256=self.workload_sha,
+            expected_hashes={"apk_sha256": "a" * 64})
+        self.assertNotIn("apk_sha256", sample)
+        self.assertTrue(any("missing apk_sha256" in f
+                            for f in sample["failures"]), sample["failures"])
+
+    def test_wakeups_unavailable_and_involuntary_separate(self):
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [100])
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10,
+                        utime=3, stime=2, voluntary=3, nonvoluntary=99)
+        sampler = self.sampler()
+        sampler.sample_once(now_ns=950)
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10,
+                        utime=5, stime=3, voluntary=7, nonvoluntary=150)
+        sampler.sample_once(now_ns=1200)
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10,
+                        utime=6, stime=4, voluntary=9, nonvoluntary=200)
+        sampler.sample_once(now_ns=1650)
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10,
+                        utime=7, stime=5, voluntary=11, nonvoluntary=260)
+        sampler.sample_once(now_ns=2000)
+        self.assertEqual(sampler.errors, [])
+        sample = self.build(sampler, self.result_doc())
+        metrics = sample["pids"][0]["metrics"]
+        self.assertEqual(metrics["cpu_ticks"], 12)
+        self.assertEqual(metrics["voluntary_ctxt_switches"], 11)
+        self.assertEqual(metrics["nonvoluntary_ctxt_switches"], 260)
+        self.assertIsNone(metrics["wakeups"])
+        self.assertEqual(metrics["wakeups_unavailable_reason"],
+                         mod.WAKEUPS_UNAVAILABLE_REASON)
+        self.assertEqual(sample["phases"]["cold"]["voluntary_ctxt_switches"], 4)
+        self.assertEqual(sample["phases"]["warm"]["voluntary_ctxt_switches"], 2)
+        self.assertEqual(sample["phases"]["warm"]["cpu_ticks"], 2)
+        self.assertIsNone(sample["phases"]["warm"]["wakeups"])
+        lifecycle = sample["sessions"][0]["lifecycle"]
+        self.assertEqual(lifecycle["voluntary_ctxt_switches_total"], 11)
+        self.assertIsNone(lifecycle["wakeups_total"])
+        self.assertIsNone(sample["host_costs"]["wakeups"])
+        self.assertEqual(self.validate(sample), [])
+
+        bad = copy.deepcopy(sample)
+        bad["pids"][0]["metrics"]["wakeups"] = 260
+        self.assertTrue(any("wakeups must be null/unavailable at entry 0" in e
+                            for e in self.validate(bad)))
+        bad = copy.deepcopy(sample)
+        bad["phases"]["warm"]["wakeups"] = 2
+        self.assertTrue(any("invalid warm phase wakeups: 2" in e
+                            for e in self.validate(bad)))
+        bad = copy.deepcopy(sample)
+        bad["sessions"][0]["lifecycle"]["wakeups_total"] = 260
+        self.assertTrue(any("per-Session wakeups_total must be null/unavailable" in e
+                            for e in self.validate(bad)))
+        bad = copy.deepcopy(sample)
+        bad["host_costs"]["wakeups"] = 1
+        self.assertTrue(any("Host wakeups must be null/unavailable" in e
+                            for e in self.validate(bad)))
+
+    def test_phase_delta_excludes_pre_phase_cpu(self):
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [100])
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10,
+                        utime=0, stime=0, voluntary=0)
+        sampler = self.sampler()
+        sampler.sample_once(now_ns=950)
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10,
+                        utime=60, stime=40, voluntary=10)
+        sampler.sample_once(now_ns=1200)
+        sampler.sample_once(now_ns=1650)
+        sampler.sample_once(now_ns=2000)
+        self.assertEqual(sampler.errors, [])
+        sample = self.build(sampler, self.result_doc())
+        self.assertEqual(sample["phases"]["cold"]["cpu_ticks"], 100)
+        self.assertEqual(sample["phases"]["warm"]["cpu_ticks"], 0)
+        self.assertEqual(sample["phases"]["warm"]["voluntary_ctxt_switches"], 0)
+        self.assertEqual(sample["sessions"][0]["lifecycle"]["cpu_ticks_total"], 100)
+        self.assertEqual(self.validate(sample), [])
+
+    def test_lifecycle_sums_exited_process_totals(self):
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [100])
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10,
+                        utime=30, stime=20, voluntary=5)
+        sampler = self.sampler()
+        sampler.sample_once(now_ns=950)
+        sampler.sample_once(now_ns=1200)
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [200])
+        write_fake_proc(self.proc_root, 200, "bench/s0", start_time=20,
+                        utime=20, stime=30, pss_kib=8192, anon_kib=4096,
+                        voluntary=7)
+        sampler.sample_once(now_ns=1650)
+        sampler.sample_once(now_ns=2000)
+        self.assertEqual(sampler.errors, [])
+        sample = self.build(sampler, self.result_doc())
+        self.assertEqual(len(sample["pids"]), 2)
+        lifecycle = sample["sessions"][0]["lifecycle"]
+        self.assertEqual(lifecycle["cpu_ticks_total"], 100)
+        self.assertEqual(lifecycle["voluntary_ctxt_switches_total"], 12)
+        self.assertEqual(lifecycle["pss_peak_mib"], 8.0)
+        self.assertEqual(lifecycle["max_processes"], 1)
+        self.assertEqual(self.validate(sample), [])
+
+    def test_phase_coverage_requires_concurrent_complete_ticks(self):
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [100])
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10)
+        sampler = mod.ModuleSampler(
+            cgroup_root=self.cgroup_root, proc_root=self.proc_root,
+            interval=0.01)
+        sampler.sample_once(now_ns=1000)
+        self.assertEqual(sampler.ticks, [])
+        self.assertFalse(sampler.errors)
+        sampler.register_sessions(
+            [{"session": 0, "cgroup": "bench/s0"}], concurrency=1)
+        for now in (950, 1200, 1650, 2000):
+            sampler.sample_once(now_ns=now)
+        self.assertEqual(sampler.errors, [])
+        self.assertEqual(len(sampler.ticks), 4)
+        sample = self.build(sampler, self.result_doc())
+        self.assertEqual(sample["phases"]["cold"]["samples"], 2)
+        self.assertEqual(sample["phases"]["warm"]["samples"], 2)
+
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [])
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10)
+        sampler = self.sampler()
+        sampler.sample_once(now_ns=950)
+        sampler.sample_once(now_ns=1200)
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [100])
+        sampler.sample_once(now_ns=1650)
+        sampler.sample_once(now_ns=2000)
+        self.assertEqual(sampler.errors, [])
+        sample = self.build(sampler, self.result_doc())
+        self.assertEqual(sample["phases"]["cold"]["samples"], 0)
+        self.assertEqual(sample["phases"]["warm"]["samples"], 2)
+        errors = self.validate(sample)
+        self.assertTrue(any("empty cold phase sample set" in e
+                            for e in errors), errors)
+
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [100])
+        write_fake_cgroup(self.cgroup_root, "bench/s1", [])
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10)
+        sampler = self.sampler(cgroups=("bench/s0", "bench/s1"),
+                               concurrency=2)
+        sampler.sample_once(now_ns=950)
+        sampler.sample_once(now_ns=1200)
+        write_fake_cgroup(self.cgroup_root, "bench/s1", [200])
+        write_fake_proc(self.proc_root, 200, "bench/s1", start_time=20)
+        sampler.sample_once(now_ns=1650)
+        sampler.sample_once(now_ns=2000)
+        self.assertEqual(sampler.errors, [])
+        sample = self.build(sampler, self.result_doc(concurrency=2),
+                            concurrency=2)
+        self.assertEqual(sample["phases"]["cold"]["samples"], 0)
+        self.assertEqual(sample["phases"]["warm"]["samples"], 2)
+        errors = self.validate(sample, concurrency=2)
+        self.assertTrue(any("empty cold phase sample set" in e
+                            for e in errors), errors)
+
+    def test_read_process_snapshot_checks_start_time(self):
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10)
+        stat_path = self.proc_root / "100" / "stat"
+        base_stat = mod.parse_proc_stat_text(stat_path.read_text())
+        changed = dict(base_stat, start_time=11)
+        with mock.patch.object(
+                mod, "read_proc_stat",
+                side_effect=[(base_stat, None), (changed, None)]):
+            snap, err = mod.read_process_snapshot(100, self.proc_root)
+        self.assertIsNone(snap)
+        self.assertIn("start_time changed during snapshot", err)
+        with mock.patch.object(
+                mod, "read_proc_stat",
+                side_effect=[(base_stat, None), (base_stat, None)]):
+            snap, err = mod.read_process_snapshot(
+                100, self.proc_root, expected_start_time=9)
+        self.assertIsNone(snap)
+        self.assertIn("registered Session start_time", err)
+
+    def test_clean_exit_during_collection_handles_missing_proc(self):
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [100])
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10)
+        sampler = self.sampler()
+        for now in (950, 1200, 1650, 2000):
+            sampler.sample_once(now_ns=now)
+        self.assertEqual(sampler.errors, [])
+        sampler.clean_exit_check = lambda: True
+        shutil.rmtree(self.proc_root / "100")
+        sampler.sample_once(now_ns=2100)
+        self.assertEqual(sampler.errors, [])
+        sample = self.build(sampler, self.result_doc())
+        self.assertEqual(self.validate(sample), [])
+
+        write_fake_cgroup(self.cgroup_root, "bench/s0", [100])
+        write_fake_proc(self.proc_root, 100, "bench/s0", start_time=10)
+        sampler = self.sampler()
+        sampler.sample_once(now_ns=950)
+        sampler.sample_once(now_ns=1200)
+        sampler.clean_exit_check = lambda: True
+        shutil.rmtree(self.proc_root / "100")
+        sampler.sample_once(now_ns=1650)
+        sampler.sample_once(now_ns=2000)
+        self.assertEqual(sampler.errors, [])
+        sample = self.build(sampler, self.result_doc())
+        errors = self.validate(sample)
+        self.assertTrue(any("empty warm phase sample set" in e
+                            for e in errors), errors)
+
+    def test_workload_polls_exit_before_new_tick(self):
+        class FakeProc:
+            def __init__(self, polls):
+                self.pid = 4242
+                self.polls = list(polls)
+                self.returncode = None
+
+            def poll(self):
+                if self.polls:
+                    value = self.polls.pop(0)
+                    if value is not None:
+                        self.returncode = value
+                    return value
+                return self.returncode
+
+            def communicate(self, timeout=None):
+                return "", ""
+
+        class FakeSampler:
+            def __init__(self):
+                self.host_pid = None
+                self.clean_exit_check = None
+                self.interval = 0.01
+                self.sample_calls = 0
+                self.progress_calls = 0
+
+            def poll_progress(self, path):
+                self.progress_calls += 1
+                return False
+
+            def sample_once(self):
+                self.sample_calls += 1
+
+        fake_proc = FakeProc([None, None, 0])
+        sampler = FakeSampler()
+        with mock.patch.object(
+                mod.subprocess, "Popen", return_value=fake_proc) as popen, \
+                mock.patch.object(mod.time, "sleep"):
+            rc, timed_out, stdout, stderr = mod.run_module_workload(
+                ["/bin/true"], sampler, self.root / "progress.json",
+                self.root / "result.json", self.root / "artifacts",
+                "poll-before-tick", timeout=10)
+        self.assertEqual(popen.call_count, 1)
+        self.assertEqual(rc, 0)
+        self.assertFalse(timed_out)
+        self.assertEqual(sampler.sample_calls, 1)
+        self.assertEqual(stdout, "")
+        self.assertEqual(stderr, "")
 
 
 if __name__ == "__main__":
