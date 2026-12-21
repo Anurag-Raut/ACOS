@@ -475,7 +475,7 @@ static int z4_hexval(char c) {
 /* Return the load address of the first `offset 0` mapping whose path ends in
  * `libc.so`, parsed from `/proc/self/maps`. */
 static long z4_libc_base(u64 *base_out) {
-  static char maps[65536];
+  static char maps[1 << 20];
   long fd = z2_sys4(SYS_openat, AT_FDCWD, (long)"/proc/self/maps",
                     O_CLOEXEC | O_NOFOLLOW, 0);
   if (fd < 0) return fd;
@@ -698,7 +698,6 @@ static long z4_apply_binds(int tag, int *applied) {
     struct ts ts;
     ts.sec = 0;
     ts.nsec = 10000000L;
-    z2_sys2(SYS_clock_gettime, 1, (long)&ts);
     z2_sys2(35 /* SYS_nanosleep */, (long)&ts, 0);
   }
   if (n <= 0) return n < 0 ? n : -1;

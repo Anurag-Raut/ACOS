@@ -1024,10 +1024,21 @@ impl Peer {
             .filter(|pid| *pid != 0);
         let serviced = self.process_uid(tag).map(|uid| uid as u32);
         let verified = self.process(tag).and_then(|c| c.verified_uid);
-        if self.enforce_authorized_processes || tracked {
-            // A socket-backed connection (or any connection under strict
-            // authorization) has no frame fallback: an unverified process is
-            // denied, never given uid 0/1000 or the frame's claimed uid.
+        if self.enforce_authorized_processes {
+            // Strict authorization uses only the launcher-verified package UID;
+            // an absent verified_uid never falls back to the ATMS record.
+            let uid = verified
+                .filter(|uid| *uid != 0 && *uid != acos_parcel::UNAUTHENTICATED_UID)
+                .unwrap_or(acos_parcel::UNAUTHENTICATED_UID);
+            let pid = conn_pid
+                .or_else(|| self.process_pid(tag))
+                .unwrap_or(0);
+            return (uid, pid);
+        }
+        if tracked {
+            // A socket-backed legacy connection has no frame fallback: an
+            // unverified process is denied, never given uid 0/1000 or the
+            // frame's claimed uid.
             let uid = verified
                 .or(serviced)
                 .filter(|uid| *uid != 0 && *uid != acos_parcel::UNAUTHENTICATED_UID)
@@ -3249,5 +3260,44 @@ mod fd_import_tests {
         assert_ne!(got, raw);
         assert!(parcel.borrowed_file_descriptor(got).is_some());
         drop(memfd);
+    }
+}
+
+#[cfg(test)]
+mod strict_identity_tests {
+    use super::*;
+
+    #[test]
+    fn strict_caller_identity_never_falls_back_to_atms_uid() {
+        let mut peer = Peer::new();
+        {
+            let object = peer
+                .host
+                .ensure("android.content.pm.IPackageManager")
+                .expect("standard PMS");
+            let pms = object
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<acos_services::pms::PmsService>())
+                .expect("PmsService");
+            let state = pms.shared_state();
+            let mut state = state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.uid_packages.push((10192, "com.example.a".to_string()));
+        }
+        peer.set_enforce_authorized_processes(true);
+        peer.authorize_process(0, "com.example.a", 10192)
+            .expect("authorize");
+        peer.register_process_with_pid(0, "com.example.a", 1234)
+            .expect("register");
+        assert_eq!(peer.process_uid(0), Some(10192), "ATMS has a uid record");
+        peer.conns[0].as_mut().expect("primary").verified_uid = None;
+        let (uid, pid) = peer.caller_identity(0, &Frame::default());
+        assert_eq!(
+            uid,
+            acos_parcel::UNAUTHENTICATED_UID,
+            "strict caller identity must use only verified_uid, not the ATMS fallback"
+        );
+        assert_eq!(pid, 1234);
     }
 }

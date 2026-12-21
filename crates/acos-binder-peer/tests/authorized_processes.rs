@@ -10,6 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use acos_binder_peer::{
     frame_from_parcel, import_parcel_for, listen, read_frame, serve::serve, write_frame,
@@ -161,11 +162,17 @@ impl Drop for Backend {
 }
 
 fn sock_dir() -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.cache")
-        .join("sjfix-peer-socks");
-    std::fs::create_dir_all(&dir).expect("sock dir");
-    std::fs::canonicalize(dir).expect("canonical sock dir")
+    let uid = unsafe { libc::getuid() };
+    let dir = PathBuf::from(format!(
+        "/run/user/{uid}/acos-sjfix-peer-{}",
+        std::process::id()
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&dir)
+        .expect("sock dir");
+    dir
 }
 
 fn connect_seqpacket(path: &Path) -> RawFd {
@@ -636,4 +643,337 @@ fn authorized_primary_and_secondary_are_isolated_through_peer_and_service_host()
     let (outcome, _tags, _) = stop_authorized_server(&stop, &listeners, server);
     assert_eq!(outcome.accepted, 2, "two authorized connections");
     assert_eq!(outcome.refused, 0);
+}
+
+const HELPER_SOCK_ENV: &str = "SJ_PEER_HELPER_SOCK";
+const HELPER_TAG_ENV: &str = "SJ_PEER_HELPER_TAG";
+const HELPER_PACKAGE_ENV: &str = "SJ_PEER_HELPER_PACKAGE";
+const HELPER_STORAGE_ENV: &str = "SJ_PEER_HELPER_STORAGE";
+
+/// Child-process helper: survives only when launched by a parent test with
+/// `SJ_PEER_HELPER_SOCK`. It connects from a genuinely distinct PID, sends a
+/// matching F_HELLO, and reports whether the listener refused or admitted it.
+/// On admission it attempts a storage mutation so the parent proves state is
+/// unchanged only because admission was refused.
+#[test]
+fn helper_child_connects_and_reports_admission() {
+    let Ok(sock) = std::env::var(HELPER_SOCK_ENV) else {
+        return;
+    };
+    let tag: u32 = std::env::var(HELPER_TAG_ENV)
+        .expect("helper tag")
+        .parse()
+        .expect("numeric tag");
+    let package = std::env::var(HELPER_PACKAGE_ENV).expect("helper package");
+    let storage_binder: u64 = std::env::var(HELPER_STORAGE_ENV)
+        .expect("helper storage binder")
+        .parse()
+        .expect("numeric storage binder");
+    let fd = connect_seqpacket(Path::new(&sock));
+    hello(fd, tag, &package);
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 300_000,
+    };
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    match read_frame(fd) {
+        Ok(frame) if frame.ty == F_RSP && frame.flags & TF_STATUS_CODE != 0 => {
+            println!(
+                "RESULT=REFUSED {}",
+                String::from_utf8_lossy(&frame.data)
+            );
+        }
+        Ok(_) => println!("RESULT=UNEXPECTED_FRAME"),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::WouldBlock
+                || error.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            let path = format!(
+                "/storage/emulated/0/Android/data/{package}/files/distinct-pid-mutation"
+            );
+            let rc = service_call(
+                fd,
+                tag,
+                storage_binder,
+                STORAGE_IF,
+                "mkdirs",
+                &[
+                    Value::Str(Some(package.clone())),
+                    Value::Str(Some(path)),
+                ],
+                9001,
+                None,
+            );
+            println!("RESULT=ACCEPTED mkdirs={rc}");
+        }
+        Err(error) => println!("RESULT=ERROR {error}"),
+    }
+    unsafe { libc::close(fd) };
+}
+
+fn run_helper_connect(
+    sock: &Path,
+    tag: u32,
+    package: &str,
+    storage_binder: u64,
+) -> String {
+    let exe = std::env::current_exe().expect("current test executable");
+    let output = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("helper_child_connects_and_reports_admission")
+        .arg("--nocapture")
+        .env(HELPER_SOCK_ENV, sock)
+        .env(HELPER_TAG_ENV, tag.to_string())
+        .env(HELPER_PACKAGE_ENV, package)
+        .env(HELPER_STORAGE_ENV, storage_binder.to_string())
+        .output()
+        .expect("run helper child");
+    assert!(
+        output.status.success(),
+        "helper failed: status={:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn expect_refusal(fd: RawFd, context: &str) {
+    let tv = libc::timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    let refusal = match read_frame(fd) {
+        Ok(frame) => frame,
+        Err(error) => panic!("{context}: expected a refusal frame, got {error} (connection admitted?)"),
+    };
+    assert_eq!(refusal.ty, F_RSP, "{context}: refusal type");
+    assert_ne!(
+        refusal.flags & TF_STATUS_CODE,
+        0,
+        "{context}: structured status refusal"
+    );
+}
+
+#[test]
+fn distinct_pid_with_matching_hello_cannot_admit_or_mutate_when_primary_slot_is_vacant() {
+    let (host, backend) = Backend::new(
+        &[("com.example.a", 10192), ("com.example.b", 10193)],
+        &[
+            ("com.example.a", "a1"),
+            ("com.example.b", "b1"),
+        ],
+    );
+    let dir = sock_dir();
+    let path0 = dir.join(format!("{}-zp0.sock", unique("zpid")));
+    let listener0 = listen(&path0.to_string_lossy()).expect("listen tag0");
+    let listeners = AuthorizedListeners::new().expect("listeners");
+    // Host Zygote primary listener before the keeper-confirmed PID is bound.
+    listeners.register(listener0, 0, "com.example.a", 10192, None);
+    let existing = backend.dir_for("com.example.a").join("files/existing");
+    std::fs::create_dir(&existing).expect("existing dir");
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    let (stop, listeners, server) = start_authorized_server(host, listeners);
+
+    // A real distinct PID sends the correct package hello while tag 0 is vacant.
+    let out = run_helper_connect(&path0, 0, "com.example.a", backend.storage);
+    assert!(
+        out.contains("RESULT=REFUSED"),
+        "distinct PID with matching hello must be refused fail-closed, output: {out}"
+    );
+    assert!(
+        !out.contains("RESULT=ACCEPTED"),
+        "distinct PID must never reach a storage mutation: {out}"
+    );
+    assert!(
+        !backend
+            .dir_for("com.example.a")
+            .join("files/distinct-pid-mutation")
+            .exists(),
+        "refused connection leaves storage unchanged"
+    );
+    assert_eq!(
+        std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "existing storage directory unchanged"
+    );
+    assert!(backend.shortcut_present("com.example.a", "a1"));
+    assert!(backend.shortcut_present("com.example.b", "b1"));
+
+    // Bound to a different positive PID: the same distinct-PID child is still refused.
+    let wrong_pid = std::process::id() as i32 + 1_000_000;
+    assert!(listeners.bind_expected_pid(0, wrong_pid));
+    let out = run_helper_connect(&path0, 0, "com.example.a", backend.storage);
+    assert!(
+        out.contains("RESULT=REFUSED"),
+        "a PID matching neither the bound PID nor its descendants must be refused: {out}"
+    );
+    assert!(
+        !backend
+            .dir_for("com.example.a")
+            .join("files/distinct-pid-mutation")
+            .exists()
+    );
+    assert!(backend.shortcut_present("com.example.a", "a1"));
+
+    let (outcome, _tags, names) = stop_authorized_server(&stop, &listeners, server);
+    assert_eq!(
+        outcome.accepted, 0,
+        "vacant primary slot never accepted the distinct PID"
+    );
+    assert!(outcome.refused >= 2, "both attempts refused: {}", outcome.refused);
+    assert_eq!(names[0].as_deref(), Some("primary"));
+}
+
+#[test]
+fn host_zygote_primary_admission_requires_bound_pid_lineage() {
+    let (host, backend) = Backend::new(
+        &[("com.example.a", 10192)],
+        &[("com.example.a", "a1")],
+    );
+    let dir = sock_dir();
+    let path0 = dir.join(format!("{}-zback.sock", unique("zbind")));
+    let listener0 = listen(&path0.to_string_lossy()).expect("listen tag0");
+    let listeners = AuthorizedListeners::new().expect("listeners");
+    listeners.register(listener0, 0, "com.example.a", 10192, None);
+    let (stop, listeners, server) = start_authorized_server(host, listeners);
+
+    // (a) Before expected_pid is bound, even the same test process is refused.
+    let fd = connect_seqpacket(&path0);
+    hello(fd, 0, "com.example.a");
+    expect_refusal(fd, "unbound primary");
+    unsafe { libc::close(fd) };
+
+    // (b) Bound to a different live PID: the parent test process is not a descendant.
+    let mut sleeper = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn sleeper");
+    let other_pid = sleeper.id() as i32;
+    assert!(listeners.bind_expected_pid(0, other_pid));
+    let fd = connect_seqpacket(&path0);
+    hello(fd, 0, "com.example.a");
+    expect_refusal(fd, "wrong pid");
+    unsafe { libc::close(fd) };
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+
+    // (c) Bound to this test process PID: admission succeeds.
+    let own_pid = std::process::id() as i32;
+    assert!(listeners.bind_expected_pid(0, own_pid));
+    let fd = connect_seqpacket(&path0);
+    hello(fd, 0, "com.example.a");
+    let own_path = "/storage/emulated/0/Android/data/com.example.a/files/admitted";
+    assert_eq!(
+        service_call(
+            fd,
+            0,
+            backend.storage,
+            STORAGE_IF,
+            "mkdirs",
+            &[
+                Value::Str(Some("com.example.a".into())),
+                Value::Str(Some(own_path.into())),
+            ],
+            1,
+            None,
+        ),
+        NO_EXCEPTION,
+        "connection from the bound PID is admitted"
+    );
+    assert!(backend.dir_for("com.example.a").join("files/admitted").is_dir());
+    unsafe { libc::close(fd) };
+
+    // (d) A descendant of the bound PID is also admitted.
+    let out = run_helper_connect(&path0, 0, "com.example.a", backend.storage);
+    assert!(
+        out.contains("RESULT=ACCEPTED"),
+        "descendant of the bound PID must be admitted: {out}"
+    );
+    assert!(
+        backend
+            .dir_for("com.example.a")
+            .join("files/distinct-pid-mutation")
+            .is_dir(),
+        "admitted descendant storage mutation succeeds"
+    );
+
+    let (outcome, _tags, _names) = stop_authorized_server(&stop, &listeners, server);
+    assert_eq!(
+        outcome.accepted, 2,
+        "bound PID and its descendant are admitted"
+    );
+    assert!(outcome.refused >= 2, "unbound and wrong-PID refused");
+}
+
+#[test]
+fn refused_handshake_closes_incoming_scm_rights_descriptors() {
+    let (host, _backend) = Backend::new(&[("com.example.a", 10192)], &[]);
+    let dir = sock_dir();
+    let path0 = dir.join(format!("{}-zfd.sock", unique("zfd")));
+    let listener0 = listen(&path0.to_string_lossy()).expect("listen tag0");
+    let listeners = AuthorizedListeners::new().expect("listeners");
+    let own_pid = std::process::id() as i32;
+    listeners.register(listener0, 0, "com.example.a", 10192, Some(own_pid));
+    let (stop, listeners, server) = start_authorized_server(host, listeners);
+
+    let fd = connect_seqpacket(&path0);
+    let mut pipe = [0 as RawFd; 2];
+    assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+    // A request without the required handshake carries one descriptor.
+    let frame = Frame {
+        fds: vec![pipe[1]],
+        ..Frame::plain(F_REQ, 77, 1, 0, NODE_TAG | 1, vec![0u8; 16])
+    };
+    write_frame(fd, &frame).expect("send frame with fd");
+    unsafe { libc::close(pipe[1]) };
+    expect_refusal(fd, "no-hello frame with fd");
+    unsafe { libc::close(fd) };
+
+    // The peer owns its SCM_RIGHTS duplicate; refusal must close it, so the
+    // read end sees EOF/HUP instead of an open writer in the peer process.
+    let mut pfd = libc::pollfd {
+        fd: pipe[0],
+        events: libc::POLLIN | libc::POLLHUP,
+        revents: 0,
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_close = false;
+    while std::time::Instant::now() < deadline {
+        let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if rc > 0 && pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut byte = 0u8;
+            let n = unsafe { libc::read(pipe[0], (&mut byte as *mut u8).cast(), 1) };
+            if n == 0 {
+                saw_close = true;
+            }
+            break;
+        }
+    }
+    unsafe { libc::close(pipe[0]) };
+    let (outcome, _tags, _names) = stop_authorized_server(&stop, &listeners, server);
+    assert_eq!(outcome.accepted, 0);
+    assert!(outcome.refused >= 1);
+    assert!(
+        saw_close,
+        "the incoming frame's SCM_RIGHTS descriptor leaked on refusal"
+    );
 }

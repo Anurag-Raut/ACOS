@@ -2870,6 +2870,19 @@ JNIEXPORT jint JNICALL Java_dev_acos_art_Nat_installCrashHandler(JNIEnv* env, jc
 // crash-evidence path. Reachable only from the launch guest, and only when
 // `ACOSLAUNCH_CRASH_TEST` names a mode (0 = SIGSEGV on an unmapped page,
 // 1 = SIGABRT). Never reachable from an APK.
+// ZDEFAULT1: a zygote child drops the guest-log connection it inherited from the
+// keeper, so its entries reach *its* session's `/dev/socket/logdw`. The sink state
+// lives in the preload shim (`shim/artshim.c`); both are preloaded, so the symbol
+// resolves from the global scope. 1 = reset, 0 = no shim in this process.
+JNIEXPORT jint JNICALL Java_dev_acos_art_Nat_resetLogSink(JNIEnv* env, jclass klass) {
+    (void)env;
+    (void)klass;
+    void (*reset)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "acosart_log_reset");
+    if (reset == NULL) return 0;
+    reset();
+    return 1;
+}
+
 JNIEXPORT jint JNICALL Java_dev_acos_art_Nat_crashTest(JNIEnv* env, jclass klass, jint mode) {
     (void)env;
     (void)klass;

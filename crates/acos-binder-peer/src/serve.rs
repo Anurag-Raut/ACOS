@@ -135,6 +135,29 @@ impl AuthorizedListeners {
         self.wake();
     }
 
+    /// Bind the expected spawned PID for `tag`'s existing listener.
+    ///
+    /// Host Zygote sessions know the child PID only after the keeper forks, so
+    /// their primary listener is registered before the PID exists. This updates
+    /// that entry atomically and wakes the serve loop; it returns `false` when
+    /// no listener is registered for `tag` or `pid` is not positive.
+    pub fn bind_expected_pid(&self, tag: u32, pid: i32) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(position) = state.entries.iter().position(|entry| entry.tag == tag) else {
+            return false;
+        };
+        state.next_generation = state.next_generation.wrapping_add(1).max(1);
+        let generation = state.next_generation;
+        state.entries[position].expected_pid = Some(pid);
+        state.entries[position].generation = generation;
+        drop(state);
+        self.wake();
+        true
+    }
+
     /// Stop accepting on `tag` and close its listener on the next loop turn.
     pub fn unregister_tag(&self, tag: u32) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -695,6 +718,10 @@ fn serve_inner(
                         let refusal = refuse_frame(frame.code, &reason);
                         let _ = write_frame(conns[index - 1].fd, &refusal);
                         close_frame_fds(&refusal);
+                        // protocol.rs transferred ownership of the incoming
+                        // frame's SCM_RIGHTS descriptors to `frame`; close them
+                        // on every refusal path (including missing-hello).
+                        close_frame_fds(&frame);
                         drop_conn(
                             peer,
                             &mut conns,
@@ -854,13 +881,18 @@ fn resolve_tag(peer: &mut Peer, conn: &mut Conn, frame: &Frame) -> Result<u32, T
                 observed: conn.pid,
             });
         }
-        if let Some(expected) = conn.expected_pid {
-            if !pid_descends_from(conn.pid, expected) {
-                return Err(TagRefusal::PidMismatch {
-                    expected,
-                    observed: conn.pid,
-                });
-            }
+        // Strict authorization never admits a connection before the launcher
+        // or Host Zygote keeper has bound the spawned child PID. A missing or
+        // non-positive expected PID is a refusal, never a skip.
+        let expected = conn.expected_pid.ok_or(TagRefusal::PidMismatch {
+            expected: 0,
+            observed: conn.pid,
+        })?;
+        if expected <= 0 || !pid_descends_from(conn.pid, expected) {
+            return Err(TagRefusal::PidMismatch {
+                expected,
+                observed: conn.pid,
+            });
         }
         let Some((hello_tag, name)) = frame.hello_of() else {
             return Err(TagRefusal::HandshakeRequired);
