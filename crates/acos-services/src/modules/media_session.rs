@@ -217,6 +217,20 @@ impl MediaState {
     fn session_mut(&mut self, id: u32) -> Option<&mut SessionRecord> {
         self.sessions.iter_mut().find(|session| session.id == id)
     }
+
+    /// Release a guest binder from the shared `GuestRefs` ledger only after no
+    /// live session still references it (callbacks or launch `PendingIntent`).
+    fn release_if_unused(&mut self, id: u64) {
+        let still_held = self.sessions.iter().any(|session| {
+            !session.destroyed
+                && (session.callback == id
+                    || session.launch_pending_intent == Some(id)
+                    || session.controller_callbacks.contains(&id))
+        });
+        if !still_held {
+            self.refs.release(acos_parcel::BinderId(id));
+        }
+    }
 }
 
 fn session_json(session: &SessionRecord) -> Value {
@@ -1249,31 +1263,49 @@ impl ServiceObject for SessionNode {
                         });
                     }
                 };
-                with_session(&self.state, self.id, interface, |session, refs| {
-                    let new_id = pending.map(|id| id.0);
-                    if session.launch_pending_intent != new_id {
-                        if let Some(old) = session.launch_pending_intent {
-                            refs.release(acos_parcel::BinderId(old));
-                        }
-                        session.launch_pending_intent = new_id;
-                        if let Some(id) = pending {
-                            refs.hold(id);
-                        }
-                    }
-                })?;
+                let mut guard = lock(&self.state);
+                if guard.detached {
+                    return Err(unavailable(interface));
+                }
+                let Some(session) = guard.session_mut(self.id) else {
+                    return Err(unavailable(interface));
+                };
+                let new_id = pending.map(|id| id.0);
+                let old_id = if session.launch_pending_intent != new_id {
+                    let prev = session.launch_pending_intent;
+                    session.launch_pending_intent = new_id;
+                    prev
+                } else {
+                    None
+                };
+                if let Some(id) = pending {
+                    guard.refs.hold(id);
+                }
+                if let Some(old) = old_id {
+                    guard.release_if_unused(old);
+                }
             }
             // void destroySession()
             8 => {
-                let deliveries = with_session(&self.state, self.id, interface, |session, refs| {
+                let deliveries = {
+                    let mut guard = lock(&self.state);
+                    if guard.detached {
+                        return Err(unavailable(interface));
+                    }
+                    let Some(session) = guard.session_mut(self.id) else {
+                        return Err(unavailable(interface));
+                    };
                     session.destroyed = true;
                     session.active = false;
-                    refs.release(acos_parcel::BinderId(session.callback));
+                    let session_callback = session.callback;
                     let callbacks = std::mem::take(&mut session.controller_callbacks);
+                    let pending = session.launch_pending_intent.take();
+                    guard.release_if_unused(session_callback);
                     for callback in &callbacks {
-                        refs.release(acos_parcel::BinderId(*callback));
+                        guard.release_if_unused(*callback);
                     }
-                    if let Some(pending) = session.launch_pending_intent.take() {
-                        refs.release(acos_parcel::BinderId(pending));
+                    if let Some(pending) = pending {
+                        guard.release_if_unused(pending);
                     }
                     callbacks
                         .iter()
@@ -1286,7 +1318,7 @@ impl ServiceObject for SessionNode {
                             )
                         })
                         .collect::<Vec<_>>()
-                })?;
+                };
                 self.queued.extend(deliveries);
             }
             // void setMetadata(in MediaMetadata, long duration, String description)
@@ -1482,10 +1514,15 @@ impl ServiceObject for ControllerNode {
             // void unregisterCallback(ISessionControllerCallback cb)
             4 => {
                 if let Some(callback) = data.read_strong_binder()? {
-                    with_session(&state, id, interface, |session, refs| {
-                        session.controller_callbacks.retain(|c| *c != callback.0);
-                        refs.release(callback);
-                    })?;
+                    let mut guard = lock(&state);
+                    if guard.detached {
+                        return Err(unavailable(interface));
+                    }
+                    let Some(session) = guard.session_mut(id) else {
+                        return Err(unavailable(interface));
+                    };
+                    session.controller_callbacks.retain(|c| *c != callback.0);
+                    guard.release_if_unused(callback.0);
                 }
             }
             // String getPackageName() / String getTag()

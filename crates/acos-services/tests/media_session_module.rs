@@ -1051,3 +1051,69 @@ fn destroy_session_releases_and_clears_launch_pending_intent() {
     assert_eq!(reply.read_int32().unwrap(), 0, "destroyed session has no launch intent");
     assert_eq!(reply.data_position(), reply.data_size());
 }
+
+#[test]
+fn shared_launch_pending_intent_stays_held_until_last_session_releases() {
+    let (mut host, _registry) = start();
+    let session_a = create_session(&mut host, guest(41), "acos-music-a");
+    let session_b = create_session(&mut host, guest(42), "acos-music-b");
+    let ctrl_b = controller_of(&mut host, session_b.session);
+    let shared = guest(58);
+    let replacement = guest(59);
+
+    for session in [session_a.session, session_b.session] {
+        let mut data = token(SESSION);
+        data.write_int32(1);
+        data.write_strong_binder(shared);
+        transact(&mut host, session, 7, data);
+    }
+    assert_eq!(host.held_refs(shared), 1);
+
+    // Replacing A's sender must keep `shared` held while B still owns it.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(replacement);
+    transact(&mut host, session_a.session, 7, data);
+    assert_eq!(host.held_refs(shared), 1);
+    assert!(
+        !host.take_released_binders().contains(&shared),
+        "replacing A must not release B's shared launch PendingIntent"
+    );
+
+    // Re-bind A to `shared`, then clear A to null: B still keeps it held.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(shared);
+    transact(&mut host, session_a.session, 7, data);
+    let mut data = token(SESSION);
+    data.write_int32(0);
+    transact(&mut host, session_a.session, 7, data);
+    assert_eq!(host.held_refs(shared), 1);
+    assert!(
+        !host.take_released_binders().contains(&shared),
+        "clearing A must not release B's shared launch PendingIntent"
+    );
+
+    // Re-bind A to `shared`, then destroy A: B still keeps it held and returns it.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(shared);
+    transact(&mut host, session_a.session, 7, data);
+    transact(&mut host, session_a.session, 8, token(SESSION));
+    assert_eq!(host.held_refs(shared), 1);
+    assert!(
+        !host.take_released_binders().contains(&shared),
+        "destroying A must not release B's shared launch PendingIntent"
+    );
+    let mut reply = transact(&mut host, ctrl_b, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 1);
+    assert_eq!(reply.read_strong_binder().unwrap(), Some(shared));
+
+    // Destroying B (the last live owner) finally releases `shared`.
+    transact(&mut host, session_b.session, 8, token(SESSION));
+    assert_eq!(host.held_refs(shared), 0);
+    assert!(
+        host.take_released_binders().contains(&shared),
+        "destroying the last owner must release the shared launch PendingIntent"
+    );
+}
