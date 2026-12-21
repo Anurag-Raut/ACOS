@@ -26,13 +26,27 @@ MODULE_RESULT_SCHEMA = "acos-module-workload-result/1"
 APPS = REPO / "fixtures/build/apps"
 BINARIES = ("acos", "acos-art", "acos-mcp", "acos-netd", "acos-webview")
 MODULE_PHASES = ("cold", "warm")
+MODULE_OPTIONAL_PHASES = ("idle", "active")
 MODULE_TARGET_MODULES = {
     "matrix": "gms",
     "media": "media.session",
     "keystore": "security.keystore",
 }
 MODULE_SAMPLE_MIN_MEMORY = ("pss_mib", "anonymous_mib", "shared_mib", "private_mib")
+MODULE_MEMORY_KEYS = (
+    "pss_mib", "anonymous_mib", "shared_mib", "private_mib",
+    "pss_anon_mib", "pss_file_mib", "pss_shmem_mib", "rss_mib",
+)
 MODULE_FORBIDDEN_KEYS = ("command", "cmd", "argv", "shell", "shell_command")
+MODULE_MICROG_LABEL = "gms:microg+spoofed-signature"
+MODULE_MICROG_PACKAGES = ("com.android.vending", "com.google.android.gms")
+MODULE_MEDIA_AUTO = "first media.session transaction"
+MODULE_KEYSTORE_AUTO = "first security.keystore transaction"
+WAKEUPS_UNAVAILABLE_REASON = (
+    "hardware/scheduler wakeups are not directly measured; "
+    "/proc/<pid>/status reports voluntary_ctxt_switches separately and "
+    "nonvoluntary_ctxt_switches is CPU preemption"
+)
 
 MODULE_INPUTS_ROOT = REPO / ".cache/module-inputs"
 MODULE_ARMS = ("matrix", "media", "keystore")
@@ -46,10 +60,78 @@ MODULE_RUN_ARMS = {
     "media": MODULE_FIRST_USE_ARMS,
     "keystore": MODULE_FIRST_USE_ARMS,
 }
+MODULE_SILENCE_ARMS = frozenset((
+    "candidate-off", "microg-installed-unused", "pre-auto-unused",
+    "candidate-omitted-unused", "explicit-off",
+))
 MODULE_BATCHES = ("1", "2", "3", "4", "5", "6")
 MODULE_CONCURRENCIES = (1, 5)
 MODULE_REPS = (1, 2, 3, 4, 5)
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _arm_expectation(mode, arm):
+    """Return the exact observed module/network state required for one arm."""
+    target = MODULE_TARGET_MODULES.get(mode)
+    if target is None:
+        return None
+    if mode == "matrix":
+        states = {
+            "reference": {
+                "attached": True, "profile": "scripted", "auto": None,
+                "fidelity_label": None,
+            },
+            "candidate-off": {
+                "attached": False, "profile": "off", "auto": None,
+                "fidelity_label": None,
+            },
+            "scripted-fcm": {
+                "attached": True, "profile": "scripted", "auto": None,
+                "fidelity_label": None,
+            },
+            "microg-installed-unused": {
+                "attached": False, "profile": "off", "auto": None,
+                "fidelity_label": None,
+                "installed_packages": list(MODULE_MICROG_PACKAGES),
+            },
+            "microg-active": {
+                "attached": True, "profile": "microg", "auto": None,
+                "fidelity_label": MODULE_MICROG_LABEL,
+            },
+        }
+    else:
+        attached_profile = "scripted" if mode == "media" else "real"
+        auto_reason = MODULE_MEDIA_AUTO if mode == "media" else MODULE_KEYSTORE_AUTO
+        states = {
+            "pre-auto-unused": {
+                "attached": False, "profile": "off", "auto": None,
+                "fidelity_label": None,
+            },
+            "candidate-omitted-unused": {
+                "attached": False, "profile": "off", "auto": None,
+                "fidelity_label": None,
+            },
+            "explicit-off": {
+                "attached": False, "profile": "off", "auto": None,
+                "fidelity_label": None,
+            },
+            "omitted-first-use": {
+                "attached": True, "profile": attached_profile,
+                "auto": auto_reason, "fidelity_label": None,
+            },
+            "explicit-attached": {
+                "attached": True, "profile": attached_profile, "auto": None,
+                "fidelity_label": None,
+            },
+        }
+    state = states.get(arm)
+    if state is None:
+        return None
+    out = dict(state)
+    out["target"] = target
+    out["silence"] = arm in MODULE_SILENCE_ARMS
+    out["network"] = "off"
+    return out
 
 
 def utc_stamp():
@@ -699,6 +781,87 @@ def _is_hex64(value):
     return isinstance(value, str) and bool(HEX64_RE.match(value))
 
 
+def validate_raw_module_result(result, *, mode, arm, batch_id, concurrency, rep,
+                               workload_sha256, expected_hashes=None):
+    """Validate the original workload JSON before any sampler normalization."""
+    errors = []
+    if not isinstance(result, dict):
+        return ["workload result must be a JSON object"]
+    if result.get("schema") != MODULE_RESULT_SCHEMA:
+        errors.append("result schema %r != %s"
+                      % (result.get("schema"), MODULE_RESULT_SCHEMA))
+    expected_identity = {
+        "mode": mode,
+        "arm": arm,
+        "batch_id": batch_id,
+        "concurrency": concurrency,
+        "rep": rep,
+    }
+    for key, expected in expected_identity.items():
+        if key not in result:
+            errors.append("workload result missing invocation field: %s" % key)
+            continue
+        value = result.get(key)
+        if key in ("concurrency", "rep"):
+            if not _is_int(value):
+                errors.append("workload result invalid invocation %s: %r"
+                              % (key, value))
+            elif value != expected:
+                errors.append("workload result invocation mismatch: %s %r != requested %r"
+                              % (key, value, expected))
+        else:
+            if not isinstance(value, str) or not value.strip():
+                errors.append("workload result invalid invocation %s: %r"
+                              % (key, value))
+            elif key == "batch_id":
+                if value.strip() != str(expected).strip():
+                    errors.append("workload result invocation mismatch: %s %r != requested %r"
+                                  % (key, value, expected))
+            elif value != expected:
+                errors.append("workload result invocation mismatch: %s %r != requested %r"
+                              % (key, value, expected))
+    hashes = {"workload_sha256": workload_sha256}
+    if isinstance(expected_hashes, dict):
+        hashes.update(expected_hashes)
+    if "workload_sha256" not in result:
+        errors.append("workload result missing workload_sha256")
+    else:
+        raw_hash = result.get("workload_sha256")
+        if not _is_hex64(raw_hash):
+            errors.append("workload result bad workload_sha256: %r" % (raw_hash,))
+        elif raw_hash != workload_sha256:
+            errors.append("workload result workload_sha256 mismatch: %s != %s"
+                          % (raw_hash, workload_sha256))
+    for hash_key in ("apk_sha256", "input_hash"):
+        expected = hashes.get(hash_key)
+        if hash_key in result:
+            value = result.get(hash_key)
+            if not _is_hex64(value):
+                errors.append("workload result bad %s: %r" % (hash_key, value))
+            elif expected is not None and value != expected:
+                errors.append("workload result %s mismatch: %s != %s"
+                              % (hash_key, value, expected))
+        elif expected is not None:
+            errors.append("workload result missing %s" % hash_key)
+    if "failures" not in result:
+        errors.append("workload result missing failures array")
+    elif not isinstance(result.get("failures"), list):
+        errors.append("workload result failures must be a list")
+    if "events" not in result:
+        errors.append("workload result missing events array")
+    elif not isinstance(result.get("events"), list):
+        errors.append("workload result events must be a list")
+    if "network" not in result:
+        errors.append("workload result missing network state")
+    elif not isinstance(result.get("network"), str) or not result.get("network").strip():
+        errors.append("workload result network must be a nonempty string")
+    if not isinstance(result.get("timings"), dict):
+        errors.append("workload result missing timings object")
+    if not isinstance(result.get("modules"), dict) or not result.get("modules"):
+        errors.append("workload result missing modules object")
+    return errors
+
+
 def validate_module_relative_path(root, value):
     """Validate one relative module input path under root; reject escapes."""
     if not isinstance(value, str) or not value.strip():
@@ -990,20 +1153,26 @@ def parse_smaps_rollup_text(text):
     return values
 
 
-def parse_proc_status_wakeups(text):
-    wakeups = 0
+def parse_proc_status_counters(text):
+    """Parse voluntary and involuntary context switches without conflating them."""
+    voluntary = 0
+    nonvoluntary = 0
     rss_kib = 0
     for line in text.splitlines():
         if line.startswith("voluntary_ctxt_switches:"):
-            wakeups += int(line.split()[1])
+            voluntary = int(line.split()[1])
         elif line.startswith("nonvoluntary_ctxt_switches:"):
-            wakeups += int(line.split()[1])
+            nonvoluntary = int(line.split()[1])
         elif line.startswith("VmRSS:"):
             rss_kib = int(line.split()[1])
-    return wakeups, rss_kib
+    return {
+        "voluntary_ctxt_switches": voluntary,
+        "nonvoluntary_ctxt_switches": nonvoluntary,
+        "rss_kib": rss_kib,
+    }
 
 
-def _snapshot_metrics(stats, smaps, wakeups):
+def _snapshot_metrics(stats, smaps, counters):
     return {
         "pss_mib": round(smaps["pss_kib"] / 1024.0, 3),
         "anonymous_mib": round(smaps["anonymous_kib"] / 1024.0, 3),
@@ -1014,11 +1183,15 @@ def _snapshot_metrics(stats, smaps, wakeups):
         "pss_shmem_mib": round(smaps.get("pss_shmem_kib", 0) / 1024.0, 3),
         "rss_mib": round(smaps.get("rss_kib", 0) / 1024.0, 3),
         "cpu_ticks": stats["cpu_ticks"],
-        "wakeups": wakeups,
+        "voluntary_ctxt_switches": counters["voluntary_ctxt_switches"],
+        "nonvoluntary_ctxt_switches": counters["nonvoluntary_ctxt_switches"],
+        "wakeups": None,
+        "wakeups_unavailable_reason": WAKEUPS_UNAVAILABLE_REASON,
     }
 
 
-def read_process_snapshot(pid, proc_root="/proc"):
+def read_process_snapshot(pid, proc_root="/proc", expected_start_time=None):
+    """Read one process snapshot and verify PID/start-time identity across reads."""
     stats, error = read_proc_stat(pid, proc_root=proc_root)
     if error:
         return None, error
@@ -1028,14 +1201,23 @@ def read_process_snapshot(pid, proc_root="/proc"):
     except (OSError, ValueError) as exc:
         return None, "missing smaps_rollup for PID %d: %s" % (int(pid), exc)
     try:
-        wakeups, _ = parse_proc_status_wakeups((base / "status").read_text())
+        counters = parse_proc_status_counters((base / "status").read_text())
     except (OSError, ValueError) as exc:
         return None, "missing status for PID %d: %s" % (int(pid), exc)
+    stats_after, error_after = read_proc_stat(pid, proc_root=proc_root)
+    if error_after:
+        return None, "missing PID %d after snapshot: %s" % (int(pid), error_after)
+    if stats_after["start_time"] != stats["start_time"]:
+        return None, ("PID %d start_time changed during snapshot: %d != %d"
+                      % (int(pid), stats["start_time"], stats_after["start_time"]))
+    if expected_start_time is not None and stats["start_time"] != expected_start_time:
+        return None, ("PID %d start_time %d != registered Session start_time %d"
+                      % (int(pid), stats["start_time"], expected_start_time))
     return {
         "pid": int(pid),
         "start_time": stats["start_time"],
         "comm": stats["comm"],
-        "metrics": _snapshot_metrics(stats, smaps, wakeups),
+        "metrics": _snapshot_metrics(stats, smaps, counters),
     }, None
 
 
@@ -1122,17 +1304,21 @@ class ModuleSampler:
         self.interval = float(interval)
         self.sessions = {}
         self.session_cgroups = {}
+        self.concurrency = None
         self.errors = []
         self._error_set = set()
         self._registered_raw = {}
         self.ticks = []
         self.processes = {}
+        self.process_observations = {}
         self.pid_owner = {}
         self.host_pid = None
+        self.clean_exit_check = None
         self.host_peak = {
-            "cpu_ticks": 0, "wakeups": 0, "pss_mib": 0.0, "rss_mib": 0.0,
-            "anonymous_mib": 0.0, "shared_mib": 0.0, "private_mib": 0.0,
-            "pids": 0, "samples": 0,
+            "cpu_ticks": 0, "voluntary_ctxt_switches": 0, "wakeups": None,
+            "wakeups_unavailable_reason": WAKEUPS_UNAVAILABLE_REASON,
+            "pss_mib": 0.0, "rss_mib": 0.0, "anonymous_mib": 0.0,
+            "shared_mib": 0.0, "private_mib": 0.0, "pids": 0, "samples": 0,
         }
         self.session_peaks = {}
         self.session_first_seen = {}
@@ -1145,10 +1331,30 @@ class ModuleSampler:
             self._error_set.add(message)
             self.errors.append(message)
 
+    def _exiting_cleanly(self):
+        if self.clean_exit_check is None:
+            return False
+        try:
+            return bool(self.clean_exit_check())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _missing_proc_error(message):
+        return any(token in (message or "")
+                   for token in ("missing PID", "missing smaps_rollup",
+                                 "missing status", "missing cgroup"))
+
     def register_sessions(self, specs, concurrency=None):
         if not isinstance(specs, list):
             self.add_error("progress sessions must be a list")
             return
+        if concurrency is not None:
+            if self.concurrency is not None and self.concurrency != concurrency:
+                self.add_error("progress concurrency changed: %r != %r"
+                               % (concurrency, self.concurrency))
+                return
+            self.concurrency = concurrency
         for spec in specs:
             if not isinstance(spec, dict):
                 self.add_error("progress session entry must be an object")
@@ -1201,6 +1407,8 @@ class ModuleSampler:
         try:
             names = os.listdir(self.proc_root)
         except OSError as exc:
+            if self._exiting_cleanly() and self._missing_proc_error(str(exc)):
+                return {}
             self.add_error("cannot scan proc root: %s" % exc)
             return {}
         for name in names:
@@ -1212,6 +1420,8 @@ class ModuleSampler:
                 continue
             rows[pid] = stats
         if root_pid not in rows:
+            if self._exiting_cleanly():
+                return {}
             self.add_error("missing host PID %d" % root_pid)
             return {}
         children = {}
@@ -1230,48 +1440,64 @@ class ModuleSampler:
                 continue
             selected.append(pid)
         total = {
-            "cpu_ticks": 0, "wakeups": 0, "pss_mib": 0.0, "rss_mib": 0.0,
-            "anonymous_mib": 0.0, "shared_mib": 0.0, "private_mib": 0.0,
+            "cpu_ticks": 0, "voluntary_ctxt_switches": 0, "wakeups": None,
+            "wakeups_unavailable_reason": WAKEUPS_UNAVAILABLE_REASON,
+            "pss_mib": 0.0, "rss_mib": 0.0, "anonymous_mib": 0.0,
+            "shared_mib": 0.0, "private_mib": 0.0,
             "pids": len(selected), "samples": 1,
         }
         for pid in selected:
             snap, err = read_process_snapshot(pid, self.proc_root)
             if err:
+                if self._exiting_cleanly() and self._missing_proc_error(err):
+                    continue
                 if pid == root_pid:
                     self.add_error("missing host PID %d: %s" % (pid, err))
                 continue
             metrics = snap["metrics"]
             total["cpu_ticks"] += metrics["cpu_ticks"]
-            total["wakeups"] += metrics["wakeups"]
+            total["voluntary_ctxt_switches"] += metrics["voluntary_ctxt_switches"]
             for key in ("pss_mib", "rss_mib", "anonymous_mib",
                         "shared_mib", "private_mib"):
                 total[key] += metrics[key]
-        for key in ("cpu_ticks", "wakeups", "pids", "samples"):
+        for key in ("cpu_ticks", "voluntary_ctxt_switches", "pids", "samples"):
             total[key] = int(total[key])
         for key in ("pss_mib", "rss_mib", "anonymous_mib",
                     "shared_mib", "private_mib"):
             total[key] = round(total[key], 3)
-        for key in ("cpu_ticks", "wakeups", "pss_mib", "rss_mib",
+        for key in ("cpu_ticks", "voluntary_ctxt_switches", "pss_mib", "rss_mib",
                     "anonymous_mib", "shared_mib", "private_mib", "pids"):
             self.host_peak[key] = max(self.host_peak.get(key, 0) or 0, total[key])
+        self.host_peak["wakeups"] = None
+        self.host_peak["wakeups_unavailable_reason"] = WAKEUPS_UNAVAILABLE_REASON
         self.host_peak["samples"] = int(self.host_peak.get("samples", 0)) + 1
         return total
 
     def sample_once(self, now_ns=None):
         now = time.monotonic_ns() if now_ns is None else int(now_ns)
-        tick = {"t_ns": now, "sessions": {}, "host": {}}
+        tick = {"t_ns": now, "sessions": {}, "host": {}, "registered": bool(self.sessions),
+                "valid": False}
+        if not self.sessions:
+            return tick
+        errors_before = len(self.errors)
         seen_tick = set()
+        session_complete = {}
         for session in sorted(self.sessions):
             entries = self.sessions[session]
             allowed = self.session_cgroups[session]
             pids = []
+            cgroup_ok = True
             for cg_path, _rel in entries:
                 procs_path = cg_path / "cgroup.procs"
                 try:
                     lines = procs_path.read_text().splitlines()
                 except OSError as exc:
+                    if self._exiting_cleanly():
+                        cgroup_ok = False
+                        continue
                     self.add_error("missing Session %d cgroup %s: %s"
                                    % (session, cg_path, exc))
+                    cgroup_ok = False
                     continue
                 for line in lines:
                     line = line.strip()
@@ -1282,10 +1508,12 @@ class ModuleSampler:
                     except ValueError:
                         self.add_error("bad PID in Session %d cgroup: %r"
                                        % (session, line))
+                        cgroup_ok = False
                         continue
                     if pid in pids:
                         self.add_error("duplicate PID %d in Session %d cgroup"
                                        % (pid, session))
+                        cgroup_ok = False
                         continue
                     pids.append(pid)
             session_rows = []
@@ -1296,6 +1524,8 @@ class ModuleSampler:
                 seen_tick.add(pid)
                 stats, err = read_proc_stat(pid, self.proc_root)
                 if err:
+                    if self._exiting_cleanly() and self._missing_proc_error(err):
+                        continue
                     self.add_error("Session %d: %s" % (session, err))
                     continue
                 start_time = stats["start_time"]
@@ -1314,6 +1544,8 @@ class ModuleSampler:
                     self.pid_owner[pid] = (session, start_time)
                 rels, cg_err = self._proc_cgroup_membership(pid)
                 if cg_err:
+                    if self._exiting_cleanly() and self._missing_proc_error(cg_err):
+                        continue
                     self.add_error("Session %d PID %d: %s" % (session, pid, cg_err))
                     continue
                 if not any(_cgroup_member(rel, allowed) for rel in rels):
@@ -1321,8 +1553,12 @@ class ModuleSampler:
                                    % (pid, ",".join(rels), session,
                                       ",".join(allowed)))
                     continue
-                snap, snap_err = read_process_snapshot(pid, self.proc_root)
+                expected_start = prev[1] if prev is not None else start_time
+                snap, snap_err = read_process_snapshot(
+                    pid, self.proc_root, expected_start_time=expected_start)
                 if snap_err:
+                    if self._exiting_cleanly() and self._missing_proc_error(snap_err):
+                        continue
                     self.add_error("Session %d PID %d: %s"
                                    % (session, pid, snap_err))
                     continue
@@ -1330,26 +1566,43 @@ class ModuleSampler:
                 snap["session"] = session
                 key = (session, pid, start_time)
                 rec = self.processes.get(key)
+                obs_list = self.process_observations.setdefault(key, [])
+                if obs_list:
+                    last = obs_list[-1]
+                    if (snap["metrics"]["cpu_ticks"] < last["cpu_ticks"]
+                            or snap["metrics"]["voluntary_ctxt_switches"]
+                            < last["voluntary_ctxt_switches"]):
+                        self.add_error("non-monotonic counters for PID %d" % pid)
+                        continue
+                obs_list.append({
+                    "t_ns": now,
+                    "cpu_ticks": snap["metrics"]["cpu_ticks"],
+                    "voluntary_ctxt_switches":
+                        snap["metrics"]["voluntary_ctxt_switches"],
+                    "nonvoluntary_ctxt_switches":
+                        snap["metrics"]["nonvoluntary_ctxt_switches"],
+                })
                 if rec is None:
                     rec = {
                         "pid": pid, "start_time": start_time, "session": session,
                         "comm": snap["comm"], "cgroup": snap["cgroup"],
                         "samples": 0, "first_seen_ns": now, "last_seen_ns": now,
-                        "metrics": dict(snap["metrics"]),
+                        "metrics": {},
+                        "cpu_ticks_total": 0,
+                        "voluntary_ctxt_switches_total": 0,
+                        "nonvoluntary_ctxt_switches_total": 0,
                     }
                     self.processes[key] = rec
-                else:
-                    rec["last_seen_ns"] = now
-                    for metric in ("pss_mib", "anonymous_mib", "shared_mib",
-                                   "private_mib", "pss_anon_mib", "pss_file_mib",
-                                   "pss_shmem_mib", "rss_mib"):
-                        rec["metrics"][metric] = max(
-                            rec["metrics"].get(metric, 0.0),
-                            snap["metrics"][metric])
-                    for metric in ("cpu_ticks", "wakeups"):
-                        rec["metrics"][metric] = max(
-                            rec["metrics"].get(metric, 0),
-                            snap["metrics"][metric])
+                rec["last_seen_ns"] = now
+                for metric in MODULE_MEMORY_KEYS:
+                    rec["metrics"][metric] = max(
+                        rec["metrics"].get(metric, 0.0),
+                        snap["metrics"][metric])
+                rec["cpu_ticks_total"] = snap["metrics"]["cpu_ticks"]
+                rec["voluntary_ctxt_switches_total"] = (
+                    snap["metrics"]["voluntary_ctxt_switches"])
+                rec["nonvoluntary_ctxt_switches_total"] = (
+                    snap["metrics"]["nonvoluntary_ctxt_switches"])
                 rec["samples"] += 1
                 session_rows.append(snap)
             if session_rows:
@@ -1358,25 +1611,16 @@ class ModuleSampler:
                 self.session_observed.add(session)
             row = {
                 "metrics": {
-                    "pss_mib": _sum_metrics(session_rows, "pss_mib"),
-                    "anonymous_mib": _sum_metrics(session_rows, "anonymous_mib"),
-                    "shared_mib": _sum_metrics(session_rows, "shared_mib"),
-                    "private_mib": _sum_metrics(session_rows, "private_mib"),
-                    "pss_anon_mib": _sum_metrics(session_rows, "pss_anon_mib"),
-                    "pss_file_mib": _sum_metrics(session_rows, "pss_file_mib"),
-                    "pss_shmem_mib": _sum_metrics(session_rows, "pss_shmem_mib"),
-                    "rss_mib": _sum_metrics(session_rows, "rss_mib"),
-                    "cpu_ticks": int(sum(r["metrics"]["cpu_ticks"]
-                                         for r in session_rows)),
-                    "wakeups": int(sum(r["metrics"]["wakeups"]
-                                       for r in session_rows)),
+                    key: _sum_metrics(session_rows, key)
+                    for key in MODULE_MEMORY_KEYS
                 },
                 "pids": len(session_rows),
+                "expected_pids": len(pids),
             }
+            session_complete[session] = (
+                cgroup_ok and len(pids) > 0 and len(session_rows) == len(pids))
             peaks = self.session_peaks.setdefault(session, {})
-            for key in ("pss_mib", "anonymous_mib", "shared_mib", "private_mib",
-                        "pss_anon_mib", "pss_file_mib", "pss_shmem_mib",
-                        "rss_mib", "cpu_ticks", "wakeups"):
+            for key in MODULE_MEMORY_KEYS:
                 peaks[key] = max(peaks.get(key, 0) or 0, row["metrics"][key])
             peaks["max_pids"] = max(peaks.get("max_pids", 0), row["pids"])
             tick["sessions"][session] = row
@@ -1389,6 +1633,12 @@ class ModuleSampler:
                 if pids_peak is not None:
                     cg_peak["pids_peak"] = pids_peak
         tick["host"] = self._sample_host(seen_tick, now)
+        expected_sessions = (set(range(self.concurrency))
+                             if _is_int(self.concurrency) else set(self.sessions))
+        tick["valid"] = (
+            len(self.errors) == errors_before
+            and set(self.sessions) == expected_sessions
+            and all(session_complete.get(s, False) for s in expected_sessions))
         self.ticks.append(tick)
         return tick
 
@@ -1406,29 +1656,50 @@ class ModuleSampler:
         self.register_sessions(doc.get("sessions"), concurrency=concurrency)
         return True
 
-    def _phase_metrics(self, bounds):
+    def _interval_delta(self, bounds, key):
+        if not bounds or bounds[0] is None or bounds[1] is None:
+            return 0
+        start, end = bounds
+        total = 0
+        for obs_list in self.process_observations.values():
+            for index in range(1, len(obs_list)):
+                prev = obs_list[index - 1]
+                curr = obs_list[index]
+                if start <= prev["t_ns"] and curr["t_ns"] <= end:
+                    delta = curr[key] - prev[key]
+                    if delta > 0:
+                        total += delta
+        return int(total)
+
+    def _phase_metrics(self, bounds, concurrency=None):
         start = bounds[0] if bounds else None
         end = bounds[1] if bounds else None
+        expected = (set(range(concurrency)) if _is_int(concurrency)
+                    else set(self.sessions))
         rows = []
         if start is not None and end is not None:
-            rows = [tick for tick in self.ticks
-                    if start <= tick["t_ns"] <= end]
-        keys = ("pss_mib", "anonymous_mib", "shared_mib", "private_mib",
-                "pss_anon_mib", "pss_file_mib", "pss_shmem_mib",
-                "rss_mib", "cpu_ticks", "wakeups")
-        peak = {key: 0 for key in keys}
+            rows = [
+                tick for tick in self.ticks
+                if tick.get("valid") and start <= tick["t_ns"] <= end
+                and set(tick["sessions"]) >= expected
+                and all(tick["sessions"].get(s, {}).get("pids", 0) > 0
+                        for s in expected)
+            ]
+        peak = {key: 0 for key in MODULE_MEMORY_KEYS}
         for tick in rows:
-            totals = {key: 0 for key in keys}
-            for session_row in tick["sessions"].values():
-                for key in keys:
-                    totals[key] += session_row["metrics"].get(key, 0) or 0
-            for key in ("pss_mib", "anonymous_mib", "shared_mib", "private_mib",
-                        "pss_anon_mib", "pss_file_mib", "pss_shmem_mib",
-                        "rss_mib"):
+            totals = {key: 0 for key in MODULE_MEMORY_KEYS}
+            for session in expected:
+                session_row = tick["sessions"].get(session) or {}
+                for key in MODULE_MEMORY_KEYS:
+                    totals[key] += session_row.get("metrics", {}).get(key, 0) or 0
+            for key in MODULE_MEMORY_KEYS:
                 peak[key] = max(peak[key], round(totals[key], 3))
-            for key in ("cpu_ticks", "wakeups"):
-                peak[key] = max(peak[key], int(totals[key]))
-        out = {key: peak[key] for key in keys}
+        out = {key: peak[key] for key in MODULE_MEMORY_KEYS}
+        out["cpu_ticks"] = self._interval_delta((start, end), "cpu_ticks")
+        out["voluntary_ctxt_switches"] = self._interval_delta(
+            (start, end), "voluntary_ctxt_switches")
+        out["wakeups"] = None
+        out["wakeups_unavailable_reason"] = WAKEUPS_UNAVAILABLE_REASON
         out["samples"] = len(rows)
         if start is not None:
             out["start_monotonic_ns"] = start
@@ -1437,13 +1708,24 @@ class ModuleSampler:
         return out
 
     def build_sample(self, result, *, mode, arm, batch_id, concurrency, rep,
-                     workload_sha256):
+                     workload_sha256, expected_hashes=None):
+        raw_errors = validate_raw_module_result(
+            result, mode=mode, arm=arm, batch_id=batch_id,
+            concurrency=concurrency, rep=rep,
+            workload_sha256=workload_sha256,
+            expected_hashes=expected_hashes)
+        for error in raw_errors:
+            self.add_error(error)
         result = result if isinstance(result, dict) else {}
         timings = result.get("timings") if isinstance(result.get("timings"), dict) else {}
         result_phases = timings.get("phases") if isinstance(timings.get("phases"), dict) else {}
+        phase_names = list(MODULE_PHASES) + [
+            phase for phase in MODULE_OPTIONAL_PHASES
+            if phase in result_phases
+        ]
         bounds = {}
         phases_out = {}
-        for phase in MODULE_PHASES:
+        for phase in phase_names:
             spec = result_phases.get(phase)
             start = end = None
             if isinstance(spec, dict):
@@ -1452,10 +1734,20 @@ class ModuleSampler:
                 if _is_int(spec.get("end_monotonic_ns")):
                     end = spec["end_monotonic_ns"]
             bounds[phase] = (start, end)
-            phases_out[phase] = self._phase_metrics((start, end))
+            phases_out[phase] = self._phase_metrics((start, end), concurrency)
         session_rows = []
         pids_out = []
         for (session, pid, start_time), rec in sorted(self.processes.items()):
+            pid_metrics = dict(rec.get("metrics") or {})
+            pid_metrics.update({
+                "cpu_ticks": rec.get("cpu_ticks_total", 0),
+                "voluntary_ctxt_switches": rec.get(
+                    "voluntary_ctxt_switches_total", 0),
+                "nonvoluntary_ctxt_switches": rec.get(
+                    "nonvoluntary_ctxt_switches_total", 0),
+                "wakeups": None,
+                "wakeups_unavailable_reason": WAKEUPS_UNAVAILABLE_REASON,
+            })
             pids_out.append({
                 "pid": pid,
                 "start_time": start_time,
@@ -1465,7 +1757,7 @@ class ModuleSampler:
                 "samples": rec.get("samples", 0),
                 "first_seen_ns": rec.get("first_seen_ns"),
                 "last_seen_ns": rec.get("last_seen_ns"),
-                "metrics": dict(rec.get("metrics") or {}),
+                "metrics": pid_metrics,
             })
         for session in range(concurrency if _is_int(concurrency) else 0):
             peaks = self.session_peaks.get(session)
@@ -1478,19 +1770,26 @@ class ModuleSampler:
                 })
                 continue
             metrics = {
-                key: peaks.get(key, 0) for key in (
-                    "pss_mib", "anonymous_mib", "shared_mib", "private_mib",
-                    "pss_anon_mib", "pss_file_mib", "pss_shmem_mib", "rss_mib",
-                    "cpu_ticks", "wakeups")
+                key: peaks.get(key, 0) for key in MODULE_MEMORY_KEYS
             }
+            session_processes = [
+                rec for (rec_session, _pid, _start), rec in self.processes.items()
+                if rec_session == session
+            ]
+            cpu_total = int(sum(rec.get("cpu_ticks_total", 0)
+                                for rec in session_processes))
+            voluntary_total = int(sum(rec.get("voluntary_ctxt_switches_total", 0)
+                                      for rec in session_processes))
             lifecycle = dict(self.cgroup_peaks.get(session, {}))
             lifecycle.update({
                 "pss_peak_mib": metrics["pss_mib"],
                 "anonymous_peak_mib": metrics["anonymous_mib"],
                 "shared_peak_mib": metrics["shared_mib"],
                 "private_peak_mib": metrics["private_mib"],
-                "cpu_ticks_total": metrics["cpu_ticks"],
-                "wakeups_total": metrics["wakeups"],
+                "cpu_ticks_total": cpu_total,
+                "voluntary_ctxt_switches_total": voluntary_total,
+                "wakeups_total": None,
+                "wakeups_unavailable_reason": WAKEUPS_UNAVAILABLE_REASON,
                 "max_processes": peaks.get("max_pids", 0),
                 "first_seen_ns": self.session_first_seen.get(session),
                 "last_seen_ns": self.session_last_seen.get(session),
@@ -1501,31 +1800,57 @@ class ModuleSampler:
                 "metrics": metrics,
                 "lifecycle": lifecycle,
             })
-        pids_complete = (not self.errors and len(self.session_observed) == concurrency
-                         and bool(self.processes)
-                         if _is_int(concurrency) else False)
-        failures = []
-        if isinstance(result.get("failures"), list):
-            failures.extend(result["failures"])
+        valid_ticks = [tick for tick in self.ticks if tick.get("valid")]
+        if _is_int(concurrency):
+            expected_sessions = set(range(concurrency))
+            pids_complete = (
+                not self.errors
+                and set(self.sessions) == expected_sessions
+                and bool(self.processes)
+                and bool(valid_ticks)
+                and all(any(tick["sessions"].get(s, {}).get("pids", 0) > 0
+                            for tick in valid_ticks)
+                        for s in expected_sessions)
+            )
         else:
-            failures.extend(self.errors)
-        if self.errors and not any(e in failures for e in self.errors):
-            failures.extend(self.errors)
+            pids_complete = False
+        raw_failures = result.get("failures")
+        failures = []
+        if "failures" not in result:
+            failures.append("workload result missing failures array")
+        elif not isinstance(raw_failures, list):
+            failures.append("workload result failures must be a list")
+        else:
+            failures.extend(raw_failures)
+        for error in raw_errors:
+            if error not in failures:
+                failures.append(error)
+        for error in self.errors:
+            if error not in failures:
+                failures.append(error)
         host = dict(self.host_peak)
         sample = {
             "sample_schema": MODULE_SAMPLE_SCHEMA,
-            "mode": mode,
-            "arm": arm,
-            "batch_id": batch_id,
-            "concurrency": concurrency,
-            "rep": rep,
+            "mode": result.get("mode"),
+            "arm": result.get("arm"),
+            "batch_id": result.get("batch_id"),
+            "concurrency": result.get("concurrency"),
+            "rep": result.get("rep"),
+            "requested": {
+                "mode": mode,
+                "arm": arm,
+                "batch_id": batch_id,
+                "concurrency": concurrency,
+                "rep": rep,
+            },
             "verdict": result.get("verdict"),
             "label": result.get("label"),
-            "workload_sha256": result.get("workload_sha256", workload_sha256),
+            "workload_sha256": result.get("workload_sha256"),
             "timings": timings,
             "events": result.get("events"),
             "phases": phases_out,
             "modules": result.get("modules"),
+            "network": result.get("network"),
             "retries": result.get("retries"),
             "off_work": result.get("off_work"),
             "egress_attempts": result.get("egress_attempts"),
@@ -1537,6 +1862,9 @@ class ModuleSampler:
             "sampler_errors": list(self.errors),
             "sampler_ticks": len(self.ticks),
         }
+        for key in ("apk_sha256", "input_hash"):
+            if key in result:
+                sample[key] = result.get(key)
         return sample
 
 
@@ -1584,11 +1912,21 @@ def run_module_workload(argv, sampler, progress_path, result_path, artifacts,
         write_log(artifacts, name, "", "%s: %s" % (type(exc).__name__, exc))
         return 127, False, "", "%s: %s" % (type(exc).__name__, exc)
     sampler.host_pid = proc.pid
+    sampler.clean_exit_check = lambda: proc.poll() == 0
     timed_out = False
     deadline = time.monotonic() + float(timeout)
     try:
         while True:
             sampler.poll_progress(progress_path)
+            if proc.poll() is not None:
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                break
             sampler.sample_once()
             if proc.poll() is not None:
                 break
@@ -1616,6 +1954,8 @@ def run_module_workload(argv, sampler, progress_path, result_path, artifacts,
         except OSError:
             pass
         raise
+    finally:
+        sampler.clean_exit_check = None
     if timed_out:
         stderr = (stderr or "") + "\nTIMEOUT after %s s" % timeout
     write_log(artifacts, name, stdout, stderr)
@@ -1633,8 +1973,11 @@ def _validate_phase_timings(timings, errors):
     if not isinstance(phases, dict):
         errors.append("missing cold/warm phase timing")
         return
+    phase_names = list(MODULE_PHASES) + [
+        phase for phase in MODULE_OPTIONAL_PHASES if phase in phases
+    ]
     bounds = {}
-    for phase in MODULE_PHASES:
+    for phase in phase_names:
         entry = phases.get(phase)
         if not isinstance(entry, dict):
             errors.append("missing %s phase timing" % phase)
@@ -1650,16 +1993,25 @@ def _validate_phase_timings(timings, errors):
                 errors.append("negative phase timing: %s end %d < start %d"
                               % (phase, end, start))
             bounds[phase] = (start, end)
-    if len(bounds) == len(MODULE_PHASES):
+    if all(phase in bounds for phase in MODULE_PHASES):
         if bounds["cold"][1] > bounds["warm"][0]:
             errors.append("phase timing overlap: cold ends after warm starts")
 
 
-def _validate_events(sample, errors):
-    events = sample.get("events", [])
+def _validate_events(sample, mode, arm, errors):
+    if "events" not in sample:
+        errors.append("missing events array")
+        return
+    events = sample.get("events")
     if not isinstance(events, list):
         errors.append("events must be a list")
         return
+    expectation = _arm_expectation(mode, arm)
+    if expectation is not None:
+        if expectation["silence"] and events:
+            errors.append("unexpected events for silence arm %s" % arm)
+        elif not expectation["silence"] and not events:
+            errors.append("empty events for active arm %s" % arm)
     previous = None
     dispatched = {}
     called = set()
@@ -1704,7 +2056,19 @@ def _validate_events(sample, errors):
             errors.append("unpaired dispatch ID: %s" % ident)
 
 
-def _validate_modules(sample, mode, errors):
+def _sample_network_state(sample):
+    value = sample.get("network")
+    if isinstance(value, str):
+        return value.strip().lower()
+    if isinstance(value, dict):
+        for key in ("state", "profile", "mode"):
+            candidate = value.get(key)
+            if isinstance(candidate, str):
+                return candidate.strip().lower()
+    return None
+
+
+def _validate_modules(sample, mode, arm, errors):
     modules = sample.get("modules")
     target = MODULE_TARGET_MODULES.get(mode)
     if not isinstance(modules, dict) or not modules:
@@ -1732,10 +2096,59 @@ def _validate_modules(sample, mode, errors):
             if low in ("off", "detached") or ":off(" in low or low.endswith(":off"):
                 errors.append("wrong label for attached module %s: %r" % (name, label))
         profile = entry.get("profile")
-        if profile is not None and (not isinstance(profile, str) or not profile.strip()):
+        if not isinstance(profile, str) or not profile.strip():
             errors.append("module %s profile must be a nonempty string" % name)
-        elif attached is True and isinstance(profile, str) and profile.strip() == "off":
+        elif attached is True and profile.strip() == "off":
             errors.append("wrong label for attached module %s: profile off" % name)
+    expectation = _arm_expectation(mode, arm)
+    if expectation is None:
+        errors.append("no module expectation for arm: %r" % (arm,))
+        return
+    target_entry = modules.get(expectation["target"])
+    if isinstance(target_entry, dict):
+        name = expectation["target"]
+        if target_entry.get("attached") is not expectation["attached"]:
+            errors.append("arm %s: module %s attached=%r expected %r"
+                          % (arm, name, target_entry.get("attached"),
+                             expectation["attached"]))
+        profile = target_entry.get("profile")
+        if profile != expectation["profile"]:
+            errors.append("arm %s: module %s profile=%r expected %r"
+                          % (arm, name, profile, expectation["profile"]))
+        expected_fidelity = expectation["fidelity_label"]
+        fidelity = target_entry.get("fidelity_label")
+        if expected_fidelity is None:
+            if fidelity not in (None, "") and not (
+                    isinstance(fidelity, str) and not fidelity.strip()):
+                errors.append("arm %s: module %s has active fidelity_label %r"
+                              % (arm, name, fidelity))
+        elif fidelity != expected_fidelity:
+            errors.append("arm %s: module %s fidelity_label=%r expected %r"
+                          % (arm, name, fidelity, expected_fidelity))
+        expected_auto = expectation["auto"]
+        auto = target_entry.get("auto")
+        if expected_auto is None:
+            if auto not in (None, "") and not (
+                    isinstance(auto, str) and not auto.strip()):
+                errors.append("arm %s: module %s unexpected auto reason %r"
+                              % (arm, name, auto))
+        elif auto != expected_auto:
+            errors.append("arm %s: module %s auto=%r expected %r"
+                          % (arm, name, auto, expected_auto))
+        if "installed_packages" in expectation:
+            packages = target_entry.get("installed_packages")
+            if (not isinstance(packages, list)
+                    or any(not isinstance(p, str) or not p.strip() for p in packages)
+                    or sorted(packages) != sorted(expectation["installed_packages"])):
+                errors.append("arm %s: module %s installed_packages=%r expected %r"
+                              % (arm, name, packages,
+                                 expectation["installed_packages"]))
+    network_state = _sample_network_state(sample)
+    if network_state is None:
+        errors.append("missing network state")
+    elif network_state != expectation["network"]:
+        errors.append("arm %s: network state %r expected %r"
+                      % (arm, network_state, expectation["network"]))
 
 
 def _validate_phase_metrics(sample, errors):
@@ -1743,7 +2156,15 @@ def _validate_phase_metrics(sample, errors):
     if not isinstance(phases, dict):
         errors.append("missing cold/warm phase metrics")
         return
-    for phase in MODULE_PHASES:
+    timings = sample.get("timings")
+    timed_phases = (timings.get("phases")
+                    if isinstance(timings, dict) and isinstance(timings.get("phases"), dict)
+                    else {})
+    phase_names = list(MODULE_PHASES) + [
+        phase for phase in MODULE_OPTIONAL_PHASES
+        if phase in phases or phase in timed_phases
+    ]
+    for phase in phase_names:
         entry = phases.get(phase)
         if not isinstance(entry, dict):
             errors.append("missing %s phase metrics" % phase)
@@ -1751,10 +2172,17 @@ def _validate_phase_metrics(sample, errors):
         samples = entry.get("samples")
         if not _is_int(samples) or samples < 1:
             errors.append("empty %s phase sample set" % phase)
-        for key in MODULE_SAMPLE_MIN_MEMORY + ("cpu_ticks", "wakeups"):
+        for key in MODULE_SAMPLE_MIN_MEMORY + ("cpu_ticks",
+                                               "voluntary_ctxt_switches"):
             value = entry.get(key)
             if not _is_number(value) or value < 0:
                 errors.append("invalid %s phase %s: %r" % (phase, key, value))
+        if entry.get("wakeups") is not None:
+            errors.append("invalid %s phase wakeups: %r (wakeups must be null/unavailable)"
+                          % (phase, entry.get("wakeups")))
+        reason = entry.get("wakeups_unavailable_reason")
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append("missing %s phase wakeups_unavailable_reason" % phase)
         for key in ("start_monotonic_ns", "end_monotonic_ns"):
             if key in entry and not _is_int(entry.get(key)):
                 errors.append("invalid %s phase %s" % (phase, key))
@@ -1762,7 +2190,7 @@ def _validate_phase_metrics(sample, errors):
 
 def validate_module_sample(sample, *, arm, concurrency, reps, workload_sha256,
                            batch_id, expected_arms):
-    """Validate one module sample: labels, verdict, timings, PIDs, hash, costs."""
+    """Validate one module sample: invocation, labels, verdict, timings, PIDs, costs."""
     errors = []
     if not isinstance(sample, dict):
         return ["sample is not an object"]
@@ -1771,14 +2199,40 @@ def validate_module_sample(sample, *, arm, concurrency, reps, workload_sha256,
     sample_arm = sample.get("arm")
     if sample_arm not in expected_arms:
         errors.append("unknown or missing arm: %r" % (sample_arm,))
-    if "mode" in sample and sample.get("mode") != arm:
+    if "mode" not in sample:
+        errors.append("missing mode")
+    elif sample.get("mode") != arm:
         errors.append("mode mismatch: sample %r != report %r"
                       % (sample.get("mode"), arm))
     for forbidden in MODULE_FORBIDDEN_KEYS:
         if forbidden in sample:
             errors.append("module sample must not carry shell command field: %s"
                           % forbidden)
-    if "batch_id" in sample and str(sample.get("batch_id") or "").strip() != batch_id:
+    requested = sample.get("requested")
+    if not isinstance(requested, dict):
+        errors.append("missing requested invocation")
+    else:
+        for key in ("mode", "arm", "batch_id", "concurrency", "rep"):
+            if key not in requested:
+                errors.append("missing requested invocation field: %s" % key)
+        if requested.get("mode") != arm:
+            errors.append("requested mode mismatch: %r != %r"
+                          % (requested.get("mode"), arm))
+        if requested.get("arm") != sample_arm:
+            errors.append("swapped result: result arm %r != requested arm %r"
+                          % (sample_arm, requested.get("arm")))
+        if str(requested.get("batch_id") or "").strip() != batch_id:
+            errors.append("requested batch_id %r does not match report batch_id %r"
+                          % (requested.get("batch_id"), batch_id))
+        if requested.get("concurrency") != concurrency:
+            errors.append("requested concurrency %r does not match report %r"
+                          % (requested.get("concurrency"), concurrency))
+        if requested.get("rep") != sample.get("rep"):
+            errors.append("requested rep %r does not match result rep %r"
+                          % (requested.get("rep"), sample.get("rep")))
+    if "batch_id" not in sample:
+        errors.append("missing batch_id")
+    elif str(sample.get("batch_id") or "").strip() != batch_id:
         errors.append("sample batch_id %r does not match report batch_id %r"
                       % (sample.get("batch_id"), batch_id))
     sample_concurrency = sample.get("concurrency")
@@ -1795,13 +2249,16 @@ def validate_module_sample(sample, *, arm, concurrency, reps, workload_sha256,
     label = sample.get("label")
     if not isinstance(label, str) or not label.strip():
         errors.append("missing label")
-    _validate_modules(sample, arm, errors)
+    _validate_modules(sample, arm, sample_arm, errors)
     sample_hash = sample.get("workload_sha256")
     if not _is_hex64(sample_hash):
         errors.append("bad workload hash: %r" % (sample_hash,))
     elif sample_hash != workload_sha256:
         errors.append("workload hash mismatch: %s != %s"
                       % (sample_hash, workload_sha256))
+    for hash_key in ("apk_sha256", "input_hash"):
+        if hash_key in sample and not _is_hex64(sample.get(hash_key)):
+            errors.append("bad %s: %r" % (hash_key, sample.get(hash_key)))
     timings = sample.get("timings")
     if not isinstance(timings, dict):
         errors.append("missing timing")
@@ -1816,7 +2273,7 @@ def validate_module_sample(sample, *, arm, concurrency, reps, workload_sha256,
             errors.append("negative timing: app_monotonic_ns %d < inject_monotonic_ns %d"
                           % (app, inject))
         _validate_phase_timings(timings, errors)
-    _validate_events(sample, errors)
+    _validate_events(sample, arm, sample_arm, errors)
     _validate_phase_metrics(sample, errors)
     for key in ("retries", "off_work", "egress_attempts"):
         value = sample.get(key)
@@ -1858,15 +2315,18 @@ def validate_module_sample(sample, *, arm, concurrency, reps, workload_sha256,
                 seen_pids[pid] = start
             seen.add(key)
             metrics = entry.get("metrics")
-            if metrics is not None:
-                if not isinstance(metrics, dict):
-                    errors.append("incomplete PID set: invalid metrics at entry %d" % index)
-                else:
-                    for key_name in MODULE_SAMPLE_MIN_MEMORY + ("cpu_ticks", "wakeups"):
-                        value = metrics.get(key_name)
-                        if value is not None and (not _is_number(value) or value < 0):
-                            errors.append("incomplete PID set: invalid metric %s at entry %d"
-                                          % (key_name, index))
+            if not isinstance(metrics, dict):
+                errors.append("incomplete PID set: invalid metrics at entry %d" % index)
+            else:
+                for key_name in MODULE_SAMPLE_MIN_MEMORY + ("cpu_ticks",
+                                                            "voluntary_ctxt_switches"):
+                    value = metrics.get(key_name)
+                    if value is None or not _is_number(value) or value < 0:
+                        errors.append("incomplete PID set: invalid metric %s at entry %d"
+                                      % (key_name, index))
+                if metrics.get("wakeups") is not None:
+                    errors.append("incomplete PID set: wakeups must be null/unavailable at entry %d"
+                                  % index)
         missing_sessions = [s for s in range(concurrency) if s not in sessions_seen]
         if missing_sessions:
             errors.append("incomplete PID set: missing session(s) %s" % missing_sessions)
@@ -1895,11 +2355,26 @@ def validate_module_sample(sample, *, arm, concurrency, reps, workload_sha256,
             elif "host" in metrics or "host_costs" in metrics:
                 errors.append("Host costs must be separate from Session metrics")
             else:
-                for key_name in MODULE_SAMPLE_MIN_MEMORY + ("cpu_ticks", "wakeups"):
+                for key_name in MODULE_MEMORY_KEYS:
                     value = metrics.get(key_name)
                     if value is None or not _is_number(value) or value < 0:
                         errors.append("missing per-Session %s for session %r"
                                       % (key_name, session))
+            lifecycle = row.get("lifecycle")
+            if not isinstance(lifecycle, dict) or not lifecycle:
+                errors.append("missing per-Session lifecycle metrics for session %r"
+                              % (session,))
+            else:
+                for key_name in ("cpu_ticks_total", "voluntary_ctxt_switches_total"):
+                    value = lifecycle.get(key_name)
+                    if value is None or not _is_number(value) or value < 0:
+                        errors.append("missing per-Session lifecycle %s for session %r"
+                                      % (key_name, session))
+                if lifecycle.get("wakeups_total") is not None:
+                    errors.append("per-Session wakeups_total must be null/unavailable")
+                reason = lifecycle.get("wakeups_unavailable_reason")
+                if not isinstance(reason, str) or not reason.strip():
+                    errors.append("missing per-Session wakeups_unavailable_reason")
         missing_rows = [s for s in range(concurrency) if s not in seen_rows]
         if missing_rows:
             errors.append("incomplete per-Session metrics: missing session(s) %s"
@@ -1907,11 +2382,23 @@ def validate_module_sample(sample, *, arm, concurrency, reps, workload_sha256,
     host_costs = sample.get("host_costs", sample.get("host"))
     if not isinstance(host_costs, dict) or not host_costs:
         errors.append("missing separate Host costs")
-    failures = sample.get("failures", [])
-    if not isinstance(failures, list):
-        errors.append("failures must be a list")
-    elif failures:
-        errors.append("sample failures: %s" % "; ".join(str(f) for f in failures))
+    else:
+        if host_costs.get("wakeups") is not None:
+            errors.append("Host wakeups must be null/unavailable")
+        reason = host_costs.get("wakeups_unavailable_reason")
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append("missing Host wakeups_unavailable_reason")
+        value = host_costs.get("voluntary_ctxt_switches")
+        if value is None or not _is_number(value) or value < 0:
+            errors.append("missing or invalid Host voluntary_ctxt_switches")
+    if "failures" not in sample:
+        errors.append("missing failures array")
+    else:
+        failures = sample.get("failures")
+        if not isinstance(failures, list):
+            errors.append("failures must be a list")
+        elif failures:
+            errors.append("sample failures: %s" % "; ".join(str(f) for f in failures))
     return errors
 
 
@@ -2160,10 +2647,15 @@ def collect_module_samples(args, manifest, inputs_root=MODULE_INPUTS_ROOT,
                 errors.append("arm %s rep %d result schema %r != %s"
                               % (control, rep, result.get("schema"),
                                  MODULE_RESULT_SCHEMA))
+            expected_hashes = {}
+            for hash_key in ("apk_sha256", "input_hash"):
+                if hash_key in manifest:
+                    expected_hashes[hash_key] = manifest.get(hash_key)
             sample = sampler.build_sample(
                 result, mode=mode, arm=control, batch_id=batch_id,
                 concurrency=concurrency, rep=rep,
-                workload_sha256=manifest.get("workload_sha256"))
+                workload_sha256=manifest.get("workload_sha256"),
+                expected_hashes=expected_hashes)
             samples.append(sample)
     if not samples and not errors:
         errors.append("no module samples collected")
@@ -2195,8 +2687,6 @@ def run_modules_tier(args, out_path, base_artifacts):
         manifest, root=MODULE_INPUTS_ROOT, arm=args.arm,
         require_files=True)[1]
     identity = module_identity(manifest_path, manifest, inputs)
-    samples, collection_errors = collect_module_samples(
-        args, manifest, manifest_path=manifest_path)
     provenance = benchlib.provenance(
         REPO, binaries=[], profile="release", gate=host_gate, engine="art",
         extra={"tier": "modules", "arm": args.arm, "batch_id": str(args.batch),
@@ -2204,9 +2694,20 @@ def run_modules_tier(args, out_path, base_artifacts):
                "artifacts": str(base_artifacts),
                "wait_host_s": host_gate.get("wait_host_s"),
                "wait_attempts": host_gate.get("wait_attempts")})
+    if gate_errors:
+        report = build_module_report(
+            args, manifest, host_gate, identity, [],
+            collection_errors=list(gate_errors), provenance=provenance)
+        benchlib.write_json(out_path, report)
+        print_summary(report)
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2, sort_keys=True))
+        return 2
+    samples, collection_errors = collect_module_samples(
+        args, manifest, manifest_path=manifest_path)
     report = build_module_report(
         args, manifest, host_gate, identity, samples,
-        collection_errors=list(gate_errors) + list(collection_errors),
+        collection_errors=list(collection_errors),
         provenance=provenance)
     benchlib.write_json(out_path, report)
     refused = []

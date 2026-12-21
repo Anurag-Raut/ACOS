@@ -4745,3 +4745,49 @@ Dispatch: `v0.10.0` finish slice MG7N (verify negative twins, isolation, and FCM
 ### Metrics impact
 
 No release metric table or baseline changed. This proof-only slice adds no product code, service module, host daemon, or startup work. No performance claim is made. Raw evidence is under `/home/user/acos-evidence/v0100/MG7N/raw/`; archived probe files, split YAMLs, and pair driver are under `/home/user/acos-evidence/v0100/MG7N/probe/`. The disposable `.cache/target` is removed after evidence collection. Local report path: `results/handoff/V0100/REPORT.md`.
+
+## MR-fix-bench
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mr-fix-bench` |
+| Base | `8919b0744f6f92bf386f62db51132c75ba46d99b` |
+| Scope | Astra review findings `#3`, `#4`, `#5`, `#6` (blockers) and `#7`, `#9` (should-fix) in `tools/bench/run-metrics.py` and tests |
+| Files | `tools/bench/run-metrics.py`, `tools/bench/test_run_metrics.py`, `tools/README.md`, `results/handoff/V0100/REPORT.md` |
+| Unit tests | `python3 tools/bench/test_run_metrics.py`: `63 passed; 0 failed` (12 new tests) |
+| Truth tests | `python3 tools/bench/test_metrics_truth.py`: `4 passed; 0 failed` |
+| Compare tests | `python3 tools/tests/test-metrics-compare.py`: `65 passed; 0 failed` |
+| Syntax check | `bash -n tools/bench/metrics.sh`: ok |
+| Layout check | `tools/verify/check-layout.sh`: `check-layout: ok` |
+| Diff check | `git diff --check`: clean |
+| Metric impact | No release baseline or comparison change; `--tier pr` and `--tier release` paths untouched |
+
+### Changes
+
+- Added strict per-arm expectations in `_arm_expectation` for `matrix`, `media` and `keystore`. Validation now checks invocation identity, attachment, profile, fidelity label, `auto` reason, `installed_packages`, top-level `network` state and event inventory.
+- Added `validate_raw_module_result` to validate original workload JSON before normalization. `workload_sha256` is required and never backfilled. `apk_sha256` and `input_hash` are validated when present or expected and never backfilled. `failures` and `events` must be lists.
+- Replaced the combined wakeup counter with separate `voluntary_ctxt_switches` and `nonvoluntary_ctxt_switches`. `wakeups` is always null with `wakeups_unavailable_reason`; preemption is never counted as wakeups.
+- Rewrote phase sampling to use interval deltas per `(pid, start_time)` inside phase bounds. Lifecycle totals sum final cumulative counters for every process identity, including exited processes. Memory peaks remain separate.
+- Required complete concurrent PID coverage for every valid tick across all `concurrency` Sessions. Pre-registration ticks are not recorded; zero-PID and incomplete ticks are invalid; empty phases fail validation.
+- `read_process_snapshot` reads `stat` before and after `smaps_rollup` and `status`, verifies start time did not change and matches the registered Session identity.
+- `run_module_workload` polls for exit before each new tick. `clean_exit_check` handles exit zero during collection without fatal missing-process errors while preserving phase coverage requirements.
+- `run_modules_tier` returns an incomplete report on a failed Host gate before calling `collect_module_samples` or starting the workload.
+- Updated `tools/README.md` with the module workload result contract, per-arm states, sampling rules and validation list.
+
+### Before and after proof
+
+| Finding | Before at base | After and negative test |
+|---|---|---|
+| `#3` Arm identity and state | Validation accepted any nonempty attached label and did not require invocation identity; all-scripted matrix fixture passed. | Invocation fields and per-arm state table enforced; `test_rejects_all_scripted_matrix_and_swapped_results` and `test_rejects_per_arm_state_mismatches` reject all-scripted matrix, swapped result, attached `candidate-off`, wrong `microg-active` profile/fidelity/network, missing installed packages, wrong `auto`, and missing requested fields. |
+| `#4` Missing evidence | Sampler backfilled omitted `workload_sha256`; non-list `failures` could yield empty sampler errors; missing/empty events passed pairing. | Raw result validation runs before normalization; hash and arrays are required; active arms require paired events and silence arms reject events. `test_raw_result_validation_and_no_hash_backfill` and `test_rejects_missing_evidence_and_event_inventory` cover missing hash, non-list failures, missing events, active empty events and silence-arm events. |
+| `#5` Empty phase coverage | Ticks recorded before Session registration and with zero PIDs counted; phase metrics counted all ticks in bounds; PID completeness required only appearance sometime; snapshot read `stat` once. | Pre-registration ticks are not appended; valid ticks require complete concurrent PID coverage; phase metrics use valid ticks only; start time is checked before and after snapshot. `test_phase_coverage_requires_concurrent_complete_ticks` rejects empty cold phase, zero-PID ticks and disjoint Sessions; `test_read_process_snapshot_checks_start_time` rejects changed and mismatched start time. |
+| `#6` Wakeup and interval costs | `wakeups` summed voluntary and involuntary switches; phase CPU used maximum cumulative sum for visible processes; lifecycle used peak cumulative instead of summed process totals. | `wakeups` is null with reason; involuntary switches are separate; CPU and voluntary switches are interval deltas per process identity; lifecycle sums exited process totals. `test_wakeups_unavailable_and_involuntary_separate` rejects numeric wakeups; `test_phase_delta_excludes_pre_phase_cpu` proves 100 pre-warm ticks yield 0 warm ticks; `test_lifecycle_sums_exited_process_totals` proves two consecutive 50-tick processes total 100. |
+| `#7` Normal exit during collection | Loop sampled before polling exit; exit zero during sleep could record fatal missing Host PID or smaps error. | Loop polls before each new tick and after sampling; clean exit zero ignores missing process files without errors; coverage still required. `test_workload_polls_exit_before_new_tick` proves no tick after exit detection; `test_clean_exit_during_collection_handles_missing_proc` proves complete coverage passes and incomplete coverage still fails. |
+| `#9` Failed Host gate | Gate errors were computed but `collect_module_samples` ran before the report rejected the batch. | Failed gate returns incomplete report before collection. `test_host_gate_failure_returns_before_collection` asserts `collect_module_samples` and `run_module_workload` are never called. |
+
+### Unresolved failures and limitations
+
+- No test, syntax check, layout check or diff check failed.
+- No Rust or Java files were changed. No `cargo build` or ART run was performed.
+- `wakeups` remains unavailable because `/proc/<pid>/status` does not report hardware scheduler wakeups. The runner reports voluntary context switches separately and marks wakeups null with an explicit reason.
+- Standard `--tier pr` and `--tier release` baseline comparison behavior is unchanged.
