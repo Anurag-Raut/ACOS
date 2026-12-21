@@ -797,6 +797,30 @@ fn sample_for(class: &str) -> Option<Parcelable> {
                 Value::Float(1.0),
             ],
         ),
+        "android.os.WorkSource" => Parcelable::ordered(
+            class,
+            vec![
+                Value::Int(1),
+                Value::IntArray(Some(vec![10194])),
+                Value::StringArray(Some(vec![Some("com.google.android.gms".into())])),
+                Value::List(Some(vec![Value::Parcelable(Parcelable::ordered(
+                    "android.os.WorkSource$WorkChain",
+                    vec![
+                        Value::Int(1),
+                        Value::IntArray(Some(vec![10194, 0])),
+                        Value::StringArray(Some(vec![Some("gms".into()), None])),
+                    ],
+                ))])),
+            ],
+        ),
+        "android.os.WorkSource$WorkChain" => Parcelable::ordered(
+            class,
+            vec![
+                Value::Int(1),
+                Value::IntArray(Some(vec![10194, 0])),
+                Value::StringArray(Some(vec![Some("gms".into()), None])),
+            ],
+        ),
         "android.app.job.JobParameters" => Parcelable::ordered(
             class,
             vec![
@@ -1573,4 +1597,160 @@ fn task_description_round_trips_a_resource_icon() {
             values: vec![Value::Parcelable(icon)],
         })
     );
+}
+
+fn work_chain(size: i32, uids: Vec<i32>, tags: Vec<Option<&str>>) -> Parcelable {
+    Parcelable::ordered(
+        "android.os.WorkSource$WorkChain",
+        vec![
+            Value::Int(size),
+            Value::IntArray(Some(uids)),
+            Value::StringArray(Some(tags.into_iter().map(|t| t.map(String::from)).collect())),
+        ],
+    )
+}
+
+fn round_trip_work_source(value: &Parcelable) -> Parcelable {
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_payload(&mut parcel, value).expect("write WorkSource");
+    parcel.set_data_position(0);
+    let decoded = parcelable::read_payload("android.os.WorkSource", &mut parcel)
+        .expect("read WorkSource");
+    parcel
+        .enforce_no_data_avail()
+        .expect("WorkSource consumes the whole payload");
+    decoded
+}
+
+#[test]
+fn work_source_round_trips_with_null_and_present_chains() {
+    let null_chains = Parcelable::ordered(
+        "android.os.WorkSource",
+        vec![
+            Value::Int(1),
+            Value::IntArray(Some(vec![10194, 0])),
+            Value::StringArray(Some(vec![Some("com.google.android.gms".into()), None])),
+            Value::List(None),
+        ],
+    );
+    let decoded = round_trip_work_source(&null_chains);
+    assert_eq!(decoded, null_chains);
+    assert_eq!(decoded.field(0), Some(&Value::Int(1)));
+    assert_eq!(decoded.field(1), Some(&Value::IntArray(Some(vec![10194, 0]))));
+    assert_eq!(
+        decoded.field(2),
+        Some(&Value::StringArray(Some(vec![
+            Some("com.google.android.gms".into()),
+            None
+        ])))
+    );
+    assert_eq!(decoded.field(3), Some(&Value::List(None)));
+
+    let null_arrays = Parcelable::ordered(
+        "android.os.WorkSource",
+        vec![
+            Value::Int(0),
+            Value::IntArray(None),
+            Value::StringArray(None),
+            Value::List(None),
+        ],
+    );
+    assert_eq!(round_trip_work_source(&null_arrays), null_arrays);
+
+    let present_chains = Parcelable::ordered(
+        "android.os.WorkSource",
+        vec![
+            Value::Int(1),
+            Value::IntArray(Some(vec![10194])),
+            Value::StringArray(Some(vec![Some("com.google.android.gms".into())])),
+            Value::List(Some(vec![
+                Value::Parcelable(work_chain(
+                    2,
+                    vec![10194, 1000],
+                    vec![Some("gms"), Some("client")],
+                )),
+                Value::Parcelable(work_chain(1, vec![42, 0], vec![None, None])),
+            ])),
+        ],
+    );
+    let decoded = round_trip_work_source(&present_chains);
+    assert_eq!(decoded, present_chains);
+    let Some(Value::List(Some(chains))) = decoded.field(3) else {
+        panic!("expected a present chains list, got {:?}", decoded.field(3));
+    };
+    assert_eq!(chains.len(), 2);
+    assert_eq!(chains[0].as_parcelable().unwrap().class(), Some("android.os.WorkSource$WorkChain"));
+
+    let empty_chains = Parcelable::ordered(
+        "android.os.WorkSource",
+        vec![
+            Value::Int(0),
+            Value::IntArray(Some(vec![])),
+            Value::StringArray(None),
+            Value::List(Some(vec![])),
+        ],
+    );
+    assert_eq!(round_trip_work_source(&empty_chains), empty_chains);
+}
+
+#[test]
+fn work_source_wire_layout_matches_aosp() {
+    // `WorkSource.writeToParcel`: mNum, int[] mUids, String[] mNames, then the
+    // mChains pre-allocation count and `writeParcelableList` (its own count and
+    // class-name + WorkChain payload per element).
+    let value = Parcelable::ordered(
+        "android.os.WorkSource",
+        vec![
+            Value::Int(2),
+            Value::IntArray(Some(vec![7, 8])),
+            Value::StringArray(Some(vec![Some("a".into()), Some("b".into())])),
+            Value::List(Some(vec![Value::Parcelable(work_chain(
+                1,
+                vec![9, 0],
+                vec![Some("tag"), None],
+            ))])),
+        ],
+    );
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_payload(&mut parcel, &value).expect("write WorkSource");
+    let mut check = parcel.clone();
+    check.set_data_position(0);
+    assert_eq!(check.read_int32().unwrap(), 2);
+    assert_eq!(check.read_int32_array().unwrap(), Some(vec![7, 8]));
+    assert_eq!(
+        check.read_string16_array().unwrap(),
+        Some(vec![Some("a".into()), Some("b".into())])
+    );
+    assert_eq!(check.read_int32().unwrap(), 1); // pre-allocation count
+    assert_eq!(check.read_int32().unwrap(), 1); // writeParcelableList count
+    assert_eq!(
+        check.read_string16().unwrap(),
+        Some("android.os.WorkSource$WorkChain".into())
+    );
+    assert_eq!(check.read_int32().unwrap(), 1); // WorkChain.mSize
+    assert_eq!(check.read_int32_array().unwrap(), Some(vec![9, 0]));
+    assert_eq!(
+        check.read_string16_array().unwrap(),
+        Some(vec![Some("tag".into()), None])
+    );
+    check.enforce_no_data_avail().expect("no trailing bytes");
+
+    let null = Parcelable::ordered(
+        "android.os.WorkSource",
+        vec![
+            Value::Int(0),
+            Value::IntArray(None),
+            Value::StringArray(None),
+            Value::List(None),
+        ],
+    );
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_payload(&mut parcel, &null).expect("write WorkSource");
+    let mut check = parcel.clone();
+    check.set_data_position(0);
+    assert_eq!(check.read_int32().unwrap(), 0);
+    assert_eq!(check.read_int32_array().unwrap(), None);
+    assert_eq!(check.read_string16_array().unwrap(), None);
+    assert_eq!(check.read_int32().unwrap(), -1);
+    check.enforce_no_data_avail().expect("no trailing bytes");
 }
