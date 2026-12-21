@@ -43,6 +43,7 @@ import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.Enumeration;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Properties;
@@ -140,6 +141,8 @@ public final class KeystoreProbe {
                 retention();
             } else if ("launch_fidelity".equals(mode)) {
                 fidelityChecks();
+            } else if ("owner".equals(mode)) {
+                ownerMode();
             } else {
                 fidelity();
             }
@@ -306,6 +309,360 @@ public final class KeystoreProbe {
         ks.load(null);
         check("retention.alias_readable", ks.getKey("k_a", null) != null,
                 "k_a readable in this run");
+    }
+
+    // ---------------------------------------------------------------- owner
+
+    /**
+     * K2B: key lifecycle routed through the Session-Controller-owned
+     * `acos.keystore` vault. Only public metadata/certificates and opaque
+     * handles reach the guest; crypto on owner-backed keys is refused until K2C.
+     */
+    private void ownerMode() throws Exception {
+        check("owner.provider",
+                java.security.Security.getProvider("AndroidKeyStore") != null,
+                "providers=" + providerNames());
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        check("owner.store_empty_at_start", ks.size() == 0, "size=" + ks.size());
+        File storeDir = new File(dataDir.getParentFile(), "acos-keystore");
+        check("owner.no_guest_backing_at_start",
+                !storeDir.exists() && !new File(storeDir, "entries.properties").exists()
+                        && countKeyFiles(storeDir) == 0,
+                storeDir.getPath() + " exists=" + storeDir.exists());
+
+        // Generated AES key and metadata.
+        KeyGenerator aesGen = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        aesGen.init(new KeyGenParameterSpec.Builder("owner_aes",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM, KeyProperties.BLOCK_MODE_CBC)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE,
+                        KeyProperties.ENCRYPTION_PADDING_PKCS7)
+                .build());
+        SecretKey aes = aesGen.generateKey();
+        check("owner.aes.opaque",
+                aes != null && aes.getEncoded() == null && aes.getFormat() == null
+                        && ks.containsAlias("owner_aes")
+                        && ks.getKey("owner_aes", null) != null,
+                "alias=" + ks.containsAlias("owner_aes")
+                        + " encoded=" + (aes.getEncoded() == null ? "null" : "BYTES"));
+        KeyInfo aesInfo = (KeyInfo) SecretKeyFactory.getInstance("AES", "AndroidKeyStore")
+                .getKeySpec(aes, KeyInfo.class);
+        check("owner.metadata.security_level",
+                aesInfo.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_SOFTWARE
+                        && !aesInfo.isInsideSecureHardware(),
+                "level=" + (aesInfo.getSecurityLevel()
+                        == KeyProperties.SECURITY_LEVEL_SOFTWARE
+                        ? "SECURITY_LEVEL_SOFTWARE" : "SECURITY_LEVEL_TRUSTED_ENVIRONMENT")
+                        + " inside=" + aesInfo.isInsideSecureHardware());
+        check("owner.aes.metadata",
+                aesInfo.getKeySize() == 256
+                        && aesInfo.getPurposes() == (KeyProperties.PURPOSE_ENCRYPT
+                                | KeyProperties.PURPOSE_DECRYPT)
+                        && aesInfo.getOrigin() == KeyProperties.ORIGIN_GENERATED
+                        && "owner_aes".equals(aesInfo.getKeystoreAlias())
+                        && Arrays.asList(aesInfo.getBlockModes())
+                                .contains(KeyProperties.BLOCK_MODE_GCM)
+                        && Arrays.asList(aesInfo.getBlockModes())
+                                .contains(KeyProperties.BLOCK_MODE_CBC)
+                        && Arrays.asList(aesInfo.getEncryptionPaddings())
+                                .contains(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        && Arrays.asList(aesInfo.getEncryptionPaddings())
+                                .contains(KeyProperties.ENCRYPTION_PADDING_PKCS7),
+                "size=" + aesInfo.getKeySize()
+                        + " purposes=0x" + Integer.toHexString(aesInfo.getPurposes())
+                        + " origin=" + aesInfo.getOrigin()
+                        + " alias=" + aesInfo.getKeystoreAlias()
+                        + " modes=" + Arrays.toString(aesInfo.getBlockModes()));
+        check("owner.creation_date",
+                ks.getCreationDate("owner_aes") != null,
+                String.valueOf(ks.getCreationDate("owner_aes")));
+
+        // HMAC variants.
+        for (String alg : new String[] {"HmacSHA1", "HmacSHA256", "HmacSHA384",
+                "HmacSHA512"}) {
+            int bits;
+            String digest;
+            if ("HmacSHA1".equals(alg)) { bits = 160; digest = KeyProperties.DIGEST_SHA1; }
+            else if ("HmacSHA256".equals(alg)) {
+                bits = 256; digest = KeyProperties.DIGEST_SHA256;
+            } else if ("HmacSHA384".equals(alg)) {
+                bits = 384; digest = KeyProperties.DIGEST_SHA384;
+            } else { bits = 512; digest = KeyProperties.DIGEST_SHA512; }
+            String alias = "owner_" + alg.toLowerCase(java.util.Locale.US);
+            KeyGenerator hg = KeyGenerator.getInstance(alg, "AndroidKeyStore");
+            hg.init(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+                    .setKeySize(bits).setDigests(digest).build());
+            SecretKey hk = hg.generateKey();
+            KeyInfo hi = (KeyInfo) SecretKeyFactory.getInstance(alg, "AndroidKeyStore")
+                    .getKeySpec(hk, KeyInfo.class);
+            check("owner.hmac." + alg,
+                    hk != null && hk.getEncoded() == null && hk.getFormat() == null
+                            && alg.equals(hk.getAlgorithm())
+                            && hi.getKeySize() == bits
+                            && hi.getOrigin() == KeyProperties.ORIGIN_GENERATED
+                            && alias.equals(hi.getKeystoreAlias())
+                            && Arrays.asList(hi.getDigests()).contains(digest),
+                    "alg=" + (hk == null ? "null" : hk.getAlgorithm())
+                            + " size=" + hi.getKeySize()
+                            + " digests=" + Arrays.toString(hi.getDigests()));
+        }
+
+        // Generated RSA key pair with self-signed public certificate.
+        KeyPairGenerator rsaGen = KeyPairGenerator.getInstance("RSA", "AndroidKeyStore");
+        rsaGen.initialize(new KeyGenParameterSpec.Builder("owner_rsa",
+                KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
+                .setKeySize(2048)
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1)
+                .build());
+        KeyPair rsaPair = rsaGen.generateKeyPair();
+        Certificate[] rsaChain = ks.getCertificateChain("owner_rsa");
+        boolean rsaCertOk = rsaChain != null && rsaChain.length == 1;
+        if (rsaCertOk) {
+            try {
+                rsaChain[0].verify(rsaChain[0].getPublicKey());
+                rsaCertOk = Arrays.equals(rsaPair.getPublic().getEncoded(),
+                        rsaChain[0].getPublicKey().getEncoded())
+                        && ((X509Certificate) rsaChain[0]).getSubjectDN()
+                                .equals(((X509Certificate) rsaChain[0]).getIssuerDN());
+            } catch (Throwable t) {
+                rsaCertOk = false;
+            }
+        }
+        KeyInfo rsaInfo = (KeyInfo) KeyFactory.getInstance("RSA", "AndroidKeyStore")
+                .getKeySpec(rsaPair.getPrivate(), KeyInfo.class);
+        check("owner.rsa.cert_verifies",
+                rsaCertOk && rsaPair.getPrivate().getEncoded() == null
+                        && rsaPair.getPrivate().getFormat() == null
+                        && rsaInfo.getKeySize() == 2048
+                        && rsaInfo.getOrigin() == KeyProperties.ORIGIN_GENERATED
+                        && rsaInfo.getSecurityLevel()
+                                == KeyProperties.SECURITY_LEVEL_SOFTWARE,
+                "chain=" + (rsaChain == null ? "null" : rsaChain.length)
+                        + " size=" + rsaInfo.getKeySize()
+                        + " origin=" + rsaInfo.getOrigin());
+
+        // EC P-256/P-384/P-521.
+        for (String curve : new String[] {"secp256r1", "secp384r1", "secp521r1"}) {
+            int bits = "secp256r1".equals(curve) ? 256
+                    : "secp384r1".equals(curve) ? 384 : 521;
+            String alias = "owner_ec_" + bits;
+            KeyPairGenerator ecGen = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
+            ecGen.initialize(new KeyGenParameterSpec.Builder(alias,
+                    KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY)
+                    .setDigests(KeyProperties.DIGEST_SHA256)
+                    .setAlgorithmParameterSpec(new ECGenParameterSpec(curve))
+                    .build());
+            KeyPair ecPair = ecGen.generateKeyPair();
+            Certificate[] ecChain = ks.getCertificateChain(alias);
+            boolean ecCertOk = ecChain != null && ecChain.length == 1;
+            if (ecCertOk) {
+                try {
+                    ecChain[0].verify(ecChain[0].getPublicKey());
+                    ecCertOk = Arrays.equals(ecPair.getPublic().getEncoded(),
+                            ecChain[0].getPublicKey().getEncoded());
+                } catch (Throwable t) {
+                    ecCertOk = false;
+                }
+            }
+            KeyInfo ecInfo = (KeyInfo) KeyFactory.getInstance("EC", "AndroidKeyStore")
+                    .getKeySpec(ecPair.getPrivate(), KeyInfo.class);
+            check("owner.ec." + curve,
+                    ecCertOk && ecInfo.getKeySize() == bits
+                            && ecPair.getPrivate().getEncoded() == null
+                            && ecInfo.getOrigin() == KeyProperties.ORIGIN_GENERATED,
+                    "curve=" + curve + " chain="
+                            + (ecChain == null ? "null" : ecChain.length)
+                            + " size=" + ecInfo.getKeySize());
+        }
+
+        // Imported secret key.
+        SecretKeySpec rawAes = new SecretKeySpec(new byte[32], "AES");
+        ks.setEntry("owner_imp_aes", new KeyStore.SecretKeyEntry(rawAes),
+                new KeyProtection.Builder(KeyProperties.PURPOSE_ENCRYPT
+                        | KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_CBC)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_PKCS7)
+                        .setRandomizedEncryptionRequired(false)
+                        .build());
+        SecretKey importedAes = (SecretKey) ks.getKey("owner_imp_aes", null);
+        KeyInfo importedAesInfo = (KeyInfo) SecretKeyFactory
+                .getInstance("AES", "AndroidKeyStore")
+                .getKeySpec(importedAes, KeyInfo.class);
+        check("owner.import.secret",
+                importedAes != null && importedAes.getEncoded() == null
+                        && importedAes.getFormat() == null
+                        && importedAesInfo.getOrigin() == KeyProperties.ORIGIN_IMPORTED
+                        && importedAesInfo.getKeySize() == 256
+                        && "owner_imp_aes".equals(importedAesInfo.getKeystoreAlias())
+                        && Arrays.asList(importedAesInfo.getEncryptionPaddings())
+                                .contains(KeyProperties.ENCRYPTION_PADDING_PKCS7),
+                "origin=" + importedAesInfo.getOrigin()
+                        + " size=" + importedAesInfo.getKeySize());
+
+        // Imported private key with a certificate chain.
+        KeyPairGenerator platformKpg = KeyPairGenerator.getInstance("RSA");
+        platformKpg.initialize(2048);
+        KeyPair platformPair = platformKpg.generateKeyPair();
+        X509Certificate platformCert = selfSignedCert("owner_platform", platformPair);
+        ks.setEntry("owner_imp_rsa", new KeyStore.PrivateKeyEntry(
+                platformPair.getPrivate(), new Certificate[] {platformCert}),
+                new KeyProtection.Builder(KeyProperties.PURPOSE_SIGN
+                        | KeyProperties.PURPOSE_VERIFY)
+                        .setDigests(KeyProperties.DIGEST_SHA256)
+                        .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1)
+                        .build());
+        PrivateKey importedPrivate = (PrivateKey) ks.getKey("owner_imp_rsa", null);
+        Certificate[] importedChain = ks.getCertificateChain("owner_imp_rsa");
+        KeyInfo importedPrivateInfo = (KeyInfo) KeyFactory
+                .getInstance("RSA", "AndroidKeyStore")
+                .getKeySpec(importedPrivate, KeyInfo.class);
+        check("owner.import.private",
+                importedPrivate != null && importedPrivate.getEncoded() == null
+                        && importedPrivate.getFormat() == null
+                        && importedChain != null && importedChain.length == 1
+                        && Arrays.equals(importedChain[0].getEncoded(),
+                                platformCert.getEncoded())
+                        && importedPrivateInfo.getOrigin()
+                                == KeyProperties.ORIGIN_IMPORTED
+                        && importedPrivateInfo.getKeySize() == 2048
+                        && "owner_imp_rsa".equals(
+                                importedPrivateInfo.getKeystoreAlias()),
+                "origin=" + importedPrivateInfo.getOrigin()
+                        + " size=" + importedPrivateInfo.getKeySize()
+                        + " chain=" + (importedChain == null ? "null" : importedChain.length));
+
+        // Imported trusted certificate.
+        ks.setEntry("owner_imp_cert",
+                new KeyStore.TrustedCertificateEntry(platformCert), null);
+        Certificate fetchedCert = ks.getCertificate("owner_imp_cert");
+        KeyStore.Entry certEntry = ks.getEntry("owner_imp_cert", null);
+        check("owner.import.certificate",
+                fetchedCert != null
+                        && Arrays.equals(fetchedCert.getEncoded(), platformCert.getEncoded())
+                        && ks.isCertificateEntry("owner_imp_cert")
+                        && !ks.isKeyEntry("owner_imp_cert")
+                        && certEntry instanceof KeyStore.TrustedCertificateEntry,
+                "cert=" + (fetchedCert != null)
+                        + " isCert=" + ks.isCertificateEntry("owner_imp_cert")
+                        + " isKey=" + ks.isKeyEntry("owner_imp_cert"));
+
+        // Duplicate alias overwrite invalidates the old key handle.
+        KeyGenerator dupGen = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        dupGen.init(new KeyGenParameterSpec.Builder("owner_dup",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build());
+        SecretKey dupOld = dupGen.generateKey();
+        int sizeBefore = ks.size();
+        KeyGenerator dupGen2 = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        dupGen2.init(new KeyGenParameterSpec.Builder("owner_dup",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(128)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build());
+        SecretKey dupNew = dupGen2.generateKey();
+        boolean oldStale = false;
+        try {
+            SecretKeyFactory.getInstance("AES", "AndroidKeyStore")
+                    .getKeySpec(dupOld, KeyInfo.class);
+        } catch (java.security.spec.InvalidKeySpecException e) {
+            oldStale = true;
+        }
+        KeyInfo dupNewInfo = (KeyInfo) SecretKeyFactory.getInstance("AES", "AndroidKeyStore")
+                .getKeySpec(dupNew, KeyInfo.class);
+        check("owner.duplicate_alias_overwrite",
+                dupNew != null && dupNewInfo.getKeySize() == 128
+                        && oldStale && ks.containsAlias("owner_dup")
+                        && ks.size() == sizeBefore,
+                "oldStale=" + oldStale + " newSize=" + dupNewInfo.getKeySize()
+                        + " size=" + ks.size() + " expected=" + sizeBefore);
+
+        // Delete and re-create retires the old handle.
+        ks.deleteEntry("owner_dup");
+        boolean gone = !ks.containsAlias("owner_dup");
+        boolean deletedStale = false;
+        try {
+            SecretKeyFactory.getInstance("AES", "AndroidKeyStore")
+                    .getKeySpec(dupNew, KeyInfo.class);
+        } catch (java.security.spec.InvalidKeySpecException e) {
+            deletedStale = true;
+        }
+        KeyGenerator reGen = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        reGen.init(new KeyGenParameterSpec.Builder("owner_dup",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build());
+        SecretKey reCreated = reGen.generateKey();
+        boolean oldStillStale = false;
+        try {
+            SecretKeyFactory.getInstance("AES", "AndroidKeyStore")
+                    .getKeySpec(dupNew, KeyInfo.class);
+        } catch (java.security.spec.InvalidKeySpecException e) {
+            oldStillStale = true;
+        }
+        KeyInfo reInfo = (KeyInfo) SecretKeyFactory.getInstance("AES", "AndroidKeyStore")
+                .getKeySpec(reCreated, KeyInfo.class);
+        check("owner.delete_recreate_stale_handle",
+                gone && deletedStale && oldStillStale && reInfo.getKeySize() == 256
+                        && ks.containsAlias("owner_dup"),
+                "gone=" + gone + " deletedStale=" + deletedStale
+                        + " oldStillStale=" + oldStillStale
+                        + " newSize=" + reInfo.getKeySize());
+
+        // Listing and size agree with the live aliases.
+        java.util.List<String> aliases = new ArrayList<>();
+        Enumeration<String> en = ks.aliases();
+        while (en.hasMoreElements()) aliases.add(en.nextElement());
+        check("owner.list_aliases",
+                aliases.contains("owner_aes") && aliases.contains("owner_rsa")
+                        && aliases.contains("owner_imp_cert")
+                        && aliases.size() == ks.size(),
+                "aliases=" + aliases + " size=" + ks.size());
+
+        // Un-migrated crypto on an owner-backed key must fail explicitly.
+        boolean cryptoRefused = false;
+        String cryptoDetail = "";
+        try {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.ENCRYPT_MODE, aes);
+            cryptoDetail = "unexpectedly initialized";
+        } catch (Throwable t) {
+            cryptoDetail = describe(t);
+            cryptoRefused = t instanceof InvalidKeyException
+                    && t.getMessage() != null
+                    && (t.getMessage().contains("owner-backed")
+                            || t.getMessage().contains("K2C"));
+        }
+        check("owner.crypto.explicit_refusal", cryptoRefused, cryptoDetail);
+
+        // The guest app-data directory still contains no keystore files.
+        check("owner.no_guest_backing_after_lifecycle",
+                !storeDir.exists() && !new File(storeDir, "entries.properties").exists()
+                        && countKeyFiles(storeDir) == 0,
+                storeDir.getPath() + " exists=" + storeDir.exists()
+                        + " keyFiles=" + countKeyFiles(storeDir));
+    }
+
+    private static int countKeyFiles(File dir) {
+        if (!dir.isDirectory()) return 0;
+        int count = 0;
+        File[] children = dir.listFiles();
+        if (children == null) return 0;
+        for (File child : children) {
+            if (child.getName().endsWith(".key")
+                    || child.getName().equals("entries.properties")) {
+                count++;
+            }
+        }
+        return count;
     }
 
     // -------------------------------------------------------------- fidelity

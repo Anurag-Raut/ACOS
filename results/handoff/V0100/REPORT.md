@@ -4420,3 +4420,48 @@ The new `keystore_owner.rs` target covers opt-in startup and lazy vault creation
 ### Metrics impact
 
 - No release metric table or baseline changed and no performance claim is made. `security.keystore` remains opt-in (`off` default); omitted/off sessions do no owner registration or vault filesystem work. When attached at `real`, the owner performs zero filesystem work until the first `CREATE`/vault operation. The disposable worktree `.cache/target` was deleted after evidence collection.
+
+## K2B · Route key lifecycle through the owner (`v0100/finish-k2b`)
+
+| Item | Result |
+|---|---|
+| Slice | K2B PASS |
+| Branch | `v0100/finish-k2b` |
+| Base | `69b3900c062e15b88ec9e9681a99eb98fe778eb6` |
+| Head | This commit (report committed with scoped work) |
+| Changed files | `crates/acos-services/src/modules/keystore.rs`, `crates/acos-services/tests/keystore_owner.rs`, `crates/acos-art/guest/java/dev/acos/art/SoftwareKeyStore.java`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/MainActivity.java`, `scenarios/keystore-owner.yaml`, `scenarios/negative/keystore-owner-wrong.yaml`, `docs/MODULES.md`, `results/handoff/V0100/REPORT.md` |
+| Owner tests | `cargo test -p acos-services --test keystore_owner`: `15 passed; 0 failed; 0 ignored` |
+| Existing module tests | `cargo test -p acos-services --test keystore_module`: `5 passed; 0 failed; 0 ignored` |
+| Scenario pair | `scenario:keystore-owner` PASS (`fail=0`, 23 checks); `scenario:negative/keystore-owner-wrong` FAIL(pinned) with exact `ASSERTION_FAILED` (`log assertion did not hold`) |
+| Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`: exit 0 (warnings only) |
+| Fixture build | `ACOS_APP_ONLY=keystore-probe tools/build/build-apps.sh`: exit 0, `keystore-probe.apk` 45,459 bytes |
+| MCP docs checks | `acos-mcp --test docs --test guide --test documentation_args`: `1 + 14 + 4 = 19 passed; 0 failed` |
+| Module docs | `acos-services --test modules_doc`: `2 passed; 0 failed`; `docs/MODULES.md` regenerated |
+| Layout and diff | `tools/verify/check-layout.sh`: `check-layout: ok`; `git diff --check`: exit 0 |
+| Raw evidence | `/home/user/acos-evidence/v0100/K2B/` (test/build/scenario logs, workability JSON, positive logcat; outside Git) |
+| Report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Design and key decisions
+
+- **Owner extension:** `crates/acos-services/src/modules/keystore.rs` keeps the K2A wire ops `CREATE (1)`, `PROBE (2)`, `ROTATE (3)` and `DELETE (4)` and adds `GENERATE_SYMMETRIC (5)`, `GENERATE_ASYMMETRIC (6)`, `IMPORT_ENTRY (7)`, `LOOKUP_ALIAS (8)`, `GET_INFO (9)`, `DELETE_ALIAS (10)`, `LIST_ALIASES (11)` and `CONTAINS_ALIAS (12)`. Every op authenticates the caller from transport `(calling_uid, calling_pid)` and `PmsState::packages_for_uid`; an untrusted or foreign claimed package fails with `EX_SECURITY`.
+- **Typed lifecycle:** symmetric generation supports `AES` and `HmacSHA1/256/384/512` using `/dev/urandom`; asymmetric generation supports `RSA` and `EC` P-256/P-384/P-521 with host `openssl` over stdin/stdout pipes for key generation and self-signed X.509 certificates. Certificate metadata honors the K1 `KeyGenParameterSpec` fields. Import supports secret keys, private keys with chains, and trusted certificates. Lookup/info/list/contains return public metadata and opaque `(handle_id, generation)` references only; secrets and private keys never enter Binder replies, guest memory, reports or logs.
+- **Overwrite and stale handles:** a duplicate alias reuses the same `handle_id`, increments `generation`, and atomically replaces the same `{:016x}.key` vault record; the old generation is stale. Delete unlinks the record and retires the handle, so re-create mints a new ID. Vault records use `ACOSK002` (full typed metadata and material) while the parser retains `ACOSK001`. Lazy vault load and process-death cleanup re-home retired persisted IDs to fresh handles while preserving live handles, IDs, generations and `scope: task` aliases/keys.
+- **Guest routing:** `SoftwareKeyStore.java` uses the K2A `acos.keystore` Binder owner for `Store`, `Gen`, `KeyPairGen`, `InfoFactory`, imports and alias queries when the service is bound. Owner resolution is lazy on first provider use because `android.os.ServiceManager` native registration happens in `LaunchMain.run` after `install`; no `/data/app-data/<package>/acos-keystore` directory or key file is created in owner mode. Owner-backed `Entry` objects retain only public metadata/certificates and opaque references. `entryOf` refreshes via `GET_INFO` and returns stale keys as invalidated. Un-migrated crypto on owner-backed keys fails explicitly with `InvalidKeyException` naming K2C. `GuardCipher`, `GuardSignature` and `GuardMac` still compile and legacy `resetForTest` behavior remains for K1/K2 probes.
+- **Probe and scenarios:** `KeystoreProbe.ownerMode()` checks provider installation, no guest backing before and after lifecycle, AES/HMAC/RSA/EC generation, `SECURITY_LEVEL_SOFTWARE`, metadata, creation date, secret/private/certificate import, duplicate alias invalidation, delete/re-create stale handles, alias list/size and explicit crypto refusal. `MainActivity` reads the `keystore_mode` intent extra. `scenarios/keystore-owner.yaml` is the positive proof; `scenarios/negative/keystore-owner-wrong.yaml` asserts the wrong `SECURITY_LEVEL_TRUSTED_ENVIRONMENT` level and fails with `ASSERTION_FAILED`.
+
+### Before and after evidence
+
+- **First failure preserved:** the first scenario run failed both cases with `APP_CRASHED` (`NoClassDefFoundError: android.os.ServiceManager`) because `install` loaded `ServiceManager` before `LaunchMain.registerNatives`; the launch also fell back to legacy mode and created the app-data directory. Evidence is preserved at `/home/user/acos-evidence/v0100/K2B/scenarios.log` and `workability-first-failure.json`.
+- **After fix:** lazy owner resolution removed the early `ServiceManager` load. The final scenario report shows `scenario:keystore-owner` PASS with `KEYPROBE mode=owner pass=23 fail=0`, marker `ACOSLAUNCH MARK keystore provider=software owner=session`, metadata `level=SECURITY_LEVEL_SOFTWARE inside=false`, and no guest backing files. The negative twin FAIL(pinned) with `error_code: ASSERTION_FAILED`, `message: log assertion did not hold`, `rc=1`; workability summary `total=2 passed=1 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0`.
+- **Tests:** owner Rust tests cover typed generation, metadata accuracy, non-exportability, public certificate verification, RSA validity dates, secret/private/certificate import, duplicate overwrite, delete/re-create stale handles, cross-package and untrusted-package denial, vault reload and process-death re-home, and invalid metadata refusal. Existing `keystore_module` tests still pass.
+
+### Unresolved failures and limitations
+
+- No failed named K2B test, build, scenario, doc check, layout check or diff check remains.
+- Cryptographic operations (`Cipher`, `Signature`, `Mac`) on owner-backed handles are not migrated in this slice; they fail explicitly until K2C. Existing legacy scenarios `keystore-software`, `keystore-software-limits` and `keystore-atomic-write` that exercise crypto or guest app-data storage are expected to fail until K2C and were not rerun here.
+- The owner-backed `Entry` keeps only public material; K2C must move operation execution and guard checks into the owner without reintroducing guest key material.
+- No full tier-2 scenario sweep or release metric run was performed in this slice; acceptance is the named K2B pair, owner/module tests, release build, fixture build, docs and layout checks.
+
+### Metrics impact
+
+- No release metric table or baseline changed and no performance claim is made. `security.keystore` remains opt-in; owner mode adds one lazy `ServiceManager` lookup on first provider use and one Binder transaction per lifecycle operation. No secret material is written to guest storage in owner mode. Raw evidence remains under `/home/user/acos-evidence/v0100/K2B/`; the worktree's disposable `.cache/target` is removed after evidence collection, and no shared cache, sysroot, broker or other builder target is touched.
