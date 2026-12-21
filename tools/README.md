@@ -116,7 +116,9 @@ python3 tools/tests/test-workability.py
 | `tools/bench/isolated/entrypoint.sh` | Delegates a container-local cgroup subtree to the host user and drops privileges before starting the metrics wrapper. |
 | `tools/bench/isolated/systemd-run` | Minimal `systemd-run --user --scope` shim for the container; creates cgroup v2 scopes and applies memory, PID and OOM properties. |
 | `tools/bench/isolated/Dockerfile` | Defines the Arch Linux base image (`acos-iso-base`) used by `tools/bench/isolated/run.sh`. |
-| `tools/bench/run-metrics.py` | Unified metrics runner (`--tier pr\|release\|ab`) emitting `acos-metrics-report/1` JSON, with `--compare`, `--accept-baseline`, `--emit-release` and host-gate waiting. |
+| `tools/bench/run-metrics.py` | Unified metrics runner (`--tier pr\|release\|ab\|modules`) emitting `acos-metrics-report/1` (release tiers) or `acos-module-metrics-report/1` (`modules` tier), with `--compare`, `--accept-baseline`, `--emit-release` and host-gate waiting. |
+| `tools/bench/test_run_metrics.py` | Unit tests for the unified runner, module manifest and sample validation and the live module sampler. Use it as the measurement gate for MA and MG8. |
+| `tools/bench/test_metrics_truth.py` | Unit tests for metrics truth, warm sampling and baseline rendering. |
 | `tools/bench/metrics_compare.py` | Compares two report JSONs with statistical and practical thresholds into four states (`PASS`, `WARN`, `REGRESSION`, `INCONCLUSIVE`), exit codes 0/0/1/2. |
 | `tools/bench/agent_efficiency.py` | Live MCP budget suite for help size, counter replies, covered-node ratio, tree caps and MCP-vs-CLI inspection overhead. |
 | `tools/bench/render_metrics_md.py` | Renders an accepted report into `results/metrics/vX.Y.Z.md` and updates the trend table and snapshot links in `results/metrics/README.md`. |
@@ -139,7 +141,72 @@ Accepted baselines are report JSON files under `tools/bench/baselines/` (see
 ```bash
 python3 tools/tests/test-metrics-compare.py
 python3 tools/tests/test-agent-efficiency.py
+python3 tools/bench/test_metrics_truth.py
+python3 tools/bench/test_run_metrics.py
 ```
+
+### Module workload tier (MI)
+
+`tools/bench/run-metrics.py --tier modules` measures opt-in modules without
+changing release reports. It requires `ACOS_METRICS_ISOLATION=container` and
+rejects Host mode. Arguments:
+
+- `--arm {matrix,media,keystore}` selects one MI mode.
+- `--batch ID` is a nonempty batch ID. `matrix` requires `1..6`.
+- `--concurrency {1,5}` sets the Session count.
+- `--reps N` sets fresh repetitions per arm (`1..5`).
+
+The runner reads only `.cache/module-inputs/manifest.json` (schema
+`acos-module-inputs/1`). The manifest pins the workload and input files with
+relative paths and SHA-256 digests. It must not contain `command`, `cmd`,
+`argv`, `shell` or `shell_command` hooks. The runner validates every path,
+digest, file and arm inventory before use.
+
+The workload is a hash-validated executable from the manifest. The runner
+feeds it only fixed MI arguments, never a shell command:
+
+```text
+<workload> --mode <matrix|media|keystore> --arm <control>
+  --concurrency <1|5> --rep <N> --batch <ID> --manifest <path>
+  --progress <path> --out <path>
+```
+
+The workload writes Session cgroups to `--progress` as JSON:
+`{"sessions": [{"session": 0, "cgroup": "path"}]}`. Cgroup paths resolve under
+`ACOS_CGROUP_ROOT` or `/sys/fs/cgroup`. The sampler validates each PID against
+the Session cgroup membership in `/proc/<pid>/cgroup` and identifies it by
+`(pid, start_time)`.
+
+The workload writes one result JSON to `--out` (schema
+`acos-module-workload-result/1`) with:
+
+- `verdict` and `label`; successful measurements require `PASS`.
+- `workload_sha256`.
+- `timings` with `inject_monotonic_ns`, `app_monotonic_ns` and separate `cold`
+  and `warm` phase bounds.
+- `events` with paired `dispatch` and `callback` IDs and monotonic times.
+- `modules` status for the target module (`matrix`: `gms`, `media`:
+  `media.session`, `keystore`: `security.keystore`), with label and profile.
+- `retries`, `off_work`, `egress_attempts` and `failures`.
+
+The sampler emits `acos-module-sample/1` records. For every Session process it
+captures `smaps_rollup` PSS, anonymous, shared and private memory, CPU ticks and
+wakeups. It tags cold and warm phase metrics separately. It records lifecycle
+peaks (`memory.peak`, `pids.peak` and per-metric peaks) and keeps Host costs
+separate from Session metrics.
+
+Validation rejects missing PIDs, recycled PIDs, duplicate PIDs, wrong cgroup
+membership, negative or non-monotonic timing, unpaired dispatch/callback IDs,
+nonzero retries or egress, failed verdicts, absent modules, wrong labels, arm
+or mode mismatches, missing manifests, non-executable workloads and all-empty
+sample sets. A report is complete only when every required arm/repetition
+sample is valid, isolation is container and the counters are zero. Module
+reports never publish release baselines or metrics.
+
+Run `python3 tools/bench/test_run_metrics.py` before MA and MG8 measurement
+dispatches. Both slices gate on successful sampler tests. They also require
+`python3 tools/bench/test_metrics_truth.py` and
+`python3 tools/tests/test-metrics-compare.py` to pass.
 
 ## Fixture tooling
 

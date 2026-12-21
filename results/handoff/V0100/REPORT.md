@@ -3189,3 +3189,54 @@ The archived `LaunchMain.java` hunk replaces each bind-list `ProviderInfo.applic
 
 - Default Sessions are unchanged: the slice adds only a shell fetcher and README text. No Rust/Java runtime path is touched, and the fetcher runs only when explicitly invoked.
 - Live fetch wrote the pinned pair plus LICENSE and NOTICE into the private worktree cache; no shared cache or other builder cache was modified.
+
+## MI2 · Implement module workload sampling
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mi2` |
+| Base | `eb69065448cca3a87d782945870fb029aebc84f0` |
+| Scope | Live MI module workload sampler, manifest workload validation, sample validation, README workload contract and MA/MG8 test gate |
+| Changed files | `tools/bench/run-metrics.py`, `tools/bench/test_run_metrics.py`, `tools/README.md`, `results/handoff/V0100/REPORT.md` |
+| Acceptance | `test_run_metrics.py` 51 passed; `test_metrics_truth.py` 4 passed; `test-metrics-compare.py` 65 passed; `check-layout: ok`; `git diff --check` clean |
+| Live collection | Manifest workload is invoked with fixed MI modes and standard output/result schema; no private workload manifest exists yet, so MA and MG8 still own real measurements |
+| Raw evidence | `~/acos-evidence/v0100/MI2/` (logs and diff outside Git) |
+| Local report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Implementation
+
+- Added `ModuleSampler` to `tools/bench/run-metrics.py`. It resolves Session cgroups from workload progress JSON under `ACOS_CGROUP_ROOT` or `/sys/fs/cgroup` and validates every listed PID against `/proc/<pid>/cgroup` membership and PID start time.
+- Captures `smaps_rollup` PSS, anonymous, shared and private memory (plus PSS anon/file/shmem and RSS), CPU ticks from `/proc/<pid>/stat` and wakeups from `/proc/<pid>/status`. It aggregates per-PID, per-Session, cold/warm phase and lifecycle peaks (`memory.peak`, `pids.peak`, peak memory, CPU and wakeups). Host process-tree costs stay separate from Session metrics.
+- Emits `acos-module-sample/1` samples from workload result JSON `acos-module-workload-result/1`. Cold and warm phases use separate monotonic bounds, and event records carry dispatch/callback IDs.
+- Runs only the hash-validated executable workload resolved from the private `acos-module-inputs/1` manifest. The fixed argv uses only MI modes (`matrix`, `media`, `keystore`), the matching arm inventory, concurrency, rep, batch, manifest, progress and result paths. It uses `Popen(..., shell=False)` and never accepts a shell command.
+- Rejects command hooks in the manifest, workload or input specs. Rejects missing manifests, non-executable workloads, missing PIDs, empty Session cgroups, recycled PIDs, duplicate PIDs, wrong cgroup membership, negative or non-monotonic timing, unpaired dispatch/callback IDs, nonzero retries/off-work/egress, failed verdicts, absent modules, wrong labels, mode or arm mismatches, bad sample schema and all-empty sample sets.
+- Kept release report schemas, comparison behavior and publication refusal unchanged. `tools/README.md` documents the manifest, progress protocol, workload result schema, sample metrics, validation rules and the MA/MG8 gate on passing sampler tests.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` | Exit 1 only because the ignored per-worktree arm64 guard was not built under that flag; links created |
+| `source tools/dev/agent-env.sh` | Built the worktree arm64 guard in `2.47s`; pure Python checks did not use it |
+| `release_guard python3 tools/bench/test_run_metrics.py` | Exit 0; `51` tests passed, `0` failed (`0.105s`) |
+| `release_guard python3 tools/bench/test_metrics_truth.py` | Exit 0; `4` tests passed, `0` failed (`0.005s`) |
+| `python3 tools/tests/test-metrics-compare.py` | Exit 0; `65` passed, `0` failed (release comparison unchanged) |
+| `tools/verify/check-layout.sh` | Exit 0; `check-layout: ok` |
+| `git diff --check` | Exit 0; no output |
+
+### Before and after evidence
+
+- Before at base `eb69065448cca3a87d782945870fb029aebc84f0`: `test_run_metrics.py` had `33` tests; `collect_module_samples` returned the explicit incomplete error `module workload sampling is not implemented`; there was no live Session cgroup sampler, PID start-time check, smaps capture, phase tagging, workload argv protocol or README workload contract.
+- After: `test_run_metrics.py` has `51` passing tests (`18` new). New tests cover manifest command hooks, missing-manifest runtime rejection, non-executable workloads, MI-only argv, missing PID, empty cgroups, recycled PID, duplicate PIDs (same and cross-Session), wrong cgroup membership, escaping cgroup paths, progress registration, smaps/CPU/wakeup capture, Host cost separation, cold/warm phase tagging, lifecycle peaks, negative timing, unpaired dispatch/callback IDs, retries, all-empty sample sets, absent modules, wrong labels, mode mismatch, mismatched arms and empty phase metrics.
+- After: `test_metrics_truth.py` still passes `4/4`; `test-metrics-compare.py` still passes `65/65`; layout and whitespace checks pass.
+
+### Unresolved failures and limitations
+
+- No hosted workload executable or private `.cache/module-inputs/manifest.json` exists in this worktree. MA and MG8 must stage those private inputs and pass `test_run_metrics.py` before measurement; no live module pass is claimed here.
+- The sampler requires a readable cgroup v2 subtree and `/proc` data for every Session PID. PIDs that disappear between cgroup read and snapshot, or change `start_time`, fail the sample instead of being guessed.
+- Workload progress JSON must list each Session cgroup. Malformed or absent progress leaves the sample incomplete through PID validation.
+- Timeout handling kills the workload process group and records a timeout error; retries remain unsupported and must report zero.
+
+### Metric impact
+
+- No release metric values, baselines, comparison thresholds or release publication behavior changed. Module sampling uses separate `acos-module-sample/1` and `acos-module-metrics-report/1` records. The guarded Python tests took about `0.1s`; no performance claim is made. The disposable `.cache/target` directory was removed after evidence collection.
