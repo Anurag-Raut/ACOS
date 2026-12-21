@@ -54,6 +54,9 @@
 //! * `OP_DELETE_ALIAS (10)`: package, alias -> deleted flag.
 //! * `OP_LIST_ALIASES (11)`: package -> alias string list.
 //! * `OP_CONTAINS_ALIAS (12)`: package, alias -> present flag.
+//! * `OP_BEGIN (13)`: package, handle_id, generation, kind, transform, iv,
+//!   tag_len, optional OAEP digest, optional OAEP MGF1 digest, OAEP label.
+//! * `OP_PING (18)`: package -> package-authenticated activation acknowledgement.
 //!
 //! Foreign or unknown handles and untrusted packages fail with `EX_SECURITY`;
 //! retired handles and stale generations fail with `EX_ILLEGAL_STATE`;
@@ -68,10 +71,9 @@
 //! (`UNSUPPORTED_ATTESTATION`), or biometric/user-authentication-bound keys.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -157,6 +159,9 @@ pub mod op {
     pub const FINISH: u32 = 16;
     /// Cancel an operation and discard its state.
     pub const ABORT: u32 = 17;
+    /// Authenticated no-op used by the guest provider to activate without
+    /// enumerating aliases (works even when the alias cap is reached).
+    pub const PING: u32 = 18;
 }
 
 /// Result status codes carried in operation replies (`BEGIN`/`UPDATE`/`FINISH`).
@@ -311,9 +316,9 @@ pub fn inject_vault_dir(specs: &mut [ModuleSpec], vault: &Path) -> Result<()> {
 }
 
 /// Reconcile this module's wire-level first-use trigger: the exact owner
-/// interface token, `OP_LIST_ALIASES (11)`, and one non-empty claimed package
-/// with no trailing bytes. Malformed or unrelated requests return `None` and
-/// are forwarded to the lightweight node unchanged.
+/// interface token, `OP_PING (18)`, and one non-empty claimed package with no
+/// trailing bytes. Malformed or unrelated requests return `None` and are
+/// forwarded to the lightweight node unchanged.
 #[must_use]
 pub fn parse_first_use_claim(data: &acos_parcel::Parcel) -> Option<String> {
     let mut token_check = data.clone();
@@ -337,7 +342,7 @@ pub fn parse_first_use_claim(data: &acos_parcel::Parcel) -> Option<String> {
 /// True when `code` is the owner transaction that triggers lazy first use.
 #[must_use]
 pub fn is_first_use_op(code: u32) -> bool {
-    code == op::LIST_ALIASES
+    code == op::PING
 }
 
 /// Lightweight `acos.keystore` node installed while the omitted module waits
@@ -393,6 +398,35 @@ fn invalid_request_error() -> ServiceError {
 
 fn storage_unavailable_error() -> ServiceError {
     ServiceError::android(EX_ILLEGAL_STATE, "keystore vault is unavailable")
+}
+
+fn alias_limit_error() -> ServiceError {
+    ServiceError::android(EX_ILLEGAL_STATE, "keystore alias limit reached")
+}
+
+#[cfg(debug_assertions)]
+std::thread_local! {
+    static TEST_FAIL_SYNC_DIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_FAIL_WRITE_BEFORE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_FAIL_SYNC_AFTER_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn test_inject_sync_dir_failure() {
+    TEST_FAIL_SYNC_DIR.with(|flag| flag.set(true));
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn test_inject_write_before_rename_failure() {
+    TEST_FAIL_WRITE_BEFORE_RENAME.with(|flag| flag.set(true));
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn test_inject_sync_after_unlink_failure() {
+    TEST_FAIL_SYNC_AFTER_UNLINK.with(|flag| flag.set(true));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -475,9 +509,18 @@ struct OperationState {
     transform: String,
     iv: Vec<u8>,
     tag_len: usize,
+    oaep_digest: Option<String>,
+    oaep_mgf_digest: Option<String>,
     data: Vec<u8>,
     aad: Vec<u8>,
     started: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct OaepParameterSet {
+    digest: Option<String>,
+    mgf_digest: Option<String>,
+    label: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -533,6 +576,7 @@ enum OwnerReply {
     DeletedAlias(bool),
     Aliases(Vec<String>),
     Contains(bool),
+    Pong,
     Operation {
         op_id: i64,
         status: i32,
@@ -680,9 +724,13 @@ impl KeystoreOwnerService {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.packages_for_uid(uid_i32)
         };
-        if claimed.is_empty()
+        // A shared UID with more than one package cannot select an owner by
+        // claiming a package string: reject the ambiguity instead of letting
+        // package A act as package B.
+        if packages.len() != 1
+            || claimed.is_empty()
             || claimed.len() > MAX_PACKAGE_LEN
-            || !packages.iter().any(|package| package == claimed)
+            || packages[0] != claimed
         {
             return Err(security_error());
         }
@@ -827,6 +875,9 @@ impl KeystoreOwnerService {
         let current = self
             .authorize(handle_id, generation, owner_uid, &owner_pkg)?
             .clone();
+        if current.meta.entry_type != ENTRY_GENERIC || current.meta.alias.is_some() {
+            return Err(invalid_request_error());
+        }
         let dir = dir.ok_or_else(storage_unavailable_error)?;
         let next_generation = current
             .generation
@@ -844,7 +895,10 @@ impl KeystoreOwnerService {
             },
             ..current
         };
-        write_handle_file(&dir, &updated).map_err(|_| storage_unavailable_error())?;
+        if write_handle_file(&dir, &updated).is_err() {
+            let _ = self.reload_from_dir(&dir);
+            return Err(storage_unavailable_error());
+        }
         self.state.handles.insert(handle_id, updated);
         self.clear_handle_operations(handle_id);
         Ok(OwnerReply::Rotated {
@@ -873,7 +927,11 @@ impl KeystoreOwnerService {
             .clone();
         let dir = dir.ok_or_else(storage_unavailable_error)?;
         unlink_handle_file(&dir, handle_id).map_err(|_| storage_unavailable_error())?;
-        let _ = rustix::fs::fsync(&dir);
+        if dir_sync_after_unlink_fails(&dir) {
+            let _ = self.reload_from_dir(&dir);
+            self.retire(handle_id, record.owner_uid, record.owner_pkg);
+            return Err(storage_unavailable_error());
+        }
         self.state.handles.remove(&handle_id);
         self.clear_handle_operations(handle_id);
         self.retire(handle_id, record.owner_uid, record.owner_pkg);
@@ -1035,6 +1093,19 @@ impl KeystoreOwnerService {
                     .checked_add(1)
                     .ok_or_else(stale_handle_error)?;
             } else {
+                let aliases = self
+                    .state
+                    .handles
+                    .values()
+                    .filter(|entry| {
+                        entry.owner_uid == record.owner_uid
+                            && entry.owner_pkg == record.owner_pkg
+                            && entry.meta.alias.is_some()
+                    })
+                    .count();
+                if aliases >= MAX_ALIAS_LIST {
+                    return Err(alias_limit_error());
+                }
                 record.handle_id = self.mint_handle_id();
                 record.generation = 1;
             }
@@ -1042,7 +1113,10 @@ impl KeystoreOwnerService {
             record.handle_id = self.mint_handle_id();
             record.generation = 1;
         }
-        write_handle_file(dir, &record).map_err(|_| storage_unavailable_error())?;
+        if write_handle_file(dir, &record).is_err() {
+            let _ = self.reload_from_dir(dir);
+            return Err(storage_unavailable_error());
+        }
         self.state.handles.insert(record.handle_id, record.clone());
         self.clear_handle_operations(record.handle_id);
         Ok(record)
@@ -1096,10 +1170,48 @@ impl KeystoreOwnerService {
             }
             records.push(record);
         }
-        self.state.handles.clear();
+        // Deterministically recover ONE authoritative record per
+        // (owner_uid, owner_pkg, alias): keep the highest generation, clean
+        // any duplicates left by an interrupted replacement/re-home, and only
+        // then publish the table.
+        let mut canonical_aliases: HashMap<(u32, String, String), HandleRecord> = HashMap::new();
+        let mut unaliased: Vec<HandleRecord> = Vec::new();
+        let mut duplicate_ids: Vec<i64> = Vec::new();
         for record in records {
-            self.state.handles.insert(record.handle_id, record);
+            let Some(alias) = record.meta.alias.clone() else {
+                unaliased.push(record);
+                continue;
+            };
+            let key = (record.owner_uid, record.owner_pkg.clone(), alias);
+            match canonical_aliases.get(&key) {
+                Some(existing)
+                    if (existing.generation, existing.handle_id)
+                        >= (record.generation, record.handle_id) =>
+                {
+                    duplicate_ids.push(record.handle_id);
+                }
+                Some(_) => {
+                    let loser = canonical_aliases.insert(key, record);
+                    if let Some(loser) = loser {
+                        duplicate_ids.push(loser.handle_id);
+                    }
+                }
+                None => {
+                    canonical_aliases.insert(key, record);
+                }
+            }
         }
+        let mut next_handles: HashMap<i64, HandleRecord> = HashMap::new();
+        for record in unaliased
+            .into_iter()
+            .chain(canonical_aliases.into_values())
+        {
+            next_handles.insert(record.handle_id, record);
+        }
+        for duplicate in duplicate_ids {
+            unlink_handle_file(dir, duplicate).map_err(|_| storage_unavailable_error())?;
+        }
+        self.state.handles = next_handles;
         let caller_pid = acos_parcel::calling_pid();
         let retired_ids: Vec<i64> = self
             .state
@@ -1109,24 +1221,37 @@ impl KeystoreOwnerService {
             .copied()
             .collect();
         for old_id in retired_ids {
-            let Some(old) = self.state.handles.remove(&old_id) else {
+            let Some(old) = self.state.handles.get(&old_id).cloned() else {
                 continue;
             };
             let mut fresh = old;
             fresh.handle_id = self.mint_handle_id();
-            fresh.generation = 1;
+            fresh.generation = fresh
+                .generation
+                .checked_add(1)
+                .ok_or_else(stale_handle_error)?;
             if caller_pid > 0 {
                 fresh.owner_pid = caller_pid;
             }
             write_handle_file(dir, &fresh).map_err(|_| storage_unavailable_error())?;
             unlink_handle_file(dir, old_id).map_err(|_| storage_unavailable_error())?;
+            self.state.handles.remove(&old_id);
             self.state.handles.insert(fresh.handle_id, fresh);
         }
-        let _ = rustix::fs::fsync(dir);
-        // Any persisted key that was re-homed or reloaded keeps its current
-        // generation; operations can only reference live handles, so clear
-        // stale operation state after a vault reload.
-        self.state.operations.clear();
+        rustix::fs::fsync(dir).map_err(|_| storage_unavailable_error())?;
+        // Keep every active operation whose owner, handle and generation still
+        // survive the reload unchanged. Only changed/deleted records (or dead
+        // callers already dropped by process_died) lose their operations.
+        self.state.operations.retain(|_, op| {
+            self.state
+                .handles
+                .get(&op.handle_id)
+                .map_or(false, |record| {
+                    record.owner_uid == op.owner_uid
+                        && record.owner_pkg == op.owner_pkg
+                        && record.generation == op.generation
+                })
+        });
         Ok(())
     }
 
@@ -1295,6 +1420,11 @@ impl KeystoreOwnerService {
             _ => return Err(invalid_request_error()),
         }
         validate_meta(&meta)?;
+        if entry_type == ENTRY_PRIVATE
+            && !validate_private_import_material(&secret, &public, &chain[0])
+        {
+            return Err(invalid_request_error());
+        }
         let (owner_uid, owner_pkg, owner_pid) = self.resolve_caller(&claimed)?;
         let dir = self.lock_vault_for_write()?;
         let record = HandleRecord {
@@ -1357,7 +1487,11 @@ impl KeystoreOwnerService {
             return Ok(OwnerReply::DeletedAlias(false));
         };
         unlink_handle_file(&dir, record.handle_id).map_err(|_| storage_unavailable_error())?;
-        let _ = rustix::fs::fsync(&dir);
+        if dir_sync_after_unlink_fails(&dir) {
+            let _ = self.reload_from_dir(&dir);
+            self.retire(record.handle_id, record.owner_uid, record.owner_pkg);
+            return Err(storage_unavailable_error());
+        }
         self.state.handles.remove(&record.handle_id);
         self.clear_handle_operations(record.handle_id);
         self.retire(record.handle_id, record.owner_uid, record.owner_pkg);
@@ -1394,6 +1528,12 @@ impl KeystoreOwnerService {
         Ok(OwnerReply::Contains(exists))
     }
 
+    fn op_ping(&mut self, data: &mut Parcel) -> Result<OwnerReply> {
+        let claimed = Self::read_claimed_package(data)?;
+        self.resolve_caller(&claimed)?;
+        Ok(OwnerReply::Pong)
+    }
+
     fn op_begin(&mut self, data: &mut Parcel) -> Result<OwnerReply> {
         let claimed = Self::read_claimed_package(data)?;
         let handle_id = data.read_int64().map_err(|_| invalid_request_error())?;
@@ -1419,13 +1559,27 @@ impl KeystoreOwnerService {
             return Err(invalid_request_error());
         }
         let tag_len = tag_len_raw as usize;
+        let oaep_digest = data
+            .read_string16()
+            .map_err(|_| invalid_request_error())?
+            .filter(|value| !value.is_empty());
+        let oaep_mgf_digest = data
+            .read_string16()
+            .map_err(|_| invalid_request_error())?
+            .filter(|value| !value.is_empty());
+        let oaep_label = Self::read_byte_array_limit(data, 1024)?;
+        let oaep = OaepParameterSet {
+            digest: oaep_digest,
+            mgf_digest: oaep_mgf_digest,
+            label: oaep_label,
+        };
         let (owner_uid, owner_pkg, caller_pid) = self.resolve_caller(&claimed)?;
         self.ensure_loaded()?;
         let record = self
             .authorize(handle_id, generation, owner_uid, &owner_pkg)?
             .clone();
-        let (effective_iv, effective_tag_len) =
-            match validate_operation_begin(&record, kind, &transform, &iv, tag_len) {
+        let (effective_iv, effective_tag_len, effective_oaep) =
+            match validate_operation_begin(&record, kind, &transform, &iv, tag_len, &oaep) {
                 Ok(value) => value,
                 Err(refusal) => {
                     return Ok(OwnerReply::Operation {
@@ -1449,6 +1603,8 @@ impl KeystoreOwnerService {
                 transform,
                 iv: effective_iv.clone(),
                 tag_len: effective_tag_len,
+                oaep_digest: effective_oaep.0,
+                oaep_mgf_digest: effective_oaep.1,
                 data: Vec::new(),
                 aad: Vec::new(),
                 started: false,
@@ -1669,6 +1825,7 @@ impl ServiceObject for KeystoreOwnerService {
             op::UPDATE => self.op_update(data)?,
             op::FINISH => self.op_finish(data)?,
             op::ABORT => self.op_abort(data)?,
+            op::PING => self.op_ping(data)?,
             _ => return Ok(false),
         };
         write_no_exception(reply);
@@ -1710,6 +1867,9 @@ impl ServiceObject for KeystoreOwnerService {
             }
             OwnerReply::Contains(contains) => {
                 reply.write_int32(if contains { 1 } else { 0 });
+            }
+            OwnerReply::Pong => {
+                reply.write_int32(1);
             }
             OwnerReply::Operation {
                 op_id,
@@ -1875,13 +2035,26 @@ fn parse_sig_transform(transform: &str) -> Option<(String, String, Option<String
     Some((digest.to_string(), key_alg, padding))
 }
 
+fn normalize_oaep_digest(digest: &str) -> Option<&'static str> {
+    let upper = digest.to_ascii_uppercase();
+    match upper.as_str() {
+        "SHA-1" | "SHA1" => Some("SHA-1"),
+        "SHA-224" | "SHA224" => Some("SHA-224"),
+        "SHA-256" | "SHA256" => Some("SHA-256"),
+        "SHA-384" | "SHA384" => Some("SHA-384"),
+        "SHA-512" | "SHA512" => Some("SHA-512"),
+        _ => None,
+    }
+}
+
 fn validate_operation_begin(
     record: &HandleRecord,
     kind: OpKind,
     transform: &str,
     iv: &[u8],
     tag_len: usize,
-) -> KsResult<(Vec<u8>, usize)> {
+    oaep: &OaepParameterSet,
+) -> KsResult<(Vec<u8>, usize, (Option<String>, Option<String>))> {
     let meta = &record.meta;
     match kind {
         OpKind::Mac => {
@@ -1917,7 +2090,7 @@ fn validate_operation_begin(
                     "MAC parameters are not supported",
                 ));
             }
-            Ok((Vec::new(), 0))
+            Ok((Vec::new(), 0, (None, None)))
         }
         OpKind::Sign => {
             if record.kind != ENTRY_PRIVATE {
@@ -1975,7 +2148,7 @@ fn validate_operation_begin(
                     "signature parameters are not supported",
                 ));
             }
-            Ok((Vec::new(), 0))
+            Ok((Vec::new(), 0, (None, None)))
         }
         OpKind::CipherEncrypt | OpKind::CipherDecrypt => {
             let encrypting = kind == OpKind::CipherEncrypt;
@@ -2145,7 +2318,7 @@ fn validate_operation_begin(
                         ))
                     }
                 };
-                Ok((effective_iv, effective_tag))
+                Ok((effective_iv, effective_tag, (None, None)))
             } else if meta.alg == "RSA" {
                 if record.kind != ENTRY_PRIVATE {
                     return Err(KsRefusal::new(
@@ -2180,19 +2353,59 @@ fn validate_operation_begin(
                         "padding is not permitted for this key",
                     ));
                 }
+                let mut effective_oaep_digest: Option<String> = None;
+                let mut effective_oaep_mgf: Option<String> = None;
                 if padding == "OAEPPadding" {
-                    let digest = oaep_digest_from_padding(padding_raw).ok_or_else(|| {
-                        KsRefusal::new(
-                            op_status::INCOMPATIBLE_DIGEST,
-                            "unsupported OAEP digest",
-                        )
-                    })?;
+                    let has_explicit = oaep.digest.is_some()
+                        || oaep.mgf_digest.is_some()
+                        || !oaep.label.is_empty();
+                    if !oaep.label.is_empty() {
+                        return Err(KsRefusal::new(
+                            op_status::UNSUPPORTED,
+                            "OAEP label is not supported",
+                        ));
+                    }
+                    let digest = match oaep.digest.as_deref() {
+                        Some(raw) => normalize_oaep_digest(raw).ok_or_else(|| {
+                            KsRefusal::new(
+                                op_status::INCOMPATIBLE_DIGEST,
+                                "unsupported OAEP digest",
+                            )
+                        })?,
+                        None => oaep_digest_from_padding(padding_raw).ok_or_else(|| {
+                            KsRefusal::new(
+                                op_status::INCOMPATIBLE_DIGEST,
+                                "unsupported OAEP digest",
+                            )
+                        })?,
+                    };
                     if !contains_ignore_case(&meta.digests, digest) {
                         return Err(KsRefusal::new(
                             op_status::INCOMPATIBLE_DIGEST,
                             "OAEP digest is not permitted for this key",
                         ));
                     }
+                    let mgf_digest = match oaep.mgf_digest.as_deref() {
+                        Some(raw) => normalize_oaep_digest(raw).ok_or_else(|| {
+                            KsRefusal::new(
+                                op_status::INCOMPATIBLE_DIGEST,
+                                "unsupported OAEP MGF1 digest",
+                            )
+                        })?,
+                        None => digest,
+                    };
+                    if has_explicit {
+                        effective_oaep_digest = Some(digest.to_string());
+                        effective_oaep_mgf = Some(mgf_digest.to_string());
+                    }
+                } else if oaep.digest.is_some()
+                    || oaep.mgf_digest.is_some()
+                    || !oaep.label.is_empty()
+                {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_PADDING,
+                        "OAEP parameters require OAEP padding",
+                    ));
                 }
                 if encrypting
                     && meta.randomized_encryption_required
@@ -2209,8 +2422,21 @@ fn validate_operation_begin(
                         "cipher parameters are not supported",
                     ));
                 }
-                Ok((Vec::new(), 0))
+                Ok((
+                    Vec::new(),
+                    0,
+                    (effective_oaep_digest, effective_oaep_mgf),
+                ))
             } else {
+                if oaep.digest.is_some()
+                    || oaep.mgf_digest.is_some()
+                    || !oaep.label.is_empty()
+                {
+                    return Err(KsRefusal::new(
+                        op_status::INCOMPATIBLE_PADDING,
+                        "OAEP parameters require RSA OAEP",
+                    ));
+                }
                 Err(KsRefusal::new(
                     op_status::UNSUPPORTED,
                     "unsupported cipher algorithm",
@@ -2546,44 +2772,118 @@ fn openssl_pipe(args: &[&str], stdin: &[u8], max_out: usize) -> Option<Vec<u8>> 
     Some(output.stdout)
 }
 
-fn write_operation_key_temp(vault: Option<&Path>, material: &[u8]) -> KsResult<PathBuf> {
+struct OperationKeyTemp {
+    dir: OwnedFd,
+    file: OwnedFd,
+    name: String,
+    path: PathBuf,
+}
+
+impl OperationKeyTemp {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Overwrite the held descriptor with zeros, truncate it, then unlink the
+    /// original name relative to the held vault directory descriptor. Never
+    /// reopens the path by name.
+    fn wipe_and_unlink(self) -> bool {
+        let len = rustix::fs::fstat(&self.file)
+            .map(|stat| stat.st_size.max(0) as usize)
+            .unwrap_or(0);
+        let zeros = [0u8; 8192];
+        let mut offset = 0usize;
+        while offset < len {
+            let chunk = (len - offset).min(zeros.len());
+            match rustix::io::pwrite(&self.file, &zeros[..chunk], offset as u64) {
+                Ok(0) => break,
+                Ok(written) => offset += written,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = rustix::fs::ftruncate(&self.file, 0);
+        let _ = rustix::fs::fsync(&self.file);
+        match rustix::fs::unlinkat(
+            &self.dir,
+            &self.name,
+            rustix::fs::AtFlags::empty(),
+        ) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => true,
+            Err(error) => {
+                eprintln!(
+                    "acos keystore: cannot unlink operation key temp: {}",
+                    io::Error::from(error)
+                );
+                false
+            }
+        }
+    }
+}
+
+fn process_start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().nth(19)?.parse().ok()
+}
+
+fn temp_owner_token() -> String {
+    let pid = std::process::id();
+    let start = process_start_ticks(pid).unwrap_or(0);
+    format!("{pid}.{start}")
+}
+
+fn op_key_temp_name() -> String {
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    format!(".op-key-{}.{}.tmp", temp_owner_token(), seq)
+}
+
+fn write_operation_key_temp(vault: Option<&Path>, material: &[u8]) -> KsResult<OperationKeyTemp> {
     let vault = vault.ok_or_else(|| {
         KsRefusal::new(op_status::INVALID_KEY, "keystore vault is unavailable")
     })?;
-    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-    let path = vault.join(format!(".op-key-{}-{}.tmp", std::process::id(), seq));
-    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(flags)
-        .open(&path)
-        .map_err(|_| KsRefusal::new(op_status::INVALID_KEY, "cannot stage operation key"))?;
-    if file.write_all(material).is_err() {
-        let _ = std::fs::remove_file(&path);
-        return Err(KsRefusal::new(
-            op_status::INVALID_KEY,
-            "cannot stage operation key",
-        ));
-    }
-    Ok(path)
-}
-
-fn remove_operation_key_temp(path: &Path) {
-    if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
-        let zeros = [0u8; 8192];
-        let mut remaining = file.metadata().map(|meta| meta.len()).unwrap_or(0) as usize;
-        while remaining > 0 {
-            let chunk = remaining.min(zeros.len());
-            if file.write_all(&zeros[..chunk]).is_err() {
-                break;
+    let dir = open_vault_dir(vault, false).map_err(|_| {
+        KsRefusal::new(op_status::INVALID_KEY, "cannot stage operation key")
+    })?;
+    let name = op_key_temp_name();
+    let file = rustix::fs::openat(
+        &dir,
+        &name,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::EXCL
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::from_raw_mode(0o600),
+    )
+    .map_err(|_| KsRefusal::new(op_status::INVALID_KEY, "cannot stage operation key"))?;
+    let mut written = 0usize;
+    while written < material.len() {
+        match rustix::io::write(&file, &material[written..]) {
+            Ok(0) => {
+                let _ = rustix::fs::unlinkat(&dir, &name, rustix::fs::AtFlags::empty());
+                return Err(KsRefusal::new(
+                    op_status::INVALID_KEY,
+                    "cannot stage operation key",
+                ));
             }
-            remaining -= chunk;
+            Ok(count) => written += count,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => {
+                let _ = rustix::fs::unlinkat(&dir, &name, rustix::fs::AtFlags::empty());
+                return Err(KsRefusal::new(
+                    op_status::INVALID_KEY,
+                    "cannot stage operation key",
+                ));
+            }
         }
-        let _ = file.sync_all();
     }
-    let _ = std::fs::remove_file(path);
+    Ok(OperationKeyTemp {
+        dir,
+        file,
+        name: name.clone(),
+        path: vault.join(name),
+    })
 }
 
 fn openssl_digest_name(digest: &str) -> Option<&'static str> {
@@ -2655,14 +2955,15 @@ fn execute_cipher(
                 ));
             }
         }
-        let key_path = write_operation_key_temp(vault, &record.secret)?;
+        let key_temp = write_operation_key_temp(vault, &record.secret)?;
+        let key_path = key_temp.path().to_string_lossy().into_owned();
         let mut options: Vec<String> = vec![
             "pkeyutl".to_string(),
             if encrypting { "-encrypt" } else { "-decrypt" }.to_string(),
             "-keyform".to_string(),
             "DER".to_string(),
             "-inkey".to_string(),
-            key_path.to_string_lossy().into_owned(),
+            key_path,
         ];
         if padding == "PKCS1Padding" {
             // OpenSSL 3 enables implicit rejection for PKCS#1 v1.5 decrypt, so
@@ -2677,15 +2978,24 @@ fn execute_cipher(
                 },
             ]);
         } else if padding == "OAEPPadding" {
-            let digest = oaep_digest_from_padding(padding_raw).unwrap_or("SHA-1");
+            let transform_digest = oaep_digest_from_padding(padding_raw).unwrap_or("SHA-1");
+            let digest = op
+                .oaep_digest
+                .as_deref()
+                .unwrap_or(transform_digest);
+            let mgf_digest = op
+                .oaep_mgf_digest
+                .as_deref()
+                .unwrap_or(digest);
             let md = openssl_digest_name(digest).unwrap_or("sha1");
+            let mgf_md = openssl_digest_name(mgf_digest).unwrap_or(md);
             options.extend([
                 "-pkeyopt".to_string(),
                 "rsa_padding_mode:oaep".to_string(),
                 "-pkeyopt".to_string(),
                 format!("rsa_oaep_md:{md}"),
                 "-pkeyopt".to_string(),
-                format!("rsa_mgf1_md:{md}"),
+                format!("rsa_mgf1_md:{mgf_md}"),
             ]);
         } else {
             options.extend(["-pkeyopt".to_string(), "rsa_padding_mode:none".to_string()]);
@@ -2693,7 +3003,12 @@ fn execute_cipher(
         let args: Vec<&str> = options.iter().map(String::as_str).collect();
         let max_out = modulus_len.max(4096) + 64;
         let result = openssl_pipe(&args, data, max_out);
-        remove_operation_key_temp(&key_path);
+        if !key_temp.wipe_and_unlink() {
+            return Err(KsRefusal::new(
+                op_status::INVALID_KEY,
+                "cannot remove operation key",
+            ));
+        }
         match result {
             Some(output) if encrypting => {
                 if output.is_empty() {
@@ -2768,7 +3083,8 @@ fn execute_sign(
             "key algorithm cannot perform this signature",
         ));
     }
-    let key_path = write_operation_key_temp(vault, &record.secret)?;
+    let key_temp = write_operation_key_temp(vault, &record.secret)?;
+    let key_path = key_temp.path().to_string_lossy().into_owned();
     let result = if digest == "NONE" {
         let options = vec![
             "pkeyutl".to_string(),
@@ -2776,13 +3092,13 @@ fn execute_sign(
             "-keyform".to_string(),
             "DER".to_string(),
             "-inkey".to_string(),
-            key_path.to_string_lossy().into_owned(),
+            key_path,
         ];
         let args: Vec<&str> = options.iter().map(String::as_str).collect();
         openssl_pipe(&args, data, MAX_KEY_BYTES)
     } else {
         let Some(md) = openssl_digest_name(&digest) else {
-            remove_operation_key_temp(&key_path);
+            let _ = key_temp.wipe_and_unlink();
             return Err(KsRefusal::new(
                 op_status::INCOMPATIBLE_DIGEST,
                 "unsupported signature digest",
@@ -2792,7 +3108,7 @@ fn execute_sign(
             "dgst".to_string(),
             format!("-{md}"),
             "-sign".to_string(),
-            key_path.to_string_lossy().into_owned(),
+            key_path,
             "-keyform".to_string(),
             "DER".to_string(),
         ];
@@ -2807,7 +3123,12 @@ fn execute_sign(
         let args: Vec<&str> = options.iter().map(String::as_str).collect();
         openssl_pipe(&args, data, MAX_KEY_BYTES)
     };
-    remove_operation_key_temp(&key_path);
+    if !key_temp.wipe_and_unlink() {
+        return Err(KsRefusal::new(
+            op_status::INVALID_KEY,
+            "cannot remove operation key",
+        ));
+    }
     match result {
         Some(output) if !output.is_empty() => Ok(output),
         _ => Err(KsRefusal::new(
@@ -2832,20 +3153,57 @@ fn execute_operation(
     }
 }
 
-/// True when `name` is a crashed-writer temp (`<pid>` is no longer alive).
-/// Live-process temp files are never removed by another reader.
+fn temp_is_orphan(pid: u32, start_ticks: Option<u64>) -> bool {
+    if pid == std::process::id() {
+        return false;
+    }
+    match start_ticks {
+        Some(start_ticks) => process_start_ticks(pid) != Some(start_ticks),
+        None => !Path::new(&format!("/proc/{pid}")).exists(),
+    }
+}
+
+/// True when `name` is a crashed-writer temp. New names carry the owner PID's
+/// start time so a reused live PID is still recognized as a different process;
+/// legacy names without a start time fall back to a PID liveness check.
 fn is_orphaned_temp(name: &str) -> bool {
-    let pid = if let Some(rest) = name.strip_prefix(".tmp.") {
-        rest.split('.').next()
-    } else if let Some(rest) = name.strip_prefix(".op-key-") {
-        rest.split('-').next()
-    } else {
-        return false;
-    };
-    let Some(pid) = pid.and_then(|value| value.parse::<u32>().ok()) else {
-        return false;
-    };
-    pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists()
+    if let Some(rest) = name.strip_prefix(".tmp.") {
+        let parts: Vec<&str> = rest.split('.').collect();
+        if parts.len() >= 3 {
+            let pid = parts[0].parse::<u32>().ok();
+            let start = parts[1].parse::<u64>().ok();
+            return match (pid, start) {
+                (Some(pid), Some(start)) => temp_is_orphan(pid, Some(start)),
+                _ => false,
+            };
+        }
+        return parts
+            .first()
+            .and_then(|pid| pid.parse::<u32>().ok())
+            .map(|pid| temp_is_orphan(pid, None))
+            .unwrap_or(false);
+    }
+    if let Some(rest) = name.strip_prefix(".op-key-") {
+        let rest = rest.strip_suffix(".tmp").unwrap_or(rest);
+        if rest.contains('-') {
+            return rest
+                .split('-')
+                .next()
+                .and_then(|pid| pid.parse::<u32>().ok())
+                .map(|pid| temp_is_orphan(pid, None))
+                .unwrap_or(false);
+        }
+        let parts: Vec<&str> = rest.split('.').collect();
+        if parts.len() >= 3 {
+            let pid = parts[0].parse::<u32>().ok();
+            let start = parts[1].parse::<u64>().ok();
+            return match (pid, start) {
+                (Some(pid), Some(start)) => temp_is_orphan(pid, Some(start)),
+                _ => false,
+            };
+        }
+    }
+    false
 }
 
 fn handle_file_name(handle_id: i64) -> String {
@@ -3684,11 +4042,69 @@ fn parse_handle(bytes: &[u8]) -> Option<HandleRecord> {
     })
 }
 
+/// Confirm that an imported PKCS#8 private key parses, matches the supplied
+/// SubjectPublicKeyInfo bytes, and matches the leaf certificate's public key.
+fn validate_private_import_material(secret: &[u8], public: &[u8], cert: &[u8]) -> bool {
+    if secret.is_empty() || public.is_empty() || cert.is_empty() {
+        return false;
+    }
+    let derived = run_openssl(
+        &[
+            "pkey",
+            "-inform",
+            "DER",
+            "-in",
+            "/dev/stdin",
+            "-pubout",
+            "-outform",
+            "DER",
+        ],
+        Some(secret),
+        MAX_KEY_BYTES,
+    );
+    match derived {
+        Ok(value) if value == public => {}
+        _ => return false,
+    }
+    let cert_pem = match run_openssl(
+        &[
+            "x509",
+            "-inform",
+            "DER",
+            "-in",
+            "/dev/stdin",
+            "-pubkey",
+            "-noout",
+        ],
+        Some(cert),
+        MAX_CERT_BYTES,
+    ) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    match run_openssl(
+        &["pkey", "-pubin", "-inform", "PEM", "-outform", "DER"],
+        Some(&cert_pem),
+        MAX_KEY_BYTES,
+    ) {
+        Ok(value) => value == public,
+        Err(_) => false,
+    }
+}
+
+fn dir_sync_after_unlink_fails(dir: &OwnedFd) -> bool {
+    #[cfg(debug_assertions)]
+    if TEST_FAIL_SYNC_AFTER_UNLINK.with(|flag| flag.replace(false)) {
+        return true;
+    }
+    rustix::fs::fsync(dir).is_err()
+}
+
 fn write_handle_file(dir: &OwnedFd, record: &HandleRecord) -> io::Result<()> {
     let bytes = encode_handle(record);
     let temp = format!(
         ".tmp.{}.{}",
-        std::process::id(),
+        temp_owner_token(),
         NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
     );
     let fd = rustix::fs::openat(
@@ -3710,7 +4126,21 @@ fn write_handle_file(dir: &OwnedFd, record: &HandleRecord) -> io::Result<()> {
             .map_err(io::Error::from)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(debug_assertions)]
+        if TEST_FAIL_WRITE_BEFORE_RENAME.with(|flag| flag.replace(false)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected write failure before rename",
+            ));
+        }
         rustix::fs::renameat(dir, &temp, dir, &final_name).map_err(io::Error::from)?;
+        #[cfg(debug_assertions)]
+        if TEST_FAIL_SYNC_DIR.with(|flag| flag.replace(false)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "injected directory sync failure",
+            ));
+        }
         rustix::fs::fsync(dir).map_err(io::Error::from)?;
         Ok(())
     })();

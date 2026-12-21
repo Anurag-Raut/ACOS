@@ -216,7 +216,7 @@ fn k4_bind_packages(session: &mut SessionModules, entries: &[(u32, &str)]) {
         .collect();
 }
 
-fn k4_list_aliases(package: &str) -> Parcel {
+fn k4_ping_parcel(package: &str) -> Parcel {
     let mut data = Parcel::new();
     data.write_interface_token(SERVICE_DESCRIPTOR)
         .expect("interface token");
@@ -241,11 +241,11 @@ fn k4_send(
         .check_service(SERVICE_NAME)
         .expect("lookup")
         .expect("acos.keystore binder");
-    let mut data = k4_list_aliases(package);
+    let mut data = k4_ping_parcel(package);
     let mut reply = Parcel::new();
     session
         .host_mut()
-        .transact(binder, op::LIST_ALIASES, &mut data, &mut reply, 0)
+        .transact(binder, op::PING, &mut data, &mut reply, 0)
         .map(|_| ())
 }
 
@@ -419,15 +419,18 @@ fn k4_concurrent_first_use_across_threads_serializes_once() {
     std::fs::create_dir_all(&app_data).expect("app-data");
     let vault = k4_vault_path(&app_data);
     let mut session = k4_attach_omitted(&vault);
-    k4_bind_packages(&mut session, &[(K4_UID, K4_PKG), (K4_UID, "dev.acos.fixtures.second")]);
+    k4_bind_packages(
+        &mut session,
+        &[(K4_UID, K4_PKG), (K4_UID + 1, "dev.acos.fixtures.second")],
+    );
     let shared = Arc::new(Mutex::new(session));
     let barrier = Arc::new(Barrier::new(2));
     let mut handles = Vec::new();
-    for (package, pid) in [(K4_PKG, 4201), ("dev.acos.fixtures.second", 4202)] {
+    for (package, uid, pid) in [(K4_PKG, K4_UID, 4201), ("dev.acos.fixtures.second", K4_UID + 1, 4202)] {
         let shared = Arc::clone(&shared);
         let barrier = Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
-            let _identity = K4Identity::enter(K4_UID, pid);
+            let _identity = K4Identity::enter(uid, pid);
             barrier.wait();
             let mut session = shared.lock().expect("session lock");
             k4_send(&mut session, package)
@@ -437,6 +440,62 @@ fn k4_concurrent_first_use_across_threads_serializes_once() {
         handle.join().expect("thread").expect("first use succeeds");
     }
     let session = shared.lock().expect("session lock");
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Real));
+    assert_eq!(
+        k4_verdict_row(&session.registry().verdict_modules())["auto"],
+        K4_AUTO
+    );
+    assert!(!vault.exists(), "read-only first use creates no vault");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn k4_shared_uid_package_ambiguity_is_refused_before_activation() {
+    let root = std::env::temp_dir().join(format!(
+        "acos-k4-shared-uid-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("root");
+    let app_data = root.join("app-data");
+    std::fs::create_dir_all(&app_data).expect("app-data");
+    let vault = k4_vault_path(&app_data);
+    let mut session = k4_attach_omitted(&vault);
+    k4_bind_packages(
+        &mut session,
+        &[(K4_UID, K4_PKG), (K4_UID, "dev.acos.fixtures.second")],
+    );
+    for claimed in [K4_PKG, "dev.acos.fixtures.second"] {
+        let error = {
+            let _identity = K4Identity::enter(K4_UID, 4401);
+            k4_send(&mut session, claimed).expect_err("ambiguous shared UID refused")
+        };
+        assert!(
+            matches!(
+                error,
+                ServiceError::ModuleUnavailable { module: MODULE_ID, .. }
+            ),
+            "{error:?}"
+        );
+    }
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
+    assert!(k4_verdict_row(&session.registry().verdict_modules())["auto"].is_null());
+    let binder = session
+        .host_mut()
+        .check_service(SERVICE_NAME)
+        .expect("lookup")
+        .expect("lightweight node remains");
+    assert!(session.host().has_first_use_hook(binder), "hook not consumed");
+    assert!(!vault.exists(), "refused ambiguity creates no vault");
+    // Removing the ambiguity allows the same package to activate once.
+    k4_bind_packages(&mut session, &[(K4_UID, K4_PKG)]);
+    {
+        let _identity = K4Identity::enter(K4_UID, 4402);
+        k4_send(&mut session, K4_PKG).expect("single-package first use");
+    }
     assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Real));
     assert_eq!(
         k4_verdict_row(&session.registry().verdict_modules())["auto"],

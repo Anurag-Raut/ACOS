@@ -2645,7 +2645,7 @@ fn vault_reload_and_process_death_preserve_scope_task_aliases() {
     )
     .expect("re-homed alias after process death");
     assert_ne!(fresh.handle_id, handle_id);
-    assert_eq!(fresh.generation, 1);
+    assert_eq!(fresh.generation, generation + 1);
     assert_eq!(fresh.alg, "AES");
     assert_eq!(key_files(&scratch.vault).len(), 1);
     let fresh_path = scratch
@@ -2858,6 +2858,32 @@ fn begin_parcel(
     iv: &[u8],
     tag_len_bits: i32,
 ) -> Parcel {
+    begin_parcel_with_oaep(
+        claimed,
+        handle_id,
+        generation,
+        kind,
+        transform,
+        iv,
+        tag_len_bits,
+        None,
+        None,
+        &[],
+    )
+}
+
+fn begin_parcel_with_oaep(
+    claimed: &str,
+    handle_id: i64,
+    generation: i32,
+    kind: i32,
+    transform: &str,
+    iv: &[u8],
+    tag_len_bits: i32,
+    oaep_digest: Option<&str>,
+    oaep_mgf_digest: Option<&str>,
+    oaep_label: &[u8],
+) -> Parcel {
     let mut data = Parcel::new();
     data.write_interface_token(SERVICE_DESCRIPTOR)
         .expect("interface token");
@@ -2868,6 +2894,11 @@ fn begin_parcel(
     data.write_string16(transform).expect("transform");
     data.write_byte_array(Some(iv)).expect("iv bytes");
     data.write_int32(tag_len_bits);
+    data.write_string16_opt(oaep_digest)
+        .expect("oaep digest");
+    data.write_string16_opt(oaep_mgf_digest)
+        .expect("oaep mgf digest");
+    data.write_byte_array(Some(oaep_label)).expect("oaep label");
     data.set_data_position(0);
     data
 }
@@ -5035,8 +5066,8 @@ fn operations_bind_owner_package_pid_and_generation_and_clean_up() {
         op_status::OK,
     );
 
-    // Stale handle generations invalidate an active operation, and rotate,
-    // delete and alias overwrite clear active operations.
+    // Typed handles refuse the generic ROTATE transaction without changing
+    // their generation or cancelling an active operation.
     let (stale_key, _) = owner_import(
         &mut session,
         binder,
@@ -5076,60 +5107,75 @@ fn operations_bind_owner_package_pid_and_generation_and_clean_up() {
         ),
         op_status::OK,
     );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::ROTATE,
+            rotate_parcel(
+                Some(OWNER_PKG),
+                stale_key.handle_id,
+                stale_key.generation,
+                &[0x66u8; 32],
+                b"pub-rotated",
+            ),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_ARGUMENT,
+        MSG_INVALID,
+    );
+    expect_op_status(
+        owner_abort(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rotate_op.op_id,
+        ),
+        op_status::OK,
+    );
+    // Generic ROTATE advances a generic handle's generation.
+    let (generic_key, generic_generation) = create_key(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        5,
+        b"generic-secret-old",
+        b"generic-public-old",
+    );
     let (mut rotate_reply, raw) = expect_ok(transact(
         &mut session,
         binder,
         op::ROTATE,
         rotate_parcel(
             Some(OWNER_PKG),
-            stale_key.handle_id,
-            stale_key.generation,
-            &[0x66u8; 32],
-            b"pub-rotated",
+            generic_key,
+            generic_generation,
+            b"generic-secret-new",
+            b"generic-public-new",
         ),
         OWNER_UID,
         2001,
     ));
     let rotated_generation = rotate_reply.read_int32().expect("rotation generation");
-    assert!(!contains_subslice(&raw, &[0x55u8; 32]));
+    assert_eq!(rotated_generation, generic_generation + 1);
+    assert!(!contains_subslice(&raw, &[0x66u8; 32]));
+    // Old generation cannot begin a new operation or rotate again.
     expect_exception(
         transact(
             &mut session,
             binder,
-            op::UPDATE,
-            update_parcel(OWNER_PKG, rotate_op.op_id, b"x"),
-            OWNER_UID,
-            2001,
-        ),
-        EX_ILLEGAL_STATE,
-        MSG_STALE,
-    );
-    expect_exception(
-        transact(
-            &mut session,
-            binder,
-            op::FINISH,
-            finish_parcel(OWNER_PKG, rotate_op.op_id, b"x"),
-            OWNER_UID,
-            2001,
-        ),
-        EX_ILLEGAL_STATE,
-        MSG_STALE,
-    );
-    // Old generation cannot begin a new operation.
-    expect_exception(
-        transact(
-            &mut session,
-            binder,
-            op::BEGIN,
-            begin_parcel(
-                OWNER_PKG,
-                stale_key.handle_id,
-                stale_key.generation,
-                1,
-                "AES/GCM/NoPadding",
-                &[],
-                128,
+            op::ROTATE,
+            rotate_parcel(
+                Some(OWNER_PKG),
+                generic_key,
+                generic_generation,
+                b"generic-secret-3",
+                b"generic-public-3",
             ),
             OWNER_UID,
             2001,
@@ -5145,7 +5191,7 @@ fn operations_bind_owner_package_pid_and_generation_and_clean_up() {
             2001,
             OWNER_PKG,
             stale_key.handle_id,
-            rotated_generation,
+            stale_key.generation,
             1,
             "AES/GCM/NoPadding",
             &[],
@@ -5705,6 +5751,18 @@ fn crash_and_sigkill_recovery_clean_orphans_and_keep_complete_entries() {
         b"partial-op-key",
     )
     .expect("plant partial op-key temp");
+    // A live PID with a mismatched process start time represents PID reuse;
+    // the new temp names must still be cleaned as orphans.
+    fs::write(
+        scratch.vault.join(".tmp.1.999999999999999.1"),
+        b"pid-reuse-ghost-record",
+    )
+    .expect("plant reused-pid atomic temp");
+    fs::write(
+        scratch.vault.join(".op-key-1.999999999999999.1.tmp"),
+        b"pid-reuse-op-key",
+    )
+    .expect("plant reused-pid op-key temp");
 
     let mut recovered = attach_real(&scratch);
     let binder = keystore_binder(&mut recovered);
@@ -5907,6 +5965,1093 @@ fn fresh_session_reset_and_destroy_leave_no_vault_residuals() {
     assert_eq!(mode(&scratch.vault), 0o700);
     assert_eq!(key_files(&scratch.vault).len(), 1);
     assert_ne!(vault_secret(&scratch, &owner_lookup(&mut cleared, binder, OWNER_UID, 2001, OWNER_PKG, "k3_owned").unwrap()), secret);
+    assert_no_temp_files(&scratch.vault);
+    assert_no_operation_temp_files(&scratch.vault);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn owner_begin_oaep(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+    handle_id: i64,
+    generation: i32,
+    kind: i32,
+    transform: &str,
+    oaep_digest: Option<&str>,
+    oaep_mgf_digest: Option<&str>,
+    oaep_label: &[u8],
+) -> OpReply {
+    read_op_reply(transact(
+        session,
+        binder,
+        op::BEGIN,
+        begin_parcel_with_oaep(
+            claimed,
+            handle_id,
+            generation,
+            kind,
+            transform,
+            &[],
+            0,
+            oaep_digest,
+            oaep_mgf_digest,
+            oaep_label,
+        ),
+        uid,
+        pid,
+    ))
+}
+
+fn owner_ping(
+    session: &mut SessionModules,
+    binder: BinderId,
+    uid: u32,
+    pid: i32,
+    claimed: &str,
+) -> Outcome {
+    transact(session, binder, op::PING, pkg_parcel(claimed), uid, pid)
+}
+
+#[test]
+fn shared_uid_package_claims_are_refused_before_activation_and_leave_no_vault() {
+    let scratch = Scratch::new("shared-uid");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(
+        &mut session,
+        &[(OWNER_UID, OWNER_PKG), (OWNER_UID, OTHER_PKG)],
+    );
+    for claimed in [OWNER_PKG, OTHER_PKG] {
+        expect_exception(
+            owner_ping(&mut session, binder, OWNER_UID, 2001, claimed),
+            EX_SECURITY,
+            MSG_SECURITY,
+        );
+        expect_exception(
+            transact(
+                &mut session,
+                binder,
+                op::CREATE,
+                create_parcel(Some(claimed), 1, b"secret", b"public"),
+                OWNER_UID,
+                2001,
+            ),
+            EX_SECURITY,
+            MSG_SECURITY,
+        );
+        expect_exception(
+            transact(
+                &mut session,
+                binder,
+                op::LIST_ALIASES,
+                pkg_parcel(claimed),
+                OWNER_UID,
+                2001,
+            ),
+            EX_SECURITY,
+            MSG_SECURITY,
+        );
+    }
+    assert!(!scratch.vault.exists(), "refused ambiguity creates no vault");
+}
+
+#[test]
+fn active_operations_survive_unrelated_writes_and_missing_deletes() {
+    let scratch = Scratch::new("ops-retain");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+
+    let hmac_key = [0x0bu8; 20];
+    let (mac_key, _) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "op-a",
+            1,
+            "HmacSHA256",
+            160,
+            4,
+            &[],
+            &[],
+            &[],
+            &["SHA-256"],
+            true,
+            test_validity(),
+            &hmac_key,
+            &[],
+            &[],
+        ),
+    );
+    let begin = expect_op_status(
+        owner_begin(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            mac_key.handle_id,
+            mac_key.generation,
+            3,
+            "HmacSHA256",
+            &[],
+            0,
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_update(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            begin.op_id,
+            b"Hi ",
+        ),
+        op_status::OK,
+    );
+
+    // Generate B while A has an active MAC; then delete a missing alias and
+    // another unrelated alias. None of these writes may cancel A.
+    let _ = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_SYMMETRIC,
+        "op-b",
+        "AES",
+        256,
+        3,
+        &["GCM"],
+        &["NoPadding"],
+        &[],
+        &[],
+        true,
+        test_validity(),
+    );
+    assert!(!owner_delete_alias(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "missing-alias"
+    ));
+    assert!(owner_delete_alias(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "op-b"
+    ));
+
+    let tag = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            begin.op_id,
+            b"There",
+        ),
+        op_status::OK,
+    );
+    assert_eq!(
+        tag.data,
+        hex_bytes("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+    );
+    assert_no_operation_temp_files(&scratch.vault);
+}
+
+#[test]
+fn explicit_oaep_parameters_are_forwarded_and_validated() {
+    let scratch = Scratch::new("oaep-params");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+    let (rsa, _) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_ASYMMETRIC,
+        "oaep-explicit",
+        "RSA",
+        2048,
+        3,
+        &["ECB"],
+        &["OAEPPadding"],
+        &[],
+        &["SHA-1", "SHA-256", "SHA-384"],
+        true,
+        test_validity(),
+    );
+    let secret = vault_secret(&scratch, &rsa);
+    let key_path = scratch.root.join("oaep-explicit.der");
+    fs::write(&key_path, &secret).expect("write temporary test key");
+
+    let msg = b"explicit-oaep-sha256-mgf1sha1";
+    let begin = expect_op_status(
+        owner_begin_oaep(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa.handle_id,
+            rsa.generation,
+            1,
+            "RSA/ECB/OAEPPadding",
+            Some("SHA-256"),
+            Some("SHA-1"),
+            &[],
+        ),
+        op_status::OK,
+    );
+    let ct = expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            begin.op_id,
+            msg,
+        ),
+        op_status::OK,
+    );
+    let plaintext = run_openssl(
+        &[
+            "pkeyutl",
+            "-decrypt",
+            "-inkey",
+            key_path.to_str().unwrap(),
+            "-keyform",
+            "DER",
+            "-pkeyopt",
+            "rsa_padding_mode:oaep",
+            "-pkeyopt",
+            "rsa_oaep_md:sha256",
+            "-pkeyopt",
+            "rsa_mgf1_md:sha1",
+        ],
+        Some(&ct.data),
+    );
+    assert_eq!(plaintext, msg, "owner honored explicit OAEP digest and MGF1");
+
+    // Mismatched explicit MGF1 must fail decryption rather than silently
+    // falling back to the transformation digest.
+    let wrong_mgf = owner_begin_oaep(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        rsa.handle_id,
+        rsa.generation,
+        2,
+        "RSA/ECB/OAEPPadding",
+        Some("SHA-256"),
+        Some("SHA-384"),
+        &[],
+    );
+    if wrong_mgf.status == op_status::OK {
+        expect_op_status(
+            owner_finish(
+                &mut session,
+                binder,
+                OWNER_UID,
+                2001,
+                OWNER_PKG,
+                wrong_mgf.op_id,
+                &ct.data,
+            ),
+            op_status::BAD_PADDING,
+        );
+    }
+
+    // Unsupported label, digest, and OAEP parameters on non-OAEP padding fail
+    // at initialization.
+    expect_op_status(
+        owner_begin_oaep(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa.handle_id,
+            rsa.generation,
+            1,
+            "RSA/ECB/OAEPPadding",
+            Some("SHA-256"),
+            Some("SHA-256"),
+            b"label",
+        ),
+        op_status::UNSUPPORTED,
+    );
+    expect_op_status(
+        owner_begin_oaep(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa.handle_id,
+            rsa.generation,
+            1,
+            "RSA/ECB/OAEPPadding",
+            Some("MD5"),
+            Some("SHA-1"),
+            &[],
+        ),
+        op_status::INCOMPATIBLE_DIGEST,
+    );
+    expect_op_status(
+        owner_begin_oaep(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            rsa.handle_id,
+            rsa.generation,
+            1,
+            "RSA/ECB/PKCS1Padding",
+            Some("SHA-256"),
+            Some("SHA-1"),
+            &[],
+        ),
+        op_status::INCOMPATIBLE_PADDING,
+    );
+    assert_no_operation_temp_files(&scratch.vault);
+}
+
+#[test]
+fn typed_rotation_and_mismatched_private_imports_are_refused_without_mutation() {
+    let scratch = Scratch::new("typed-import");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+
+    let key_a = run_openssl(
+        &[
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+            "-outform",
+            "DER",
+        ],
+        None,
+    );
+    let pub_a = run_openssl(
+        &[
+            "pkey",
+            "-inform",
+            "DER",
+            "-in",
+            "/dev/stdin",
+            "-pubout",
+            "-outform",
+            "DER",
+        ],
+        Some(key_a.as_slice()),
+    );
+    let cert_a = run_openssl(
+        &[
+            "req",
+            "-new",
+            "-x509",
+            "-key",
+            "/dev/stdin",
+            "-subj",
+            "/CN=typed-a",
+            "-set_serial",
+            "0x501",
+            "-not_before",
+            "20231114221320Z",
+            "-not_after",
+            "20270115080000Z",
+            "-sha256",
+            "-outform",
+            "DER",
+        ],
+        Some(key_a.as_slice()),
+    );
+    let key_b = run_openssl(
+        &[
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+            "-outform",
+            "DER",
+        ],
+        None,
+    );
+    let pub_b = run_openssl(
+        &[
+            "pkey",
+            "-inform",
+            "DER",
+            "-in",
+            "/dev/stdin",
+            "-pubout",
+            "-outform",
+            "DER",
+        ],
+        Some(key_b.as_slice()),
+    );
+    let cert_b = run_openssl(
+        &[
+            "req",
+            "-new",
+            "-x509",
+            "-key",
+            "/dev/stdin",
+            "-subj",
+            "/CN=typed-b",
+            "-set_serial",
+            "0x502",
+            "-not_before",
+            "20231114221320Z",
+            "-not_after",
+            "20270115080000Z",
+            "-sha256",
+            "-outform",
+            "DER",
+        ],
+        Some(key_b.as_slice()),
+    );
+
+    let (private, _) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "typed-private",
+            2,
+            "RSA",
+            2048,
+            12,
+            &[],
+            &[],
+            &["PKCS1"],
+            &["SHA-256"],
+            true,
+            test_validity(),
+            &key_a,
+            &pub_a,
+            &[&cert_a],
+        ),
+    );
+    let original_path = scratch
+        .vault
+        .join(format!("{:016x}.key", private.handle_id as u64));
+    let original_bytes = fs::read(&original_path).expect("original record");
+    for (label, secret, public, cert) in [
+        ("mismatched cert", key_a.as_slice(), pub_a.as_slice(), cert_b.as_slice()),
+        ("mismatched public", key_a.as_slice(), pub_b.as_slice(), cert_a.as_slice()),
+        ("malformed private", b"not-a-private-key".as_slice(), pub_a.as_slice(), cert_a.as_slice()),
+    ] {
+        expect_exception(
+            transact(
+                &mut session,
+                binder,
+                op::IMPORT_ENTRY,
+                import_parcel(
+                    OWNER_PKG,
+                    "typed-private",
+                    2,
+                    "RSA",
+                    2048,
+                    12,
+                    &[],
+                    &[],
+                    &["PKCS1"],
+                    &["SHA-256"],
+                    true,
+                    test_validity(),
+                    secret,
+                    public,
+                    &[cert],
+                ),
+                OWNER_UID,
+                2001,
+            ),
+            EX_ILLEGAL_ARGUMENT,
+            MSG_INVALID,
+        );
+        let current = owner_info(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            private.handle_id,
+            private.generation,
+        );
+        assert_eq!(current.public, pub_a, "{label}: public unchanged");
+        assert_eq!(fs::read(&original_path).expect("record"), original_bytes, "{label}: disk unchanged");
+    }
+
+    // Typed handles refuse generic ROTATE while remaining usable.
+    for (handle, gen) in [(private.handle_id, private.generation)] {
+        expect_exception(
+            transact(
+                &mut session,
+                binder,
+                op::ROTATE,
+                rotate_parcel(Some(OWNER_PKG), handle, gen, b"short", b"replacement"),
+                OWNER_UID,
+                2001,
+            ),
+            EX_ILLEGAL_ARGUMENT,
+            MSG_INVALID,
+        );
+    }
+    let cert = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "typed-cert",
+            3,
+            "",
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &[],
+            true,
+            (0, 0, 0),
+            &[],
+            &[],
+            &[&cert_a],
+        ),
+    )
+    .0;
+    for (handle, gen) in [(cert.handle_id, cert.generation)] {
+        expect_exception(
+            transact(
+                &mut session,
+                binder,
+                op::ROTATE,
+                rotate_parcel(Some(OWNER_PKG), handle, gen, b"secret", b"pub"),
+                OWNER_UID,
+                2001,
+            ),
+            EX_ILLEGAL_ARGUMENT,
+            MSG_INVALID,
+        );
+    }
+
+    // Valid replacement still works and advances the generation.
+    let (replaced, _) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            "typed-private",
+            2,
+            "RSA",
+            2048,
+            12,
+            &[],
+            &[],
+            &["PKCS1"],
+            &["SHA-256"],
+            true,
+            test_validity(),
+            &key_b,
+            &pub_b,
+            &[&cert_b],
+        ),
+    );
+    assert_eq!(replaced.handle_id, private.handle_id);
+    assert_eq!(replaced.generation, private.generation + 1);
+    assert_eq!(replaced.public, pub_b);
+    assert_no_temp_files(&scratch.vault);
+}
+
+#[test]
+fn alias_limit_is_enforced_and_ping_activates_without_enumeration() {
+    let scratch = Scratch::new("alias-cap");
+    let secret = [0x33u8; 16];
+    let (base, _) = {
+        let mut session = attach_real(&scratch);
+        let binder = keystore_binder(&mut session);
+        set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+        owner_import(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            import_parcel(
+                OWNER_PKG,
+                "cap-alias-0000",
+                1,
+                "AES",
+                128,
+                3,
+                &["GCM"],
+                &["NoPadding"],
+                &[],
+                &[],
+                true,
+                test_validity(),
+                &secret,
+                &[],
+                &[],
+            ),
+        )
+    };
+    let base_name = format!("{:016x}.key", base.handle_id as u64);
+    let mut template = fs::read(scratch.vault.join(&base_name)).expect("base record");
+    let alias = b"cap-alias-0000";
+    let alias_pos = template
+        .windows(alias.len())
+        .position(|window| window == alias)
+        .expect("alias bytes in record");
+    assert_eq!(
+        template
+            .windows(alias.len())
+            .filter(|window| *window == alias)
+            .count(),
+        1
+    );
+    for i in 1..1024u32 {
+        let handle_id = 0x2000_0000_0000i64 + i64::from(i);
+        let name = format!("cap-alias-{i:04}");
+        let mut bytes = template.clone();
+        bytes[8..16].copy_from_slice(&handle_id.to_le_bytes());
+        bytes[16..20].copy_from_slice(&1i32.to_le_bytes());
+        bytes[alias_pos..alias_pos + alias.len()].copy_from_slice(name.as_bytes());
+        let path = scratch.vault.join(format!("{:016x}.key", handle_id as u64));
+        fs::write(&path, bytes).expect("write duplicate record");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .expect("record mode");
+    }
+    template.clear();
+
+    let mut fresh = attach_real(&scratch);
+    let binder = keystore_binder(&mut fresh);
+    set_packages(&mut fresh, &[(OWNER_UID, OWNER_PKG)]);
+    let (mut ping_body, _) = expect_ok(owner_ping(&mut fresh, binder, OWNER_UID, 3001, OWNER_PKG));
+    assert_eq!(ping_body.read_int32().expect("pong"), 1);
+    assert_eq!(ping_body.data_avail(), 0);
+    let aliases = owner_list(&mut fresh, binder, OWNER_UID, 3001, OWNER_PKG);
+    assert_eq!(aliases.len(), 1024);
+    assert_eq!(aliases.first().map(String::as_str), Some("cap-alias-0000"));
+    assert_eq!(aliases.last().map(String::as_str), Some("cap-alias-1023"));
+
+    let overflow = transact(
+        &mut fresh,
+        binder,
+        op::IMPORT_ENTRY,
+        import_parcel(
+            OWNER_PKG,
+            "cap-overflow",
+            1,
+            "AES",
+            128,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            &[0x44u8; 16],
+            &[],
+            &[],
+        ),
+        OWNER_UID,
+        3001,
+    );
+    match overflow {
+        Outcome::Exception { code, message, .. } => {
+            assert_eq!(code, EX_ILLEGAL_STATE);
+            assert_eq!(message, "keystore alias limit reached");
+        }
+        Outcome::Ok { .. } => panic!("1065th alias must be refused"),
+    }
+    let (replaced, _) = owner_import(
+        &mut fresh,
+        binder,
+        OWNER_UID,
+        3001,
+        import_parcel(
+            OWNER_PKG,
+            "cap-alias-0500",
+            1,
+            "AES",
+            128,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            &[0x45u8; 16],
+            &[],
+            &[],
+        ),
+    );
+    assert_eq!(replaced.generation, 2, "overwrite at cap advances generation");
+    assert!(owner_delete_alias(
+        &mut fresh,
+        binder,
+        OWNER_UID,
+        3001,
+        OWNER_PKG,
+        "cap-alias-0501"
+    ));
+    let (created, _) = owner_import(
+        &mut fresh,
+        binder,
+        OWNER_UID,
+        3001,
+        import_parcel(
+            OWNER_PKG,
+            "cap-after-delete",
+            1,
+            "AES",
+            128,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            &[0x46u8; 16],
+            &[],
+            &[],
+        ),
+    );
+    assert_eq!(created.generation, 1);
+    assert_eq!(owner_list(&mut fresh, binder, OWNER_UID, 3001, OWNER_PKG).len(), 1024);
+}
+
+#[test]
+fn duplicate_alias_records_recover_highest_generation_and_clean_losers() {
+    let scratch = Scratch::new("dup-recover");
+    let secret = [0x5au8; 16];
+    let (base, _) = {
+        let mut session = attach_real(&scratch);
+        let binder = keystore_binder(&mut session);
+        set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+        owner_import(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            import_parcel(
+                OWNER_PKG,
+                "dup-alias",
+                1,
+                "AES",
+                128,
+                3,
+                &["GCM"],
+                &["NoPadding"],
+                &[],
+                &[],
+                true,
+                test_validity(),
+                &secret,
+                &[],
+                &[],
+            ),
+        )
+    };
+    let base_path = scratch
+        .vault
+        .join(format!("{:016x}.key", base.handle_id as u64));
+    let base_bytes = fs::read(&base_path).expect("base record");
+    let high_id = 0x3000_0000_0001i64;
+    let mut high = base_bytes.clone();
+    high[8..16].copy_from_slice(&high_id.to_le_bytes());
+    high[16..20].copy_from_slice(&(base.generation + 5).to_le_bytes());
+    fs::write(
+        scratch.vault.join(format!("{:016x}.key", high_id as u64)),
+        &high,
+    )
+    .expect("high generation duplicate");
+    fs::set_permissions(
+        scratch.vault.join(format!("{:016x}.key", high_id as u64)),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("high record mode");
+
+    let mut recovered = attach_real(&scratch);
+    let binder = keystore_binder(&mut recovered);
+    set_packages(&mut recovered, &[(OWNER_UID, OWNER_PKG)]);
+    let picked = owner_lookup(
+        &mut recovered,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "dup-alias",
+    )
+    .expect("alias after duplicate recovery");
+    assert_eq!(picked.handle_id, high_id);
+    assert_eq!(picked.generation, base.generation + 5);
+    assert_eq!(key_files(&scratch.vault).len(), 1);
+    assert!(!base_path.exists(), "lower generation record is unlinked");
+    assert_eq!(vault_secret(&scratch, &picked), secret);
+    assert_eq!(
+        owner_list(&mut recovered, binder, OWNER_UID, 2001, OWNER_PKG),
+        vec!["dup-alias".to_string()]
+    );
+
+    // A lower-generation duplicate planted later is also removed.
+    let low_id = 0x3000_0000_0002i64;
+    let mut low = base_bytes.clone();
+    low[8..16].copy_from_slice(&low_id.to_le_bytes());
+    low[16..20].copy_from_slice(&(picked.generation - 1).to_le_bytes());
+    let low_path = scratch.vault.join(format!("{:016x}.key", low_id as u64));
+    fs::write(&low_path, &low).expect("lower generation duplicate");
+    fs::set_permissions(&low_path, fs::Permissions::from_mode(0o600))
+        .expect("low record mode");
+    let mut again = attach_real(&scratch);
+    let binder = keystore_binder(&mut again);
+    set_packages(&mut again, &[(OWNER_UID, OWNER_PKG)]);
+    let kept = owner_lookup(
+        &mut again,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "dup-alias",
+    )
+    .expect("alias after lower duplicate");
+    assert_eq!(kept.handle_id, high_id);
+    assert_eq!(key_files(&scratch.vault).len(), 1);
+    assert!(!scratch
+        .vault
+        .join(format!("{:016x}.key", low_id as u64))
+        .exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn persistence_faults_propagate_and_reconcile_on_owner() {
+    use acos_services::modules::keystore::{
+        test_inject_sync_after_unlink_failure, test_inject_sync_dir_failure,
+        test_inject_write_before_rename_failure,
+    };
+
+    let scratch = Scratch::new("faults");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+    let import_secret = |alias: &str, secret: [u8; 16]| {
+        import_parcel(
+            OWNER_PKG,
+            alias,
+            1,
+            "AES",
+            128,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            &secret,
+            &[],
+            &[],
+        )
+    };
+
+    // Directory sync failure after rename: the call reports failure but the
+    // renamed record is authoritative and the in-memory table reconciles.
+    test_inject_sync_dir_failure();
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::IMPORT_ENTRY,
+            import_secret("sync-new", [0x01; 16]),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_UNAVAILABLE,
+    );
+    let synced = owner_lookup(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "sync-new",
+    )
+    .expect("renamed record reconciled after sync failure");
+    assert_eq!(vault_secret(&scratch, &synced), [0x01; 16]);
+
+    let (replace_base, _) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_secret("sync-replace", [0x02; 16]),
+    );
+    test_inject_sync_dir_failure();
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::IMPORT_ENTRY,
+            import_secret("sync-replace", [0x03; 16]),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_UNAVAILABLE,
+    );
+    let replaced = owner_lookup(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "sync-replace",
+    )
+    .expect("replacement reconciled");
+    assert_eq!(replaced.handle_id, replace_base.handle_id);
+    assert_eq!(replaced.generation, replace_base.generation + 1);
+    assert_eq!(vault_secret(&scratch, &replaced), [0x03; 16]);
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::GET_INFO,
+            info_parcel(OWNER_PKG, replace_base.handle_id, replace_base.generation),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
+
+    // Failure before rename keeps the old generation and leaves no temp file.
+    let before_path = scratch
+        .vault
+        .join(format!("{:016x}.key", replaced.handle_id as u64));
+    let before_bytes = fs::read(&before_path).expect("before bytes");
+    test_inject_write_before_rename_failure();
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::IMPORT_ENTRY,
+            import_secret("sync-replace", [0x04; 16]),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_UNAVAILABLE,
+    );
+    assert_eq!(fs::read(&before_path).expect("after bytes"), before_bytes);
+    assert_no_temp_files(&scratch.vault);
+    let still = owner_lookup(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "sync-replace",
+    )
+    .expect("old generation still present");
+    assert_eq!(still.generation, replace_base.generation + 1);
+    assert_eq!(vault_secret(&scratch, &still), [0x03; 16]);
+    test_inject_write_before_rename_failure();
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::IMPORT_ENTRY,
+            import_secret("pre-rename-new", [0x05; 16]),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_UNAVAILABLE,
+    );
+    assert!(owner_lookup(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "pre-rename-new"
+    )
+    .is_none());
+    assert_no_temp_files(&scratch.vault);
+
+    // Directory sync failure after unlink: the call reports failure, the
+    // deletion is reconciled, and the handle is stale.
+    test_inject_sync_after_unlink_failure();
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::DELETE_ALIAS,
+            alias_parcel(OWNER_PKG, "sync-replace"),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_UNAVAILABLE,
+    );
+    assert!(!owner_contains(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "sync-replace"
+    ));
+    assert!(!before_path.exists());
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::GET_INFO,
+            info_parcel(OWNER_PKG, still.handle_id, still.generation),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_STALE,
+    );
     assert_no_temp_files(&scratch.vault);
     assert_no_operation_temp_files(&scratch.vault);
 }

@@ -63,6 +63,8 @@ import javax.crypto.SecretKeyFactory;
 import javax.crypto.SecretKeyFactorySpi;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.OAEPParameterSpec;
+import javax.crypto.spec.PSource;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
@@ -155,13 +157,25 @@ public final class SoftwareKeyStore extends Provider {
     /** Set by {@link #install(String)}; the session's private storage. */
     private static File sDir;
     private static File sDataDir;
-    private static File sLegacyDir;
     private static boolean sInstalled;
     private static boolean sOwnerResolved;
     private static boolean sMarkerPrinted;
     /** True while the omitted-default lightweight first-use provider is installed. */
     private static boolean sFirstUse;
     private static final Object sFirstUseLock = new Object();
+
+    /** Immutable published owner state; replaced atomically as one volatile reference. */
+    private static volatile OwnerState sOwner;
+
+    private static final class OwnerState {
+        final IBinder binder;
+        final String pkg;
+
+        OwnerState(IBinder binder, String pkg) {
+            this.binder = binder;
+            this.pkg = pkg;
+        }
+    }
 
     private SoftwareKeyStore() {
         super(NAME, 2.0, "ACOS session-private software keystore");
@@ -184,79 +198,119 @@ public final class SoftwareKeyStore extends Provider {
         put("KeyFactory.EC", EcKeyInfoFactory.class.getName());
     }
 
+    @Override
+    public synchronized Provider.Service getService(String type, String algorithm) {
+        Provider.Service service = super.getService(type, algorithm);
+        if (service == null) {
+            // Queries for unrelated JCA services must not trigger first use.
+            return null;
+        }
+        if (sFirstUse) {
+            activateFirstUse();
+        } else {
+            ensureOwnerResolved();
+        }
+        return service;
+    }
+
     /**
-     * Install the provider for this guest process, storing keys under
-     * {@code <dataDir>/acos-keystore}. Idempotent. If a provider with the same
-     * name is already present (a zygote would have installed the real one) it
-     * is left alone.
+     * Install the stable provider registration. Idempotent. No guest storage
+     * directory is created: the owner must answer on first service use or the
+     * operation fails closed.
      */
     public static synchronized void install(String dataDir) {
         if (sInstalled) return;
-        File dir = new File(dataDir, "acos-keystore");
-        // Owner lookup needs the framework ServiceManager, whose native
-        // methods are registered in LaunchMain.run after this call. Resolve
-        // the owner on first provider use and never create the legacy
-        // app-data directory until that resolution says owner is absent.
         sDataDir = new File(dataDir);
-        sLegacyDir = dir;
         sDir = null;
-        sOwnerBinder = null;
-        sOwnerPackage = null;
-        sOwnerMode = false;
+        sOwner = null;
         sOwnerResolved = false;
         sMarkerPrinted = false;
+        sFirstUse = false;
         if (Security.getProvider(DIAGNOSTIC_NAME) != null) {
             Security.removeProvider(DIAGNOSTIC_NAME);
         }
         if (Security.getProvider(NAME) == null) {
-            Security.addProvider(new SoftwareKeyStore());
-            // AOSP's key operations are serviced by
-            // AndroidKeyStoreBCWorkaroundProvider, which is installed ahead of
-            // the general-purpose providers so a keystore key never reaches
-            // Conscrypt directly. Same position here, same reason: the purpose
-            // and validity checks have to run before any crypto does.
-            Security.insertProviderAt(new GuardProvider(), 1);
+            if (Security.addProvider(new SoftwareKeyStore()) == -1) {
+                throw new ProviderException("ACOS keystore: cannot register provider");
+            }
+        }
+        if (Security.getProvider("AndroidKeyStoreGuard") == null
+                && Security.insertProviderAt(new GuardProvider(), 1) == -1) {
+            throw new ProviderException("ACOS keystore: cannot register guard provider");
         }
         sInstalled = true;
     }
 
+    private static String packageName() {
+        String pkg = sDataDir == null ? null : sDataDir.getName();
+        if (pkg == null || pkg.isEmpty() || ".".equals(pkg) || "..".equals(pkg)) {
+            throw new ProviderException(
+                    "ACOS keystore: cannot derive package name from " + sDataDir);
+        }
+        return pkg;
+    }
+
     /**
-     * Resolve the Session owner on first use, once LaunchMain has registered
-     * framework natives. Prints the provider marker once with the resolved
-     * storage mode. A missing owner keeps the legacy app-data directory.
+     * Resolve the Session owner on first use, authenticate with OP_PING,
+     * publish the retained Binder atomically and print the provider marker.
+     * A missing owner fails closed; there is no guest-file fallback.
      */
     private static synchronized void ensureOwnerResolved() {
         if (sOwnerResolved) return;
         IBinder owner = findKeyOwnerBinder();
-        if (owner != null) {
-            String pkg = sDataDir == null ? null : sDataDir.getName();
-            if (pkg == null || pkg.isEmpty() || ".".equals(pkg) || "..".equals(pkg)) {
-                throw new ProviderException(
-                        "ACOS keystore: cannot derive package name from " + sDataDir);
-            }
-            sOwnerBinder = owner;
-            sOwnerPackage = pkg;
-            sOwnerMode = true;
-            sDir = null;
-        } else {
-            sOwnerBinder = null;
-            sOwnerPackage = null;
-            sOwnerMode = false;
-            sDir = sLegacyDir;
-            if (sDir != null) mkdirsPrivate(sDir);
+        if (owner == null) {
+            throw new ProviderException(
+                    "ACOS keystore: owner acos.keystore is unavailable");
         }
+        String pkg = packageName();
+        pingOwner(owner, pkg, "real");
+        sOwner = new OwnerState(owner, pkg);
+        sDir = null;
         sOwnerResolved = true;
         if (!sMarkerPrinted) {
             sMarkerPrinted = true;
-            System.out.println("ACOSLAUNCH MARK keystore provider=software "
-                    + (sOwnerMode ? "owner=session" : "dir=" + sDir));
+            System.out.println("ACOSLAUNCH MARK keystore provider=software owner=session");
             System.out.flush();
+        }
+    }
+
+    private static boolean pingOwner(IBinder owner, String pkg, String mode) {
+        long startNs = System.nanoTime();
+        long startEpochMs = System.currentTimeMillis();
+        int pid = android.os.Process.myPid();
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(OWNER_DESCRIPTOR);
+            data.writeString(pkg);
+            if (!owner.transact(OP_PING, data, reply, 0)) {
+                throw new ProviderException(
+                        "ACOS keystore: owner ping transaction returned false");
+            }
+            reply.readException();
+            int ok = reply.readInt();
+            if (ok != 1) {
+                throw new ProviderException("ACOS keystore: malformed owner ping reply");
+            }
+            long elapsedUs = (System.nanoTime() - startNs) / 1000L;
+            System.out.println("ACOSLAUNCH MARK keystore first-use-tx op=ping mode=" + mode
+                    + " pid=" + pid + " start_ms=" + startEpochMs
+                    + " first_use_tx_us=" + elapsedUs);
+            System.out.flush();
+            return true;
+        } catch (ProviderException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new ProviderException("ACOS keystore: owner ping failed", t);
+        } finally {
+            reply.recycle();
+            data.recycle();
         }
     }
 
     private static synchronized boolean ownerMode() {
         ensureOwnerResolved();
-        return sOwnerMode;
+        return true;
     }
 
     private static IBinder findKeyOwnerBinder() {
@@ -295,11 +349,8 @@ public final class SoftwareKeyStore extends Provider {
     public static synchronized void installFirstUse(String dataDir) {
         if (sInstalled) return;
         sDataDir = new File(dataDir);
-        sLegacyDir = new File(dataDir, "acos-keystore");
         sDir = null;
-        sOwnerBinder = null;
-        sOwnerPackage = null;
-        sOwnerMode = false;
+        sOwner = null;
         sOwnerResolved = false;
         sMarkerPrinted = false;
         sFirstUse = true;
@@ -307,114 +358,53 @@ public final class SoftwareKeyStore extends Provider {
             Security.removeProvider(DIAGNOSTIC_NAME);
         }
         if (Security.getProvider(NAME) == null) {
-            Security.addProvider(new FirstUseProvider());
+            if (Security.addProvider(new SoftwareKeyStore()) == -1) {
+                throw new ProviderException("ACOS keystore: cannot register provider");
+            }
+        }
+        if (Security.getProvider("AndroidKeyStoreGuard") == null
+                && Security.insertProviderAt(new GuardProvider(), 1) == -1) {
+            throw new ProviderException("ACOS keystore: cannot register guard provider");
         }
         sInstalled = true;
     }
 
-    private static final class FirstUseProvider extends Provider {
-        private static final long serialVersionUID = 1L;
-
-        FirstUseProvider() {
-            super(NAME, 2.0, "ACOS AndroidKeyStore lightweight first-use hook");
-            putService(new FirstUseService(this, "KeyStore", NAME));
-            putService(new FirstUseService(this, "KeyGenerator", "AES"));
-            putService(new FirstUseService(this, "KeyGenerator", "HmacSHA256"));
-            putService(new FirstUseService(this, "KeyGenerator", "HmacSHA384"));
-            putService(new FirstUseService(this, "KeyGenerator", "HmacSHA512"));
-            putService(new FirstUseService(this, "KeyGenerator", "HmacSHA1"));
-            putService(new FirstUseService(this, "KeyPairGenerator", "RSA"));
-            putService(new FirstUseService(this, "KeyPairGenerator", "EC"));
-            putService(new FirstUseService(this, "SecretKeyFactory", "AES"));
-            putService(new FirstUseService(this, "SecretKeyFactory", "HmacSHA256"));
-            putService(new FirstUseService(this, "SecretKeyFactory", "HmacSHA384"));
-            putService(new FirstUseService(this, "SecretKeyFactory", "HmacSHA512"));
-            putService(new FirstUseService(this, "SecretKeyFactory", "HmacSHA1"));
-            putService(new FirstUseService(this, "KeyFactory", "RSA"));
-            putService(new FirstUseService(this, "KeyFactory", "EC"));
-        }
-    }
-
-    private static final class FirstUseService extends Provider.Service {
-        private final String serviceType;
-        private final String serviceAlgorithm;
-
-        FirstUseService(Provider provider, String type, String algorithm) {
-            super(provider, type, algorithm, SoftwareKeyStore.class.getName(), null, null);
-            this.serviceType = type;
-            this.serviceAlgorithm = algorithm;
-        }
-
-        @Override
-        public Object newInstance(Object parameter) throws java.security.NoSuchAlgorithmException {
-            Provider real = activateFirstUse();
-            Provider.Service service = real.getService(serviceType, serviceAlgorithm);
-            if (service == null) {
-                throw new java.security.NoSuchAlgorithmException(
-                        "AndroidKeyStore has no " + serviceType + "." + serviceAlgorithm);
-            }
-            return service.newInstance(parameter);
-        }
-    }
-
     /**
-     * First real use: send ONE authenticated owner transaction to the
-     * Session Controller first-use hook, then swap the lightweight provider for
-     * the real software provider. Any failure fails closed: no guest app-data
+     * First real use: send ONE authenticated OP_PING transaction, publish the
+     * retained owner atomically inside the already-registered provider, and
+     * clear the first-use flag. Provider registration never changes, so there
+     * is no lookup race gap. Any failure fails closed: no guest app-data
      * fallback directory is created and no fake success is returned.
      */
     private static Provider activateFirstUse() {
         synchronized (sFirstUseLock) {
             if (!sFirstUse) {
+                ensureOwnerResolved();
                 Provider existing = Security.getProvider(NAME);
                 if (existing instanceof SoftwareKeyStore) return existing;
                 throw new ProviderException("ACOS keystore: first-use provider is inconsistent");
             }
-            String pkg = sDataDir == null ? null : sDataDir.getName();
-            if (pkg == null || pkg.isEmpty() || ".".equals(pkg) || "..".equals(pkg)) {
-                throw new ProviderException("ACOS keystore: cannot derive package name from " + sDataDir);
-            }
+            String pkg = packageName();
             IBinder owner = findKeyOwnerBinder();
             if (owner == null) {
                 throw new ProviderException(
                         "ACOS keystore: first-use owner acos.keystore is unavailable");
             }
-            Parcel data = Parcel.obtain();
-            Parcel reply = Parcel.obtain();
-            try {
-                data.writeInterfaceToken(OWNER_DESCRIPTOR);
-                data.writeString(pkg);
-                if (!owner.transact(OP_LIST_ALIASES, data, reply, 0)) {
-                    throw new ProviderException(
-                            "ACOS keystore: first-use owner transaction returned false");
-                }
-                reply.readException();
-                int count = reply.readInt();
-                if (count < 0 || count > 1024) {
-                    throw new ProviderException("ACOS keystore: malformed first-use owner reply");
-                }
-                for (int i = 0; i < count; i++) {
-                    reply.readString();
-                }
-            } catch (ProviderException e) {
-                throw e;
-            } catch (Throwable t) {
-                throw new ProviderException("ACOS keystore: first-use activation failed", t);
-            } finally {
-                reply.recycle();
-                data.recycle();
-            }
-            SoftwareKeyStore real = new SoftwareKeyStore();
-            Security.removeProvider(NAME);
-            Security.addProvider(real);
-            Security.insertProviderAt(new GuardProvider(), 1);
+            pingOwner(owner, pkg, "first-use");
+            sOwner = new OwnerState(owner, pkg);
             sFirstUse = false;
-            sInstalled = true;
-            sOwnerBinder = null;
-            sOwnerPackage = null;
-            sOwnerMode = false;
-            sOwnerResolved = false;
-            return real;
+            sOwnerResolved = true;
+            sDir = null;
+            if (!sMarkerPrinted) {
+                sMarkerPrinted = true;
+                System.out.println("ACOSLAUNCH MARK keystore provider=software owner=session");
+                System.out.flush();
+            }
+            Provider existing = Security.getProvider(NAME);
+            if (!(existing instanceof SoftwareKeyStore)) {
+                throw new ProviderException("ACOS keystore: registered provider is inconsistent");
+            }
+            return existing;
         }
     }
 
@@ -471,19 +461,7 @@ public final class SoftwareKeyStore extends Provider {
     }
 
     private static synchronized File dir() {
-        ensureOwnerResolved();
-        if (ownerMode()) {
-            throw new ProviderException("ACOS keystore: legacy directory requested in owner mode");
-        }
-        if (sDir == null) {
-            // Defensive: install() normally ran before any app code. A provider
-            // without a directory would silently lose keys, so keep it inside
-            // the session's private data root.
-            sDir = sLegacyDir != null
-                    ? sLegacyDir : new File("/data/app-data/acos-keystore");
-            mkdirsPrivate(sDir);
-        }
-        return sDir;
+        throw new ProviderException("ACOS keystore: legacy guest storage is disabled");
     }
 
     /**
@@ -639,6 +617,7 @@ public final class SoftwareKeyStore extends Provider {
     private static final int OP_UPDATE = 15;
     private static final int OP_FINISH = 16;
     private static final int OP_ABORT = 17;
+    private static final int OP_PING = 18;
 
     private static final int OP_KIND_CIPHER_ENCRYPT = 1;
     private static final int OP_KIND_CIPHER_DECRYPT = 2;
@@ -691,6 +670,13 @@ public final class SoftwareKeyStore extends Provider {
 
     private static OwnerOpResult ownerBegin(long handleId, int generation, int opKind,
             String transformation, byte[] iv, int tagLen) {
+        return ownerBegin(handleId, generation, opKind, transformation, iv, tagLen,
+                null, null, new byte[0]);
+    }
+
+    private static OwnerOpResult ownerBegin(long handleId, int generation, int opKind,
+            String transformation, byte[] iv, int tagLen, String oaepDigest,
+            String oaepMgfDigest, byte[] oaepLabel) {
         Parcel data = ownerNewParcel();
         data.writeLong(handleId);
         data.writeInt(generation);
@@ -698,7 +684,25 @@ public final class SoftwareKeyStore extends Provider {
         data.writeString(transformation == null ? "" : transformation);
         data.writeByteArray(iv == null ? new byte[0] : iv);
         data.writeInt(tagLen);
+        data.writeString(oaepDigest);
+        data.writeString(oaepMgfDigest);
+        data.writeByteArray(oaepLabel == null ? new byte[0] : oaepLabel);
         return ownerOpCall(OP_BEGIN, data);
+    }
+
+    private static String normalizeOaepDigestForWire(String digest)
+            throws InvalidAlgorithmParameterException {
+        if (digest == null) {
+            throw new InvalidAlgorithmParameterException("OAEP digest is missing");
+        }
+        String upper = digest.toUpperCase(java.util.Locale.US);
+        if ("SHA-1".equals(upper) || "SHA1".equals(upper)) return "SHA-1";
+        if ("SHA-224".equals(upper) || "SHA224".equals(upper)) return "SHA-224";
+        if ("SHA-256".equals(upper) || "SHA256".equals(upper)) return "SHA-256";
+        if ("SHA-384".equals(upper) || "SHA384".equals(upper)) return "SHA-384";
+        if ("SHA-512".equals(upper) || "SHA512".equals(upper)) return "SHA-512";
+        throw new InvalidAlgorithmParameterException(
+                "unsupported OAEP digest " + digest);
     }
 
     private static OwnerOpResult ownerUpdateAad(long opId, byte[] aad, int off, int len) {
@@ -785,10 +789,6 @@ public final class SoftwareKeyStore extends Provider {
     private static final int ENTRY_PRIVATE = 2;
     private static final int ENTRY_CERTIFICATE = 3;
 
-    private static IBinder sOwnerBinder;
-    private static String sOwnerPackage;
-    private static boolean sOwnerMode;
-
     private static final String STORE_FILE = "entries.properties";
     private static final String STORE_TMP_PREFIX = "entries.properties.tmp";
     private static final int STORE_FILE_MODE = 0600;
@@ -800,77 +800,37 @@ public final class SoftwareKeyStore extends Provider {
     private static final LinkedHashMap<String, Entry> ENTRIES = new LinkedHashMap<>();
     private static boolean sLoaded;
 
-    /**
-     * Test-only state reset for the atomic-persistence probe. Clears the
-     * in-memory cache and points the provider at a private scratch directory;
-     * no product path calls this.
-     */
-    public static synchronized void resetForTest(File dir) {
-        sFirstUse = false;
-        sOwnerMode = false;
-        sOwnerResolved = true;
-        sOwnerBinder = null;
-        sOwnerPackage = null;
-        sDir = dir;
-        sLegacyDir = dir;
-        sDataDir = dir == null ? null : dir.getParentFile();
-        sLoaded = false;
-        sPersistenceFault = null;
-        ENTRIES.clear();
-    }
-
-    /** Test-only mode query for the probe's owner/local fidelity branches. */
+    /** Read-only mode query for the probe's fidelity branches. */
     public static synchronized boolean ownerModeForTest() {
         return ownerMode();
     }
 
-    /**
-     * Test-only restoration after {@link #resetForTest} exercised the legacy
-     * disk path. Points the provider back at the installed app-data root so the
-     * next call resolves the Session owner again.
-     */
-    public static synchronized void restoreOwnerModeForTest(File appDataDir) {
-        sFirstUse = false;
-        sDataDir = appDataDir;
-        sLegacyDir = appDataDir == null ? null : new File(appDataDir, "acos-keystore");
-        sDir = null;
-        sOwnerBinder = null;
-        sOwnerPackage = null;
-        sOwnerMode = false;
-        sOwnerResolved = false;
-        sLoaded = false;
-        sPersistenceFault = null;
-        ENTRIES.clear();
-    }
-
-    /** Test-only one-shot fault point; see {@link #checkInjectedFault}. */
-    public static synchronized void injectPersistenceFaultForTest(String point) {
-        sPersistenceFault = point;
-    }
-
     private static void checkInjectedFault(String point) throws java.io.IOException {
-        if (point.equals(sPersistenceFault)) {
-            sPersistenceFault = null;
-            throw new java.io.IOException("ACOS keystore injected fault: " + point);
-        }
+        // Fault injection moved to the Rust owner tests; no guest seam remains.
+        throw new ProviderException("ACOS keystore: legacy guest storage is disabled");
     }
 
     // ----------------------------------------------------- session owner wire
 
     private static Parcel ownerNewParcel() {
+        OwnerState owner = sOwner;
+        if (owner == null) {
+            throw new ProviderException("ACOS keystore: owner state is unavailable");
+        }
         Parcel p = Parcel.obtain();
         p.writeInterfaceToken(OWNER_DESCRIPTOR);
-        p.writeString(sOwnerPackage);
+        p.writeString(owner.pkg);
         return p;
     }
 
     private static Parcel ownerTransact(int code, Parcel data) {
+        OwnerState owner = sOwner;
         Parcel reply = Parcel.obtain();
         try {
-            if (sOwnerBinder == null) {
+            if (owner == null) {
                 throw new ProviderException("ACOS keystore: owner binder is unavailable");
             }
-            if (!sOwnerBinder.transact(code, data, reply, 0)) {
+            if (!owner.binder.transact(code, data, reply, 0)) {
                 throw new ProviderException(
                         "ACOS keystore: owner transact " + code + " returned false");
             }
@@ -3783,6 +3743,9 @@ public final class SoftwareKeyStore extends Provider {
             }
             byte[] iv = new byte[0];
             int tagLen = 0;
+            String oaepDigest = null;
+            String oaepMgfDigest = null;
+            byte[] oaepLabel = new byte[0];
             if (spec instanceof GCMParameterSpec) {
                 GCMParameterSpec gcm = (GCMParameterSpec) spec;
                 if (gcm.getIV() != null) iv = gcm.getIV();
@@ -3790,12 +3753,35 @@ public final class SoftwareKeyStore extends Provider {
             } else if (spec instanceof IvParameterSpec) {
                 byte[] supplied = ((IvParameterSpec) spec).getIV();
                 if (supplied != null) iv = supplied;
+            } else if (spec instanceof OAEPParameterSpec) {
+                OAEPParameterSpec oaep = (OAEPParameterSpec) spec;
+                oaepDigest = normalizeOaepDigestForWire(oaep.getDigestAlgorithm());
+                AlgorithmParameterSpec mgf = oaep.getMGFParameters();
+                if (!(mgf instanceof java.security.spec.MGF1ParameterSpec)) {
+                    throw new InvalidAlgorithmParameterException(
+                            "unsupported OAEP MGF parameters");
+                }
+                oaepMgfDigest = normalizeOaepDigestForWire(
+                        ((java.security.spec.MGF1ParameterSpec) mgf).getDigestAlgorithm());
+                PSource source = oaep.getPSource();
+                if (source != null && !(source instanceof PSource.PSpecified)) {
+                    throw new InvalidAlgorithmParameterException(
+                            "unsupported OAEP parameter source");
+                }
+                if (source != null) {
+                    byte[] label = ((PSource.PSpecified) source).getValue();
+                    if (label != null && label.length > 0) {
+                        throw new InvalidAlgorithmParameterException(
+                                "unsupported non-empty OAEP label");
+                    }
+                }
             }
             int opKind = encrypting ? OP_KIND_CIPHER_ENCRYPT : OP_KIND_CIPHER_DECRYPT;
             OwnerOpResult result;
             try {
                 result = ownerBegin(e.handleId, e.generation, opKind,
-                        currentTransformation(), iv, tagLen);
+                        currentTransformation(), iv, tagLen,
+                        oaepDigest, oaepMgfDigest, oaepLabel);
             } catch (IllegalStateException ex) {
                 throw new android.security.keystore.KeyPermanentlyInvalidatedException();
             }
@@ -3871,6 +3857,10 @@ public final class SoftwareKeyStore extends Provider {
             }
             try {
                 return params.getParameterSpec(IvParameterSpec.class);
+            } catch (Throwable ignored) {
+            }
+            try {
+                return params.getParameterSpec(OAEPParameterSpec.class);
             } catch (Throwable t) {
                 return null;
             }
