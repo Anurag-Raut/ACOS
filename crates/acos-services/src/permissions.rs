@@ -392,6 +392,10 @@ pub struct PermissionStore {
     /// -> `Context.checkCallingPermission`), and only the package manager knows
     /// which package (and which install-time grants) a uid names.
     pub uid_grants: Vec<(i32, String, Vec<String>)>,
+    /// Verified active microG packages and their allowed location permissions:
+    /// `(uid, package, permissions)`. Empty unless a verified microG Session is
+    /// active.
+    pub microg_verified: Vec<(i32, String, Vec<String>)>,
 }
 
 impl PermissionStore {
@@ -414,6 +418,7 @@ impl PermissionStore {
             mutations: Vec::new(),
             dialogs: false,
             uid_grants: Vec::new(),
+            microg_verified: Vec::new(),
         }
     }
 
@@ -745,6 +750,11 @@ impl PermissionStore {
         self.uid_grants = grants;
     }
 
+    /// Publish the verified active microG package table (cleared on detach).
+    pub fn set_microg_verified(&mut self, packages: Vec<(i32, String, Vec<String>)>) {
+        self.microg_verified = packages;
+    }
+
     /// Resolve the single package that owns `uid` in the published UID table.
     #[must_use]
     pub fn package_for_uid(&self, uid: u32) -> Option<String> {
@@ -828,12 +838,32 @@ impl PermissionStore {
             }
             return PERMISSION_DENIED;
         }
-        for (_, package, grants) in owned {
-            if package == &self.package {
-                if self.check(permission) == PERMISSION_GRANTED {
-                    return PERMISSION_GRANTED;
-                }
-            } else if grants.iter().any(|p| p == permission)
+        for (owner, package, grants) in owned {
+            if package == &self.package && self.check(permission) == PERMISSION_GRANTED {
+                return PERMISSION_GRANTED;
+            }
+            let explicit_denial = package == &self.package
+                && self
+                    .entries
+                    .get(permission)
+                    .is_some_and(|entry| !entry.granted);
+            let verified_microg_grant = crate::modules::gms::is_microg_location_permission(
+                permission,
+            ) && !explicit_denial
+                && grants.iter().any(|p| p == permission)
+                && self
+                    .microg_verified
+                    .iter()
+                    .any(|(uid, name, allowed)| {
+                        uid == owner
+                            && name == package
+                            && allowed.iter().any(|p| p == permission)
+                    });
+            if verified_microg_grant {
+                return PERMISSION_GRANTED;
+            }
+            if package != &self.package
+                && grants.iter().any(|p| p == permission)
                 && (!crate::pms::is_application_uid(app_id)
                     || Self::is_install_time_grantable(permission))
             {

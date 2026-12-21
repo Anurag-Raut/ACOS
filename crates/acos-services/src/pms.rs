@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use acos_aidl::MethodInfo;
 use acos_apk::manifest::DeclaredPermission;
 use acos_parcel::Parcel;
+use sha2::{Digest, Sha256};
 
 /// The parsed `<meta-data>` model, re-exported so a crate that only depends on
 /// `acos-services` (the ART launcher building the guest's `ProviderInfo`s) can
@@ -1561,6 +1562,31 @@ impl InstalledPackage {
     }
 }
 
+/// One microG APK verified against the pinned release identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrogVerifiedPackage {
+    pub package: String,
+    pub uid: i32,
+    pub file_sha256: [u8; 32],
+    pub signer_sha256: [u8; 32],
+    pub location_permissions: Vec<String>,
+}
+
+/// Staged microG pair whose exact bytes must be installed before activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrogPending {
+    pub identities: Vec<crate::modules::gms::MicrogApkIdentity>,
+    pub verified: Vec<MicrogVerifiedPackage>,
+}
+
+/// Active microG identity verification and the grants it added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrogActivation {
+    pub packages: Vec<MicrogVerifiedPackage>,
+    /// Prior location-permission grant state per package, restored on detach.
+    pub prior_location_grants: Vec<(String, Vec<String>)>,
+}
+
 /// The installed-package table of one session.
 #[derive(Debug, Clone)]
 pub struct PmsState {
@@ -1594,6 +1620,10 @@ pub struct PmsState {
     /// `None` in a bare state machine; nothing is recorded then.
     pub prompts:
         Option<std::sync::Arc<std::sync::Mutex<crate::capability_prompts::CapabilityPromptState>>>,
+    /// Staged microG pair waiting for exact installed bytes.
+    pub microg_pending: Option<MicrogPending>,
+    /// Verified active microG pair and its prior location-grant state.
+    pub microg_active: Option<MicrogActivation>,
 }
 
 impl PmsState {
@@ -1660,6 +1690,8 @@ impl PmsState {
             dex_loads: Vec::new(),
             component_settings: Vec::new(),
             prompts: None,
+            microg_pending: None,
+            microg_active: None,
         }
     }
 
@@ -1741,6 +1773,8 @@ impl PmsState {
             dex_loads: Vec::new(),
             component_settings: Vec::new(),
             prompts: None,
+            microg_pending: None,
+            microg_active: None,
         })
     }
 
@@ -1748,6 +1782,209 @@ impl PmsState {
     /// `path`). PERF-REL3c: a launch reads its source APK once.
     pub fn from_opened(path: impl AsRef<Path>, apk: &acos_apk::Apk) -> Result<Self> {
         Self::from_opened_with_uid(path, apk, FIXTURE_UID)
+    }
+
+    /// Inspect the verified microG pair for this session. Installed packages
+    /// must open the exact inspected bytes; activation is immediate only when
+    /// both packages are already installed and verified, otherwise it waits
+    /// for `install_extra_with`.
+    pub fn prepare_microg(
+        &mut self,
+        identities: Vec<crate::modules::gms::MicrogApkIdentity>,
+    ) -> Result<()> {
+        let expected = [crate::modules::gms::SYNTHETIC_PACKAGE, crate::modules::gms::VENDING_PACKAGE];
+        if identities.len() != expected.len()
+            || expected
+                .iter()
+                .any(|package| !identities.iter().any(|identity| identity.package == *package))
+        {
+            return Err(pms_bad_request(
+                "installPackage",
+                "microG verification requires exactly the Services and Companion package pair",
+            ));
+        }
+        let mut verified = Vec::new();
+        for identity in &identities {
+            let Some(record) = self
+                .packages
+                .iter()
+                .find(|record| record.package.package_name == identity.package)
+            else {
+                continue;
+            };
+            let apk = acos_apk::Apk::open(&record.apk_path).map_err(|error| {
+                pms_bad_request(
+                    "installPackage",
+                    format!(
+                        "open installed microG APK {}: {error}",
+                        record.apk_path.display()
+                    ),
+                )
+            })?;
+            let opened_digest: [u8; 32] = Sha256::digest(apk.raw_bytes()).into();
+            if opened_digest != identity.file_sha256 {
+                return Err(pms_bad_request(
+                    "installPackage",
+                    format!(
+                        "installed microG APK {} bytes changed between inspection and install (sha256 {} != {})",
+                        identity.package,
+                        crate::modules::gms::hex_encode(&opened_digest),
+                        identity.file_sha256_hex()
+                    ),
+                ));
+            }
+            let opened = crate::modules::gms::verify_microg_opened_apk(&apk, &identity.package)
+                .map_err(|error| pms_bad_request("installPackage", error))?;
+            if opened.signer_sha256 != identity.signer_sha256
+                || opened.version_code != identity.version_code
+                || opened.location_permissions != identity.location_permissions
+            {
+                return Err(pms_bad_request(
+                    "installPackage",
+                    format!(
+                        "installed microG APK {} identity does not match inspected identity",
+                        identity.package
+                    ),
+                ));
+            }
+            verified.push(MicrogVerifiedPackage {
+                package: identity.package.clone(),
+                uid: record.app.uid,
+                file_sha256: opened.file_sha256,
+                signer_sha256: opened.signer_sha256,
+                location_permissions: opened.location_permissions,
+            });
+        }
+        self.microg_active = None;
+        self.microg_pending = Some(MicrogPending { identities, verified });
+        self.try_activate_microg()?;
+        self.publish_uid_grants();
+        Ok(())
+    }
+
+    /// Pending microG identities, if activation is waiting for both installs.
+    #[must_use]
+    pub fn microg_pending(&self) -> Option<&MicrogPending> {
+        self.microg_pending.as_ref()
+    }
+
+    /// Verified active microG identities, if the pair is active.
+    #[must_use]
+    pub fn microg_active(&self) -> Option<&MicrogActivation> {
+        self.microg_active.as_ref()
+    }
+
+    /// Verified active microG packages as `(uid, package, allowed permissions)`.
+    #[must_use]
+    pub fn microg_verified_grants(&self) -> Vec<(i32, String, Vec<String>)> {
+        self.microg_active
+            .as_ref()
+            .map(|active| {
+                active
+                    .packages
+                    .iter()
+                    .map(|package| {
+                        (
+                            package.uid,
+                            package.package.clone(),
+                            package.location_permissions.clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Activate the pending pair once both verified packages are installed.
+    fn try_activate_microg(&mut self) -> Result<()> {
+        let Some(pending) = self.microg_pending.clone() else {
+            return Ok(());
+        };
+        if pending.identities.len() != 2 || pending.verified.len() != pending.identities.len() {
+            return Ok(());
+        }
+        for verified in &pending.verified {
+            let Some(record) = self
+                .packages
+                .iter()
+                .find(|record| record.package.package_name == verified.package)
+            else {
+                return Ok(());
+            };
+            if record.app.uid != verified.uid {
+                return Err(pms_bad_request(
+                    "installPackage",
+                    format!(
+                        "microG package {} uid changed before activation",
+                        verified.package
+                    ),
+                ));
+            }
+        }
+        let mut prior_location_grants = Vec::new();
+        for verified in &pending.verified {
+            let Some(record) = self
+                .packages
+                .iter_mut()
+                .find(|record| record.package.package_name == verified.package)
+            else {
+                continue;
+            };
+            let prior: Vec<String> = record
+                .granted_permissions
+                .iter()
+                .filter(|permission| {
+                    crate::modules::gms::is_microg_location_permission(permission)
+                })
+                .cloned()
+                .collect();
+            for permission in &verified.location_permissions {
+                if !record
+                    .granted_permissions
+                    .iter()
+                    .any(|granted| granted == permission)
+                {
+                    record.granted_permissions.push(permission.clone());
+                }
+            }
+            prior_location_grants.push((verified.package.clone(), prior));
+        }
+        self.microg_active = Some(MicrogActivation {
+            packages: pending.verified,
+            prior_location_grants,
+        });
+        self.microg_pending = None;
+        Ok(())
+    }
+
+    /// Clear pending and active microG state, restoring prior location grants.
+    pub fn deactivate_microg(&mut self) {
+        let active = self.microg_active.take();
+        self.microg_pending = None;
+        if let Some(active) = active {
+            for (package, prior) in &active.prior_location_grants {
+                let Some(record) = self
+                    .packages
+                    .iter_mut()
+                    .find(|record| record.package.package_name == *package)
+                else {
+                    continue;
+                };
+                record.granted_permissions.retain(|permission| {
+                    !crate::modules::gms::is_microg_location_permission(permission)
+                });
+                for permission in prior {
+                    if !record
+                        .granted_permissions
+                        .iter()
+                        .any(|granted| granted == permission)
+                    {
+                        record.granted_permissions.push(permission.clone());
+                    }
+                }
+            }
+        }
+        self.publish_uid_grants();
     }
 
     /// Install an extra package into this session: an APK given at launch, or a
@@ -1833,12 +2070,80 @@ impl PmsState {
                 ),
             ));
         }
+        let microg_verified = if crate::modules::gms::is_microg_package(&package) {
+            if let Some(pending) = self.microg_pending.as_ref() {
+                let identity = pending
+                    .identities
+                    .iter()
+                    .find(|identity| identity.package == package)
+                    .cloned()
+                    .ok_or_else(|| {
+                        pms_bad_request(
+                            "installPackage",
+                            format!(
+                                "microG APK {package} is not part of the staged package pair"
+                            ),
+                        )
+                    })?;
+                let opened_digest: [u8; 32] = Sha256::digest(apk.raw_bytes()).into();
+                if opened_digest != identity.file_sha256 {
+                    return Err(pms_bad_request(
+                        "installPackage",
+                        format!(
+                            "microG APK {package} bytes changed between inspection and install (sha256 {} != {})",
+                            crate::modules::gms::hex_encode(&opened_digest),
+                            identity.file_sha256_hex()
+                        ),
+                    ));
+                }
+                let opened =
+                    crate::modules::gms::verify_microg_opened_apk(&apk, &package).map_err(
+                        |error| {
+                            pms_bad_request(
+                                "installPackage",
+                                format!(
+                                    "microG APK {package} failed identity verification at install: {error}"
+                                ),
+                            )
+                        },
+                    )?;
+                if opened.signer_sha256 != identity.signer_sha256
+                    || opened.version_code != identity.version_code
+                    || opened.location_permissions != identity.location_permissions
+                {
+                    return Err(pms_bad_request(
+                        "installPackage",
+                        format!(
+                            "microG APK {package} identity changed between inspection and install"
+                        ),
+                    ));
+                }
+                Some(MicrogVerifiedPackage {
+                    package: package.clone(),
+                    uid,
+                    file_sha256: opened.file_sha256,
+                    signer_sha256: opened.signer_sha256,
+                    location_permissions: opened.location_permissions,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.uid_packages.push((uid, package));
         self.packages.push(record);
+        if let (Some(verified), Some(pending)) = (microg_verified, self.microg_pending.as_mut()) {
+            pending
+                .verified
+                .retain(|entry| entry.package != verified.package);
+            pending.verified.push(verified);
+        }
         // BINDERPID: the uid -> package/grant table the per-uid permission check
         // reads must learn about the new package at the same moment the uid
         // table does, or `checkCallingPermission` from that package's process
         // answers from the wrong app's grants.
+        self.try_activate_microg()?;
         self.publish_uid_grants();
         Ok(uid)
     }
@@ -2016,7 +2321,11 @@ impl PmsState {
             self.primary -= 1;
         }
         self.uid_packages.retain(|(_, pkg)| pkg != package);
-        self.publish_uid_grants();
+        if crate::modules::gms::is_microg_package(package) {
+            self.deactivate_microg();
+        } else {
+            self.publish_uid_grants();
+        }
         true
     }
 
@@ -2229,6 +2538,26 @@ impl PmsState {
             // anything this session knows.
             return DENIED;
         };
+        if crate::modules::gms::is_microg_location_permission(permission) {
+            if let Some(active) = self.microg_active.as_ref() {
+                let verified = active.packages.iter().any(|package| {
+                    package.package == record.package.package_name
+                        && package.uid == record.app.uid
+                        && package
+                            .location_permissions
+                            .iter()
+                            .any(|allowed| allowed == permission)
+                });
+                if verified
+                    && record
+                        .granted_permissions
+                        .iter()
+                        .any(|granted| granted == permission)
+                {
+                    return GRANTED;
+                }
+            }
+        }
         if !is_application_uid(record.app.uid as u32)
             && record.granted_permissions.iter().any(|p| p == permission)
         {
@@ -2302,6 +2631,7 @@ impl PmsState {
         };
         if let Ok(mut store) = store.lock() {
             store.set_uid_grants(self.uid_grants());
+            store.set_microg_verified(self.microg_verified_grants());
         }
     }
 
@@ -2557,6 +2887,8 @@ impl PmsService {
         state.runtime_permissions = guard.runtime_permissions.clone();
         // S3: so does the session's probe counter (`gms_probed`).
         state.prompts = guard.prompts.clone();
+        state.microg_pending = guard.microg_pending.clone();
+        state.microg_active = guard.microg_active.clone();
         // MODFILL: the feature table outlives a package replacement too. A
         // service module turns its system features on at attach
         // (`ModuleManifest::features`), and the session attaches its modules
@@ -2606,6 +2938,7 @@ impl PmsService {
             store.set_install_time(&package, &declared_install_time);
             store.set_declared_permissions(&package, &declared);
             store.set_uid_grants(state.uid_grants());
+            store.set_microg_verified(state.microg_verified_grants());
         }
         *guard = state;
         Ok(())
