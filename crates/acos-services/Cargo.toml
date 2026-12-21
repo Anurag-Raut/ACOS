@@ -19,7 +19,7 @@ acos-sfgeom = { path = "../acos-sfgeom" }
 acos-shm = { path = "../acos-shm" }
 acos-wm = { path = "../acos-wm" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-rustix = { version = "1.1", features = ["net", "time"] }
+rustix = { version = "1.1", features = ["fs", "net", "process", "time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"

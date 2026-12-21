@@ -1877,6 +1877,20 @@ fn provider_spec_of(state: &acos_services::pms::PmsState) -> String {
 /// The per-session half of [`launch`].///
 /// `prebuilt` is `Some` only in a child of the ZM2 host template: the child
 /// installs its own APK into its private CoW copy of that empty service graph.
+/// Removes a plain launch's temporary keystore vault when the launch returns,
+/// including paths that retain the run tree for a guest crash.
+struct KeystoreVaultGuard {
+    path: Option<PathBuf>,
+}
+
+impl Drop for KeystoreVaultGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = crate::session_data::remove_tree(&path);
+        }
+    }
+}
+
 pub(crate) fn launch_session(
     root: &ArtRoot,
     opts: &LaunchOpts,
@@ -1923,12 +1937,16 @@ pub(crate) fn launch_session(
         Some(d) => root.run_dir_at(&d.join("run"), "launch")?,
         None => root.new_run_dir("launch")?,
     };
-    let app_data = match std::env::var_os(ENV_APP_DATA_DIR).map(PathBuf::from) {
-        Some(path) if !path.as_os_str().is_empty() => {
-            crate::session_data::validate_owned_private_root(&path)?;
-            path
+    let app_data_from_env = match std::env::var_os(ENV_APP_DATA_DIR).map(PathBuf::from) {
+        Some(path) if !path.as_os_str().is_empty() => Some(path),
+        _ => None,
+    };
+    let app_data = match &app_data_from_env {
+        Some(path) => {
+            crate::session_data::validate_owned_private_root(path)?;
+            path.clone()
         }
-        _ => {
+        None => {
             let path = run.dir("app-data");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
             crate::session_data::validate_owned_private_root(&path)?;
@@ -1961,6 +1979,29 @@ pub(crate) fn launch_session(
     let source_apk = acos_services::apk_facts::open_shared(&opts.apk)
         .map_err(|e| Error::Layout(format!("app APK: open {}: {e}", opts.apk.display())))?;
     acos_services::modules::auto_attach::auto_attach_specs(&source_apk, &mut module_specs);
+    // K2A: `security.keystore:real` gets a Session-private host vault outside
+    // every guest bind mount. A Session-managed app-data path owns its vault
+    // through `SessionData`; a plain run keeps the vault as a sibling of the
+    // run tree (never inside crash retention) and removes it on every launch
+    // return. The launcher always overwrites any requested path.
+    let keystore_vault = if acos_services::modules::keystore::keystore_requested(&module_specs) {
+        let base = app_data_from_env
+            .as_deref()
+            .unwrap_or_else(|| run.path());
+        let vault = crate::session_data::keystore_vault_root_for(base);
+        acos_services::modules::keystore::inject_vault_dir(&mut module_specs, &vault)
+            .map_err(|error| Error::Layout(format!("services: {error}")))?;
+        Some(vault)
+    } else {
+        None
+    };
+    let _keystore_vault_guard = KeystoreVaultGuard {
+        path: if app_data_from_env.is_none() {
+            keystore_vault.clone()
+        } else {
+            None
+        },
+    };
     // WV8: the `webview` module owns the session's WebView socket and the
     // provider package. With it `off` (the default) neither exists, which is
     // Android's own "no WebView provider" path: no `com.android.webview` in the
