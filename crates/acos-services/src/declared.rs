@@ -24,8 +24,14 @@
 //! * `IAppOpsService.noteOperation` / `startOperation` use the same checks and
 //!   return `android.app.SyncNotedAppOp` with the resolved mode. A denied call
 //!   does not grant anything; an allowed `startOperation` is tracked by owner
-//!   and binder token until a matching `finishOperation`. Proxy note/start/
-//!   finish, `set*`/watching/history calls stay rejected with
+//!   and binder token until a matching `finishOperation`.
+//! * `IAppOpsService.noteProxyOperation` / `startProxyOperation` /
+//!   `finishProxyOperation` accept a one-hop `AttributionSource` chain, validate
+//!   the proxy caller with the Android 14 r75 `verifyIncomingProxyUid` rules,
+//!   reject unsupported chains and untrusted skip requests, and resolve both
+//!   proxy and proxied grant modes. Allowed starts track both actors and are
+//!   removed by a matching finish; a rejected start tracks neither actor.
+//!   `set*`/watching/history calls stay rejected with
 //!   [`ServiceError::UnsupportedAndroidApi`]; no callback is delivered.
 //! * `IPermissionManager.getPermissionFlags` → 0, `shouldShowRequestPermission-
 //!   Rationale` → false, and the runtime-permission mutators are **recorded**
@@ -57,6 +63,8 @@ pub const MODE_ALLOWED: i32 = 0;
 pub const MODE_IGNORED: i32 = 1;
 /// `AppOpsManager.MODE_ERRORED`.
 pub const MODE_ERRORED: i32 = 2;
+/// `AppOpsManager.MODE_DEFAULT` (kept for `startIfModeDefault` semantics).
+const MODE_DEFAULT: i32 = 3;
 
 /// `PackageManager.PERMISSION_GRANTED`.
 pub const PERMISSION_GRANTED: i32 = 0;
@@ -134,6 +142,48 @@ fn direct_token_arg(
         Some(Value::Binder(Some(token))) if !token.is_null() => Ok(*token),
         other => Err(direct_bad_arg(interface, method, index, "binder token", other)),
     }
+}
+
+fn direct_bool_arg(
+    args: &[Value],
+    index: usize,
+    interface: &str,
+    method: &MethodInfo,
+) -> Result<bool> {
+    match args.get(index) {
+        Some(Value::Bool(value)) => Ok(*value),
+        other => Err(direct_bad_arg(interface, method, index, "bool", other)),
+    }
+}
+
+fn direct_attribution_source_arg(
+    args: &[Value],
+    index: usize,
+    interface: &str,
+    method: &MethodInfo,
+) -> Result<crate::parcelable::AttributionSourceData> {
+    let value = args.get(index).ok_or_else(|| {
+        direct_bad_arg(interface, method, index, "AttributionSource", None)
+    })?;
+    if !matches!(
+        value,
+        Value::TypedObject(_) | Value::Parcelable(_) | Value::NamedParcelable(_)
+    ) {
+        return Err(direct_bad_arg(
+            interface,
+            method,
+            index,
+            "AttributionSource",
+            Some(value),
+        ));
+    }
+    crate::parcelable::attribution_source_data(value).map_err(|detail| {
+        ServiceError::BadRequest {
+            interface: interface.to_string(),
+            method: method.name.clone(),
+            detail: format!("argument {index}: {detail}"),
+        }
+    })
 }
 
 /// Read an AIDL nullable `CharSequence` argument.
@@ -388,6 +438,192 @@ where
     Ok((level & 0x0f) == 0x01 || (level & 0x40) != 0)
 }
 
+// `AppOpsManager.ATTRIBUTION_FLAG_*` and `ATTRIBUTION_CHAIN_ID_NONE` (API 34).
+const ATTRIBUTION_FLAG_ACCESSOR: i32 = 0x1;
+const ATTRIBUTION_FLAG_INTERMEDIARY: i32 = 0x2;
+const ATTRIBUTION_FLAG_RECEIVER: i32 = 0x4;
+const ATTRIBUTION_FLAG_TRUSTED: i32 = 0x8;
+const ATTRIBUTION_FLAGS_ALL: i32 = ATTRIBUTION_FLAG_ACCESSOR
+    | ATTRIBUTION_FLAG_INTERMEDIARY
+    | ATTRIBUTION_FLAG_RECEIVER
+    | ATTRIBUTION_FLAG_TRUSTED;
+const ATTRIBUTION_CHAIN_ID_NONE: i32 = -1;
+const UPDATE_APP_OPS_STATS: &str = "android.permission.UPDATE_APP_OPS_STATS";
+
+/// Return the single proxied hop of a proxy `AttributionSource` chain.
+/// ACOS models only the two-actor proxy/proxied chain used by the framework
+/// proxy APIs; a missing hop or a longer chain is an explicit bad request.
+fn proxy_chain_hop<'a>(
+    source: &'a crate::parcelable::AttributionSourceData,
+    interface: &str,
+    method: &MethodInfo,
+) -> Result<&'a crate::parcelable::AttributionSourceData> {
+    match source.next.as_deref() {
+        Some(next) if next.next.is_none() => Ok(next),
+        Some(_) => Err(ServiceError::BadRequest {
+            interface: interface.to_string(),
+            method: method.name.clone(),
+            detail: "unsupported attribution chain: more than one proxied hop".to_string(),
+        }),
+        None => Err(ServiceError::BadRequest {
+            interface: interface.to_string(),
+            method: method.name.clone(),
+            detail: "missing proxied AttributionSource hop".to_string(),
+        }),
+    }
+}
+
+fn validate_attribution_flags(
+    flags: i32,
+    name: &str,
+    interface: &str,
+    method: &MethodInfo,
+) -> Result<()> {
+    if flags < 0 || flags & !ATTRIBUTION_FLAGS_ALL != 0 {
+        return Err(ServiceError::BadRequest {
+            interface: interface.to_string(),
+            method: method.name.clone(),
+            detail: format!("{name} has unsupported attribution flags {flags:#x}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_attribution_chain_id(
+    chain_id: i32,
+    interface: &str,
+    method: &MethodInfo,
+) -> Result<()> {
+    if chain_id < ATTRIBUTION_CHAIN_ID_NONE {
+        return Err(ServiceError::BadRequest {
+            interface: interface.to_string(),
+            method: method.name.clone(),
+            detail: format!("unsupported attribution chain id {chain_id}"),
+        });
+    }
+    Ok(())
+}
+
+fn should_start_for_mode(mode: i32, start_if_mode_default: bool) -> bool {
+    mode == MODE_ALLOWED || (mode == MODE_DEFAULT && start_if_mode_default)
+}
+
+fn caller_has_update_app_ops_stats(
+    store: Option<&crate::permissions::PermissionStore>,
+) -> bool {
+    let caller = acos_parcel::calling_uid();
+    let app_id = caller % 100_000;
+    if app_id == 0 || app_id == 1000 {
+        return true;
+    }
+    store.is_some_and(|store| {
+        store.check_uid_permission(caller, UPDATE_APP_OPS_STATS)
+            == crate::permissions::PERMISSION_GRANTED
+    })
+}
+
+/// ACOS has no `PermissionManager.registerAttributionSource` registry yet, so
+/// a parceled attribution token cannot prove its creator. Callers therefore
+/// prove delegated authority with `UPDATE_APP_OPS_STATS` or a matching UID.
+fn attribution_source_trusted(_source: &crate::parcelable::AttributionSourceData) -> bool {
+    false
+}
+
+/// Android 14 r75 `AppOpsService.verifyIncomingProxyUid` (`:4189-4208`): the
+/// proxy UID must match the caller, the service process, a trusted source, or
+/// a caller holding `UPDATE_APP_OPS_STATS`.
+fn verify_incoming_proxy_uid(
+    source: &crate::parcelable::AttributionSourceData,
+    store: Option<&crate::permissions::PermissionStore>,
+) -> Result<()> {
+    let caller_uid = acos_parcel::calling_uid();
+    if i64::from(source.uid) == i64::from(caller_uid) {
+        return Ok(());
+    }
+    if acos_parcel::calling_pid() == acos_parcel::process_identity().pid {
+        return Ok(());
+    }
+    if attribution_source_trusted(source) {
+        return Ok(());
+    }
+    if caller_has_update_app_ops_stats(store) {
+        return Ok(());
+    }
+    Err(ServiceError::android(
+        crate::exception::EX_SECURITY,
+        format!(
+            "Calling uid: {caller_uid} doesn't match proxy source uid: {}",
+            source.uid
+        ),
+    ))
+}
+
+/// Android 14 r75 `AppOpsService.isCallerAndAttributionTrusted` (`:4288-4296`).
+fn is_caller_and_attribution_trusted(
+    source: &crate::parcelable::AttributionSourceData,
+    store: Option<&crate::permissions::PermissionStore>,
+) -> bool {
+    let caller_uid = acos_parcel::calling_uid();
+    if i64::from(source.uid) != i64::from(caller_uid) && attribution_source_trusted(source) {
+        return true;
+    }
+    caller_has_update_app_ops_stats(store)
+}
+
+/// Only a caller trusted for attribution may ask to skip the proxy actor.
+/// AOSP silently clears the flag; MG4 rejects the request with
+/// `SecurityException` so an untrusted caller cannot probe the skip path.
+fn resolve_skip_proxy_operation(
+    requested: bool,
+    source: &crate::parcelable::AttributionSourceData,
+    store: Option<&crate::permissions::PermissionStore>,
+) -> Result<bool> {
+    if !requested {
+        return Ok(false);
+    }
+    if is_caller_and_attribution_trusted(source, store) {
+        Ok(true)
+    } else {
+        Err(ServiceError::android(
+            crate::exception::EX_SECURITY,
+            "skipProxyOperation requires a trusted attribution caller",
+        ))
+    }
+}
+
+fn proxy_actor_package_valid(
+    store: Option<&crate::permissions::PermissionStore>,
+    uid: i32,
+    package: Option<&str>,
+) -> bool {
+    let Some(package) = package else {
+        return false;
+    };
+    match store {
+        Some(store) => package_valid_for_uid(store, uid, package),
+        None => !package.is_empty(),
+    }
+}
+
+fn remove_matching_start(
+    starts: &mut Vec<AppOpStart>,
+    token: BinderId,
+    code: i32,
+    uid: i32,
+    package: &str,
+    attribution_tag: Option<&str>,
+) {
+    if let Some(index) = starts.iter().rposition(|open| {
+        open.token == token
+            && open.code == code
+            && open.uid == uid
+            && open.package == package
+            && open.attribution_tag.as_deref() == attribution_tag
+    }) {
+        starts.remove(index);
+    }
+}
+
 /// One allowed `startOperation` call awaiting a matching `finishOperation`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppOpStart {
@@ -639,8 +875,8 @@ impl ServiceObject for AppOpsService {
                 };
                 vec![Value::Bool(collect)]
             }
-            // Direct note/start answer with SyncNotedAppOp. Proxy calls and
-            // mode mutation remain explicitly unsupported in this slice.
+            // Direct note/start answer with SyncNotedAppOp. Proxy calls
+            // resolve both actors; mode mutation remains unsupported.
             "noteOperation" => {
                 let code = direct_int_arg(args, 0, interface, method)?;
                 let uid = direct_int_arg(args, 1, interface, method)?;
@@ -726,8 +962,342 @@ impl ServiceObject for AppOpsService {
                 }
                 Vec::new()
             }
-            "noteProxyOperation" | "startProxyOperation" | "finishProxyOperation" => {
-                return Err(unsupported(interface, method));
+            "noteProxyOperation" => {
+                let code = direct_int_arg(args, 0, interface, method)?;
+                let source = direct_attribution_source_arg(args, 1, interface, method)?;
+                let _should_collect_async =
+                    direct_bool_arg(args, 2, interface, method)?;
+                let _message = direct_nullable_str_arg(args, 3, interface, method)?;
+                let _should_collect_message =
+                    direct_bool_arg(args, 4, interface, method)?;
+                let skip_requested = direct_bool_arg(args, 5, interface, method)?;
+                check_operation_range(code)?;
+                let proxied = proxy_chain_hop(&source, interface, method)?;
+                let proxied_tag = proxied.attribution_tag.clone();
+                let proxied_package = proxied.package_name.clone();
+                let plan = {
+                    let guard = self
+                        .store
+                        .as_ref()
+                        .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                    let store = guard.as_deref();
+                    verify_incoming_proxy_uid(&source, store)?;
+                    let skip =
+                        resolve_skip_proxy_operation(skip_requested, &source, store)?;
+                    if !proxy_actor_package_valid(
+                        store,
+                        source.uid,
+                        source.package_name.as_deref(),
+                    ) || !proxy_actor_package_valid(
+                        store,
+                        proxied.uid,
+                        proxied.package_name.as_deref(),
+                    ) {
+                        None
+                    } else {
+                        let proxy_package =
+                            source.package_name.clone().unwrap_or_default();
+                        let proxied_package =
+                            proxied.package_name.clone().unwrap_or_default();
+                        let proxy_mode = self.mode_for(code, source.uid, store);
+                        let proxied_mode = self.mode_for(code, proxied.uid, store);
+                        if skip {
+                            Some((
+                                proxied_mode,
+                                vec![(code, proxied.uid, proxied_package)],
+                            ))
+                        } else if proxy_mode != MODE_ALLOWED {
+                            Some((
+                                proxy_mode,
+                                vec![(code, source.uid, proxy_package)],
+                            ))
+                        } else {
+                            Some((
+                                proxied_mode,
+                                vec![
+                                    (code, source.uid, proxy_package),
+                                    (code, proxied.uid, proxied_package),
+                                ],
+                            ))
+                        }
+                    }
+                };
+                let (mode, notes) = match plan {
+                    Some((mode, notes)) => (mode, notes),
+                    None => (MODE_ERRORED, Vec::new()),
+                };
+                if !notes.is_empty() {
+                    self.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .notes
+                        .extend(notes);
+                }
+                vec![Value::TypedObject(crate::parcelable::sync_noted_app_op(
+                    mode,
+                    code,
+                    proxied_tag.as_deref(),
+                    proxied_package.as_deref(),
+                ))]
+            }
+            "startProxyOperation" => {
+                let token = direct_token_arg(args, 0, interface, method)?;
+                let code = direct_int_arg(args, 1, interface, method)?;
+                let source = direct_attribution_source_arg(args, 2, interface, method)?;
+                let start_if_mode_default =
+                    direct_bool_arg(args, 3, interface, method)?;
+                let _should_collect_async =
+                    direct_bool_arg(args, 4, interface, method)?;
+                let _message = direct_nullable_str_arg(args, 5, interface, method)?;
+                let _should_collect_message =
+                    direct_bool_arg(args, 6, interface, method)?;
+                let skip_requested = direct_bool_arg(args, 7, interface, method)?;
+                let proxy_flags = direct_int_arg(args, 8, interface, method)?;
+                let proxied_flags = direct_int_arg(args, 9, interface, method)?;
+                let chain_id = direct_int_arg(args, 10, interface, method)?;
+                check_operation_range(code)?;
+                validate_attribution_flags(proxy_flags, "proxyAttributionFlags", interface, method)?;
+                validate_attribution_flags(
+                    proxied_flags,
+                    "proxiedAttributionFlags",
+                    interface,
+                    method,
+                )?;
+                validate_attribution_chain_id(chain_id, interface, method)?;
+                let proxied = proxy_chain_hop(&source, interface, method)?;
+                let proxied_tag = proxied.attribution_tag.clone();
+                let proxied_package = proxied.package_name.clone();
+                let proxy_tag = source.attribution_tag.clone();
+                let proxy_package = source.package_name.clone();
+                let plan: (
+                    i32,
+                    Option<String>,
+                    Option<String>,
+                    Vec<(i32, i32, String)>,
+                    Vec<AppOpStart>,
+                ) = {
+                    let guard = self
+                        .store
+                        .as_ref()
+                        .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                    let store = guard.as_deref();
+                    verify_incoming_proxy_uid(&source, store)?;
+                    let skip =
+                        resolve_skip_proxy_operation(skip_requested, &source, store)?;
+                    if !proxy_actor_package_valid(
+                        store,
+                        source.uid,
+                        source.package_name.as_deref(),
+                    ) || !proxy_actor_package_valid(
+                        store,
+                        proxied.uid,
+                        proxied.package_name.as_deref(),
+                    ) {
+                        (
+                            MODE_ERRORED,
+                            proxied_tag.clone(),
+                            proxied_package.clone(),
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                    } else {
+                        let proxy_package_key =
+                            source.package_name.clone().unwrap_or_default();
+                        let proxied_package_key =
+                            proxied.package_name.clone().unwrap_or_default();
+                        let proxy_mode = self.mode_for(code, source.uid, store);
+                        let proxied_mode = self.mode_for(code, proxied.uid, store);
+                        if skip {
+                            let should_start = should_start_for_mode(
+                                proxied_mode,
+                                start_if_mode_default,
+                            );
+                            let notes = vec![(
+                                code,
+                                proxied.uid,
+                                proxied_package_key.clone(),
+                            )];
+                            let starts = if should_start {
+                                vec![AppOpStart {
+                                    token,
+                                    code,
+                                    uid: proxied.uid,
+                                    package: proxied_package_key.clone(),
+                                    attribution_tag: proxied_tag.clone(),
+                                }]
+                            } else {
+                                Vec::new()
+                            };
+                            (
+                                proxied_mode,
+                                proxied_tag.clone(),
+                                Some(proxied_package_key.clone()),
+                                notes,
+                                starts,
+                            )
+                        } else if !should_start_for_mode(
+                            proxied_mode,
+                            start_if_mode_default,
+                        ) {
+                            (
+                                proxied_mode,
+                                proxied_tag.clone(),
+                                Some(proxied_package_key.clone()),
+                                Vec::new(),
+                                Vec::new(),
+                            )
+                        } else if !should_start_for_mode(
+                            proxy_mode,
+                            start_if_mode_default,
+                        ) {
+                            (
+                                proxy_mode,
+                                proxy_tag.clone(),
+                                Some(proxy_package_key.clone()),
+                                Vec::new(),
+                                Vec::new(),
+                            )
+                        } else {
+                            let notes = vec![
+                                (code, source.uid, proxy_package_key.clone()),
+                                (code, proxied.uid, proxied_package_key.clone()),
+                            ];
+                            let starts = vec![
+                                AppOpStart {
+                                    token,
+                                    code,
+                                    uid: source.uid,
+                                    package: proxy_package_key.clone(),
+                                    attribution_tag: proxy_tag.clone(),
+                                },
+                                AppOpStart {
+                                    token,
+                                    code,
+                                    uid: proxied.uid,
+                                    package: proxied_package_key.clone(),
+                                    attribution_tag: proxied_tag.clone(),
+                                },
+                            ];
+                            (
+                                proxied_mode,
+                                proxied_tag.clone(),
+                                Some(proxied_package_key.clone()),
+                                notes,
+                                starts,
+                            )
+                        }
+                    }
+                };
+                let (mode, reply_tag, reply_package, notes, starts) = plan;
+                if !notes.is_empty() || !starts.is_empty() {
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.notes.extend(notes);
+                    st.active_starts.extend(starts);
+                }
+                vec![Value::TypedObject(crate::parcelable::sync_noted_app_op(
+                    mode,
+                    code,
+                    reply_tag.as_deref(),
+                    reply_package.as_deref(),
+                ))]
+            }
+            "finishProxyOperation" => {
+                let token = direct_token_arg(args, 0, interface, method)?;
+                let code = direct_int_arg(args, 1, interface, method)?;
+                let source = direct_attribution_source_arg(args, 2, interface, method)?;
+                let skip_requested = direct_bool_arg(args, 3, interface, method)?;
+                check_operation_range(code)?;
+                let proxied = proxy_chain_hop(&source, interface, method)?;
+                let removal = {
+                    let guard = self
+                        .store
+                        .as_ref()
+                        .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                    let store = guard.as_deref();
+                    verify_incoming_proxy_uid(&source, store)?;
+                    let skip =
+                        resolve_skip_proxy_operation(skip_requested, &source, store)?;
+                    if !proxy_actor_package_valid(
+                        store,
+                        source.uid,
+                        source.package_name.as_deref(),
+                    ) || !proxy_actor_package_valid(
+                        store,
+                        proxied.uid,
+                        proxied.package_name.as_deref(),
+                    ) {
+                        None
+                    } else {
+                        Some((
+                            skip,
+                            source.package_name.clone().unwrap_or_default(),
+                            source.attribution_tag.clone(),
+                            proxied.package_name.clone().unwrap_or_default(),
+                            proxied.attribution_tag.clone(),
+                        ))
+                    }
+                };
+                if let Some((skip, proxy_package, proxy_tag, proxied_package, proxied_tag)) =
+                    removal
+                {
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !skip {
+                        remove_matching_start(
+                            &mut st.active_starts,
+                            token,
+                            code,
+                            source.uid,
+                            &proxy_package,
+                            proxy_tag.as_deref(),
+                        );
+                    }
+                    remove_matching_start(
+                        &mut st.active_starts,
+                        token,
+                        code,
+                        proxied.uid,
+                        &proxied_package,
+                        proxied_tag.as_deref(),
+                    );
+                }
+                Vec::new()
+            }
+            "reportRuntimeAppOpAccessMessageAndGetConfig" => {
+                let _package = direct_nullable_str_arg(args, 0, interface, method)?;
+                let noted = args.get(1);
+                let valid_note = matches!(
+                    noted,
+                    Some(Value::TypedObject(parcelable))
+                        if parcelable.class()
+                            == Some(crate::parcelable::SYNC_NOTED_APP_OP_CLASS)
+                );
+                if !valid_note {
+                    return Err(direct_bad_arg(
+                        interface,
+                        method,
+                        1,
+                        "SyncNotedAppOp",
+                        noted,
+                    ));
+                }
+                let _stack_trace = direct_nullable_str_arg(args, 2, interface, method)?;
+                // ACOS does not collect runtime app-op access messages. Return a
+                // disabled sampling config (`OP_NONE`, no window, expiration
+                // beyond any boot) so the framework stops asking.
+                vec![Value::TypedObject(crate::value::Parcelable::ordered(
+                    "com.android.internal.app.MessageSamplingConfig",
+                    vec![
+                        Value::Int(-1),
+                        Value::Int(0),
+                        Value::Long(i64::MAX),
+                    ],
+                ))]
             }
             "setMode" => {
                 let code = int_arg(args, 0);

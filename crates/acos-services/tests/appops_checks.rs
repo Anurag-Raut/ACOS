@@ -373,9 +373,6 @@ fn malformed_operation_codes_raise_illegal_argument() {
 fn unsupported_operations_are_rejected_explicitly() {
     let mut svc = AppOpsService::new(Arc::new(Mutex::new(AppOpsState::new())));
     for name in [
-        "noteProxyOperation",
-        "startProxyOperation",
-        "finishProxyOperation",
         "setMode",
         "setUidMode",
         "startWatchingMode",

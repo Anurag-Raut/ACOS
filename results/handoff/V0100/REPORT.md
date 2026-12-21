@@ -3549,3 +3549,74 @@ After:
 ### Metrics impact
 
 No release metric table update and no production performance claim. `appops_direct_notes` finished in `0.00s`, and the services lib suite finished in `2.11s`. Raw logs stay untracked under `.cache/MG3.Em6T6H/`. The disposable `.cache/target` was removed after evidence collection; shared caches, sysroots and other worktrees were untouched.
+
+## MG4 · Handle proxy AppOps attribution (`v0100/finish-mg4`)
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mg4` |
+| Base | `e114a4b69cbecc625501c5edd54e3f11f84b9edd` |
+| Proxy AppOps tests | `10 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --test appops_proxy_notes`) |
+| MG3 direct AppOps tests | `10 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --test appops_direct_notes`) |
+| MG2 AppOps tests | `9 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --test appops_checks`) |
+| Live scenarios | `workability tier=2 ok=True total=2 passed=1 pinned_failed=1 failed=0 unsupported=0 expectation_mismatch=0` |
+| Docs and layout | MCP `docs` `1`, `documentation_args` `4`, `guide` `14` passed; `modules_doc` `2` passed; `check-layout: ok` |
+| Limitations | One-hop proxy chains only; no attribution-source registry, mode mutation, watchers, history or callback delivery; code 17 reports collection disabled |
+
+### Implementation
+
+- `crates/acos-services/src/parcelable.rs`: Added the strict `AttributionSourceData` reader and writer for `android.content.AttributionSource`. It validates parcel bounds, UID, package, feature IDs, attribution tag, next hop and permission names. Added the `com.android.internal.app.MessageSamplingConfig` parcelable spec with fields `[Int, Int, Long]`, matching API-34 `writeToParcel`.
+- `crates/acos-services/src/declared.rs`: Added `noteProxyOperation` (code `0`), `startProxyOperation` (code `1`) and `finishProxyOperation` (code `2`) using the API-34 argument positions. Each call requires exactly one proxied hop and rejects a missing or multi-hop chain with `BadRequest`. Proxy caller validation follows Android 14 r75 `AppOpsService.verifyIncomingProxyUid`: source UID equals caller UID, caller PID equals the service process PID, trusted source (registry absent, so false), or `UPDATE_APP_OPS_STATS`; otherwise it returns `EX_SECURITY`. Delegated authority uses `isCallerAndAttributionTrusted`; an untrusted `skipProxyOperation=true` returns `EX_SECURITY` instead of silent clearing.
+- `crates/acos-services/src/declared.rs`: `noteProxyOperation` checks the proxy mode first and returns the proxy mode with proxied fields on proxy denial, or the proxied mode with proxied fields otherwise. `startProxyOperation` validates flags (`0xF` allowed mask), chain ID (`>= -1`), op range and both actor packages; it dry-runs the proxied actor first unless skipped, then the proxy actor, and pushes both allowed starts atomically. Any rejection leaves no start state. Proxy denial replies with proxy fields; proxied denial or allow replies with proxied fields. A trusted skip tracks only the proxied actor. `finishProxyOperation` validates caller, chain and packages, rejects untrusted skip, removes one matching proxy start unless skipped, then one matching proxied start. Wrong token, code, source or tag is a no-op per actor.
+- `crates/acos-services/src/declared.rs`: Added minimal `reportRuntimeAppOpAccessMessageAndGetConfig` (code `17`) for public framework proxy calls on dangerous ops. It validates arguments and returns `MessageSamplingConfig(OP_NONE = -1, 0, i64::MAX)`, which reports collection disabled. No asynchronous collection is claimed.
+- `crates/acos-services/tests/appops_proxy_notes.rs`: Added `10` tests covering the valid note/start/finish pair and cleanup, full AIDL `ServiceHost` wire round trip, spoofed proxy rejection before state change, denied downstream UID with no partial start, missing/multi-hop chains, wrong token and mismatched finish no-ops, untrusted and trusted skip behavior, invalid flags/chain IDs/malformed arguments, invalid actor package, and disabled code-17 config.
+- `crates/acos-services/tests/appops_checks.rs`: Removed the three proxy methods from the explicit unsupported list. Mode mutation, watchers and history remain listed.
+- `fixtures/apps/compat-calls-probe/src/dev/acos/fixtures/compatcalls/MainActivity.java` and `res/layout/main.xml`: Added an ordinary framework `AppOpsManager` proxy probe for fine location and camera. It reports `appops note_location=0 start_location=0 note_camera=2 start_camera=2` and finishes the allowed location start.
+- `scenarios/appops-location.yaml` and `scenarios/negative/appops-location-wrong.yaml`: Added the positive granted-location scenario and the pinned wrong-mode negative scenario. The positive scenario grants `ACCESS_FINE_LOCATION` through `system.permissions` profile `real` and checks the exact text and `W2Probe` log line. The negative scenario expects the wrong granted-location mode and pins `ASSERTION_FAILED`.
+- `COMPATIBILITY.md`: Updated the AppOps row with proxy operations and the new test, scenario and report references.
+
+### Commands and counts
+
+All builds, tests and scenarios used `source tools/dev/agent-env.sh`, `TMPDIR=/tmp`, `ACOS_ART_SLOTS=2`, private `CARGO_TARGET_DIR="$PWD/.cache/target"`, private session/broker sockets, `run-exclusive.sh --task v0100-finish-mg4` and `guarded.sh --mem 12G --time 1800`.
+
+| Command | Result |
+|---|---|
+| `release_guard cargo test -p acos-services --test appops_proxy_notes` (baseline before code edits, 10 tests) | `0 passed; 10 failed; 0 ignored` (expected baseline; log `.cache/MG4.XGeSKI/baseline-appops-proxy-notes-10tests.log`) |
+| `release_guard cargo test -p acos-services --test appops_proxy_notes` | `10 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-services --test appops_direct_notes` | `10 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-services --test appops_checks` | `9 passed; 0 failed; 0 ignored` |
+| `release_build` (`release_guard cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Exit 0; `Finished release profile [optimized] target(s) in 27.30s` |
+| `ACOS_APP_ONLY=compat-calls-probe release_guard tools/build/build-apps.sh` | Exit 0; built `fixtures/build/apps/compat-calls-probe.apk` (`25114` bytes) |
+| `ACOS_APP_ONLY=permissioncontroller release_guard tools/build/build-apps.sh` | Exit 0; built `fixtures/build/apps/permissioncontroller.apk` (`16865` bytes) for `system.permissions` profile `real` |
+| `tools/verify/workability.sh --tier 2 --profile release --no-build --only scenario:appops-location,scenario:negative/appops-location-wrong` | Exit 0; `tier=2 ok=True total=2 passed=1 pinned_failed=1 failed=0 unsupported=0 expectation_mismatch=0` |
+| `release_docs` | MCP `docs` `1 passed`, `documentation_args` `4 passed`, `guide` `14 passed`; `modules_doc` `2 passed`; `check-layout: ok` |
+| `tools/verify/check-layout.sh` | Exit 0; `check-layout: ok` |
+| Resource check before commit | Disk `79%` used; memory `69.8%` free (both below the `85%` limit) |
+| `git diff --check` | Exit 0 |
+
+### Before and after evidence
+
+Before at base `e114a4b69cbecc625501c5edd54e3f11f84b9edd`, all `10` baseline `appops_proxy_notes` tests failed for the expected missing behavior: proxy calls returned `UnsupportedAndroidApi`, and `AttributionSource` / `MessageSamplingConfig` parcelables were unsupported.
+
+After:
+
+- `appops_proxy_notes` passes `10/10`. A valid proxy note/start/finish pair resolves both actor modes, tracks both allowed starts and clears them with a matching finish. A spoofed proxy UID fails with `EX_SECURITY` before any state change. A denied downstream UID returns the proxied mode and starts nothing. Missing and multi-hop chains, malformed arguments, invalid flags and chain IDs fail with `BadRequest`. Wrong tokens and mismatched finishes are no-ops. Untrusted skip fails with `EX_SECURITY`; trusted skip tracks only the proxied actor. Code `17` round trips the disabled config.
+- MG3 `appops_direct_notes` passes `10/10` and MG2 `appops_checks` passes `9/9`, both without GMS.
+- The positive live scenario passes with exact text `appops note_location=0 start_location=0 note_camera=2 start_camera=2`. The negative scenario fails as pinned with `ASSERTION_FAILED`: expected `appops note_location=2 start_location=2 note_camera=2 start_camera=2`, got `appops note_location=0 start_location=0 note_camera=2 start_camera=2`.
+- MCP docs, guide, argument schema, `modules_doc` and layout checks all pass.
+
+### Unresolved failures and limitations
+
+- ACOS models only one-hop proxy/proxied chains. Missing, multi-hop or unsupported chains return `BadRequest`. There is no `PermissionManager` attribution-source registry; trusted attribution is never inferred from the parcel alone, and delegated authority requires `UPDATE_APP_OPS_STATS` or matching caller UID/process.
+- Untrusted `skipProxyOperation=true` returns `EX_SECURITY` rather than AOSP's silent clear. This is an intentional stricter failure for an untrusted skip request.
+- `reportRuntimeAppOpAccessMessageAndGetConfig` (code `17`) returns a disabled sampling config (`OP_NONE = -1`, `0`, `i64::MAX`). ACOS does not collect asynchronous app-op notes, deliver `IAppOpsCallback` notifications, run watchers, mutate modes or persist history. `setMode`, `setUidMode`, watchers and history remain `UNSUPPORTED_ANDROID_API`.
+- Proxy start state is in-memory for one Session and is not persisted across restarts. Finish matching uses exact actor, token, code, UID, package and tag equality.
+- The `system.permissions` profile `real` scenario requires the fixture `permissioncontroller.apk` at `fixtures/build/apps/permissioncontroller.apk`; it was built with `ACOS_APP_ONLY=permissioncontroller` because it was absent from the shared fixture build.
+- `link-worktree-prereqs.sh` with `ACOS_NO_GUARD_BUILD=1` exits `1` because `.cache/arm64-guard/libacos_seccomp_guard.so` is absent in this worktree. `.cache/webview` was linked manually. Tests, builds and scenarios passed without that guard library.
+- The scenarios emit the existing `SCENARIO_ENGINE_MISMATCH` warning from the `art` run. The warning records that the scenario's `engine` field is not the engine used for this run. It does not change the verdict.
+
+### Metrics impact
+
+No release metric table update and no production performance claim. `appops_proxy_notes`, `appops_direct_notes` and `appops_checks` each finished in `0.00s`; the positive scenario took `721ms` and the negative scenario took `715ms`; the release build finished in `27.30s`. Raw logs stay untracked under `.cache/MG4.XGeSKI/`. The disposable `.cache/target` was removed after evidence collection; shared caches, sysroots and other worktrees were untouched.

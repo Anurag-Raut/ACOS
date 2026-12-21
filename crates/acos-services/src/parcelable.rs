@@ -1433,6 +1433,14 @@ pub static SPECS: &[ParcelableSpec] = &[
         ],
         verification: Verification::Curated,
     },
+    // `com.android.internal.app.MessageSamplingConfig.writeToParcel`
+    // (API 34 framework dex): `writeInt(mSampledOpCode)`,
+    // `writeInt(mAcceptableLeftDistance)`, `writeLong(mExpirationTimeSinceBootMillis)`.
+    ParcelableSpec {
+        class: "com.android.internal.app.MessageSamplingConfig",
+        fields: &[FieldOp::Int, FieldOp::Int, FieldOp::Long],
+        verification: Verification::Full,
+    },
     ParcelableSpec {
         class: "android.net.Uri",
         // `Uri.writeToParcel`: an int type tag (StringUri=1, Opaque=2,
@@ -2614,6 +2622,134 @@ pub fn spec_for(class: &str) -> Option<&'static ParcelableSpec> {
 #[must_use]
 pub fn has_codec(class: &str) -> bool {
     spec_for(class).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// `android.content.AttributionSource` proxy chains (MG4)
+// ---------------------------------------------------------------------------
+
+/// One decoded `android.content.AttributionSource` hop used by the AppOps
+/// proxy calls. `next` is `Some` only for the proxied hop of a one-hop chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributionSourceData {
+    /// `AttributionSourceState.pid`.
+    pub pid: i32,
+    /// `AttributionSourceState.uid`.
+    pub uid: i32,
+    /// `AttributionSourceState.packageName`.
+    pub package_name: Option<String>,
+    /// `AttributionSourceState.attributionTag`.
+    pub attribution_tag: Option<String>,
+    /// `AttributionSourceState.token`.
+    pub token: Option<acos_parcel::BinderId>,
+    /// First `next` hop, or `None` when the chain ends here.
+    pub next: Option<Box<AttributionSourceData>>,
+}
+
+const ATTRIBUTION_SOURCE_CLASS: &str = "android.content.AttributionSource";
+const ATTRIBUTION_SOURCE_STATE_CLASS: &str = "android.content.AttributionSourceState";
+const ATTRIBUTION_SOURCE_MAX_HOPS: usize = 2;
+
+/// Decode one `AttributionSource` value and reject malformed fields or chains
+/// longer than two hops before the AppOps service applies caller and grant
+/// checks. A missing `next` hop is returned as `next: None`; the proxy calls
+/// reject it as an unsupported chain.
+pub fn attribution_source_data(
+    value: &Value,
+) -> std::result::Result<AttributionSourceData, String> {
+    let parcelable = match value {
+        Value::TypedObject(p) | Value::Parcelable(p) | Value::NamedParcelable(p) => p,
+        other => return Err(format!("expected AttributionSource typed object, got {other:?}")),
+    };
+    parse_attribution_source(parcelable, ATTRIBUTION_SOURCE_CLASS, 1)
+}
+
+fn parse_attribution_source(
+    parcelable: &Parcelable,
+    expected_class: &str,
+    hop: usize,
+) -> std::result::Result<AttributionSourceData, String> {
+    if hop > ATTRIBUTION_SOURCE_MAX_HOPS {
+        return Err(format!(
+            "unsupported attribution chain: more than {ATTRIBUTION_SOURCE_MAX_HOPS} hops"
+        ));
+    }
+    let Parcelable::Ordered { class, values } = parcelable else {
+        return Err("unsupported attribution source: null or non-ordered payload".to_string());
+    };
+    if class != expected_class {
+        return Err(format!("expected {expected_class}, got {class}"));
+    }
+    if values.len() != 8 {
+        return Err(format!(
+            "{expected_class} has {} fields, expected 8",
+            values.len()
+        ));
+    }
+    let int_field = |index: usize, name: &str| -> std::result::Result<i32, String> {
+        match &values[index] {
+            Value::Int(v) => Ok(*v),
+            other => Err(format!("{expected_class}.{name} is not int: {other:?}")),
+        }
+    };
+    let str_field = |index: usize, name: &str| -> std::result::Result<Option<String>, String> {
+        match &values[index] {
+            Value::Str(v) | Value::Str8(v) => Ok(v.clone()),
+            other => Err(format!("{expected_class}.{name} is not string: {other:?}")),
+        }
+    };
+    let _size = int_field(0, "size")?;
+    let pid = int_field(1, "pid")?;
+    let uid = int_field(2, "uid")?;
+    let package_name = str_field(3, "packageName")?;
+    let attribution_tag = str_field(4, "attributionTag")?;
+    let token = match &values[5] {
+        Value::Binder(token) => *token,
+        other => return Err(format!("{expected_class}.token is not binder: {other:?}")),
+    };
+    match &values[6] {
+        Value::StringArray(_) => {}
+        other => {
+            return Err(format!(
+                "{expected_class}.renouncedPermissions is not StringArray: {other:?}"
+            ))
+        }
+    }
+    let next = match &values[7] {
+        Value::List(None) => None,
+        Value::List(Some(items)) if items.is_empty() => None,
+        Value::List(Some(items)) if items.len() == 1 => {
+            let nested = match &items[0] {
+                Value::Parcelable(p) | Value::TypedObject(p) | Value::NamedParcelable(p) => p,
+                other => {
+                    return Err(format!(
+                        "unsupported attribution chain: next element is not a parcelable ({other:?})"
+                    ))
+                }
+            };
+            let data = parse_attribution_source(
+                nested,
+                ATTRIBUTION_SOURCE_STATE_CLASS,
+                hop + 1,
+            )?;
+            Some(Box::new(data))
+        }
+        Value::List(Some(items)) => {
+            return Err(format!(
+                "unsupported attribution chain: {} next hops",
+                items.len()
+            ));
+        }
+        other => return Err(format!("{expected_class}.next is not a typed array: {other:?}")),
+    };
+    Ok(AttributionSourceData {
+        pid,
+        uid,
+        package_name,
+        attribution_tag,
+        token,
+        next,
+    })
 }
 
 // ---------------------------------------------------------------------------
