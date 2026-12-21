@@ -5,7 +5,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
+use acos_parcel::registry::set_process_identity;
 use acos_parcel::{BinderId, Parcel};
+use acos_services::exception::{EX_ILLEGAL_ARGUMENT, EX_SECURITY};
 use acos_services::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleRegistry,
     ModuleReport, ModuleSpec, Profile, SecurityClass, ServiceProvide, SessionModules,
@@ -18,6 +20,23 @@ use acos_services::{parcelable, Bundle, CallResult, ServiceError, ServiceHost, S
 use serde_json::{json, Value as JsonValue};
 
 const AUTO: &str = "first media.session transaction";
+const UID: u32 = 10_401;
+const PID: i32 = 4_100;
+const PACKAGE: &str = "dev.acos.fixtures.mediaprobe";
+
+fn bind_packages(host: &mut ServiceHost, entries: &[(u32, &str)]) {
+    let pms = host.pms_state().expect("pms state");
+    let mut state = pms.lock().expect("lock pms");
+    state.uid_packages = entries
+        .iter()
+        .map(|(uid, pkg)| (*uid as i32, (*pkg).to_string()))
+        .collect();
+}
+
+fn bind_session_identity(session: &mut SessionModules) {
+    set_process_identity(UID, PID);
+    bind_packages(session.host_mut(), &[(UID, PACKAGE)]);
+}
 
 fn guest(wire: u64) -> BinderId {
     BinderId((1u64 << 32) | wire)
@@ -36,8 +55,21 @@ fn create_request_full(
     user_id: i32,
     session_info: Option<&Bundle>,
 ) -> Parcel {
+    create_request_package(Some(package), callback, tag, user_id, session_info)
+}
+
+fn create_request_package(
+    package: Option<&str>,
+    callback: BinderId,
+    tag: &str,
+    user_id: i32,
+    session_info: Option<&Bundle>,
+) -> Parcel {
     let mut data = token(MANAGER_DESCRIPTOR);
-    data.write_string16(package).expect("package");
+    match package {
+        Some(package) => data.write_string16(package).expect("package"),
+        None => data.write_string16_opt(None).expect("null package"),
+    }
     data.write_strong_binder(callback);
     data.write_string16(tag).expect("tag");
     match session_info {
@@ -52,7 +84,7 @@ fn create_request_full(
 }
 
 fn create_request(callback: BinderId, tag: &str) -> Parcel {
-    create_request_full(callback, "dev.acos.fixtures.mediaprobe", tag, 0, None)
+    create_request_full(callback, PACKAGE, tag, 0, None)
 }
 
 fn transact(host: &mut ServiceHost, binder: BinderId, code: u32, mut data: Parcel) -> Parcel {
@@ -84,6 +116,7 @@ fn transact_err(
 fn start_default() -> SessionModules {
     let mut session = SessionModules::new();
     session.attach(&[]).expect("default session attaches");
+    bind_session_identity(&mut session);
     session
 }
 
@@ -158,6 +191,9 @@ fn report_of(registry: &ModuleRegistry, id: &str) -> ModuleReport {
 #[test]
 fn first_valid_create_session_attaches_scripted_and_forwards_once() {
     let mut session = start_default();
+    let music_uid = 10_402;
+    set_process_identity(music_uid, PID);
+    bind_packages(session.host_mut(), &[(music_uid, "dev.acos.fixtures.music")]);
     let manager = manager_of(&mut session);
     let router = router_of(&mut session);
     let dynamic_before = session.host().dynamic_objects();
@@ -281,6 +317,7 @@ fn first_valid_create_session_attaches_scripted_and_forwards_once() {
 
 #[test]
 fn back_to_back_first_calls_attach_once_and_return_distinct_sessions() {
+    set_process_identity(1000, PID);
     let attempts = Arc::new(AtomicUsize::new(0));
     let mut host = ServiceHost::new();
     let mut registry = ModuleRegistry::new();
@@ -411,6 +448,7 @@ fn destroy_and_detach_release_their_held_callback_references() {
 
 #[test]
 fn failed_first_use_rolls_back_partial_state_and_keeps_structured_error() {
+    set_process_identity(1000, PID);
     let attempts = Arc::new(AtomicUsize::new(0));
     let mut host = ServiceHost::new();
     let mut registry = ModuleRegistry::new();
@@ -677,6 +715,7 @@ fn manual_profiles_are_preserved_and_suppress_first_use_auto() {
     stub_session
         .attach(&[ModuleSpec::new(MODULE_ID, Profile::Stub)])
         .expect("stub attaches");
+    bind_session_identity(&mut stub_session);
     let manager = manager_of(&mut stub_session);
     assert!(!stub_session.host().has_first_use_hook(manager));
     let created = create_session(&mut stub_session, guest(111), "stub");
@@ -999,4 +1038,111 @@ impl ServiceObject for FailingNode {
             "unexpected raw call {interface} code {code}"
         )))
     }
+}
+
+#[test]
+fn invalid_package_claims_do_not_consume_the_hook_and_authentic_caller_attaches() {
+    let mut session = start_default();
+    let manager = manager_of(&mut session);
+    let dynamic_before = session.host().dynamic_objects();
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
+    assert!(session.host().has_first_use_hook(manager));
+
+    let assert_rejected = |session: &mut SessionModules, data: Parcel, expected: i32, label: &str| {
+        let err = transact_err(session.host_mut(), manager, 1, data);
+        assert_eq!(err.exception_code(), expected, "{label}: {err:?}");
+        assert_eq!(
+            session.registry().profile(MODULE_ID),
+            Some(Profile::Off),
+            "{label}: module must stay off"
+        );
+        assert!(
+            session.host().has_first_use_hook(manager),
+            "{label}: the one-shot hook must stay installed"
+        );
+        assert_eq!(
+            session.host().dynamic_objects(),
+            dynamic_before,
+            "{label}: no session or attach nodes may be created"
+        );
+        let rows = session.registry().verdict_modules();
+        assert!(
+            module_row(&rows, MODULE_ID)["auto"].is_null(),
+            "{label}: no auto label may be recorded"
+        );
+    };
+
+    // Null and empty packageName.
+    assert_rejected(
+        &mut session,
+        create_request_package(None, guest(201), "null-pkg", 0, None),
+        EX_ILLEGAL_ARGUMENT,
+        "null package",
+    );
+    assert_rejected(
+        &mut session,
+        create_request_package(Some(""), guest(202), "empty-pkg", 0, None),
+        EX_ILLEGAL_ARGUMENT,
+        "empty package",
+    );
+
+    // Foreign package: the caller's uid is mapped only to PACKAGE.
+    assert_rejected(
+        &mut session,
+        create_request_package(Some("dev.acos.fixtures.other"), guest(203), "foreign-pkg", 0, None),
+        EX_SECURITY,
+        "foreign package",
+    );
+
+    // Shared-UID ambiguity: two packages under the same uid.
+    bind_packages(
+        session.host_mut(),
+        &[(UID, PACKAGE), (UID, "dev.acos.fixtures.second")],
+    );
+    assert_rejected(
+        &mut session,
+        create_request_package(Some(PACKAGE), guest(204), "ambiguous-own", 0, None),
+        EX_SECURITY,
+        "ambiguous shared uid (own claim)",
+    );
+    assert_rejected(
+        &mut session,
+        create_request_package(
+            Some("dev.acos.fixtures.second"),
+            guest(205),
+            "ambiguous-peer",
+            0,
+            None,
+        ),
+        EX_SECURITY,
+        "ambiguous shared uid (peer claim)",
+    );
+
+    // Unauthenticated pid also fails without consuming the hook.
+    set_process_identity(UID, 0);
+    assert_rejected(
+        &mut session,
+        create_request_package(Some(PACKAGE), guest(206), "no-pid", 0, None),
+        EX_SECURITY,
+        "no pid",
+    );
+    set_process_identity(UID, PID);
+
+    // Restore the single authenticated mapping: the hook is still live and the
+    // next authentic caller triggers first-use activation cleanly.
+    bind_packages(session.host_mut(), &[(UID, PACKAGE)]);
+    let callback = guest(207);
+    let created = create_session_on(session.host_mut(), manager, callback, "authentic");
+    assert_eq!(session.host().descriptor_of(created), Some(SESSION_DESCRIPTOR));
+    assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Scripted));
+    assert!(!session.host().has_first_use_hook(manager));
+    assert_eq!(module_row(&session.registry().verdict_modules(), MODULE_ID)["auto"], AUTO);
+    let state = session
+        .control(MODULE_ID, "sessions", &json!({}))
+        .expect("sessions");
+    let sessions = state["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions.len(), 1, "exactly the authentic request created a session");
+    assert_eq!(sessions[0]["tag"], "authentic");
+    assert_eq!(sessions[0]["package"], PACKAGE);
+    assert_eq!(session.host().held_refs(callback), 1);
 }
