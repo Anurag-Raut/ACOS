@@ -852,15 +852,21 @@ pub fn install_with_handles_and_insets(
             ))) as Box<dyn ServiceObject>
         },
     );
+    let mount_pms = Arc::clone(&pms_shared);
     host.register("mount", "android.os.storage.IStorageManager", move |_w| {
-        Box::new(crate::extras::StorageService::new()) as Box<dyn ServiceObject>
+        Box::new(crate::extras::StorageService::with_pms(Arc::clone(
+            &mount_pms,
+        ))) as Box<dyn ServiceObject>
     });
+    let shortcut_pms = Arc::clone(&pms_shared);
     host.register(
         "shortcut",
         "android.content.pm.IShortcutService",
         move |_w| {
-            Box::new(crate::extras::ShortcutService::new(Arc::clone(&shortcuts)))
-                as Box<dyn ServiceObject>
+            Box::new(crate::extras::ShortcutService::with_pms(
+                Arc::clone(&shortcuts),
+                Arc::clone(&shortcut_pms),
+            )) as Box<dyn ServiceObject>
         },
     );
     let jobs_pms = Arc::clone(&pms_shared);
