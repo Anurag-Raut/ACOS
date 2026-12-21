@@ -4015,3 +4015,62 @@ All build, test, generator and layout commands used `source tools/dev/agent-env.
 ### Metrics impact
 
 - No runtime performance metric claimed and no release metric table update. Default Sessions attach no microG module, select no `Microg` default, read no microG cache and stage no microG APK; the new tests prove the unused path leaves the cache untouched. The worktree's disposable `.cache/target` was removed after evidence collection; shared caches and other worktrees were not touched.
+
+## MG5 · Verify microG identity before activation
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mg5` |
+| Base | `78c5a1e42388c00a03728f7cd110942810c00090` |
+| Scope | `gms.rs`, `pms.rs`, `permissions.rs`, `tests/gms_module.rs`, new `tests/microg_identity.rs`, regenerated `docs/MODULES.md` |
+| Behavior tests | `release_guard cargo test -p acos-services --test microg_identity` → `9 passed; 0 failed; 0 ignored` |
+| Existing module tests | `release_guard cargo test -p acos-services --test gms_module` → `52 passed; 0 failed; 0 ignored` |
+| Services lib tests | `release_guard cargo test -p acos-services --lib` → `485 passed; 0 failed; 0 ignored` |
+| Schema and docs | `release_docs` → MCP `docs` `1`, `documentation_args` `4`, `guide` `14`, `modules_doc` `2` passed |
+| Layout | `tools/verify/check-layout.sh` → `check-layout: ok`; `git diff --check` clean |
+| Raw evidence | `/home/user/acos-evidence/v0100/MG5/` (untracked outside Git) |
+
+### Changes
+
+- `crates/acos-services/src/modules/gms.rs`: Added staged APK inspection and full v2 signature verification: ZIP signing block parsing, v2 RSA PKCS#1 v1.5 SHA-256 verification, APK content digest recomputation over the exact opened bytes, leaf certificate SPKI/key consistency, and leaf certificate SHA-256 comparison against the pinned release signer `9bd06727e62796c0130eb6dab39b73157451582cbd138e86c468acc395d14165`. Added manifest checks for the exact package pair (`com.google.android.gms`, `com.android.vending`), version floor/rollback rejection, and resolved `fake-signature` metadata checked against `MICROG_FAKE_SIGNATURE_DER` through `resources.resolve_string` with no hardcoded resource IDs. Microg attach inspects the staged pair before host mutation, prepares pending identities, and activates immediately only when both verified packages are already installed; launch attach stays pending until extras install. Detach clears activation, removes both extra packages, and restores prior permission state. Control allows `status`; `set_token` and `push` remain rejected. `spoofed_signature` stays `false` and no signature response or status label is enabled.
+- `crates/acos-services/src/pms.rs`: Added pending/active microG state to `PmsState`, exact inspected-byte binding at install (`file_sha256`, signer, version, declared location permissions), activation only after both verified packages install, location permission grants limited to declared permissions, prior grant restoration on deactivation, and removal cleanup. `remove_package` deactivates microG; UID grant publication and package replacement carry microG state.
+- `crates/acos-services/src/permissions.rs`: Added `microg_verified` active package table and gated the microG permission branch in `check_uid_permission` by active verified Session UID, package name, allowed permission, and granted state while preserving explicit denial.
+- `crates/acos-services/tests/microg_identity.rs`: Added `9` tests covering positive stock pair verification with deferred activation, live attach/detach and cleanup, missing companion and swapped package names, forged `fake-signature` metadata in either APK, rollback, bad signer, changed file/substitution between inspection and install, inactive namesakes and permission limits, and prior location grant restoration.
+- `crates/acos-services/tests/gms_module.rs`: Updated `microg_attach_fails_closed_and_exposes_only_off_state` for the staged-inspection failure (`open microG APK` + `SYNTHETIC_PACKAGE`).
+- `docs/MODULES.md`: Regenerated with `cargo run -q -p acos-services --example gen-modules-docs` for the updated `gms` summary.
+
+### Commands and counts
+
+All build, test, generator and layout commands used `source tools/dev/agent-env.sh`, `CARGO_TARGET_DIR=$PWD/.cache/target`, `TMPDIR=/tmp`, private session/broker sockets, `release_guard` (`run-exclusive.sh --task v0100-finish-mg5` + `guarded.sh --mem 12G --time 1800`), and `release_docs`.
+
+| Command | Result |
+|---|---|
+| `release_guard cargo test -p acos-services --test microg_identity` (first run) | `5 passed; 4 failed`; failures were test-fixture issues: wrong expected stock file digests, raw-patched `resources.arsc` CRC, and bad-signer v2 framing. Log preserved at `/home/user/acos-evidence/v0100/MG5/first-microg_identity.log`. |
+| `release_guard cargo test -p acos-services --test microg_identity` (second run) | `8 passed; 1 failed`; `microg_rejects_bad_signer` reached RSA verification because the test signed-data framing lacked the certificate list length prefix. Fixed framing and replaced the invalid signature with a valid self-consistent signature under a different test key so the pinned-signer comparison is exercised. |
+| `release_guard cargo test -p acos-services --test microg_identity` (final) | `9 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-services --test gms_module` | `52 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test -p acos-services --lib` | `485 passed; 0 failed; 0 ignored` |
+| `release_guard cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Succeeded (`1m 04s`); required by MCP guide tests |
+| `release_guard cargo test -p acos-mcp --test docs --test guide --test documentation_args` (first run before release build) | MCP `docs` `1` and `documentation_args` `4` passed; `guide` `6 passed; 8 failed` because the release `acos` binary was absent. After the release build: all passed. |
+| `release_docs` (final) | `docs` `1 passed`, `documentation_args` `4 passed`, `guide` `14 passed`, `modules_doc` `2 passed`; `check-layout: ok` |
+| `release_guard cargo run -q -p acos-services --example gen-modules-docs > docs/MODULES.md` | Regenerated the `gms` summary row |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Clean (no output) |
+
+### Before and after evidence
+
+- Before MG5, `gms` attach for `Profile::Microg` failed closed without inspecting APKs, `pms.rs` had no microG activation state or location grants, and `permissions.rs` had no microG verification table. After MG5, the stock Services and Companion APKs verify against the pinned release signer and approved `fake-signature` metadata, and activation occurs only after both verified packages install with exact inspected bytes.
+- First `microg_identity` run captured `5 passed; 4 failed` for fixture construction. Final run captures `9 passed; 0 failed`, including explicit negative causes for missing companion, swapped name, forged metadata, rollback, bad signer, changed file between inspection and install, and inactive namesakes.
+- Negative tests assert structured rejection text and confirm no active microG state, no verified permission table, no extra package install, and no permission grant leakage after failure.
+- Detach restores prior location grants and removes both extra packages; verified permission checks allow only declared location permissions for the active verified UID/package and reject namesake packages or uids.
+
+### Unresolved failures and limitations
+
+- No unresolved code, test, documentation, layout or diff-check failures in MG5 scope.
+- No signature response or fidelity/status label is enabled here; scoped signature replies and status labels remain MG6 scope. `spoofed_signature` remains `false`.
+- No executable microG scenario or workability run was added in this slice; verification is through the named Rust behavior tests.
+- The local `.cache/microg` link to `/home/user/acos/.cache/microg` was required for stock APK tests; stock files were not mutated.
+
+### Metrics impact
+
+- No release metric table or baseline changed. No runtime performance claim is made. The microG verification path runs only for an explicit `microg` profile attach and adds no work to default Sessions. The worktree's disposable `.cache/target` was removed after evidence collection; shared caches, sysroots, and other worktrees were not touched.

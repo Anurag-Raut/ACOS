@@ -5226,11 +5226,8 @@ fn microg_attach_fails_closed_and_exposes_only_off_state() {
         session.attach_live(MODULE_ID, Profile::Microg, &ModuleConfig::default()),
         "microg live attach",
     );
-    assert!(error.contains("staged but not active"), "{error}");
-    assert!(
-        error.contains("authenticated microG activation is not installed"),
-        "{error}"
-    );
+    assert!(error.contains("open microG APK"), "{error}");
+    assert!(error.contains(SYNTHETIC_PACKAGE), "{error}");
     assert_eq!(
         snapshot(session.host_mut()),
         baseline,
@@ -5244,11 +5241,8 @@ fn microg_attach_fails_closed_and_exposes_only_off_state() {
         session.attach(&specs),
         "microg launch attach fails closed",
     );
-    assert!(error.contains("staged but not active"), "{error}");
-    assert!(
-        error.contains("authenticated microG activation is not installed"),
-        "{error}"
-    );
+    assert!(error.contains("open microG APK"), "{error}");
+    assert!(error.contains(SYNTHETIC_PACKAGE), "{error}");
     assert_eq!(
         snapshot(session.host_mut()),
         baseline,
