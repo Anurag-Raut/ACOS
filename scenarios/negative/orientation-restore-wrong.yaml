@@ -1,0 +1,45 @@
+# U4 negative twin: after Back from the landscape secondary, the portrait
+# parent is on top again. Asserting landscape must fail with ASSERTION_FAILED.
+version: 1
+name: orientation-restore-wrong
+description: >-
+  After Back from the landscape secondary, assert that the restored parent is
+  still landscape; the run must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/proc-a.apk
+extra_apks:
+  - fixtures/build/apps/proc-b.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.proca/.ProcAActivity
+      extras: {orientation: portrait}
+      clear_state: true
+  - wait_for:
+      selector:
+        id: status
+        text: {regex: '^ACOSPROBE a orient event=.* req=1 .*ori=port$'}
+      timeout_ms: 30000
+  - tap:
+      selector: {id: start_b}
+  - wait_for:
+      selector:
+        id: geometry
+        text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'}
+      timeout_ms: 30000
+  - back: {}
+  - wait_for:
+      selector:
+        id: status
+        text: {regex: '^ACOSPROBE a orient event=.*req=1 .*ori=port$'}
+      timeout_ms: 30000
+  # WRONG ON PURPOSE: the parent restored portrait, not landscape.
+  - assert_text:
+      selector: {id: status}
+      text: {regex: 'ori=land$'}
+      timeout_ms: 2000

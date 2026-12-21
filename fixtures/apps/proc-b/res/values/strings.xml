@@ -5,4 +5,5 @@
     <string name="again">Start B Again</string>
     <string name="idle">B</string>
     <string name="pick">Pick In B</string>
+    <string name="exit">Exit B</string>
 </resources>

@@ -1445,3 +1445,147 @@ fn wire_requested_orientation_negative_controls_return_android_exceptions() {
     assert_eq!(saved, None);
     assert!(state.lock().unwrap().orientation_targets.lock().unwrap().is_empty());
 }
+
+// ----------------------------------------------------------------------
+// U4: lifecycle restoration
+// ----------------------------------------------------------------------
+
+fn finish_token(service: &mut AtmsService, token: u64) {
+    let result = controller_call(
+        service,
+        "finishActivity",
+        &[
+            binder(token),
+            Value::Int(0),
+            Value::TypedObject(acos_services::value::Parcelable::Null),
+            Value::Int(0),
+        ],
+    )
+    .expect("finishActivity");
+    assert_eq!(result.reply, vec![Value::Bool(true)]);
+}
+
+#[test]
+fn finish_restores_prior_portrait_request_and_discards_released_queue() {
+    let state = attached_state();
+    let mut service = controller(&state);
+    let parent = ensure_activity(&state, TAG_A, 0x30, CLASS_A);
+    focus(&mut service, parent);
+    set_orientation(&mut service, parent, SCREEN_ORIENTATION_PORTRAIT, UID_A, PID_A)
+        .expect("parent portrait");
+    take_targets(&service);
+
+    let secondary = ensure_activity(&state, TAG_B, 0x31, CLASS_B);
+    focus(&mut service, secondary);
+    set_orientation(
+        &mut service,
+        secondary,
+        SCREEN_ORIENTATION_LANDSCAPE,
+        UID_B,
+        PID_B,
+    )
+    .expect("secondary landscape");
+    state.lock().unwrap().display_rotation = 1;
+
+    // The secondary's landscape target is still queued when it finishes: it
+    // must be discarded and replaced by the parent's portrait restoration.
+    finish_token(&mut service, secondary);
+
+    let targets = take_targets(&service);
+    assert_eq!(targets.len(), 1, "only the parent restoration is published");
+    assert_eq!(targets[0].token, parent);
+    assert_eq!(targets[0].process_tag, TAG_A);
+    assert_eq!(targets[0].requested_orientation, SCREEN_ORIENTATION_PORTRAIT);
+    assert_eq!(targets[0].rotation, 0);
+    assert!(
+        targets.iter().all(|target| target.token != secondary),
+        "released token must have no queued work"
+    );
+    assert_eq!(
+        state.lock().unwrap().tops.get(&TAG_A).copied(),
+        Some(parent),
+        "the finished secondary's parent is the top again"
+    );
+}
+
+#[test]
+fn process_death_restores_parent_request_and_discards_secondary_work() {
+    let state = attached_state();
+    let mut service = controller(&state);
+    let parent = ensure_activity(&state, TAG_A, 0x32, CLASS_A);
+    focus(&mut service, parent);
+    set_orientation(&mut service, parent, SCREEN_ORIENTATION_PORTRAIT, UID_A, PID_A)
+        .expect("parent portrait");
+    take_targets(&service);
+
+    let secondary = ensure_activity(&state, TAG_B, 0x33, CLASS_B);
+    focus(&mut service, secondary);
+    set_orientation(
+        &mut service,
+        secondary,
+        SCREEN_ORIENTATION_LANDSCAPE,
+        UID_B,
+        PID_B,
+    )
+    .expect("secondary landscape");
+    state.lock().unwrap().display_rotation = 1;
+    take_targets(&service);
+
+    state.lock().unwrap().process_died(TAG_B);
+
+    let targets: Vec<OrientationTarget> = state
+        .lock()
+        .unwrap()
+        .orientation_targets
+        .lock()
+        .unwrap()
+        .drain(..)
+        .collect();
+    assert_eq!(targets.len(), 1, "process death publishes the restore");
+    assert_eq!(targets[0].token, parent);
+    assert_eq!(targets[0].process_tag, TAG_A);
+    assert_eq!(targets[0].requested_orientation, SCREEN_ORIENTATION_PORTRAIT);
+    assert_eq!(targets[0].rotation, 0);
+    assert!(targets.iter().all(|target| target.token != secondary));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .top_process
+            .as_ref()
+            .unwrap()
+            .load(Ordering::Relaxed),
+        TAG_A
+    );
+}
+
+#[test]
+fn unspecified_unlock_restores_session_rotation() {
+    let state = attached_state();
+    let mut service = controller(&state);
+    let activity = ensure_activity(&state, TAG_A, 0x34, CLASS_A);
+    focus(&mut service, activity);
+    set_orientation(&mut service, activity, SCREEN_ORIENTATION_PORTRAIT, UID_A, PID_A)
+        .expect("portrait");
+    take_targets(&service);
+    {
+        let mut s = state.lock().unwrap();
+        s.display_rotation = 1;
+        s.user_rotation = 0;
+    }
+
+    set_orientation(
+        &mut service,
+        activity,
+        SCREEN_ORIENTATION_UNSPECIFIED,
+        UID_A,
+        PID_A,
+    )
+    .expect("unlock");
+
+    let targets = take_targets(&service);
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].token, activity);
+    assert_eq!(targets[0].requested_orientation, SCREEN_ORIENTATION_UNSPECIFIED);
+    assert_eq!(targets[0].rotation, 0, "session rotation is the baseline");
+}

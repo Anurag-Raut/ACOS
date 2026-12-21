@@ -1,0 +1,148 @@
+# U4: restore the effective orientation on lifecycle changes.
+#
+# proc-a requests portrait in onCreate and launches proc-b, which requests
+# landscape in its own process. Returning to proc-a through Back, through an
+# explicit B finish, and after B's process exits must restore proc-a's portrait
+# request, geometry, fresh pixels and saved state without changing proc-a's pid.
+version: 1
+name: orientation-restore
+description: >-
+  Portrait parent starts a landscape secondary, then Back, finish and process
+  exit each return to the same portrait parent with restored orientation,
+  geometry, fresh pixels and saved state.
+app: fixtures/build/apps/proc-a.apk
+extra_apks:
+  - fixtures/build/apps/proc-b.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 300000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.proca/.ProcAActivity
+      extras: {orientation: portrait}
+      clear_state: true
+
+  - wait_for:
+      selector:
+        id: status
+        text: {regex: '^ACOSPROBE a orient event=resume token=0x[0-9a-f]+ pid=[1-9][0-9]* req=1 cb=0 state=0 w=411 h=914 pxw=1080 pxh=2400 rot=0 ori=port$'}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: state_inc}
+
+  - wait_for:
+      selector:
+        id: status
+        text: {regex: '^ACOSPROBE a orient event=state token=0x[0-9a-f]+ pid=[1-9][0-9]* req=1 cb=0 state=1 w=411 h=914 pxw=1080 pxh=2400 rot=0 ori=port$'}
+      timeout_ms: 10000
+
+  # ---- Back from landscape secondary returns to portrait parent ----------
+  - tap:
+      selector: {id: start_b}
+
+  - wait_for:
+      selector:
+        id: geometry
+        text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'}
+      timeout_ms: 30000
+
+  - wait_for:
+      selector:
+        id: status
+        text: {regex: '^ACOSPROBE b orient event=resume token=0x[0-9a-f]+ pid=[1-9][0-9]* req=0 cb=0 state=0 w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'}
+      timeout_ms: 10000
+
+  - back: {}
+
+  - wait_for:
+      selector:
+        id: status
+        text: {regex: '^ACOSPROBE a orient event=config token=0x[0-9a-f]+ pid=[1-9][0-9]* req=1 cb=2 state=1 w=411 h=914 pxw=1080 pxh=2400 rot=0 ori=port$'}
+      timeout_ms: 30000
+
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 2400
+      min_distinct_colors: 2
+
+  - assert_log:
+      tag: AcosProcA
+      since_previous_step: false
+      timeout_ms: 20000
+      patterns:
+        - '^ACOSPROBE a orient event=save token=0x[0-9a-f]+ pid=[1-9][0-9]* state=1 cb=0$'
+        - '^ACOSPROBE a orient event=config token=0x[0-9a-f]+ pid=[1-9][0-9]* req=1 cb=1 state=1 w=914 h=411 pxw=2400 pxh=1080 rot=1 ori=land$'
+        - '^ACOSPROBE a orient event=config token=0x[0-9a-f]+ pid=[1-9][0-9]* req=1 cb=2 state=1 w=411 h=914 pxw=1080 pxh=2400 rot=0 ori=port$'
+
+  # ---- explicit Finish from a second landscape secondary ----------------
+  - tap:
+      selector: {id: start_b}
+
+  - wait_for:
+      selector:
+        id: geometry
+        text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: finish}
+
+  - wait_for:
+      selector:
+        id: status
+        text: {regex: '^ACOSPROBE a orient event=(config|result|resume) token=0x[0-9a-f]+ pid=[1-9][0-9]* req=1 cb=4 state=1 w=411 h=914 pxw=1080 pxh=2400 rot=0 ori=port$'}
+      timeout_ms: 30000
+
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 2400
+      min_distinct_colors: 2
+
+  # ---- secondary process exit returns to the portrait parent -------------
+  - tap:
+      selector: {id: start_b}
+
+  - wait_for:
+      selector:
+        id: geometry
+        text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: exit}
+
+  - wait_for:
+      selector:
+        id: status
+        text: {regex: '^ACOSPROBE a orient event=(config|result|resume) token=0x[0-9a-f]+ pid=[1-9][0-9]* req=1 cb=6 state=1 w=411 h=914 pxw=1080 pxh=2400 rot=0 ori=port$'}
+      timeout_ms: 30000
+
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 2400
+      min_distinct_colors: 2
+
+  - assert_no_crash:
+      allow_anr: false
