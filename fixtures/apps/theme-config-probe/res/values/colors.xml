@@ -2,4 +2,7 @@
 <resources>
     <color name="bg">#FFFFFF</color>
     <color name="fg">#000000</color>
+    <color name="theme_app">#FF224466</color>
+    <color name="theme_alpha">#FFCC3311</color>
+    <color name="theme_beta">#FF1188CC</color>
 </resources>

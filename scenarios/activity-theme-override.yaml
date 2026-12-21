@@ -1,0 +1,65 @@
+version: 1
+name: activity-theme-override
+description: >-
+  Apply declared per-activity android:theme at initial and subsequent Activity
+  launches. MainActivity without an activity theme falls back to the
+  application theme, AlphaActivity and BetaActivity resolve distinct declared
+  theme colors, and a fresh MainActivity launch falls back again.
+app: fixtures/build/apps/theme-config-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.themeconfigprobe/.MainActivity
+      intent_action: dev.acos.fixtures.themeconfigprobe.ACTION_THEME_OVERRIDE
+      clear_state: true
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "theme-activity=main color=ff224466"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: label}
+      text: {exact: "theme-activity=main color=ff224466"}
+  - tap:
+      selector: {id: inc}
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "theme-activity=alpha color=ffcc3311"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: label}
+      text: {exact: "theme-activity=alpha color=ffcc3311"}
+  - tap:
+      selector: {id: inc}
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "theme-activity=beta color=ff1188cc"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: label}
+      text: {exact: "theme-activity=beta color=ff1188cc"}
+  - tap:
+      selector: {id: inc}
+  - wait_for:
+      selector: {id: label}
+      text: {contains: "theme-activity=main color=ff224466"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: label}
+      text: {exact: "theme-activity=main color=ff224466"}
+  - assert_log:
+      tag: AcosThemeConfig
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - "themeOverride activity=main color=ff224466"
+        - "themeOverride activity=alpha color=ffcc3311"
+        - "themeOverride activity=beta color=ff1188cc"
+        - "themeOverride activity=main color=ff224466"
+  - assert_no_crash:
+      allow_anr: false

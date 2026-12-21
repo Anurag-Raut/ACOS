@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="@android:style/Theme.Material.Light">
+        <item name="android:colorAccent">@color/theme_app</item>
+    </style>
+    <style name="AlphaTheme" parent="@android:style/Theme.Material.Light">
+        <item name="android:colorAccent">@color/theme_alpha</item>
+    </style>
+    <style name="BetaTheme" parent="@android:style/Theme.Material.Light">
+        <item name="android:colorAccent">@color/theme_beta</item>
+    </style>
+</resources>

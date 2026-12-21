@@ -661,6 +661,8 @@ struct SecondarySpec {
     app_flags: i64,
     /// The `<activity android:configChanges>` bitmask.
     config_changes: u32,
+    /// Per-class `android:theme` table (`class=resourceId`, comma separated).
+    activity_themes: String,
     /// `ApplicationInfo.labelRes` / literal for the application.
     app_label: (u32, String),
     /// `ActivityInfo.labelRes` / literal for the launched activity.
@@ -919,6 +921,7 @@ impl SecondaryShared {
             "ACOSLAUNCH_CONFIG_CHANGES",
             &spec.config_changes.to_string(),
         );
+        sb.env("ACOSLAUNCH_ACTIVITY_THEMES", &spec.activity_themes);
         sb.env("ACOS_ANIMATIONS", self.animations);
         sb.env("ACOSLAUNCH_THEME", self.theme);
         if !app_meta.is_empty() {
@@ -945,6 +948,25 @@ impl SecondaryShared {
         self.apply_network_join(&mut sb)?;
         sb.command("/system/apex/com.android.art/bin/dalvikvm64", &argv)
     }
+}
+
+/// Per-class `android:theme` table for the guest's `ActivityInfo.theme`:
+/// `class=resourceId` pairs from the parsed manifest. Declared activities with
+/// no theme stay `class=0` so `ActivityInfo.getThemeResource()` falls back to
+/// `ApplicationInfo.theme`; a launcher alias adds its component under the
+/// target's theme.
+fn activity_theme_table(
+    launcher: &acos_services::manifest_resolve::LauncherActivity,
+) -> String {
+    let mut entries = launcher.activity_themes.clone();
+    if !entries.iter().any(|(class, _)| class == &launcher.component) {
+        entries.push((launcher.component.clone(), launcher.theme));
+    }
+    entries
+        .iter()
+        .map(|(class, theme)| format!("{class}={theme}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// True when a raw `ACOS_ART_KEYSTORE` value enables `SoftwareKeyStore` in the
@@ -1199,6 +1221,10 @@ fn build_secondary_spec(
         config_changes: launcher
             .as_ref()
             .map_or(0, |l| l.config_changes.max(0) as u32),
+        activity_themes: launcher
+            .as_ref()
+            .map(activity_theme_table)
+            .unwrap_or_default(),
         app_label: labels
             .as_ref()
             .map(|l| {
@@ -3327,6 +3353,11 @@ pub(crate) fn launch_session(
         })
         .unwrap_or_default();
     sb.env("ACOSLAUNCH_ACTIVITY_CONFIG_CHANGES", &activity_config_changes);
+    let activity_themes = launcher
+        .as_ref()
+        .map(activity_theme_table)
+        .unwrap_or_default();
+    sb.env("ACOSLAUNCH_ACTIVITY_THEMES", &activity_themes);
     if std::env::var_os("E3G_DEBUG").is_some() {
         sb.env("E3G_DEBUG", "1");
     }
@@ -16777,6 +16808,10 @@ mod wait_for_alarm_completion_tests;
 #[cfg(test)]
 #[path = "network_join_tests.rs"]
 mod network_join_tests;
+
+#[cfg(test)]
+#[path = "activity_theme_tests.rs"]
+mod activity_theme_tests;
 
 #[cfg(test)]
 #[path = "seccomp_bind_tests.rs"]

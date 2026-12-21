@@ -8737,6 +8737,29 @@ public final class LaunchMain {
         return android.content.pm.ActivityInfo.CONFIG_MCC | android.content.pm.ActivityInfo.CONFIG_MNC;
     }
 
+    /**
+     * T2: the declared per-activity `android:theme` resource id from the
+     * manifest table (`ACOSLAUNCH_ACTIVITY_THEMES`). A missing entry or a
+     * declared `0` lets `ActivityInfo.getThemeResource()` fall back to
+     * `ApplicationInfo.theme`; `ApplicationInfo` itself stays unchanged.
+     */
+    static int activityTheme(String activity, boolean launcherEntry) {
+        String table = System.getenv("ACOSLAUNCH_ACTIVITY_THEMES");
+        if (table != null) {
+            for (String entry : table.split(",")) {
+                int eq = entry.lastIndexOf('=');
+                if (eq <= 0 || !entry.substring(0, eq).equals(activity)) continue;
+                try {
+                    return Integer.parseInt(entry.substring(eq + 1));
+                } catch (NumberFormatException bad) {
+                    break;
+                }
+            }
+            return 0;
+        }
+        return launcherEntry ? sAppTheme : 0;
+    }
+
     static Object buildActivityInfoNamed(ApplicationInfo appInfo, String activity) throws Throwable {
         Class<?> cls = Class.forName("android.content.pm.ActivityInfo");
         Object ai = cls.getDeclaredConstructor().newInstance();
@@ -8749,7 +8772,7 @@ public final class LaunchMain {
                 first && !sTargetActivity.isEmpty() ? sTargetActivity : null);
         setFieldForce(cls, ai, "permission", null);
         setFieldForce(cls, ai, "launchMode", 0);
-        setFieldForce(cls, ai, "theme", sAppTheme); // manifest theme; 0 = platform default
+        setFieldForce(cls, ai, "theme", activityTheme(activity, first));
         // W24: the activity's own `android:label` (unset when the manifest has
         // none, so `loadLabel` falls through to the application label exactly
         // as stock `ActivityInfo.loadLabel` does).

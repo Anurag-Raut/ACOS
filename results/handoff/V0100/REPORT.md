@@ -4171,3 +4171,67 @@ All scenario runs used `TMPDIR=/tmp`, `ACOS_ART_SLOTS=2`, private sockets, `run-
 ### Metrics impact
 
 No release metric table update and no performance claim. Raw evidence remains local under `/home/user/acos-evidence/v0100/U4/` and `.cache/verify/`; the worktree's disposable `.cache/target` is removed after evidence collection. No shared sysroot, broker, or other builder cache is touched.
+
+## T2 · Apply activity themes (`v0100/finish-t2`)
+
+| Item | Result |
+|---|---|
+| Slice | T2 |
+| Branch | `v0100/finish-t2` |
+| Base | `246d84b91ad5101f56b1cc30ce80473db5384861` |
+| Head | This commit (report committed with the scoped work) |
+| Changed files | `crates/acos-art/src/launch.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-art/src/activity_theme_tests.rs`, `crates/acos-art/src/network_join_tests.rs`, `fixtures/apps/theme-config-probe/AndroidManifest.xml`, `fixtures/apps/theme-config-probe/res/values/colors.xml`, `fixtures/apps/theme-config-probe/res/values/styles.xml`, `fixtures/apps/theme-config-probe/src/dev/acos/fixtures/themeconfigprobe/MainActivity.java`, `fixtures/apps/theme-config-probe/src/dev/acos/fixtures/themeconfigprobe/AlphaActivity.java`, `fixtures/apps/theme-config-probe/src/dev/acos/fixtures/themeconfigprobe/BetaActivity.java`, `scenarios/activity-theme-override.yaml`, `scenarios/negative/activity-theme-override-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
+| Targeted unit tests | `acos-art --lib activity_theme_tests`: `2 passed; 0 failed`; `secondary_command_joins_primary_network_only_when_network_is_real`: `1 passed; 0 failed` |
+| Named scenario pair | `scenario:activity-theme-override` PASS; `scenario:negative/activity-theme-override-wrong` FAIL(pinned) `ASSERTION_FAILED`; `ok=True total=2 passed=1 pinned_failed=1 failed=0 expectation_mismatch=0 false_pass=0 partial=True`; report `.cache/verify/workability-20261221T114009Z.json` |
+| Compat sweep | 3 apps: `works=2`, `crash=1`; pinned `jq -e` checks exit 0; VLC `crash/NO_FRESH_FRAME`, Nextcloud `works`, Gotify `works`; `.cache/T2.r44x2U/sweep.json` |
+| Docs, layout, whitespace | MCP `docs` `1`, `documentation_args` `4`, `guide` `14`; `modules_doc` `2`; `check-layout: ok`; `git diff --check` clean |
+| Raw evidence | `/home/user/acos-evidence/v0100/T2/` (untracked outside Git) |
+| Report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Implementation
+
+- `crates/acos-art/src/launch.rs`: add `activity_theme_table` and send `ACOSLAUNCH_ACTIVITY_THEMES` in the primary launch environment and secondary process environment. The table lists each declared activity as `class=resourceId`, keeps absent themes as `0`, and adds an alias component under its resolved target theme. The existing `ACOSLAUNCH_ACTIVITY_CONFIG_CHANGES` path stays unchanged.
+- `LaunchMain.java`: `activityTheme(activity, launcherEntry)` reads the manifest table and returns the declared resource id, including `0` for an absent activity theme. `buildActivityInfoNamed` uses this result for `ActivityInfo.theme`. A missing table retains the previous launcher fallback. `buildAppInfo` and `ApplicationInfo.theme` remain unchanged.
+- `crates/acos-art/src/activity_theme_tests.rs`: assert `0` preservation and alias component insertion. `network_join_tests.rs` asserts the secondary `--setenv ACOSLAUNCH_ACTIVITY_THEMES=...` entry.
+- `fixtures/apps/theme-config-probe`: add `AlphaActivity` and `BetaActivity` with distinct `android:theme` styles using `Theme.Material.Light` and distinct `colorAccent` values (`ff224466`, `ffcc3311`, `ff1188cc`). The dedicated action `dev.acos.fixtures.themeconfigprobe.ACTION_THEME_OVERRIDE` enters the probe path; normal launch code is unchanged. The probe chain is main fallback -> alpha -> beta -> fresh main fallback.
+- `scenarios/activity-theme-override.yaml`: assert exact labels for all four observations, ordered log lines, and no crash. `scenarios/negative/activity-theme-override-wrong.yaml`: traverse the same chain and assert the wrong alpha color on the final main observation.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `release_build` (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) | Exit 0; warnings only |
+| `ACOS_APP_ONLY="theme-config-probe permissioncontroller systemui launcher settings" release_guard tools/build/build-apps.sh` | Exit 0; `theme-config-probe.apk` `16852` bytes, SHA-256 `c853f9817f9eed1eeb19aa141a2799a9c4d64e0f6905816f7cfcef05525d8659` |
+| `release_guard cargo test --release -p acos-art --lib activity_theme_tests` | `2 passed; 0 failed; 0 ignored` |
+| `release_guard cargo test --release -p acos-art --lib secondary_command_joins_primary_network_only_when_network_is_real` | `1 passed; 0 failed; 0 ignored` |
+| `release_scenarios "scenario:activity-theme-override,scenario:negative/activity-theme-override-wrong"` | `ok=True total=2 passed=1 pinned_failed=1 failed=0 expectation_mismatch=0 false_pass=0 partial=True`; report `workability-20261221T114009Z.json` |
+| `art_run python3 tools/compat/run-app-set.py --acos ... --apk-dir ... --keep-scratch --json-out "$run/sweep.json" --only "Gotify,VLC,Nextcloud 35.1.1"` | Completed 3 apps; pinned `jq -e` name/hash/row check `true`; per-row session/log checks passed; scratch `.cache/compat-run/296351`; result dir `.cache/T2.r44x2U` |
+| `release_docs` (`acos-mcp` docs/guide/documentation_args + `acos-services` modules_doc) | MCP `1`, `4`, `14`; services `2`; all passed |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+All heavy runs used `TMPDIR=/tmp`, `ACOS_ART_SLOTS=2`, private sockets, `run-exclusive.sh`, and `guarded.sh --mem 12G --time 1800`. Capacity checks before batches showed RAM below 15% available failure threshold and filesystems below 85% use.
+
+### Before and after evidence
+
+- Baseline from `~/acos-evidence/v0100/sweep/S-baseline.json`: VLC `crash/APP_CRASHED` (original activity theme inflation failure); Gotify `crash/APP_CRASHED` (`Theme.MaterialComponents` failure); Nextcloud `degraded/BLANK_WEBVIEW` with `text 'Keep your data secure an' rect [42,1239][1038,1410] is uniform (1 colours, 0.00% non-dominant, 0 ink px, 0 edge px)`.
+- Named scenario pair (`workability-20261221T114009Z.json`, artifacts `.cache/verify/20261221T114009Z/`):
+  - Positive run has 14 passing steps. Fixture log order is `themeOverride activity=main color=ff224466`, `...alpha color=ffcc3311`, `...beta color=ff1188cc`, `...main color=ff224466`. No crash.
+  - Negative run fails at step 8 with `ASSERTION_FAILED`: expected `"theme-activity=main color=ffcc3311"`, got `"theme-activity=main color=ff224466"`. It navigates through alpha and beta first, then observes the fresh main fallback.
+- Compat sweep (`T2.r44x2U/sweep.json`, scratch `compat-run-296351`):
+  - Pinned APK SHA-256 values match: VLC `727693d59c4d678c046386812a103209a25423460c9d22e38e12460f12402ab6`; Nextcloud `06c73219654b4705dc912e3c50a4654a26630c90831bd34946fe47b90399226a`; Gotify `26d9e6b4175586024545e5a18f57ecb4cc5acb9bae9a643c07110fc183871e6e`.
+  - VLC 3.7.2: `result=crash`, `code=NO_FRESH_FRAME`, `wall_ms=60004`, `activity_resumed=true`, `application_created=true`. Logcat shows `Welcome to VLC!`, `NEXT`, and `SKIP` from `OnboardingActivity`; no live frame exists. The original theme inflation failure is absent; VLC is not working.
+  - Gotify 2.10.1: `result=works`, `guest_exit=0`, `unsupported_api_count=0`. Tree shows `Gotify URL`, `Check URL`, `Logs`, `Login`, `Username`, and `Password`.
+  - Nextcloud 35.1.1 RC1: `result=works`, `guest_exit=0`, `first_frame_ms=1849`. Tree shows `Keep your data secure and under your control`, `Log in`, `Sign up with provider`, `Host your own server`, and `Server address https://…`. Fresh frames `acos-c1-layer6-frame-74-g77-c103.png` and `...c104.png` are `1080x2400`. Title rect `[42,1239][1038,1410]` has `140` colours, `82.28%` dominant `(153,205,233)`, and `17.72%` non-dominant pixels. Button area `[42,1700][1038,2200]` has `581` colours, `77.18%` dominant, and `22.82%` non-dominant pixels. Baseline final frame title rect had `1` colour (`(236,236,236)`) and `0%` non-dominant pixels.
+  - All three rows and logs lack `requires your app theme to be Theme.MaterialComponents`, `Failed to resolve attribute at index 13`, and `Keep your data secure an.*is uniform`. No row has `SHA256_MISMATCH` or `HARNESS_ERROR`.
+
+### Unresolved failures and limitations
+
+- VLC 3.7.2 remains unresolved: the theme inflation crash is gone and the onboarding view tree is present, but no live frame appears within 60s (`NO_FRESH_FRAME`). Do not count VLC as working.
+- Nextcloud 35.1.1 RC1 logs one non-fatal `ResourcesCompat: Failed to inflate ColorStateList` warning for `Button.Login` (unresolved attribute index 0). It is reported as a limitation and is not inferred to be a theme regression. The rendered frame and visible onboarding text/buttons are verified independently.
+- Regression check on existing theme scenarios: `.cache/verify/workability-20261221T114032Z.json` shows `scenario:theme-config-probe` and `scenario:theme-service-ctl` failing on stale `cb=1` expectations while the fixture reports `cb=0`. Re-running `scenario:theme-config-probe` with the baseline APK (`.cache/verify/workability-20261221T114134Z.json`) fails identically. These pre-existing stale expectations were not edited because they are outside T2 scope.
+- Named and compat runs use subsets (`partial=True` on the workability report). No release metric table update and no performance claim.
+
+### Evidence archive
+
+Raw run outputs, fixture APK, scenario artifacts, and session scratch are archived at `/home/user/acos-evidence/v0100/T2/` outside Git. The disposable worktree `.cache/target` is removed after evidence collection.
