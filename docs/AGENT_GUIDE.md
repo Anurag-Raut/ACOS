@@ -1415,13 +1415,15 @@ acos_services {"op": "attach", "id": "gms", "profile": "microg"}
 ```
 
 Isolated measurements (MG8, container tier: `12/12` batches, `300/300` valid samples, `0`
-failures, `off_work=0`, `egress_attempts=0`, `retries=0` at `c=1` and `c=5`):
+failures, `off_work=0`, `egress_attempts=0`, `retries=0`; timings pool all recorded Sessions:
+`N=30` Sessions / `120` warm ops at `c=1`, `N=150` pooled Sessions / `600` pooled warm ops at
+`c=5`):
 
 | arm | key measurements |
 |---|---|
-| `reference` vs `scripted-fcm` | No regression: `c=1` launch `372.77` vs `371.99` ms, warm callback `18` vs `18` ms, 60 s idle CPU `13` vs `13` ticks; `c=5` launch `381.94` vs `376.46` ms, warm callback `18` vs `18` ms. |
-| `microg-installed-unused` | `gms:off`, zero off-work; install cost `792.43` ms (`c=1`) / `1192.39` ms (`c=5`); 60 s idle CPU `7` (`c=1`) / `19` (`c=5`) ticks. |
-| `microg-active` | Cold first fix `2558.58` ms (`c=1`) / `3126.18` ms (`c=5`); warm dispatch-to-callback `2.00` ms median / `3.00` ms p95 across `120` (`c=1`) and `600` (`c=5`) updates; 60 s idle CPU `7` (`c=1`) / `23` (`c=5`) ticks; idle PSS `141.1` (`c=1`) / `309.7` (`c=5`) MiB; `0` egress attempts, `0` retries. |
+| `reference` vs `scripted-fcm` | No failed gate and no measured regression on evaluated scripted-FCM latency/idle-CPU metrics within spread: `c=1` launch `372.77` vs `371.99` ms, warm callback `18.00` vs `18.00` ms, 60 s idle CPU `13` vs `13` ticks; `c=5` launch `382.53` vs `378.50` ms, warm callback `18.00` vs `18.00` ms, warm op `44.64` vs `46.22` ms. |
+| `microg-installed-unused` | `gms:off`, zero off-work; pooled install cost `792.43` ms (`c=1`, `N=30`) / `1167.46` ms (`c=5`, `N=150`); 60 s idle CPU `7` (`c=1`) / `19` (`c=5`) ticks. |
+| `microg-active` | Pooled cold first fix `2558.58` ms (`c=1`, `N=30`) / `3126.18` ms (`c=5`, `N=150`), cold tap-to-callback `48.03` (`c=1`) / `171.17` (`c=5`) ms; warm dispatch-to-callback `2.00` ms median / `3.00` ms p95 across `120` (`c=1`) and `600` (`c=5`) pooled updates; 60 s idle CPU `7` (`c=1`) / `23` (`c=5`) ticks; idle PSS `141.1` (`c=1`) / `309.7` (`c=5`) MiB; `0` egress attempts, `0` retries. |
 
 Limits: microG is offline-only; there is no Play Store or networked GMS. The container
 sampler reports `wakeups: null` because the counter is unavailable and reports voluntary
@@ -1451,12 +1453,13 @@ failures):
   owner work. The first authenticated `acos.keystore` transaction attaches it `real` once
   and reports `auto: first security.keystore transaction`. Explicit `real`/`off` or
   inherited values always win. Unused arms report `security.keystore:off`, `off_work=0`,
-  and zero vault directories/files/bytes. Omitted first-use matches explicit-attached:
-  `c=1` launch/first-use median `320.45` vs `321.50` ms, warm PSS `208.30` vs `209.93` MiB,
-  one `221`-byte vault file per Session; `c=5` median `338.89` vs `332.97` ms, warm PSS
-  `352.65` vs `351.73` MiB, `25` vault files and `5525` bytes across five Sessions.
-  Explicit-off refusal latency is kept separate: `315.19` ms median (`c=1`) and `331.76` ms
-  (`c=5`).
+  and zero vault directories/files/bytes. Omitted first-use matches explicit-attached on
+  evaluated latency, CPU, and memory metrics: `c=1` launch/first-use median `320.45` vs
+  `321.50` ms, warm PSS `208.30` vs `209.93` MiB, one `221`-byte vault file per Session;
+  `c=5` median `338.89` vs `332.97` ms, warm PSS `352.65` vs `351.73` MiB (non-zero `c=5`
+  physical file/vault totals are withdrawn because five workers scanned one shared root;
+  unused vault counts remain verified `0/0/0` at both `c=1` and `c=5`). Explicit-off refusal
+  latency is kept separate: `315.19` ms median (`c=1`) and `331.76` ms (`c=5`).
 
 Both explicit-off negative twin scenarios fail with the expected `ASSERTION_FAILED`.
 `wakeups` is `null` in the container sampler; voluntary context switches are reported

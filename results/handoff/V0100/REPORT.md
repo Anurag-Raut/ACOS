@@ -5845,7 +5845,7 @@ Root cause was the sampler reading `/proc/<root_pid>/smaps_rollup` while the sho
 - `launch_ms` is the raw socket launch request latency. `first/refusal ms` is the first active operation latency for active arms, or the explicit refusal latency for `explicit-off`; keystore probe reports its mode during launch, so its refusal latency equals launch latency and is recorded separately in that column.
 - `cold` and `warm` phase rows report median tick counts and medians of sampled phase metrics. `warm op ms` covers the repeated warm operation (`Publish` for media, `Increment` tap for counter, `acos_service_ctl status` for keystore probe). Media and counter warm operations are UI taps; keystore warm operations are serviced socket calls.
 - `wakeups` is `null` with `wakeups_unavailable_reason` in every sample. The sampler does not fabricate zero. `vol ctxt` reports `/proc/<pid>/status` voluntary context switches as the available proxy. CPU uses cgroup CPU ticks.
-- RSS, PSS, anonymous/file/shmem PSS, and CPU totals cover all sampled host PIDs in each Session cgroup; every sample has `pid_set_complete=true`. `files` is total files under `ACOS_ART_DATA`; vault columns count `.keystore-vault` directories, files, and bytes.
+- RSS, PSS, anonymous/file/shmem PSS, and CPU totals cover all sampled host PIDs in each Session cgroup; every sample has `pid_set_complete=true`. At `c=1`, `files` is total files under the single Session's `ACOS_ART_DATA` root and vault columns count its `.keystore-vault` directories, files, and bytes. In the archived `c=5` runs, all five workers shared one `ACOS_ART_DATA` root and each worker scanned that shared root and summed the counts; therefore non-zero `c=5` physical file and vault totals are withdrawn below rather than inferred by dividing snapshots, while verified zero unused vault counts (`0/0/0`) remain valid.
 
 ### Results by batch
 
@@ -5867,11 +5867,11 @@ Root cause was the sampler reading `/proc/<root_pid>/smaps_rollup` while the sho
 
 | arm | n | fail | launch ms med/p95 | first/refusal ms med/p95 | warm op ms med/p95 | cold ticks med/range | warm ticks med/range | cold CPU ticks med | warm CPU ticks med | warm RSS MiB med | warm all-PID PSS MiB med | PSS anon/file/shmem med | vol ctxt cold/warm med | wakeups | files med | vault dirs/files/bytes med | modules | off_work |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| pre-auto-unused | 5 | 0 | 359.41/395.18 | -/- | 472.82/483.29 | 4.00/4-5 | 23.00/22-23 | 45.00 | 147.00 | 1099.07 | 374.64 | 172.09/186.85/19.65 | 1024/3001 | null | 360 | 0/0/0 | media.session:off attached=False | 0 |
-| candidate-omitted-unused | 5 | 0 | 379.12/387.20 | -/- | 471.82/479.23 | 4.00/4-5 | 22.00/22-28 | 56.00 | 154.00 | 1094.34 | 375.12 | 172.48/186.91/20.20 | 1463/3102 | null | 360 | 0/0/0 | media.session:off attached=False | 0 |
-| explicit-off | 5 | 0 | 378.02/379.11 | 454.50/455.57 | 475.69/480.83 | 12.00/11-12 | 22.00/22-23 | 107.00 | 177.00 | 1106.32 | 377.81 | 174.27/188.17/20.18 | 2658/4154 | null | 360 | 0/0/0 | media.session:off attached=False | 0 |
-| omitted-first-use | 5 | 0 | 363.81/383.05 | 454.32/455.63 | 477.55/481.87 | 11.00/11-12 | 22.00/22-23 | 97.00 | 164.00 | 1107.64 | 376.72 | 174.55/187.60/18.73 | 2279/3173 | null | 360 | 0/0/0 | media.session:scripted attached=True | 0 |
-| explicit-attached | 5 | 0 | 368.25/392.84 | 454.62/455.69 | 476.77/484.84 | 12.00/11-12 | 23.00/22-28 | 98.00 | 165.00 | 1109.60 | 378.64 | 175.16/187.59/20.20 | 1966/3238 | null | 360 | 0/0/0 | media.session:scripted attached=True | 0 |
+| pre-auto-unused | 5 | 0 | 359.41/395.18 | -/- | 472.82/483.29 | 4.00/4-5 | 23.00/22-23 | 45.00 | 147.00 | 1099.07 | 374.64 | 172.09/186.85/19.65 | 1024/3001 | null | withdrawn (shared-root 5x scan) | 0/0/0 | media.session:off attached=False | 0 |
+| candidate-omitted-unused | 5 | 0 | 379.12/387.20 | -/- | 471.82/479.23 | 4.00/4-5 | 22.00/22-28 | 56.00 | 154.00 | 1094.34 | 375.12 | 172.48/186.91/20.20 | 1463/3102 | null | withdrawn (shared-root 5x scan) | 0/0/0 | media.session:off attached=False | 0 |
+| explicit-off | 5 | 0 | 378.02/379.11 | 454.50/455.57 | 475.69/480.83 | 12.00/11-12 | 22.00/22-23 | 107.00 | 177.00 | 1106.32 | 377.81 | 174.27/188.17/20.18 | 2658/4154 | null | withdrawn (shared-root 5x scan) | 0/0/0 | media.session:off attached=False | 0 |
+| omitted-first-use | 5 | 0 | 363.81/383.05 | 454.32/455.63 | 477.55/481.87 | 11.00/11-12 | 22.00/22-23 | 97.00 | 164.00 | 1107.64 | 376.72 | 174.55/187.60/18.73 | 2279/3173 | null | withdrawn (shared-root 5x scan) | 0/0/0 | media.session:scripted attached=True | 0 |
+| explicit-attached | 5 | 0 | 368.25/392.84 | 454.62/455.69 | 476.77/484.84 | 12.00/11-12 | 23.00/22-28 | 98.00 | 165.00 | 1109.60 | 378.64 | 175.16/187.59/20.20 | 1966/3238 | null | withdrawn (shared-root 5x scan) | 0/0/0 | media.session:scripted attached=True | 0 |
 
 #### keystore, concurrency 1
 
@@ -5891,11 +5891,11 @@ Root cause was the sampler reading `/proc/<root_pid>/smaps_rollup` while the sho
 
 | arm | n | fail | launch ms med/p95 | first/refusal ms med/p95 | warm op ms med/p95 | cold ticks med/range | warm ticks med/range | cold CPU ticks med | warm CPU ticks med | warm RSS MiB med | warm all-PID PSS MiB med | PSS anon/file/shmem med | vol ctxt cold/warm med | wakeups | files med | vault dirs/files/bytes med | modules | off_work |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| pre-auto-unused | 5 | 0 | 368.32/383.67 | -/- | 470.51/482.21 | 4.00/4-5 | 22.00/22-23 | 44.00 | 140.00 | 1083.89 | 369.03 | 170.06/183.72/18.70 | 976/1724 | null | 360 | 0/0/0 | security.keystore:off attached=False | 0 |
-| candidate-omitted-unused | 5 | 0 | 366.53/759.08 | -/- | 472.28/494.54 | 4.00/4-5 | 22.00/22-23 | 42.00 | 127.00 | 1083.40 | 370.64 | 172.05/183.40/20.08 | 758/1549 | null | 360 | 0/0/0 | security.keystore:off attached=False | 0 |
-| explicit-off | 5 | 0 | 331.76/352.79 | 331.76/352.79 | 0.38/0.64 | 4.00/4-4 | 15.00/15-15 | 36.00 | 0.00 | 1050.55 | 346.22 | 165.15/181.23/0.23 | 799/0 | null | 385 | 0/0/0 | security.keystore:off attached=False | 0 |
-| omitted-first-use | 5 | 0 | 338.89/341.41 | 338.89/341.41 | 0.39/0.63 | 4.00/4-4 | 15.00/14-15 | 36.00 | 0.00 | 1058.37 | 352.65 | 170.48/181.93/0.23 | 907/0 | null | 410 | 25/25/5525 | security.keystore:real attached=True | 0 |
-| explicit-attached | 5 | 0 | 332.97/352.25 | 332.97/352.25 | 0.39/0.68 | 4.00/4-4 | 15.00/15-15 | 36.00 | 0.00 | 1059.71 | 351.73 | 169.48/181.94/0.23 | 846/0 | null | 410 | 25/25/5525 | security.keystore:real attached=True | 0 |
+| pre-auto-unused | 5 | 0 | 368.32/383.67 | -/- | 470.51/482.21 | 4.00/4-5 | 22.00/22-23 | 44.00 | 140.00 | 1083.89 | 369.03 | 170.06/183.72/18.70 | 976/1724 | null | withdrawn (shared-root 5x scan) | 0/0/0 | security.keystore:off attached=False | 0 |
+| candidate-omitted-unused | 5 | 0 | 366.53/759.08 | -/- | 472.28/494.54 | 4.00/4-5 | 22.00/22-23 | 42.00 | 127.00 | 1083.40 | 370.64 | 172.05/183.40/20.08 | 758/1549 | null | withdrawn (shared-root 5x scan) | 0/0/0 | security.keystore:off attached=False | 0 |
+| explicit-off | 5 | 0 | 331.76/352.79 | 331.76/352.79 | 0.38/0.64 | 4.00/4-4 | 15.00/15-15 | 36.00 | 0.00 | 1050.55 | 346.22 | 165.15/181.23/0.23 | 799/0 | null | withdrawn (shared-root 5x scan) | 0/0/0 | security.keystore:off attached=False | 0 |
+| omitted-first-use | 5 | 0 | 338.89/341.41 | 338.89/341.41 | 0.39/0.63 | 4.00/4-4 | 15.00/14-15 | 36.00 | 0.00 | 1058.37 | 352.65 | 170.48/181.93/0.23 | 907/0 | null | withdrawn (shared-root 5x scan) | withdrawn (shared-root 5x scan) | security.keystore:real attached=True | 0 |
+| explicit-attached | 5 | 0 | 332.97/352.25 | 332.97/352.25 | 0.39/0.68 | 4.00/4-4 | 15.00/15-15 | 36.00 | 0.00 | 1059.71 | 351.73 | 169.48/181.94/0.23 | 846/0 | null | withdrawn (shared-root 5x scan) | withdrawn (shared-root 5x scan) | security.keystore:real attached=True | 0 |
 
 ### Raw sample counts and failures
 
@@ -5922,7 +5922,7 @@ Raw JSON and stderr captures are at `/home/user/acos-evidence/v0100/MA/negative/
 - No product code or runner code changed. `tools/bench/run-metrics.py` and `tools/bench/isolated/run.sh` were not edited.
 - Unused media and keystore arms do no module work: zero vault files and bytes, `off_work=0`, module profile `off`, and no active module events.
 - Omitted first-use matches explicit attached for media: c1 first-call med 462.70 vs 453.97 ms, warm CPU 26 vs 25 ticks, PSS 231.27 vs 231.55 MiB; c5 first-call med 454.32 vs 454.62 ms, warm CPU 164 vs 165 ticks, PSS 376.72 vs 378.64 MiB.
-- Omitted first-use matches explicit attached for keystore: c1 launch/first-use med 320.45 vs 321.50 ms, warm PSS 208.30 vs 209.93 MiB, one 221-byte vault file per Session; c5 med 338.89 vs 332.97 ms, warm PSS 352.65 vs 351.73 MiB, 25 vault files and 5525 bytes across five Sessions. Both active arms show zero warm CPU ticks because the probe warm status call is served without guest CPU work.
+- Omitted first-use matches explicit attached for keystore on the evaluated latency, CPU, and memory metrics: c1 launch/first-use med 320.45 vs 321.50 ms, warm PSS 208.30 vs 209.93 MiB, one 221-byte vault file per Session; c5 med 338.89 vs 332.97 ms, warm PSS 352.65 vs 351.73 MiB. Both active arms show zero warm CPU ticks because the probe warm status call is served without guest CPU work. Non-zero `c=5` physical file and vault totals are withdrawn because all five workers scanned and summed one shared `ACOS_ART_DATA` root; unique vault file/byte counts are established at `c=1` (`1` dir / `1` file / `221` bytes) and unused vault counts are verified `0/0/0` at both `c=1` and `c=5`.
 - Explicit-off adds refusal latency of 462.79 ms median (media c1), 454.50 ms (media c5), 315.19 ms (keystore c1), and 331.76 ms (keystore c5), kept separate from active first-call latency.
 - Wakeups are not directly available in this container sampler; every row records `null` plus the reason. Voluntary context switches are reported instead.
 - One keystore c5 unused launch sample has a 759 ms launch outlier; the median remains 366.53 ms and no sample failed. Raw arrays remain in the archived batch JSON.
@@ -5972,21 +5972,21 @@ Raw JSON and stderr captures are at `/home/user/acos-evidence/v0100/MA/negative/
 
 ### Results by concurrency
 
-`launch_ms` is the raw socket launch request latency (includes extra APK install for `microg-installed-unused`). `first_frame_ms` is the launch `first_frame` stage. `cold_bind_ms` is connected/bound log time minus launch send. `first_reply_ms` is the FCM reply 101 latency for the scripted arms. `first_fix_ms` is the microG first-fix callback latency. `cold dispatch->callback` is the FCM `send req=101` to `reply req=101` pair, or the microG `btn_last` tap send to the `last=...` callback. Warm `dispatch->callback` and `warm op ms` are per-update medians across all recorded updates; for `microg-active` both columns are the track dispatch-to-callback latency. Log wall milliseconds are converted with one offset (`time.time_ns() - time.monotonic_ns()`). `events` is the total paired event count across 30 samples (`c=1`: 10 per active sample; `c=5`: 50 per active sample because each sample has five Sessions).
+`launch_ms` is the raw socket launch request latency (includes extra APK install for `microg-installed-unused`). `first_frame_ms` is the launch `first_frame` stage. `cold_bind_ms` is connected/bound log time minus launch send. `first_reply_ms` is the FCM reply 101 latency for the scripted arms. `first_fix_ms` is the microG first-fix callback latency. `cold dispatch->callback` is the FCM `send req=101` to `reply req=101` pair, or the microG `btn_last` tap send to the `last=...` callback. Every timing column pools **all recorded Sessions** across the 30 repetitions (`c=1`: `30` Sessions for per-Session cold/launch/silence timings and `120` updates/operations for warm columns; `c=5`: `150` Sessions for per-Session cold/launch/silence timings and `600` updates/operations for warm columns). For `microg-active`, both warm columns are the track dispatch-to-callback latency. Log wall milliseconds are converted with one offset (`time.time_ns() - time.monotonic_ns()`). `events` is the total paired event count across 30 samples (`c=1`: 10 per active sample; `c=5`: 50 per active sample because each sample has five Sessions).
 
-#### `c=1`
+#### `c=1` (30 reps = 30 Sessions; 120 warm ops/arm)
 
 Batch contract for every batch `b1..b6`: `complete=true isolation=container errors=[] failures=[] off_work=0 egress_attempts=0 retries=0`.
 
-| arm | n | launch ms med/p95 | first_frame ms med | cold_bind ms med | first_fix ms med | first_reply ms med | install ms med | cold dispatch->callback ms med/p95 | warm updates | warm dispatch->callback ms med/p95 | warm op ms med/p95 | silence ms med | events | module | off_work |
+| arm | reps/sess | launch ms med/p95 | first_frame ms med | cold_bind ms med | first_fix ms med | first_reply ms med | install ms med | cold dispatch->callback ms med/p95 | warm updates | warm dispatch->callback ms med/p95 | warm op ms med/p95 | silence ms med | events | module | off_work |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `reference` | 30 | 372.77/413.12 | 224 | 202.44 | - | 219.94 | - | 17.50/19.00 | 120 | 18.00/19.00 | 31.15/50.88 | - | 300 | `gms:scripted` attached=True | 0 |
-| `candidate-off` | 30 | 371.84/398.45 | 223 | - | - | - | - | -/- | 0 | -/- | 32.08/48.36 | - | 0 | `gms:off` attached=False | 0 |
-| `scripted-fcm` | 30 | 371.99/398.04 | 222 | 198.92 | - | 217.05 | - | 18.00/19.00 | 120 | 18.00/19.00 | 30.73/51.10 | - | 300 | `gms:scripted` attached=True | 0 |
-| `microg-installed-unused` | 30 | 1478.96/1637.79 | 1330 | - | - | - | 792.43 | -/- | 0 | -/- | 32.80/46.97 | - | 0 | `gms:off` attached=False installed=`com.android.vending,com.google.android.gms` | 0 |
-| `microg-active` | 30 | 1964.35/2139.54 | 1814 | 2525.94 | 2558.58 | - | - | 48.03/103.57 | 120 | 2.00/3.00 | 2.00/3.00 | 1800.07 | 300 | `gms:microg` attached=True fidelity=`gms:microg+spoofed-signature` | 0 |
+| `reference` | 30/30 | 372.77/413.12 | 224.00 | 202.44 | - | 219.94 | - | 17.50/19.00 | 120 | 18.00/19.00 | 31.15/50.88 | - | 300 | `gms:scripted` attached=True | 0 |
+| `candidate-off` | 30/30 | 371.84/398.45 | 223.00 | - | - | - | - | -/- | 0 | -/- | 32.08/48.36 | - | 0 | `gms:off` attached=False | 0 |
+| `scripted-fcm` | 30/30 | 371.99/398.04 | 222.50 | 198.92 | - | 217.05 | - | 18.00/19.00 | 120 | 18.00/19.00 | 30.73/51.10 | - | 300 | `gms:scripted` attached=True | 0 |
+| `microg-installed-unused` | 30/30 | 1478.96/1637.79 | 1329.50 | - | - | - | 792.43 | -/- | 0 | -/- | 32.80/46.97 | - | 0 | `gms:off` attached=False installed=`com.android.vending,com.google.android.gms` | 0 |
+| `microg-active` | 30/30 | 1964.35/2139.54 | 1813.50 | 2525.94 | 2558.58 | - | - | 48.03/103.57 | 120 | 2.00/3.00 | 2.00/3.00 | 1800.07 | 300 | `gms:microg` attached=True fidelity=`gms:microg+spoofed-signature` | 0 |
 
-Phase resource medians (`ticks / CPU ticks / RSS MiB / PSS MiB / voluntary context switches`):
+Phase resource medians (`ticks / CPU ticks / RSS MiB / PSS MiB / voluntary context switches`, `N=30` samples):
 
 | arm | cold | warm |
 |---|---|---|
@@ -5996,17 +5996,17 @@ Phase resource medians (`ticks / CPU ticks / RSS MiB / PSS MiB / voluntary conte
 | `microg-installed-unused` | 7 / 10 / 214.9 / 209.2 / 298 | 19 / 10 / 218.9 / 213.1 / 154 |
 | `microg-active` | 37 / 46 / 242.9 / 222.4 / 1508 | 100 / 19 / 237.7 / 152.0 / 674 |
 
-#### `c=5`
+#### `c=5` (30 reps = 150 pooled Sessions; 600 pooled warm ops/arm)
 
 Batch contract for every batch `b1..b6`: `complete=true isolation=container errors=[] failures=[] off_work=0 egress_attempts=0 retries=0`.
 
-| arm | n | launch ms med/p95 | first_frame ms med | cold_bind ms med | first_fix ms med | first_reply ms med | install ms med | cold dispatch->callback ms med/p95 | warm updates | warm dispatch->callback ms med/p95 | warm op ms med/p95 | silence ms med | events | module | off_work |
+| arm | reps/sess | launch ms med/p95 | first_frame ms med | cold_bind ms med | first_fix ms med | first_reply ms med | install ms med | cold dispatch->callback ms med/p95 | warm updates | warm dispatch->callback ms med/p95 | warm op ms med/p95 | silence ms med | events | module | off_work |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `reference` | 30 | 381.94/409.71 | 238 | 220.51 | - | 239.84 | - | 19.00/20.55 | 600 | 18.00/20.00 | 41.54/54.13 | - | 1500 | `gms:scripted` attached=True | 0 |
-| `candidate-off` | 30 | 385.07/399.29 | 236 | - | - | - | - | -/- | 0 | -/- | 46.25/54.26 | - | 0 | `gms:off` attached=False | 0 |
-| `scripted-fcm` | 30 | 376.46/398.21 | 234 | 218.38 | - | 238.38 | - | 19.00/21.00 | 600 | 18.00/20.00 | 45.72/54.61 | - | 1500 | `gms:scripted` attached=True | 0 |
-| `microg-installed-unused` | 30 | 1916.14/2064.12 | 1769 | - | - | - | 1192.39 | -/- | 0 | -/- | 44.86/51.47 | - | 0 | `gms:off` attached=False installed=`com.android.vending,com.google.android.gms` | 0 |
-| `microg-active` | 30 | 2408.86/2554.52 | 2250 | 3074.17 | 3126.18 | - | - | 183.38/237.07 | 600 | 2.00/3.00 | 2.00/3.00 | 1800.07 | 1500 | `gms:microg` attached=True fidelity=`gms:microg+spoofed-signature` | 0 |
+| `reference` | 30/150 | 382.53/405.34 | 238.00 | 220.37 | - | 239.95 | - | 19.00/21.00 | 600 | 18.00/20.00 | 44.64/54.13 | - | 1500 | `gms:scripted` attached=True | 0 |
+| `candidate-off` | 30/150 | 383.72/411.00 | 235.00 | - | - | - | - | -/- | 0 | -/- | 45.78/55.06 | - | 0 | `gms:off` attached=False | 0 |
+| `scripted-fcm` | 30/150 | 378.50/400.96 | 235.00 | 217.79 | - | 236.82 | - | 19.00/21.00 | 600 | 18.00/20.00 | 46.22/55.34 | - | 1500 | `gms:scripted` attached=True | 0 |
+| `microg-installed-unused` | 30/150 | 1915.10/2084.78 | 1769.50 | - | - | - | 1167.46 | -/- | 0 | -/- | 44.86/51.49 | - | 0 | `gms:off` attached=False installed=`com.android.vending,com.google.android.gms` | 0 |
+| `microg-active` | 30/150 | 2407.97/2570.77 | 2248.50 | 3071.30 | 3126.18 | - | - | 171.17/240.54 | 600 | 2.00/3.00 | 2.00/3.00 | 1800.06 | 1500 | `gms:microg` attached=True fidelity=`gms:microg+spoofed-signature` | 0 |
 
 Phase resource medians (`ticks / CPU ticks / RSS MiB / PSS MiB / voluntary context switches`):
 
@@ -6042,9 +6042,9 @@ Every batch has 25 valid samples (5 reps x 5 arms), and all 12 batches are archi
 ### Regression, metrics impact, and limitations
 
 - No product code or runner code changed. `tools/bench/run-metrics.py` and `tools/bench/isolated/run.sh` were not edited. The shared module input `workload_impl.py` and its manifest hash changed outside git; the committed wrapper hash `workload_sha256` is unchanged.
-- `reference` and `scripted-fcm` agree for the scripted FCM path: `c=1` launch medians 372.77 vs 371.99 ms, first reply 219.94 vs 217.05 ms, warm callback 18 vs 18 ms; `c=5` launch 381.94 vs 376.46 ms, first reply 239.84 vs 238.38 ms, warm callback 18 vs 18 ms.
-- `candidate-off` and `microg-installed-unused` do no GMS work: zero active events, zero warm updates, `off_work=0`, `gms:off` detached. Installing stock microG adds launch/install cost (install median 792.43 ms at `c=1`, 1192.39 ms at `c=5`) and records both installed packages, but does not attach the module.
-- `microg-active` attaches the real microG profile with `fidelity_label=gms:microg+spoofed-signature`. Cold first fix median is 2558.58 ms (`c=1`) and 3126.18 ms (`c=5`); cold tap-to-callback median is 48.03 ms (`c=1`) and 183.38 ms (`c=5`). Warm track dispatch-to-callback is 2.00 ms median (3.00 ms p95) at both concurrencies. After stop, setting point E and waiting 1.8 s leaves `LOC updates=count=4` (silence median 1800.07 ms).
+- `reference` and `scripted-fcm` agree within run spread on the evaluated scripted-FCM latency and idle-CPU metrics with no failed gate: `c=1` (`N=30` Sessions / `120` updates) launch medians 372.77 vs 371.99 ms, first reply 219.94 vs 217.05 ms, warm callback 18.00 vs 18.00 ms; `c=5` (`N=150` pooled Sessions / `600` pooled updates) launch 382.53 vs 378.50 ms, first reply 239.95 vs 236.82 ms, warm callback 18.00 vs 18.00 ms, warm op 44.64 vs 46.22 ms.
+- `candidate-off` and `microg-installed-unused` do no GMS work: zero active events, zero warm updates, `off_work=0`, `gms:off` detached. Installing stock microG adds launch/install cost (all-Session install median 792.43 ms at `c=1` `N=30`, 1167.46 ms at `c=5` `N=150`) and records both installed packages, but does not attach the module.
+- `microg-active` attaches the real microG profile with `fidelity_label=gms:microg+spoofed-signature`. All-Session cold first fix median is 2558.58 ms (`c=1`, `N=30`) and 3126.18 ms (`c=5`, `N=150`); cold tap-to-callback median is 48.03 ms (`c=1`, `N=30`) and 171.17 ms (`c=5`, `N=150`). Warm track dispatch-to-callback is 2.00 ms median (3.00 ms p95) across `120` (`c=1`) and `600` (`c=5`) pooled updates. After stop, setting point E and waiting 1.8 s leaves `LOC updates=count=4` (silence median 1800.07 ms at `c=1`, 1800.06 ms at `c=5`).
 - Warm updates exceed the requirement: active arms produce 120 updates each at `c=1` (360 total) and 600 each at `c=5` (1800 total), from 30 fresh reps per arm per concurrency.
 - Limitations: `wakeups` is `null` with the sampler reason in every phase; callback timings use ms-resolution logcat timestamps converted to monotonic time with one per-run offset, so sub-millisecond callback differences are not resolved. The idle phase is recorded only on batch 1 rep 5 as specified. Raw evidence stays outside git under `/home/user/acos-evidence/v0100/MG8/`. Only this report file is committed; disposable worktree `.cache/target` is removed after evidence collection and shared module inputs remain intact.
 
@@ -6098,7 +6098,14 @@ Before evidence: the base docs said microG was deferred and excluded from v0.10.
 ### Limitations and metric impact
 
 - No product code, runner code, fixture source, or shared module input changed. This slice has no runtime cost change and adds no new measurements.
-- Quoted costs and limits come from MG8 and MA evidence already recorded in this report: one isolated MG8 matrix (`12/12` batches, `300/300` valid samples, `0` failures) and compared `reference` and `scripted-fcm` arms with no regression; active microG cold first fix and warm callback numbers; separate MA `media.session` and `security.keystore` first-use parity and refusal numbers.
+- Quoted costs and limits come from MG8 and MA evidence already recorded in this report: one isolated MG8 matrix (`12/12` batches, `300/300` valid samples, `0` failures) comparing `reference` and `scripted-fcm` across all recorded Sessions (`N=30` / `120` updates at `c=1`, `N=150` pooled Sessions / `600` pooled updates at `c=5`) with no failed gate and no measured regression on the evaluated latency and idle-CPU metrics within run spread; active microG cold first fix and warm callback numbers; separate MA `media.session` and `security.keystore` first-use parity and refusal numbers.
 - The documented microG profile remains offline-only (`network: off`) and exclusive with `gms: scripted`. Container sampler `wakeups` is `null` and callback timestamps use ms-resolution logcat stamps. These limits are stated in the updated docs.
 - The local explorer validation script checked JSON shape, repository reference paths, external URLs, external scripts, and embedded `</script>` text. It did not render the page in a browser.
 - Unresolved failures: none.
+
+### MR-docs disclosure correction
+
+Following the Astra 6.3 (`medium`) `MR-docs` delta review (`.cache/v0100/reviews/MR-DOCS-ASTRA.md`), two disclosure errors were corrected in place without modifying any raw archived JSON or product/runner code:
+1. **MA `c=5` shared-root file and vault totals withdrawn:** In the archived `MA` `c=5` batches, all five workers scanned and summed one shared `ACOS_ART_DATA` root. Non-zero `c=5` `files med` and active `vault dirs/files/bytes` totals (`25/25/5525`) are withdrawn in `## MA` and `docs/AGENT_GUIDE.md` rather than inferred by division; unique vault counts (`1` dir / `1` file / `221` bytes per Session) remain established at `c=1` and zero unused vault counts (`0/0/0`) remain verified at both `c=1` and `c=5`.
+2. **MG8 `c=5` timings recomputed across all 150 recorded Sessions / 600 warm operations:** Replaced Session-0-only `c=5` values in `## MG8`, `docs/PLAY_SERVICES_PLAN.md`, and `docs/AGENT_GUIDE.md` with exact pooled medians and p95s across all 5 recorded Sessions (`N=150` Sessions, `N=600` warm ops), explicitly labeled populations at both `c=1` and `c=5`, and scoped regression statements to the evaluated metrics and gate criteria.
+3. **Hygiene scope note:** Zero personal or private cache paths appear in the v0.10.0 release delta (`docs/PLAY_SERVICES_PLAN.md`, `docs/AGENT_GUIDE.md`, `docs/MODULES.md`, `docs/explorer/explorer.html`). The six pre-existing docs flagged by directory-wide grep belong to the separate open-source prep release (`OSS-AUDIT.md` B2, excluded from v0.10.0 by owner decision).

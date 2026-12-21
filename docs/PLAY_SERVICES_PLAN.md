@@ -366,16 +366,21 @@ Decisions (options; effective default marked first):
   `total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 false_pass=0
   expectation_mismatch=0`.
 - **Exact measured costs (MG8, isolated container tier).** `12/12` container batches passed
-  with `300/300` valid samples, `0` failures, `off_work=0`, `egress_attempts=0`,
-  `retries=0`, at both `c=1` and `c=5`:
-  - `reference` vs `scripted-fcm`: zero regression. `c=1` launch `372.77` vs `371.99` ms,
-    warm callback `18` vs `18` ms, 60 s idle CPU `13` vs `13` ticks. `c=5` launch `381.94`
-    vs `376.46` ms, warm callback `18` vs `18` ms.
-  - `microg-installed-unused`: `gms:off`, zero off-work; install cost `792.43` ms (`c=1`) /
-    `1192.39` ms (`c=5`); 60 s idle CPU `7` (`c=1`) / `19` (`c=5`) ticks.
-  - `microg-active`: cold first fix `2558.58` ms (`c=1`) / `3126.18` ms (`c=5`); warm
+  with `300/300` valid samples (`30` reps = `30` Sessions / `120` warm updates per active arm
+  at `c=1`; `30` reps = `150` pooled Sessions / `600` pooled warm updates per active arm at
+  `c=5`), `0` failures, `off_work=0`, `egress_attempts=0`, `retries=0`:
+  - `reference` vs `scripted-fcm`: no failed gate and no measured regression on the evaluated
+    scripted-FCM latency and idle-CPU metrics within run spread. `c=1` (`N=30`/`120`) launch
+    `372.77` vs `371.99` ms, warm callback `18.00` vs `18.00` ms, 60 s idle CPU `13` vs `13`
+    ticks. `c=5` (`N=150`/`600` pooled) launch `382.53` vs `378.50` ms, warm callback
+    `18.00` vs `18.00` ms, warm op `44.64` vs `46.22` ms.
+  - `microg-installed-unused`: `gms:off`, zero off-work; pooled install cost `792.43` ms
+    (`c=1`, `N=30`) / `1167.46` ms (`c=5`, `N=150`); 60 s idle CPU `7` (`c=1`) / `19` (`c=5`)
+    ticks.
+  - `microg-active`: pooled cold first fix `2558.58` ms (`c=1`, `N=30`) / `3126.18` ms
+    (`c=5`, `N=150`), cold tap-to-callback `48.03` ms (`c=1`) / `171.17` ms (`c=5`); warm
     dispatch-to-callback `2.00` ms median / `3.00` ms p95 across `120` (`c=1`) and `600`
-    (`c=5`) updates; 60 s idle CPU `7` (`c=1`) / `23` (`c=5`) ticks; idle PSS `141.1`
+    (`c=5`) pooled updates; 60 s idle CPU `7` (`c=1`) / `23` (`c=5`) ticks; idle PSS `141.1`
     (`c=1`) / `309.7` (`c=5`) MiB; `0` egress attempts, `0` retries.
   - **Limitations:** microG is offline-only; there is no Play Store or networked GMS.
     `wakeups` is `null` in the container sampler because the counter is unavailable, and
