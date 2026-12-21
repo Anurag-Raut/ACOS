@@ -825,6 +825,23 @@ impl PermissionStore {
                 PERMISSION_DENIED
             };
         }
+        if permission == crate::modules::gms::MICROG_BROKER_APPOPS_PERMISSION {
+            let verified = self.microg_verified.iter().any(|(verified_uid, package, allowed)| {
+                *verified_uid == uid as i32
+                    && crate::modules::gms::is_microg_verified_permission(package, permission)
+                    && allowed.iter().any(|name| name == permission)
+                    && self.uid_grants.iter().any(|(owner, name, grants)| {
+                        *owner == uid as i32
+                            && name == package
+                            && grants.iter().any(|name| name == permission)
+                    })
+            });
+            return if verified {
+                PERMISSION_GRANTED
+            } else {
+                PERMISSION_DENIED
+            };
+        }
         let owned: Vec<&(i32, String, Vec<String>)> = self
             .uid_grants
             .iter()
@@ -847,7 +864,8 @@ impl PermissionStore {
                     .entries
                     .get(permission)
                     .is_some_and(|entry| !entry.granted);
-            let verified_microg_grant = crate::modules::gms::is_microg_location_permission(
+            let verified_microg_grant = crate::modules::gms::is_microg_verified_permission(
+                package,
                 permission,
             ) && !explicit_denial
                 && grants.iter().any(|p| p == permission)

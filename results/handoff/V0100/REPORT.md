@@ -4506,3 +4506,69 @@ No release metric table or baseline changed. Orientation resolution now uses the
 The prior U launch blockers are closed. Open Camera 1.57 uses the Camera1 JNI registration for `android.hardware.Camera.getNumberOfCameras()`; RunnerUp 2.11.0.1 receives `false` for disabled-location status queries 47/48 while provider data APIs stay unsupported. U4 `UNSPECIFIED` orientation resolution now follows AOSP accelerometer/sensor rules, restoring the `requested-orientation-rotate`, `orientation-secondary`, and `orientation-restore` scenario pairs with the exact pinned negative mismatches.
 
 Both apps reached real visible UI and were interacted with through `acos observe` plus app UI taps, with before/after screenshots and zero crash log signatures. The first-run dialogs in secondary windows remained open and were not dismissed. No release metric table changed; no performance claim is made from these subset runs. See the `## U-fix` section above for commands, counts, checksums, and limitations.
+## MG1
+
+Dispatch: `v0.10.0` finish slice MG1 (r2), branch `v0100/finish-mg1-r2`.
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mg1-r2` |
+| Base | `00a44f4e7ac14aa477f98bf259e15d407ac061a3` (`origin/release/0.10.0`) |
+| Scope | `crates/acos-services/src/modules/gms.rs`, `crates/acos-services/src/pms.rs`, `crates/acos-services/src/permissions.rs`, `crates/acos-services/tests/microg_identity.rs` |
+| Service test batch | `release_guard cargo test -p acos-services --test microg_identity --test microg_signature_scope --test gms_module --test appops_checks --test appops_direct_notes --test appops_proxy_notes` → `99 passed; 0 failed; 0 ignored` |
+| New behavior tests | `4` added tests in `microg_identity.rs` (`13` total in that target) |
+| Positive probe | `pass`, `12/12` steps; `avail=0 success=0 msg=SUCCESS`; `A=(12.971600,77.594600) provider=fused`, `acc=4.0`, `hasAcc=true`, `t=1797855843806`, `elapsedMs=852` |
+| Wrong-point negative | `fail`, `ASSERTION_FAILED`, last step `assert_text` (`step 8`) |
+| Original-order diagnostic | `pass`, `8/8` steps; bind before injection; both `getLastLocation` reads `last=null` |
+| Framework control | `scenarios/location-probe.yaml` → `pass`, `12/12` steps |
+| Release build | `release_guard cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` → succeeded (`1m 07s`) |
+| Docs and layout | `release_docs` → MCP `docs` `1`, `documentation_args` `4`, `guide` `14`, `modules_doc` `2` passed; `check-layout: ok`; `git diff --check` clean |
+| Raw evidence | `/home/user/acos-evidence/v0100/MG1-r2/` |
+
+### Changes
+
+- `crates/acos-services/src/modules/gms.rs`: Added `MICROG_BROKER_APPOPS_PERMISSION` (`android.permission.UPDATE_APP_OPS_STATS`) and `is_microg_verified_permission(package, permission)`. Kept `MICROG_LOCATION_PERMISSIONS` as the 3 location permissions. Added `broker_permissions` to `MicrogApkIdentity`; only `com.google.android.gms` gets this permission, and only when its manifest declares it.
+- `crates/acos-services/src/pms.rs`: Added verified `broker_permissions` to `MicrogVerifiedPackage`, activation checks, `microg_verified_grants`, prior-grant capture, deactivation cleanup, and fail-closed `check_permission_for`. The permission is granted only while the verified active pair has both stock APKs and the manifest check passes.
+- `crates/acos-services/src/permissions.rs`: `PermissionStore::check_uid_permission` grants `UPDATE_APP_OPS_STATS` only when the UID, package, published `uid_grants`, and active `microg_verified` entry agree. It denies ordinary apps and all unverified identities. It never bypasses the target app's own location permission.
+- `crates/acos-services/tests/microg_identity.rs`: Added 4 tests: active verified gms `noteOperation` for the primary UID returns `MODE_ALLOWED` with fine location and `MODE_ERRORED` without it; `com.android.vending` is denied; default, pending one-package, ordinary, and detached cases are denied; deactivation and detach clear the broker permission and restore a prior grant.
+
+### Commands and counts
+
+All builds and tests used `source tools/dev/agent-env.sh`, `TMPDIR=/tmp`, `CARGO_TARGET_DIR=$PWD/.cache/target`, `run-exclusive.sh`, and `guarded.sh --mem 12G --time 1800`.
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` | Completed; guard not built by instruction |
+| `ln -sfn /home/user/acos/.cache/webview .cache/webview`; `ln -sfn /home/user/acos/.cache/microg .cache/microg` | Prerequisites linked |
+| `ACOS_APP_ONLY="gms-probe gms-fcm-probe location-probe permissioncontroller counter hello-views" release_guard tools/build/build-apps.sh` | Built required fixtures for `gms_module` and live probes |
+| `release_guard cargo test -p acos-services --test microg_identity --test microg_signature_scope --test gms_module --test appops_checks --test appops_direct_notes --test appops_proxy_notes` | `99 passed; 0 failed; 0 ignored` (`9 + 10 + 10 + 52 + 13 + 5`) |
+| `release_guard cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0 |
+| `ACOS_APP_ONLY="gms-probe gms-fcm-probe location-probe permissioncontroller" release_guard tools/build/build-apps.sh` | Exit 0 |
+| `release_guard bash .cache/build-gms-fused.sh` | Built `.cache/gms-fused-probe.apk` (sha256 `ab393554...`) |
+| `APP=$PWD/.cache/gms-fused-app-orig OUT=$PWD/.cache/gms-fused-probe-orig.apk release_guard bash .cache/build-gms-fused.sh` | Built `.cache/gms-fused-probe-orig.apk` (sha256 `6087d08f...`) |
+| `art_run acos verify .cache/gms-fused-positive.yaml --artifacts "$run/positive" --json` | Exit 0; `verdict=pass`; `fidelity_label=gms:microg+spoofed-signature` |
+| `art_run acos verify .cache/gms-fused-wrong-point.yaml --artifacts "$run/wrong" --json` | Exit 1; `verdict=fail`; `failure.code=ASSERTION_FAILED`; `steps[-1].step=assert_text` |
+| `art_run acos verify .cache/gms-fused-original-order-bind-before.yaml --artifacts "$run/original-order-bind-before" --json` | Exit 0; `verdict=pass`; bind before injection; `last=null` |
+| `art_run acos verify scenarios/location-probe.yaml --artifacts "$run/framework" --json` | Exit 0; `verdict=pass` |
+| `release_docs` | MCP `docs` `1`, `documentation_args` `4`, `guide` `14`, `modules_doc` `2` passed; `check-layout: ok` |
+| `tools/verify/check-layout.sh`; `git diff --check` | Both clean |
+
+### Before and after evidence
+
+- Before: the verified active `com.google.android.gms` held only the location permissions. MicroG `LocationManager.getLastLocation` called `AppOpsManager.noteOpNoThrow` cross-UID, and `caller_may_act_for` denied it because `com.google.android.gms` lacked `UPDATE_APP_OPS_STATS`. The old MG1 positive run logged `getLastLocationWithReceiver` and then `last=null`.
+- Positive after: `set_location` (step 3) stored `A=(12.971600, 77.594600)`. `btn_create` (step 4) logged `status=client-created elapsedMs=295` at `1797855843831`. `LocationManager onBind` ran at `1797855844266`, `bound by` at `1797855844269`, and `getLastLocationWithReceiver` at `1797855844363` (after injection). The app logged `last=12.971600,77.594600 provider=fused acc=4.0 hasAcc=true t=1797855843806 ert=7047963983476 elapsedMs=852 at=826` at `1797855844388`. Availability was `avail=0 success=0 msg=SUCCESS`. The timestamp is fresh: `582 ms` before the log line and `556 ms` before the request log.
+- Wrong-point negative: steps 0–7 passed. Step 8 `assert_text` failed with `ASSERTION_FAILED`. Actual `last=12.971600,77.594600 provider=fused ...`; expected `contains: last=12.971601,77.594600 provider=fused`.
+- Original-order diagnostic: the app created the client in `onCreate`. The first `btn_last` caused `onBind` at `1797855962102` and `bound by` at `1797855962104`, before `set_location` (step 5). The first result was `last=null elapsedMs=498 at=312` at `1797855962132`. After injection, a second `btn_last` (step 6) returned `last=null elapsedMs=861 at=845` at `1797855962495`. No fix came from unsolicited delivery.
+- Framework control: `scenarios/location-probe.yaml` passed all `12` steps with the scripted framework location values.
+- Permission scoping: unit tests prove active verified gms gets `UPDATE_APP_OPS_STATS`; `com.android.vending` does not; pending one-package microG, detached microG, unverified/default Sessions, and ordinary apps do not. With fine location granted to the primary app, verified gms `noteOperation` returns `MODE_ALLOWED`; after revoking that grant it returns `MODE_ERRORED`.
+
+### Unresolved failures and limitations
+
+- No named MG1 test, probe, doc check, layout check, or diff check failed.
+- An extra full `gms-fused-original-order-run.yaml` run passed point A and then timed out at step 7 (`wait_for status=registered`). Logs show `register-fail: ... bad request for android.app.IActivityManager::startService: ... no parcelable codec for android.os.WorkSource`. This is outside the approved MG1 scope and remains for the location-update slice.
+- The plain `gms-fused-original-order-run.yaml` with the original APK bound lazily on the first `getLastLocation` after injection and returned A. The `gms-fused-original-order-bind-before.yaml` diagnostic forces bind before injection and returns `last=null` for both reads.
+- The local `.cache/microg` link and proprietary APKs remain outside Git. No proprietary binary or `.cache` file was committed.
+
+### Metrics impact
+
+No release metric table or baseline changed. Default Sessions and non-microG profiles get no `UPDATE_APP_OPS_STATS` grant. The extra permission affects only a verified active microG pair, adds no process or startup work, and is removed on deactivate or detach. No performance claim is made. Raw evidence is under `/home/user/acos-evidence/v0100/MG1-r2/`; the disposable `.cache/target` is removed after evidence collection.

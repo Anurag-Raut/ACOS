@@ -1572,6 +1572,7 @@ pub struct MicrogVerifiedPackage {
     pub file_sha256: [u8; 32],
     pub signer_sha256: [u8; 32],
     pub location_permissions: Vec<String>,
+    pub broker_permissions: Vec<String>,
 }
 
 /// Staged microG pair whose exact bytes must be installed before activation.
@@ -1916,6 +1917,7 @@ impl PmsState {
             if opened.signer_sha256 != identity.signer_sha256
                 || opened.version_code != identity.version_code
                 || opened.location_permissions != identity.location_permissions
+                || opened.broker_permissions != identity.broker_permissions
             {
                 return Err(pms_bad_request(
                     "installPackage",
@@ -1931,6 +1933,7 @@ impl PmsState {
                 file_sha256: opened.file_sha256,
                 signer_sha256: opened.signer_sha256,
                 location_permissions: opened.location_permissions,
+                broker_permissions: opened.broker_permissions,
             });
         }
         self.microg_active = None;
@@ -1962,11 +1965,9 @@ impl PmsState {
                     .packages
                     .iter()
                     .map(|package| {
-                        (
-                            package.uid,
-                            package.package.clone(),
-                            package.location_permissions.clone(),
-                        )
+                        let mut permissions = package.location_permissions.clone();
+                        permissions.extend(package.broker_permissions.iter().cloned());
+                        (package.uid, package.package.clone(), permissions)
                     })
                     .collect()
             })
@@ -2012,11 +2013,21 @@ impl PmsState {
                 .granted_permissions
                 .iter()
                 .filter(|permission| {
-                    crate::modules::gms::is_microg_location_permission(permission)
+                    crate::modules::gms::is_microg_verified_permission(
+                        &verified.package,
+                        permission,
+                    )
                 })
                 .cloned()
                 .collect();
-            for permission in &verified.location_permissions {
+            for permission in verified
+                .location_permissions
+                .iter()
+                .chain(verified.broker_permissions.iter())
+            {
+                if !crate::modules::gms::is_microg_verified_permission(&verified.package, permission) {
+                    continue;
+                }
                 if !record
                     .granted_permissions
                     .iter()
@@ -2049,7 +2060,7 @@ impl PmsState {
                     continue;
                 };
                 record.granted_permissions.retain(|permission| {
-                    !crate::modules::gms::is_microg_location_permission(permission)
+                    !crate::modules::gms::is_microg_verified_permission(package, permission)
                 });
                 for permission in prior {
                     if !record
@@ -2188,6 +2199,7 @@ impl PmsState {
                 if opened.signer_sha256 != identity.signer_sha256
                     || opened.version_code != identity.version_code
                     || opened.location_permissions != identity.location_permissions
+                    || opened.broker_permissions != identity.broker_permissions
                 {
                     return Err(pms_bad_request(
                         "installPackage",
@@ -2202,6 +2214,7 @@ impl PmsState {
                     file_sha256: opened.file_sha256,
                     signer_sha256: opened.signer_sha256,
                     location_permissions: opened.location_permissions,
+                    broker_permissions: opened.broker_permissions,
                 })
             } else {
                 None
@@ -2599,6 +2612,28 @@ impl PmsState {
                 DENIED
             };
         }
+        if permission == crate::modules::gms::MICROG_BROKER_APPOPS_PERMISSION {
+            let Some(record) = record else {
+                return DENIED;
+            };
+            let verified = self.microg_active.as_ref().is_some_and(|active| {
+                active.packages.iter().any(|package| {
+                    package.package == record.package.package_name
+                        && package.uid == record.app.uid
+                        && package.broker_permissions.iter().any(|allowed| allowed == permission)
+                })
+            });
+            return if verified
+                && record
+                    .granted_permissions
+                    .iter()
+                    .any(|granted| granted == permission)
+            {
+                GRANTED
+            } else {
+                DENIED
+            };
+        }
         if let Some(store) = self.runtime_permissions.as_ref() {
             let store = store
                 .lock()
@@ -2616,15 +2651,22 @@ impl PmsState {
             // anything this session knows.
             return DENIED;
         };
-        if crate::modules::gms::is_microg_location_permission(permission) {
+        if crate::modules::gms::is_microg_verified_permission(
+            &record.package.package_name,
+            permission,
+        ) {
             if let Some(active) = self.microg_active.as_ref() {
                 let verified = active.packages.iter().any(|package| {
                     package.package == record.package.package_name
                         && package.uid == record.app.uid
-                        && package
+                        && (package
                             .location_permissions
                             .iter()
                             .any(|allowed| allowed == permission)
+                            || package
+                                .broker_permissions
+                                .iter()
+                                .any(|allowed| allowed == permission))
                 });
                 if verified
                     && record

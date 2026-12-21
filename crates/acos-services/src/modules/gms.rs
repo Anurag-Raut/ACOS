@@ -75,6 +75,8 @@ pub const MICROG_LOCATION_PERMISSIONS: [&str; 3] = [
     "android.permission.ACCESS_FINE_LOCATION",
     "android.permission.ACCESS_BACKGROUND_LOCATION",
 ];
+pub const MICROG_BROKER_APPOPS_PERMISSION: &str =
+    "android.permission.UPDATE_APP_OPS_STATS";
 pub const MICROG_SIGNATURE_SHA1: &str = "38918a453d07199354f8b19af05ec6562ced5788";
 pub const MICROG_SIGNATURE_SHA256: &str =
     "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83";
@@ -162,6 +164,7 @@ pub struct MicrogApkIdentity {
     pub file_sha256: [u8; 32],
     pub signer_sha256: [u8; 32],
     pub location_permissions: Vec<String>,
+    pub broker_permissions: Vec<String>,
 }
 
 impl MicrogApkIdentity {
@@ -197,6 +200,15 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 #[must_use]
 pub fn is_microg_location_permission(permission: &str) -> bool {
     MICROG_LOCATION_PERMISSIONS.contains(&permission)
+}
+
+/// Permissions a verified active microG package may receive through the
+/// microG verification path. Only `com.google.android.gms` gets the narrow
+/// AppOps broker authority, and only when its manifest declares it.
+#[must_use]
+pub fn is_microg_verified_permission(package: &str, permission: &str) -> bool {
+    is_microg_location_permission(permission)
+        || (package == SYNTHETIC_PACKAGE && permission == MICROG_BROKER_APPOPS_PERMISSION)
 }
 
 #[must_use]
@@ -828,6 +840,16 @@ pub fn verify_microg_opened_apk(
         .map(|permission| permission.name.clone())
         .filter(|permission| is_microg_location_permission(permission))
         .collect::<Vec<_>>();
+    let broker_permissions = if expected_package == SYNTHETIC_PACKAGE {
+        manifest
+            .uses_permissions
+            .iter()
+            .map(|permission| permission.name.clone())
+            .filter(|permission| permission == MICROG_BROKER_APPOPS_PERMISSION)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let file_sha256: [u8; 32] = Sha256::digest(apk.raw_bytes()).into();
     Ok(MicrogApkIdentity {
         package: expected_package.to_string(),
@@ -835,6 +857,7 @@ pub fn verify_microg_opened_apk(
         file_sha256,
         signer_sha256: signer_digest,
         location_permissions,
+        broker_permissions,
     })
 }
 

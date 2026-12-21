@@ -5,13 +5,16 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use acos_parcel::registry::{pop_calling_identity, push_calling_identity};
+use acos_services::declared::{MODE_ALLOWED, MODE_ERRORED};
 use acos_services::module::{ModuleConfig, ModuleSpec, Profile, SessionModules};
 use acos_services::modules::gms::{
-    microg_cache_dir, MICROG_LOCATION_PERMISSIONS, MICROG_RELEASE_SIGNER_SHA256, MODULE_ID,
-    SYNTHETIC_PACKAGE, VENDING_PACKAGE,
+    microg_cache_dir, MICROG_BROKER_APPOPS_PERMISSION, MICROG_LOCATION_PERMISSIONS,
+    MICROG_RELEASE_SIGNER_SHA256, MODULE_ID, SYNTHETIC_PACKAGE, VENDING_PACKAGE,
 };
 use acos_services::pms::PmsState;
 use acos_services::permissions::{PermissionStore, PERMISSION_DENIED, PERMISSION_GRANTED};
+use acos_services::value::Value as WireValue;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -951,6 +954,387 @@ fn microg_deactivate_restores_prior_location_grants() {
     with_store(&mut session, |store| {
         assert!(store.microg_verified.is_empty());
     });
+}
+
+struct CallerGuard;
+
+impl CallerGuard {
+    fn new(uid: u32) -> Self {
+        push_calling_identity(uid, 4242);
+        Self
+    }
+}
+
+impl Drop for CallerGuard {
+    fn drop(&mut self) {
+        pop_calling_identity();
+    }
+}
+
+fn note_location_operation(
+    session: &mut SessionModules,
+    caller_uid: u32,
+    code: i32,
+    target_uid: i32,
+    package: &str,
+) -> i32 {
+    const IFACE: &str = "com.android.internal.app.IAppOpsService";
+    let method = acos_aidl::lookup_by_name(IFACE, "noteOperation")
+        .unwrap_or_else(|| panic!("{IFACE}::noteOperation is in the image table"));
+    let binder = session
+        .host_mut()
+        .check_service("appops")
+        .expect("service lookup")
+        .expect("appops is registered by the core registry");
+    let args = vec![
+        WireValue::Int(code),
+        WireValue::Int(target_uid),
+        WireValue::Str(Some(package.to_string())),
+        WireValue::Str(None),
+        WireValue::Bool(false),
+        WireValue::Str(None),
+        WireValue::Bool(false),
+    ];
+    let mut data = acos_services::codec::build_request(IFACE, method, &args)
+        .expect("noteOperation request encodes");
+    data.set_data_position(0);
+    let mut reply = acos_parcel::Parcel::new();
+    let _caller = CallerGuard::new(caller_uid);
+    session
+        .host_mut()
+        .transact(binder, method.code, &mut data, &mut reply, 0)
+        .expect("noteOperation transacts");
+    drop(_caller);
+    reply.set_data_position(0);
+    let exception = reply.read_int32().unwrap_or(0);
+    assert_eq!(exception, 0, "{IFACE}::noteOperation returned ok");
+    let mut values = Vec::new();
+    for op in &method.reply {
+        values.push(acos_services::codec::read_op(&mut reply, op).expect("reply decodes"));
+    }
+    let value = values.into_iter().next().expect("SyncNotedAppOp reply");
+    let parcelable = value.as_parcelable().expect("typed parcelable");
+    assert_eq!(parcelable.class(), Some("android.app.SyncNotedAppOp"));
+    let fields = parcelable.fields().expect("SyncNotedAppOp fields");
+    fields[1].as_int().expect("mode field")
+}
+
+fn primary_identity(session: &mut SessionModules) -> (i32, String) {
+    with_pms(session, |state| {
+        let primary = state.primary();
+        (primary.app.uid, primary.package.package_name.clone())
+    })
+}
+
+#[test]
+fn microg_broker_appops_permission_is_limited_to_verified_active_gms() {
+    let cache = CacheEnv::new();
+    stock_pair_paths(&cache);
+    let mut session = core_session();
+    let (primary_uid, primary_package) = primary_identity(&mut session);
+    let gms_uid = session
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(SYNTHETIC_PACKAGE), None, None)
+        .expect("install gms");
+    let vending_uid = session
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(VENDING_PACKAGE), None, None)
+        .expect("install vending");
+    attach_live(&mut session);
+
+    with_pms(&mut session, |state| {
+        assert!(state.microg_active().is_some());
+        let gms = state.lookup(Some(SYNTHETIC_PACKAGE)).expect("gms");
+        assert!(gms
+            .granted_permissions
+            .iter()
+            .any(|granted| granted == MICROG_BROKER_APPOPS_PERMISSION));
+        let vending = state.lookup(Some(VENDING_PACKAGE)).expect("vending");
+        assert!(!vending
+            .granted_permissions
+            .iter()
+            .any(|granted| granted == MICROG_BROKER_APPOPS_PERMISSION));
+        assert_eq!(
+            state.check_permission_for(Some(SYNTHETIC_PACKAGE), MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_GRANTED
+        );
+        assert_eq!(
+            state.check_permission_for(Some(VENDING_PACKAGE), MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED
+        );
+    });
+    with_store(&mut session, |store| {
+        assert_eq!(
+            store.check_uid_permission(gms_uid as u32, MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_GRANTED
+        );
+        assert_eq!(
+            store.check_uid_permission(vending_uid as u32, MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED
+        );
+        let gms = store
+            .microg_verified
+            .iter()
+            .find(|(uid, package, _)| *uid == gms_uid && package == SYNTHETIC_PACKAGE)
+            .expect("gms verified entry");
+        assert!(gms
+            .2
+            .iter()
+            .any(|permission| permission == MICROG_BROKER_APPOPS_PERMISSION));
+        let vending = store
+            .microg_verified
+            .iter()
+            .find(|(uid, package, _)| *uid == vending_uid && package == VENDING_PACKAGE)
+            .expect("vending verified entry");
+        assert!(!vending
+            .2
+            .iter()
+            .any(|permission| permission == MICROG_BROKER_APPOPS_PERMISSION));
+        store.grant(FINE);
+    });
+
+    assert_eq!(
+        note_location_operation(
+            &mut session,
+            gms_uid as u32,
+            1,
+            primary_uid,
+            &primary_package
+        ),
+        MODE_ALLOWED,
+        "verified gms may note the primary app's granted fine location op"
+    );
+    with_store(&mut session, |store| store.revoke(FINE));
+    assert_eq!(
+        note_location_operation(
+            &mut session,
+            gms_uid as u32,
+            1,
+            primary_uid,
+            &primary_package
+        ),
+        MODE_ERRORED,
+        "broker authority must not bypass the primary app's own location grant"
+    );
+    with_store(&mut session, |store| store.grant(FINE));
+    assert_eq!(
+        note_location_operation(
+            &mut session,
+            vending_uid as u32,
+            1,
+            primary_uid,
+            &primary_package
+        ),
+        MODE_ERRORED,
+        "vending lacks UPDATE_APP_OPS_STATS even when the primary app is granted"
+    );
+}
+
+#[test]
+fn microg_broker_appops_permission_is_not_granted_unverified_pending_or_ordinary() {
+    let mut default_session = core_session();
+    let (primary_uid, primary_package) = primary_identity(&mut default_session);
+    let gms_uid = default_session
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(SYNTHETIC_PACKAGE), None, None)
+        .expect("install unverified gms");
+    let vending_uid = default_session
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(VENDING_PACKAGE), None, None)
+        .expect("install unverified vending");
+    with_pms(&mut default_session, |state| {
+        assert!(state.microg_active().is_none());
+        assert_eq!(
+            state.check_permission_for(Some(SYNTHETIC_PACKAGE), MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED
+        );
+        assert!(!state
+            .lookup(Some(SYNTHETIC_PACKAGE))
+            .expect("gms")
+            .granted_permissions
+            .iter()
+            .any(|granted| granted == MICROG_BROKER_APPOPS_PERMISSION));
+    });
+    with_store(&mut default_session, |store| {
+        assert!(store.microg_verified.is_empty());
+        assert_eq!(
+            store.check_uid_permission(gms_uid as u32, MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED
+        );
+        assert_eq!(
+            store.check_uid_permission(vending_uid as u32, MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED
+        );
+        assert_eq!(
+            store.check_uid_permission(primary_uid as u32, MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED,
+            "ordinary app must not get UPDATE_APP_OPS_STATS"
+        );
+        store.grant(MICROG_BROKER_APPOPS_PERMISSION);
+        assert_eq!(
+            store.check_uid_permission(primary_uid as u32, MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED,
+            "ordinary app remains denied even if its store entry is forced"
+        );
+        store.revoke(MICROG_BROKER_APPOPS_PERMISSION);
+    });
+    assert_eq!(
+        note_location_operation(
+            &mut default_session,
+            gms_uid as u32,
+            1,
+            primary_uid,
+            &primary_package
+        ),
+        MODE_ERRORED,
+        "unverified package has no broker authority"
+    );
+
+    let cache = CacheEnv::new();
+    stock_pair_paths(&cache);
+    let mut pending_session = core_session();
+    attach_launch(&mut pending_session);
+    let pending_gms_uid = pending_session
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(SYNTHETIC_PACKAGE), None, None)
+        .expect("install pending gms");
+    with_pms(&mut pending_session, |state| {
+        assert!(state.microg_active().is_none());
+        assert_eq!(
+            state.microg_pending().expect("pending").verified.len(),
+            1
+        );
+        assert_eq!(
+            state.check_permission_for(Some(SYNTHETIC_PACKAGE), MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED
+        );
+    });
+    with_store(&mut pending_session, |store| {
+        assert!(store.microg_verified.is_empty());
+        assert_eq!(
+            store.check_uid_permission(pending_gms_uid as u32, MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED
+        );
+    });
+}
+
+#[test]
+fn microg_deactivate_and_detach_clear_broker_permission() {
+    let cache = CacheEnv::new();
+    stock_pair_paths(&cache);
+    let mut session = core_session();
+    let gms_uid = session
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(SYNTHETIC_PACKAGE), None, None)
+        .expect("install gms");
+    session
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(VENDING_PACKAGE), None, None)
+        .expect("install vending");
+    attach_live(&mut session);
+    with_pms(&mut session, |state| {
+        assert!(state
+            .lookup(Some(SYNTHETIC_PACKAGE))
+            .expect("gms")
+            .granted_permissions
+            .iter()
+            .any(|granted| granted == MICROG_BROKER_APPOPS_PERMISSION));
+        state.deactivate_microg();
+        assert!(state.microg_active().is_none());
+        assert!(!state
+            .lookup(Some(SYNTHETIC_PACKAGE))
+            .expect("gms")
+            .granted_permissions
+            .iter()
+            .any(|granted| granted == MICROG_BROKER_APPOPS_PERMISSION));
+        assert_eq!(
+            state.check_permission_for(Some(SYNTHETIC_PACKAGE), MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED
+        );
+    });
+    with_store(&mut session, |store| {
+        assert!(store.microg_verified.is_empty());
+        assert_eq!(
+            store.check_uid_permission(gms_uid as u32, MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED
+        );
+    });
+
+    let mut detached = core_session();
+    let detached_gms_uid = detached
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(SYNTHETIC_PACKAGE), None, None)
+        .expect("install gms");
+    detached
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(VENDING_PACKAGE), None, None)
+        .expect("install vending");
+    attach_live(&mut detached);
+    with_store(&mut detached, |store| {
+        assert_eq!(
+            store.check_uid_permission(detached_gms_uid as u32, MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_GRANTED
+        );
+    });
+    detached.detach_live(MODULE_ID).expect("detach microg");
+    with_pms(&mut detached, |state| {
+        assert!(state.microg_active().is_none());
+        assert!(state.microg_pending().is_none());
+    });
+    with_store(&mut detached, |store| {
+        assert!(store.microg_verified.is_empty());
+        assert_eq!(
+            store.check_uid_permission(detached_gms_uid as u32, MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED
+        );
+    });
+}
+
+#[test]
+fn microg_deactivate_restores_prior_broker_permission_grant() {
+    let cache = CacheEnv::new();
+    stock_pair_paths(&cache);
+    let mut session = core_session();
+    session
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(SYNTHETIC_PACKAGE), None, None)
+        .expect("install gms");
+    session
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(VENDING_PACKAGE), None, None)
+        .expect("install vending");
+    with_pms(&mut session, |state| {
+        state
+            .packages
+            .iter_mut()
+            .find(|record| record.package.package_name == SYNTHETIC_PACKAGE)
+            .expect("gms record")
+            .granted_permissions
+            .push(MICROG_BROKER_APPOPS_PERMISSION.to_string());
+    });
+    attach_live(&mut session);
+    with_pms(&mut session, |state| {
+        assert!(state.microg_active().is_some());
+        assert_eq!(
+            state.check_permission_for(Some(SYNTHETIC_PACKAGE), MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_GRANTED
+        );
+        state.deactivate_microg();
+        let gms = state.lookup(Some(SYNTHETIC_PACKAGE)).expect("gms");
+        assert_eq!(
+            gms.granted_permissions
+                .iter()
+                .filter(|permission| *permission == MICROG_BROKER_APPOPS_PERMISSION)
+                .count(),
+            1,
+            "deactivate restores the prior broker grant exactly once"
+        );
+        assert_eq!(
+            state.check_permission_for(Some(SYNTHETIC_PACKAGE), MICROG_BROKER_APPOPS_PERMISSION),
+            PERMISSION_DENIED
+        );
+    });
+    with_store(&mut session, |store| assert!(store.microg_verified.is_empty()));
 }
 
 const BAD_SIGNER_CERT_DER: &[u8] = &[
