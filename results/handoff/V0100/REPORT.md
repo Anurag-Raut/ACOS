@@ -4745,3 +4745,63 @@ Dispatch: `v0.10.0` finish slice MG7N (verify negative twins, isolation, and FCM
 ### Metrics impact
 
 No release metric table or baseline changed. This proof-only slice adds no product code, service module, host daemon, or startup work. No performance claim is made. Raw evidence is under `/home/user/acos-evidence/v0100/MG7N/raw/`; archived probe files, split YAMLs, and pair driver are under `/home/user/acos-evidence/v0100/MG7N/probe/`. The disposable `.cache/target` is removed after evidence collection. Local report path: `results/handoff/V0100/REPORT.md`.
+
+## SJ-fix-extras
+
+Dispatch: `v0.10.0` review fix slice SJ-fix-extras. It fixes Astra 6.3 medium `SJ+XR` blockers #1, #2, #3 and #5.
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-sj-fix-extras` |
+| Base | `8919b0744f6f92bf386f62db51132c75ba46d99b` (`origin/release/0.10.0`) |
+| Changed files | `crates/acos-services/src/extras.rs`, `crates/acos-services/src/registry.rs`, `crates/acos-services/tests/disable_dynamic_shortcuts.rs` |
+| Finding #1 | Descriptor-relative storage walk with `rustix::fs`: `open`/`openat` `O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC`, `mkdirat`, `fstat` UID check, and `fchmod` on verified fd. No pathname create or chmod remains. |
+| Finding #2 | `StorageService` and `ShortcutService` receive live `Arc<Mutex<PmsState>>` from `registry.rs`. Storage and shortcut mutations authenticate `calling_uid()` through `PmsState::packages_for_uid` or user-0 root/system. |
+| Finding #3 | Binder rejection messages use guest-relative diagnostics only. Tests assert all rejection messages, display and debug output omit Host temp/view roots. |
+| Finding #5 | `ShortcutService` rejects cross-UID publisher impersonation with `EX_SECURITY` before mutation. Shared shortcut mutators enforce the same check. |
+| Unit tests | `cargo test -p acos-services --lib extras`: `13 passed; 0 failed` (475 filtered); `cargo test -p acos-services --test disable_dynamic_shortcuts`: `8 passed; 0 failed` |
+| Full crate tests | `acos-services --lib`: `488 passed; 0 failed`; `acos-art --lib`: `316 passed; 0 failed; 1 ignored` |
+| Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` exited `0` |
+| Fixture build | `ACOS_APP_ONLY="compat-calls-probe" tools/build/build-apps.sh` exited `0`; `compat-calls-probe.apk` built |
+| Named scenario pair | `scenario:external-app-files` PASS; `scenario:negative/external-app-files-wrong` FAIL(pinned), `ASSERTION_FAILED`, exact expected text mismatch. `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0 partial=true` |
+| Docs and layout | MCP `docs` `1`, `documentation_args` `4`, `guide` `14`; `modules_doc` `2`; all passed. `check-layout: ok`; `git diff --check` clean |
+| Local report | `results/handoff/V0100/REPORT.md` |
+
+### Before and after proof
+
+A temporary integration probe on the base commit failed `4/4` tests, one for each finding:
+
+- **#1:** A concurrent swap of `files/race` between directory and outside symlink caused `mkdirs` to create a directory outside the authorized tree.
+- **#2:** With two registered packages, a call from package A's UID with `callingPkg=packageB` and package B's path created package B's directory, and `fixupAppDir` changed package B's permissions.
+- **#3:** Symlink rejection message contained the absolute Host temp view path.
+- **#5:** A caller with UID A in user 0 called `disableShortcuts` naming UID B's package and removed its dynamic shortcut.
+- After the fix, the same probe passed `4/4`, then was removed before commit. Source evidence of the failures is archived at `/home/user/acos-evidence/v0100/SJ-fix-extras/before-fix-probe.txt`.
+
+Committed unit coverage now includes:
+
+- Single-package valid `mkdirs`/`fixupAppDir` flow, wrong-package/traversal/unprovisioned/symlink denials, and a symlink-swap race test that never escapes the tree.
+- Two-registered-package cross-caller denial for `mkdirs` and `fixupAppDir`, including unchanged mode and absent created directories; owner UID flows still succeed.
+- Explicit assertions that all rejection messages (symlink, traversal, missing, unauthorized) omit Host root paths.
+- Two same-user UIDs in `disableShortcuts`: sibling call fails with `EX_SECURITY` and state is unchanged; shared mutators fail consistently; each owner can disable its own shortcut.
+
+### Commands and counts
+
+- `release_guard cargo test -p acos-services --lib extras` -> `13 passed; 0 failed; 0 ignored; 475 filtered out`.
+- `release_guard cargo test -p acos-services --test disable_dynamic_shortcuts` -> `8 passed; 0 failed; 0 ignored`.
+- `release_guard cargo test -p acos-services --lib` -> `488 passed; 0 failed; 0 ignored`.
+- `release_guard cargo test -p acos-art --lib` -> `316 passed; 0 failed; 1 ignored`.
+- `release_build` -> exit `0`.
+- `ACOS_APP_ONLY="compat-calls-probe" release_guard tools/build/build-apps.sh` -> exit `0`.
+- `release_scenarios "scenario:external-app-files,scenario:negative/external-app-files-wrong"` -> exit `0`; report `.cache/verify/workability-20261221T134151Z.json`, copied to `/home/user/acos-evidence/v0100/SJ-fix-extras/workability.json`.
+- `release_docs` -> `docs 1 passed`, `documentation_args 4 passed`, `guide 14 passed`, `modules_doc 2 passed`; `check-layout: ok`.
+- `git diff --check` -> exit `0`.
+
+### Limitations and unresolved items
+
+- `crates/acos-art/src/lib.rs` required no change. Each Session Controller runs in its own process, and host-zygote children fork before storage provisioning; the storage-view map remains process-local, while caller authorization now binds every mutation to the Session's `PmsState`. No cross-Session shared-memory collision is possible.
+- The full `acos-services --lib` first failed 3 tests only because this worktree lacked fixture APKs (`counter.apk`, `service-provider.apk`, `launcher.apk`). Building the fixture subset resolved all 3; no product code was changed for those failures.
+- No unresolved test, scenario, layout or diff failure remains. No performance benchmark was run for this security fix.
+
+### Metrics impact
+
+No release metric table, baseline, module count or startup path changed. `StorageService` and `ShortcutService` gained an `Arc<Mutex<PmsState>>` already shared by other services, and storage mutations now use descriptor-relative syscalls. No performance claim is made. Raw verification evidence is under `/home/user/acos-evidence/v0100/SJ-fix-extras/`; the worktree's disposable `.cache/target` is removed after evidence collection.

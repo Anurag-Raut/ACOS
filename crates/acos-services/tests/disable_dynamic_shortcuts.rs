@@ -48,6 +48,14 @@ fn host_with_shortcuts(
     dynamic: &[(&str, &str)],
     immutable: &[(&str, &str)],
 ) -> (ServiceHost, BinderId, Arc<Mutex<ShortcutState>>) {
+    host_with_shortcuts_service(dynamic, immutable, None)
+}
+
+fn host_with_shortcuts_service(
+    dynamic: &[(&str, &str)],
+    immutable: &[(&str, &str)],
+    pms: Option<Arc<Mutex<acos_services::pms::PmsState>>>,
+) -> (ServiceHost, BinderId, Arc<Mutex<ShortcutState>>) {
     let mut state = ShortcutState::new();
     for (pkg, id) in dynamic {
         state.shortcuts.push(((*pkg).into(), (*id).into()));
@@ -61,7 +69,11 @@ fn host_with_shortcuts(
     let mut host = ServiceHost::new();
     let shared = Arc::clone(&state);
     host.register("shortcut", ISHORTCUT_SERVICE, move |_w| {
-        Box::new(ShortcutService::new(Arc::clone(&shared))) as Box<dyn ServiceObject>
+        let service = match &pms {
+            Some(pms) => ShortcutService::with_pms(Arc::clone(&shared), Arc::clone(pms)),
+            None => ShortcutService::new(Arc::clone(&shared)),
+        };
+        Box::new(service) as Box<dyn ServiceObject>
     });
     let binder = host
         .binder_for_descriptor(ISHORTCUT_SERVICE)
@@ -388,4 +400,105 @@ fn request_pin_shortcut_and_result_intent_stay_unsupported() {
         err,
         ServiceError::UnsupportedAndroidApi { code: 7, .. }
     ));
+}
+
+fn pms_for_uids(entries: &[(i32, &str)]) -> Arc<Mutex<acos_services::pms::PmsState>> {
+    let mut pms = acos_services::pms::PmsState::new();
+    pms.uid_packages = entries
+        .iter()
+        .map(|(uid, package)| (*uid, (*package).to_string()))
+        .collect();
+    Arc::new(Mutex::new(pms))
+}
+
+#[test]
+fn disable_shortcuts_rejects_same_user_sibling_uid_and_preserves_state() {
+    const UID_OWN: u32 = 10192;
+    const UID_OTHER: u32 = 10193;
+    let pms = pms_for_uids(&[(UID_OWN as i32, OWN_PACKAGE), (UID_OTHER as i32, OTHER_PACKAGE)]);
+    let (mut host, binder, state) = host_with_shortcuts_service(
+        &[
+            (OWN_PACKAGE, "a-1"),
+            (OTHER_PACKAGE, "v-1"),
+            (OTHER_PACKAGE, "v-2"),
+        ],
+        &[],
+        Some(Arc::clone(&pms)),
+    );
+    let before = remaining(&state);
+
+    // A same-user caller (UID_OWN in user 0) naming its sibling publisher
+    // receives EX_SECURITY and cannot touch the sibling's dynamic shortcuts.
+    {
+        let _guard = CallingGuard::enter(UID_OWN, 2);
+        let mut data = disable_parcel(
+            Some(OTHER_PACKAGE),
+            Some(&[Some("v-1")]),
+            None,
+            0,
+            0,
+        );
+        let err = transact_disable(&mut host, binder, &mut data)
+            .expect_err("cross-uid disableShortcuts must fail");
+        assert_eq!(err.exception_code(), EX_SECURITY);
+        assert_eq!(err.exception_message(), "caller is not authorized for shortcut package");
+        assert_eq!(remaining(&state), before);
+    }
+
+    // The shared mutator surface enforces the same ownership check before
+    // changing state.
+    {
+        let _guard = CallingGuard::enter(UID_OWN, 2);
+        let mut service = ShortcutService::with_pms(Arc::clone(&state), Arc::clone(&pms));
+        for (method_name, args) in [
+            (
+                "removeAllDynamicShortcuts",
+                vec![Value::Str(Some(OTHER_PACKAGE.into())), Value::Int(0)],
+            ),
+            (
+                "removeDynamicShortcuts",
+                vec![
+                    Value::Str(Some(OTHER_PACKAGE.into())),
+                    Value::StringList(Some(vec![Some("v-1".into())])),
+                    Value::Int(0),
+                ],
+            ),
+            (
+                "setDynamicShortcuts",
+                vec![Value::Str(Some(OTHER_PACKAGE.into()))],
+            ),
+        ] {
+            let method = lookup_by_name(ISHORTCUT_SERVICE, method_name).expect("method info");
+            let err = service
+                .call(ISHORTCUT_SERVICE, method, &args)
+                .expect_err("cross-uid shortcut mutation must fail");
+            assert_eq!(err.exception_code(), EX_SECURITY, "{method_name}");
+            assert_eq!(remaining(&state), before, "{method_name}");
+        }
+    }
+
+    // The publishing UID can still disable its own shortcut.
+    {
+        let _guard = CallingGuard::enter(UID_OWN, 2);
+        let mut data = disable_parcel(Some(OWN_PACKAGE), Some(&[Some("a-1")]), None, 0, 0);
+        transact_disable(&mut host, binder, &mut data).expect("own disable ok");
+    }
+    assert_eq!(
+        remaining(&state),
+        vec![
+            (OTHER_PACKAGE.into(), "v-1".into()),
+            (OTHER_PACKAGE.into(), "v-2".into()),
+        ]
+    );
+
+    // The sibling UID likewise disables only its own shortcut.
+    {
+        let _guard = CallingGuard::enter(UID_OTHER, 3);
+        let mut data = disable_parcel(Some(OTHER_PACKAGE), Some(&[Some("v-1")]), None, 0, 0);
+        transact_disable(&mut host, binder, &mut data).expect("sibling own disable ok");
+    }
+    assert_eq!(
+        remaining(&state),
+        vec![(OTHER_PACKAGE.into(), "v-2".into())]
+    );
 }
