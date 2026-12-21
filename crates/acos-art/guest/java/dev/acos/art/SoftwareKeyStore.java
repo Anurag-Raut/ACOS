@@ -1,6 +1,8 @@
 package dev.acos.art;
 
+import android.security.KeyStoreParameter;
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProtection;
 import android.util.Base64;
 
 import java.io.ByteArrayOutputStream;
@@ -297,7 +299,8 @@ public final class SoftwareKeyStore extends Provider {
         int origin = KeyPropertiesConstants.ORIGIN_GENERATED;
         /** 0 = unbounded (AOSP reports {@code null} for those). */
         long validStart;
-        long validEnd;
+        long validEndOrigination;
+        long validEndConsumption;
         String[] blockModes = new String[0];
         String[] encPaddings = new String[0];
         String[] sigPaddings = new String[0];
@@ -362,7 +365,11 @@ public final class SoftwareKeyStore extends Provider {
             e.origin = parseInt(p.getProperty(alias + ".origin"),
                     KeyPropertiesConstants.ORIGIN_GENERATED);
             e.validStart = parseLong(p.getProperty(alias + ".validstart"), 0);
-            e.validEnd = parseLong(p.getProperty(alias + ".validend"), 0);
+            long legacyEnd = parseLong(p.getProperty(alias + ".validend"), 0);
+            String origEnd = p.getProperty(alias + ".origend");
+            String consEnd = p.getProperty(alias + ".consend");
+            e.validEndOrigination = origEnd != null ? parseLong(origEnd, 0) : legacyEnd;
+            e.validEndConsumption = consEnd != null ? parseLong(consEnd, 0) : legacyEnd;
             e.blockModes = split(p.getProperty(alias + ".blockmodes"));
             e.encPaddings = split(p.getProperty(alias + ".encpaddings"));
             e.sigPaddings = split(p.getProperty(alias + ".sigpaddings"));
@@ -444,7 +451,14 @@ public final class SoftwareKeyStore extends Provider {
             p.setProperty(alias + ".purposes", Integer.toString(e.purposes));
             p.setProperty(alias + ".origin", Integer.toString(e.origin));
             p.setProperty(alias + ".validstart", Long.toString(e.validStart));
-            p.setProperty(alias + ".validend", Long.toString(e.validEnd));
+            long legacyEnd = e.validEndOrigination;
+            if (e.validEndConsumption > 0 && (legacyEnd == 0
+                    || e.validEndConsumption < legacyEnd)) {
+                legacyEnd = e.validEndConsumption;
+            }
+            p.setProperty(alias + ".validend", Long.toString(legacyEnd));
+            p.setProperty(alias + ".origend", Long.toString(e.validEndOrigination));
+            p.setProperty(alias + ".consend", Long.toString(e.validEndConsumption));
             p.setProperty(alias + ".blockmodes", join(e.blockModes));
             p.setProperty(alias + ".encpaddings", join(e.encPaddings));
             p.setProperty(alias + ".sigpaddings", join(e.sigPaddings));
@@ -494,10 +508,13 @@ public final class SoftwareKeyStore extends Provider {
     public static class SoftwareKey {
         final String alias;
         final boolean secret;
+        /** The live entry identity this handle was created from. */
+        final Entry entry;
 
-        SoftwareKey(String alias, boolean secret) {
+        SoftwareKey(String alias, boolean secret, Entry entry) {
             this.alias = alias;
             this.secret = secret;
+            this.entry = entry;
         }
     }
 
@@ -512,8 +529,8 @@ public final class SoftwareKeyStore extends Provider {
     static final class StoreSecretKey extends SoftwareKey implements SecretKey {
         private final String algorithm;
 
-        StoreSecretKey(String alias, String algorithm) {
-            super(alias, true);
+        StoreSecretKey(String alias, String algorithm, Entry entry) {
+            super(alias, true, entry);
             this.algorithm = algorithm == null || algorithm.isEmpty() ? "AES" : algorithm;
         }
 
@@ -537,8 +554,8 @@ public final class SoftwareKeyStore extends Provider {
     static final class StorePrivateKey extends SoftwareKey implements PrivateKey {
         private final String algorithm;
 
-        StorePrivateKey(String alias, String algorithm) {
-            super(alias, false);
+        StorePrivateKey(String alias, String algorithm, Entry entry) {
+            super(alias, false, entry);
             this.algorithm = algorithm == null || algorithm.isEmpty() ? "RSA" : algorithm;
         }
 
@@ -560,12 +577,33 @@ public final class SoftwareKeyStore extends Provider {
 
     private static SecretKey asSecret(String alias, Entry e) {
         if (e == null || !"secret".equals(e.type)) return null;
-        return new StoreSecretKey(alias, e.alg);
+        return new StoreSecretKey(alias, e.alg, e);
     }
 
     private static PrivateKey asPrivate(String alias, Entry e) {
         if (e == null || !"private".equals(e.type)) return null;
-        return new StorePrivateKey(alias, e.alg);
+        return new StorePrivateKey(alias, e.alg, e);
+    }
+
+    /**
+     * The entry behind a key this store handed out, if it is still live
+     * (same alias and same entry identity). Owned keys are bound to the entry
+     * they were loaded from so alias replacement or deletion invalidates old
+     * handles with {@code KeyPermanentlyInvalidatedException}.
+     */
+    private static Entry entryOf(Key key) {
+        if (!(key instanceof SoftwareKey)) return null;
+        SoftwareKey k = (SoftwareKey) key;
+        synchronized (SoftwareKeyStore.class) {
+            ensureLoaded();
+            Entry cur = ENTRIES.get(k.alias);
+            return cur == k.entry ? cur : null;
+        }
+    }
+
+    /** True when the key was produced by this store, live or stale. */
+    private static boolean isOwnKey(Key key) {
+        return key instanceof SoftwareKey;
     }
 
     // ------------------------------------------------------ key material (ours)
@@ -615,58 +653,168 @@ public final class SoftwareKeyStore extends Provider {
     }
 
     /** The entry behind a key this store handed out (or {@code null}). */
-    private static Entry entryOf(Key key) {
-        if (!(key instanceof SoftwareKey)) return null;
-        synchronized (SoftwareKeyStore.class) {
-            ensureLoaded();
-            return ENTRIES.get(((SoftwareKey) key).alias);
-        }
-    }
 
     // ----------------------------------------------------------- spec checks
 
-    /** The services-level checks every generator shares. */
-    private static void checkSpec(KeyGenParameterSpec spec, String algorithm)
+    /**
+     * The requested key constraints, extracted from a KeyGenParameterSpec or a
+     * KeyProtection and validated against what this software store can honour.
+     */
+    private static final class SpecConstraints {
+        String algorithm;
+        int keySize = -1;
+        int purposes;
+        String[] blockModes = new String[0];
+        String[] encPaddings = new String[0];
+        String[] sigPaddings = new String[0];
+        String[] digests = new String[0];
+        boolean digestsSpecified;
+        boolean randomizedEncryptionRequired = true;
+        long validStart;
+        long validEndOrigination;
+        long validEndConsumption;
+        boolean userAuthRequired;
+        boolean userConfirmationRequired;
+        boolean userPresenceRequired;
+        boolean validWhileOnBody;
+        boolean invalidatedByBiometricEnrollment = true;
+        boolean unlockedDeviceRequired;
+        boolean strongBoxBacked;
+        int userAuthType = 2; // KeyProperties.AUTH_BIOMETRIC_STRONG
+        int userAuthValiditySeconds;
+        long boundUserId;
+        boolean criticalToDeviceEncryption;
+        boolean rollbackResistant;
+        int maxUsageCount = -1; // KeyProperties.UNRESTRICTED_USAGE_COUNT
+        byte[] attestationChallenge;
+        String attestKeyAlias;
+        boolean devicePropertiesAttestation;
+        int[] attestationIds = new int[0];
+        boolean uniqueIdIncluded;
+        boolean mgf1Specified;
+        AlgorithmParameterSpec algParamSpec;
+    }
+
+    private static SpecConstraints fromSpec(KeyGenParameterSpec spec, String algorithm)
             throws InvalidAlgorithmParameterException {
+        SpecConstraints c = new SpecConstraints();
+        c.algorithm = algorithm;
         String alias = spec.getKeystoreAlias();
         if (alias == null || alias.isEmpty()) {
             throw new InvalidAlgorithmParameterException("AndroidKeyStore needs an alias");
         }
-        if (spec.isUserAuthenticationRequired()) {
-            // A software keystore cannot enforce "unlock with the user"; a key
-            // that ignored that requirement would be a security lie.
-            throw new InvalidAlgorithmParameterException(
-                    "ACOS software keystore cannot enforce user authentication");
+        c.keySize = spec.getKeySize();
+        c.purposes = spec.getPurposes();
+        c.blockModes = spec.getBlockModes();
+        c.encPaddings = spec.getEncryptionPaddings();
+        c.sigPaddings = spec.getSignaturePaddings();
+        c.digestsSpecified = spec.isDigestsSpecified();
+        c.digests = c.digestsSpecified ? spec.getDigests() : new String[0];
+        c.randomizedEncryptionRequired = spec.isRandomizedEncryptionRequired();
+        c.userAuthRequired = spec.isUserAuthenticationRequired();
+        c.userConfirmationRequired = spec.isUserConfirmationRequired();
+        c.userAuthType = spec.getUserAuthenticationType();
+        c.userAuthValiditySeconds = spec.getUserAuthenticationValidityDurationSeconds();
+        c.userPresenceRequired = spec.isUserPresenceRequired();
+        c.validWhileOnBody = spec.isUserAuthenticationValidWhileOnBody();
+        c.invalidatedByBiometricEnrollment = spec.isInvalidatedByBiometricEnrollment();
+        c.unlockedDeviceRequired = spec.isUnlockedDeviceRequired();
+        c.strongBoxBacked = spec.isStrongBoxBacked();
+        c.maxUsageCount = spec.getMaxUsageCount();
+        c.attestationChallenge = spec.getAttestationChallenge();
+        c.attestKeyAlias = spec.getAttestKeyAlias();
+        c.devicePropertiesAttestation = spec.isDevicePropertiesAttestationIncluded();
+        Object attIds = hiddenGetter(spec, "getAttestationIds");
+        if (attIds instanceof int[]) c.attestationIds = (int[]) attIds;
+        Object unique = hiddenGetter(spec, "isUniqueIdIncluded");
+        c.uniqueIdIncluded = Boolean.TRUE.equals(unique);
+        Object bound = hiddenGetter(spec, "getBoundToSpecificSecureUserId");
+        if (bound instanceof Long) c.boundUserId = (Long) bound;
+        Object critical = hiddenGetter(spec, "isCriticalToDeviceEncryption");
+        c.criticalToDeviceEncryption = Boolean.TRUE.equals(critical);
+        Object mgf = hiddenGetterOptional(spec, "isMgf1DigestsSpecified");
+        c.mgf1Specified = Boolean.TRUE.equals(mgf);
+        Date start = spec.getKeyValidityStart();
+        Date orig = spec.getKeyValidityForOriginationEnd();
+        Date cons = spec.getKeyValidityForConsumptionEnd();
+        c.validStart = start != null ? start.getTime() : 0;
+        c.validEndOrigination = orig != null ? orig.getTime() : 0;
+        c.validEndConsumption = cons != null ? cons.getTime() : 0;
+        c.algParamSpec = spec.getAlgorithmParameterSpec();
+        return c;
+    }
+
+    private static SpecConstraints fromProtection(KeyProtection p, String algorithm)
+            throws InvalidAlgorithmParameterException {
+        SpecConstraints c = new SpecConstraints();
+        c.algorithm = algorithm;
+        c.purposes = p.getPurposes();
+        c.blockModes = p.getBlockModes();
+        c.encPaddings = p.getEncryptionPaddings();
+        c.sigPaddings = p.getSignaturePaddings();
+        c.digestsSpecified = p.isDigestsSpecified();
+        c.digests = c.digestsSpecified ? p.getDigests() : new String[0];
+        c.randomizedEncryptionRequired = p.isRandomizedEncryptionRequired();
+        c.userAuthRequired = p.isUserAuthenticationRequired();
+        c.userConfirmationRequired = p.isUserConfirmationRequired();
+        c.userAuthType = p.getUserAuthenticationType();
+        c.userAuthValiditySeconds = p.getUserAuthenticationValidityDurationSeconds();
+        c.userPresenceRequired = p.isUserPresenceRequired();
+        c.validWhileOnBody = p.isUserAuthenticationValidWhileOnBody();
+        c.invalidatedByBiometricEnrollment = p.isInvalidatedByBiometricEnrollment();
+        c.unlockedDeviceRequired = p.isUnlockedDeviceRequired();
+        c.maxUsageCount = p.getMaxUsageCount();
+        Object strong = hiddenGetter(p, "isStrongBoxBacked");
+        c.strongBoxBacked = Boolean.TRUE.equals(strong);
+        Object bound = hiddenGetter(p, "getBoundToSpecificSecureUserId");
+        if (bound instanceof Long) c.boundUserId = (Long) bound;
+        Object critical = hiddenGetter(p, "isCriticalToDeviceEncryption");
+        c.criticalToDeviceEncryption = Boolean.TRUE.equals(critical);
+        Object rollback = hiddenGetter(p, "isRollbackResistant");
+        c.rollbackResistant = Boolean.TRUE.equals(rollback);
+        Object mgf = hiddenGetterOptional(p, "isMgf1DigestsSpecified");
+        c.mgf1Specified = Boolean.TRUE.equals(mgf);
+        Date start = p.getKeyValidityStart();
+        Date orig = p.getKeyValidityForOriginationEnd();
+        Date cons = p.getKeyValidityForConsumptionEnd();
+        c.validStart = start != null ? start.getTime() : 0;
+        c.validEndOrigination = orig != null ? orig.getTime() : 0;
+        c.validEndConsumption = cons != null ? cons.getTime() : 0;
+        return c;
+    }
+
+    /** Read an @hide getter from KeyGenParameterSpec / KeyProtection (fail closed). */
+    private static Object hiddenGetter(Object target, String name) {
+        try {
+            java.lang.reflect.Method m = target.getClass().getMethod(name);
+            m.setAccessible(true);
+            return m.invoke(target);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            throw new ProviderException("ACOS keystore: cannot read "
+                    + target.getClass().getSimpleName() + "." + name + ": " + cause, cause);
+        } catch (Throwable t) {
+            throw new ProviderException("ACOS keystore: cannot read "
+                    + target.getClass().getSimpleName() + "." + name + ": " + t, t);
         }
-        if (spec.isStrongBoxBacked()) {
-            throw new InvalidAlgorithmParameterException(
-                    "ACOS software keystore has no StrongBox");
-        }
-        String attestation = attestationChallenge(spec);
-        if (attestation != null && !attestation.isEmpty()) {
-            // keystore2 answers attestation by asking keymaster for a
-            // certificate chain. There is no keymaster here, so a returned
-            // chain would be fabricated. Refuse, structured, and cite it.
-            throw new InvalidAlgorithmParameterException(
-                    "UNSUPPORTED_ATTESTATION: the ACOS software keystore has no "
-                            + "attestation-capable keymaster; refusing to fabricate a chain");
-        }
-        int purposes = purposes(spec);
-        if (purposes == 0) {
-            throw new InvalidAlgorithmParameterException(
-                    "At least one purpose must be specified for a key");
-        }
-        int unsupported = purposes & ~allowedPurposes(algorithm);
-        if (unsupported != 0) {
-            throw new InvalidAlgorithmParameterException(
-                    "Unsupported purposes 0x" + Integer.toHexString(unsupported)
-                            + " for algorithm " + algorithm);
-        }
-        Date start = keyValidityStart(spec);
-        Date end = keyValidityForOriginationEnd(spec);
-        if (start != null && end != null && end.before(start)) {
-            throw new InvalidAlgorithmParameterException(
-                    "Key validity end is before its start");
+    }
+
+    /** Read an optional @hide getter; a missing method means unset, not unsafe. */
+    private static Object hiddenGetterOptional(Object target, String name) {
+        try {
+            java.lang.reflect.Method m = target.getClass().getMethod(name);
+            m.setAccessible(true);
+            return m.invoke(target);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            if (cause instanceof IllegalStateException) return null;
+            throw new ProviderException("ACOS keystore: cannot read "
+                    + target.getClass().getSimpleName() + "." + name + ": " + cause, cause);
+        } catch (NoSuchMethodException e) {
+            return null;
+        } catch (Throwable t) {
+            throw new ProviderException("ACOS keystore: cannot read "
+                    + target.getClass().getSimpleName() + "." + name + ": " + t, t);
         }
     }
 
@@ -674,109 +822,317 @@ public final class SoftwareKeyStore extends Provider {
         if ("RSA".equals(algorithm)) {
             return KeyPropertiesConstants.PURPOSE_ENCRYPT | KeyPropertiesConstants.PURPOSE_DECRYPT
                     | KeyPropertiesConstants.PURPOSE_SIGN | KeyPropertiesConstants.PURPOSE_VERIFY
-                    | KeyPropertiesConstants.PURPOSE_WRAP_KEY
-                    | KeyPropertiesConstants.PURPOSE_ATTEST_KEY;
+                    | KeyPropertiesConstants.PURPOSE_WRAP_KEY;
         }
         if ("EC".equals(algorithm)) {
             return KeyPropertiesConstants.PURPOSE_SIGN | KeyPropertiesConstants.PURPOSE_VERIFY
                     | KeyPropertiesConstants.PURPOSE_AGREE_KEY;
         }
-        if (algorithm.startsWith("Hmac")) {
+        if (isHmac(algorithm)) {
             return KeyPropertiesConstants.PURPOSE_SIGN | KeyPropertiesConstants.PURPOSE_VERIFY;
         }
         return KeyPropertiesConstants.PURPOSE_ENCRYPT | KeyPropertiesConstants.PURPOSE_DECRYPT
                 | KeyPropertiesConstants.PURPOSE_WRAP_KEY;
     }
 
-    // `KeyGenParameterSpec`'s getters for the requested characteristics are
-    // `@hide` (present in the image, trimmed from `android.jar`), exactly as
-    // `AndroidKeyStoreProvider`'s own SPIs reach them. Reflected once, cached.
-    //
-    // A reflection failure fails *closed*: silently returning null would drop the
-    // validity-window, attestation, purposes or randomized-encryption checks and
-    // accept a key the app asked us to constrain.
-    private static java.lang.reflect.Method specMethod(String name, Class<?>... params) {
-        try {
-            java.lang.reflect.Method m = KeyGenParameterSpec.class.getMethod(name, params);
-            m.setAccessible(true);
-            return m;
-        } catch (Throwable t) {
-            throw new ProviderException(
-                    "ACOS keystore: cannot read KeyGenParameterSpec." + name + ": " + t, t);
-        }
+    private static boolean isKnownAlgorithm(String algorithm) {
+        return "AES".equals(algorithm) || "RSA".equals(algorithm) || "EC".equals(algorithm)
+                || "HmacSHA1".equals(algorithm) || "HmacSHA256".equals(algorithm);
     }
 
-    private static Object call(Object target, String name) {
-        java.lang.reflect.Method m = specMethod(name);
-        try {
-            return m.invoke(target);
-        } catch (java.lang.reflect.InvocationTargetException e) {
-            Throwable cause = e.getCause() != null ? e.getCause() : e;
-            // `KeyGenParameterSpec`'s getters throw `IllegalStateException("<X> not
-            // specified")` when the characteristic was never set (AOSP's own
-            // contract, e.g. `getDigests`). That is the getter working, not a
-            // reflection failure, so it keeps its old meaning: not specified ->
-            // null -> the caller's default.
-            if (cause instanceof IllegalStateException) {
-                return null;
+    private static boolean isHmac(String algorithm) {
+        return "HmacSHA1".equals(algorithm) || "HmacSHA256".equals(algorithm);
+    }
+
+    private static String impliedHmacDigest(String algorithm) {
+        if ("HmacSHA1".equals(algorithm)) return "SHA-1";
+        if ("HmacSHA256".equals(algorithm)) return "SHA-256";
+        return null;
+    }
+
+    private static int hmacDefaultSize(String algorithm) {
+        return "HmacSHA1".equals(algorithm) ? 160 : 256;
+    }
+
+    private static String canonicalDigest(String digest) throws InvalidAlgorithmParameterException {
+        if (digest == null) throw new InvalidAlgorithmParameterException("Digest is null");
+        String d = digest.trim();
+        if ("SHA-1".equalsIgnoreCase(d) || "SHA1".equalsIgnoreCase(d)) return "SHA-1";
+        if ("SHA-224".equalsIgnoreCase(d) || "SHA224".equalsIgnoreCase(d)) return "SHA-224";
+        if ("SHA-256".equalsIgnoreCase(d) || "SHA256".equalsIgnoreCase(d)) return "SHA-256";
+        if ("SHA-384".equalsIgnoreCase(d) || "SHA384".equalsIgnoreCase(d)) return "SHA-384";
+        if ("SHA-512".equalsIgnoreCase(d) || "SHA512".equalsIgnoreCase(d)) return "SHA-512";
+        if ("MD5".equalsIgnoreCase(d)) return "MD5";
+        if ("NONE".equalsIgnoreCase(d)) return "NONE";
+        throw new InvalidAlgorithmParameterException("Unsupported digest: " + digest);
+    }
+
+    private static String canonicalBlockMode(String mode) throws InvalidAlgorithmParameterException {
+        if ("GCM".equalsIgnoreCase(mode)) return KeyPropertiesConstants.BLOCK_MODE_GCM;
+        if ("CBC".equalsIgnoreCase(mode)) return KeyPropertiesConstants.BLOCK_MODE_CBC;
+        if ("CTR".equalsIgnoreCase(mode)) return KeyPropertiesConstants.BLOCK_MODE_CTR;
+        if ("ECB".equalsIgnoreCase(mode)) return KeyPropertiesConstants.BLOCK_MODE_ECB;
+        throw new InvalidAlgorithmParameterException("Unsupported block mode: " + mode);
+    }
+
+    private static String canonicalEncPadding(String padding)
+            throws InvalidAlgorithmParameterException {
+        if ("NoPadding".equalsIgnoreCase(padding)) return KeyPropertiesConstants.PADDING_NONE;
+        if ("PKCS5Padding".equalsIgnoreCase(padding)
+                || "PKCS7Padding".equalsIgnoreCase(padding)) {
+            return KeyPropertiesConstants.PADDING_PKCS7;
+        }
+        if ("PKCS1Padding".equalsIgnoreCase(padding)) {
+            return KeyPropertiesConstants.PADDING_PKCS1;
+        }
+        if ("OAEPPadding".equalsIgnoreCase(padding)) return KeyPropertiesConstants.PADDING_OAEP;
+        throw new InvalidAlgorithmParameterException("Unsupported encryption padding: " + padding);
+    }
+
+    private static String canonicalSigPadding(String padding)
+            throws InvalidAlgorithmParameterException {
+        if ("PKCS1".equalsIgnoreCase(padding)) return "PKCS1";
+        if ("PSS".equalsIgnoreCase(padding)) return "PSS";
+        throw new InvalidAlgorithmParameterException("Unsupported signature padding: " + padding);
+    }
+
+    private static String[] canonicalList(String[] values, int kind)
+            throws InvalidAlgorithmParameterException {
+        if (values == null) return new String[0];
+        String[] out = new String[values.length];
+        for (int i = 0; i < values.length; i++) {
+            String v = values[i];
+            if (v == null) throw new InvalidAlgorithmParameterException("Null characteristic");
+            if (kind == 0) out[i] = canonicalBlockMode(v);
+            else if (kind == 1) out[i] = canonicalEncPadding(v);
+            else if (kind == 2) out[i] = canonicalSigPadding(v);
+            else out[i] = canonicalDigest(v);
+        }
+        return out;
+    }
+
+    private static boolean containsIgnoreCase(String[] list, String want) {
+        if (list == null) return false;
+        for (String s : list) {
+            if (s != null && s.equalsIgnoreCase(want)) return true;
+        }
+        return false;
+    }
+
+    /** Validate every requested characteristic; throw IAPE on anything not honoured. */
+    private static void validateConstraints(SpecConstraints c)
+            throws InvalidAlgorithmParameterException {
+        if (!isKnownAlgorithm(c.algorithm)) {
+            throw new InvalidAlgorithmParameterException(
+                    "Unsupported key algorithm: " + c.algorithm);
+        }
+        if (c.strongBoxBacked) {
+            throw new InvalidAlgorithmParameterException(
+                    "ACOS software keystore has no StrongBox");
+        }
+        if (c.attestationChallenge != null || c.attestKeyAlias != null
+                || c.devicePropertiesAttestation
+                || (c.attestationIds != null && c.attestationIds.length > 0)
+                || c.uniqueIdIncluded
+                || (c.purposes & KeyPropertiesConstants.PURPOSE_ATTEST_KEY) != 0) {
+            throw new InvalidAlgorithmParameterException(
+                    "UNSUPPORTED_ATTESTATION: the ACOS software keystore has no "
+                            + "attestation-capable keymaster; refusing to fabricate a chain");
+        }
+        if (c.userAuthRequired || c.userConfirmationRequired || c.userPresenceRequired
+                || c.validWhileOnBody || c.unlockedDeviceRequired
+                || c.userAuthValiditySeconds != 0
+                || c.userAuthType != 2 // KeyProperties.AUTH_BIOMETRIC_STRONG
+                || !c.invalidatedByBiometricEnrollment
+                || c.boundUserId != 0) {
+            throw new InvalidAlgorithmParameterException(
+                    "ACOS software keystore cannot enforce user authentication, "
+                            + "biometric, unlocked-device, or user-bound key requirements");
+        }
+        if (c.criticalToDeviceEncryption || c.rollbackResistant) {
+            throw new InvalidAlgorithmParameterException(
+                    "ACOS software keystore cannot enforce device-encryption or "
+                            + "rollback-resistance constraints");
+        }
+        if (c.maxUsageCount != -1) {
+            throw new InvalidAlgorithmParameterException(
+                    "ACOS software keystore cannot enforce limited-use key constraints "
+                            + "(maxUsageCount=" + c.maxUsageCount + ")");
+        }
+        if (c.mgf1Specified) {
+            throw new InvalidAlgorithmParameterException(
+                    "ACOS software keystore does not enforce MGF1 digest constraints");
+        }
+        if (c.purposes == 0) {
+            throw new InvalidAlgorithmParameterException(
+                    "At least one purpose must be specified for a key");
+        }
+        int unsupported = c.purposes & ~allowedPurposes(c.algorithm);
+        if (unsupported != 0) {
+            throw new InvalidAlgorithmParameterException(
+                    "Unsupported purposes 0x" + Integer.toHexString(unsupported)
+                            + " for algorithm " + c.algorithm);
+        }
+        if (c.validStart > 0) {
+            if (c.validEndOrigination > 0 && c.validEndOrigination < c.validStart) {
+                throw new InvalidAlgorithmParameterException(
+                        "Key validity end is before its start");
             }
-            throw new ProviderException(
-                    "ACOS keystore: cannot read KeyGenParameterSpec." + name + ": " + cause,
-                    cause);
-        } catch (Throwable t) {
-            throw new ProviderException(
-                    "ACOS keystore: cannot read KeyGenParameterSpec." + name + ": " + t, t);
+            if (c.validEndConsumption > 0 && c.validEndConsumption < c.validStart) {
+                throw new InvalidAlgorithmParameterException(
+                        "Key validity end is before its start");
+            }
+        }
+        c.blockModes = canonicalList(c.blockModes, 0);
+        c.encPaddings = canonicalList(c.encPaddings, 1);
+        c.sigPaddings = canonicalList(c.sigPaddings, 2);
+        c.digests = canonicalList(c.digests, 3);
+
+        boolean aes = "AES".equals(c.algorithm);
+        boolean rsa = "RSA".equals(c.algorithm);
+        boolean ec = "EC".equals(c.algorithm);
+        boolean hmac = isHmac(c.algorithm);
+
+        if (aes) {
+            if (c.sigPaddings.length > 0) {
+                throw new InvalidAlgorithmParameterException(
+                        "Signature paddings not supported for symmetric key algorithms");
+            }
+            for (String mode : c.blockModes) {
+                if (!"GCM".equals(mode) && !"CBC".equals(mode) && !"CTR".equals(mode)
+                        && !"ECB".equals(mode)) {
+                    throw new InvalidAlgorithmParameterException(
+                            "Unsupported block mode: " + mode + " for AES");
+                }
+            }
+            for (String pad : c.encPaddings) {
+                if (!KeyPropertiesConstants.PADDING_NONE.equals(pad)
+                        && !KeyPropertiesConstants.PADDING_PKCS7.equals(pad)) {
+                    throw new InvalidAlgorithmParameterException(
+                            "Unsupported encryption padding: " + pad + " for AES");
+                }
+            }
+            if (c.keySize == 0 || (c.keySize > 0 && c.keySize != 128
+                    && c.keySize != 192 && c.keySize != 256)) {
+                throw new InvalidAlgorithmParameterException(
+                        "Unsupported key size: " + c.keySize
+                                + ". Supported: 128, 192, 256.");
+            }
+            if (c.keySize < 0) c.keySize = 128;
+        } else if (hmac) {
+            if (c.sigPaddings.length > 0 || c.encPaddings.length > 0
+                    || c.blockModes.length > 0) {
+                throw new InvalidAlgorithmParameterException(
+                        "Block modes and paddings are not supported for HMAC keys");
+            }
+            if (c.keySize == 0 || (c.keySize > 0 && (c.keySize < 64 || c.keySize > 512
+                    || c.keySize % 8 != 0))) {
+                throw new InvalidAlgorithmParameterException(
+                        "HMAC key sizes must be within 64-512 bits, inclusive, "
+                                + "and a multiple of 8");
+            }
+            if (c.keySize < 0) c.keySize = hmacDefaultSize(c.algorithm);
+            String implied = impliedHmacDigest(c.algorithm);
+            if (c.digestsSpecified) {
+                if (c.digests.length != 1 || !implied.equals(c.digests[0])) {
+                    throw new InvalidAlgorithmParameterException(
+                            "Unsupported digests specification: "
+                                    + java.util.Arrays.toString(c.digests) + ". Only "
+                                    + implied + " supported for this HMAC key algorithm");
+                }
+            }
+            c.digests = new String[] {implied};
+        } else if (rsa) {
+            for (String mode : c.blockModes) {
+                if (!"ECB".equals(mode)) {
+                    throw new InvalidAlgorithmParameterException(
+                            "Unsupported block mode: " + mode + " for RSA");
+                }
+            }
+            for (String pad : c.encPaddings) {
+                if (!KeyPropertiesConstants.PADDING_NONE.equals(pad)
+                        && !KeyPropertiesConstants.PADDING_PKCS1.equals(pad)
+                        && !KeyPropertiesConstants.PADDING_OAEP.equals(pad)) {
+                    throw new InvalidAlgorithmParameterException(
+                            "Unsupported encryption padding: " + pad + " for RSA");
+                }
+            }
+            if (c.algParamSpec != null) {
+                if (!(c.algParamSpec instanceof java.security.spec.RSAKeyGenParameterSpec)) {
+                    throw new InvalidAlgorithmParameterException(
+                            "RSA may only use RSAKeyGenParameterSpec");
+                }
+                java.security.spec.RSAKeyGenParameterSpec spec =
+                        (java.security.spec.RSAKeyGenParameterSpec) c.algParamSpec;
+                if (c.keySize > 0 && c.keySize != spec.getKeysize()) {
+                    throw new InvalidAlgorithmParameterException(
+                            "RSA key size must match the algorithm parameter spec");
+                }
+                if (c.keySize < 0) c.keySize = spec.getKeysize();
+                if (spec.getPublicExponent() == null
+                        || spec.getPublicExponent().signum() <= 0) {
+                    throw new InvalidAlgorithmParameterException(
+                            "RSA public exponent must be positive");
+                }
+            }
+            if (c.keySize == 0 || (c.keySize > 0 && (c.keySize < 512 || c.keySize > 8192
+                    || c.keySize % 8 != 0))) {
+                throw new InvalidAlgorithmParameterException(
+                        "Unsupported RSA key size: " + c.keySize);
+            }
+            if (c.keySize < 0) c.keySize = 2048;
+        } else if (ec) {
+            if (c.sigPaddings.length > 0 || c.encPaddings.length > 0
+                    || c.blockModes.length > 0) {
+                throw new InvalidAlgorithmParameterException(
+                        "Block modes and paddings are not supported for EC keys");
+            }
+            if (c.algParamSpec != null) {
+                if (!(c.algParamSpec instanceof ECGenParameterSpec)) {
+                    throw new InvalidAlgorithmParameterException(
+                            "EC may only use ECGenParameterSpec");
+                }
+                String name = ((ECGenParameterSpec) c.algParamSpec).getName();
+                int bits = ecCurveBits(name);
+                if (bits == 0) {
+                    throw new InvalidAlgorithmParameterException(
+                            "Unsupported EC curve name: " + name);
+                }
+                if (c.keySize > 0 && c.keySize != bits) {
+                    throw new InvalidAlgorithmParameterException(
+                            "EC key size must match the EC curve");
+                }
+                if (c.keySize < 0) c.keySize = bits;
+            } else if (c.keySize == 0 || (c.keySize > 0 && c.keySize != 224
+                    && c.keySize != 256 && c.keySize != 384 && c.keySize != 521)) {
+                throw new InvalidAlgorithmParameterException(
+                        "Unsupported EC curve keysize: " + c.keySize);
+            }
+            if (c.keySize < 0) c.keySize = 256;
+        }
+        if ((c.purposes & KeyPropertiesConstants.PURPOSE_ENCRYPT) != 0
+                && c.randomizedEncryptionRequired) {
+            if (aes && containsIgnoreCase(c.blockModes, "ECB")) {
+                throw new InvalidAlgorithmParameterException(
+                        "Randomized encryption (IND-CPA) required but may be violated by "
+                                + "block mode: ECB. See KeyGenParameterSpec documentation.");
+            }
+            if (rsa && containsIgnoreCase(c.encPaddings, KeyPropertiesConstants.PADDING_NONE)) {
+                throw new InvalidAlgorithmParameterException(
+                        "Randomized encryption (IND-CPA) required but may be violated by "
+                                + "padding scheme: NoPadding. See KeyGenParameterSpec "
+                                + "documentation.");
+            }
         }
     }
 
-    private static int purposes(KeyGenParameterSpec spec) {
-        Object v = call(spec, "getPurposes");
-        return v instanceof Integer ? (Integer) v : 0;
-    }
-
-    private static String attestationChallenge(KeyGenParameterSpec spec) {
-        Object v = call(spec, "getAttestationChallenge");
-        return v instanceof byte[] ? new String((byte[]) v) : null;
-    }
-
-    private static Date keyValidityStart(KeyGenParameterSpec spec) {
-        Object v = call(spec, "getKeyValidityStart");
-        return v instanceof Date ? (Date) v : null;
-    }
-
-    private static Date keyValidityForOriginationEnd(KeyGenParameterSpec spec) {
-        Object v = call(spec, "getKeyValidityForOriginationEnd");
-        return v instanceof Date ? (Date) v : null;
-    }
-
-    private static Date keyValidityForConsumptionEnd(KeyGenParameterSpec spec) {
-        Object v = call(spec, "getKeyValidityForConsumptionEnd");
-        return v instanceof Date ? (Date) v : null;
-    }
-
-    private static boolean randomizedEncryptionRequired(KeyGenParameterSpec spec) {
-        Object v = call(spec, "isRandomizedEncryptionRequired");
-        return !(v instanceof Boolean) || (Boolean) v;
-    }
-
-    private static String[] blockModes(KeyGenParameterSpec spec) {
-        Object v = call(spec, "getBlockModes");
-        return v instanceof String[] ? (String[]) v : new String[0];
-    }
-
-    private static String[] encPaddings(KeyGenParameterSpec spec) {
-        Object v = call(spec, "getEncryptionPaddings");
-        return v instanceof String[] ? (String[]) v : new String[0];
-    }
-
-    private static String[] sigPaddings(KeyGenParameterSpec spec) {
-        Object v = call(spec, "getSignaturePaddings");
-        return v instanceof String[] ? (String[]) v : new String[0];
-    }
-
-    private static String[] digests(KeyGenParameterSpec spec) {
-        Object v = call(spec, "getDigests");
-        return v instanceof String[] ? (String[]) v : new String[0];
+    private static int ecCurveBits(String name) {
+        if (name == null) return 0;
+        if ("secp224r1".equalsIgnoreCase(name)) return 224;
+        if ("secp256r1".equalsIgnoreCase(name)) return 256;
+        if ("secp384r1".equalsIgnoreCase(name)) return 384;
+        if ("secp521r1".equalsIgnoreCase(name)) return 521;
+        return 0;
     }
 
     private static int keySizeOf(PublicKey key, int fallback) {
@@ -871,61 +1227,34 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         public void engineSetKeyEntry(String alias, Key key, char[] password, Certificate[] chain)
                 throws KeyStoreException {
-            synchronized (SoftwareKeyStore.class) {
-                ensureLoaded();
-                if (key == null) throw new KeyStoreException("null key");
-                if (key instanceof SoftwareKey) {
-                    // Our own keys are opaque: they have no encoded form to
-                    // store, and AOSP refuses the same way.
-                    throw new KeyStoreException("Cannot store a key that belongs to "
-                            + "AndroidKeyStore: " + key.getClass().getName());
+            if (password != null) {
+                throw new KeyStoreException(
+                        "Key protection passwords are not supported by AndroidKeyStore");
+            }
+            if (key == null) throw new KeyStoreException("null key");
+            if (key instanceof SoftwareKey) {
+                throw new KeyStoreException("Cannot store a key that belongs to "
+                        + "AndroidKeyStore: " + key.getClass().getName());
+            }
+            if (key instanceof SecretKey) {
+                engineSetEntry(alias, new KeyStore.SecretKeyEntry((SecretKey) key), null);
+            } else if (key instanceof PrivateKey) {
+                if (chain == null || chain.length == 0) {
+                    throw new KeyStoreException(
+                            "Must supply at least one Certificate with PrivateKey");
                 }
-                byte[] encoded = key.getEncoded();
-                if (encoded == null) {
-                    throw new KeyStoreException("Key has no encoded form: "
-                            + key.getClass().getName());
-                }
-                Entry e = newEntry("", key.getAlgorithm(), encoded);
-                e.origin = KeyPropertiesConstants.ORIGIN_IMPORTED;
-                e.purposes = allowedPurposes(key.getAlgorithm());
-                if (key instanceof SecretKey) {
-                    e.type = "secret";
-                    e.keySize = e.material.length * 8;
-                } else if (key instanceof PrivateKey) {
-                    e.type = "private";
-                    if (chain == null || chain.length == 0) {
-                        // keystore2 cannot store a private key without the
-                        // certificate that identifies it.
-                        throw new KeyStoreException(
-                                "Certificate chain not provided for the private key");
-                    }
-                    e.chain = new byte[chain.length][];
-                    for (int i = 0; i < chain.length; i++) {
-                        try {
-                            e.chain[i] = chain[i].getEncoded();
-                        } catch (Throwable t) {
-                            throw new KeyStoreException("certificate encoding failed");
-                        }
-                    }
-                    try {
-                        CertificateFactory cf = CertificateFactory.getInstance("X.509");
-                        PublicKey pub = cf.generateCertificate(
-                                new java.io.ByteArrayInputStream(e.chain[0])).getPublicKey();
-                        e.keySize = keySizeOf(pub, 0);
-                    } catch (Throwable ignored) {
-                        e.keySize = 0;
-                    }
-                } else {
-                    throw new KeyStoreException("unsupported key " + key.getClass());
-                }
-                store(alias, e);
+                engineSetEntry(alias, new KeyStore.PrivateKeyEntry((PrivateKey) key, chain),
+                        null);
+            } else {
+                throw new KeyStoreException("unsupported key " + key.getClass().getName());
             }
         }
 
         @Override
         public void engineSetKeyEntry(String alias, byte[] key, Certificate[] chain)
                 throws KeyStoreException {
-            throw new KeyStoreException("encoded keys are not supported");
+            throw new KeyStoreException(
+                    "Operation not supported because key encoding is unknown");
         }
 
         @Override
@@ -933,11 +1262,17 @@ public final class SoftwareKeyStore extends Provider {
                 throws KeyStoreException {
             synchronized (SoftwareKeyStore.class) {
                 ensureLoaded();
+                Entry existing = ENTRIES.get(alias);
+                if (existing != null && !"certificate".equals(existing.type)) {
+                    throw new KeyStoreException(
+                            "Entry exists and is not a trusted certificate");
+                }
+                if (cert == null) throw new NullPointerException("cert == null");
                 Entry e = newEntry("certificate", "", new byte[0]);
                 try {
                     e.material = cert.getEncoded();
                 } catch (Throwable t) {
-                    throw new KeyStoreException("certificate encoding failed");
+                    throw new KeyStoreException("certificate encoding failed", t);
                 }
                 e.origin = KeyPropertiesConstants.ORIGIN_IMPORTED;
                 store(alias, e);
@@ -1042,32 +1377,191 @@ public final class SoftwareKeyStore extends Provider {
         }
 
         /**
-         * AOSP's {@code AndroidKeyStoreSpi.engineSetEntry} accepts only a
-         * {@code KeyStoreParameter} (or none); anything else is a caller error,
-         * not something to ignore.
+         * AOSP's {@code AndroidKeyStoreSpi.engineSetEntry}: TrustedCertificateEntry
+         * replaces any existing alias, while private/secret imports validate the
+         * protection parameter and key material explicitly.
          */
         @Override
         public void engineSetEntry(String alias, KeyStore.Entry entry,
                 KeyStore.ProtectionParameter protParam) throws KeyStoreException {
-            if (protParam != null
-                    && !"android.security.KeyStoreParameter"
-                            .equals(protParam.getClass().getName())) {
+            if (entry == null) throw new KeyStoreException("entry == null");
+            if (entry instanceof KeyStore.TrustedCertificateEntry) {
+                KeyStore.TrustedCertificateEntry tr =
+                        (KeyStore.TrustedCertificateEntry) entry;
+                engineDeleteEntry(alias);
+                engineSetCertificateEntry(alias, tr.getTrustedCertificate());
+                return;
+            }
+            if (protParam != null && !(protParam instanceof KeyProtection)
+                    && !(protParam instanceof KeyStoreParameter)) {
                 throw new KeyStoreException("Unsupported protection parameter class:"
-                        + protParam.getClass().getName()
-                        + ". Supported: android.security.KeyStoreParameter");
+                        + protParam.getClass().getName() + ". Supported: "
+                        + KeyProtection.class.getName() + ", "
+                        + KeyStoreParameter.class.getName());
             }
             if (entry instanceof KeyStore.SecretKeyEntry) {
-                SecretKey k = ((KeyStore.SecretKeyEntry) entry).getSecretKey();
-                engineSetKeyEntry(alias, k, null, null);
+                importSecret(alias, ((KeyStore.SecretKeyEntry) entry).getSecretKey(), protParam);
             } else if (entry instanceof KeyStore.PrivateKeyEntry) {
                 KeyStore.PrivateKeyEntry p = (KeyStore.PrivateKeyEntry) entry;
-                engineSetKeyEntry(alias, p.getPrivateKey(), null, p.getCertificateChain());
-            } else if (entry instanceof KeyStore.TrustedCertificateEntry) {
-                engineSetCertificateEntry(alias,
-                        ((KeyStore.TrustedCertificateEntry) entry).getTrustedCertificate());
+                importPrivate(alias, p.getPrivateKey(), p.getCertificateChain(), protParam);
             } else {
-                throw new KeyStoreException("unsupported entry " + entry.getClass());
+                throw new KeyStoreException(
+                        "Unsupported entry type: " + entry.getClass().getName());
             }
+        }
+
+        private static SpecConstraints legacyConstraints(String algorithm)
+                throws KeyStoreException {
+            SpecConstraints c = new SpecConstraints();
+            c.algorithm = algorithm;
+            c.purposes = allowedPurposes(algorithm);
+            c.randomizedEncryptionRequired = true;
+            if ("AES".equals(algorithm)) {
+                c.blockModes = new String[] {KeyPropertiesConstants.BLOCK_MODE_GCM,
+                        KeyPropertiesConstants.BLOCK_MODE_CBC};
+                c.encPaddings = new String[] {KeyPropertiesConstants.PADDING_NONE,
+                        KeyPropertiesConstants.PADDING_PKCS7};
+            } else if (isHmac(algorithm)) {
+                c.digestsSpecified = false;
+            } else if ("RSA".equals(algorithm)) {
+                c.sigPaddings = new String[] {"PKCS1"};
+                c.encPaddings = new String[] {KeyPropertiesConstants.PADDING_PKCS1,
+                        KeyPropertiesConstants.PADDING_OAEP};
+                c.digestsSpecified = true;
+                c.digests = new String[] {"SHA-1", "SHA-224", "SHA-256", "SHA-384",
+                        "SHA-512", "MD5", "NONE"};
+            } else if ("EC".equals(algorithm)) {
+                c.digestsSpecified = true;
+                c.digests = new String[] {"SHA-1", "SHA-224", "SHA-256", "SHA-384",
+                        "SHA-512", "NONE"};
+            }
+            try {
+                validateConstraints(c);
+            } catch (InvalidAlgorithmParameterException e) {
+                throw new KeyStoreException(e.getMessage(), e);
+            }
+            return c;
+        }
+
+        private static SpecConstraints importConstraints(String algorithm,
+                KeyStore.ProtectionParameter protParam) throws KeyStoreException {
+            if (protParam instanceof KeyProtection) {
+                SpecConstraints c;
+                try {
+                    c = fromProtection((KeyProtection) protParam, algorithm);
+                    validateConstraints(c);
+                } catch (InvalidAlgorithmParameterException e) {
+                    throw new KeyStoreException(e.getMessage(), e);
+                }
+                return c;
+            }
+            if (protParam == null || protParam instanceof KeyStoreParameter) {
+                return legacyConstraints(algorithm);
+            }
+            throw new KeyStoreException("Unsupported protection parameter class:"
+                    + protParam.getClass().getName());
+        }
+
+        private static void copyConstraints(Entry e, SpecConstraints c) {
+            e.purposes = c.purposes;
+            e.validStart = c.validStart;
+            e.validEndOrigination = c.validEndOrigination;
+            e.validEndConsumption = c.validEndConsumption;
+            e.blockModes = c.blockModes.clone();
+            e.encPaddings = c.encPaddings.clone();
+            e.sigPaddings = c.sigPaddings.clone();
+            e.digests = c.digests.clone();
+            e.randomizedEncryptionRequired = c.randomizedEncryptionRequired;
+        }
+
+        private static void importSecret(String alias, SecretKey key,
+                KeyStore.ProtectionParameter protParam) throws KeyStoreException {
+            if (key == null) throw new KeyStoreException("secret key == null");
+            if (key instanceof SoftwareKey) {
+                throw new KeyStoreException("Cannot store a key that belongs to "
+                        + "AndroidKeyStore: " + key.getClass().getName());
+            }
+            String algorithm = key.getAlgorithm();
+            if (algorithm == null || (!"AES".equals(algorithm) && !isHmac(algorithm))) {
+                throw new KeyStoreException(
+                        "Unsupported secret key algorithm: " + algorithm);
+            }
+            String format = key.getFormat();
+            if (format == null) {
+                throw new KeyStoreException(
+                        "Only secret keys that export their key material are supported");
+            }
+            if (!"RAW".equals(format)) {
+                throw new KeyStoreException(
+                        "Unsupported secret key material export format: " + format);
+            }
+            byte[] material = key.getEncoded();
+            if (material == null || material.length == 0) {
+                throw new KeyStoreException(
+                        "Key did not export its key material despite supporting RAW format export");
+            }
+            int bits = material.length * 8;
+            if ("AES".equals(algorithm) && bits != 128 && bits != 192 && bits != 256) {
+                throw new KeyStoreException("Unsupported AES key size: " + bits);
+            }
+            if (isHmac(algorithm)
+                    && (bits < 64 || bits > 512 || bits % 8 != 0)) {
+                throw new KeyStoreException("Unsupported HMAC key size: " + bits);
+            }
+            SpecConstraints c = importConstraints(algorithm, protParam);
+            Entry e = newEntry("secret", algorithm, material.clone());
+            e.keySize = bits;
+            e.origin = KeyPropertiesConstants.ORIGIN_IMPORTED;
+            copyConstraints(e, c);
+            store(alias, e);
+        }
+
+        private static void importPrivate(String alias, PrivateKey key, Certificate[] chain,
+                KeyStore.ProtectionParameter protParam) throws KeyStoreException {
+            if (key == null) throw new KeyStoreException("private key == null");
+            if (key instanceof SoftwareKey) {
+                throw new KeyStoreException("Cannot store a key that belongs to "
+                        + "AndroidKeyStore: " + key.getClass().getName());
+            }
+            String format = key.getFormat();
+            if (!"PKCS#8".equals(format)) {
+                throw new KeyStoreException("Unsupported private key export format: "
+                        + format + ". Only private keys which export their key material in "
+                        + "PKCS#8 format are supported.");
+            }
+            byte[] encoded = key.getEncoded();
+            if (encoded == null || encoded.length == 0) {
+                throw new KeyStoreException("Private key did not export any key material");
+            }
+            String algorithm = key.getAlgorithm();
+            if (algorithm == null || (!"RSA".equals(algorithm) && !"EC".equals(algorithm))) {
+                throw new KeyStoreException(
+                        "Unsupported private key algorithm: " + algorithm);
+            }
+            if (chain == null || chain.length == 0) {
+                throw new KeyStoreException(
+                        "Must supply at least one Certificate with PrivateKey");
+            }
+            byte[][] chainBytes = new byte[chain.length][];
+            for (int i = 0; i < chain.length; i++) {
+                if (!(chain[i] instanceof java.security.cert.X509Certificate)) {
+                    throw new KeyStoreException(
+                            "Certificate chain contains a non-X.509 certificate");
+                }
+                try {
+                    chainBytes[i] = chain[i].getEncoded();
+                } catch (Throwable t) {
+                    throw new KeyStoreException("Failed to encode certificate #" + i, t);
+                }
+            }
+            SpecConstraints c = importConstraints(algorithm, protParam);
+            Entry e = newEntry("private", algorithm, encoded.clone());
+            e.publicMaterial = chain[0].getPublicKey().getEncoded();
+            e.chain = chainBytes;
+            e.keySize = keySizeOf(chain[0].getPublicKey(), 0);
+            e.origin = KeyPropertiesConstants.ORIGIN_IMPORTED;
+            copyConstraints(e, c);
+            store(alias, e);
         }
 
         @Override
@@ -1095,6 +1589,12 @@ public final class SoftwareKeyStore extends Provider {
 
         @Override
         public void engineLoad(InputStream stream, char[] password) {
+            if (stream != null) {
+                throw new IllegalArgumentException("InputStream not supported");
+            }
+            if (password != null) {
+                throw new IllegalArgumentException("password not supported");
+            }
             synchronized (SoftwareKeyStore.class) {
                 ensureLoaded();
             }
@@ -1102,6 +1602,10 @@ public final class SoftwareKeyStore extends Provider {
 
         @Override
         public void engineLoad(KeyStore.LoadStoreParameter param) {
+            if (param != null) {
+                throw new IllegalArgumentException(
+                        "Unsupported param type: " + param.getClass());
+            }
             synchronized (SoftwareKeyStore.class) {
                 ensureLoaded();
             }
@@ -1109,93 +1613,91 @@ public final class SoftwareKeyStore extends Provider {
 
         @Override
         public void engineStore(OutputStream stream, char[] password) {
-            persist();
+            throw new UnsupportedOperationException(
+                    "Can not serialize AndroidKeyStore to OutputStream");
         }
 
         @Override
         public void engineStore(KeyStore.LoadStoreParameter param) {
-            persist();
+            throw new UnsupportedOperationException(
+                    "Can not serialize AndroidKeyStore to OutputStream");
         }
     }
 
     // ------------------------------------------------------------- generators
 
     private abstract static class Gen extends KeyGeneratorSpi {
-        private String alias;
-        private int keySize;
-        private SecureRandom random = new SecureRandom();
         private KeyGenParameterSpec spec;
+        private SpecConstraints constraints;
+        private SecureRandom random = new SecureRandom();
 
         /** The JCA algorithm name this generator produces. */
         abstract String jcaAlgorithm();
 
+        private void reset() {
+            spec = null;
+            constraints = null;
+        }
+
         @Override
         protected void engineInit(SecureRandom r) {
-            if (r != null) random = r;
+            throw new UnsupportedOperationException("Cannot initialize without a "
+                    + KeyGenParameterSpec.class.getName() + " parameter");
         }
 
         @Override
         protected void engineInit(int keysize, SecureRandom r) throws InvalidParameterException {
-            keySize = keysize;
-            if (r != null) random = r;
+            throw new UnsupportedOperationException("Cannot initialize without a "
+                    + KeyGenParameterSpec.class.getName() + " parameter");
         }
 
         @Override
         protected void engineInit(AlgorithmParameterSpec params, SecureRandom r)
                 throws InvalidAlgorithmParameterException {
+            reset();
             if (!(params instanceof KeyGenParameterSpec)) {
-                throw new InvalidAlgorithmParameterException(
-                        "AndroidKeyStore requires a KeyGenParameterSpec");
+                throw new InvalidAlgorithmParameterException("Cannot initialize without a "
+                        + KeyGenParameterSpec.class.getName() + " parameter");
             }
             KeyGenParameterSpec s = (KeyGenParameterSpec) params;
-            checkSpec(s, jcaAlgorithm());
+            if (s.getKeystoreAlias() == null) {
+                throw new InvalidAlgorithmParameterException(
+                        "KeyStore entry alias not provided");
+            }
+            SpecConstraints c;
+            try {
+                c = fromSpec(s, jcaAlgorithm());
+                validateConstraints(c);
+            } catch (InvalidAlgorithmParameterException e) {
+                reset();
+                throw e;
+            } catch (RuntimeException e) {
+                reset();
+                throw new InvalidAlgorithmParameterException(e);
+            }
             spec = s;
-            alias = s.getKeystoreAlias();
-            if (s.getKeySize() > 0) keySize = s.getKeySize();
+            constraints = c;
             if (r != null) random = r;
         }
 
         @Override
         protected SecretKey engineGenerateKey() {
-            int bits = keySize > 0 ? keySize : 256;
-            if (bits < 8 || bits % 8 != 0 || bits > 8192) {
-                throw new InvalidParameterException("bad key size " + bits);
+            KeyGenParameterSpec s = spec;
+            SpecConstraints c = constraints;
+            if (s == null || c == null) {
+                throw new IllegalStateException("Not initialized");
             }
-            byte[] material = new byte[bits / 8];
+            String algorithm = jcaAlgorithm();
+            int bits = c.keySize;
+            byte[] material = new byte[(bits + 7) / 8];
             random.nextBytes(material);
-            SecretKeySpec delegate = new SecretKeySpec(material, jcaAlgorithm());
-            if (alias != null) {
-                Entry e = newEntry("secret", jcaAlgorithm(), material);
-                e.keySize = bits;
-                e.purposes = spec != null ? purposes(spec)
-                        : allowedPurposes(jcaAlgorithm());
-                e.origin = KeyPropertiesConstants.ORIGIN_GENERATED;
-                if (spec != null) {
-                    Date start = keyValidityStart(spec);
-                    Date origEnd = keyValidityForOriginationEnd(spec);
-                    Date consEnd = keyValidityForConsumptionEnd(spec);
-                    e.validStart = start != null ? start.getTime() : 0;
-                    long end = 0;
-                    if (origEnd != null) end = origEnd.getTime();
-                    if (consEnd != null) end = end == 0 ? consEnd.getTime() : Math.min(end, consEnd.getTime());
-                    e.validEnd = end;
-                    e.blockModes = blockModes(spec);
-                    e.encPaddings = encPaddings(spec);
-                    e.sigPaddings = sigPaddings(spec);
-                    e.digests = digests(spec);
-                    e.randomizedEncryptionRequired = randomizedEncryptionRequired(spec);
-                } else {
-                    e.blockModes = new String[] {KeyPropertiesConstants.BLOCK_MODE_GCM,
-                            KeyPropertiesConstants.BLOCK_MODE_CBC,
-                            KeyPropertiesConstants.BLOCK_MODE_CTR,
-                            KeyPropertiesConstants.BLOCK_MODE_ECB};
-                    e.encPaddings = new String[] {KeyPropertiesConstants.PADDING_NONE,
-                            KeyPropertiesConstants.PADDING_PKCS7};
-                }
-                store(alias, e);
-                return new StoreSecretKey(alias, e.alg);
-            }
-            return delegate;
+            Entry e = newEntry("secret", algorithm, material);
+            e.keySize = bits;
+            e.origin = KeyPropertiesConstants.ORIGIN_GENERATED;
+            Store.copyConstraints(e, c);
+            String alias = s.getKeystoreAlias();
+            store(alias, e);
+            return new StoreSecretKey(alias, algorithm, e);
         }
     }
 
@@ -1234,82 +1736,96 @@ public final class SoftwareKeyStore extends Provider {
         /** The JCA key algorithm (`RSA`/`EC`); each service has its own class. */
         abstract String keyAlgorithm();
 
-        private String alias;
-        private int keySize;
-        private ECGenParameterSpec ecParams;
-        private SecureRandom random = new SecureRandom();
         private KeyGenParameterSpec spec;
+        private SpecConstraints constraints;
+        private SecureRandom random = new SecureRandom();
+
+        private void reset() {
+            spec = null;
+            constraints = null;
+        }
 
         @Override
         public void initialize(int keysize, SecureRandom r) {
-            keySize = keysize;
-            if (r != null) random = r;
+            throw new IllegalArgumentException(KeyGenParameterSpec.class.getName()
+                    + " required to initialize this KeyPairGenerator");
         }
 
         @Override
         public void initialize(AlgorithmParameterSpec params, SecureRandom r)
                 throws InvalidAlgorithmParameterException {
+            reset();
             if (!(params instanceof KeyGenParameterSpec)) {
-                throw new InvalidAlgorithmParameterException(
-                        "AndroidKeyStore requires a KeyGenParameterSpec");
+                throw new InvalidAlgorithmParameterException("Must supply params of type "
+                        + KeyGenParameterSpec.class.getName());
             }
             KeyGenParameterSpec s = (KeyGenParameterSpec) params;
-            checkSpec(s, keyAlgorithm());
+            if (s.getKeystoreAlias() == null) {
+                throw new InvalidAlgorithmParameterException(
+                        "KeyStore entry alias not provided");
+            }
+            SpecConstraints c;
+            try {
+                c = fromSpec(s, keyAlgorithm());
+                validateConstraints(c);
+            } catch (InvalidAlgorithmParameterException e) {
+                reset();
+                throw e;
+            } catch (RuntimeException e) {
+                reset();
+                throw new InvalidAlgorithmParameterException(e);
+            }
             spec = s;
-            alias = s.getKeystoreAlias();
-            if (s.getKeySize() > 0) keySize = s.getKeySize();
-            AlgorithmParameterSpec inner = s.getAlgorithmParameterSpec();
-            if (inner instanceof ECGenParameterSpec) ecParams = (ECGenParameterSpec) inner;
+            constraints = c;
             if (r != null) random = r;
         }
 
         @Override
         public KeyPair generateKeyPair() {
+            KeyGenParameterSpec s = spec;
+            SpecConstraints c = constraints;
+            if (s == null || c == null) {
+                throw new IllegalStateException("Not initialized");
+            }
             String algorithm = keyAlgorithm();
-            int bits = keySize > 0 ? keySize : ("EC".equals(algorithm) ? 256 : 2048);
+            int bits = c.keySize;
             try {
-                KeyPairGenerator kpg;
-                if (ecParams != null) {
-                    kpg = KeyPairGenerator.getInstance("EC");
-                    kpg.initialize(ecParams, random);
-                } else {
-                    kpg = KeyPairGenerator.getInstance(algorithm);
-                    kpg.initialize(bits, random);
+                KeyPairGenerator kpg = null;
+                for (Provider p : Security.getProviders()) {
+                    if (p instanceof SoftwareKeyStore || p instanceof GuardProvider) continue;
+                    try {
+                        KeyPairGenerator candidate = KeyPairGenerator.getInstance(algorithm, p);
+                        if ("EC".equals(algorithm)
+                                && c.algParamSpec instanceof ECGenParameterSpec) {
+                            candidate.initialize((ECGenParameterSpec) c.algParamSpec, random);
+                        } else if ("RSA".equals(algorithm)
+                                && c.algParamSpec instanceof
+                                java.security.spec.RSAKeyGenParameterSpec) {
+                            candidate.initialize(c.algParamSpec, random);
+                        } else {
+                            candidate.initialize(bits, random);
+                        }
+                        kpg = candidate;
+                        break;
+                    } catch (Throwable ignored) {
+                        // try the next platform provider
+                    }
+                }
+                if (kpg == null) {
+                    throw new ProviderException("No platform " + algorithm
+                            + " KeyPairGenerator available");
                 }
                 KeyPair kp = kpg.generateKeyPair();
-                if (alias == null) return kp;
-                Entry e = newEntry("private", kp.getPrivate().getAlgorithm(),
-                        kp.getPrivate().getEncoded());
+                Entry e = newEntry("private", algorithm, kp.getPrivate().getEncoded());
                 e.publicMaterial = kp.getPublic().getEncoded();
                 e.keySize = keySizeOf(kp.getPublic(), bits);
-                e.purposes = spec != null ? purposes(spec) : allowedPurposes(algorithm);
                 e.origin = KeyPropertiesConstants.ORIGIN_GENERATED;
-                if (spec != null) {
-                    Date start = keyValidityStart(spec);
-                    Date origEnd = keyValidityForOriginationEnd(spec);
-                    Date consEnd = keyValidityForConsumptionEnd(spec);
-                    e.validStart = start != null ? start.getTime() : 0;
-                    long end = 0;
-                    if (origEnd != null) end = origEnd.getTime();
-                    if (consEnd != null) {
-                        end = end == 0 ? consEnd.getTime() : Math.min(end, consEnd.getTime());
-                    }
-                    e.validEnd = end;
-                    e.blockModes = blockModes(spec);
-                    e.encPaddings = encPaddings(spec);
-                    e.sigPaddings = sigPaddings(spec);
-                    e.digests = digests(spec);
-                    e.randomizedEncryptionRequired = randomizedEncryptionRequired(spec);
-                } else {
-                    e.sigPaddings = new String[] {KeyPropertiesConstants.PADDING_PKCS1,
-                            KeyPropertiesConstants.PADDING_NONE};
-                    e.digests = new String[] {KeyPropertiesConstants.DIGEST_SHA256,
-                            KeyPropertiesConstants.DIGEST_SHA1};
-                }
-                e.chain = new byte[][] {selfSigned(alias, kp)};
+                Store.copyConstraints(e, c);
+                e.chain = new byte[][] {selfSigned(s.getKeystoreAlias(), kp)};
+                String alias = s.getKeystoreAlias();
                 store(alias, e);
                 return new KeyPair(new StorePublicKey(e.publicMaterial, kp.getPublic()),
-                        new StorePrivateKey(alias, e.alg));
+                        new StorePrivateKey(alias, algorithm, e));
             } catch (ProviderException ex) {
                 throw ex;
             } catch (Throwable t) {
@@ -1330,7 +1846,7 @@ public final class SoftwareKeyStore extends Provider {
         private final PublicKey delegate;
 
         StorePublicKey(byte[] encoded, PublicKey delegate) {
-            this.encoded = encoded;
+            this.encoded = encoded == null ? new byte[0] : encoded.clone();
             this.delegate = delegate;
         }
 
@@ -1346,7 +1862,7 @@ public final class SoftwareKeyStore extends Provider {
 
         @Override
         public byte[] getEncoded() {
-            return encoded;
+            return encoded.clone();
         }
     }
 
@@ -1392,8 +1908,8 @@ public final class SoftwareKeyStore extends Provider {
                     e.origin,
                     e.keySize,
                     e.validStart > 0 ? new Date(e.validStart) : null,
-                    e.validEnd > 0 ? new Date(e.validEnd) : null,
-                    e.validEnd > 0 ? new Date(e.validEnd) : null,
+                    e.validEndOrigination > 0 ? new Date(e.validEndOrigination) : null,
+                    e.validEndConsumption > 0 ? new Date(e.validEndConsumption) : null,
                     e.purposes,
                     e.encPaddings,
                     e.sigPaddings,
@@ -1426,21 +1942,25 @@ public final class SoftwareKeyStore extends Provider {
     }
 
     abstract static class InfoFactory extends SecretKeyFactorySpi {
-        protected abstract KeySpec engineGetKeySpec(SecretKey key, Class<?> keySpec)
-                throws java.security.spec.InvalidKeySpecException;
-
         @Override
         public SecretKey engineGenerateSecret(KeySpec keySpec)
                 throws java.security.spec.InvalidKeySpecException {
             throw new java.security.spec.InvalidKeySpecException(
-                    "Key generation via SecretKeyFactory is not supported");
+                    "To generate secret key in Android Keystore, use KeyGenerator initialized with "
+                            + KeyGenParameterSpec.class.getName());
         }
 
         @Override
         protected SecretKey engineTranslateKey(SecretKey key)
                 throws java.security.InvalidKeyException {
-            throw new java.security.InvalidKeyException(
-                    "Key translation is not supported by this AndroidKeyStore");
+            if (key == null) {
+                throw new java.security.InvalidKeyException("key == null");
+            }
+            if (!(key instanceof StoreSecretKey)) {
+                throw new java.security.InvalidKeyException(
+                        "To import a secret key into Android Keystore, use KeyStore.setEntry");
+            }
+            return key;
         }
     }
 
@@ -1450,11 +1970,20 @@ public final class SoftwareKeyStore extends Provider {
         protected KeySpec engineGetKeySpec(SecretKey key, Class<?> keySpec)
                 throws java.security.spec.InvalidKeySpecException {
             if (keySpec == null) {
-                throw new java.security.spec.InvalidKeySpecException("keySpec == null");
+                throw new java.security.spec.InvalidKeySpecException("keySpecClass == null");
+            }
+            if (!(key instanceof StoreSecretKey)) {
+                throw new java.security.spec.InvalidKeySpecException(
+                        "Only Android KeyStore secret keys supported: "
+                                + (key == null ? "null" : key.getClass().getName()));
+            }
+            if (SecretKeySpec.class.isAssignableFrom(keySpec)) {
+                throw new java.security.spec.InvalidKeySpecException(
+                        "Key material export of Android KeyStore keys is not supported");
             }
             if (!"android.security.keystore.KeyInfo".equals(keySpec.getName())) {
                 throw new java.security.spec.InvalidKeySpecException(
-                        "Unsupported KeySpec: " + keySpec.getName());
+                        "Unsupported key spec: " + keySpec.getName());
             }
             return keyInfoFor(key);
         }
@@ -1474,33 +2003,105 @@ public final class SoftwareKeyStore extends Provider {
         protected PublicKey engineGeneratePublic(KeySpec keySpec)
                 throws java.security.spec.InvalidKeySpecException {
             throw new java.security.spec.InvalidKeySpecException(
-                    "Key generation via KeyFactory is not supported");
+                    "To generate a key pair in Android Keystore, use KeyPairGenerator initialized "
+                            + "with " + KeyGenParameterSpec.class.getName());
         }
 
         @Override
         protected PrivateKey engineGeneratePrivate(KeySpec keySpec)
                 throws java.security.spec.InvalidKeySpecException {
             throw new java.security.spec.InvalidKeySpecException(
-                    "Key generation via KeyFactory is not supported");
+                    "To generate a key pair in Android Keystore, use KeyPairGenerator initialized "
+                            + "with " + KeyGenParameterSpec.class.getName());
         }
 
         @Override
         protected Key engineTranslateKey(Key key) throws java.security.InvalidKeyException {
-            throw new java.security.InvalidKeyException(
-                    "Key translation is not supported by this AndroidKeyStore");
+            if (key == null) {
+                throw new java.security.InvalidKeyException("key == null");
+            }
+            if (!(key instanceof StorePrivateKey) && !(key instanceof StorePublicKey)) {
+                throw new java.security.InvalidKeyException(
+                        "To import a key into Android Keystore, use KeyStore.setEntry");
+            }
+            return key;
         }
 
         @Override
         protected <T extends KeySpec> T engineGetKeySpec(Key key, Class<T> keySpec)
                 throws java.security.spec.InvalidKeySpecException {
-            if (keySpec == null) {
-                throw new java.security.spec.InvalidKeySpecException("keySpec == null");
+            if (key == null) {
+                throw new java.security.spec.InvalidKeySpecException("key == null");
             }
-            if (!"android.security.keystore.KeyInfo".equals(keySpec.getName())) {
+            if (!(key instanceof StorePrivateKey) && !(key instanceof StorePublicKey)) {
                 throw new java.security.spec.InvalidKeySpecException(
-                        "Unsupported KeySpec: " + keySpec.getName());
+                        "Unsupported key type: " + key.getClass().getName()
+                                + ". This KeyFactory supports only Android Keystore asymmetric "
+                                + "keys");
             }
-            return keySpec.cast(keyInfoFor(key));
+            if (keySpec == null) {
+                throw new java.security.spec.InvalidKeySpecException("keySpecClass == null");
+            }
+            if ("android.security.keystore.KeyInfo".equals(keySpec.getName())) {
+                if (!(key instanceof StorePrivateKey)) {
+                    throw new java.security.spec.InvalidKeySpecException(
+                            "Unsupported key type: " + key.getClass().getName()
+                                    + ". KeyInfo can be obtained only for Android Keystore "
+                                    + "private keys");
+                }
+                return keySpec.cast(keyInfoFor(key));
+            }
+            if (X509EncodedKeySpec.class.equals(keySpec)) {
+                if (!(key instanceof StorePublicKey)) {
+                    throw new java.security.spec.InvalidKeySpecException(
+                            "Unsupported key type: " + key.getClass().getName()
+                                    + ". X509EncodedKeySpec can be obtained only for Android "
+                                    + "Keystore public keys");
+                }
+                return keySpec.cast(new X509EncodedKeySpec(key.getEncoded()));
+            }
+            if (PKCS8EncodedKeySpec.class.equals(keySpec)) {
+                if (key instanceof StorePrivateKey) {
+                    throw new java.security.spec.InvalidKeySpecException(
+                            "Key material export of Android Keystore private keys is not "
+                                    + "supported");
+                }
+                throw new java.security.spec.InvalidKeySpecException(
+                        "Cannot export key material of public key in PKCS#8 format. Only X.509 "
+                                + "format (X509EncodedKeySpec) supported for public keys.");
+            }
+            if (java.security.spec.RSAPublicKeySpec.class.equals(keySpec)) {
+                if (key instanceof StorePublicKey) {
+                    PublicKey delegate = ((StorePublicKey) key).delegate;
+                    if (delegate instanceof java.security.interfaces.RSAPublicKey) {
+                        java.security.interfaces.RSAPublicKey rsa =
+                                (java.security.interfaces.RSAPublicKey) delegate;
+                        return keySpec.cast(new java.security.spec.RSAPublicKeySpec(
+                                rsa.getModulus(), rsa.getPublicExponent()));
+                    }
+                }
+                throw new java.security.spec.InvalidKeySpecException(
+                        "Obtaining RSAPublicKeySpec not supported for " + key.getAlgorithm()
+                                + " " + (key instanceof StorePrivateKey ? "private" : "public")
+                                + " key");
+            }
+            if (java.security.spec.ECPublicKeySpec.class.equals(keySpec)) {
+                if (key instanceof StorePublicKey) {
+                    PublicKey delegate = ((StorePublicKey) key).delegate;
+                    if (delegate instanceof java.security.interfaces.ECPublicKey) {
+                        java.security.interfaces.ECPublicKey ec =
+                                (java.security.interfaces.ECPublicKey) delegate;
+                        return keySpec.cast(new java.security.spec.ECPublicKeySpec(
+                                ec.getW(), ec.getParams()));
+                    }
+                }
+                throw new java.security.spec.InvalidKeySpecException(
+                        "Obtaining ECPublicKeySpec not supported for " + key.getAlgorithm() + " "
+                                + (key instanceof StorePrivateKey ? "private" : "public")
+                                + " key");
+            }
+            throw new java.security.spec.InvalidKeySpecException(
+                    "Unsupported key spec: " + keySpec.getName());
         }
     }
 
@@ -1530,10 +2131,17 @@ public final class SoftwareKeyStore extends Provider {
                 "AES/ECB/PKCS5Padding", "AES/ECB/PKCS7Padding", "AES/ECB/NoPadding",
                 "AES/CTR/NoPadding", "AES/GCM/NoPadding"},
             {"RSA/ECB/PKCS1Padding", "RSA/ECB/NoPadding", "RSA/None/PKCS1Padding",
+                "RSA/ECB/OAEPPadding", "RSA/None/OAEPPadding",
                 "RSA/ECB/OAEPWithSHA-256AndMGF1Padding",
                 "RSA/ECB/OAEPWithSHA-1AndMGF1Padding",
+                "RSA/ECB/OAEPWithSHA-224AndMGF1Padding",
+                "RSA/ECB/OAEPWithSHA-384AndMGF1Padding",
+                "RSA/ECB/OAEPWithSHA-512AndMGF1Padding",
                 "RSA/None/OAEPWithSHA-256AndMGF1Padding",
-                "RSA/None/OAEPWithSHA-1AndMGF1Padding"},
+                "RSA/None/OAEPWithSHA-1AndMGF1Padding",
+                "RSA/None/OAEPWithSHA-224AndMGF1Padding",
+                "RSA/None/OAEPWithSHA-384AndMGF1Padding",
+                "RSA/None/OAEPWithSHA-512AndMGF1Padding"},
         };
 
         GuardProvider() {
@@ -1558,8 +2166,11 @@ public final class SoftwareKeyStore extends Provider {
         }
 
         private static final String[] SIGNATURES = {
-            "SHA256withRSA", "SHA1withRSA", "SHA384withRSA", "SHA512withRSA",
-            "SHA256withECDSA", "SHA1withECDSA", "SHA384withECDSA", "SHA512withECDSA",
+            "SHA256withRSA", "SHA1withRSA", "SHA224withRSA", "SHA384withRSA",
+            "SHA512withRSA", "SHA1withRSA/PSS", "SHA224withRSA/PSS",
+            "SHA256withRSA/PSS", "SHA384withRSA/PSS", "SHA512withRSA/PSS",
+            "SHA256withECDSA", "SHA1withECDSA", "SHA224withECDSA",
+            "SHA384withECDSA", "SHA512withECDSA",
             "NONEwithRSA", "NONEwithECDSA",
         };
     }
@@ -1589,10 +2200,8 @@ public final class SoftwareKeyStore extends Provider {
          */
         @Override
         public boolean supportsParameter(Object parameter) {
-            if (parameter instanceof Key) {
-                return parameter instanceof SoftwareKey || parameter instanceof StorePublicKey;
-            }
-            return true;
+            if (!(parameter instanceof Key)) return false;
+            return parameter instanceof SoftwareKey || parameter instanceof StorePublicKey;
         }
 
         @Override
@@ -1635,17 +2244,30 @@ public final class SoftwareKeyStore extends Provider {
      */
     private static final int KM_ERROR_INCOMPATIBLE_BLOCK_MODE = -8;
     private static final int KM_ERROR_INCOMPATIBLE_PURPOSE = -3;
+    private static final int KM_ERROR_INCOMPATIBLE_ALGORITHM = -5;
+    private static final int KM_ERROR_INCOMPATIBLE_PADDING_MODE = -11;
+    private static final int KM_ERROR_INCOMPATIBLE_DIGEST = -13;
 
-    /** Refuse an operation on a key whose characteristics do not allow it. */
-    private static void checkUse(Key key, int requiredPurpose) throws InvalidKeyException {
+    /**
+     * Refuse an operation on a key whose characteristics do not allow it.
+     * Returns the live entry for keys of this store, or null for foreign keys.
+     */
+    private static Entry checkUse(Key key, int requiredPurpose) throws InvalidKeyException {
+        if (!(key instanceof SoftwareKey)) return null;
         Entry e = entryOf(key);
-        if (e == null) return; // not ours: delegate as before
+        if (e == null) {
+            throw new android.security.keystore.KeyPermanentlyInvalidatedException();
+        }
         String alias = ((SoftwareKey) key).alias;
         long now = System.currentTimeMillis();
         if (e.validStart > 0 && now < e.validStart) {
             throw new android.security.keystore.KeyNotYetValidException();
         }
-        if (e.validEnd > 0 && now > e.validEnd) {
+        long end = (requiredPurpose == KeyPropertiesConstants.PURPOSE_DECRYPT
+                || requiredPurpose == KeyPropertiesConstants.PURPOSE_VERIFY
+                || requiredPurpose == KeyPropertiesConstants.PURPOSE_AGREE_KEY)
+                ? e.validEndConsumption : e.validEndOrigination;
+        if (end > 0 && now > end) {
             throw new android.security.keystore.KeyExpiredException();
         }
         if ((e.purposes & requiredPurpose) == 0) {
@@ -1653,6 +2275,7 @@ public final class SoftwareKeyStore extends Provider {
                     + "\" does not have " + purposeName(requiredPurpose)
                     + " (purposes=0x" + Integer.toHexString(e.purposes) + ")");
         }
+        return e;
     }
 
     /**
@@ -1729,56 +2352,162 @@ public final class SoftwareKeyStore extends Provider {
     /** {@code Cipher} SPI: enforce this store's key characteristics, then delegate. */
     public static final class GuardCipher extends CipherSpi {
         private Cipher target;
-        private String transformation;
-        /**
-         * The service name JCA picked. `Cipher.getInstance` builds the provider
-         * from a mapping whose key is `Cipher.<transformation>`; the SPI itself
-         * is only told the transformation through `engineSetMode`/`engineSetPadding`,
-         * so it is resolved from the `Service` that instantiated it.
-         */
+        private final String transformation;
+        private String transformAlg;
+        private String transformMode;
+        private String transformPadding;
 
         /** JCA instantiates an SPI through its public no-arg constructor. */
         public GuardCipher() {
             this.transformation = PENDING_TRANSFORMATION.get();
+            parseTransformation();
+        }
+
+        private void parseTransformation() {
+            if (transformation == null) return;
+            String[] parts = transformation.split("/", -1);
+            if (parts.length < 1 || parts.length > 3) {
+                throw new ProviderException("Unsupported transformation: " + transformation);
+            }
+            transformAlg = parts[0];
+            transformMode = parts.length > 1 ? parts[1] : null;
+            transformPadding = parts.length > 2 ? parts[2] : null;
+        }
+
+        private String currentTransformation() {
+            if (transformAlg == null) return transformation;
+            StringBuilder sb = new StringBuilder();
+            sb.append(transformAlg);
+            if (transformMode != null) sb.append('/').append(transformMode);
+            if (transformPadding != null) sb.append('/').append(transformPadding);
+            return sb.toString();
+        }
+
+        private static String canonicalCipherPadding(String padding) {
+            if (padding == null) return null;
+            if ("NoPadding".equalsIgnoreCase(padding)) {
+                return KeyPropertiesConstants.PADDING_NONE;
+            }
+            if ("PKCS5Padding".equalsIgnoreCase(padding)
+                    || "PKCS7Padding".equalsIgnoreCase(padding)) {
+                return KeyPropertiesConstants.PADDING_PKCS7;
+            }
+            if ("PKCS1Padding".equalsIgnoreCase(padding)) {
+                return KeyPropertiesConstants.PADDING_PKCS1;
+            }
+            if ("OAEPPadding".equalsIgnoreCase(padding)
+                    || (padding.length() >= 8
+                    && padding.regionMatches(true, 0, "OAEPWith", 0, 8))) {
+                return KeyPropertiesConstants.PADDING_OAEP;
+            }
+            return padding;
+        }
+
+        private static String oaepDigest(String padding) {
+            if (padding == null) return "SHA-1";
+            String p = padding.toUpperCase(java.util.Locale.US);
+            if (p.contains("SHA-256") || p.contains("SHA256")) return "SHA-256";
+            if (p.contains("SHA-224") || p.contains("SHA224")) return "SHA-224";
+            if (p.contains("SHA-384") || p.contains("SHA384")) return "SHA-384";
+            if (p.contains("SHA-512") || p.contains("SHA512")) return "SHA-512";
+            if (p.contains("SHA-1") || p.contains("SHA1")) return "SHA-1";
+            return "SHA-1";
         }
 
         private void prepare(int opmode, Key key, AlgorithmParameterSpec params,
                 AlgorithmParameters rawParams, SecureRandom random) throws InvalidKeyException,
                 InvalidAlgorithmParameterException {
-            String t = transformation;
-            if (t == null) {
+            String t = currentTransformation();
+            if (t == null || transformAlg == null) {
                 throw new InvalidKeyException("AndroidKeyStoreGuard: unknown transformation");
             }
-            int purpose = opmode == Cipher.ENCRYPT_MODE
-                    ? KeyPropertiesConstants.PURPOSE_ENCRYPT
-                    : KeyPropertiesConstants.PURPOSE_DECRYPT;
-            checkUse(key, purpose);
-            Entry e = entryOf(key);
-            if (e != null && opmode == Cipher.ENCRYPT_MODE
-                    && e.randomizedEncryptionRequired
-                    && (params instanceof IvParameterSpec
-                            || params instanceof javax.crypto.spec.GCMParameterSpec
-                            || (params == null && rawParams != null))) {
-                // AOSP: KM_ERROR_CALLER_NONCE_PROHIBITED -> this exact message.
-                throw new InvalidAlgorithmParameterException(
-                        "Caller-provided IV not permitted");
+            boolean encrypting;
+            int purpose;
+            if (opmode == Cipher.ENCRYPT_MODE || opmode == Cipher.WRAP_MODE) {
+                encrypting = true;
+                purpose = KeyPropertiesConstants.PURPOSE_ENCRYPT;
+            } else if (opmode == Cipher.DECRYPT_MODE || opmode == Cipher.UNWRAP_MODE) {
+                encrypting = false;
+                purpose = KeyPropertiesConstants.PURPOSE_DECRYPT;
+            } else {
+                throw new InvalidKeyException("Unsupported opmode: " + opmode);
             }
+            Entry e = checkUse(key, purpose);
             if (e != null) {
-                String mode = modeOf(t);
-                if (mode != null && e.blockModes.length > 0 && !contains(e.blockModes, mode)) {
-                    throw invalidKeyException(KM_ERROR_INCOMPATIBLE_BLOCK_MODE, mode
-                            + " is not permitted for key \"" + ((SoftwareKey) key).alias + "\"");
+                String expectAlg = "secret".equals(e.type) ? "AES" : e.alg;
+                if (!transformAlg.equalsIgnoreCase(expectAlg)) {
+                    throw invalidKeyException(KM_ERROR_INCOMPATIBLE_ALGORITHM, "key \""
+                            + ((SoftwareKey) key).alias + "\" algorithm " + expectAlg
+                            + " cannot perform " + transformAlg + " cipher operation");
+                }
+                String aa = transformAlg.toUpperCase(java.util.Locale.US);
+                if ("AES".equals(aa)) {
+                    if (transformMode == null || e.blockModes.length == 0
+                            || !containsIgnoreCase(e.blockModes, transformMode)) {
+                        throw invalidKeyException(KM_ERROR_INCOMPATIBLE_BLOCK_MODE,
+                                "block mode " + transformMode + " is not permitted for key \""
+                                        + ((SoftwareKey) key).alias + "\"");
+                    }
+                    String pad = canonicalCipherPadding(transformPadding);
+                    if (pad == null || e.encPaddings.length == 0
+                            || !containsIgnoreCase(e.encPaddings, pad)) {
+                        throw invalidKeyException(KM_ERROR_INCOMPATIBLE_PADDING_MODE,
+                                "padding " + transformPadding + " is not permitted for key \""
+                                        + ((SoftwareKey) key).alias + "\"");
+                    }
+                } else if ("RSA".equals(aa)) {
+                    if (e.blockModes.length > 0 && transformMode != null
+                            && !"None".equalsIgnoreCase(transformMode)
+                            && !containsIgnoreCase(e.blockModes, transformMode)) {
+                        throw invalidKeyException(KM_ERROR_INCOMPATIBLE_BLOCK_MODE,
+                                "block mode " + transformMode + " is not permitted for key \""
+                                        + ((SoftwareKey) key).alias + "\"");
+                    }
+                    String pad = canonicalCipherPadding(transformPadding);
+                    if (pad == null || e.encPaddings.length == 0
+                            || !containsIgnoreCase(e.encPaddings, pad)) {
+                        throw invalidKeyException(KM_ERROR_INCOMPATIBLE_PADDING_MODE,
+                                "padding " + transformPadding + " is not permitted for key \""
+                                        + ((SoftwareKey) key).alias + "\"");
+                    }
+                    if (KeyPropertiesConstants.PADDING_OAEP.equals(pad)) {
+                        String digest = oaepDigest(transformPadding);
+                        if (e.digests.length == 0
+                                || !containsIgnoreCase(e.digests, digest)) {
+                            throw invalidKeyException(KM_ERROR_INCOMPATIBLE_DIGEST,
+                                    "digest " + digest + " is not permitted for key \""
+                                            + ((SoftwareKey) key).alias + "\"");
+                        }
+                    }
+                }
+                if (encrypting && e.randomizedEncryptionRequired
+                        && "AES".equals(aa)
+                        && (params != null || rawParams != null)) {
+                    // AOSP: KM_ERROR_CALLER_NONCE_PROHIBITED -> this exact message.
+                    throw new InvalidAlgorithmParameterException(
+                            "Caller-provided IV not permitted");
                 }
             }
-            // The key handed to the delegate is built from THIS store's entry,
-            // never from the (opaque) key object the caller passed in.
             Key material;
             if (e == null) {
-                material = key instanceof StorePublicKey ? ((StorePublicKey) key).delegate : key;
+                if (key instanceof StorePublicKey) {
+                    PublicKey untinted = ((StorePublicKey) key).delegate;
+                    if (!transformAlg.equalsIgnoreCase(untinted.getAlgorithm())) {
+                        throw invalidKeyException(KM_ERROR_INCOMPATIBLE_ALGORITHM,
+                                "public key algorithm " + untinted.getAlgorithm()
+                                        + " cannot perform " + transformAlg
+                                        + " cipher operation");
+                    }
+                    material = untinted;
+                } else {
+                    material = key;
+                }
             } else {
                 material = "secret".equals(e.type) ? materialSecret(key) : materialPrivate(key);
+                if (material == null) {
+                    throw new InvalidKeyException("Keystore operation failed");
+                }
             }
-            if (material == null) material = key;
             try {
                 target = delegate(t);
                 if (params != null) {
@@ -1795,28 +2524,14 @@ public final class SoftwareKeyStore extends Provider {
             }
         }
 
-        private static String modeOf(String transformation) {
-            int i = transformation.indexOf('/');
-            if (i < 0) return null;
-            int j = transformation.indexOf('/', i + 1);
-            return j < 0 ? transformation.substring(i + 1) : transformation.substring(i + 1, j);
-        }
-
-        private static boolean contains(String[] values, String want) {
-            for (String v : values) {
-                if (v != null && v.equalsIgnoreCase(want)) return true;
-            }
-            return false;
-        }
-
         @Override
         protected void engineSetMode(String mode) {
-            transformation = "AES/" + mode;
+            transformMode = mode;
         }
 
         @Override
         protected void engineSetPadding(String padding) {
-            transformation = "AES/" + padding;
+            transformPadding = padding;
         }
 
         @Override
@@ -1889,6 +2604,21 @@ public final class SoftwareKeyStore extends Provider {
         }
 
         @Override
+        protected byte[] engineWrap(Key key)
+                throws javax.crypto.IllegalBlockSizeException, InvalidKeyException {
+            if (target == null) throw new IllegalStateException("Not initialized");
+            return target.wrap(key);
+        }
+
+        @Override
+        protected Key engineUnwrap(byte[] wrappedKey, String wrappedKeyAlgorithm,
+                int wrappedKeyType) throws InvalidKeyException,
+                java.security.NoSuchAlgorithmException {
+            if (target == null) throw new IllegalStateException("Not initialized");
+            return target.unwrap(wrappedKey, wrappedKeyAlgorithm, wrappedKeyType);
+        }
+
+        @Override
         protected int engineGetBlockSize() {
             return target == null ? 16 : target.getBlockSize();
         }
@@ -1910,21 +2640,56 @@ public final class SoftwareKeyStore extends Provider {
     }
 
     /**
-     * {@code Signature} SPI: enforce SIGN purpose/validity, then delegate with
-     * the material rebuilt from the store (the caller's key is opaque).
+     * {@code Signature} SPI: enforce SIGN purpose/validity/algorithm/digest/
+     * padding, then delegate with the material rebuilt from the store (the
+     * caller's private key is opaque). Verify with a public key is delegated
+     * without key-characteristic restrictions, as on AOSP.
      */
     public static final class GuardSignature extends java.security.SignatureSpi {
-        private final String algorithm;
+        private final String transformation;
+        private String digest;
+        private String keyAlg;
+        private String sigPadding;
         private Signature target;
 
         /** JCA instantiates an SPI through its public no-arg constructor. */
         public GuardSignature() {
-            this.algorithm = PENDING_TRANSFORMATION.get();
+            this.transformation = PENDING_TRANSFORMATION.get();
+            parseTransformation();
+        }
+
+        private void parseTransformation() {
+            if (transformation == null) return;
+            int with = transformation.toUpperCase(java.util.Locale.US).indexOf("WITH");
+            if (with <= 0) return;
+            String d = transformation.substring(0, with).toUpperCase(java.util.Locale.US);
+            if (d.equals("SHA1") || d.equals("SHA-1")) digest = "SHA-1";
+            else if (d.equals("SHA224") || d.equals("SHA-224")) digest = "SHA-224";
+            else if (d.equals("SHA256") || d.equals("SHA-256")) digest = "SHA-256";
+            else if (d.equals("SHA384") || d.equals("SHA-384")) digest = "SHA-384";
+            else if (d.equals("SHA512") || d.equals("SHA-512")) digest = "SHA-512";
+            else if (d.equals("MD5")) digest = "MD5";
+            else if (d.equals("NONE")) digest = "NONE";
+            else digest = d;
+            String rest = transformation.substring(with + 4);
+            int slash = rest.indexOf('/');
+            String alg = slash >= 0 ? rest.substring(0, slash) : rest;
+            String pad = slash >= 0 ? rest.substring(slash + 1) : null;
+            if (alg.equalsIgnoreCase("RSA")) {
+                keyAlg = "RSA";
+                sigPadding = pad == null ? "PKCS1"
+                        : ("PSS".equalsIgnoreCase(pad) ? "PSS" : pad);
+            } else if (alg.equalsIgnoreCase("ECDSA")) {
+                keyAlg = "EC";
+                sigPadding = null;
+            } else {
+                keyAlg = alg;
+            }
         }
 
         private Signature target() throws java.security.NoSuchAlgorithmException {
             if (target == null) {
-                String alg = algorithm;
+                String alg = transformation;
                 if (alg == null) {
                     throw new java.security.NoSuchAlgorithmException("AndroidKeyStoreGuard");
                 }
@@ -1940,6 +2705,34 @@ public final class SoftwareKeyStore extends Provider {
                 throw new java.security.NoSuchAlgorithmException(alg);
             }
             return target;
+        }
+
+        private void checkSign(PrivateKey privateKey) throws InvalidKeyException {
+            if (!(privateKey instanceof SoftwareKey)) return;
+            Entry e = checkUse(privateKey, KeyPropertiesConstants.PURPOSE_SIGN);
+            if (e == null || !"private".equals(e.type)) {
+                throw invalidKeyException(KM_ERROR_INCOMPATIBLE_ALGORITHM,
+                        "key does not support signing");
+            }
+            String alias = ((SoftwareKey) privateKey).alias;
+            if (keyAlg == null || !keyAlg.equalsIgnoreCase(e.alg)) {
+                throw invalidKeyException(KM_ERROR_INCOMPATIBLE_ALGORITHM,
+                        "key \"" + alias + "\" algorithm " + e.alg
+                                + " cannot sign with " + keyAlg);
+            }
+            if (digest == null || e.digests.length == 0
+                    || !containsIgnoreCase(e.digests, digest)) {
+                throw invalidKeyException(KM_ERROR_INCOMPATIBLE_DIGEST,
+                        "digest " + digest + " is not permitted for key \"" + alias + "\"");
+            }
+            if ("RSA".equalsIgnoreCase(keyAlg)) {
+                if (sigPadding == null || e.sigPaddings.length == 0
+                        || !containsIgnoreCase(e.sigPaddings, sigPadding)) {
+                    throw invalidKeyException(KM_ERROR_INCOMPATIBLE_PADDING_MODE,
+                            "signature padding " + sigPadding + " is not permitted for key \""
+                                    + alias + "\"");
+                }
+            }
         }
 
         @Override
@@ -1961,14 +2754,17 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         protected void engineInitSign(PrivateKey privateKey, SecureRandom random)
                 throws InvalidKeyException {
-            checkUse(privateKey, KeyPropertiesConstants.PURPOSE_SIGN);
-            PrivateKey material = entryOf(privateKey) == null
-                    ? privateKey : materialPrivate(privateKey);
+            checkSign(privateKey);
+            PrivateKey material = privateKey instanceof SoftwareKey
+                    ? materialPrivate(privateKey) : privateKey;
+            if (material == null) {
+                throw new InvalidKeyException("Keystore operation failed");
+            }
             try {
                 if (random == null) {
-                    target().initSign(material == null ? privateKey : material);
+                    target().initSign(material);
                 } else {
-                    target().initSign(material == null ? privateKey : material, random);
+                    target().initSign(material, random);
                 }
             } catch (java.security.NoSuchAlgorithmException e) {
                 throw new InvalidKeyException("Keystore operation failed", e);
@@ -2027,10 +2823,16 @@ public final class SoftwareKeyStore extends Provider {
 
     /** {@code Mac} SPI: same purpose/validity checks for HMAC signing keys. */
     public abstract static class GuardMac extends MacSpi {
+        private final String algorithm;
         private final Mac target;
 
-        GuardMac(String algorithm) throws java.security.NoSuchAlgorithmException {
-            this.target = delegateMac(algorithm);
+        GuardMac(String algorithm) {
+            this.algorithm = algorithm;
+            try {
+                this.target = delegateMac(algorithm);
+            } catch (java.security.NoSuchAlgorithmException e) {
+                throw new ProviderException("AndroidKeyStoreGuard: " + algorithm, e);
+            }
         }
 
         @Override
@@ -2041,9 +2843,38 @@ public final class SoftwareKeyStore extends Provider {
         @Override
         protected void engineInit(Key key, AlgorithmParameterSpec params)
                 throws InvalidKeyException, InvalidAlgorithmParameterException {
-            checkUse(key, KeyPropertiesConstants.PURPOSE_SIGN);
-            Key material = entryOf(key) == null ? key : materialSecret(key);
-            target.init(material == null ? key : material, params);
+            if (key == null) {
+                throw new InvalidKeyException("key == null");
+            }
+            if (!(key instanceof StoreSecretKey)) {
+                throw new InvalidKeyException(
+                        "Only Android KeyStore secret keys supported. Key: " + key);
+            }
+            if (params != null) {
+                throw new InvalidAlgorithmParameterException(
+                        "Unsupported algorithm parameters: " + params);
+            }
+            Entry e = checkUse(key, KeyPropertiesConstants.PURPOSE_SIGN);
+            if (e == null || !"secret".equals(e.type)) {
+                throw invalidKeyException(KM_ERROR_INCOMPATIBLE_ALGORITHM,
+                        "key is not a secret HMAC key");
+            }
+            if (!algorithm.equalsIgnoreCase(e.alg)) {
+                throw invalidKeyException(KM_ERROR_INCOMPATIBLE_ALGORITHM,
+                        "key \"" + ((SoftwareKey) key).alias + "\" algorithm " + e.alg
+                                + " cannot perform " + algorithm);
+            }
+            String implied = "HmacSHA256".equals(algorithm) ? "SHA-256" : "SHA-1";
+            if (e.digests.length == 0 || !containsIgnoreCase(e.digests, implied)) {
+                throw invalidKeyException(KM_ERROR_INCOMPATIBLE_DIGEST,
+                        "digest " + implied + " is not permitted for key \""
+                                + ((SoftwareKey) key).alias + "\"");
+            }
+            SecretKey material = materialSecret(key);
+            if (material == null) {
+                throw new InvalidKeyException("Keystore operation failed");
+            }
+            target.init(material, null);
         }
 
         @Override
@@ -2069,14 +2900,14 @@ public final class SoftwareKeyStore extends Provider {
 
     /** {@code Mac.HmacSHA256} under the guard. */
     public static final class GuardHmacSHA256 extends GuardMac {
-        public GuardHmacSHA256() throws java.security.NoSuchAlgorithmException {
+        public GuardHmacSHA256() {
             super("HmacSHA256");
         }
     }
 
     /** {@code Mac.HmacSHA1} under the guard. */
     public static final class GuardHmacSHA1 extends GuardMac {
-        public GuardHmacSHA1() throws java.security.NoSuchAlgorithmException {
+        public GuardHmacSHA1() {
             super("HmacSHA1");
         }
     }

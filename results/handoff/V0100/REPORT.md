@@ -3411,3 +3411,62 @@ The archived `LaunchMain.java` hunk replaces each bind-list `ProviderInfo.applic
 ### Metrics impact
 
 No production source or runtime change; only the K5b driver, the probe fixture, and this report changed. No release metric table was updated and no performance claim is made. The only recorded wall times are the incremental release build (`16.63s`) and the K5b phase runs; the guarded K5b runs passed without unexpected resource pressure (root filesystem 78% used, below the 85% limit).
+
+## K1 · Complete K5b software API fidelity
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-k1` |
+| Base | `173971d9e02d0b684f0ea38be95255066ae384b3` |
+| Scope | Complete software AndroidKeyStore API fidelity in the guest JCA provider, fixture probe, K5b driver, named scenario pair, and this report |
+| Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` exit `0` (`1m05s`) |
+| Fixture APK | `fixtures/build/apps/keystore-probe.apk` built (`37267` bytes, sha256 `7a49dbbb9a4d5fbfb11d03571603cc8c0193eab56c23e1b3a5137ca889c55be6`) |
+| Keystore module test | `cargo test -p acos-services --test keystore_module` → `5 passed; 0 failed; 0 ignored` |
+| K5b fidelity suite | `85/85` checks pass (`45` K0 + `40` K1), exact named check set, final run exit `0` |
+| Named scenario pair | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0` |
+| Negative twin cause | `ASSERTION_FAILED`: `log assertion did not hold` |
+| Layout check | `check-layout: ok` |
+| Whitespace check | `git diff --check` clean |
+| Raw evidence | `~/acos-evidence/v0100/K1/` (not committed) |
+
+### Changes
+
+- `crates/acos-art/guest/java/dev/acos/art/SoftwareKeyStore.java`: completed software `AndroidKeyStore` fidelity. `SoftwareKey` binds to the live `Entry` identity, so alias replacement or deletion invalidates old private/secret handles with `KeyPermanentlyInvalidatedException`; public keys remain usable copies. `InfoFactory`, `SecretKeyInfoFactory`, and `KeyInfoFactory` now reject private/secret export through JCA specs and return accurate alias, origin, size, purposes, and constraints. `Gen` and `KeyPairGen` require `KeyGenParameterSpec`, reject pre-init generation with `IllegalStateException`, and never expose generated key material. `SpecConstraints` extracts and validates constraints explicitly: AES `128/192/256`, HMAC `64..512` bits in multiples of 8 with implied digest, RSA `512..8192` in multiples of 8, EC `224/256/384/521`, `PKCS5Padding` canonicalized to `PKCS7Padding`, split origination/consumption validity ends, and refusals for StrongBox, attestation, user authentication, biometric, user-bound, limited-use, and MGF1 constraints. `GuardService` accepts only `SoftwareKey`/`StorePublicKey` keys. `GuardCipher`, `GuardMac`, and `GuardSignature` enforce key algorithm, purpose, block mode, padding, digest, validity end by operation type, randomized-IV rules, and typed `KeyStoreException` keymaster error codes (`-3`, `-5`, `-8`, `-11`, `-13`, `-24`, `-25`, `-52`, `-55`). `Store.engineSetEntry` now replaces a trusted certificate entry, rejects key overwrite, null certificates, and foreign protection parameters, and refuses serialization in `engineStore`.
+- `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`: added `40` K1 fidelity checks covering software-level metadata with exact alias/origin/size/constraints, imported AES/HMAC/RSA keys with `KeyProtection`, opaque entries, null encoding/format, valid CBC/OAEP/ECDSA/HMAC operations, typed purpose/mode/padding/digest/algorithm refusals, unsupported AES/RSA/EC/HMAC specs, generator spec requirements, attestation purpose/IDs/alias refusals, biometric and user-bound refusals, StrongBox/user-auth/user-bound/limited-use import refusals, JCA export refusals and public specs, split validity ends, and alias replacement with X.509 chain replacement.
+- `tools/keystore-k5b/run.sh`: expanded the exact `FIDELITY` check list from `45` to `85` names, including all `40` `fidelity.k1.*` checks.
+- `scenarios/keystore-software-limits.yaml`: named positive scenario attaching `security.keystore:real`, requiring `fail=0`, the K1 metadata log line reporting `SECURITY_LEVEL_SOFTWARE`, and `service_ctl status`.
+- `scenarios/negative/keystore-software-limits-wrong.yaml`: named negative twin requiring a wrong hardware claim (`SECURITY_LEVEL_TRUSTED_ENVIRONMENT`) on the K1 metadata log line to fail with `ASSERTION_FAILED`.
+- `results/handoff/V0100/REPORT.md`: appended this `## K1` section; the K0 section is preserved.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` | Exit `1` only because the ignored per-worktree arm64 guard is built separately under `ACOS_NO_GUARD_BUILD=1`; prerequisite links created |
+| `source tools/dev/agent-env.sh` | Exit `0`; installed the worktree arm64 guard (`2.49s`) |
+| `release_build` (`cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview`) under `guarded.sh --mem 12G --time 1800` | Exit `0` (`1m05s`) |
+| `ACOS_APP_ONLY=keystore-probe release_guard tools/build/build-apps.sh` | Exit `0`; built `keystore-probe.apk` (`37267` bytes) |
+| `release_guard cargo test -p acos-services --test keystore_module` | Exit `0`; `5 passed; 0 failed; 0 ignored` |
+| `tools/keystore-k5b/run.sh "$run/fidelity" fidelity` | Final run exit `0`; `85/85` checks pass, exact named set, `RESULT (fidelity): PASS` |
+| `release_scenarios "scenario:keystore-software-limits,scenario:negative/keystore-software-limits-wrong"` | `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0`; report `.cache/verify/workability-20261221T051615Z.json` |
+| `tools/verify/check-layout.sh` | Exit `0`; `check-layout: ok` |
+| `git diff --check` | Exit `0`; no output |
+
+### Before and after evidence
+
+- **Before (preserved first K1 run, `~/acos-evidence/v0100/K1/first-failure/`):** The initial K1 probe run recorded `73/76 checks pass` with `fidelity.k1.unsupported.rsa_size` unexpectedly succeeding (`1000` bit RSA is accepted by AOSP because it is within `512..8192` and a multiple of 8) and `fidelity.harness` throwing `NoSuchMethodException: KeyProtection$Builder.setMgf1Digests`. The API 34 runtime framework dex has no `setMgf1Digests` method. The test was corrected to use an invalid RSA size (`1004`) and a runtime-available unsupported import constraint (`setMaxUsageCount(5)`), while the provider keeps explicit validation for MGF1 when a framework exposes `isMgf1DigestsSpecified`.
+- **After (`~/acos-evidence/v0100/K1/final-fidelity/`):** Final fidelity run reported `85/85 checks pass` and `expected 85 named checks present`. All 45 K0 checks pass unchanged. New K1 checks pass for generated/imported keys, X.509 chain verification, opaque entries, JCA refusals, split validity ends, alias replacement, and all typed refusals.
+- **Scenario pair (`~/acos-evidence/v0100/K1/scenarios-artifacts/`):** `scenario:keystore-software-limits` passed in `911 ms` with `ok=true`; `scenario:negative/keystore-software-limits-wrong` failed in `5883 ms` with pinned `ASSERTION_FAILED` and `log assertion did not hold`.
+- **Evidence and limits:** Raw logs and JSON remain outside Git. The provider still makes no TEE, StrongBox, attestation, biometric, or user-auth claim; unsupported requests fail explicitly and `SECURITY_LEVEL_SOFTWARE` is reported. The in-process software store remains readable by the owning app process; this slice does not claim secure storage.
+
+### Unresolved failures and limitations
+
+- No unexpected K1 acceptance failures remain. The two initial failures were corrected probe assumptions, not runtime refusals weakened to pass.
+- API 34's runtime framework lacks `KeyProtection.Builder.setMgf1Digests`; MGF1 refusal is implemented for frameworks exposing `isMgf1DigestsSpecified` and is not exercised by a public API 34 builder. The import refusal check uses `maxUsageCount`.
+- Only software-backed behavior is claimed. Hardware-backed attestation, StrongBox, biometric, and user-bound requirements are refused.
+
+### Metric impact
+
+- No release metric table or performance baseline changed. The slice changes a guest Java provider and its fixture/probe plus scenario wiring. Recorded wall times are the guarded incremental release build (`1m05s`), final K5b fidelity phase, and the two named scenarios (`911 ms` positive, `5883 ms` pinned negative); no performance claim is made. Only this worktree's disposable `.cache/target` is removed after evidence collection.
