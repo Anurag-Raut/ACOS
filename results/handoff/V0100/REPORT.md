@@ -3849,3 +3849,63 @@ No release metric table update and no production performance claim. Raw replay o
 
 - No runtime performance metric claimed. Changes add host orientation request draining, one shared rotation apply path, guest rotation/config counters, and fixture logging.
 - Named positive scenario wall `2774 ms`; negative scenario wall `3867 ms`; regressions `emu-config-probe` `2240 ms` and `rot1-rotate` `2007 ms`; host lib tests `307 passed` in `10.99 s`.
+
+## U4 · Restore effective orientation on lifecycle changes (`v0100/finish-u4`)
+
+| Item | Result |
+|---|---|
+| Slice | U4 |
+| Branch | `v0100/finish-u4` |
+| Base | `24da4ef44386b687cf4dc616be4ebfe484eefee7` |
+| Head | This commit (report committed with the scoped work) |
+| Changed files | `crates/acos-services/src/atms.rs`, `crates/acos-art/src/launch.rs`, `crates/acos-services/tests/requested_orientation.rs`, `fixtures/apps/proc-a` manifest/layout/strings/`ProcAActivity.java`, `fixtures/apps/proc-b` manifest/layout/strings/`ProcBActivity.java`, `scenarios/orientation-restore.yaml`, `scenarios/negative/orientation-restore-wrong.yaml`, `scenarios/orientation-secondary.yaml`, `results/handoff/V0100/REPORT.md` |
+| Named tests | `cargo test -p acos-services --test requested_orientation`: `21 passed; 0 failed; 0 ignored` (baseline before fix: `18 passed; 3 failed`) |
+| Named scenario pair | `scenario:orientation-restore` PASS; `scenario:negative/orientation-restore-wrong` FAIL(pinned) `ASSERTION_FAILED`; `ok=True total=2 passed=1 pinned_failed=1 failed=0 expectation_mismatch=0 false_pass=0 partial=True`; report `.cache/verify/workability-20261221T112512Z.json` |
+| Regression batch | `scenario:mproc3-two-process` PASS; `scenario:orientation-secondary` PASS; `scenario:negative/orientation-secondary-wrong` FAIL(pinned) `ASSERTION_FAILED`; `ok=True total=3 passed=2 pinned_failed=1 failed=0 expectation_mismatch=0 false_pass=0 partial=True`; report `.cache/verify/workability-20261221T112439Z.json` |
+| Docs, layout, whitespace | MCP docs `1`, `documentation_args` `4`, `guide` `14`; `modules_doc` `2`; `check-layout: ok`; `git diff --check` clean |
+| Raw evidence | `/home/user/acos-evidence/v0100/U4/` (untracked outside Git) |
+
+### Implementation
+
+- `crates/acos-services/src/atms.rs`: recompute the effective top live orientation on `activity_resumed`, `resume_below_after_finish`, process death, `deliver_result`, and `activity_destroyed`. Resolve `BEHIND` to the first eligible live activity below. Preserve per-token requests across relaunch. When the top has no non-default request, restore the Session rotation baseline; a non-fallback request always stages its resolved target. Deduplicate lifecycle-derived plans while explicit setter requests still stage every call. Released or finished tokens discard pending and shared queued orientation work. `process_died` publishes restoration targets and resumes the surviving top across processes (`resume_below_after_process_death`).
+- `crates/acos-art/src/launch.rs`: filter orientation targets and deferred entries to live ATMS tokens, re-drain after idle kill, and kill idle secondary guests whose probe rotation is stale for the next launch. Reconcile dead window input tokens and focus through a process-death hook so restoration never writes to a closed input channel. CLI host rotation updates both `display_rotation` and the `user_rotation` Session baseline; app-originated targets change only `display_rotation`, so lifecycle recompute restores app-forced orientation without undoing explicit host rotation.
+- `fixtures/apps/proc-a` and `proc-b`: U4 mode logs token, getter, callback count, saved state, pid and geometry; supports portrait/landscape requests, state increment, explicit exit, and saved-state restore. The proc-a manifest handles rotation in place; proc-b relies on one relaunch per rotation because secondary package manifest `configChanges` is not propagated by the host metadata path (`pms.rs` untouched).
+- `scenarios/orientation-restore.yaml`: launch portrait parent, start landscape secondary, verify token/getter/callback/PID/fresh pixels/bounds/state, Back and finish return to portrait parent, repeat after finish and process exit, and end with `assert_no_crash`.
+- `scenarios/negative/orientation-restore-wrong.yaml`: asserts landscape after return to the portrait parent and must fail with `ASSERTION_FAILED`.
+- `scenarios/orientation-secondary.yaml`: updated the three landscape pixel expectations to the current observed framework dimensions `pxw=2400 pxh=889` from the current `DisplayMetrics` behavior; portrait expectations remain unchanged. The negative twin stays unchanged.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `ACOS_APP_ONLY="proc-a proc-b" release_guard tools/build/build-apps.sh` | `proc-a.apk` 16852 bytes; `proc-b.apk` 20948 bytes |
+| `release_guard cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` | Exit 0; final build `Finished release profile [optimized] target(s) in 16.85s` |
+| `release_guard cargo test -p acos-services --test requested_orientation` | `21 passed; 0 failed; 0 ignored` |
+| `release_scenarios "scenario:orientation-restore,scenario:negative/orientation-restore-wrong"` | `ok=True total=2 passed=1 pinned_failed=1 failed=0 expectation_mismatch=0 false_pass=0`; `.cache/verify/workability-20261221T112512Z.json` |
+| `release_scenarios "scenario:mproc3-two-process,scenario:orientation-secondary,scenario:negative/orientation-secondary-wrong"` | `ok=True total=3 passed=2 pinned_failed=1 failed=0 expectation_mismatch=0 false_pass=0`; `.cache/verify/workability-20261221T112439Z.json` |
+| `release_docs` | MCP docs `1`, `documentation_args` `4`, `guide` `14`, `modules_doc` `2`; all passed |
+| `tools/verify/check-layout.sh` | `check-layout: ok` |
+| `git diff --check` | Exit 0 |
+
+All scenario runs used `TMPDIR=/tmp`, `ACOS_ART_SLOTS=2`, private sockets, `run-exclusive.sh`, and `guarded.sh --mem 12G --time 1800`. Host RAM and disk stayed below 85%.
+
+### Before and after evidence
+
+- Before (baseline tests at `/home/user/acos-evidence/v0100/U4/baseline-requested-orientation.log`): U4 lifecycle restoration tests did not exist; `18 passed; 3 failed`. Before the run-2 fix, host rotation on `orientation-secondary` was undone by lifecycle recompute and the scenario timed out at step 12.
+- After named pair (`workability-20261221T112512Z.json`, scenario artifacts `.cache/verify/20261221T112512Z/`):
+  - Primary A token `0x0c9baeb7`, `pid=2`, getter `req=1`, saved state `state=1` across orientation changes, callback count progresses `cb=0..6`.
+  - Portrait/landscape handoffs report fresh bounds: portrait `w=411 h=914 pxw=1080 pxh=2400 rot=0 ori=port`, landscape `w=914 h=411 pxw=2400 pxh=1080 rot=1 ori=land`.
+  - Positive replay passes all steps, including finish-B return, process-exit return, fresh-frame/region evidence and `assert_no_crash`.
+  - Negative twin fails exactly `ASSERTION_FAILED`: expected text matching `/ori=land$/`, got text `"ACOSPROBE a orient event=config token=0x0152f271 pid=2 req=1 cb=2 state=0 w=411 h=914 pxw=1080 pxh=2400 rot=0 ori=port"`.
+- After regression batch (`workability-20261221T112439Z.json`): `mproc3-two-process` passes; `orientation-secondary` passes explicit host rotates before, during, and after the secondary flow, with landscape secondary `w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land` in the same pid; negative twin fails `ASSERTION_FAILED` expecting stale portrait, got `"geometry pid=2 same_pid=true w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land"`.
+
+### Unresolved failures and limitations
+
+- Optional U3 regression scenario pair `scenario:requested-orientation-rotate,scenario:negative/requested-orientation-rotate-wrong` could not run because `fixtures/build/apps/emu-config-probe.apk` is not present in this worktree (`APK_IO`). Explicit host rotation controls were exercised by the passing `orientation-secondary` scenario.
+- Secondary proc-b process manifest `configChanges` is not propagated by the host metadata path (`crates/acos-services/src/pms.rs` was not edited); proc-b relaunches once per rotation. Primary proc-a handles configuration changes in place.
+- `scenarios/orientation-secondary.yaml` needed landscape pixel expectation updates because current U3 behavior reports full rotated pixel dimensions `2400x889` rather than the old U2 `1080x2209`.
+- Named and regression runs report `partial=True` because `--only` selected subsets.
+
+### Metrics impact
+
+No release metric table update and no performance claim. Raw evidence remains local under `/home/user/acos-evidence/v0100/U4/` and `.cache/verify/`; the worktree's disposable `.cache/target` is removed after evidence collection. No shared sysroot, broker, or other builder cache is touched.

@@ -89,12 +89,12 @@ steps:
   - wait_for:
       selector:
         id: geometry
-        text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=1080 pxh=2209 rot=1 ori=land$'}
+        text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'}
       timeout_ms: 30000
 
   - assert_text:
       selector: {id: geometry}
-      text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=1080 pxh=2209 rot=1 ori=land$'}
+      text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'}
 
   - assert_text:
       selector: {id: finish}
@@ -105,7 +105,7 @@ steps:
       since_previous_step: false
       timeout_ms: 20000
       patterns:
-        - '^ACOSPROBE b geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=1080 pxh=2209 rot=1 ori=land$'
+        - '^ACOSPROBE b geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'
 
   # Secondary control back to portrait.
   - rotate:

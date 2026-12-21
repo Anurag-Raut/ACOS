@@ -22,6 +22,7 @@
         android:debuggable="true">
         <activity
             android:name=".ProcBActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

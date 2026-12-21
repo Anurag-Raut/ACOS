@@ -563,6 +563,16 @@ pub struct ReceiverRegistration {
     pub order: i32,
 }
 
+/// U4: one host-provided process-death hook (ATMS state stays `Debug`).
+#[derive(Clone)]
+struct ProcessDeathHook(std::sync::Arc<dyn Fn(u32) + Send + Sync>);
+
+impl std::fmt::Debug for ProcessDeathHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProcessDeathHook")
+    }
+}
+
 /// The mini-ATMS state machine.
 #[derive(Debug)]
 pub struct AtmsState {
@@ -603,6 +613,8 @@ pub struct AtmsState {
     pub activity_orientations: std::collections::BTreeMap<u64, i32>,
     /// Tokens whose current request came from an app call to the setter.
     explicit_orientation_requests: std::collections::BTreeSet<u64>,
+    /// Last lifecycle-derived top plan `(token, request, rotation)`.
+    orientation_top_plan: Option<(u64, i32, u8)>,
     /// Next orientation target generation.
     pub orientation_generation: u64,
     /// Orientation targets staged while the state lock is held.
@@ -645,6 +657,9 @@ pub struct AtmsState {
     /// module applies its own record changes; the sender table and the activity
     /// start stay here.
     pub system_ui_result_sink: crate::host::SystemUiResultSinkSlot,
+    /// U4: host hook run when a process dies, before the activity below is
+    /// resumed, so dead window input state is gone before the survivor relayouts.
+    process_death_hook: Option<ProcessDeathHook>,
     /// Logical clock (ms) advanced per event; the VM supplies the real clock.
     clock_ms: u64,
     /// Next event seq.
@@ -705,6 +720,7 @@ impl AtmsState {
             sensor_rotation: None,
             activity_orientations: std::collections::BTreeMap::new(),
             explicit_orientation_requests: std::collections::BTreeSet::new(),
+            orientation_top_plan: None,
             orientation_generation: 0,
             pending_orientation_targets: Vec::new(),
             orientation_targets: Arc::new(Mutex::new(std::collections::VecDeque::new())),
@@ -713,6 +729,7 @@ impl AtmsState {
             granted_permissions: vec!["android.permission.INTERNET".into()],
             runtime_permissions: None,
             system_ui_result_sink: crate::host::SystemUiResultSinkSlot::default(),
+            process_death_hook: None,
             clock_ms: 1,
             next_seq: 1,
             controller_binder: 0,
@@ -995,8 +1012,24 @@ impl AtmsState {
     /// `ProcessRecord`; the tag's records (top-of-task, its activities) go with
     /// it, so the process list stops reporting it and a later `startActivity`
     /// for its package is a spawn again.
+    /// U4: install the host window-input cleanup run on process death.
+    pub fn set_process_death_hook(
+        &mut self,
+        hook: std::sync::Arc<dyn Fn(u32) + Send + Sync>,
+    ) {
+        self.process_death_hook = Some(ProcessDeathHook(hook));
+    }
+
     pub fn process_died(&mut self, tag: u32) {
+        if let Some(hook) = &self.process_death_hook {
+            (hook.0)(tag);
+        }
         let before = self.processes.len();
+        let was_top = self.tops.contains_key(&tag)
+            || self
+                .top_process
+                .as_ref()
+                .is_some_and(|top| top.load(std::sync::atomic::Ordering::Relaxed) == tag);
         self.processes.retain(|p| p.tag != tag);
         self.tops.remove(&tag);
         self.activities.retain(|a| process_tag_of(a.token) != tag);
@@ -1008,6 +1041,16 @@ impl AtmsState {
             .retain(|token| live_tokens.contains(token));
         self.pending_orientation_targets
             .retain(|target| live_tokens.contains(&target.token));
+        self.orientation_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|target| live_tokens.contains(&target.token));
+        if self
+            .orientation_top_plan
+            .is_some_and(|(token, _, _)| !live_tokens.contains(&token))
+        {
+            self.orientation_top_plan = None;
+        }
         // MPROC7: the launcher serves the **foreground process's** probe sample.
         // When the process it published dies (idle kill, crash), that tag has no
         // samples left, so a tree reply would wait forever on a stale sample
@@ -1031,6 +1074,22 @@ impl AtmsState {
         }
         if self.processes.len() != before {
             self.emit(LifecycleState::ProcessKilled, None);
+        }
+        // U4: when the top process dies, its activities leave the stack and
+        // the activity below resumes, exactly as when the top finishes.
+        if was_top {
+            self.resume_below_after_process_death(tag);
+        }
+        // U4: process death is a lifecycle change. Recompute the top live
+        // request and publish any restoration target now: the launcher calls
+        // this directly when it reaps or idle-kills a secondary guest.
+        self.recompute_orientation_for_top();
+        let pending = std::mem::take(&mut self.pending_orientation_targets);
+        if !pending.is_empty() {
+            self.orientation_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(pending);
         }
     }
 
@@ -1671,7 +1730,22 @@ impl AtmsState {
     fn forget_activity_orientation(&mut self, token: u64) {
         self.activity_orientations.remove(&token);
         self.explicit_orientation_requests.remove(&token);
+        self.discard_queued_orientation_for(token);
+        if self
+            .orientation_top_plan
+            .is_some_and(|(planned, _, _)| planned == token)
+        {
+            self.orientation_top_plan = None;
+        }
+    }
+
+    /// Drop queued orientation work for a released token (pending and shared).
+    fn discard_queued_orientation_for(&mut self, token: u64) {
         self.pending_orientation_targets
+            .retain(|target| target.token != token);
+        self.orientation_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|target| target.token != token);
     }
 
@@ -1718,11 +1792,64 @@ impl AtmsState {
             .map(|record| record.token)
     }
 
-    /// Whether `token` has an explicit request or a non-default manifest
-    /// orientation that must produce a resolved target.
-    fn orientation_needs_target(&self, token: u64) -> bool {
-        self.explicit_orientation_requests.contains(&token)
-            || self.current_requested_orientation(token) != SCREEN_ORIENTATION_UNSPECIFIED
+    /// The Session's own rotation baseline used when no top request applies.
+    fn session_orientation_rotation(&self) -> u8 {
+        if self.user_rotation <= 3 {
+            self.user_rotation
+        } else {
+            0
+        }
+    }
+
+    /// The top activity's effective request, resolving `BEHIND` to the first
+    /// eligible live activity below it.
+    fn effective_requested_orientation(&self, token: u64) -> i32 {
+        let requested = self.current_requested_orientation(token);
+        if requested != SCREEN_ORIENTATION_BEHIND {
+            return requested;
+        }
+        let mut below = false;
+        for record in self.activities.iter().rev() {
+            if record.token == token {
+                below = true;
+                continue;
+            }
+            if !below {
+                continue;
+            }
+            let live = record.token != FIXTURE_ACTIVITY_TOKEN
+                && !record.finished
+                && record.lifecycle != ActivityLifecycle::Destroyed;
+            if !live {
+                continue;
+            }
+            let candidate = self.current_requested_orientation(record.token);
+            if !matches!(
+                candidate,
+                SCREEN_ORIENTATION_BEHIND
+                    | SCREEN_ORIENTATION_UNSPECIFIED
+                    | SCREEN_ORIENTATION_UNSET
+            ) {
+                return candidate;
+            }
+        }
+        SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    /// The live activity whose request is effective now, including while a
+    /// finishing top has not been replaced in `tops` yet.
+    fn top_live_orientation_token(&self) -> Option<u64> {
+        self.focused_live_token().or_else(|| {
+            self.activities
+                .iter()
+                .rev()
+                .find(|record| {
+                    record.token != FIXTURE_ACTIVITY_TOKEN
+                        && !record.finished
+                        && record.lifecycle != ActivityLifecycle::Destroyed
+                })
+                .map(|record| record.token)
+        })
     }
 
     /// Resolve an API 34 requested orientation against the current display and
@@ -1830,7 +1957,24 @@ impl AtmsState {
 
     /// Stage one resolved target while the caller holds the state lock.
     fn stage_orientation_target(&mut self, token: u64, requested_orientation: i32) {
-        let rotation = self.resolve_orientation_rotation(requested_orientation);
+        let rotation = if matches!(
+            requested_orientation,
+            SCREEN_ORIENTATION_UNSPECIFIED | SCREEN_ORIENTATION_UNSET
+        ) {
+            self.session_orientation_rotation()
+        } else {
+            self.resolve_orientation_rotation(requested_orientation)
+        };
+        self.orientation_top_plan = Some((token, requested_orientation, rotation));
+        self.stage_orientation_target_resolved(token, requested_orientation, rotation);
+    }
+
+    fn stage_orientation_target_resolved(
+        &mut self,
+        token: u64,
+        requested_orientation: i32,
+        rotation: u8,
+    ) {
         self.orientation_generation = self.orientation_generation.saturating_add(1);
         let target = OrientationTarget {
             process_tag: process_tag_of(token),
@@ -1850,13 +1994,34 @@ impl AtmsState {
         self.pending_orientation_targets.push(target);
     }
 
-    /// Queue the focused activity's stored request when it becomes the live top.
-    fn queue_orientation_for_focus(&mut self, token: u64) {
-        if self.focused_live_token() != Some(token) || !self.orientation_needs_target(token) {
+    /// Recompute the effective top live orientation after a lifecycle change.
+    ///
+    /// A non-default top request always produces a target so a relaunched or
+    /// newly resumed guest can apply its configuration. When no eligible
+    /// request applies, the Session rotation is restored only if the display
+    /// currently differs from it.
+    fn recompute_orientation_for_top(&mut self) {
+        let Some(token) = self.top_live_orientation_token() else {
+            self.orientation_top_plan = None;
+            return;
+        };
+        let requested = self.effective_requested_orientation(token);
+        let fallback = matches!(
+            requested,
+            SCREEN_ORIENTATION_UNSPECIFIED | SCREEN_ORIENTATION_UNSET
+        );
+        let rotation = if fallback {
+            self.session_orientation_rotation()
+        } else {
+            self.resolve_orientation_rotation(requested)
+        };
+        let plan = (token, requested, rotation);
+        let needed = !fallback || rotation != self.display_rotation % 4;
+        if !needed || self.orientation_top_plan == Some(plan) {
             return;
         }
-        let requested_orientation = self.current_requested_orientation(token);
-        self.stage_orientation_target(token, requested_orientation);
+        self.orientation_top_plan = Some(plan);
+        self.stage_orientation_target_resolved(token, requested, rotation);
     }
 
     /// `IActivityClientController.setRequestedOrientation(IBinder token, int)`.
@@ -1899,7 +2064,21 @@ impl AtmsState {
             .insert(token, requested_orientation);
         self.explicit_orientation_requests.insert(token);
         if self.focused_live_token() == Some(token) {
-            self.stage_orientation_target(token, requested_orientation);
+            let fallback = matches!(
+                requested_orientation,
+                SCREEN_ORIENTATION_UNSPECIFIED | SCREEN_ORIENTATION_UNSET
+            );
+            let rotation = if fallback {
+                self.session_orientation_rotation()
+            } else {
+                self.resolve_orientation_rotation(requested_orientation)
+            };
+            if !fallback
+                || rotation != self.display_rotation % 4
+                || self.orientation_top_plan != Some((token, requested_orientation, rotation))
+            {
+                self.stage_orientation_target(token, requested_orientation);
+            }
         }
         Ok(())
     }
@@ -1963,14 +2142,14 @@ impl AtmsState {
                 // record is already where it belongs.
                 self.activities[index].resumed = true;
                 self.top_of_task(token);
-                self.queue_orientation_for_focus(token);
+                self.recompute_orientation_for_top();
                 return Ok(());
             }
             _ => {}
         }
         self.transition(token, Transition::Resume)?;
         self.top_of_task(token);
-        self.queue_orientation_for_focus(token);
+        self.recompute_orientation_for_top();
         Ok(())
     }
 
@@ -2137,6 +2316,41 @@ impl AtmsState {
         // clock starts now (the resumed one is active).
         self.mark_process_active(next_tag);
         self.mark_process_active(finished_tag);
+        self.recompute_orientation_for_top();
+    }
+
+    /// U4: when the top process dies, its activities are gone; resume the
+    /// surviving activity below it across processes (stock task-stack top
+    /// replacement). Same shape as [`Self::resume_below_after_finish`].
+    fn resume_below_after_process_death(&mut self, dead_tag: u32) {
+        let alive = |token: u64| {
+            self.activities
+                .iter()
+                .any(|a| a.token == token && !a.finished && a.lifecycle != ActivityLifecycle::Destroyed)
+        };
+        let next = self
+            .previous_top
+            .filter(|(tag, token)| *tag != dead_tag && alive(*token))
+            .or_else(|| {
+                self.activities
+                    .iter()
+                    .rev()
+                    .find(|a| {
+                        process_tag_of(a.token) != dead_tag
+                            && !a.finished
+                            && a.lifecycle != ActivityLifecycle::Destroyed
+                    })
+                    .map(|a| (process_tag_of(a.token), a.token))
+            });
+        let Some((next_tag, next)) = next else {
+            return;
+        };
+        self.previous_top = None;
+        self.withdraw_pending_pause_stop(next_tag, next);
+        self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
+        self.tops.insert(next_tag, next);
+        self.publish_top(next_tag);
+        self.mark_process_active(next_tag);
     }
 
     /// Report `activityIdle` (launch complete).
@@ -2206,9 +2420,11 @@ impl AtmsState {
     pub fn activity_destroyed(&mut self, token: u64) -> Result<()> {
         self.ensure_known(token)?;
         self.transition(token, Transition::Destroy)?;
+        self.discard_queued_orientation_for(token);
         // MPROC7: the activity is gone; the result it set (if any) is final and
         // goes to the caller's own app thread.
         self.deliver_result(token);
+        self.recompute_orientation_for_top();
         Ok(())
     }
 
@@ -2380,6 +2596,9 @@ impl AtmsState {
         if result_data.is_some() {
             self.activities[index].result_data = result_data;
         }
+        // U4: the finishing activity releases its queued orientation work, and
+        // the effective top request is recomputed immediately.
+        self.discard_queued_orientation_for(token);
         // SYSUI1: the permission dialog's answer. The controller system app sets
         // an `ACTION`-less result Intent carrying the AOSP extras
         // (`EXTRA_REQUEST_PERMISSIONS_NAMES` + `EXTRA_REQUEST_PERMISSIONS_RESULTS`)
@@ -2426,6 +2645,7 @@ impl AtmsState {
             // records).
             self.resume_below_after_finish(token);
         }
+        self.recompute_orientation_for_top();
         Ok(())
     }
 
@@ -2554,6 +2774,7 @@ impl AtmsState {
         self.tops.insert(tag, caller);
         self.publish_top(tag);
         self.mark_process_active(tag);
+        self.recompute_orientation_for_top();
     }
 
     /// SYSUI4: withdraw queued-but-unsent pause/stop items for `token`.

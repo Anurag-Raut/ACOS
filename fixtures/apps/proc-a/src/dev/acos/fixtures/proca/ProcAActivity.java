@@ -4,12 +4,15 @@ import android.app.Activity;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.content.ServiceConnection;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.Process;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.View;
 import android.widget.Button;
@@ -58,6 +61,56 @@ public class ProcAActivity extends Activity {
     private TextView status;
     private IBinder service;
     private boolean bound;
+    /** U4: scenario mode requests portrait in onCreate and asks B for landscape. */
+    private boolean u4Mode;
+    private int callbackCount;
+    private int savedState;
+
+    private String tokenHex() {
+        try {
+            java.lang.reflect.Field f = Activity.class.getDeclaredField("mToken");
+            f.setAccessible(true);
+            Object token = f.get(this);
+            if (token instanceof IBinder) {
+                return String.format(java.util.Locale.ROOT, "0x%08x",
+                        System.identityHashCode(token));
+            }
+        } catch (Throwable ignored) {
+        }
+        return "0x0";
+    }
+
+    private String orientationLine(String event) {
+        Configuration cfg = getResources().getConfiguration();
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        boolean landscape = cfg.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        String requested;
+        try {
+            requested = String.valueOf(getRequestedOrientation());
+        } catch (Throwable t) {
+            requested = "EX:" + t.getClass().getSimpleName();
+        }
+        return "ACOSPROBE a orient event=" + event
+                + " token=" + tokenHex()
+                + " pid=" + Process.myPid()
+                + " req=" + requested
+                + " cb=" + callbackCount
+                + " state=" + savedState
+                + " w=" + cfg.screenWidthDp
+                + " h=" + cfg.screenHeightDp
+                + " pxw=" + dm.widthPixels
+                + " pxh=" + dm.heightPixels
+                + " rot=" + (landscape ? 1 : 0)
+                + " ori=" + (landscape ? "land" : "port");
+    }
+
+    private void logOrientation(String event) {
+        String line = orientationLine(event);
+        Log.i(TAG, line);
+        if (u4Mode && status != null) {
+            status.setText(line);
+        }
+    }
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override
@@ -93,6 +146,21 @@ public class ProcAActivity extends Activity {
         Log.i(TAG, "onCreate");
         setContentView(R.layout.main);
         status = (TextView) findViewById(R.id.status);
+        if (savedInstanceState != null) {
+            savedState = savedInstanceState.getInt("state", 0);
+        }
+        String requestedMode = getIntent() == null ? null : getIntent().getStringExtra("orientation");
+        u4Mode = "portrait".equals(requestedMode);
+        if (u4Mode && savedInstanceState == null) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        }
+        ((Button) findViewById(R.id.state_inc)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                savedState++;
+                logOrientation("state");
+            }
+        });
         ((Button) findViewById(R.id.start_b)).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -127,6 +195,26 @@ public class ProcAActivity extends Activity {
                 + " pid=" + android.os.Process.myPid());
         probeIdentity();
         status.setText("A ready");
+        if (u4Mode) {
+            logOrientation("create");
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt("state", savedState);
+        Log.i(TAG, "ACOSPROBE a orient event=save token=" + tokenHex()
+                + " pid=" + Process.myPid()
+                + " state=" + savedState
+                + " cb=" + callbackCount);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        callbackCount++;
+        logOrientation("config");
     }
 
     /**
@@ -200,6 +288,9 @@ public class ProcAActivity extends Activity {
     protected void onResume() {
         super.onResume();
         Log.i(TAG, "ACOSPROBE a resumed");
+        if (u4Mode) {
+            logOrientation("resume");
+        }
     }
 
     @Override
@@ -219,6 +310,9 @@ public class ProcAActivity extends Activity {
         Intent intent = new Intent();
         intent.setComponent(new ComponentName(PKG_B, PKG_B + ".ProcBActivity"));
         intent.putExtra(EXTRA_NOTE, "hello");
+        if (u4Mode) {
+            intent.putExtra("orientation", "landscape");
+        }
         Log.i(TAG, "ACOSPROBE a start-b component=" + intent.getComponent().flattenToShortString());
         status.setText("A started B");
         startActivityForResult(intent, REQUEST_B);
@@ -231,6 +325,9 @@ public class ProcAActivity extends Activity {
         Log.i(TAG, "ACOSPROBE a result request=" + requestCode
                 + " code=" + resultCode + " data=" + (value == null ? "none" : value));
         status.setText("A result " + resultCode + " " + value);
+        if (u4Mode) {
+            logOrientation("result");
+        }
     }
 
     /** `bindService` to B's service: a binder object that lives in B. */

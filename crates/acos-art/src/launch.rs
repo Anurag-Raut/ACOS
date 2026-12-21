@@ -1647,6 +1647,67 @@ impl SecondaryPool {
         killed
     }
 
+    /// U4: stop a secondary guest that stayed alive at an old rotation while
+    /// it had no live Activity. The next launch must boot at the restored
+    /// Session rotation instead of reusing the guest's stale rotation state.
+    fn kill_stale_idle_rotation(
+        &mut self,
+        live: &acos_services::registry::LiveHandles,
+        probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+        rotation: u8,
+    ) -> Vec<serde_json::Value> {
+        let rotation = rotation % 4;
+        let stale: Vec<(u32, String, i32)> = {
+            let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+            self.guests
+                .iter()
+                .filter_map(|(tag, guest)| {
+                    let live_activity = atms.activities.iter().any(|record| {
+                        acos_services::atms::process_tag_of(record.token) == *tag
+                            && !record.finished
+                            && record.lifecycle
+                                != acos_services::atms::ActivityLifecycle::Destroyed
+                    });
+                    if live_activity {
+                        return None;
+                    }
+                    let guest_rotation = process_probe_sample(probe_state, *tag)
+                        .and_then(|sample| sample.rotation)?;
+                    (guest_rotation != rotation)
+                        .then(|| (*tag, guest.spec.package.clone(), guest.pid))
+                })
+                .collect()
+        };
+        let mut killed = Vec::new();
+        for (tag, package, pid) in stale {
+            let Some(mut guest) = self.guests.remove(&tag) else {
+                continue;
+            };
+            guest.cgroup.kill();
+            let _ = guest.child.kill();
+            let _ = guest.child.wait();
+            drop(guest.control.take());
+            self.atms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .process_died(tag);
+            let record = serde_json::json!({
+                "tag": tag,
+                "package": package,
+                "pid": pid,
+                "reason": "orientation-stale",
+                "rotation": rotation,
+            });
+            eprintln!(
+                "acos-art: launch: stale rotation kill tag={tag} ({package}, pid {pid}) at rotation {rotation}"
+            );
+            self.records.push(record.clone());
+            self.kills.push(record.clone());
+            killed.push(record);
+        }
+        killed
+    }
+
     /// Reap a process that ended by itself and record why (a secondary guest
     /// that crashed must be visible, never mistaken for a running one).
     fn reap(&mut self, probe_state: &Arc<std::sync::Mutex<ProbeState>>) -> Vec<serde_json::Value> {
@@ -2490,6 +2551,16 @@ pub(crate) fn launch_session(
     };
     let (peer_host, live, peer_registry, primary_uid, primary_internet, session_has_home) =
         live_handles;
+    {
+        let wms = Arc::clone(&live.wms);
+        let input = live.input.clone();
+        live.atms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_process_death_hook(Arc::new(move |_tag| {
+                reconcile_dead_window_input(&wms, &input);
+            }));
+    }
     live.wms
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -9453,6 +9524,7 @@ struct RotateGeometry {
     facts_width: i32,
     facts_height: i32,
     atms_display_rotation: u8,
+    atms_user_rotation: u8,
     shared_rotation: u8,
 }
 
@@ -9464,16 +9536,16 @@ fn rotate_geometry_snapshot(
         let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
         (wms.display(), wms.facts.width, wms.facts.height)
     };
-    let atms_display_rotation = live
-        .atms
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .display_rotation;
+    let (atms_display_rotation, atms_user_rotation) = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        (atms.display_rotation, atms.user_rotation)
+    };
     RotateGeometry {
         display,
         facts_width,
         facts_height,
         atms_display_rotation,
+        atms_user_rotation,
         shared_rotation: shared_rotation.load(Ordering::Relaxed),
     }
 }
@@ -9489,10 +9561,11 @@ fn restore_rotate_geometry(
         wms.facts.width = geometry.facts_width;
         wms.facts.height = geometry.facts_height;
     }
-    live.atms
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .display_rotation = geometry.atms_display_rotation;
+    {
+        let mut atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        atms.display_rotation = geometry.atms_display_rotation;
+        atms.user_rotation = geometry.atms_user_rotation;
+    }
     shared_rotation.store(geometry.shared_rotation, Ordering::Relaxed);
 }
 
@@ -9538,6 +9611,7 @@ fn apply_rotate_for_process(
     identity: RotateIdentity,
     rotation: u8,
     frame_wait: Duration,
+    host_control: bool,
 ) -> std::result::Result<RotateApplied, RotateApplyFailure> {
     let rotation = rotation % 4;
     let snapshot = rotate_geometry_snapshot(live, shared_rotation);
@@ -9600,10 +9674,13 @@ fn apply_rotate_for_process(
         let mut wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
         let display = wms.rotate(rotation);
         drop(wms);
-        live.atms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .display_rotation = rotation;
+        {
+            let mut atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+            atms.display_rotation = rotation;
+            if host_control {
+                atms.user_rotation = rotation;
+            }
+        }
         shared_rotation.store(rotation, Ordering::Relaxed);
         display
     };
@@ -9782,6 +9859,60 @@ fn orientation_queue_pending(live: &acos_services::registry::LiveHandles) -> boo
     pending
 }
 
+fn orientation_token_is_live(
+    live: &acos_services::registry::LiveHandles,
+    token: u64,
+) -> bool {
+    let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+    atms.activities.iter().any(|record| {
+        record.token == token
+            && !record.finished
+            && record.lifecycle != acos_services::atms::ActivityLifecycle::Destroyed
+    })
+}
+
+/// U4: a killed process's window session can close before the host input
+/// dispatcher observes the removal. Drop input tokens for windows that no
+/// longer exist and move focus to the surviving WMS focus before restoring an
+/// orientation on that process, or publishing focus would write to the dead
+/// window's closed channel.
+fn reconcile_dead_window_input(
+    wms: &std::sync::Arc<std::sync::Mutex<acos_services::wms::WmsState>>,
+    input: &acos_services::window_session::input_dispatch::InputHost,
+) {
+    let (windows, focus) = {
+        let wms = wms.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            wms.wm
+                .windows
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<u64>>(),
+            wms.wm.focus,
+        )
+    };
+    let live_tokens = input.live_tokens();
+    let mut dispatch = input
+        .state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dead: Vec<acos_parcel::BinderId> = live_tokens
+        .into_iter()
+        .filter_map(|text| {
+            u64::from_str_radix(text.trim_start_matches("0x"), 16)
+                .ok()
+                .map(acos_parcel::BinderId)
+        })
+        .filter(|token| !windows.contains(&token.0))
+        .collect();
+    for token in dead {
+        dispatch.remove(token);
+    }
+    if let Err(error) = dispatch.set_focus(focus.map(acos_parcel::BinderId)) {
+        eprintln!("acos-art: launch: input focus sync failed: {error}");
+    }
+}
+
 fn active_orientation_process_tags(
     live: &acos_services::registry::LiveHandles,
     secondary: &SecondaryPool,
@@ -9819,7 +9950,17 @@ fn drain_orientation_requests(
     evidence: &mut Vec<serde_json::Value>,
     frame_wait: Duration,
 ) -> bool {
+    reconcile_dead_window_input(&live.wms, &live.input);
     let now = Instant::now();
+    // U4: a released token's deferred work is stale, not a timeout failure.
+    let released: Vec<u32> = deferred
+        .iter()
+        .filter(|(_, item)| !orientation_token_is_live(live, item.target.token))
+        .map(|(tag, _)| *tag)
+        .collect();
+    for tag in released {
+        deferred.remove(&tag);
+    }
     let expired: Vec<u32> = deferred
         .iter()
         .filter(|(_, item)| now >= item.deadline)
@@ -9848,7 +9989,11 @@ fn drain_orientation_requests(
         }
     }
     let targets = take_orientation_targets(live);
-    let Some(effective) = targets.into_iter().max_by_key(|target| target.generation) else {
+    let Some(effective) = targets
+        .into_iter()
+        .filter(|target| orientation_token_is_live(live, target.token))
+        .max_by_key(|target| target.generation)
+    else {
         return false;
     };
     let target_tag = effective.process_tag;
@@ -9904,6 +10049,7 @@ fn drain_orientation_requests(
                 identity,
                 effective.rotation,
                 frame_wait,
+                false,
             )
         } else {
             let Some(guest) = secondary.guests.get_mut(&tag) else {
@@ -9919,6 +10065,7 @@ fn drain_orientation_requests(
                 identity,
                 effective.rotation,
                 frame_wait,
+                false,
             )
         };
         match result {
@@ -9976,6 +10123,7 @@ fn drain_orientation_requests(
             }
         }
     }
+    secondary.kill_stale_idle_rotation(live, probe_state, shared_rotation.load(Ordering::Relaxed));
     true
 }
 
@@ -11810,8 +11958,23 @@ fn interactive_serve(
         // MPROC5c: the idle kill runs before every wait, and the wait itself is
         // bounded by the next idle deadline, so an idle process is killed on
         // time without a polling timer.
+        let mut idle_killed = false;
         for record in secondary.idle_kill(idle_kill, &live.atms, &live.wms) {
             evidence.push(record);
+            idle_killed = true;
+        }
+        if idle_killed && orientation_queue_pending(live) {
+            drain_orientation_requests(
+                live,
+                probe_state,
+                shared_rotation.as_ref(),
+                &mut guest_stdin,
+                child,
+                secondary,
+                &mut deferred_orientations,
+                &mut evidence,
+                frame_wait,
+            );
         }
         let mut wait = deadline_left;
         if !idle_kill.is_zero() {
@@ -13314,6 +13477,7 @@ fn interactive_serve(
                         identity,
                         rotation as u8,
                         frame_wait,
+                        true,
                     )
                 } else {
                     let guest = secondary
@@ -13330,6 +13494,7 @@ fn interactive_serve(
                         identity,
                         rotation as u8,
                         frame_wait,
+                        true,
                     )
                 };
                 match result {
