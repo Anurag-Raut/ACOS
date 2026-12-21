@@ -4572,3 +4572,55 @@ All builds and tests used `source tools/dev/agent-env.sh`, `TMPDIR=/tmp`, `CARGO
 ### Metrics impact
 
 No release metric table or baseline changed. Default Sessions and non-microG profiles get no `UPDATE_APP_OPS_STATS` grant. The extra permission affects only a verified active microG pair, adds no process or startup work, and is removed on deactivate or detach. No performance claim is made. Raw evidence is under `/home/user/acos-evidence/v0100/MG1-r2/`; the disposable `.cache/target` is removed after evidence collection.
+
+## MG7
+
+Dispatch: `v0.10.0` finish slice MG7 (fused location updates), branch `v0100/finish-mg7`.
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mg7` |
+| Base | `6afed5e52fad7a3a9aa69b5c4e42e27ab1173b54` (`origin/release/0.10.0`) |
+| Head (code) | `a90749c993f5b3ca7cddd5f6bfaed7b1559b20e2` |
+| Scope | `crates/acos-services/src/parcelable.rs`, `crates/acos-services/tests/parcelable.rs`, `results/handoff/V0100/REPORT.md` |
+| Parcelable tests | `cargo test -p acos-services --lib parcelable` → `3 passed`; `--test parcelable` → `18 passed` |
+| Service test batch | `microg_identity` `13`, `microg_signature_scope` `5`, `gms_module` `52` passed; `0 failed` |
+| Positive probe | `pass`, `34/34` steps; `fidelity_label=gms:microg+spoofed-signature`; `gms` state `attached` (`microg`, spoofed signature), `network` off |
+| Wrong-count negative twin | `fail`, `ASSERTION_FAILED`, step `18` `assert_text`; actual `updates=count=3`, expected `updates=count=4 ` |
+| Scenario regressions | `release_scenarios "scenario:location-probe,scenario:gms-*,scenario:negative/gms-*"` → `total=9 passed=4 pinned_failed=5 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0` |
+| Docs and layout | `release_docs` → MCP `docs` `1`, `documentation_args` `4`, `guide` `14`, `modules_doc` `2` passed; `check-layout: ok`; `git diff --check` clean |
+| Raw evidence | `/home/user/acos-evidence/v0100/MG7/raw/`; report `.cache/verify/workability-20261221T124339Z.json` copied to `raw/` |
+| Archived probe | `/home/user/acos-evidence/v0100/MG7/probe/` (`gms-fused-app`, `gms-fused-app-orig`, `build-gms-fused.sh`, all `gms-fused-*.yaml`) |
+
+### Changes
+
+- `crates/acos-services/src/parcelable.rs`: Added exact stock AOSP `android.os.WorkSource` and `android.os.WorkSource$WorkChain` parcelable codecs with `Verification::Full` (DEX oracle: WorkSource matched 5 calls/4 fields, WorkChain 3/3, 116 specs / 72 full). Added `FieldOp::OptParcelableList(&'static str)` for `WorkSource.mChains`: pre-allocation int (`-1` for null) then `writeParcelableList` (its own count plus class name/payload per element). `WorkSource.writeToParcel` writes both ints. Both fields decode and encode the full AOSP shapes: WorkSource `[Int(mNum), IntArray(mUids), StringArray(mNames), OptParcelableList(mChains)]`; WorkChain `[Int(mSize), IntArray(mUids), StringArray(mTags)]`.
+- `crates/acos-services/tests/parcelable.rs`: Added `sample_for` entries for WorkSource and WorkChain, round-trip tests for null chains, present chains, and empty chains with WorkChain entries, plus a wire-layout test that matches AOSP `WorkSource.java:1174-1178` / `WorkSource.java:1097-1102`.
+- Probe source and scenarios live outside Git and are archived under `/home/user/acos-evidence/v0100/MG7/probe/`. The probe sets `maxUpdateAgeMillis(0)` and `maxUpdateDelayMillis(0)`, requests high accuracy at a 500 ms interval, and shows `updates=count=N mono=... history=...`. `mono=true` requires strictly increasing fix `t` and callback `elapsedMs`.
+- The positive scenario resets the ACOS framework location provider after the point-A check and before `btn_start`, so registration cannot replay cached A as a fresh fix. The scenario proves the callback history contains only fresh B/C/D.
+
+### Before and after evidence
+
+- Before (MG1): `IActivityManager.startService` Intent decoding failed with `bad request for android.app.IActivityManager::startService: ... no parcelable codec for android.os.WorkSource`. Registration and removal could not proceed.
+- Point A after: `avail=0 success=0 msg=SUCCESS`; `status=client-created elapsedMs=284`; microG `onBind` and `bound by` logs at `1797856835731` and `1797856836334`; `last=12.971600,77.594600 provider=fused acc=4.0 hasAcc=true t=1797856835275 ert=8039432259525 elapsedMs=827 at=798`.
+- Registration: `Request[@500ms HIGH_ACCURACY, maxUpdateAge=0ms, waitForAccurateLocation]`; `status=registered` at `1797856836361`.
+- Fresh tracking B/C/D: `history=1:12.971700,77.594700:fused:acc=4.0:t=1797856838548:elapsedMs=3536|2:12.971800,77.594800:fused:acc=4.0:t=1797856840048:elapsedMs=5036|3:12.971900,77.594900:fused:acc=4.0:t=1797856841548:elapsedMs=6536`, `mono=true`. Fix timestamps and callback elapsed times increase strictly in order B, C, D.
+- Last fix D: `last=12.971900,77.594900 provider=fused acc=4.0 hasAcc=true t=1797856841548 ert=8045705669383 elapsedMs=7214 at=7198`.
+- Removal: `status=removing`; `unregisterLocationUpdates`; `Remove updates for gps`; app ops attribution `none`; `status=removed count=3`.
+- E silence after removal: step 29 injects E; `wait {ms: 3500}` passes with count still `3` and byte-identical history. The location report shows `3 fix(es) delivered ... last gps lat 12.9719 lng 77.5949`.
+- Wrong-count negative twin: steps 0–17 pass. Step 18 `assert_text` fails with `ASSERTION_FAILED`. Actual `updates=count=3 mono=true history=...B...|...C...|...D...` (B `t=1797856864918 elapsedMs=3540`, C `t=1797856866418 elapsedMs=5039`, D `t=1797856867919 elapsedMs=6540`); expected `contains: updates=count=4 `.
+- Early diagnostic run `.cache/MG7.BMQrez/positive` (archived as `raw/positive-early-no-reset/`) did not reset the framework provider. Its initial callback came from the ACOS `location` module listener-registration cached-fix replay, not from microG historical delivery. The `reset` in the positive scenario removes that replay and isolates fresh B/C/D delivery.
+- Regressions: framework `location-probe` and `gms-absent`, `gms-fcm-push`, `gms-fcm-token` PASS. All 5 `negative/gms-*` scenarios `FAIL(pinned)` as expected, with `false_pass=0` and `expectation_mismatch=0`.
+- Verdict modules: `network` state off; `gms` state attached with `fidelity_label=gms:microg+spoofed-signature`. Logcat shows only microG `parseOnlineSources` static URL logging and no network traffic.
+
+### Unresolved failures and limitations
+
+- No named MG7 test, probe, doc check, layout check, or diff check failed.
+- Track delivery and listener removal hit no further Rust runtime or service blocker beyond the WorkSource parcelable codec.
+- The early no-reset diagnostic run is kept only as labeled evidence. The positive run uses the framework provider reset before registration.
+- The concurrent K2B keystore files (`modules/keystore.rs`, `tests/keystore_owner.rs`, `SoftwareKeyStore.java`, `keystore-probe`) were not edited.
+- No proprietary Play Services/microG binaries, `.cache/`, or private oracle inputs were committed.
+
+### Metrics impact
+
+No release metric table or baseline changed. The WorkSource codec adds fixed parcelable specs and no process, host daemon, or startup work. No performance claim is made. Raw evidence is under `/home/user/acos-evidence/v0100/MG7/raw/`; archived probe files are under `/home/user/acos-evidence/v0100/MG7/probe/`; the disposable `.cache/target` is removed after evidence collection. Local report path: `results/handoff/V0100/REPORT.md`.
