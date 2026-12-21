@@ -9,6 +9,7 @@ Scripts live in a topic folder, never loose in `tools/` (only this README does;
 |---|---|
 | `build/` | fixture, app, Flutter, RN, arm64 and WebView-provider builds; generators (`gen-*.py`); `apk_append.py` |
 | `fetch/` | one-time downloads/extracts: AOSP reference, bionic sysroot, qemu, boot classpath |
+| `gms/` | opt-in microG APK fetcher (`fetch-microg.sh`) |
 | `guard/` | `guarded.sh` (mandatory host memory/wall-clock wrapper) and `ramguard.sh` |
 | `dev/` | developer environment: `agent-env.sh`, `q` (quiet cargo wrapper), `gen-code-map.py` (crate/symbol index), `link-worktree-prereqs.sh`, `check-tree-clean.sh` |
 | `verify/` | gates and suites: `workability.sh`, `verify-all.sh`, `run-suite.sh`, `run-matrix.sh`, `accept-bundle.sh`, `check-layout.sh`, … |
@@ -17,6 +18,15 @@ Scripts live in a topic folder, never loose in `tools/` (only this README does;
 | `phone/`, `parity/`, `oracle/`, `compat/`, `art-runtime/`, `release/`, `view/`, `metro/`, `sccache/`, `wvkill/`, `tests/`, `keystore-k5b/` | as named |
 
 New script? Pick the folder above; if none fits, add a folder and a row here.
+
+## microG opt-in APKs
+
+`tools/gms/fetch-microg.sh` downloads the pinned official microG Services and
+Companion release pair into the private cache (`$ACOS_CACHE/.cache/microg` or
+`.cache/microg`). It verifies the release tag, both package names, versions,
+release signer, SHA-256 digests and LICENSE before publishing the pair with
+LICENSE and NOTICE. Set `ANDROID_HOME` or `ANDROID_SDK_ROOT` and have
+`apksigner` on `PATH` (or in the SDK build-tools). Cached APKs stay outside Git.
 
 ## Agent ergonomics
 

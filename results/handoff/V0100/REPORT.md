@@ -2983,3 +2983,84 @@ The first three attempts failed in test setup, not in WebView behavior. Their lo
 - No production source or runtime change. The changes are fixture arms, a provider timing log line, the new heavy test and this report.
 - Final pair test wall was `9.35 s` under the `12G` / `1800s` guard; broker idle exit wait was `4955 ms`; role A and role B teardown took `31 ms` and `26 ms`.
 - Scenario pair walls were `1247 ms` (positive pass) and `6381 ms` (negative `ASSERTION_FAILED`).
+
+## MG0 · Recover stock pair and pin opt-in fetch
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mg0` |
+| Base | `fca1cbbcf0d6a174db3154fbc22df2f73e1367f4` |
+| Scope | Recover the archived trial patch in a private copy; publish only the pinned microG APK fetcher and its README entry |
+| Changed files | `tools/gms/fetch-microg.sh`, `tools/README.md`, `results/handoff/V0100/REPORT.md` |
+| Release | `v0.3.18.252432` |
+| MicroG Services | `com.google.android.gms-252432036.apk`, package `com.google.android.gms`, versionCode `252432036`, versionName `0.3.18.252432`, size `108520063`, SHA-256 `1094fa60ace2367ac52bd08d1bd4f33fa8144ba930e355121b28234b8ebbf382` |
+| MicroG Companion | `com.android.vending-84022636.apk`, package `com.android.vending`, versionCode `84022636`, versionName `0.3.18.40226`, size `4212484`, SHA-256 `3f1bde2f72bca746fbb53b61a32c2a85fcb026f886ee96d6fe9a05de9a6c6d5b` |
+| Verified release signer | Both APKs: SHA-256 `9bd06727e62796c0130eb6dab39b73157451582cbd138e86c468acc395d14165` (`O=NOGAPPS Project, C=DE`) |
+| LICENSE | SHA-256 `0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594` |
+| NOTICE | SHA-256 `82bfa6f626c6fe5b0a0f248da575fd5c29bab8de92a0d07132a57f21be39ca42` |
+| Acceptance | Named fetch checks (`8` cases), live pinned fetch, `bash -n`, layout check and `git diff --check` passed |
+| Rust tests | `acos-services --lib`: `485 passed`; `gms_module`: `45 passed`; docs/guide/documentation_args/modules_doc: `1 + 4 + 14 + 2 passed` |
+| Raw evidence | `~/acos-evidence/v0100/MG0/` (logs outside Git); private recovery copy under ignored `.cache/MG0-recovery/` |
+| Local report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Implementation
+
+- Recovered the archived trial patch at its recorded base `8b0ad34ea80566121653dd3683623ae6f2cc3822` in a private disposable copy. `git apply --check` accepted `uncommitted.diff` (exit `0`). The raw patch, archive, status, probe and output were preserved outside Git under ignored `.cache/MG0-recovery/raw/`; the archived evidence source was not modified.
+- Ported only `tools/gms/fetch-microg.sh` from `new-files.tar` and added its README entry. All other reviewed hunks remain out of this branch: MG0B owns profile parsing, staging, schema/CLI/MCP, network rejection, LaunchMain metadata handling and gms tests; MG5 owns installed-pair identity and permission validation; MG6 owns scoped signature replies and status labels.
+- Copied the archived probe contents into ignored `.cache/` for MG1. Replaced the private SDK, `GMS_ROOT` and `PSL_JAR` fallbacks in the disposable `.cache/build-gms-fused.sh` with required `ANDROID_HOME`, `GMS_ROOT` and `PSL_JAR` values. No oracle or probe file is committed.
+- The fetcher pins the release tag, both asset names, package names, versionCode and versionName values, both APK SHA-256 digests, the release signer fingerprint and the LICENSE digest. It stages downloads in a sibling temporary directory and verifies signer, manifest package/version and SHA-256 for both APKs plus LICENSE before publishing files by atomic rename. On any check failure the existing cache is untouched.
+- SDK lookup uses `ANDROID_HOME` or `ANDROID_SDK_ROOT` only; there is no hard-coded developer SDK fallback. `apksigner` and `aapt2` resolve from `PATH` first, then from the SDK build-tools directory. The cache stays under `$ACOS_CACHE/.cache/microg` or the private worktree `.cache/microg`; cached APKs, LICENSE and NOTICE remain outside Git.
+- The fetcher only writes APK cache inputs. It does not change Rust modules, stage a microG profile, write a scenario or perform network-profile rejection (MG0B scope).
+
+### Behavior checks
+
+All checks ran locally with `ANDROID_HOME` set and a private `ACOS_CACHE`; the live check ran the named guarded command. Exit codes and first error lines were captured in the raw logs.
+
+| Check | Command under test | Exit | Observed result |
+|---|---|---|---|
+| Missing SDK | `env -u ANDROID_HOME -u ANDROID_SDK_ROOT PATH=/usr/bin:/bin bash tools/gms/fetch-microg.sh` | `1` | `fetch-microg: error: ANDROID_HOME or ANDROID_SDK_ROOT is required` |
+| Failed download | Local mirror URL missing; `MICROG_RELEASE_BASE_URL=file://...` | `1` | `curl: (37)` then `download failed: ... the release pair is incomplete`; no files published |
+| Wrong signer | Mirror with a valid APK signed by a different key | `1` | `signer SHA-256 is '22b8c2c1d437c6210774d82ddeded61985e693e12db134f1b8be4cc2712aba38', expected microG release fingerprint ...`; no files published |
+| Missing pair | Mirror containing Services only | `1` | Services verified, then `download failed: com.android.vending-84022636.apk ... the release pair is incomplete`; no files published |
+| Wrong package | Temporary `aapt2` shim reporting a different package | `1` | `manifest mismatch: package name is 'com.wrong.package', expected 'com.google.android.gms'`; no files published |
+| Wrong version | Temporary `aapt2` shim reporting a different version | `1` | `manifest mismatch: versionCode is '999', expected '252432036'`; no files published |
+| Failed update | Wrong-signer mirror targeting an existing valid cache | `1` | Signer error; cache APK and LICENSE checksum aggregate unchanged; no staging directory left |
+| Successful repeat | Local complete mirror run twice | `0`, `0` | Both runs printed the pinned release and versions; cache held the two APKs, LICENSE and NOTICE with the expected digests |
+| Live pinned fetch | `release_guard bash tools/gms/fetch-microg.sh` | `0` | Downloaded `v0.3.18.252432` pair from the pinned GitHub URL; cache digests matched the pinned values |
+
+### Rust and doc checks
+
+First attempts failed only on ignored fixture prerequisites; the failures were preserved and the missing ignored fixtures were built before rerunning. No product or test source was changed.
+
+| Command | Before | After |
+|---|---|---|
+| `release_guard cargo test -p acos-services --lib` | `482 passed; 3 failed` (missing `counter.apk`, `service-provider.apk`, `launcher.apk`) | `485 passed; 0 failed` after building `counter`, `launcher`, `service-provider`, `hello-views` |
+| `release_guard cargo test -p acos-services --test gms_module` | `44 passed; 1 failed` (missing `gms-probe.apk`) | `45 passed; 0 failed` after building `gms-probe` |
+| `release_docs` (`acos-mcp --test docs --test guide --test documentation_args`, `acos-services --test modules_doc`, `check-layout.sh`) | `documentation_args`: `6 passed; 8 failed` because release `acos` binary was missing | `docs 1`, `documentation_args 4`, `guide 14`, `modules_doc 2` passed; `check-layout: ok` after `release_build` |
+| `bash -n tools/gms/fetch-microg.sh` | n/a | Exit `0` |
+| `tools/verify/check-layout.sh` | n/a | `check-layout: ok` |
+| `git diff --check` | n/a | Exit `0` |
+
+The guarded `release_build` command `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` exited `0` in `1m 19s` under the `12G` / `1800s` guard. Fixture builds were ignored prerequisites for the existing tests: `counter` and `launcher`, `service-provider`, `hello-views`, and `gms-probe`.
+
+### LaunchMain provider metadata audit
+
+The archived `LaunchMain.java` hunk replaces each bind-list `ProviderInfo.applicationInfo` reference with one `ApplicationInfo` copy whose `metaData` is null, while retaining the provider's own `pi.metaData`. No regression was found for unrelated packages:
+
+- AOSP `ContentProviderHelper.generateApplicationProvidersLocked` queries providers with `STOCK_PM_FLAGS | GET_URI_PERMISSION_PATTERNS | MATCH_DIRECT_BOOT_AUTO` and no `GET_META_DATA`, so nested `applicationInfo.metaData` is not requested on stock Android.
+- `ApplicationInfo(ApplicationInfo)` copies the identity, directory, permission, UID and component fields; clearing only `metaData` keeps those fields and only removes the duplicated application metadata from the binder provider list.
+- The app's bind `ApplicationInfo` still carries the full metadata, and each provider's own `pi.metaData` remains populated from the manifest. The change is limited to the provider list payload and does not alter other packages' installed records or signature state.
+- This hunk is not in MG0; MG0B must preserve ordinary-package provider metadata and recheck it when porting LaunchMain.java.
+
+### Limitations
+
+- MG0 does not add the opt-in profile, staging, network rejection or signature-emulation behavior; those remain in MG0B, MG5 and MG6.
+- The fetcher behavior tests used local mirrors to exercise failure causes deterministically; one live guarded fetch confirmed the pinned GitHub URLs and release artifacts.
+- The archived probe was copied and its build-script personal-path fallbacks were removed in the private `.cache/`, but the probe was not built or run in MG0; MG1 owns ordering and the positive scenario.
+- `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh` reported exit `1` because the ignored per-worktree arm64 guard was not built under that flag; prerequisite links were created and this slice required no ART run.
+- Raw trial inputs, cached APKs, logs and the private recovery copy remain outside Git. Only this worktree's disposable `.cache/target` was removed after evidence collection.
+
+### Metric impact
+
+- Default Sessions are unchanged: the slice adds only a shell fetcher and README text. No Rust/Java runtime path is touched, and the fetcher runs only when explicitly invoked.
+- Live fetch wrote the pinned pair plus LICENSE and NOTICE into the private worktree cache; no shared cache or other builder cache was modified.
