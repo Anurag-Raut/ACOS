@@ -3485,6 +3485,8 @@ No release metric table update and no production performance claim. AppOps behav
 
 ## K1 · Complete K5b software API fidelity
 
+## MEDIA · First-use auto-attach for `media.session` (`v0100/finish-media`)
+
 ### Summary
 
 | Item | Result |
@@ -3730,3 +3732,67 @@ No release metric table update and no production performance claim. `appops_prox
 ### Metric impact
 
 - No release metric table or performance baseline changed. Recorded wall times are the guarded incremental release build (`18.46s`) and the two named scenarios (`177 ms` positive, `10207 ms` pinned negative); the fidelity run completed with `100` named checks. Only this worktree's disposable `.cache/target` is removed after evidence collection.
+
+| Branch | `v0100/finish-media` from `2f21d90e780bde35b7d108ddc3067be284780199` (same base as the `release/0.10.0` finish line) |
+| Behavior | First valid `ISessionManager.createSession` on a default detached handle attaches `media.session` as `scripted` once per Session; explicit `off`, `stub`, `scripted`, manual attach and explicit detach stay honored |
+| Auto label | `auto = "first media.session transaction"` in status and verdict rows |
+| New tests | `crates/acos-services/tests/media_session_first_use.rs`: `11 passed; 0 failed; 0 ignored` |
+| Media module tests | `crates/acos-services/tests/media_session_module.rs`: `11 passed; 0 failed; 0 ignored` (added `attached_bookkeeping_reports_profile_session_count_and_status_rows`) |
+| Docs check | `release_docs`: `docs` `1`, `documentation_args` `4`, `guide` `14`, `modules_doc` `2`; all `0 failed` |
+| Layout check | `tools/verify/check-layout.sh` → `check-layout: ok`; `git diff --check` clean |
+| Negative scenario | `scenario:negative/media-session-off-wrong`: `total=1 passed=0 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0` |
+| Fossify Music Player 1.8.6 | Before: `createSession` failed because `media.session` was not attached. After: `createSession` succeeds; crash moves downstream to `ISessionController` code 35 (`getQueueTitle`) |
+| Vinyl Music Player 1.11.0 | Before: `createSession` failed because `media.session` was not attached. After: `createSession` succeeds; crash moves downstream to an `AppWidgetManager` null NPE in `MusicService.onCreate` |
+| Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` succeeded (`23.56s` incremental) |
+| Raw evidence | `/home/user/acos-evidence/v0100/MEDIA/` (untracked outside Git) |
+
+### Changes
+
+- `crates/acos-services/src/host.rs`: Added `ServiceHost::first_use_hooks` keyed by binder id. `transact` removes the hook before invoking it with a read-only `&Parcel`, reinstalls it on `Keep`, forwards the original `&mut data` exactly once on `Handled`, and returns the structured error on `Failed`. Added in-place dynamic descriptor replacement with scope restore and hook cleanup on removal paths.
+- `crates/acos-services/src/module.rs`: Wrapped `ModuleRegistry` state in `Arc<Mutex<RegistryState>>` with internal state methods to avoid recursive locking. Added per-registry `explicit` and `first_use_attempted` tracking plus one-shot hook sync for default detached `media.session`. `attach_inner` preserves the cached `media.session`/`media_router` tombstone binders across attach, detach and rollback. First-use failure keeps the exact auto label with profile/state `off` and rolls back partial state; explicit attach/detach and manual profiles clear the hook and keep their state. Fixed generated-doc missing backticks in module help strings.
+- `crates/acos-services/src/modules/auto_attach.rs`: Added `MEDIA_FIRST_USE_AUTO = "first media.session transaction"`.
+- `crates/acos-services/src/modules/media_session.rs`: Added `is_valid_create_session` (code `1`, exact `android.media.session.ISessionManager` token and header, package string16, non-null callback binder, tag string16, Bundle marker `0`/`1` with valid `read_bundle`, int32 userId, exact end-of-data). Fixed callback reference bookkeeping: `SessionNode` retains/releases callbacks and `destroySession` releases the session callback plus all controller callbacks.
+- `crates/acos-services/tests/media_session_first_use.rs`: New test target. Tests: `first_valid_create_session_attaches_scripted_and_forwards_once`, `back_to_back_first_calls_attach_once_and_return_distinct_sessions`, `session_handles_keep_their_own_identity_and_callbacks`, `destroy_and_detach_release_their_held_callback_references`, `failed_first_use_rolls_back_partial_state_and_keeps_structured_error`, `explicit_off_twin_stays_unsupported_with_no_hook_or_attach`, `unrelated_and_malformed_transactions_keep_the_hook_off`, `unused_session_has_no_media_session_state_or_work`, `manual_profiles_are_preserved_and_suppress_first_use_auto`, `explicit_detach_is_respected_before_and_after_first_use`, `concurrent_first_use_across_sessions_is_isolated`.
+- `crates/acos-services/tests/media_session_module.rs`: Added `attached_bookkeeping_reports_profile_session_count_and_status_rows`.
+- `scenarios/negative/media-session-off-wrong.yaml`: Added explicit `services: [{id: media.session, profile: off}]` so the negative fixture keeps testing intentional absence instead of default first-use attachment.
+- `docs/MODULES.md`: Regenerated with `cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md`.
+
+### Verification
+
+- `release_guard cargo test -p acos-services --test media_session_first_use` → `11 passed; 0 failed; 0 ignored`.
+- `release_guard cargo test -p acos-services --test media_session_module` → `11 passed; 0 failed; 0 ignored`.
+- `release_guard cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` → success.
+- `release_docs` → MCP docs `1`, `documentation_args` `4`, `guide` `14`, `modules_doc` `2`; all `0 failed`.
+- `tools/verify/check-layout.sh` → `check-layout: ok`.
+- `git diff --check` → clean.
+- `tools/verify/workability.sh --tier 2 --profile release --no-build --only 'scenario:negative/media-session-off-wrong'` → `total=1 passed=0 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0`; `FAIL(pinned)` `ASSERTION_FAILED` with the exact unsupported `media_session` tombstone message. Evidence copied to `/home/user/acos-evidence/v0100/MEDIA/workability-media-session-off-wrong.json`.
+- Replay runs used `TMPDIR=/tmp`, `ACOS_ART_SLOTS=2`, private sockets and `tools/art-runtime/run-exclusive.sh` with `tools/guard/guarded.sh --mem 12G --time 1800`. Host RAM and disk stayed below 85%.
+
+### Before and after replay evidence
+
+Fossify Music Player 1.8.6 (`bdc2adc4e75399838eebda71b53906902ab7db2df8674d9f8700bb85b17c7b92`):
+
+- Before at `compat-run/132572` (`s_cli-ca35824bcdf825a9`): `ISessionManager$Stub$Proxy.createSession` failed because `media_session` was not attached.
+- After (`fossify-run/sweep.json`): `result=crash`, `code=APP_CRASHED`, `launch_wall_ms=4110`, `peak_rss_mib=58`, `guest_exit=1`. No `media_session not attached` or `ISessionManager:1` hits remain. The crash moved to `ISessionController$Stub$Proxy.getQueueTitle` (`android.media.session.ISessionController code 35`) from `MediaController.getQueueTitle` at `PlaybackService.onCreate:406`. This proves `createSession` succeeded.
+- Raw after evidence: `/home/user/acos-evidence/v0100/MEDIA/fossify-run/` and `/home/user/acos-evidence/v0100/MEDIA/fossify-compat-run-522326/`. Runner exit file: `runner_rc=0`.
+
+Vinyl Music Player 1.11.0 (`e387f130f269d64334882bc71a4c8610124cf53f8312b91568b0a92cc073cae3`) rechecked separately after slice A:
+
+- Before at `compat-run/249420` (`s_cli-176a73006a4d8cf2`): `ISessionManager$Stub$Proxy.createSession` failed because `media.session` was not attached.
+- After (`vinyl-run/sweep.json`): `result=crash`, `code=APP_CRASHED`, `launch_wall_ms=4216`, `peak_rss_mib=69`, `guest_exit=1`. No `media_session not attached` or `ISessionManager:1` hits remain. The crash moved to an `AppWidgetManager.getAppWidgetIds` null `NullPointerException` at `BaseAppWidget.hasInstances` / `MusicService.restoreState` / `MusicService.onCreate:232`. This proves `createSession` succeeded.
+- Raw after evidence: `/home/user/acos-evidence/v0100/MEDIA/vinyl-run/` and `/home/user/acos-evidence/v0100/MEDIA/vinyl-compat-run-524184/`. Runner exit file: `runner_rc=0`.
+
+Manual CLI probe evidence is in `/home/user/acos-evidence/v0100/MEDIA/fossify-launch.json`, `fossify-launch.err` and `fossify-serve.json`. The launch failure envelope did not include a `modules` row. The auto label and attach behavior are proven by the new tests and by the replay advancement past `createSession`.
+
+### Unresolved failures and limitations
+
+- Fossify Music Player still crashes downstream at unsupported `ISessionController` transaction code `35` (`getQueueTitle`) from `MediaController.getQueueTitle` in `PlaybackService.onCreate:406`. It also reports unsupported `IAudioFlingerService` codes `23` and `35`.
+- Vinyl Music Player still crashes downstream at `AppWidgetManager.getAppWidgetIds` returning null in `MusicService.onCreate:232`. It also reports unsupported `IAudioFlingerService` codes `23`, `35` and `36`.
+- A new downstream failure is not a working app. Neither replay reaches a live frame. Both replays remain `APP_CRASHED`. No downstream fix and no app upgrade were attempted in this MEDIA slice.
+- `media.session` is a `scripted` no-playback module. It does not claim playback. It does not model real media playback, audio focus or system media keys.
+- Unused Sessions do no media-module work before first use, run no launch scan, and hold no `media.session` module state. Attach cost stays the manifest-estimated budget (1 MiB / 5 ms). No measured performance claim is made. The `Arc<Mutex<RegistryState>>` wrapper and one-shot hook entry are fixed per-Session overhead and are unmeasured.
+- `fixtures/build` was linked read-only from `/home/user/acos/fixtures/build` (gitignored) to run the negative scenario. No fixture source changed.
+
+### Metrics impact
+
+No release metric table update and no production performance claim. Raw replay output, logs and workability JSON stay untracked under `/home/user/acos-evidence/v0100/MEDIA/`. The worktree's disposable `.cache/target` was removed after evidence collection; shared caches, sysroots, fixtures and other worktrees were untouched.
