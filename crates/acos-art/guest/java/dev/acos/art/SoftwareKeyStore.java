@@ -3755,6 +3755,11 @@ public final class SoftwareKeyStore extends Provider {
                 if (supplied != null) iv = supplied;
             } else if (spec instanceof OAEPParameterSpec) {
                 OAEPParameterSpec oaep = (OAEPParameterSpec) spec;
+                if (!"MGF1".equalsIgnoreCase(oaep.getMGFAlgorithm())) {
+                    throw new InvalidAlgorithmParameterException(
+                            "unsupported OAEP MGF algorithm "
+                                    + oaep.getMGFAlgorithm());
+                }
                 oaepDigest = normalizeOaepDigestForWire(oaep.getDigestAlgorithm());
                 AlgorithmParameterSpec mgf = oaep.getMGFParameters();
                 if (!(mgf instanceof java.security.spec.MGF1ParameterSpec)) {

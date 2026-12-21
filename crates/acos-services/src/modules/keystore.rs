@@ -409,6 +409,7 @@ std::thread_local! {
     static TEST_FAIL_SYNC_DIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_FAIL_WRITE_BEFORE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_FAIL_SYNC_AFTER_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_FAIL_SCAN_DIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(debug_assertions)]
@@ -427,6 +428,20 @@ pub fn test_inject_write_before_rename_failure() {
 #[doc(hidden)]
 pub fn test_inject_sync_after_unlink_failure() {
     TEST_FAIL_SYNC_AFTER_UNLINK.with(|flag| flag.set(true));
+}
+
+/// Test seam: make vault scans fail while the cache is invalidated, so
+/// recovery and later lookups must refuse until the fault is cleared.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn test_inject_scan_dir_failure() {
+    TEST_FAIL_SCAN_DIR.with(|flag| flag.set(true));
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn test_clear_scan_dir_failure() {
+    TEST_FAIL_SCAN_DIR.with(|flag| flag.set(false));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -896,7 +911,7 @@ impl KeystoreOwnerService {
             ..current
         };
         if write_handle_file(&dir, &updated).is_err() {
-            let _ = self.reload_from_dir(&dir);
+            self.recover_after_storage_failure(&dir)?;
             return Err(storage_unavailable_error());
         }
         self.state.handles.insert(handle_id, updated);
@@ -926,10 +941,14 @@ impl KeystoreOwnerService {
             .authorize(handle_id, generation, owner_uid, &owner_pkg)?
             .clone();
         let dir = dir.ok_or_else(storage_unavailable_error)?;
-        unlink_handle_file(&dir, handle_id).map_err(|_| storage_unavailable_error())?;
+        if unlink_handle_file(&dir, handle_id).is_err() {
+            self.recover_after_storage_failure(&dir)?;
+            return Err(storage_unavailable_error());
+        }
         if dir_sync_after_unlink_fails(&dir) {
-            let _ = self.reload_from_dir(&dir);
+            self.invalidate_loaded_state();
             self.retire(handle_id, record.owner_uid, record.owner_pkg);
+            self.reload_from_dir(&dir)?;
             return Err(storage_unavailable_error());
         }
         self.state.handles.remove(&handle_id);
@@ -1114,7 +1133,7 @@ impl KeystoreOwnerService {
             record.generation = 1;
         }
         if write_handle_file(dir, &record).is_err() {
-            let _ = self.reload_from_dir(dir);
+            self.recover_after_storage_failure(dir)?;
             return Err(storage_unavailable_error());
         }
         self.state.handles.insert(record.handle_id, record.clone());
@@ -1137,9 +1156,40 @@ impl KeystoreOwnerService {
         Ok(dir)
     }
 
+    /// Drop every cached handle and active operation and require the next
+    /// access to reload the vault. Used before recovery so a failed reload can
+    /// never leave stale records visible.
+    fn invalidate_loaded_state(&mut self) {
+        self.state.loaded = false;
+        self.state.handles.clear();
+        self.state.operations.clear();
+    }
+
+    /// Invalidate cached state, then attempt a recovery reload. The reload
+    /// error is returned; if it fails, `loaded` stays false so later accesses
+    /// retry and refuse until a complete scan succeeds.
+    fn recover_after_storage_failure(&mut self, dir: &OwnedFd) -> Result<()> {
+        self.invalidate_loaded_state();
+        self.reload_from_dir(dir)
+    }
+
+    fn reload_from_dir(&mut self, dir: &OwnedFd) -> Result<()> {
+        match self.reload_from_dir_inner(dir) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.invalidate_loaded_state();
+                Err(error)
+            }
+        }
+    }
+
     /// Scan `dir` into the in-memory handle table, removing orphaned atomic
     /// write and operation-key temporary files left by a crashed writer.
-    fn reload_from_dir(&mut self, dir: &OwnedFd) -> Result<()> {
+    fn reload_from_dir_inner(&mut self, dir: &OwnedFd) -> Result<()> {
+        #[cfg(debug_assertions)]
+        if TEST_FAIL_SCAN_DIR.with(|flag| flag.get()) && !self.state.loaded {
+            return Err(storage_unavailable_error());
+        }
         let mut names = Vec::new();
         let mut orphans = Vec::new();
         {
@@ -1421,7 +1471,13 @@ impl KeystoreOwnerService {
         }
         validate_meta(&meta)?;
         if entry_type == ENTRY_PRIVATE
-            && !validate_private_import_material(&secret, &public, &chain[0])
+            && !validate_private_import_material(
+                &secret,
+                &public,
+                &chain[0],
+                &meta.alg,
+                meta.key_size,
+            )
         {
             return Err(invalid_request_error());
         }
@@ -1486,10 +1542,14 @@ impl KeystoreOwnerService {
         else {
             return Ok(OwnerReply::DeletedAlias(false));
         };
-        unlink_handle_file(&dir, record.handle_id).map_err(|_| storage_unavailable_error())?;
+        if unlink_handle_file(&dir, record.handle_id).is_err() {
+            self.recover_after_storage_failure(&dir)?;
+            return Err(storage_unavailable_error());
+        }
         if dir_sync_after_unlink_fails(&dir) {
-            let _ = self.reload_from_dir(&dir);
+            self.invalidate_loaded_state();
             self.retire(record.handle_id, record.owner_uid, record.owner_pkg);
+            self.reload_from_dir(&dir)?;
             return Err(storage_unavailable_error());
         }
         self.state.handles.remove(&record.handle_id);
@@ -2056,6 +2116,22 @@ fn validate_operation_begin(
     oaep: &OaepParameterSet,
 ) -> KsResult<(Vec<u8>, usize, (Option<String>, Option<String>))> {
     let meta = &record.meta;
+    let has_oaep_parameters =
+        oaep.digest.is_some() || oaep.mgf_digest.is_some() || !oaep.label.is_empty();
+    let is_rsa_oaep = matches!(kind, OpKind::CipherEncrypt | OpKind::CipherDecrypt)
+        && meta.alg == "RSA"
+        && parse_cipher_transform(transform)
+            .map(|(alg, _, padding)| {
+                alg.eq_ignore_ascii_case("RSA")
+                    && canonical_cipher_padding(padding) == Some("OAEPPadding")
+            })
+            .unwrap_or(false);
+    if has_oaep_parameters && !is_rsa_oaep {
+        return Err(KsRefusal::new(
+            op_status::INCOMPATIBLE_PADDING,
+            "OAEP parameters require RSA OAEP",
+        ));
+    }
     match kind {
         OpKind::Mac => {
             if record.kind != ENTRY_SECRET || !meta.alg.starts_with("Hmac") {
@@ -2398,14 +2474,6 @@ fn validate_operation_begin(
                         effective_oaep_digest = Some(digest.to_string());
                         effective_oaep_mgf = Some(mgf_digest.to_string());
                     }
-                } else if oaep.digest.is_some()
-                    || oaep.mgf_digest.is_some()
-                    || !oaep.label.is_empty()
-                {
-                    return Err(KsRefusal::new(
-                        op_status::INCOMPATIBLE_PADDING,
-                        "OAEP parameters require OAEP padding",
-                    ));
                 }
                 if encrypting
                     && meta.randomized_encryption_required
@@ -2428,15 +2496,6 @@ fn validate_operation_begin(
                     (effective_oaep_digest, effective_oaep_mgf),
                 ))
             } else {
-                if oaep.digest.is_some()
-                    || oaep.mgf_digest.is_some()
-                    || !oaep.label.is_empty()
-                {
-                    return Err(KsRefusal::new(
-                        op_status::INCOMPATIBLE_PADDING,
-                        "OAEP parameters require RSA OAEP",
-                    ));
-                }
                 Err(KsRefusal::new(
                     op_status::UNSUPPORTED,
                     "unsupported cipher algorithm",
@@ -3154,12 +3213,11 @@ fn execute_operation(
 }
 
 fn temp_is_orphan(pid: u32, start_ticks: Option<u64>) -> bool {
-    if pid == std::process::id() {
-        return false;
-    }
     match start_ticks {
         Some(start_ticks) => process_start_ticks(pid) != Some(start_ticks),
-        None => !Path::new(&format!("/proc/{pid}")).exists(),
+        None => {
+            pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists()
+        }
     }
 }
 
@@ -4042,11 +4100,123 @@ fn parse_handle(bytes: &[u8]) -> Option<HandleRecord> {
     })
 }
 
-/// Confirm that an imported PKCS#8 private key parses, matches the supplied
-/// SubjectPublicKeyInfo bytes, and matches the leaf certificate's public key.
-fn validate_private_import_material(secret: &[u8], public: &[u8], cert: &[u8]) -> bool {
+/// Parse a SubjectPublicKeyInfo DER and return `(algorithm, key_bits)` for an
+/// RSA key or a supported named-curve EC key. Reject malformed or unknown keys.
+fn parse_spki_algorithm_and_bits(public: &[u8]) -> Option<(&'static str, i32)> {
+    fn read_tlv<'a>(data: &'a [u8], offset: &mut usize) -> Option<(u8, &'a [u8])> {
+        let tag = *data.get(*offset)?;
+        let mut pos = offset.checked_add(1)?;
+        let first = *data.get(pos)?;
+        pos += 1;
+        let len = if first & 0x80 == 0 {
+            usize::from(first)
+        } else {
+            let count = usize::from(first & 0x7f);
+            if count == 0 || count > 4 {
+                return None;
+            }
+            let mut len = 0usize;
+            for _ in 0..count {
+                len = (len << 8) | usize::from(*data.get(pos)?);
+                pos += 1;
+            }
+            len
+        };
+        let end = pos.checked_add(len)?;
+        let value = data.get(pos..end)?;
+        *offset = end;
+        Some((tag, value))
+    }
+    const RSA_OID: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    const EC_OID: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    const P224_OID: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x21];
+    const P256_OID: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    const P384_OID: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+    const P521_OID: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
+    let mut outer = 0;
+    let (tag, spki) = read_tlv(public, &mut outer)?;
+    if tag != 0x30 || outer != public.len() {
+        return None;
+    }
+    let mut inner = 0;
+    let (alg_tag, alg) = read_tlv(spki, &mut inner)?;
+    let (bits_tag, bits) = read_tlv(spki, &mut inner)?;
+    if alg_tag != 0x30 || bits_tag != 0x03 || inner != spki.len() || *bits.first()? != 0 {
+        return None;
+    }
+    let key = &bits[1..];
+    let mut alg_pos = 0;
+    let (oid_tag, oid) = read_tlv(alg, &mut alg_pos)?;
+    if oid_tag != 0x06 {
+        return None;
+    }
+    if oid == RSA_OID {
+        if alg_pos != alg.len() {
+            let (null_tag, null_value) = read_tlv(alg, &mut alg_pos)?;
+            if null_tag != 0x05 || !null_value.is_empty() || alg_pos != alg.len() {
+                return None;
+            }
+        }
+        let mut key_pos = 0;
+        let (seq_tag, rsa) = read_tlv(key, &mut key_pos)?;
+        if seq_tag != 0x30 || key_pos != key.len() {
+            return None;
+        }
+        let mut rsa_pos = 0;
+        let (mod_tag, modulus) = read_tlv(rsa, &mut rsa_pos)?;
+        let (exp_tag, exponent) = read_tlv(rsa, &mut rsa_pos)?;
+        if mod_tag != 0x02
+            || exp_tag != 0x02
+            || rsa_pos != rsa.len()
+            || modulus.is_empty()
+            || exponent.is_empty()
+        {
+            return None;
+        }
+        let modulus = modulus.strip_prefix(&[0]).unwrap_or(modulus);
+        let first = *modulus.first()?;
+        if first == 0 {
+            return None;
+        }
+        let bits = (modulus.len() - 1) * 8 + (8 - first.leading_zeros() as usize);
+        if bits == 0 || bits > i32::MAX as usize {
+            return None;
+        }
+        return Some(("RSA", bits as i32));
+    }
+    if oid == EC_OID {
+        let (curve_tag, curve_oid) = read_tlv(alg, &mut alg_pos)?;
+        if curve_tag != 0x06 || alg_pos != alg.len() {
+            return None;
+        }
+        let bits = match curve_oid {
+            P224_OID => 224,
+            P256_OID => 256,
+            P384_OID => 384,
+            P521_OID => 521,
+            _ => return None,
+        };
+        return Some(("EC", bits));
+    }
+    None
+}
+
+/// Confirm that an imported PKCS#8 private key parses, matches the declared
+/// algorithm and bit length, matches the supplied SubjectPublicKeyInfo bytes,
+/// and matches the leaf certificate's public key.
+fn validate_private_import_material(
+    secret: &[u8],
+    public: &[u8],
+    cert: &[u8],
+    declared_alg: &str,
+    declared_bits: i32,
+) -> bool {
     if secret.is_empty() || public.is_empty() || cert.is_empty() {
         return false;
+    }
+    match parse_spki_algorithm_and_bits(public) {
+        Some((alg, bits)) if alg == declared_alg && bits == declared_bits => {}
+        _ => return false,
     }
     let derived = run_openssl(
         &[

@@ -22,6 +22,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.PosixFilePermission;
+import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
 import java.security.Key;
 import java.security.KeyFactory;
@@ -1938,6 +1939,19 @@ public final class KeystoreProbe {
                         + " explicitCt=" + oaepCtExplicit.length
                         + " explicit=" + oaepExplicit);
 
+        // OAEP MGF algorithm refusal: an unsupported MGF algorithm name must
+        // fail at Cipher.init even when the MGF parameters are MGF1ParameterSpec.
+        // Use the owner-backed private key so the check runs in SoftwareKeyStore.
+        OAEPParameterSpec badMgfOaep = new OAEPParameterSpec(
+                "SHA-256", "MGF2", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT);
+        Throwable oaepMgfAlgRefused = thrown(() -> {
+            Cipher oaepBadMgfCipher = Cipher.getInstance("RSA/ECB/OAEPPadding");
+            oaepBadMgfCipher.init(Cipher.DECRYPT_MODE, oaepPrivate, badMgfOaep);
+        });
+        check("fidelity.k1.cipher.oaep_mgf_algorithm_refused",
+                oaepMgfAlgRefused instanceof InvalidAlgorithmParameterException,
+                describeIf(oaepMgfAlgRefused));
+
         // OAEP digest refusal: SHA-1-only key used with SHA-256 OAEP.
         KeyProtection oaepSha1Protection = new KeyProtection.Builder(
                 KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
@@ -2561,7 +2575,9 @@ public final class KeystoreProbe {
                     outsideIntact && unsafeKeyOk && !guestLegacy.exists(),
                     "outside_intact=" + outsideIntact + " owner_key=" + unsafeKeyOk);
 
-            // --- rejected overwrite preserves the old generation -------------
+            // --- unsupported import is rejected before any rename -----------
+            // Rename/sync/crash rollback is covered by the Rust keystore_owner
+            // fault tests, not by this guest probe row.
             SecretKey renameOld = k2GenerateAes("k2_rename_old");
             SecretKeySpec badDes = new SecretKeySpec(new byte[16], "DES");
             Throwable renameFail = thrown(() -> ks.setEntry("k2_rename_old",
@@ -2570,7 +2586,7 @@ public final class KeystoreProbe {
                     && ks.containsAlias("k2_rename_old");
             Throwable renameRetry = thrown(() -> k2GenerateAes("k2_rename_new"));
             boolean renameNewVisible = ks.containsAlias("k2_rename_new");
-            check("fidelity.k2.write.rename_failure_preserves_old",
+            check("fidelity.k2.unsupported_import_preserves_old",
                     renameFail != null && renameOldWorks && renameRetry == null
                             && renameNewVisible,
                     "failed=" + describeIf(renameFail)
@@ -2578,7 +2594,7 @@ public final class KeystoreProbe {
                             + " retry=" + describeIf(renameRetry)
                             + " new_visible=" + renameNewVisible);
 
-            // --- fresh view reload preserves the previous generation ---------
+            // --- fresh view reads the owner's persisted entry ----------------
             SecretKey interruptOld = k2GenerateAes("k2_interrupt_old");
             KeyStore interruptKs = k2Load();
             boolean interruptOldVisible = interruptKs.containsAlias("k2_interrupt_old");
@@ -2587,7 +2603,7 @@ public final class KeystoreProbe {
             boolean interruptOldWorks = interruptRead != null
                     && k2EncryptWorks(interruptRead);
             boolean interruptGhostAbsent = !interruptKs.containsAlias("k2_ghost");
-            check("fidelity.k2.write.interruption_previous_generation",
+            check("fidelity.k2.reopened_view_reads_owner_entry",
                     interruptOld != null && interruptOldVisible && interruptOldWorks
                             && interruptGhostAbsent,
                     "old_visible=" + interruptOldVisible
@@ -2694,16 +2710,18 @@ public final class KeystoreProbe {
                             + " empty_alias=" + describeIf(aliasEmpty)
                             + " still_present=" + aliasesStillPresent);
 
-            // --- guest has no backing to read; host checks 0700/0600 --------
+            // --- guest has no backing files to read --------------------------
+            // Exact 0700/0600 vault modes are verified on the Host by
+            // tools/keystore-k5b/run.sh, not by this guest probe row.
             boolean noGuestBacking = !guestLegacy.exists()
                     && !new File(guestLegacy, "entries.properties").exists()
                     && countKeyFiles(guestLegacy) == 0;
             SecretKey modesKey = k2GenerateAes("k2_modes");
             boolean modesOk = modesKey != null && k2EncryptWorks(modesKey)
                     && ks.containsAlias("k2_modes");
-            check("fidelity.k2.modes.exact_0700_0600",
+            check("fidelity.k2.no_guest_backing_files",
                     noGuestBacking && modesOk,
-                    "owner_vault=true guest_backing_absent=" + noGuestBacking
+                    "guest_backing_absent=" + noGuestBacking
                             + " owner_key=" + modesOk);
         } finally {
             k2DeleteRecursively(scratch);

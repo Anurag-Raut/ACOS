@@ -5763,6 +5763,23 @@ fn crash_and_sigkill_recovery_clean_orphans_and_keep_complete_entries() {
         b"pid-reuse-op-key",
     )
     .expect("plant reused-pid op-key temp");
+    // Even the current PID must be treated as reused when its recorded start
+    // time differs from the live process start time.
+    let current_pid = std::process::id();
+    fs::write(
+        scratch
+            .vault
+            .join(format!(".tmp.{current_pid}.999999999999999.1")),
+        b"current-pid-reuse-ghost-record",
+    )
+    .expect("plant current-pid reused atomic temp");
+    fs::write(
+        scratch
+            .vault
+            .join(format!(".op-key.{current_pid}.999999999999999.1.tmp")),
+        b"current-pid-reuse-op-key",
+    )
+    .expect("plant current-pid reused op-key temp");
 
     let mut recovered = attach_real(&scratch);
     let binder = keystore_binder(&mut recovered);
@@ -6336,6 +6353,86 @@ fn explicit_oaep_parameters_are_forwarded_and_validated() {
         op_status::INCOMPATIBLE_PADDING,
     );
     assert_no_operation_temp_files(&scratch.vault);
+
+    // AES and HMAC operations must reject non-empty OAEP parameters before
+    // any algorithm handler runs.
+    let (aes, _) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_SYMMETRIC,
+        "aes-oaep-params",
+        "AES",
+        128,
+        3,
+        &["GCM"],
+        &["NoPadding"],
+        &[],
+        &[],
+        true,
+        test_validity(),
+    );
+    for (transform, digest, mgf_digest, label) in [
+        ("AES/GCM/NoPadding", Some("SHA-256"), None, &[][..]),
+        ("AES/GCM/NoPadding", None, Some("SHA-1"), &[][..]),
+        ("AES/GCM/NoPadding", None, None, b"label".as_slice()),
+    ] {
+        expect_op_status(
+            owner_begin_oaep(
+                &mut session,
+                binder,
+                OWNER_UID,
+                2001,
+                OWNER_PKG,
+                aes.handle_id,
+                aes.generation,
+                1,
+                transform,
+                digest,
+                mgf_digest,
+                label,
+            ),
+            op_status::INCOMPATIBLE_PADDING,
+        );
+    }
+    let (mac, _) = owner_generate(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        op::GENERATE_SYMMETRIC,
+        "hmac-oaep-params",
+        "HmacSHA256",
+        256,
+        4,
+        &[],
+        &[],
+        &[],
+        &["SHA-256"],
+        true,
+        test_validity(),
+    );
+    expect_op_status(
+        owner_begin_oaep(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            mac.handle_id,
+            mac.generation,
+            3,
+            "HmacSHA256",
+            Some("SHA-256"),
+            None,
+            &[],
+        ),
+        op_status::INCOMPATIBLE_PADDING,
+    );
+    assert_no_operation_temp_files(&scratch.vault);
 }
 
 #[test]
@@ -6465,11 +6562,92 @@ fn typed_rotation_and_mismatched_private_imports_are_refused_without_mutation() 
         .vault
         .join(format!("{:016x}.key", private.handle_id as u64));
     let original_bytes = fs::read(&original_path).expect("original record");
-    for (label, secret, public, cert) in [
-        ("mismatched cert", key_a.as_slice(), pub_a.as_slice(), cert_b.as_slice()),
-        ("mismatched public", key_a.as_slice(), pub_b.as_slice(), cert_a.as_slice()),
-        ("malformed private", b"not-a-private-key".as_slice(), pub_a.as_slice(), cert_a.as_slice()),
-    ] {
+    let cases: [(
+        &str,
+        &str,
+        i32,
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[u8],
+        &[u8],
+        &[u8],
+    ); 5] = [
+        (
+            "mismatched cert",
+            "RSA",
+            2048,
+            &[],
+            &[],
+            &["PKCS1"],
+            &["SHA-256"],
+            key_a.as_slice(),
+            pub_a.as_slice(),
+            cert_b.as_slice(),
+        ),
+        (
+            "mismatched public",
+            "RSA",
+            2048,
+            &[],
+            &[],
+            &["PKCS1"],
+            &["SHA-256"],
+            key_a.as_slice(),
+            pub_b.as_slice(),
+            cert_a.as_slice(),
+        ),
+        (
+            "malformed private",
+            "RSA",
+            2048,
+            &[],
+            &[],
+            &["PKCS1"],
+            &["SHA-256"],
+            b"not-a-private-key".as_slice(),
+            pub_a.as_slice(),
+            cert_a.as_slice(),
+        ),
+        (
+            "wrong declared size",
+            "RSA",
+            4096,
+            &[],
+            &[],
+            &["PKCS1"],
+            &["SHA-256"],
+            key_a.as_slice(),
+            pub_a.as_slice(),
+            cert_a.as_slice(),
+        ),
+        (
+            "wrong declared algorithm",
+            "EC",
+            256,
+            &[],
+            &[],
+            &[],
+            &["SHA-256"],
+            key_a.as_slice(),
+            pub_a.as_slice(),
+            cert_a.as_slice(),
+        ),
+    ];
+    for (
+        label,
+        alg,
+        size,
+        block_modes,
+        enc_paddings,
+        sig_paddings,
+        digests,
+        secret,
+        public,
+        cert,
+    ) in cases
+    {
         expect_exception(
             transact(
                 &mut session,
@@ -6479,13 +6657,13 @@ fn typed_rotation_and_mismatched_private_imports_are_refused_without_mutation() 
                     OWNER_PKG,
                     "typed-private",
                     2,
-                    "RSA",
-                    2048,
+                    alg,
+                    size,
                     12,
-                    &[],
-                    &[],
-                    &["PKCS1"],
-                    &["SHA-256"],
+                    block_modes,
+                    enc_paddings,
+                    sig_paddings,
+                    digests,
                     true,
                     test_validity(),
                     secret,
@@ -6507,6 +6685,7 @@ fn typed_rotation_and_mismatched_private_imports_are_refused_without_mutation() 
             private.handle_id,
             private.generation,
         );
+        assert_eq!(current.generation, private.generation, "{label}: generation unchanged");
         assert_eq!(current.public, pub_a, "{label}: public unchanged");
         assert_eq!(fs::read(&original_path).expect("record"), original_bytes, "{label}: disk unchanged");
     }
@@ -7052,6 +7231,107 @@ fn persistence_faults_propagate_and_reconcile_on_owner() {
         EX_ILLEGAL_STATE,
         MSG_STALE,
     );
+    assert_no_temp_files(&scratch.vault);
+    assert_no_operation_temp_files(&scratch.vault);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn failed_recovery_scan_refuses_stale_state_until_fault_clears() {
+    use acos_services::modules::keystore::{
+        test_clear_scan_dir_failure, test_inject_scan_dir_failure,
+        test_inject_sync_dir_failure,
+    };
+
+    let scratch = Scratch::new("recovery-scan");
+    let mut session = attach_real(&scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+    let import_secret = |alias: &str, secret: [u8; 16]| {
+        import_parcel(
+            OWNER_PKG,
+            alias,
+            1,
+            "AES",
+            128,
+            3,
+            &["GCM"],
+            &["NoPadding"],
+            &[],
+            &[],
+            true,
+            test_validity(),
+            &secret,
+            &[],
+            &[],
+        )
+    };
+
+    let (base, _) = owner_import(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_secret("scan-recover", [0x11; 16]),
+    );
+
+    // Directory sync fails after the replacement rename succeeded, and the
+    // recovery scan also fails. Cached state must be invalidated, so the next
+    // lookup refuses instead of returning the old cached generation.
+    test_inject_scan_dir_failure();
+    test_inject_sync_dir_failure();
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::IMPORT_ENTRY,
+            import_secret("scan-recover", [0x22; 16]),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_UNAVAILABLE,
+    );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::LOOKUP_ALIAS,
+            alias_parcel(OWNER_PKG, "scan-recover"),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_UNAVAILABLE,
+    );
+    expect_exception(
+        transact(
+            &mut session,
+            binder,
+            op::GET_INFO,
+            info_parcel(OWNER_PKG, base.handle_id, base.generation),
+            OWNER_UID,
+            2001,
+        ),
+        EX_ILLEGAL_STATE,
+        MSG_UNAVAILABLE,
+    );
+
+    // Clear the fault: the next lookup reloads the complete vault and sees
+    // the renamed generation rather than the stale cached record.
+    test_clear_scan_dir_failure();
+    let recovered = owner_lookup(
+        &mut session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        "scan-recover",
+    )
+    .expect("lookup reloads cleanly after scan fault clears");
+    assert_eq!(recovered.handle_id, base.handle_id);
+    assert_eq!(recovered.generation, base.generation + 1);
+    assert_eq!(vault_secret(&scratch, &recovered), [0x22; 16]);
     assert_no_temp_files(&scratch.vault);
     assert_no_operation_temp_files(&scratch.vault);
 }

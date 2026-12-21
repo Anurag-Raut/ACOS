@@ -11,7 +11,11 @@
 #     inherited legacy ACOS_ART_KEYSTORE values into the effective spec.
 #   * `fidelity` uses mode `fidelity` (checks then a 15 s hold) so the host can
 #     measure the on-disk keystore file mode and copy it while the guest is
-#     alive. `explicit_real` runs the same checks under a clean environment
+#     alive. The Host verifies exact vault 0700 and key 0600 modes separately;
+#     the guest probe only checks that no backing files are readable in guest
+#     app-data. Rename, directory-sync and crash-mid-write rollback are
+#     verified by the Rust `keystore_owner` fault tests, not by guest probe
+#     rows. `explicit_real` runs the same checks under a clean environment
 #     with the module explicitly real.
 #   * `xsession` runs session A (`create`, holds ~30 s) and session B (`probe`)
 #     concurrently under one lock acquisition, with separate run roots and
@@ -185,6 +189,7 @@ FIDELITY = [
     "fidelity.k1.import.private_chain",
     "fidelity.k1.import.private_keyinfo",
     "fidelity.k1.cipher.rsa_oaep_import",
+    "fidelity.k1.cipher.oaep_mgf_algorithm_refused",
     "fidelity.k1.cipher.digest_refused",
     "fidelity.k1.cipher.algorithm_refused",
     "fidelity.k1.signature.ec_valid",
@@ -222,15 +227,15 @@ FIDELITY = [
     "fidelity.k2.compat.legacy_entries_load",
     "fidelity.k2.write.denied_rollback",
     "fidelity.k2.write.unsafe_target_rejected",
-    "fidelity.k2.write.rename_failure_preserves_old",
-    "fidelity.k2.write.interruption_previous_generation",
+    "fidelity.k2.unsupported_import_preserves_old",
+    "fidelity.k2.reopened_view_reads_owner_entry",
     "fidelity.k2.nofollow.symlink_rejected",
     "fidelity.k2.alias.failed_replacement_keeps_old_handle",
     "fidelity.k2.alias.replacement_invalidates_stale_handle",
     "fidelity.k2.alias.failed_delete_keeps_handle",
     "fidelity.k2.alias.delete_invalidates_stale_handle",
     "fidelity.k2.alias.edge_cases_roundtrip",
-    "fidelity.k2.modes.exact_0700_0600",
+    "fidelity.k2.no_guest_backing_files",
 ]
 XSESSION_A = ["create.key", "create.private_file", "create.paths"]
 XSESSION_B_FIXED = [
@@ -356,6 +361,12 @@ phase_fidelity() {
         [ "$mode" = "600" ] || { echo "[k5b] FAIL keystore file mode $mode (expected 600)"; rcf=1; }
         [ -n "$leaky" ] && { echo "[k5b] FAIL keystore vault entry group/world accessible: $leaky"; rcf=1; }
         [ -n "$guest_backing" ] && { echo "[k5b] FAIL guest app-data has keystore backing: $guest_backing"; rcf=1; }
+        # Host-verified vault mode check (the guest probe cannot read these).
+        if [ "$dir_mode" = "700" ] && [ "$mode" = "600" ] && [ -z "$leaky" ] && [ -z "$guest_backing" ]; then
+            echo -e "keystore-host-vault-modes\tpass\tdir=$dir_mode file=$mode host-verified" >> "$SUMMARY"
+        else
+            echo -e "keystore-host-vault-modes\tfail\tdir=$dir_mode file=$mode host-verified" >> "$SUMMARY"
+        fi
     else
         echo "[k5b] FAIL fidelity: the owner wrote no host vault key record"; rcf=1
     fi

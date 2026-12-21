@@ -3518,10 +3518,6 @@ No release metric table update and no production performance claim. AppOps behav
 
 ## MG3 · Encode direct notes and starts (`v0100/finish-mg3`)
 
-## K1 · Complete K5b software API fidelity
-
-## MEDIA · First-use auto-attach for `media.session` (`v0100/finish-media`)
-
 ### Summary
 
 | Item | Result |
@@ -3588,6 +3584,8 @@ After:
 ### Metrics impact
 
 No release metric table update and no production performance claim. `appops_direct_notes` finished in `0.00s`, and the services lib suite finished in `2.11s`. Raw logs stay untracked under `.cache/MG3.Em6T6H/`. The disposable `.cache/target` was removed after evidence collection; shared caches, sysroots and other worktrees were untouched.
+
+## K1 · Complete K5b software API fidelity
 
 | Branch | `v0100/finish-k1` |
 | Base | `173971d9e02d0b684f0ea38be95255066ae384b3` |
@@ -3767,6 +3765,8 @@ No release metric table update and no production performance claim. `appops_prox
 ### Metric impact
 
 - No release metric table or performance baseline changed. Recorded wall times are the guarded incremental release build (`18.46s`) and the two named scenarios (`177 ms` positive, `10207 ms` pinned negative); the fidelity run completed with `100` named checks. Only this worktree's disposable `.cache/target` is removed after evidence collection.
+
+## MEDIA · First-use auto-attach for `media.session` (`v0100/finish-media`)
 
 | Branch | `v0100/finish-media` from `2f21d90e780bde35b7d108ddc3067be284780199` (same base as the `release/0.10.0` finish line) |
 | Behavior | First valid `ISessionManager.createSession` on a default detached handle attaches `media.session` as `scripted` once per Session; explicit `off`, `stub`, `scripted`, manual attach and explicit detach stay honored |
@@ -5606,3 +5606,62 @@ Raw logs are under `/home/user/acos-evidence/v0100/KR-fix-keystore/logs/`; scena
 ### Metrics impact
 
 No release metrics table, baseline, module count, or startup path changed. Measured release first-use host transaction latency is median `2,505 ns` (warm `451 ns`); live guest `OP_PING` marker median is `59 µs` across `25` launches. Controller incremental memory is median `76 KiB` PSS / `128 KiB` RSS versus explicit-off control; guest PSS median `1,892 KiB`. Raw evidence is archived outside Git at `/home/user/acos-evidence/v0100/KR-fix-keystore/`.
+
+## KR-fix-keystore-r2 · Close remaining KR blockers #5, #6, #7, K5b honesty, #11 and #13 (`v0100/finish-kr-fix-keystore-r2`)
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-kr-fix-keystore-r2` |
+| Base | `cdf8548c8f231bc59cebd089be1f5db259451e6d` |
+| Keystore tests | `keystore_module` `10 passed; 0 failed; 0 ignored`; `keystore_owner` `34 passed; 0 failed; 0 ignored` |
+| Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` exit `0` (`1m 08s` initial, `7.18s` final incremental) |
+| Fixture APK | `fixtures/build/apps/keystore-probe.apk` `49555` bytes, sha256 `991532b0150da086c1bf122bba5128c842f7659ef3ea3449b150e2f7978d3277` |
+| K5b fidelity | `101/101` checks pass, exact named check set, `RESULT (fidelity): PASS`; Host row `keystore-host-vault-modes pass dir=700 file=600 host-verified` |
+| K5b xsession | `xsession-a` `3/3`, `xsession` `9/9`, `RESULT (xsession): PASS` |
+| Scenarios | `total=13 passed=7 pinned_failed=6 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0` |
+| Docs and layout | MCP `docs` `1`, `documentation_args` `4`, `guide` `14` passed; `modules_doc` `2` passed; `check-layout: ok`; `git diff --check` exit `0` |
+| Raw evidence | `/home/user/acos-evidence/v0100/KR-fix-keystore-r2/` (not committed) |
+
+### Changes
+
+- **#5 storage failure recovery (`crates/acos-services/src/modules/keystore.rs`):** Added `invalidate_loaded_state` and `recover_after_storage_failure`. Failed writes, renames, unlinks and directory syncs invalidate `loaded`, cached handles and active operations before recovery. A failed recovery reload also invalidates and returns the error instead of ignoring it. `loaded` stays `false` until a complete reload succeeds, so lookups and mutations refuse stale records. Added the debug-only scan-fault seam and the `failed_recovery_scan_refuses_stale_state_until_fault_clears` test.
+- **#6 OAEP parameter validation (`crates/acos-art/guest/java/dev/acos/art/SoftwareKeyStore.java`, `keystore.rs`):** Java checks `"MGF1".equalsIgnoreCase(oaep.getMGFAlgorithm())` and rejects other names with `InvalidAlgorithmParameterException`. Rust rejects non-empty `oaep_md`, `oaep_mgf1_md` and `oaep_label` on every non-RSA-OAEP operation before branching into algorithm handlers. Added AES/HMAC assertions in `explicit_oaep_parameters_are_forwarded_and_validated` and K5b check `fidelity.k1.cipher.oaep_mgf_algorithm_refused` using the owner-backed private key.
+- **#7 import metadata binding (`keystore.rs`):** Added DER SPKI parser `parse_spki_algorithm_and_bits`. `validate_private_import_material` now requires parsed algorithm (`RSA` or `EC`) and exact bit length to equal declared `algorithm` and `key_size` before commit. Extended `typed_rotation_and_mismatched_private_imports_are_refused_without_mutation` with wrong-size (`RSA` 4096 declared for RSA-2048) and wrong-algorithm (`EC` 256 declared for RSA-2048) cases and asserts old generation and disk bytes stay unchanged.
+- **New K5b probe honesty (`KeystoreProbe.java`, `tools/keystore-k5b/run.sh`):** Renamed three guest checks to `fidelity.k2.unsupported_import_preserves_old`, `fidelity.k2.reopened_view_reads_owner_entry` and `fidelity.k2.no_guest_backing_files`. Removed the false `owner_vault=true` detail. Kept Host-vault `0700`/`0600` checks in `run.sh` as the explicit Host-verified row `keystore-host-vault-modes`. Noted that rename/sync/crash-mid-write rollback is verified by Rust `keystore_owner` fault tests, not guest probe rows.
+- **#11 start-time check (`keystore.rs`):** `temp_is_orphan` compares recorded PID start time even when `pid == current_pid`; only legacy names without a start time keep the current-PID exemption. Extended `crash_and_sigkill_recovery_clean_orphans_and_keep_complete_entries` with current-PID reused-start-time temp files. `acos-services` enforces `#![forbid(unsafe_code)]`, so `pre_exec` fd inheritance for `openssl` is intentionally not used. The vault directory is strictly `0700` Host-only outside all guest bind mounts, and cleanup uses retained descriptors (`ftruncate`/write on held `OwnedFd` + `unlinkat`).
+- **#13 report heading boundary (`results/handoff/V0100/REPORT.md`):** Moved the `## K1` and `## MEDIA` headings to their actual sections without losing report text.
+
+### Commands and counts
+
+| Command | Result |
+|---|---|
+| `release_guard cargo test -p acos-services --test keystore_owner --test keystore_module` | `keystore_module` `10 passed; 0 failed; 0 ignored`; `keystore_owner` `34 passed; 0 failed; 0 ignored` |
+| Baseline new tests against base `keystore.rs` | `0 passed; 3 failed; 31 filtered out` (expected failures for #5, #6, #7) |
+| `release_build` | Exit `0` (`1m 08s` initial, `7.18s` final incremental) |
+| `ACOS_APP_ONLY="keystore-probe counter" release_guard tools/build/build-apps.sh` | Exit `0`; `keystore-probe.apk` `49555` bytes |
+| `tools/keystore-k5b/run.sh "$run/fidelity" fidelity` | Exit `0`; `101/101` checks pass; `expected 101 named checks present`; `RESULT (fidelity): PASS` |
+| `tools/keystore-k5b/run.sh "$run/xsession" xsession` | Exit `0`; `xsession-a` `3/3`; `xsession` `9/9`; `RESULT (xsession): PASS` |
+| `release_scenarios "scenario:keystore-first-use,scenario:negative/keystore-first-use-wrong,scenario:keystore-isolation,scenario:negative/keystore-isolation-wrong,scenario:keystore-owner,scenario:negative/keystore-owner-wrong,scenario:keystore-software,scenario:keystore-software-limits,scenario:negative/keystore-software-limits-wrong,scenario:keystore-atomic-write,scenario:negative/keystore-atomic-write-wrong,scenario:keystore-off,scenario:negative/security-keystore-off-wrong"` | `total=13 passed=7 pinned_failed=6 failed=0 skipped=0 unsupported=0 quarantined=0 false_pass=0 expectation_mismatch=0` |
+| `release_docs` | MCP `docs` `1 passed`, `documentation_args` `4 passed`, `guide` `14 passed`; `modules_doc` `2 passed`; `check-layout: ok` |
+| `git diff --check` | Exit `0` |
+
+### Before and after proof
+
+- **#5:** Baseline `keystore.rs` plus the new test failed `failed_recovery_scan_refuses_stale_state_until_fault_clears` because the post-failure lookup returned success (`raw_len=180`) instead of refusing. After the fix, all `34` `keystore_owner` tests pass. The test proves failed sync, failed recovery scan, lookup/get-info refusal with `EX_ILLEGAL_STATE` and `keystore vault is unavailable`, then fault clear, clean reload of the renamed generation (`base.generation + 1`) and new secret.
+- **#6:** Baseline `keystore.rs` failed `explicit_oaep_parameters_are_forwarded_and_validated` with status `left: 0` (OK) against `right: 6` (`INCOMPATIBLE_PADDING`) for AES with OAEP parameters. After the fix, all OAEP assertions pass: AES digest/MGF/label and HMAC are rejected before algorithm handlers. Baseline `SoftwareKeyStore.java` failed K5b fidelity only at `fidelity.k1.cipher.oaep_mgf_algorithm_refused :: operation unexpectedly succeeded`. After the fix, it reports `InvalidAlgorithmParameterException(unsupported OAEP MGF algorithm MGF2)` and `101/101` checks pass.
+- **#7:** Baseline `keystore.rs` failed `typed_rotation_and_mismatched_private_imports_are_refused_without_mutation` because the wrong declared size import returned success (`raw_len=1236`) instead of `EX_ILLEGAL_ARGUMENT`. After the fix, all five mismatch cases (cert, public, malformed private, wrong size, wrong algorithm) are rejected and the old generation and disk bytes stay unchanged; valid replacement still advances the generation.
+- **New K5b honesty:** Before at archived `/home/user/acos-evidence/v0100/KR-fix-keystore/k5b/fidelity/fidelity.jsonl` lines 92, 93 and 100 recorded the three old names as true with details `failed=KeyStoreException(Unsupported secret key algorithm: DES)`, `old_visible=true old_works=true ghost_absent=true` and `owner_vault=true guest_backing_absent=true owner_key=true`. After the fix, the guest rows have accurate names and details; the Host row is `keystore-host-vault-modes pass dir=700 file=600 host-verified`; Rust fault tests cover rename/sync/crash rollback.
+- **#11:** Baseline `keystore.rs` failed `crash_and_sigkill_recovery_clean_orphans_and_keep_complete_entries` with `atomic write left temporary file ".tmp.<current-pid>.999999999999999.1"`. After the fix, the test passes and current-PID mismatched start-time temp files are removed.
+- **#13:** `git diff` shows only the two heading lines moved from above the MG3 summary to the start of K1 and MEDIA; no report text was removed.
+
+### Unresolved failures and limitations
+
+- #11 remains partial by design: OpenSSL still opens a staged key pathname. `acos-services` forbids `unsafe`, so `pre_exec` descriptor inheritance is not used. The vault is `0700` Host-only outside guest bind mounts, and cleanup uses retained descriptors.
+- Guest K5b probe rows do not claim to test rename/sync/crash rollback or Host vault modes. Rust owner fault tests and Host `run.sh` checks cover those.
+- All required tests, build, K5b, scenarios, docs, layout and diff checks pass. No unexpected failures remain.
+
+### Metrics impact
+
+No release metric table or performance baseline changed. No production performance claim. Raw logs are archived at `/home/user/acos-evidence/v0100/KR-fix-keystore-r2/`. The disposable `.cache/target` was removed after evidence collection; shared caches, sysroots and other worktrees were untouched.
