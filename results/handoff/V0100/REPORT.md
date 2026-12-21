@@ -5264,3 +5264,96 @@ All heavy builds and runs used the brief's `release_guard`/`art_run` wrappers (`
 ### Metrics impact
 
 No release metric table, baseline, module count, or startup-path baseline changed. The omitted-default hook adds one lightweight host node + one-shot hook only while unused and adds no measurable startup cost versus explicit off; explicit real and K5b fidelity behavior are unchanged. Raw evidence remains outside Git.
+
+## SJ-fix-peer · Authenticate Binder caller identity and document mount-source disclosure (`v0100/finish-sj-fix-peer`)
+
+| Item | Result |
+|---|---|
+| Slice | PASS for Finding A; Finding B documented residual |
+| Branch | `v0100/finish-sj-fix-peer` |
+| Base | `a3c35939dc942da0cff48b234b7e98bf96407d6a` (`origin/release/0.10.0` at dispatch) |
+| Head | This commit (report committed with scoped work) |
+| Changed files | `crates/acos-parcel/src/registry.rs`, `crates/acos-parcel/src/lib.rs`, `crates/acos-binder-peer/src/peer.rs`, `crates/acos-binder-peer/src/serve.rs`, `crates/acos-binder-peer/src/lib.rs`, `crates/acos-binder-peer/tests/authorized_processes.rs` (new), `crates/acos-art/src/launch.rs`, `crates/acos-art/src/lib.rs`, `crates/acos-art/src/network_join_tests.rs`, `crates/acos-art/src/zygote_prod.rs`, `research/zygote-proto/shim/z2fork.c`, `crates/acos-services/src/extras.rs`, `crates/acos-services/src/atms.rs`, `crates/acos-services/src/host.rs`, `crates/acos-services/tests/disable_dynamic_shortcuts.rs`, `crates/acos-services/tests/requested_orientation.rs`, `docs/internals/decisions.md`, `results/handoff/V0100/REPORT.md` |
+| Peer tests | `release_guard cargo test -p acos-binder-peer`: `84 passed; 0 failed; 0 ignored` across 9 test binaries; new `tests/authorized_processes.rs` has `3 passed; 0 failed` |
+| Service tests | `extras`: `13 passed; 0 failed; 475 filtered out`; `disable_dynamic_shortcuts`: `8 passed; 0 failed`; `requested_orientation`: `23 passed; 0 failed`; `binderpid_identity`: `7 passed`; `mproc8_service_bind`: `7 passed` |
+| ART tests | `release_guard cargo test -p acos-art --lib`: `320 passed; 0 failed; 1 ignored` |
+| Release / fixtures | `release_build`: exit 0 (final incremental build 24.23s); `ACOS_APP_ONLY="compat-calls-probe proc-a proc-b emu-config-probe" release_guard tools/build/build-apps.sh`: exit 0; `gms-probe` also built for `mproc8_service_bind` (`29140` bytes) |
+| Scenarios | `ok=True total=5 passed=4 pinned_failed=1 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0 partial=True interrupted=False`; `external-app-files`, `mproc3-two-process`, `orientation-restore`, `orientation-secondary` PASS; `negative/external-app-files-wrong` pinned `ASSERTION_FAILED` |
+| Docs / layout / diff | MCP docs `1`, `documentation_args` `4`, `guide` `14`; `modules_doc` `2`; `tools/verify/check-layout.sh`: `check-layout: ok`; `git diff --check`: exit 0 |
+| Raw evidence | `/home/user/acos-evidence/v0100/SJ-fix-peer/` (test logs, build logs, fixture logs, final `workability-20261221T155952Z.json`, scenario logs/verdicts/logcat/frames; outside Git) |
+| Report | `results/handoff/V0100/REPORT.md` (this section) |
+
+### Commands and counts
+
+```bash
+source tools/dev/agent-env.sh
+export CARGO_TARGET_DIR="$PWD/.cache/target"
+release_guard cargo test -p acos-binder-peer
+release_guard cargo test -p acos-services --lib extras
+release_guard cargo test -p acos-services --test disable_dynamic_shortcuts
+release_guard cargo test -p acos-services --test requested_orientation
+release_guard cargo test -p acos-art --lib
+release_build
+ACOS_APP_ONLY="compat-calls-probe proc-a proc-b emu-config-probe" release_guard tools/build/build-apps.sh
+release_scenarios "scenario:external-app-files,scenario:negative/external-app-files-wrong,scenario:mproc3-two-process,scenario:orientation-restore,scenario:orientation-secondary"
+release_docs
+git diff --check
+```
+
+All heavy commands used the slice's guard wrappers, private sockets, and only this worktree's `.cache/target`. Final logs are prefixed `final-` under the evidence directory.
+
+### Finding A: before and after
+
+**Before (base `a3c35939dc942da0cff48b234b7e98bf96407d6a`):**
+
+- The peer served every process over a shared socket path. Frame fields supplied `sender_euid`/`sender_pid`, and the guest supplied package and tag values.
+- `extras.rs` granted `caller_is_root_or_system` implicit authority for uid `0` and system uid `1000`; `caller_owns_package` had no verified nonzero uid gate. `disableShortcuts` accepted uid `0`.
+- `atms.rs::token_accessible` accepted `(uid=0, pid=0)` and accepted a caller when only one of owner uid or pid was known.
+- There was no launcher-bound `(tag, package, uid, expected_pid)` authority table and no per-process listener/handshake validation.
+
+**After:**
+
+- `acos_parcel::UNAUTHENTICATED_UID = u32::MAX`. `Peer::caller_identity` returns the sentinel when an enforced/served process has no verified nonzero identity; it never falls back to a frame-supplied UID. `Peer` tracks `authorized: HashMap<u32, AuthorizedProcess>`, enforces authorization, marks served connections, and rejects unauthenticated identities.
+- `serve_with_authorized_listeners` dynamically follows `AuthorizedListeners`. Each listener is bound to `(tag, package, uid, expected_pid)`. The server verifies listener generations and expected PID lineage through `/proc/<pid>/stat`, requires the `F_HELLO` handshake, checks package/tag match, rejects missing handshake, mismatched package, forged tag, unregistered tag, PID mismatch, and unverified UID with a framed refusal. It never promotes a connection to `TAG_PRIMARY` or falls back to the legacy placeholder path.
+- `launch.rs` enables enforcement and gives each direct process its own host-only `ShortSocketDir::new_named("peer")` listener (`peer-tag-<tag>.sock`), bound into that guest only at `/data/acos-launch.sock`. Zygote session listeners are registered as `(0, package, primary_uid, None)`; secondary listeners register with the spawned PID. `register_process_with_pid` validates exact package and nonzero/non-sentinel UID against PMS (`ServiceHost::package_uid_authorized`).
+- `extras.rs` removes the root/system bypass. `caller_owns_package` rejects uid `0` and the sentinel and requires PMS ownership. `disableShortcuts` rejects uid `0`, the sentinel, and foreign users. `atms.rs::token_accessible` rejects uid `0`, the sentinel, and `pid <= 0`, then requires exact owner UID and PID.
+- New integration tests in `crates/acos-binder-peer/tests/authorized_processes.rs`:
+  - `mismatched_package_unregistered_tag_and_missing_handshake_are_refused`: mismatched package, forged tag, and missing handshake each receive a structured refusal; `accepted=0`, `refused>=3`, tag 0 stays the placeholder `primary`, and no storage path is created.
+  - `unverified_uid_with_forged_frame_euid_is_denied_and_state_is_unchanged`: forged `sender_euid=0` and `sender_euid=1000` on `mkdirs`, `fixupAppDir`, and `disableShortcuts` return `EX_SECURITY`; no directory is created, mode stays `0o755`, and sibling/other package shortcuts remain intact.
+  - `authorized_primary_and_secondary_are_isolated_through_peer_and_service_host`: authorized two-process positive storage calls succeed for each owner while cross-package access and refusal paths fail.
+- Updated existing tests (`requested_orientation`, `disable_dynamic_shortcuts`) use explicit identities and assert unauthenticated `(0,0)`, `(0,pid)`, and `(u32::MAX,pid)` callers receive `EX_SECURITY` with state unchanged.
+
+### Finding B: mountinfo source disclosure (documented residual)
+
+- **Disclosure:** Unprivileged `bwrap` bind mounts can expose Host mount-source paths in `/proc/<pid>/mountinfo` field 4 (`root`). ACOS does not redact that field and does not claim mountinfo redaction.
+- **Confinement:** The guest mount namespace contains no Host storage or session trees. `/sessions` and `/session-data` are masked with mode-000 tmpfs before app code runs. Landlock limits reads to the guest mount view and writes to approved guest roots.
+- **Live proof:** `zygote_prod::tests::real_z2fork_child_mounts_only_its_package_and_landlock_denies_escape` passes. The probe now also tries to read the Host storage secret, list/write the Host storage root, and list the Host plan and session roots. All five fail with `EACCES` or `ENOENT`. Existing assertions still prove exact `EROFS`/`ENOENT` for guest storage escapes and exact read-only/read-write mount options.
+- **Documentation:** Added the residual to `docs/internals/decisions.md` under “Verification, Honesty & Confinement”. No Host filesystem access is granted. The disclosure is path-name leakage only.
+
+### Scenario evidence
+
+- `external-app-files`: PASS. Logcat reached storage probes: `view_scope ok entries=1 expected=dev.acos.fixtures.compatcalls`, `deny_parent ok errno=30`, `deny_sibling ok read_errno=2 write_errno=2`, `reopen ok ... bytes=16 read_ok=true`, and `other_session_marker=unreadable`.
+- `negative/external-app-files-wrong`: pinned `ASSERTION_FAILED`, exact expected text `...other_session_marker=readable`, got `...other_session_marker=unreadable`.
+- `mproc3-two-process`: PASS. Logcat shows primary `dev.acos.fixtures.proca` uid `10192`, secondary `dev.acos.fixtures.procb` uid `10193`, `calling-uid=10192`/`10193` self-consistent identities, `AcosProcA`/`AcosProcB` activity lifecycle, finish/return to A, and second spawn.
+- `orientation-restore` and `orientation-secondary`: PASS. Logcat reached `AcosProcA`/`AcosProcB` create/resume/config/save/finish events with rotation/geometry restoration and no crash signatures.
+- Final workability report: `.cache/verify/workability-20261221T155952Z.json`, archived to `/home/user/acos-evidence/v0100/SJ-fix-peer/scenarios-final/`.
+
+### Pre-existing K4 failures fixed to make the required ART lib test pass
+
+These were present on base and blocked `cargo test -p acos-art --lib`; they are not Finding A regressions.
+
+1. `research/zygote-proto/shim/z2fork.c::z4_libc_base` matched only exact `libc.so`, not `libc.so.6`. The live Zygote child exited `13` before applying the keystore environment. The matcher now accepts a `libc.so` suffix followed by `.` or a digit.
+2. `crates/acos-art/src/lib.rs::zygote_session_launcher_provisions_and_registers_storage_for_the_child_contract` did not create `ACOS_ZYGOTE_SESSION` (`session_dir`) before `Sandbox::command` wrote `keystore.env.tmp`. The test now creates that directory before setting the environment.
+
+`network_join_tests.rs` was also updated for the `SecondaryShared` listener field and `command(..., &peer_sock)` signature added by Finding A. Initial ART tests had two pre-existing K4 failures plus one transient parallel failure; after the two fixes above, the full `acos-art --lib` run is `320 passed; 0 failed; 1 ignored`.
+
+### Unresolved failures and limitations
+
+- No failing named Rust test, release build, fixture build, scenario, doc check, layout check, or diff check remains.
+- Finding B mount-source path disclosure in `/proc/<pid>/mountinfo` remains unredacted by decision; only access denial and documentation are provided.
+- Root/system Binder uids no longer have implicit storage/shortcut authority. Any caller needing those operations must present a PMS-verified nonzero package uid and matching launch identity.
+- Full tier-3 sweep and performance benchmarks are outside this slice. All raw evidence stays under `/home/user/acos-evidence/v0100/SJ-fix-peer/`; only this worktree's `.cache/target` is removed after collection.
+
+### Metrics impact
+
+No release metric table, baseline, module count, or startup-path baseline changed. Finding A adds in-memory per-process authority lookup and listener validation; no performance claim is made. Finding B adds tests and documentation only. Raw evidence remains outside Git.

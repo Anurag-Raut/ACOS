@@ -4011,6 +4011,7 @@ mod tests {
         let app_data = data.join("app-data");
         let package = format!("com.acos.zygote.{}", std::process::id());
         let session_dir = data.join("session");
+        fs::create_dir_all(&session_dir).unwrap();
         let previous_session = std::env::var_os("ACOS_ZYGOTE_SESSION");
         let previous_app = std::env::var_os("ACOS_ZYGOTE_APP");
         std::env::set_var("ACOS_ZYGOTE_SESSION", &session_dir);

@@ -3010,20 +3010,20 @@ impl AtmsState {
     }
 
     fn token_accessible(&self, token: u64, caller_uid: u32, caller_pid: i32) -> bool {
-        if caller_uid == 0 && caller_pid == 0 {
-            return true;
+        if caller_uid == 0
+            || caller_uid == acos_parcel::UNAUTHENTICATED_UID
+            || caller_pid <= 0
+        {
+            return false;
         }
         let owner_tag = process_tag_of(token);
         let Some(owner) = self.processes.iter().find(|p| p.tag == owner_tag) else {
             return false;
         };
-        let uid_known = owner.uid > 0 && caller_uid > 0;
-        let pid_known = owner.pid > 0 && caller_pid > 0;
-        if !uid_known && !pid_known {
+        if owner.uid <= 0 || owner.pid <= 0 {
             return false;
         }
-        (!uid_known || owner.uid as u32 == caller_uid)
-            && (!pid_known || owner.pid == caller_pid)
+        owner.uid as u32 == caller_uid && owner.pid == caller_pid
     }
 
     fn activity_package(&self, token: u64) -> Option<String> {

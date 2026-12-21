@@ -16,6 +16,9 @@ use crate::error::{ParcelError, Result};
 // calling identity (thread-local)
 // ----------------------------------------------------------------------
 
+/// Sentinel uid returned when a caller identity is not authenticated.
+pub const UNAUTHENTICATED_UID: u32 = u32::MAX;
+
 /// A `{uid, pid}` calling identity as seen by `Binder.getCallingUid/Pid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CallingIdentity {

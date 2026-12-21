@@ -29,13 +29,15 @@ pub mod serve;
 
 pub use peer::{
     frame_from_parcel, host_binder_kind, import_parcel, import_parcel_for, java_binder_id,
-    java_wire, owner_process, peer_node, wait_for_idle, ForeignNode, IdleWake, Peer, ProcessConn,
-    TagRefusal, UnsupportedRecord, FOREIGN_FLAG, JAVA_TAG, MAX_FOREIGN_NODES, NODE_TAG, PROC_MASK,
-    PROC_SHIFT,
+    java_wire, owner_process, peer_node, wait_for_idle, AuthorizedProcess, ForeignNode, IdleWake,
+    Peer, ProcessConn, TagRefusal, UnsupportedRecord, FOREIGN_FLAG, JAVA_TAG, MAX_FOREIGN_NODES,
+    NODE_TAG, PROC_MASK, PROC_SHIFT,
 };
 pub use protocol::{
     accept, close_frame_fds, listen, read_frame, write_frame, Frame, F_DEATH, F_HELLO, F_REF,
     F_REP, F_REQ, F_RSP, F_TXN, MAX_PROCESSES, MAX_PROCESS_TAG, PING_TRANSACTION, PROTOCOL_VERSION,
     REF_ACQUIRE, REF_RELEASE, RSP_DEAD, TAG_PRIMARY, TF_ONE_WAY, TF_STATUS_CODE,
 };
-pub use serve::{refuse_frame, serve, ServeOutcome};
+pub use serve::{
+    refuse_frame, serve, serve_with_authorized_listeners, AuthorizedListeners, ServeOutcome,
+};

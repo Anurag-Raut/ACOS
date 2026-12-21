@@ -679,6 +679,8 @@ struct SecondarySpec {
 /// A running secondary process.
 struct SecondaryGuest {
     spec: SecondarySpec,
+    /// Keeps this process's host-only peer socket directory alive.
+    _peer_sock_dir: ShortSocketDir,
     child: std::process::Child,
     cgroup: crate::cgroup::RunCgroup,
     pid: i32,
@@ -717,9 +719,8 @@ struct SecondaryShared {
     /// Session socket directory (bound at `/dev/socket`; both guests share it,
     /// so both write to the same logd).
     sockets: PathBuf,
-    /// The peer socket file (bound at `/data/acos-launch.sock`); every guest
-    /// connects to the **same** peer.
-    sock: PathBuf,
+    /// Shared registry of per-process authorized peer listeners.
+    listeners: acos_binder_peer::AuthorizedListeners,
     /// Static-RRO idmaps (guest paths, `,`-separated; empty = none).
     overlays: String,
     /// Resume budget forwarded to the guest (W27).
@@ -832,6 +833,7 @@ impl SecondaryShared {
         spec: &SecondarySpec,
         app_meta: &str,
         providers: &str,
+        peer_sock: &Path,
     ) -> Result<std::process::Command> {
         let mut sb = self.root.sandbox();
         if let Some(image) = &self.image {
@@ -877,7 +879,7 @@ impl SecondaryShared {
         // The **same** sockets directory as the primary (both guests write to
         // the session's logd) and the **same** peer socket file.
         sb.rw_bind(&self.sockets, "/dev/socket");
-        sb.rw_bind(&self.sock, "/data/acos-launch.sock");
+        sb.rw_bind(peer_sock, "/data/acos-launch.sock");
         if self.media_shim.is_some() {
             sb.env(
                 "LD_PRELOAD",
@@ -1053,12 +1055,33 @@ fn spawn_secondary(
     // A respawn reuses the tag's tree: a result left for the dead instance must
     // never reach the new one.
     remove_stale_results(&secondary_staging(&spec.run_root))?;
-    let mut cmd = shared.command(spec, app_meta, providers)?;
+    let Some(uid) = spec.uid else {
+        return Err(Error::Layout(format!(
+            "process tag {}: the package manager allocated no uid for {}",
+            spec.tag, spec.package
+        )));
+    };
+    // Each process gets its own host-only listener, mounted alone at
+    // `/data/acos-launch.sock` in that process's sandbox.
+    let peer_sock_dir = ShortSocketDir::new_named("peer").map_err(Error::Io)?;
+    let peer_sock = peer_sock_dir
+        .0
+        .join(format!("peer-tag-{}.sock", spec.tag));
+    let listener = listen(&peer_sock.to_string_lossy()).map_err(Error::Io)?;
+    unsafe {
+        let flags = libc::fcntl(listener, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(listener, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            let e = std::io::Error::last_os_error();
+            libc::close(listener);
+            return Err(Error::Io(e));
+        }
+    }
+    let mut cmd = shared.command(spec, app_meta, providers, &peer_sock)?;
     let argv = format!("{cmd:?}");
     let scope_info = std::fs::canonicalize(&spec.run_root)
         .unwrap_or_else(|_| spec.run_root.clone())
         .join("cgroup");
-    let (mut child, cgroup) = crate::cgroup::spawn_scoped(
+    let spawn_result = crate::cgroup::spawn_scoped(
         crate::cgroup::MemoryLimits::from_env()?,
         scope_info,
         &cmd,
@@ -1092,8 +1115,22 @@ fn spawn_secondary(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
         },
-    )?;
+    );
+    let (mut child, cgroup) = match spawn_result {
+        Ok(value) => value,
+        Err(error) => {
+            unsafe { libc::close(listener) };
+            return Err(error);
+        }
+    };
     let pid = child.id() as i32;
+    shared.listeners.register(
+        listener,
+        spec.tag,
+        spec.package.clone(),
+        uid as u32,
+        Some(pid),
+    );
     // U2: the secondary's stdin is its owned control channel. Keep the writer
     // here; it is closed explicitly when this process exits or is killed.
     let control = child.stdin.take().map(GuestProbeChannel::pipe);
@@ -1132,6 +1169,7 @@ fn spawn_secondary(
     );
     Ok(SecondaryGuest {
         spec: spec.clone(),
+        _peer_sock_dir: peer_sock_dir,
         child,
         cgroup,
         pid,
@@ -2432,8 +2470,22 @@ pub(crate) fn launch_session(
     crate::stage("props-logd");
 
     // --- peer (in-process, real ServiceHost) -------------------------------
-    let sock = sockets.0.join("peer.sock");
+    // Direct launches use a host-only directory per process and mount only
+    // that process's socket file at `/data/acos-launch.sock`. A zygote session
+    // keeps its existing session-owned socket path (the contract publishes it).
+    let direct_peer_sock_dir = if session_dir.is_some() {
+        None
+    } else {
+        Some(ShortSocketDir::new_named("peer").map_err(Error::Io)?)
+    };
+    let sock = match (&session_dir, &direct_peer_sock_dir) {
+        (Some(_), _) => sockets.0.join("peer.sock"),
+        (None, Some(dir)) => dir.0.join("peer-tag-0.sock"),
+        (None, None) => return Err(Error::Layout("missing peer socket directory".into())),
+    };
     let _ = fs::remove_file(&sock);
+    let authorized_listeners =
+        acos_binder_peer::AuthorizedListeners::new().map_err(Error::Io)?;
     let listener = listen(&sock.to_string_lossy()).map_err(Error::Io)?;
     // A guest that dies before connecting (fail-closed guard, SIGSYS audit)
     // leaves a blocking `accept()` with no peer to finish it. Make the listener
@@ -2687,6 +2739,7 @@ pub(crate) fn launch_session(
         Arc::clone(&atms.orientation_targets)
     };
     let (orientation_tx, orientation_rx) = mpsc::sync_channel::<()>(1);
+    let listeners_for_peer = authorized_listeners.clone();
     let peer_thread = std::thread::spawn(move || {
         let summary = (|| -> std::io::Result<PeerSummary> {
             // The real ServiceHost, with its package manager pointed at the APK
@@ -2694,6 +2747,7 @@ pub(crate) fn launch_session(
             // `getApplicationInfo` and must get the real package, not the
             // hello-views fixture (and never a fabricated null).
             let mut peer = Peer::with_host(peer_host, Some(peer_log));
+            peer.set_enforce_authorized_processes(true);
             let mut peer_registry = peer_registry;
             // MPROC2 step 3a + ADR-0029 item 4 in one loop: the session serves N
             // tagged driver connections (one per app process) and the launcher's
@@ -2814,9 +2868,9 @@ pub(crate) fn launch_session(
                     }
                 }
             };
-            let served = acos_binder_peer::serve::serve_with_control(
+            let served = acos_binder_peer::serve::serve_with_authorized_listeners(
                 &mut peer,
-                listener,
+                listeners_for_peer,
                 &peer_stop,
                 Some(&mut sink),
                 Some(control_wake_fd),
@@ -3105,6 +3159,12 @@ pub(crate) fn launch_session(
     // directory already exists (the driver prepared it); the guest argv is one
     // argument per line (the 15 production arguments).
     if let Some(dir) = &session_dir {
+        let Some(uid) = primary_uid else {
+            return Err(Error::Layout(format!(
+                "session primary package {package} has no package-manager uid"
+            )));
+        };
+        authorized_listeners.register(listener, 0, package.clone(), uid, None);
         write_zygote_session(
             dir,
             &run,
@@ -3146,7 +3206,7 @@ pub(crate) fn launch_session(
         gralloc: shims.gralloc.clone(),
         native_lib_root: native_lib_root.clone(),
         sockets: sockets.0.clone(),
-        sock: sock.clone(),
+        listeners: authorized_listeners.clone(),
         overlays: overlays.guest_arg(),
         resume_ms,
         geometry: [
@@ -3698,6 +3758,14 @@ pub(crate) fn launch_session(
         },
     )?;
     let pid = child.id() as i32;
+    if session_dir.is_none() {
+        let Some(uid) = primary_uid else {
+            return Err(Error::Layout(format!(
+                "primary package {package} has no package-manager uid"
+            )));
+        };
+        authorized_listeners.register(listener, 0, package.clone(), uid, Some(pid));
+    }
     crate::stage("guest-spawned");
     // Bounded capture (R1): a guest that loops on printf costs at most the cap.
     let cap = stream_cap_from_env();

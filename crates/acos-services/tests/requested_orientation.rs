@@ -346,18 +346,31 @@ fn invalid_caller_is_rejected_with_security_exception() {
         "unexpected error: {error:?}"
     );
 
-    // The system identity (0, 0) passes the ownership check.
-    set_orientation(
-        &mut service,
-        activity,
-        SCREEN_ORIENTATION_PORTRAIT,
-        0,
-        0,
-    )
-    .expect("system caller may set orientation");
+    // Unauthenticated (0, 0) and the u32::MAX sentinel are not implicit
+    // system authority: both are rejected and the state is unchanged.
+    for (uid, pid) in [(0, 0), (0, PID_A), (u32::MAX, PID_A)] {
+        let error = set_orientation(
+            &mut service,
+            activity,
+            SCREEN_ORIENTATION_PORTRAIT,
+            uid,
+            pid,
+        )
+        .expect_err("unauthenticated caller must not set orientation");
+        assert_eq!(error.exception_code(), EX_SECURITY);
+        assert!(
+            matches!(
+                &error,
+                ServiceError::Android { code, message }
+                    if *code == EX_SECURITY && message.contains("cannot access activity token")
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
     assert_eq!(
         get_orientation(&mut service, activity, UID_A, PID_A).expect("owner getter"),
-        SCREEN_ORIENTATION_PORTRAIT
+        SCREEN_ORIENTATION_UNSPECIFIED,
+        "rejected setters must not save the request"
     );
 }
 
