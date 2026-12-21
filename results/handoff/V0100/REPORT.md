@@ -5927,3 +5927,123 @@ Raw JSON and stderr captures are at `/home/user/acos-evidence/v0100/MA/negative/
 - Wakeups are not directly available in this container sampler; every row records `null` plus the reason. Voluntary context switches are reported instead.
 - One keystore c5 unused launch sample has a 759 ms launch outlier; the median remains 366.53 ms and no sample failed. Raw arrays remain in the archived batch JSON.
 - Layout check and `git diff --check` validation are recorded in the final task response. Only this report file is committed. Local disposable `.cache/target` is removed after evidence collection; shared module inputs remain intact.
+
+## MG8 · Measure the GMS matrix in the isolated runner
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-mg8` |
+| Base | `50e28999330114b5b51bfd93f0a0961ac4e376c3` |
+| Head | This commit (report only) |
+| Scope | 12 isolated container batches: 5 GMS arms, 30 fresh reps per arm at `c=1` and `c=5` |
+| Batch contract | All 12 batches PASS: `complete=true isolation=container errors=[] failures=[] off_work=0 egress_attempts=0 retries=0` |
+| Samples | 300/300 valid samples (30 per arm per concurrency); 0 failures |
+| Warm updates | `c=1`: 120 per active arm (360 total); `c=5`: 600 per active arm (1800 total) |
+| Idle phase | 60.000 s real idle on batch 1 rep 5 for all 5 arms at both `c=1` and `c=5`; 851-1097 ticks, `counters_complete=true` |
+| Product/runner changes | None. Only `results/handoff/V0100/REPORT.md` is committed |
+| Layout and diff | `tools/verify/check-layout.sh` -> `check-layout: ok`; `git diff --check` -> exit 0 |
+| Evidence | `/home/user/acos-evidence/v0100/MG8/c{C}-b{B}/` (batch JSON, `run.log`, `manifest.json`, raw `modules/` artifacts) |
+
+### Inputs and identity
+
+- No ACOS binary was rebuilt. Staged `reference` and `candidate` binary SHA-256 values matched `manifest.json` before the batches.
+- Pre-MG8 MA manifest and workload inputs were backed up to `/home/user/acos-evidence/v0100/MG8/pre-mg8-ma-inputs-backup/`.
+- Shared module inputs were staged as regular files under `/home/user/acos/.cache/module-inputs/`; the worktree `.cache/module-inputs` is a symlink to that directory.
+- Manifest identity for every batch: `manifest_sha256=50127d635f017a895f3a04e40a5401e5f25d42c4ddd1e5302ddd05e8a30c3812`, `workload_sha256=5fa3a687dff0b9f94b69df564f0fe283690ef6cb1fea1ca1ee63b1a98e05d114` (unchanged tiny `/bin/sh` wrapper `workload.py`), `workload_impl` SHA-256 `f0cb56dd3e12af46f57c01e157124b691f9be4bc09060a44ba2072bfaa67e5d0`.
+- Staged input hashes:
+  - `fixtures/gms-fused-probe.apk`: `102823245aa24b203be8c4491f7dce340722de4203d702a44b7d190dadc3cbcb`
+  - `fixtures/gms-fcm-probe.apk`: `34f1485ae8e0245fbdad3c0d69a67c610ceb6e891b4cccf6e50a72e62ce3cc2b`
+  - `fixtures/permissioncontroller.apk`: `a0920c56f9eab7233c5ded4176061e8912bdd51fbeb09a34e08f7bfa0f76f444`
+  - `microg/com.google.android.gms-252432036.apk`: `1094fa60ace2367ac52bd08d1bd4f33fa8144ba930e355121b28234b8ebbf382`
+  - `microg/com.android.vending-84022636.apk`: `3f1bde2f72bca746fbb53b61a32c2a85fcb026f886ee96d6fe9a05de9a6c6d5b`
+- `workload_impl.py` was extended for `--mode matrix`. All launches pass `idle_kill_seconds: 0`; network is `off` for every arm. `candidate-off` and `microg-installed-unused` use `events: []`; active arms record paired dispatch/callback events per Session.
+
+| Arm | Binary | Services | Primary APK | Extra APKs | Module row | Warm operation |
+|---|---|---|---|---|---|---|
+| `reference` | frozen `reference` | gms scripted (`fcm.token=first-token-abc123`) | `gms-fcm-probe.apk` | none | `gms:scripted` attached | 4 `refresh` taps (req 102..105) |
+| `candidate-off` | frozen `candidate` | none | `counter.apk` | none | `gms:off` detached | 4 `Increment` taps |
+| `scripted-fcm` | frozen `candidate` | gms scripted (`fcm.token=first-token-abc123`) | `gms-fcm-probe.apk` | none | `gms:scripted` attached | 4 `refresh` taps (req 102..105) |
+| `microg-installed-unused` | frozen `candidate` | none | `counter.apk` | stock microG gms + vending | `gms:off` detached, `installed_packages` both packages | 4 `Increment` taps |
+| `microg-active` | frozen `candidate` | location scripted, `system.permissions` real grant, gms microg | `gms-fused-probe.apk` | none | `gms:microg` attached, `fidelity_label=gms:microg+spoofed-signature` | 4 track points B/C/D/G at 700 ms interval |
+
+`microg-installed-unused` install proof is checked per rep: the launch reply `extra_apks` paths equal the requested staged paths, each file SHA-256 matches the staged hash, and the launcher log contains `extra package installed com.google.android.gms` and `extra package installed com.android.vending`. The module row records `installed_packages=["com.android.vending","com.google.android.gms"]`.
+
+### Results by concurrency
+
+`launch_ms` is the raw socket launch request latency (includes extra APK install for `microg-installed-unused`). `first_frame_ms` is the launch `first_frame` stage. `cold_bind_ms` is connected/bound log time minus launch send. `first_reply_ms` is the FCM reply 101 latency for the scripted arms. `first_fix_ms` is the microG first-fix callback latency. `cold dispatch->callback` is the FCM `send req=101` to `reply req=101` pair, or the microG `btn_last` tap send to the `last=...` callback. Warm `dispatch->callback` and `warm op ms` are per-update medians across all recorded updates; for `microg-active` both columns are the track dispatch-to-callback latency. Log wall milliseconds are converted with one offset (`time.time_ns() - time.monotonic_ns()`). `events` is the total paired event count across 30 samples (`c=1`: 10 per active sample; `c=5`: 50 per active sample because each sample has five Sessions).
+
+#### `c=1`
+
+Batch contract for every batch `b1..b6`: `complete=true isolation=container errors=[] failures=[] off_work=0 egress_attempts=0 retries=0`.
+
+| arm | n | launch ms med/p95 | first_frame ms med | cold_bind ms med | first_fix ms med | first_reply ms med | install ms med | cold dispatch->callback ms med/p95 | warm updates | warm dispatch->callback ms med/p95 | warm op ms med/p95 | silence ms med | events | module | off_work |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `reference` | 30 | 372.77/413.12 | 224 | 202.44 | - | 219.94 | - | 17.50/19.00 | 120 | 18.00/19.00 | 31.15/50.88 | - | 300 | `gms:scripted` attached=True | 0 |
+| `candidate-off` | 30 | 371.84/398.45 | 223 | - | - | - | - | -/- | 0 | -/- | 32.08/48.36 | - | 0 | `gms:off` attached=False | 0 |
+| `scripted-fcm` | 30 | 371.99/398.04 | 222 | 198.92 | - | 217.05 | - | 18.00/19.00 | 120 | 18.00/19.00 | 30.73/51.10 | - | 300 | `gms:scripted` attached=True | 0 |
+| `microg-installed-unused` | 30 | 1478.96/1637.79 | 1330 | - | - | - | 792.43 | -/- | 0 | -/- | 32.80/46.97 | - | 0 | `gms:off` attached=False installed=`com.android.vending,com.google.android.gms` | 0 |
+| `microg-active` | 30 | 1964.35/2139.54 | 1814 | 2525.94 | 2558.58 | - | - | 48.03/103.57 | 120 | 2.00/3.00 | 2.00/3.00 | 1800.07 | 300 | `gms:microg` attached=True fidelity=`gms:microg+spoofed-signature` | 0 |
+
+Phase resource medians (`ticks / CPU ticks / RSS MiB / PSS MiB / voluntary context switches`):
+
+| arm | cold | warm |
+|---|---|---|
+| `reference` | 5 / 9 / 216.3 / 97.6 / 292 | 19 / 16 / 228.5 / 221.9 / 284 |
+| `candidate-off` | 5 / 9 / 214.3 / 123.0 / 314 | 19 / 10 / 226.9 / 212.6 / 222 |
+| `scripted-fcm` | 5 / 10 / 216.2 / 125.5 / 304 | 19 / 17 / 228.5 / 222.7 / 355 |
+| `microg-installed-unused` | 7 / 10 / 214.9 / 209.2 / 298 | 19 / 10 / 218.9 / 213.1 / 154 |
+| `microg-active` | 37 / 46 / 242.9 / 222.4 / 1508 | 100 / 19 / 237.7 / 152.0 / 674 |
+
+#### `c=5`
+
+Batch contract for every batch `b1..b6`: `complete=true isolation=container errors=[] failures=[] off_work=0 egress_attempts=0 retries=0`.
+
+| arm | n | launch ms med/p95 | first_frame ms med | cold_bind ms med | first_fix ms med | first_reply ms med | install ms med | cold dispatch->callback ms med/p95 | warm updates | warm dispatch->callback ms med/p95 | warm op ms med/p95 | silence ms med | events | module | off_work |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `reference` | 30 | 381.94/409.71 | 238 | 220.51 | - | 239.84 | - | 19.00/20.55 | 600 | 18.00/20.00 | 41.54/54.13 | - | 1500 | `gms:scripted` attached=True | 0 |
+| `candidate-off` | 30 | 385.07/399.29 | 236 | - | - | - | - | -/- | 0 | -/- | 46.25/54.26 | - | 0 | `gms:off` attached=False | 0 |
+| `scripted-fcm` | 30 | 376.46/398.21 | 234 | 218.38 | - | 238.38 | - | 19.00/21.00 | 600 | 18.00/20.00 | 45.72/54.61 | - | 1500 | `gms:scripted` attached=True | 0 |
+| `microg-installed-unused` | 30 | 1916.14/2064.12 | 1769 | - | - | - | 1192.39 | -/- | 0 | -/- | 44.86/51.47 | - | 0 | `gms:off` attached=False installed=`com.android.vending,com.google.android.gms` | 0 |
+| `microg-active` | 30 | 2408.86/2554.52 | 2250 | 3074.17 | 3126.18 | - | - | 183.38/237.07 | 600 | 2.00/3.00 | 2.00/3.00 | 1800.07 | 1500 | `gms:microg` attached=True fidelity=`gms:microg+spoofed-signature` | 0 |
+
+Phase resource medians (`ticks / CPU ticks / RSS MiB / PSS MiB / voluntary context switches`):
+
+| arm | cold | warm |
+|---|---|---|
+| `reference` | 5 / 60 / 1065.5 / 359.2 / 1838 | 15 / 97 / 1088.3 / 370.2 / 1177 |
+| `candidate-off` | 5 / 60 / 1059.3 / 268.9 / 1858 | 15 / 72 / 1081.6 / 369.6 / 899 |
+| `scripted-fcm` | 4 / 60 / 1067.6 / 269.5 / 1995 | 15 / 98 / 1088.5 / 371.5 / 1174 |
+| `microg-installed-unused` | 6 / 42 / 1064.5 / 353.4 / 860 | 15 / 66 / 1087.9 / 368.7 / 756 |
+| `microg-active` | 27 / 296 / 1142.0 / 406.5 / 5875 | 74 / 126 / 1142.4 / 327.8 / 2536 |
+
+### Real idle phase
+
+The sampler `idle` phase ran only for batch 1 rep 5 after the warm phase ended, for 60 s, before the workload finished. Every arm at both concurrencies produced an `idle` phase with `counters_complete=true` and `wakeups=null`.
+
+| concurrency | arm | idle duration s | idle ticks | idle CPU ticks | idle RSS MiB | idle PSS MiB | idle vol ctxt | wakeups |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `reference` | 60.000071 | 1097 | 13 | 219.4 | 213.7 | 114 | null |
+| 1 | `candidate-off` | 60.000083 | 1094 | 6 | 217.3 | 211.6 | 15 | null |
+| 1 | `scripted-fcm` | 60.000078 | 1093 | 13 | 218.7 | 212.9 | 333 | null |
+| 1 | `microg-installed-unused` | 60.000067 | 1084 | 7 | 215.8 | 210.2 | 14 | null |
+| 1 | `microg-active` | 60.000083 | 1039 | 7 | 227.1 | 141.1 | 14 | null |
+| 5 | `reference` | 60.000083 | 973 | 52 | 1088.7 | 371.1 | 472 | null |
+| 5 | `candidate-off` | 60.000077 | 974 | 23 | 1063.4 | 354.0 | 69 | null |
+| 5 | `scripted-fcm` | 60.000082 | 992 | 55 | 1084.1 | 365.3 | 413 | null |
+| 5 | `microg-installed-unused` | 60.000089 | 947 | 19 | 1077.9 | 354.7 | 70 | null |
+| 5 | `microg-active` | 60.000087 | 851 | 23 | 1118.3 | 309.7 | 128 | null |
+
+### Raw sample counts and failures
+
+Every batch has 25 valid samples (5 reps x 5 arms), and all 12 batches are archived with `matrix.json`, `run.log`, a copy of the final `manifest.json`, and raw `modules/` artifacts (25 `result.json` files per batch). Total: 300 valid samples (150 per concurrency; 30 per arm per concurrency), 0 failures, 0 retries. Every sample retains `pid_set_complete=true`, `sampler_ticks > 0`, `sampler_errors=[]`, `off_work=0`, `egress_attempts=0`, `network=off`, and the exact module row shown above. Silence arms have `events=[]`; active arms have paired dispatch/callback IDs only. No canonical sample failed. The earlier single-rep smoke runs (`MG8.smoke*`) validated the workload and are not counted in these tables.
+
+### Regression, metrics impact, and limitations
+
+- No product code or runner code changed. `tools/bench/run-metrics.py` and `tools/bench/isolated/run.sh` were not edited. The shared module input `workload_impl.py` and its manifest hash changed outside git; the committed wrapper hash `workload_sha256` is unchanged.
+- `reference` and `scripted-fcm` agree for the scripted FCM path: `c=1` launch medians 372.77 vs 371.99 ms, first reply 219.94 vs 217.05 ms, warm callback 18 vs 18 ms; `c=5` launch 381.94 vs 376.46 ms, first reply 239.84 vs 238.38 ms, warm callback 18 vs 18 ms.
+- `candidate-off` and `microg-installed-unused` do no GMS work: zero active events, zero warm updates, `off_work=0`, `gms:off` detached. Installing stock microG adds launch/install cost (install median 792.43 ms at `c=1`, 1192.39 ms at `c=5`) and records both installed packages, but does not attach the module.
+- `microg-active` attaches the real microG profile with `fidelity_label=gms:microg+spoofed-signature`. Cold first fix median is 2558.58 ms (`c=1`) and 3126.18 ms (`c=5`); cold tap-to-callback median is 48.03 ms (`c=1`) and 183.38 ms (`c=5`). Warm track dispatch-to-callback is 2.00 ms median (3.00 ms p95) at both concurrencies. After stop, setting point E and waiting 1.8 s leaves `LOC updates=count=4` (silence median 1800.07 ms).
+- Warm updates exceed the requirement: active arms produce 120 updates each at `c=1` (360 total) and 600 each at `c=5` (1800 total), from 30 fresh reps per arm per concurrency.
+- Limitations: `wakeups` is `null` with the sampler reason in every phase; callback timings use ms-resolution logcat timestamps converted to monotonic time with one per-run offset, so sub-millisecond callback differences are not resolved. The idle phase is recorded only on batch 1 rep 5 as specified. Raw evidence stays outside git under `/home/user/acos-evidence/v0100/MG8/`. Only this report file is committed; disposable worktree `.cache/target` is removed after evidence collection and shared module inputs remain intact.
