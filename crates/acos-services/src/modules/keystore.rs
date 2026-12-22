@@ -76,7 +76,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use acos_parcel::Parcel;
@@ -566,6 +566,12 @@ struct KeystoreState {
     mint_seq: u64,
     op_seq: u64,
     loaded: bool,
+    /// The guest's wall-clock offset (`ServiceHost::guest_clock_offset_ms`):
+    /// key validity follows the clock the app sees after `set_time`.
+    clock_offset_ms: Arc<AtomicI64>,
+    /// The activity manager's process table: `set_time` shifts only the primary
+    /// Guest App Process, so only that caller's pid gets the offset.
+    processes: Option<Arc<Mutex<crate::atms::AtmsState>>>,
 }
 
 struct KeystoreOwnerService {
@@ -616,7 +622,12 @@ struct KeySpecRequest {
 }
 
 impl KeystoreOwnerService {
-    fn new(vault: Option<PathBuf>, pms: Option<Arc<Mutex<crate::pms::PmsState>>>) -> Self {
+    fn new(
+        vault: Option<PathBuf>,
+        pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
+        clock_offset_ms: Arc<AtomicI64>,
+        processes: Option<Arc<Mutex<crate::atms::AtmsState>>>,
+    ) -> Self {
         Self {
             state: KeystoreState {
                 vault,
@@ -629,8 +640,25 @@ impl KeystoreOwnerService {
                 mint_seq: 0,
                 op_seq: 0,
                 loaded: false,
+                clock_offset_ms,
+                processes,
             },
         }
+    }
+
+    /// The wall clock process `caller_pid` sees: shifted for the primary Guest
+    /// App Process, the Host clock for every other or unrecorded process.
+    fn caller_now_ms(&self, caller_pid: i32) -> i64 {
+        let offset = self.state.clock_offset_ms.load(Ordering::Relaxed);
+        let shifted = offset != 0
+            && self.state.processes.as_ref().is_some_and(|processes| {
+                processes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .process(crate::atms::PRIMARY_PROCESS_TAG)
+                    .is_some_and(|primary| primary.pid == caller_pid)
+            });
+        now_ms().saturating_add(if shifted { offset } else { 0 })
     }
 
     fn session_nonce() -> [u8; 32] {
@@ -1638,8 +1666,9 @@ impl KeystoreOwnerService {
         let record = self
             .authorize(handle_id, generation, owner_uid, &owner_pkg)?
             .clone();
+        let now = self.caller_now_ms(caller_pid);
         let (effective_iv, effective_tag_len, effective_oaep) =
-            match validate_operation_begin(&record, kind, &transform, &iv, tag_len, &oaep) {
+            match validate_operation_begin(&record, kind, &transform, &iv, tag_len, &oaep, now) {
                 Ok(value) => value,
                 Err(refusal) => {
                     return Ok(OwnerReply::Operation {
@@ -1790,7 +1819,11 @@ impl KeystoreOwnerService {
         let record = self
             .authorize(op.handle_id, op.generation, owner_uid, &owner_pkg)?
             .clone();
-        if let Err(refusal) = check_validity(&record.meta, op.kind == OpKind::CipherDecrypt) {
+        if let Err(refusal) = check_validity(
+            &record.meta,
+            op.kind == OpKind::CipherDecrypt,
+            self.caller_now_ms(caller_pid),
+        ) {
             return Ok(OwnerReply::Operation {
                 op_id: 0,
                 status: refusal.code,
@@ -2037,8 +2070,7 @@ fn implicit_hmac_digest(alg: &str) -> Option<&'static str> {
     }
 }
 
-fn check_validity(meta: &KeyMeta, consumption: bool) -> KsResult<()> {
-    let now = now_ms();
+fn check_validity(meta: &KeyMeta, consumption: bool, now: i64) -> KsResult<()> {
     if meta.valid_start > 0 && now < meta.valid_start {
         return Err(KsRefusal::new(
             op_status::KEY_NOT_YET_VALID,
@@ -2114,6 +2146,7 @@ fn validate_operation_begin(
     iv: &[u8],
     tag_len: usize,
     oaep: &OaepParameterSet,
+    now: i64,
 ) -> KsResult<(Vec<u8>, usize, (Option<String>, Option<String>))> {
     let meta = &record.meta;
     let has_oaep_parameters =
@@ -2140,7 +2173,7 @@ fn validate_operation_begin(
                     "key algorithm cannot perform MAC",
                 ));
             }
-            check_validity(meta, false)?;
+            check_validity(meta, false, now)?;
             require_purpose(meta, PURPOSE_SIGN)?;
             if !meta.alg.eq_ignore_ascii_case(transform) {
                 return Err(KsRefusal::new(
@@ -2175,7 +2208,7 @@ fn validate_operation_begin(
                     "key is not an asymmetric signing key",
                 ));
             }
-            check_validity(meta, false)?;
+            check_validity(meta, false, now)?;
             require_purpose(meta, PURPOSE_SIGN)?;
             let Some((digest, key_alg, padding)) = parse_sig_transform(transform) else {
                 return Err(KsRefusal::new(
@@ -2228,7 +2261,7 @@ fn validate_operation_begin(
         }
         OpKind::CipherEncrypt | OpKind::CipherDecrypt => {
             let encrypting = kind == OpKind::CipherEncrypt;
-            check_validity(meta, !encrypting)?;
+            check_validity(meta, !encrypting, now)?;
             require_purpose(
                 meta,
                 if encrypting {
@@ -4422,10 +4455,16 @@ impl Module for KeystoreModule {
                     .string(VAULT_DIR_KEY)
                     .filter(|value| !value.is_empty())
                     .map(PathBuf::from);
+                let processes = host.ams_state();
                 host.register_dynamic_named(
                     SERVICE_NAME,
                     SERVICE_DESCRIPTOR,
-                    Box::new(KeystoreOwnerService::new(vault, pms)),
+                    Box::new(KeystoreOwnerService::new(
+                        vault,
+                        pms,
+                        Arc::clone(host.guest_clock_offset_ms()),
+                        processes,
+                    )),
                 );
             }
             _ => {}

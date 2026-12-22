@@ -4723,9 +4723,10 @@ struct ProbeSample {
     /// how many of those failed. `None` when the guest did not report.
     window_cmd: Option<WindowCmdCounters>,
     time_cmd: Option<GuestCmdCounters>,
-    /// The guest's finished/failed LOCALE and DENSITY command counters.
+    /// The guest's finished/failed LOCALE, DENSITY and THEME command counters.
     locale_cmd: Option<GuestCmdCounters>,
     density_cmd: Option<GuestCmdCounters>,
+    theme_cmd: Option<GuestCmdCounters>,
     /// U3: the rotation the guest had applied when it walked this sample.
     rotation: Option<u8>,
     /// U3: the guest's finished/failed ROTATE command counters at the start of
@@ -4819,11 +4820,11 @@ fn cmd_ack(counters: Option<&GuestCmdCounters>, sent: u64, failed_seen: u64) -> 
     }
 }
 
-/// The guest's post-apply sample, or why a live LOCALE/DENSITY change was
+/// The guest's post-apply sample, or why a live LOCALE/DENSITY/THEME change was
 /// refused: a session error code and its text.
 type ConfigAck = std::result::Result<ProbeSample, (&'static str, String)>;
 
-/// Send one LOCALE or DENSITY line to the guest and wait for *its own*
+/// Send one LOCALE, DENSITY or THEME line to the guest and wait for *its own*
 /// acknowledgement. Only the command's done/failed counter (`counters`) proves
 /// the guest processed it: a newer probe from an animation or a wake does not.
 /// Returns the post-apply sample, or the refusal the caller must roll back on.
@@ -4872,6 +4873,16 @@ fn send_config_command(
         "NO_FRESH_TREE",
         format!("the guest published no probe sample acknowledging `{line}`"),
     ))
+}
+
+/// The refusal of a live LOCALE/DENSITY/THEME change. The Session Controller
+/// restored its own state; nobody checked the guest, which may have applied part
+/// of the change or may still apply it after the wait ended.
+fn config_refusal(cmd: &str, code: &str, error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false, "cmd": cmd, "code": code, "error": error,
+        "rollback": {"session_controller": "restored", "guest": "unknown"},
+    })
 }
 
 /// Apply a live display change to the WMS, run `send`, and restore the previous
@@ -6518,6 +6529,7 @@ fn drain_tee_lines<R: std::io::Read>(
                     let time_cmd = value.get("time_cmd").and_then(GuestCmdCounters::parse);
                     let locale_cmd = value.get("locale_cmd").and_then(GuestCmdCounters::parse);
                     let density_cmd = value.get("density_cmd").and_then(GuestCmdCounters::parse);
+                    let theme_cmd = value.get("theme_cmd").and_then(GuestCmdCounters::parse);
                     let rotation = value
                         .get("rotation")
                         .and_then(|v| v.as_u64())
@@ -6613,6 +6625,7 @@ fn drain_tee_lines<R: std::io::Read>(
                             time_cmd,
                             locale_cmd,
                             density_cmd,
+                            theme_cmd,
                             rotation,
                             rotation_cmd,
                         };
@@ -12129,6 +12142,7 @@ fn interactive_serve(
     let mut time_failed_seen: u64 = 0;
     let mut locale_cmds_sent: u64 = 0;
     let mut density_cmds_sent: u64 = 0;
+    let mut theme_cmds_sent: u64 = 0;
     let mut pending_split_focus: Option<(String, String)> = None;
     let startup_deadline = started + startup_budget;
     // P9: the drain thread signals this on every parsed probe sample, so the
@@ -13516,60 +13530,37 @@ fn interactive_serve(
                     acos_services::declared::MODE_NIGHT_NO
                 };
                 let ui_mode = acos_services::declared::ui_mode_for_night_mode(night_mode);
-                let previous_ui_mode = live
-                    .wms
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .wm
-                    .ui_mode;
-                let (previous_night_mode, previous_custom_night_mode_type) = {
-                    let state = live
+                let previous_night = {
+                    let mut state = live
                         .uimode
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    (state.night_mode, state.custom_night_mode_type)
+                    let previous = (state.night_mode, state.custom_night_mode_type);
+                    state.set_night_mode(night_mode);
+                    previous
                 };
-                live.wms
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .wm
-                    .set_ui_mode(ui_mode);
-                live.uimode
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .set_night_mode(night_mode);
-                let before = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
-                {
-                    use std::io::Write;
-                    let _ = writeln!(writer, "THEME {next_theme}");
-                    let _ = writer.flush();
-                }
-                let deadline = Instant::now() + frame_wait;
-                let mut fresh = None;
-                let mut replied = false;
-                while Instant::now() < deadline {
-                    if let Some(sample) = latest_probe(probe_state) {
-                        if sample.seq > before {
-                            fresh = Some(sample);
-                            break;
-                        }
-                    }
-                    if let Ok(Some(status)) = child.try_wait() {
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": "GUEST_EXITED",
-                            "error": format!(
-                                "the guest exited before it published a themed probe: {status}"
-                            ),
-                        });
-                        protocol_write(&reply);
-                        evidence.push(reply);
-                        replied = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                match fresh {
-                    Some(sample) => {
+                let outcome = with_wms_rollback(
+                    &live.wms,
+                    |wms| {
+                        let previous = wms.wm.ui_mode;
+                        wms.wm.set_ui_mode(ui_mode);
+                        previous
+                    },
+                    |wms, previous| wms.wm.set_ui_mode(previous),
+                    || {
+                        send_config_command(
+                            writer,
+                            &format!("THEME {next_theme}"),
+                            &mut theme_cmds_sent,
+                            probe_state,
+                            |sample| sample.theme_cmd.as_ref(),
+                            || child.try_wait().ok().flatten(),
+                            frame_wait,
+                        )
+                    },
+                );
+                match outcome {
+                    Ok(sample) => {
                         current_theme = next_theme;
                         secondary.shared.theme = next_theme;
                         let mut reply = serde_json::json!({
@@ -13589,29 +13580,17 @@ fn interactive_serve(
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
-                    None => {
-                        live.wms
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .wm
-                            .set_ui_mode(previous_ui_mode);
+                    Err((code, error)) => {
                         {
                             let mut state = live
                                 .uimode
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            state.night_mode = previous_night_mode;
-                            state.custom_night_mode_type = previous_custom_night_mode_type;
+                            (state.night_mode, state.custom_night_mode_type) = previous_night;
                         }
-                        if !replied {
-                            let reply = serde_json::json!({
-                                "ok": false, "cmd": cmd, "code": "NO_FRESH_TREE",
-                                "error": "the guest published no probe sample after the theme change",
-                                "rolled_back": true,
-                            });
-                            protocol_write(&reply);
-                            evidence.push(reply);
-                        }
+                        let reply = config_refusal(cmd, code, &error);
+                        protocol_write(&reply);
+                        evidence.push(reply);
                     }
                 }
             }
@@ -13729,17 +13708,14 @@ fn interactive_serve(
                                 "probe_seq": sample.seq,
                                 "frame_seq": latest_generation(live),
                                 "tree": sample.tree,
-                                "rolled_back": false,
+                                "rollback": {"session_controller": "kept", "guest": "applied"},
                             });
                             protocol_write(&reply);
                             evidence.push(reply);
                         }
                     }
                     Err((code, error)) => {
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": code, "error": error,
-                            "rolled_back": true,
-                        });
+                        let reply = config_refusal(cmd, code, &error);
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
@@ -13820,10 +13796,7 @@ fn interactive_serve(
                         evidence.push(reply);
                     }
                     Err((code, error)) => {
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": code, "error": error,
-                            "rolled_back": true,
-                        });
+                        let reply = config_refusal(cmd, code, &error);
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
@@ -16232,6 +16205,11 @@ fn service_request(
             if let Some(started) = peer.host_mut().started_services_status() {
                 if let Some(obj) = body.as_object_mut() {
                     obj.insert("started_services".into(), started);
+                }
+            }
+            if let Some(warning) = peer.host_mut().protected_broadcast_warning() {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("warnings".into(), serde_json::json!([warning]));
                 }
             }
             Ok(body)

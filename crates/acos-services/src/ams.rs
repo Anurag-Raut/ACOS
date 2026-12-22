@@ -2365,6 +2365,10 @@ pub struct AmsState {
     pub pending_manifest_receivers: Vec<PendingManifestReceiver>,
     /// Internal skip diagnostics for policy-filtered broadcast candidates.
     pub broadcast_skips: Vec<BroadcastSkipDiagnostic>,
+    /// The image's protected-broadcast list, or why it cannot be read, resolved
+    /// on the Session's first check that needs it.
+    protected_broadcasts:
+        std::sync::OnceLock<std::result::Result<&'static BTreeSet<String>, String>>,
     /// The session's one runtime-permission table (MODNOTIF2). Only the
     /// permission-controller request path in [`dispatch`] reads it; `None` in a
     /// bare unit-test state, where a request resolves as unsupported.
@@ -2526,6 +2530,66 @@ impl AmsState {
         }
     }
 
+    /// The image's protected-broadcast list. When it cannot be read, the first
+    /// call prints the Session's one [`Self::protected_broadcast_warning`].
+    fn framework_protected_broadcasts(&self) -> Option<&'static BTreeSet<String>> {
+        let mut first = false;
+        let list = self.protected_broadcasts.get_or_init(|| {
+            first = true;
+            framework_protected_broadcasts()
+        });
+        if first {
+            if let Some(warning) = self.protected_broadcast_warning() {
+                eprintln!("ACOSAMS warning {warning}");
+            }
+        }
+        list.as_ref().ok().copied()
+    }
+
+    /// The structured warning of a Session whose protected-broadcast checks fell
+    /// back to [`PROTECTED_BROADCAST_ACTIONS`]; `None` when the image's list was
+    /// read or no check needed it.
+    #[must_use]
+    pub fn protected_broadcast_warning(&self) -> Option<serde_json::Value> {
+        let reason = self.protected_broadcasts.get()?.as_ref().err()?;
+        Some(serde_json::json!({
+            "code": "PROTECTED_BROADCAST_LIST_UNAVAILABLE",
+            "reason": reason,
+            "builtin_actions": PROTECTED_BROADCAST_ACTIONS.len(),
+            "effect": "only the built-in protected broadcasts are refused for an app sender, and a receiver registered without RECEIVER_EXPORTED or RECEIVER_NOT_EXPORTED is not refused",
+        }))
+    }
+
+    /// `ActivityManagerService.broadcastIntentLocked`: only system code may send a
+    /// `<protected-broadcast>` of the framework manifest.
+    fn enforce_protected_broadcast(
+        &self,
+        intent: &IntentFacts,
+        sender: &BroadcastSender,
+    ) -> Result<()> {
+        let Some(action) = intent.action.as_deref() else {
+            return Ok(());
+        };
+        if caller_is_system(sender.uid) {
+            return Ok(());
+        }
+        if !PROTECTED_BROADCAST_ACTIONS.contains(&action)
+            && !self
+                .framework_protected_broadcasts()
+                .is_some_and(|list| list.contains(action))
+        {
+            return Ok(());
+        }
+        Err(ServiceError::Android {
+            code: crate::exception::EX_SECURITY,
+            message: format!(
+                "Permission Denial: not allowed to send broadcast {action} from pid={}, uid={}",
+                acos_parcel::calling_pid(),
+                sender.uid
+            ),
+        })
+    }
+
     fn validate_dynamic_registration(
         &self,
         uid: u32,
@@ -2573,7 +2637,7 @@ impl AmsState {
             });
         }
         if !receiver_is_null && explicit_export_state == 0 && change_applies {
-            if let Some(protected) = framework_protected_broadcasts() {
+            if let Some(protected) = self.framework_protected_broadcasts() {
                 let only_protected = !filter.actions.is_empty()
                     && filter.actions.iter().all(|action| protected.contains(action));
                 if !only_protected {
@@ -4630,7 +4694,7 @@ impl AmsState {
         sender: &BroadcastSender,
         options: BroadcastOptions<'_>,
     ) -> Result<i32> {
-        enforce_protected_broadcast(intent, sender)?;
+        self.enforce_protected_broadcast(intent, sender)?;
         if result_to != 0 {
             return Err(ordered_broadcast_unsupported());
         }
@@ -4980,19 +5044,31 @@ fn receiver_exported(flags: i32) -> bool {
     flags & RECEIVER_NOT_EXPORTED == 0
 }
 
-fn framework_protected_broadcasts() -> Option<&'static BTreeSet<String>> {
-    static PROTECTED: std::sync::OnceLock<Option<BTreeSet<String>>> = std::sync::OnceLock::new();
+/// The `<protected-broadcast>` names of a framework APK, or why they cannot be read.
+fn load_protected_broadcasts(
+    path: Option<std::path::PathBuf>,
+) -> std::result::Result<BTreeSet<String>, String> {
+    let path = path.ok_or_else(|| "framework-res.apk was not found".to_string())?;
+    let manifest = acos_apk::Apk::open(&path)
+        .and_then(|apk| apk.manifest())
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if manifest.protected_broadcasts.is_empty() {
+        return Err(format!("{}: no <protected-broadcast> entries", path.display()));
+    }
+    Ok(manifest.protected_broadcasts.into_iter().collect())
+}
+
+fn framework_protected_broadcasts() -> std::result::Result<&'static BTreeSet<String>, String> {
+    static PROTECTED: std::sync::OnceLock<std::result::Result<BTreeSet<String>, String>> =
+        std::sync::OnceLock::new();
     PROTECTED
         .get_or_init(|| {
-            let path = crate::workspace_path(".cache/boot/android-34/framework-res.apk")?;
-            let apk = acos_apk::Apk::open(path).ok()?;
-            let manifest = apk.manifest().ok()?;
-            if manifest.protected_broadcasts.is_empty() {
-                return None;
-            }
-            Some(manifest.protected_broadcasts.into_iter().collect())
+            load_protected_broadcasts(crate::workspace_path(
+                ".cache/boot/android-34/framework-res.apk",
+            ))
         })
         .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn broadcast_shares_identity(options: Option<&Bundle>) -> bool {
@@ -5000,30 +5076,6 @@ fn broadcast_shares_identity(options: Option<&Bundle>) -> bool {
         .and_then(|bundle| bundle.get(BROADCAST_OPTION_FLAGS))
         .and_then(Value::as_int)
         .is_some_and(|flags| flags & BROADCAST_FLAG_SHARE_IDENTITY != 0)
-}
-
-/// `ActivityManagerService.broadcastIntentLocked`: only system code may send a
-/// `<protected-broadcast>` of the framework manifest.
-fn enforce_protected_broadcast(intent: &IntentFacts, sender: &BroadcastSender) -> Result<()> {
-    let Some(action) = intent.action.as_deref() else {
-        return Ok(());
-    };
-    if caller_is_system(sender.uid) {
-        return Ok(());
-    }
-    if !PROTECTED_BROADCAST_ACTIONS.contains(&action)
-        && !framework_protected_broadcasts().is_some_and(|list| list.contains(action))
-    {
-        return Ok(());
-    }
-    Err(ServiceError::Android {
-        code: crate::exception::EX_SECURITY,
-        message: format!(
-            "Permission Denial: not allowed to send broadcast {action} from pid={}, uid={}",
-            acos_parcel::calling_pid(),
-            sender.uid
-        ),
-    })
 }
 
 fn ordered_broadcast_unsupported() -> ServiceError {
@@ -5284,7 +5336,7 @@ pub fn dispatch_with_caller(
                 Some(Value::StringArray(Some(items))) => items.iter().flatten().cloned().collect(),
                 _ => Vec::new(),
             };
-            enforce_protected_broadcast(&intent, &sender)?;
+            state.enforce_protected_broadcast(&intent, &sender)?;
             if sticky {
                 if result_to != 0 {
                     return Err(ordered_broadcast_unsupported());
@@ -5314,7 +5366,7 @@ pub fn dispatch_with_caller(
         "unbroadcastIntent" => {
             let intent = intent(1)?;
             let sender = state.sender_for_uid(acos_parcel::calling_uid());
-            enforce_protected_broadcast(&intent, &sender)?;
+            state.enforce_protected_broadcast(&intent, &sender)?;
             state.remove_sticky_broadcast_intent(&intent);
             Vec::new()
         }

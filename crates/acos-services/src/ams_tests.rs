@@ -2197,7 +2197,7 @@
             "android.intent.action.BOOT_COMPLETED",
         ];
         // Only in the image's own list, not in the built-in one.
-        if framework_protected_broadcasts().is_some() {
+        if framework_protected_broadcasts().is_ok() {
             actions.extend([
                 "android.intent.action.SCREEN_OFF",
                 "android.intent.action.PACKAGE_REPLACED",
@@ -2249,6 +2249,45 @@
             &broadcast_args(&IntentFacts::action("app.OWN"), None, false),
         );
         acos_parcel::registry::pop_calling_identity();
+    }
+
+    /// Without the image's list the built-in actions stay refused and the Session
+    /// carries one structured warning; with the list there is no warning.
+    #[test]
+    fn an_unreadable_protected_broadcast_list_is_reported_once_per_session() {
+        let missing = std::env::temp_dir().join("acos-no-such-framework-res.apk");
+        let reason = load_protected_broadcasts(Some(missing)).expect_err("no such file");
+        assert!(reason.contains("acos-no-such-framework-res.apk"), "{reason}");
+        assert!(load_protected_broadcasts(None).is_err());
+
+        let sender = BroadcastSender {
+            uid: 10_310,
+            package: "app.sender".into(),
+        };
+        let state = AmsState::new();
+        state.protected_broadcasts.set(Err(reason.clone())).unwrap();
+        for action in PROTECTED_BROADCAST_ACTIONS {
+            let error = state
+                .enforce_protected_broadcast(&IntentFacts::action(*action), &sender)
+                .expect_err("a built-in action stays protected");
+            assert_eq!(error.exception_code(), crate::exception::EX_SECURITY);
+        }
+        state
+            .enforce_protected_broadcast(&IntentFacts::action("app.OWN"), &sender)
+            .unwrap();
+        let warning = state.protected_broadcast_warning().expect("a warning");
+        assert_eq!(warning["code"], "PROTECTED_BROADCAST_LIST_UNAVAILABLE");
+        assert_eq!(warning["reason"], reason);
+
+        static LIST: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+        let list = LIST.get_or_init(|| BTreeSet::from(["image.ONLY".to_string()]));
+        let state = AmsState::new();
+        assert_eq!(state.protected_broadcast_warning(), None);
+        state.protected_broadcasts.set(Ok(list)).unwrap();
+        state
+            .enforce_protected_broadcast(&IntentFacts::action("image.ONLY"), &sender)
+            .expect_err("an action of the image's list is protected");
+        assert_eq!(state.protected_broadcast_warning(), None);
     }
 
     #[test]

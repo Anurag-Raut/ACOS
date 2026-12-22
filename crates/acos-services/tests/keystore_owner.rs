@@ -4693,6 +4693,209 @@ fn owner_operations_enforce_purposes_modes_paddings_digests_and_validity() {
     assert_no_operation_temp_files(&scratch.vault);
 }
 
+const HOUR_MS: i64 = 3_600_000;
+
+fn host_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64
+}
+
+/// A Session whose guest clock is `offset_ms` away from the Host clock, the
+/// state `system.time` commits after `set_time`.
+fn shifted_session(scratch: &Scratch, offset_ms: i64) -> (SessionModules, BinderId) {
+    let mut session = attach_real(scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+    session
+        .host_mut()
+        .ensure("android.app.IActivityTaskManager")
+        .expect("activity task manager")
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<acos_services::atms::AtmsService>())
+        .expect("AtmsService")
+        .note_process_started(0, OWNER_PKG, OWNER_UID as i32, 2001);
+    session
+        .host()
+        .guest_clock_offset_ms()
+        .store(offset_ms, std::sync::atomic::Ordering::Relaxed);
+    (session, binder)
+}
+
+fn begin_mac(
+    session: &mut SessionModules,
+    binder: BinderId,
+    pid: i32,
+    alias: &str,
+    validity: (i64, i64, i64),
+) -> OpReply {
+    let (key, _) = owner_import(
+        session,
+        binder,
+        OWNER_UID,
+        pid,
+        import_parcel(
+            OWNER_PKG,
+            alias,
+            1,
+            "HmacSHA256",
+            256,
+            4,
+            &[],
+            &[],
+            &[],
+            &["SHA-256"],
+            true,
+            validity,
+            &[0x11u8; 32],
+            &[],
+            &[],
+        ),
+    );
+    owner_begin(
+        session,
+        binder,
+        OWNER_UID,
+        pid,
+        OWNER_PKG,
+        key.handle_id,
+        key.generation,
+        3,
+        "HmacSHA256",
+        &[],
+        0,
+    )
+}
+
+#[test]
+fn key_validity_follows_a_guest_clock_set_forward() {
+    let scratch = Scratch::new("clockfwd");
+    let (mut session, binder) = shifted_session(&scratch, 24 * HOUR_MS);
+    let guest_now = host_now_ms() + 24 * HOUR_MS;
+
+    let valid = (guest_now - 1_000, guest_now + HOUR_MS, 0);
+    let begun = expect_op_status(
+        begin_mac(&mut session, binder, 2001, "fwd-valid", valid),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            begun.op_id,
+            b"data",
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        begin_mac(&mut session, binder, 2001, "fwd-expired", (0, guest_now - HOUR_MS, 0)),
+        op_status::KEY_EXPIRED,
+    );
+    expect_op_status(
+        begin_mac(&mut session, binder, 2001, "fwd-future", (guest_now + HOUR_MS, 0, 0)),
+        op_status::KEY_NOT_YET_VALID,
+    );
+
+    // A key that expires while an operation is open is refused at its end.
+    let ending = (0, guest_now + HOUR_MS, 0);
+    let open = expect_op_status(
+        begin_mac(&mut session, binder, 2001, "fwd-ending", ending),
+        op_status::OK,
+    );
+    session
+        .host()
+        .guest_clock_offset_ms()
+        .store(48 * HOUR_MS, std::sync::atomic::Ordering::Relaxed);
+    expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            open.op_id,
+            b"data",
+        ),
+        op_status::KEY_EXPIRED,
+    );
+}
+
+#[test]
+fn key_validity_follows_a_guest_clock_set_backward() {
+    let scratch = Scratch::new("clockback");
+    let (mut session, binder) = shifted_session(&scratch, -24 * HOUR_MS);
+    let guest_now = host_now_ms() - 24 * HOUR_MS;
+
+    let valid = (guest_now - 1_000, guest_now + HOUR_MS, 0);
+    expect_op_status(
+        begin_mac(&mut session, binder, 2001, "back-valid", valid),
+        op_status::OK,
+    );
+    expect_op_status(
+        begin_mac(&mut session, binder, 2001, "back-expired", (0, guest_now - HOUR_MS, 0)),
+        op_status::KEY_EXPIRED,
+    );
+    expect_op_status(
+        begin_mac(&mut session, binder, 2001, "back-future", (guest_now + HOUR_MS, 0, 0)),
+        op_status::KEY_NOT_YET_VALID,
+    );
+}
+
+/// `set_time` does not reach a secondary process of the same package, nor a
+/// process the activity manager has no record of: both keep the Host clock.
+#[test]
+fn key_validity_uses_the_host_clock_for_a_secondary_process() {
+    let scratch = Scratch::new("clocksecondary");
+    let (mut session, binder) = shifted_session(&scratch, 24 * HOUR_MS);
+    session
+        .host_mut()
+        .ensure("android.app.IActivityTaskManager")
+        .expect("activity task manager")
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<acos_services::atms::AtmsService>())
+        .expect("AtmsService")
+        .note_process_started(1, OWNER_PKG, OWNER_UID as i32, 2002);
+    let host_now = host_now_ms();
+    let valid = (host_now - 1_000, host_now + HOUR_MS, 0);
+
+    for (pid, name) in [(2002, "secondary"), (2003, "unrecorded")] {
+        let begun = expect_op_status(
+            begin_mac(&mut session, binder, pid, &format!("{name}-valid"), valid),
+            op_status::OK,
+        );
+        expect_op_status(
+            owner_finish(
+                &mut session,
+                binder,
+                OWNER_UID,
+                pid,
+                OWNER_PKG,
+                begun.op_id,
+                b"data",
+            ),
+            op_status::OK,
+        );
+        expect_op_status(
+            begin_mac(
+                &mut session,
+                binder,
+                pid,
+                &format!("{name}-expired"),
+                (0, host_now - HOUR_MS, 0),
+            ),
+            op_status::KEY_EXPIRED,
+        );
+    }
+    expect_op_status(
+        begin_mac(&mut session, binder, 2001, "primary-expired", valid),
+        op_status::KEY_EXPIRED,
+    );
+}
+
 #[test]
 fn operations_bind_owner_package_pid_and_generation_and_clean_up() {
     let scratch = Scratch::new("oplife");
