@@ -6303,3 +6303,61 @@ Special-cause notes: **Vinyl** still reaches `MusicService.onCreate` and fails l
 - **Q run-1 before-evidence:** `/home/user/acos-evidence/v0100/Q/` stays preserved untouched (`34/50 works`, `4/5` mandatory due to the `setLaunchPendingIntent` regression on `ca408190a`). Q-r2 evidence is separate under `/home/user/acos-evidence/v0100/Q-r2/`.
 - **Evidence handling:** 10 valid batches were persisted under `/home/user/acos-evidence/v0100/Q-r2/run/` with per-batch logs/manifests/JSON/`.ok` and scratch session artifacts copied under `run/compat-run/<pid>/`. The run used the worktree's real `.cache/compat-run` directory (no evidence symlink), so screenshot confinement was not triggered.
 - **No product changes:** only this report was committed on `v0100/finish-q-r2`. Raw sweep, logs, binaries, and scratch remain local outside Git. No performance claim is made beyond measured launch/first-frame fields. The worktree target `.cache/target` is cleaned after evidence collection.
+
+## CW-1
+
+Branch `v0100/cw-runner-index` from `f0354c23177853845120f19fa09f5b51f160217d` (`origin/release/0.10.0`). Scope: `tools/compat/run-app-set.py`, `tools/compat/test_run_app_set.py` and this section. No Rust, guest or classifier code changed.
+
+### Summary
+
+| App | Before (Q-r2) | After | Taps | Tree nodes (full, first tree) |
+|---|---|---|---|---|
+| KeePassDX 4.6.1 | `degraded` / `AMBIGUOUS_SELECTOR` | `works` | 2 accepted | 36, 7 clickable |
+| Unitto Titanium yellow | `degraded` / `AMBIGUOUS_SELECTOR` | `degraded` / `BLANK_WEBVIEW` (new downstream blocker) | 2 accepted | 107, 27 clickable |
+
+The selector fix is complete. Unitto does **not** reach `works`.
+
+### Cause
+
+- `clickable_targets` emitted a bare selector that matched two visible nodes. `acos session tap` refused it correctly.
+- Counting duplicates in the inline tree is not sufficient. The first live run with that fix still failed. An oversized `observe --full` reply falls back to the compact list, which drops unlabelled non-clickable nodes. The Unitto `View` and the KeePassDX `DecorView` were absent from it.
+- The compact list also gives a clickable parent the label of its child, so the parent might not match its own `--text` selector.
+
+### Fix
+
+- The runner counts matches in the complete tree at `tree_path`, with the rules of `UiTree::find_all`: visible, not occluded, exact field match, document order, 0-based index.
+- If a `--bounds`, `--text`, `--content-desc` or `--id` selector matches more than one node, the runner adds `--index` for the chosen clickable node.
+- If an ambiguous label belongs to a child, the runner uses the bounds of the chosen node.
+- A selector that matches one node is unchanged. Target choice, node counts and classifier input are unchanged.
+- The index is valid for the observed tree only. If the app changes its tree before the tap, the index can name a different node.
+
+### Checks
+
+| Command | Result |
+|---|---|
+| New tests against the base runner (first four tests) | 3 of 4 tests fail for the missing `--index`; the unique-bounds test passes, as expected |
+| `python3 tools/compat/test_run_app_set.py` | 103 passed (98 at base, 5 added) |
+| `cargo build --release` (cli, art, mcp, netd, webview) | Exit 0. The first attempt received SIGTERM after 10 s from an unknown sender; the retry completed |
+| `ACOS_APP_ONLY="permissioncontroller systemui launcher settings webview-provider" tools/build/build-apps.sh` | Exit 0 |
+| `cargo test -p acos-cli --test fb1_live_input` (negative twin, unmodified) | 6 passed, 0 failed; a bare ambiguous selector still returns `AMBIGUOUS_SELECTOR` and sends nothing to the guest |
+| `run-app-set.py --only "Unitto,KeePassDX" --timeout 180 --keep-scratch` | Two runs, same results. The second run logged every CLI call |
+
+### Live evidence
+
+| Item | KeePassDX | Unitto |
+|---|---|---|
+| Tap 1 | `--bounds [0,0][1080,2400] --index 1`: handled, `TapTargetView` removed | `--bounds [21,307][1059,575] --index 0`: handled, no tree change |
+| Tap 2 | `--text "Open existing vault"`: handled, dialog opened | Same `EditText` again: handled, no tree change |
+| Frames | Onboarding overlay, then main screen, then file manager dialog | Calculator before and after; the text cursor is in the expression field |
+| First frame / launch wall | 556 / 817 ms | 4084 / 4693 ms |
+| Peak RSS / `guest_exit` | 113 MiB / 0 | 118 MiB / 0 |
+
+The timings come from a shared Host. They are not a performance claim.
+
+### Downstream issues (not fixed here)
+
+1. **Unitto, `BLANK_WEBVIEW`:** the final check rejects the text `No history` at `[437,296][643,307]` because its pixels are uniform. The app has no WebView. The frame shows a correct calculator without that text, but the tree reports the node as visible and not occluded. The history panel looks collapsed. The cause, tree visibility or an app-side hidden panel, is not verified. The classifier was not changed.
+2. **KeePassDX, `startActivity flags 0xc3`:** tap 2 starts a document-open intent. ACOS answers `UNSUPPORTED_ANDROID_API`. The app catches it and shows its "file manager required" dialog. `works` means launch and two taps; opening a vault does not work.
+3. **Unitto, non-fatal:** `IActivityClientController` code 10 (`SERVICE_BAD_REQUEST`) and `IAutoFillManager` code 11 (`setHasCallback`), as before.
+
+Raw evidence is outside Git in the lead archive, `v0100/CW-1/`.

@@ -235,6 +235,21 @@ def tree_nodes(envelope):
     return []
 
 
+# Read every node of the observed tree from `tree_path`. An oversized `--full`
+# reply falls back to a compact inline list that drops unlabelled non-clickable
+# nodes, but `acos session tap` still matches those. Returns [] when absent.
+def full_tree_nodes(envelope):
+    result = (envelope or {}).get("result")
+    path = result.get("tree_path") if isinstance(result, dict) else None
+    nodes = []
+    if isinstance(path, str):
+        try:
+            collect_nodes(json.loads(Path(path).read_text()), nodes)
+        except (OSError, ValueError):
+            return []
+    return nodes
+
+
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 
 
@@ -826,7 +841,45 @@ def final_outcome(node_count, placeholder, taps):
     return "works", "-", "launched, tree %d nodes, %d tap(s) OK" % (node_count, taps)
 
 
-def clickable_targets(nodes):
+# Return the nodes `acos session tap` matches for an unindexed selector. This
+# mirrors Selector::accepts_node and UiTree::find_all in acos-protocol/src/ui.rs:
+# user-visible nodes only, exact field match, document order. The position in
+# this list is the 0-based `--index` value.
+def selector_matches(nodes, flag, value):
+    def matches(node):
+        if flag == "--text":
+            return value in (node.get("text"), node.get("hint"))
+        if flag == "--content-desc":
+            return node.get("content_desc") == value
+        if flag == "--id":
+            rid = node.get("resource_id") or ""
+            return rid == value or ("/" in rid and rid.rsplit("/", 1)[1] == value)
+        return node.get("bounds") == value
+
+    return [node for node in nodes if _node_visible(node) and matches(node)]
+
+
+# Return `args` as is when it names one visible node, else add the `--index` of
+# `target`. A compact node can carry a label that belongs to its child; `target`
+# does not match that label itself, so its own bounds are used instead.
+def unambiguous_selector(full_nodes, target, args, bounds):
+    if len(selector_matches(full_nodes, *args)) <= 1:
+        return args
+    for selector in (args, ["--bounds", bounds]):
+        matched = selector_matches(full_nodes, *selector)
+        for index, node in enumerate(matched):
+            if node is target:
+                return selector + (["--index", str(index)] if len(matched) > 1 else [])
+    return args
+
+
+# Pick up to two tap selectors, largest clickable node first. `full_nodes` is the
+# tree `acos session tap` resolves against. The compact list keeps every visible
+# clickable node in document order, so the n-th one is the same node in both.
+def clickable_targets(nodes, full_nodes=None):
+    full_nodes = full_nodes or nodes
+    full_clickable = [n for n in full_nodes if _node_visible(n) and n.get("clickable")]
+    ordinal = 0
     candidates = []
     for order, node in enumerate(nodes):
         if node.get("visible") is False:
@@ -853,7 +906,13 @@ def clickable_targets(nodes):
         if match:
             x1, y1, x2, y2 = (int(v) for v in match.groups())
             area = max(0, x2 - x1) * max(0, y2 - y1)
-        candidates.append((-area, order, selector))
+        args, key = selector
+        if _node_visible(node):
+            target = full_clickable[ordinal] if ordinal < len(full_clickable) else {}
+            ordinal += 1
+            if (target.get("class"), target.get("bounds")) == (node.get("class"), bounds):
+                args = unambiguous_selector(full_nodes, target, args, bounds)
+        candidates.append((-area, order, (args, key)))
     candidates.sort(key=lambda item: (item[0], item[1]))
     targets = []
     seen = set()
@@ -1543,7 +1602,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         if bad is not None:
             final_result = bad[0]
             return bad
-        targets = clickable_targets(nodes)
+        targets = clickable_targets(nodes, full_tree_nodes(obs_env))
         taps = 0
         for _ in range(2):
             if not targets:
@@ -1575,7 +1634,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
             if bad is not None:
                 final_result = bad[0]
                 return bad
-            targets = clickable_targets(nodes)
+            targets = clickable_targets(nodes, full_tree_nodes(obs_env))
         if not placeholder:
             shot_path = screenshot_path(env, entry.get("name"))
             shot_path.unlink(missing_ok=True)

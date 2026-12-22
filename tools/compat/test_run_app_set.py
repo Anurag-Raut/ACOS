@@ -44,6 +44,83 @@ class CompatClassificationTest(unittest.TestCase):
         self.assertEqual(result[0], "works")
         self.assertIn("tree 6 nodes, 2 tap(s) OK", result[2])
 
+    def test_unitto_shared_bounds_target_is_indexed(self):
+        bounds = "[21,307][1059,575]"
+        nodes = [
+            {"class": "android.widget.EditText", "bounds": bounds,
+             "visible": True, "clickable": True},
+            {"class": "android.view.View", "bounds": bounds,
+             "visible": True, "clickable": False},
+        ]
+        self.assertEqual(mod.clickable_targets(nodes),
+                         [["--bounds", bounds, "--index", "0"]])
+
+    def test_keepassdx_overlay_is_indexed_not_skipped(self):
+        bounds = "[0,0][1080,2400]"
+        env = {"result": {"tree": {"nodes": [{
+            "class": "com.android.internal.policy.DecorView", "bounds": bounds,
+            "visible": True, "clickable": False,
+            "children": [
+                {"class": "android.widget.Button", "bounds": "[0,100][500,200]",
+                 "visible": True, "clickable": True, "text": "Create new vault"},
+                {"class": "com.getkeepsafe.taptargetview.TapTargetView",
+                 "bounds": bounds, "visible": True, "clickable": True},
+            ],
+        }]}}}
+        self.assertEqual(mod.clickable_targets(mod.tree_nodes(env)),
+                         [["--bounds", bounds, "--index", "1"],
+                          ["--text", "Create new vault"]])
+
+    def test_unique_bounds_target_has_no_index(self):
+        bounds = "[0,0][10,10]"
+        target = {"class": "android.view.View", "bounds": bounds,
+                  "visible": True, "clickable": True}
+        # ACOS never matches these two, so they must not shift or add an index.
+        hidden = dict(target, visible=False, clickable=False)
+        occluded = dict(target, occluded=True, clickable=False)
+        self.assertEqual(mod.clickable_targets([hidden, occluded, target]),
+                         [["--bounds", bounds]])
+
+    def test_shared_text_desc_and_id_targets_are_indexed(self):
+        def node(clickable, **fields):
+            return dict({"class": "android.view.View", "bounds": "[0,0][10,10]",
+                         "visible": True, "clickable": clickable}, **fields)
+
+        cases = (
+            ("--text", "Name", {"hint": "Name"}, {"text": "Name"}),
+            ("--content-desc", "Menu", {"content_desc": "Menu"}, {"content_desc": "Menu"}),
+            ("--id", "row", {"resource_id": "a.b:id/row"}, {"resource_id": "row"}),
+        )
+        for flag, value, other, chosen in cases:
+            with self.subTest(flag=flag):
+                self.assertEqual(
+                    mod.clickable_targets([node(False, **other), node(True, **chosen)]),
+                    [[flag, value, "--index", "1"]])
+
+    def test_compact_reply_is_indexed_against_the_full_tree(self):
+        def node(cls, bounds, clickable, text="", children=()):
+            return {"class": cls, "bounds": bounds, "visible": True,
+                    "clickable": clickable, "text": text, "children": list(children)}
+
+        full = {"nodes": [node("DecorView", "[0,0][1080,2400]", False, children=[
+            node("TapTargetView", "[0,0][1080,2400]", True),
+            node("Row", "[0,0][900,100]", True, children=[
+                node("TextView", "[0,0][90,50]", False, "Open")]),
+            node("TextView", "[0,200][90,250]", False, "Open"),
+        ])]}
+        # The compact list: no DecorView, and the row carries its child's label.
+        compact = [node("TapTargetView", "[0,0][1080,2400]", True),
+                   node("Row", "[0,0][900,100]", True, "Open"),
+                   node("TextView", "[0,200][90,250]", False, "Open")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "1.json"
+            path.write_text(json.dumps(full))
+            env = {"result": {"tree": {"compact": True, "nodes": compact},
+                              "tree_path": str(path)}}
+            targets = mod.clickable_targets(mod.tree_nodes(env), mod.full_tree_nodes(env))
+        self.assertEqual(targets, [["--bounds", "[0,0][1080,2400]", "--index", "1"],
+                                   ["--bounds", "[0,0][900,100]"]])
+
     def test_early_bad_outcome_destroys_kept_session(self):
         calls = []
 
