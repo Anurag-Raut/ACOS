@@ -706,7 +706,7 @@ A step is a **one-key map**. Valid keys:
 | `reset` | `scope: task\|app\|data\|all` — `task` restarts the guest and keeps app data; `app`/`data`/`all` clear it |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
-| `set_theme` | `theme: light\|dark` — sets Android night mode (`Configuration.uiMode`) live through the same `ActivityThread` configuration-change path as `rotate`: an Activity that declares `android:configChanges="uiMode"` gets `onConfigurationChanged`; one that does not is recreated with state restored. All non-finishing activities in the process are updated. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND` (no system night setting). To launch already dark, set the scenario's top-level `theme: dark` (or `acos_launch {theme}` / `acos launch --theme dark`). |
+| `set_theme` | `theme: light\|dark` — sets Android night mode (`Configuration.uiMode`) live through the same `ActivityThread` configuration-change path as `rotate`: an Activity that declares `android:configChanges="uiMode"` gets `onConfigurationChanged`; one that does not is recreated with state restored. All non-finishing activities in the process are updated. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. A pass of this step does not prove that the theme changed: assert the themed UI after it. `theme: system` is `UNSUPPORTED_BACKEND` (no system night setting). To launch already dark, set the scenario's top-level `theme: dark` (or `acos_launch {theme}` / `acos launch --theme dark`). |
 | `set_locale` | `locale` (BCP-47-ish, e.g. `fr-FR`, `ar-EG`, `pt_BR`; underscores normalize to `-`) — live display locale on ART: updates `LocaleList` and `userSetLocale`, resolves app resources by locale qualifier, sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED` through the real `ActivityThread` configuration path. Activities declaring `android:configChanges="locale\|layoutDirection"` get `onConfigurationChanged`; others relaunch with state restored. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. Also `service_ctl: {module: ui, op: set_locale, args: {locale: fr-FR}}`. |
 | `set_density` | `density_dpi` (72..1000) — live display density on ART: updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, density-dependent dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp` and `screenLayout`. Activities declaring `android:configChanges="density\|screenSize\|smallestScreenSize\|screenLayout"` get `onConfigurationChanged`; others relaunch with state restored. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. Also `service_ctl: {module: ui, op: set_density, args: {density_dpi: 320}}`. |
 | `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` — sets the per-session guest wall clock and/or time zone on ART through `system.time` (`real`, hot): attaches the module live when detached, applies `set_timezone {tz}` when given, then `set_time {timestamp_ms}`; guest-side failure refuses the step (`GUEST_TIME_FAILED`, `INVALID_ARGUMENT`). See the time-zone and guest-clock note below. |
@@ -1379,11 +1379,15 @@ exactly one signer certificate with SHA-256
 signer, package, version and digest in full before it publishes to the private cache. ACOS
 never ships or enables these APKs, and no default Session reads the microG cache.
 
-- **Offline and exclusive:** `gms: microg` requires `network: off`. ACOS rejects
+- **Guest sockets offline, and exclusive:** `gms: microg` requires `network: off`. ACOS rejects
   `gms: microg` while `network` is attached, and rejects `network` while `gms: microg` is
   attached, in both directions for launch and live attach (`attach`/`attach_live`), before
   APK inspection or state mutation. It rejects multiple `gms: microg` entries, any other
   `gms` profile in the same Session in either order, and any `microg` config or FCM token.
+  **This rule does not cover `webview`:** an attached `webview` still uses the Host network,
+  so an app in a `gms: microg` Session can reach the Internet through a WebView. `webview`
+  attaches automatically when the app needs it. Set it to `off` if the Session must have no
+  Internet path.
 - **Identity before activation:** ACOS inspects both APKs before host mutation: exact
   package pair, version floor (`252432036` / `84022636`), full v2 signature verification
   against the pinned release signer, and approved `fake-signature` metadata resolved from
@@ -1417,8 +1421,8 @@ acos_launch {"apk": "...", "services": [{"id": "gms", "profile": "microg"}]}
 acos_services {"op": "attach", "id": "gms", "profile": "microg"}
 ```
 
-Isolated measurements (MG8, container tier: `12/12` batches, `300/300` valid samples, `0`
-failures, `off_work=0`, `egress_attempts=0`, `retries=0`; timings pool all recorded Sessions:
+Isolated measurements (MG8, container tier, binaries built from `5f2fe951d`, not the final
+v0.10.0 runtime: `12/12` batches, `300/300` valid samples, `0` failures, `off_work=0`; timings pool all recorded Sessions:
 `N=30` Sessions / `120` warm ops at `c=1`, `N=150` pooled Sessions / `600` pooled warm ops at
 `c=5`):
 
@@ -1426,9 +1430,10 @@ failures, `off_work=0`, `egress_attempts=0`, `retries=0`; timings pool all recor
 |---|---|
 | `reference` vs `scripted-fcm` | No failed gate and no measured regression on evaluated scripted-FCM latency/idle-CPU metrics within spread: `c=1` launch `372.77` vs `371.99` ms, warm callback `18.00` vs `18.00` ms, 60 s idle CPU `13` vs `13` ticks; `c=5` launch `382.53` vs `378.50` ms, warm callback `18.00` vs `18.00` ms, warm op `44.64` vs `46.22` ms. |
 | `microg-installed-unused` | `gms:off`, zero off-work; pooled install cost `792.43` ms (`c=1`, `N=30`) / `1167.46` ms (`c=5`, `N=150`); 60 s idle CPU `7` (`c=1`) / `19` (`c=5`) ticks. |
-| `microg-active` | Pooled cold first fix `2558.58` ms (`c=1`, `N=30`) / `3126.18` ms (`c=5`, `N=150`), cold tap-to-callback `48.03` (`c=1`) / `171.17` (`c=5`) ms; warm dispatch-to-callback `2.00` ms median / `3.00` ms p95 across `120` (`c=1`) and `600` (`c=5`) pooled updates; 60 s idle CPU `7` (`c=1`) / `23` (`c=5`) ticks; idle PSS `141.1` (`c=1`) / `309.7` (`c=5`) MiB; `0` egress attempts, `0` retries. |
+| `microg-active` | Pooled cold first fix `2558.58` ms (`c=1`, `N=30`) / `3126.18` ms (`c=5`, `N=150`), cold tap-to-callback `48.03` (`c=1`) / `171.17` (`c=5`) ms; warm dispatch-to-callback `2.00` ms median / `3.00` ms p95 across `120` (`c=1`) and `600` (`c=5`) pooled updates; 60 s idle CPU `7` (`c=1`) / `23` (`c=5`) ticks; idle PSS `141.1` (`c=1`) / `309.7` (`c=5`) MiB. |
 
-Limits: microG is offline-only; there is no Play Store or networked GMS. The container
+Limits: there is no Play Store or networked GMS. The reports contain `egress_attempts=0` and
+`retries=0`, but the workload writes them as constants; they are not measurements. The container
 sampler reports `wakeups: null` because the counter is unavailable and reports voluntary
 context switches instead. Callback timings use ms-resolution logcat stamps. The 60 s idle
 phase covers batch 1 rep 5 per concurrency.
@@ -1437,7 +1442,8 @@ phase covers batch 1 rep 5 per concurrency.
 
 The first-use auto-attach of `media.session` and `security.keystore` is independent of
 microG and of `gms`. Neither service attaches `gms`, and neither is a microG feature. Both
-are proven in their own isolated container batches (MA: `4/4` batches — `media/c1`,
+are proven in their own isolated container batches (MA, binaries built from `5f2fe951d`,
+not the final v0.10.0 runtime: `4/4` batches — `media/c1`,
 `media/c5`, `keystore/c1`, `keystore/c5` — `100/100` valid samples, `off_work=0`, `0`
 failures):
 
@@ -1929,7 +1935,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   foreground (`Stdio::null()` has no stdin `ROTATE` pipe) or while a
   `multiwindow` split or freeform task is active (call `multiwindow` `exit`
   first). (`rust-vm` does not support `rotate` and returns `UNSUPPORTED_BACKEND`.)
-* **Dark theme on ART.** `acos_launch {theme:"light"|"dark"}` / `acos launch --theme dark` / a scenario's top-level `theme: dark` set `Configuration.uiMode` before the first frame, so `-night` resources and day/night themes are dark from the first frame. Change it live with `acos_service_ctl {module:"ui", op:"set_theme", args:{"theme":"dark"|"light"}}` (CLI: `acos session ctl --module ui --op set_theme --args '{"theme":"dark"}'`) or scenario `set_theme` / `service_ctl: {module: ui, op: set_theme}`. `UiModeManager.getNightMode()`/`setNightMode()` answer the same state (`MODE_NIGHT_NO=1`, `MODE_NIGHT_YES=2`; auto/custom schedules are unsupported; an invalid mode raises `IllegalArgumentException`); the Binder `setNightMode()` updates manager and WMS state but does not push a live configuration change to already-running activities, so use the `ui` control op or `set_theme` for live delivery. Activities declaring `android:configChanges="uiMode"` get `onConfigurationChanged`; others are relaunched with saved state via `ActivityRelaunchItem`, as AOSP does, and all non-finishing activities in the process are updated. Live theme is refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND`.
+* **Dark theme on ART.** `acos_launch {theme:"light"|"dark"}` / `acos launch --theme dark` / a scenario's top-level `theme: dark` set `Configuration.uiMode` before the first frame, so `-night` resources and day/night themes are dark from the first frame. Change it live with `acos_service_ctl {module:"ui", op:"set_theme", args:{"theme":"dark"|"light"}}` (CLI: `acos session ctl --module ui --op set_theme --args '{"theme":"dark"}'`) or scenario `set_theme` / `service_ctl: {module: ui, op: set_theme}`. `UiModeManager.getNightMode()`/`setNightMode()` answer the same state (`MODE_NIGHT_NO=1`, `MODE_NIGHT_YES=2`; auto/custom schedules are unsupported; an invalid mode raises `IllegalArgumentException`); the Binder `setNightMode()` updates manager and WMS state but does not push a live configuration change to already-running activities, so use the `ui` control op or `set_theme` for live delivery. Activities declaring `android:configChanges="uiMode"` get `onConfigurationChanged`; others are relaunched with saved state via `ActivityRelaunchItem`, as AOSP does, and all non-finishing activities in the process are updated. Live theme is refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. **Limit:** `set_theme` accepts any newer probe as its acknowledgement, so `ok: true` does not prove that the theme changed. Assert the themed UI separately. `theme: system` is `UNSUPPORTED_BACKEND`.
 * **WebView CSS color-scheme is not changed by ACOS theme control.** If the `webview` module is attached, the host-shared Chromium broker has no theme channel: `prefers-color-scheme` keeps the broker default. Theme replies and `acos verify` verdicts for a dark request carry `webview_css_color_scheme: "unchanged"` and an explicit `fidelity_note`; Android framework resources (`-night`) and `uiMode` are changed, WebView CSS is not.
 * **Locale and density on ART.** Change the live display locale with `acos_service_ctl {module:"ui", op:"set_locale", args:{"locale":"fr-FR"}}` (CLI: `acos session ctl --module ui --op set_locale --args '{"locale":"fr-FR"}'`) or scenario `set_locale` / `service_ctl: {module: ui, op: set_locale}`. The locale is BCP-47-ish (`fr-FR`, `ar-EG`, `zh-Hans-CN`; `_` normalizes to `-`). The change updates `Configuration`'s `LocaleList` and `userSetLocale` through the real `ActivityThread` configuration-change path, resolves resources by locale qualifier (e.g. `values-fr`), sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED`. The control (and `set_density`) succeeds only when the guest acknowledges that same command; a guest failure returns `GUEST_CONFIG_FAILED` (`INVALID_ARGUMENT`) at once with `rolled_back: true`. Activities declaring `android:configChanges="locale|layoutDirection"` get `onConfigurationChanged`; others relaunch with saved state. The live reply carries `locale`, `layout_direction` (`0` ltr, `1` rtl), `broadcast_action` and `receivers`. Launches always start at the default locale (`en-US`); there is no launch-time locale option. Change the live display density with `acos_service_ctl {module:"ui", op:"set_density", args:{"density_dpi":320}}` (CLI: `acos session ctl --module ui --op set_density --args '{"density_dpi":320}'`) or scenario `set_density` / `service_ctl: {module: ui, op: set_density}`: `density_dpi` is `72..=1000`, updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp`, `screenLayout` and the density-derived status-bar strip. Activities declaring `android:configChanges="density|screenSize|smallestScreenSize|screenLayout"` get `onConfigurationChanged`; others relaunch with saved state. Live locale and density are refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `ui` also exposes `rotate` (`args: {"rotation": 0|90|180|270}`) and `set_theme` (`args: {"theme": "dark"|"light"}`).
 * **Guest time zone and wall clock on ART (`system.time`).** The optional
@@ -1952,11 +1958,21 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   primary Guest App Process. A secondary process (`android:process`, another app, a
   system app) keeps the host clock and zone, and the control does not refuse while
   one runs. Other Session Controller times, such as job times, `set_at_ms` and
-  keystore creation dates, stay on the host clock. The control returns
+  keystore creation dates, stay on the host clock. **Keystore key validity also
+  uses the host clock:** after `set_time`, `security.keystore` can refuse a key
+  that is valid in guest time. A forward shift can give
+  `KeyNotYetValidException`, and a backward shift can give `KeyExpiredException`.
+  Do not read that refusal as an app defect. The control returns
   pending until the guest acknowledges, then commits the property/settings/
   broadcast and returns the applied state; a second control while pending is
   refused, a guest failure or timeout aborts without applying state, and
   detaching clears pending state while keeping applied time zone and offset.
+* **Protected broadcasts need `framework-res.apk`.** ACOS refuses every framework
+  `<protected-broadcast>` action from a non-system app (`SecurityException`). It
+  reads the list from `.cache/boot/android-34/framework-res.apk`. If that file is
+  missing or unreadable, ACOS refuses only 13 built-in actions (battery, power,
+  storage, boot, locale, time zone and time) and gives no message. A normal
+  install contains the file.
 * **Other environment steps (`set_network`, `set_permission`) remain unsupported on ART.**
   `set_network` and `set_permission` return `UNSUPPORTED_BACKEND`
   (`capability: environment`). Drive network and permissions on ART through
@@ -1983,8 +1999,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   warns that the live in-memory cache will not see it; `restart_task: true` (or
   `acos_reset {"scope": "task"}`) restarts the guest with app data preserved.
   A scenario seeds before boot with `launch.app_files[]`.
-* **External app files are Session-private.** On direct launches (without the
-  Host Zygote), each Session provisions its own
+* **External app files are Session-private.** Each Session provisions its own
   `/storage/emulated/0/Android/data/<package>/{files,cache}` tree for
   `getExternalFilesDir()` and `getExternalCacheDir()`. `/storage/emulated/0` is a
   read-only package view, only the package `files` and `cache` subtrees are
@@ -1993,9 +2008,11 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   read or write the package tree. `reset` scope `task` preserves this tree with
   app data; `app`, `data` and `all` clear it. Shared storage outside the app's
   own `Android/data/<package>` tree (other packages, `/sdcard`, arbitrary
-  `/storage/emulated/0` paths) is not exposed. Under the Host Zygote
-  (`ACOS_ART_ZYGOTE=on`) external storage is not mounted: the volume reports
-  `unmounted` and `mkdirs` fails honestly.
+  `/storage/emulated/0` paths) is not exposed. The persistent Host Zygote
+  (`ACOS_ART_ZYGOTE=on`) mounts the same view in each child: the volume reports
+  `mounted` and `mkdirs` creates real directories. Only a child mount test covers
+  that path; no app-level storage scenario ran under the Host Zygote. A package
+  without a provisioned view gets `unmounted`, and `mkdirs` fails honestly.
 * **v0.8.0 reset-scope migration**: `task` is now the CLI default and preserves
   app data. Existing clean-state automation that relied on bare `acos session
   reset` wiping data must pass `--scope all` (or `--scope app`). For 0.7

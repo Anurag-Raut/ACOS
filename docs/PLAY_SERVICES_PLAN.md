@@ -15,8 +15,8 @@ Google Play services or FCM. S6 is an optional local real-SDK oracle only, not a
 claim. The v0.10.0 release also ships an explicit, opt-in offline `gms: microg` profile:
 the stock microG Services and Companion APK pair is fetched by a pinned script, never
 shipped or enabled by default, verified before activation, and labelled
-`gms:microg+spoofed-signature` when active. MicroG runs only in offline Sessions
-(`network: off`) and never shares a Session with `gms: scripted`. Evidence for G1-G4 and the
+`gms:microg+spoofed-signature` when active. MicroG runs only in Sessions with `network: off`
+(an attached `webview` still uses the Host network) and never shares a Session with `gms: scripted`. Evidence for G1-G4 and the
 opt-in microG slices is in `results/handoff/V0100/REPORT.md`.
 Roadmap item: Tier 2 #5 (`docs/ROADMAP.md`).
 Baseline measured 2026-12-01 on `origin/main` f33c86aae, real ART (`acos verify --engine art`).
@@ -165,7 +165,7 @@ location full (geofencing none), Play Integrity / SafetyNet "mostly" (see caveat
 below), asset delivery "mostly", in-app updates none, Google Sign-In partial, Billing
 and Credential Manager not listed. microG also needs `com.android.vending`
 (companion/FakeStore) for Play Core. v0.10.0 delivers this path as the explicit,
-offline-only `gms: microg` profile in section 5.
+`gms: microg` profile (offline guest sockets) in section 5.
 
 What blocks or complicates it on ACOS:
 
@@ -188,8 +188,8 @@ What blocks or complicates it on ACOS:
 5. FCM through microG talks to Google's real MCS servers with a real device check-in
    (registers a synthetic device identity with Google). The networked path needs the
    `network` module, is non-deterministic, and agents cannot trigger a push without the
-   app project's server credentials. The v0.10.0 `gms: microg` profile is offline-only
-   (`network: off`) and does not offer networked FCM or Play Store behavior.
+   app project's server credentials. The v0.10.0 `gms: microg` profile keeps guest
+   sockets offline (`network: off`) and does not offer networked FCM or Play Store behavior.
 6. Play Integrity "mostly" means microG forwards to Google's DroidGuard on a device;
    in ACOS the verdict would not be a genuine-device attestation. See section 5.
 7. Fused location is the clear win: microG's fused provider sits on
@@ -208,7 +208,7 @@ profile for fused location. Reasons:
 - (a) fixes real crash risks for every app, with no metric cost.
 - FCM scripted gives agents the one GMS flow they most need to test (push arrives,
   notification shown, tap) deterministically, without Google servers.
-- (c) gives the reuse-ladder route to fused location. It remains opt-in, offline-only and
+- (c) gives the reuse-ladder route to fused location. It remains opt-in, without guest sockets, and
   labelled because of the signature-emulation and weight costs.
 - No option attaches anything automatically; `gms` stays `off` unless asked.
 
@@ -222,7 +222,7 @@ S4 working defaults started as **A / A / A**, and default behavior stays A/A: ne
 Google's signature by default (`isGooglePlayServicesAvailable` stays `9`), one optional `gms`
 module with `fcm` config, and fused location through the apps' `LocationManager` fallback
 plus the existing `location` module. The expanded scope adds one explicit exception: the
-offline-only, opt-in `gms: microg` profile described in section 5. The FCM `gms` module is in
+opt-in `gms: microg` profile (guest sockets offline) described in section 5. The FCM `gms` module is in
 v0.10.0 scope for scripted token and data-only push tests.
 
 Decisions (options; effective default marked first):
@@ -237,7 +237,7 @@ Decisions (options; effective default marked first):
    takes no config and is mutually exclusive with other `gms` profiles in a Session.
 3. **Where fused location comes from.** A) leave to apps' `LocationManager` fallback plus
    `location` module — **default**; B) explicit opt-in `gms: microg` profile after identity
-   verification, offline-only, on top of the scripted `location` module.
+   verification, with guest sockets offline, on top of the scripted `location` module.
 
 ## 5. What cannot work, stated honestly
 
@@ -326,7 +326,8 @@ Decisions (options; effective default marked first):
   (`attach`/`attach_live`), before APK inspection or permission mutation. It also rejects
   multiple `gms: microg` entries, `gms: microg` mixed with any other `gms` profile in either
   order, and any `microg` config or FCM token. Rejection happens before staging or state
-  changes.
+  changes. The rule covers guest sockets only: an attached `webview` still uses the Host
+  network, so an app can reach the Internet through a WebView.
 - **Verified identity before activation.** ACOS inspects both staged APKs before host
   mutation: exact package pair, version floor, full v2 signature verification against the
   pinned release signer, and approved `fake-signature` metadata resolved from resources.
@@ -365,10 +366,12 @@ Decisions (options; effective default marked first):
   `12/12` with zero label occurrences. Scripted FCM scenarios remain unchanged:
   `total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 false_pass=0
   expectation_mismatch=0`.
-- **Exact measured costs (MG8, isolated container tier).** `12/12` container batches passed
+- **Exact measured costs (MG8, isolated container tier, binaries built from `5f2fe951d`, not the
+  final v0.10.0 runtime).** `12/12` container batches passed
   with `300/300` valid samples (`30` reps = `30` Sessions / `120` warm updates per active arm
   at `c=1`; `30` reps = `150` pooled Sessions / `600` pooled warm updates per active arm at
-  `c=5`), `0` failures, `off_work=0`, `egress_attempts=0`, `retries=0`:
+  `c=5`), `0` failures, `off_work=0` (the reported `egress_attempts=0` and `retries=0` are
+  workload constants, not measurements):
   - `reference` vs `scripted-fcm`: no failed gate and no measured regression on the evaluated
     scripted-FCM latency and idle-CPU metrics within run spread. `c=1` (`N=30`/`120`) launch
     `372.77` vs `371.99` ms, warm callback `18.00` vs `18.00` ms, 60 s idle CPU `13` vs `13`
@@ -381,8 +384,8 @@ Decisions (options; effective default marked first):
     (`c=5`, `N=150`), cold tap-to-callback `48.03` ms (`c=1`) / `171.17` ms (`c=5`); warm
     dispatch-to-callback `2.00` ms median / `3.00` ms p95 across `120` (`c=1`) and `600`
     (`c=5`) pooled updates; 60 s idle CPU `7` (`c=1`) / `23` (`c=5`) ticks; idle PSS `141.1`
-    (`c=1`) / `309.7` (`c=5`) MiB; `0` egress attempts, `0` retries.
-  - **Limitations:** microG is offline-only; there is no Play Store or networked GMS.
+    (`c=1`) / `309.7` (`c=5`) MiB.
+  - **Limitations:** there is no Play Store or networked GMS.
     `wakeups` is `null` in the container sampler because the counter is unavailable, and
     voluntary context switches are reported instead. Callback timings use ms-resolution
     logcat stamps. The 60 s idle phase is measured on batch 1 rep 5 per concurrency.

@@ -7277,3 +7277,19 @@ Replace the matching text in `results/release/v0.10.0-NOTES.md`:
 - The WebView navigation limits are in `results/release/v0.10.0-NOTES.md`.
 - The opt-out list has an older name, `file_iframe_img_and_android_res_are_refused_and_continue_fails_closed`, that matches no test. The heavy script therefore lists 39 names and runs 38 tests. This branch does not change that entry.
 - The checks ran on the base above, not on later commits of `release/0.10.0`.
+
+## G-DOCS · Correct the release documents after G-REV-3 (`v0100/finish-g-docs`)
+
+| Item | Result |
+|---|---|
+| Base | `f5dd92a7b77dd2898a4ce907f4d8961f8b0d718d` (final runtime) |
+| Scope | Documents only: R1 to R5 and R9 corrected; R6, R7, A1 and A2 documented as known limits |
+| Final gates | L (r3) and M stay **pending**. The result fields are in `results/release/v0.10.0-NOTES.md` (Final gates) and `STATUS.md` |
+| Binary effect | `docs/AGENT_GUIDE.md` is embedded in `acos-mcp`, and `acos` links that crate. The build ID of `acos`, `acos-mcp` and `acos-webview` also contains the git SHA. These binaries change, but no runtime source changes |
+
+These statements in earlier sections of this report need a correction:
+
+- **`## R`:** `91d10b5da` is the base of the first freeze, not the final SHA. The final runtime is `f5dd92a7b`.
+- **`## Q-r4`:** The sweep ran at `05381973f`. OpenTracks failed 4 of 6 runs: batch-9 attempts 1 and 2 and two of three single-app replays.
+- **`## MA`, `## MG8`:** Both used the same binaries, built from `5f2fe951d`. The MG8 runner commit is `50e289993`; only documents changed between the two commits. The values `egress_attempts=0` and `retries=0` are constants in the workload script, not measurements.
+- **Evidence:** The folders `Q`, `Q-r2`, `L-r2`, `CW-1`, `CW-3`, `CW-4`, `sweep`, `MP`, `MP-verify` and `MEDIA` are now `<name>.tar.zst` archives in the same place.

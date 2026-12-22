@@ -17,7 +17,7 @@ ACOS keeps **everything inside the app process stock AOSP** and replaces **every
 | Kernel & virtualization | Separate QEMU VM + guest Android kernel per device | Shared Linux **Host** kernel + unprivileged `bwrap` namespaces (user/mount/pid/net), seccomp, Landlock |
 | App execution | Stock `dalvikvm64` (ART), `framework.jar`, `libandroid_runtime`, `libhwui` (Skia), Bionic `libc`, app `.so` | **Stock AOSP binaries** extracted from API-34 system image (`tools/fetch/extract-bootclasspath.sh`); `framework.jar` gets a reproducible DEX overlay for `Bitmap.Config.HARDWARE` window draws while app-owned canvases keep the stock throw (`tools/build/build-framework-overlay.sh`) |
 | Binder IPC | Kernel `/dev/binder` driver | **Userspace `/dev/binder` shim** (`crates/acos-art/shim/artshim.c`, `LD_PRELOAD`) translating `open/ioctl/mmap` over a Unix socket (`acos-binder-peer`) |
-| System services (`system_server`, `servicemanager`) | Heavy Java `system_server` + ~100 services per VM | Per-session Rust **Session Controller** (`acos-services`): `core` services + 32 attachable modules (`off` by default) |
+| System services (`system_server`, `servicemanager`) | Heavy Java `system_server` + ~100 services per VM | Per-session Rust **Session Controller** (`acos-services`): `core` services + 34 attachable modules (`off` by default) |
 | Window compositor (`SurfaceFlinger`) | Full `SurfaceFlinger` + GPU pipeline per VM | C1 software compositor in Rust (`acos-wm`) + `acos-sfgeom` AOSP geometry, CPU Skia (`libhwui`) |
 | Network (`netd`, Wi-Fi/radio stack) | Full guest network stack + QEMU SLIRP per VM | **One Host-shared `acos-netd`** (`pasta` + relay netns) multiplexing isolated per-session netns + `veth` |
 | WebView (`com.android.webview`) | Heavy per-device Android System WebView renderer (~150–250 MiB/VM) | **One Host-shared `acos-webview`** (`chrome-headless-shell`) serving isolated per-session `BrowserContext`s |
@@ -130,7 +130,7 @@ Every Android system service outside the always-on `core` bundle is an **attacha
 - **No silent fakes:** Looking up an unattached service returns either a structured `UNSUPPORTED_ANDROID_API` tombstone naming the module and attach call, or Android's honest missing-service path (`null`) where AOSP handles it natively. Every verdict lists attached modules and profiles; any pass relying on `stub`/`scripted` is labeled explicitly.
 - **Multi-process & launch origin (MERGEFIX2):** Primary app launches (`PendingLaunch.origin = Guest`) are materialized by the guest's `ActivityThread`; Host-initiated launches (`PendingLaunch.origin = Host`, such as notification `PendingIntent` taps or permission dialogs) are delivered by the Session Controller (`AmsState::pending_launch_for_tag`) so two `Activity` instances never collide.
 
-The complete generated table of all 24 modules, budgets, and control operations lives in [`../MODULES.md`](../MODULES.md).
+The complete generated table of `core` and all 34 attachable modules, budgets, and control operations lives in [`../MODULES.md`](../MODULES.md).
 
 ---
 

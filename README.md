@@ -32,7 +32,7 @@ AI coding agents need fast, deterministic, parallel Android execution to build a
 - **Real ART, zero VM overhead** — Executes real stock Android 14 (API 34) binaries inside unprivileged Linux `bwrap` namespaces with seccomp and Landlock. No QEMU, no `/dev/kvm`, no kernel modules, and no root.
 - **Built for parallel agents** — Amortizes read-only AOSP pages (~190 MiB once), real internet egress (`acos-netd`), and headless Chromium WebView (`acos-webview`) once per **Host**, scaling to **20 parallel Sessions in 0.63–0.91 GiB total RAM**.
 - **Honest verification, zero false passes** — Closed-schema MCP tools, content-aware settle guarantees, structured `ErrorCode`s, explicit module fidelity labels (`real` / `scripted` / `stub`), and auditable `verdict.json` evidence bundles.
-- **Pay-for-what-you-use system services** — Boots with a minimal `core` bundle plus **31 opt-in attachable modules** (`off` by default = `0 ms` / `0 MiB` overhead) spanning networking, WebView, Camera2/CameraX, Audio, Multi-window, WorkManager/JobScheduler, Permissions, Notifications, Sensors, Location, Keystore, and more.
+- **Pay-for-what-you-use system services** — Boots with a minimal `core` bundle plus **34 opt-in attachable modules** (`off` by default = `0 ms` / `0 MiB` overhead) spanning networking, WebView, Camera2/CameraX, Audio, Multi-window, WorkManager/JobScheduler, Permissions, Notifications, Sensors, Location, Keystore, and more.
 - **Live interactive view** — Inspect or drive any live Session in a local browser with `acos view` (full-res interactive control for live sessions; watch-only for `acos verify`; single-atomic-load zero overhead when nobody is watching).
 
 ---
@@ -286,7 +286,7 @@ tools/guard/guarded.sh --mem 4G --time 900 -- cargo clippy --workspace -- -D war
 | [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md) | Complete operating guide for AI agents (also served via `acos_help` / `acos guide`) |
 | [`docs/AGENT_QUICKSTART.md`](docs/AGENT_QUICKSTART.md) | Step-by-step launch → observe → act → verify walkthrough |
 | [`docs/MCP.md`](docs/MCP.md) | MCP server setup, path confinement, and closed-schema tool reference |
-| [`docs/MODULES.md`](docs/MODULES.md) | Generated registry of `core` and all 31 attachable modules & controls |
+| [`docs/MODULES.md`](docs/MODULES.md) | Generated registry of `core` and all 34 attachable modules & controls |
 | [`docs/LIVE_VIEW.md`](docs/LIVE_VIEW.md) | Live stream protocol v1 and interactive `acos view` browser hub |
 | [`docs/SECURITY.md`](docs/SECURITY.md) | Confinement invariants and auditable `ACOS_*` knobs |
 | [`results/metrics/README.md`](results/metrics/README.md) | Per-release metrics ledger and emulator comparison |

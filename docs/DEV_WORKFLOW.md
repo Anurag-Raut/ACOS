@@ -122,7 +122,7 @@ python3 tools/tests/test-workability.py
 
 Tier 0 is static and fixture-free (<60s, no ART): layout/status/silent-skip
 audits, `acos-protocol` tests, MCP docs/guide/documentation-args tests,
-`acos-services` `modules_doc` + `module_kit` (32/32 modules), and the scenario
+`acos-services` `modules_doc` + `module_kit` (all 35 modules: `core` + 34 attachable), and the scenario
 `app:` resolution audit. Tier 1 accumulates Tier 0 and runs the curated
 `tools/verify/suites/tier1-workability.yaml` manifest (18 positive pillars and
 18 pinned negative twins), `tools/release/mcp_smoke.py --mode full` over all 25
