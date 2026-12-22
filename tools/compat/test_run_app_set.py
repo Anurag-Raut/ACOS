@@ -2363,7 +2363,8 @@ class SweepTest(unittest.TestCase):
                          [("A", "works", "-"), ("BadFetch", "unsupported", "SHA256_MISMATCH")])
         self.assertEqual(doc["summary"]["skipped"], ["Missing"])
         self.assertEqual(doc["summary"]["final_pass_rate"], 0.5)
-        self.assertIn("1/2 works. TEXT_UNVERIFIED: 0. Skipped (not in the totals): 1.", out)
+        self.assertIn("1/2 works. App hangs: 0.", out)
+        self.assertIn("TEXT_UNVERIFIED: 0. Skipped (not in the totals): 1.", out)
         self.assertIn("| BadFetch | Classic | unsupported | SHA256_MISMATCH |", out)
 
     def test_fetch_with_a_wrong_checksum_is_a_mismatch(self):
@@ -2406,7 +2407,8 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(doc["summary"], {
             "apps": 4, "retries": 2,
             "first_attempt_works": 2, "first_attempt_pass_rate": 0.5,
-            "final_works": 3, "final_pass_rate": 0.75, "text_unverified": 0,
+            "final_works": 3, "final_pass_rate": 0.75, "app_hangs": 0,
+            "boot_image_unready": 1, "text_unverified": 0,
             "works_only_after_retry": ["Flaky"], "skipped": [],
         })
         good, flaky, bad, _once = doc["apps"]
@@ -2551,6 +2553,199 @@ class PendingLaunchTest(unittest.TestCase):
                 for proc in procs:
                     proc.kill()
                     proc.wait()
+
+
+class MainFlowTest(unittest.TestCase):
+    """Run main() with a fake `acos` command. run_app is the real one."""
+
+    BUTTON = {"class": "Button", "text": "Go", "bounds": "[0,0][40,40]", "visible": True,
+              "clickable": True, "window_id": "w0"}
+
+    # `reply` is the observe result. `inked` lists the striped rectangles of the screen.
+    # `launch(n)` returns the n-th launch reply: a result dict, or "timeout".
+    def _main(self, reply=None, inked=(), launch=None, names=("A",), environ=None, flags=()):
+        envs, launches = [], []
+
+        def pixel(x, y):
+            for x1, y1, x2, y2 in ((0, 0, 40, 40), *inked):
+                if x1 <= x < x2 and y1 <= y < y2 and x % 6 < 3:
+                    return (0, 0, 0, 255) if x % 6 else (120, 0, 0, 255)
+            return (255, 255, 255, 255)
+
+        def cli(acos, args, env, timeout):
+            envs.append(dict(env))
+            result = {}
+            if args[0] == "launch":
+                launches.append(Path(args[1]).stem)
+                result = launch(len(launches)) if launch else {}
+                if result == "timeout":
+                    return None, None, "", True
+                state = result.pop("image", None)
+                if state:
+                    frames = Path(env["ACOS_SERVE_ARTIFACTS"]) / str(len(launches)) / "art-frames"
+                    frames.mkdir(parents=True)
+                    (frames / "session-exit.json").write_text("{}")
+                    (frames / "live-session.json").write_text(json.dumps(
+                        {"steps": [{"boot_image": {"cache": state}}]}))
+                    result["artifacts_dir"] = str(frames.parent)
+            elif "observe" in args:
+                result = reply or {"tree": {"nodes": [self.BUTTON]}}
+                if "--screenshot" in args:
+                    write_pixels_png(Path(args[args.index("--screenshot") + 1]), 200, 300, pixel)
+            return 0, {"ok": True, "status": "pass", "result": result}, "", False
+
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "acos").write_text("")
+            rows = ["h"]
+            for name in names:
+                (tmp / (name + ".apk")).write_text(name)
+                rows.append("%s\tC\t%s\t\t" % (name, tmp / (name + ".apk")))
+            (tmp / "apps.tsv").write_text("\n".join(rows))
+            with mock.patch.object(mod, "REPO", tmp), mock.patch.object(mod, "run_cli", cli), \
+                    mock.patch.dict(mod.os.environ, environ or {"ACOS_ART_BOOT_IMAGE": "lz4"}), \
+                    redirect_stdout(out):
+                mod.main(["--acos", str(tmp / "acos"), "--manifest", str(tmp / "apps.tsv"),
+                          "--json-out", str(tmp / "out.json"), *flags])
+            doc = json.loads((tmp / "out.json").read_text())
+        return doc, launches, envs, out.getvalue()
+
+    # Judge a screen whose reply is one compact page. The page holds only the button.
+    def _judge(self, nodes, inked=(), windows=None, truncated=False, tree_path=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            full = Path(tmp) / "1.json"
+            full.write_text(json.dumps({"nodes": [self.BUTTON, *nodes], "truncated": truncated,
+                                        "windows": windows or []}))
+            doc, *_ = self._main({
+                "tree": {"compact": True, "nodes": [self.BUTTON], "next_cursor": 1},
+                "tree_path": tree_path or str(full)}, inked)
+        app = doc["apps"][0]
+        return (app["result"], app["code"]), app
+
+    def _node(self, cls, bounds, **fields):
+        return dict({"class": cls, "bounds": bounds, "visible": True, "clickable": False,
+                     "window_id": "w0"}, **fields)
+
+    def test_content_past_the_compact_page_is_checked(self):
+        text = self._node("TextView", "[0,60][100,120]", text="Headline")
+        self.assertEqual(self._judge([text])[0], ("degraded", "BLANK_WEBVIEW"))
+        self.assertEqual(self._judge([text], [(10, 70, 90, 110)])[0], ("works", "-"))
+        web = self._node("android.webkit.WebView", "[0,60][100,200]", webview=True, text="")
+        self.assertEqual(self._judge([web])[0], ("degraded", "BLANK_WEBVIEW"))
+
+    def test_incomplete_tree_is_unverified(self):
+        self.assertEqual(self._judge([], tree_path="/missing.json")[0],
+                         ("degraded", "TEXT_UNVERIFIED"))
+        self.assertEqual(self._judge([], truncated=True)[0], ("degraded", "TEXT_UNVERIFIED"))
+        self.assertEqual(self._judge([])[0], ("works", "-"))
+
+    LOW = "[100,200][160,230]"
+
+    def _windows(self, high_nodes, inked, high_bounds=(20, 50, 180, 290), high_z=1, low=()):
+        nodes = [self._node("TextView", self.LOW, text="Cancel"), *low,
+                 self._node("DecorView", "[20,50][180,290]", window_id="w1", children=[
+                     dict(n, window_id="w1") for n in high_nodes])]
+        windows = [{"id": "w0", "z": 0, "bounds": [0, 0, 200, 300]},
+                   {"id": "w1", "z": high_z, "bounds": list(high_bounds)}]
+        return self._judge(nodes, inked, windows)
+
+    def test_text_under_a_painted_higher_window_is_not_checked(self):
+        title = self._node("TextView", "[30,60][120,90]", text="Forecast")
+        verdict, app = self._windows([title], [(30, 60, 120, 90)])
+        self.assertEqual(verdict, ("works", "-"))
+        self.assertEqual(app["native_text_in_covered_window"], ["text 'Cancel' rect " + self.LOW])
+
+    def test_higher_window_without_own_ink_does_not_hide_blank_text(self):
+        title = self._node("TextView", "[30,60][120,90]", text="Forecast")
+        lower = self._node("TextView", "[30,60][120,90]", text="Lower title")
+        ink = [(30, 60, 120, 90)]
+        blank = ("degraded", "BLANK_WEBVIEW")
+        self.assertEqual(self._windows([], [])[0], blank)
+        self.assertEqual(self._windows([self._node("View", "[30,60][120,90]",
+                                                   content_desc="Logo")], [])[0], blank)
+        # Transparent: the ink under the title belongs to the lower window.
+        self.assertEqual(self._windows([title], ink, low=[lower])[0], blank)
+        image = self._node("android.widget.ImageView", "[0,40][200,300]")
+        self.assertEqual(self._windows([title], ink, low=[image])[0], blank)
+        # The higher window does not cover the text, or is not higher.
+        self.assertEqual(self._windows([title], ink, high_bounds=(20, 50, 180, 190))[0], blank)
+        self.assertEqual(self._windows([title], ink, high_z=-1)[0], blank)
+
+    def _webview(self, over, inked):
+        page = self._node("android.view.View", "[40,120][100,150]", text="Page", virtual=True)
+        web = self._node("RNCWebView", "[0,60][200,300]", webview=True, text="", children=[page])
+        layer = self._node("ReactViewGroup", "[0,0][200,300]")
+        return self._judge([dict(layer), web, dict(layer), *over], inked)[0]
+
+    PAGE = (0, 90, 200, 200)
+
+    def test_transparent_layout_containers_do_not_mask_a_painted_page(self):
+        self.assertEqual(self._webview([], [self.PAGE]), ("works", "-"))
+
+    def test_blank_page_under_layout_containers_is_degraded(self):
+        self.assertEqual(self._webview([], []), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_overlay_paint_is_not_page_text(self):
+        card = self._node("CardLayout", "[10,90][190,200]")
+        self.assertEqual(self._webview([card], [self.PAGE]), ("degraded", "WEBVIEW_UNVERIFIED"))
+        dialog = self._node("FrameLayout", "[0,0][200,300]", window_id="w1")
+        self.assertEqual(self._webview([dialog], [self.PAGE]), ("degraded", "WEBVIEW_UNVERIFIED"))
+        image = self._node("android.widget.ImageView", "[0,0][200,300]")
+        self.assertEqual(self._webview([image], [self.PAGE]), ("degraded", "WEBVIEW_UNVERIFIED"))
+
+    SHARED = {"ACOS_ART_BOOT_IMAGE": "shared-fixed"}
+
+    def test_attempt_that_builds_the_image_is_a_warmup_and_runs_again(self):
+        states = {1: "timeout", 2: {"image": "built"}}
+        doc, launches, _envs, _out = self._main(
+            launch=lambda n: states.get(n, {"image": "hit"}), names=("A", "B"),
+            environ=self.SHARED)
+        self.assertEqual(launches, ["A", "A", "A", "B"])
+        self.assertEqual([(w["apk"], w["boot_image_cache"], w.get("measured_attempt"))
+                          for w in doc["boot_image_warmups"]],
+                         [("A.apk", None, None), ("A.apk", "built", True)])
+        self.assertEqual([(a["boot_image_cache"], a["attempt_count"]) for a in doc["apps"]],
+                         [("hit", 1), ("hit", 1)])
+
+    def test_rebuild_runs_again_at_most_once_per_app(self):
+        doc, launches, _envs, _out = self._main(
+            launch=lambda n: {"image": "built"}, environ=self.SHARED)
+        self.assertEqual(launches, ["A", "A", "A"])
+        self.assertEqual(doc["apps"][0]["boot_image_cache"], "built")
+
+    def test_timeout_before_the_image_is_ready_is_not_an_app_hang(self):
+        doc, _launches, _envs, out = self._main(launch=lambda n: "timeout", environ=self.SHARED)
+        self.assertEqual((doc["apps"][0]["result"], doc["apps"][0]["boot_image_unready"]),
+                         ("hang", True))
+        self.assertEqual((doc["summary"]["app_hangs"], doc["summary"]["boot_image_unready"]),
+                         (0, 1))
+        self.assertIn("App hangs: 0. Timed out before the boot image was ready: 1.", out)
+        doc, *_ = self._main(launch=lambda n: "timeout" if n > 1 else {"image": "hit"},
+                             environ=self.SHARED)
+        self.assertNotIn("boot_image_unready", doc["apps"][0])
+        self.assertEqual((doc["summary"]["app_hangs"], doc["summary"]["boot_image_unready"]),
+                         (1, 0))
+
+    def test_inherited_daemon_and_session_variables_are_removed(self):
+        inherited = {"ACOS_SESSION_SOCKET": "/owner.sock", "ACOS_NO_DAEMON": "1",
+                     "ACOS_ZYGOTE_SESSION": "/owner", "ACOS_ZYGOTE_SESSION_DATA_DIR": "/owner"}
+        doc, _launches, envs, _out = self._main(
+            environ=dict(inherited, ACOS_ART_BOOT_IMAGE="lz4", ACOS_FONT_DIR="/fonts"))
+        self.assertEqual(doc["apps"][0]["result"], "works")
+        for env in envs:
+            self.assertFalse(set(inherited) & set(env))
+            self.assertEqual(env["ACOS_FONT_DIR"], "/fonts")
+
+    def test_launch_that_keeps_earlier_app_data_is_rejected(self):
+        keys = ("reused_live_session", "relaunch", "restarted_finished_task")
+        for key in keys:
+            with self.subTest(key=key):
+                doc, *_ = self._main(launch=lambda n, key=key: {key: True})
+                self.assertEqual((doc["apps"][0]["result"], doc["apps"][0]["code"]),
+                                 ("degraded", "SESSION_REUSED"))
+        doc, *_ = self._main(launch=lambda n: dict.fromkeys(keys, False))
+        self.assertEqual(doc["apps"][0]["result"], "works")
 
 
 class CrashAttributionTest(unittest.TestCase):

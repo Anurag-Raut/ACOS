@@ -247,10 +247,52 @@ def full_tree_nodes(envelope):
     nodes = []
     if isinstance(path, str):
         try:
-            collect_nodes(json.loads(Path(path).read_text()), nodes)
+            tree = json.loads(Path(path).read_text())
         except (OSError, ValueError):
             return []
+        collect_nodes(tree, nodes)
+        attach_windows(nodes, tree)
     return nodes
+
+
+def attach_windows(nodes, tree):
+    """Set `_window` to `(z, rect)` on each node, from the `windows` list of `tree`."""
+    windows = {}
+    for window in (tree.get("windows") if isinstance(tree, dict) else None) or []:
+        bounds = window.get("bounds")
+        if isinstance(window.get("z"), int) and isinstance(bounds, list) and len(bounds) == 4:
+            windows[window.get("id")] = (window["z"], tuple(bounds))
+    for node in nodes:
+        node["_window"] = windows.get(node.get("window_id"))
+    return nodes
+
+
+def paint_check_tree(envelope):
+    """Return `(nodes, problem)` for the paint check.
+
+    A reply over the size cap holds one compact page, so the complete tree is read from
+    `tree_path`. `problem` says why the nodes are not the complete tree, else it is None.
+    """
+    result = (envelope or {}).get("result")
+    result = result if isinstance(result, dict) else {}
+    inline = result.get("tree")
+    inline = inline if isinstance(inline, dict) else {}
+    compact = inline.get("compact") is True
+    nodes = full_tree_nodes(envelope)
+    problem = None
+    disk = {}
+    if nodes:
+        disk = json.loads(Path(result["tree_path"]).read_text())
+        disk = disk if isinstance(disk, dict) else {}
+    else:
+        nodes = attach_windows(tree_nodes(envelope), inline)
+        if compact:
+            problem = "the reply is one compact page and the complete tree is not readable"
+    if (result.get("tree_guest_truncated") is True or inline.get("guest_truncated") is True
+            or disk.get("truncated") is True
+            or (inline.get("truncated") is True and not compact)):
+        problem = "the guest truncated the tree"
+    return nodes, problem
 
 
 BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
@@ -566,6 +608,70 @@ def _intersect_rects(a, b):
     return x1, y1, x2, y2
 
 
+def _is_labelled(node):
+    desc = node.get("content_desc")
+    return bool(_node_text(node)) or (isinstance(desc, str) and bool(desc.strip()))
+
+
+LAYOUT_CLASS_RE = re.compile(
+    r"(Layout|ViewGroup|Container|Wrapper|Provider|ScrollView|RecyclerView|ReactSurfaceView)$"
+    r"|^android\.view\.View$")
+IMAGE_CLASS_RE = re.compile(r"(Image\w*|Surface\w*|Texture\w*|Video\w*)View$")
+
+
+def _is_layout_container(node):
+    """Return True for an unlabelled, non-clickable node that only groups other nodes."""
+    if _is_labelled(node) or node.get("clickable") or is_webview_node(node):
+        return False
+    return bool(node.get("children")) or bool(
+        LAYOUT_CLASS_RE.search(str(node.get("class") or "")))
+
+
+def _contains(outer, inner):
+    return (outer[0] <= inner[0] and outer[1] <= inner[1]
+            and outer[2] >= inner[2] and outer[3] >= inner[3])
+
+
+def covered_by_window(node, nodes, image):
+    """Return True when a painted higher window covers the text of `node`.
+
+    The higher window must contain the text and must have a labelled node with ink of its
+    own. Ink where a lower window has content is ignored, because a transparent window
+    lets that content show through. An unlabelled lower leaf over the whole window counts
+    as content only when its class is image-like: Compose adds transparent ones.
+    """
+    rect = node_bounds(node)
+    window = node.get("_window")
+    if rect is None or window is None:
+        return False
+    for top in {n["_window"] for n in nodes if n.get("_window")}:
+        if top[0] <= window[0] or not _contains(top[1], rect):
+            continue
+        below = []
+        for lower in nodes:
+            bounds = node_bounds(lower)
+            if bounds is None or not lower.get("_window") or lower["_window"][0] >= top[0]:
+                continue
+            if _is_labelled(lower) or IMAGE_CLASS_RE.search(str(lower.get("class") or "")) or not (
+                    lower.get("clickable") or _is_layout_container(lower)
+                    or _contains(bounds, top[1])):
+                below.append(bounds)
+        for other in nodes:
+            if other.get("_window") != top or not _is_labelled(other):
+                continue
+            if is_webview_node(other) or other.get("virtual") is True:
+                continue
+            bounds = node_bounds(other)
+            clipped = bounds and _clip_rect(bounds, image[0], image[1])
+            if not clipped:
+                continue
+            stats = pixel_region_stats(image, clipped, below)
+            area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+            if stats is not None and stats[0] >= area * 0.5 and _box_has_ink(stats):
+                return True
+    return False
+
+
 def _text_is_uniform(stats):
     _total, distinct, fraction, ink, _edges = stats
     return distinct < TEXT_MIN_DISTINCT_COLORS or (
@@ -636,8 +742,9 @@ def covered_text_strip(node, full_nodes, image):
 # `full_nodes` is the complete tree when `nodes` is a compact list. Text that
 # `covered_text_strip` skips is appended to `unchecked`. The tree cannot prove that
 # the cover is opaque, so such text yields TEXT_UNVERIFIED when all else passes.
-def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None):
+def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None):
     unchecked = [] if unchecked is None else unchecked
+    other_window = [] if other_window is None else other_window
     image = _png_rows(shot_path)
     width, height = image[0], image[1]
     owners = {
@@ -672,7 +779,11 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None):
                 "WebView present but no unoccluded on-screen region was checked")
             continue
         ancestors = _ancestors(nodes, index)
+        # Only nodes that paint their own content are masks. A layout container is not:
+        # a tree has many transparent ones over a painted page. Its background can still
+        # paint over part of the page, so page text there is not evidence.
         masks = []
+        container_masks = []
         for other_index, other in enumerate(nodes):
             if other_index == index or not isinstance(other, dict):
                 continue
@@ -688,8 +799,14 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None):
                     other_rect[2] + WEBVIEW_INSET_MAX_PX,
                     other_rect[3] + WEBVIEW_INSET_MAX_PX,
                 )
-                if _rects_intersect(dilated, clipped):
+                if not _rects_intersect(dilated, clipped):
+                    continue
+                if not _is_layout_container(other):
                     masks.append(dilated)
+                elif _node_visible(other) and (
+                        not _contains(other_rect, clipped)
+                        or other.get("window_id") != node.get("window_id")):
+                    container_masks.append(dilated)
         text_ok = False
         for other_index, other in enumerate(nodes):
             if not isinstance(other, dict):
@@ -708,7 +825,7 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None):
             if box_clipped is None:
                 continue
             box_area = (box_clipped[2] - box_clipped[0]) * (box_clipped[3] - box_clipped[1])
-            stats = pixel_region_stats(image, box_clipped, masks)
+            stats = pixel_region_stats(image, box_clipped, masks + container_masks)
             if stats is None or stats[0] <= 0:
                 continue
             if stats[0] < box_area * 0.5:
@@ -760,6 +877,9 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None):
         if stats is None:
             continue
         if _text_is_uniform(stats):
+            if covered_by_window(node, full_nodes or nodes, image):
+                other_window.append("%s rect %s" % (label, node.get("bounds")))
+                continue
             if covered_text_strip(node, full_nodes or nodes, image):
                 unchecked.append("%s rect %s" % (label, node.get("bounds")))
                 continue
@@ -870,7 +990,7 @@ def chromium_error_page(nodes):
                 return found
     return None
 
-def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None):
+def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None):
     if _old_tree_webview_uncertain(nodes):
         return "degraded", "WEBVIEW_UNVERIFIED", (
             "tree has WebView-like classes without the webview marker")
@@ -878,7 +998,7 @@ def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None):
     if error_text is not None:
         return "degraded", "CHROMIUM_ERROR_PAGE", "Chromium error page text %r" % error_text
     try:
-        result = uniform_regions(nodes, shot_path, full_nodes, unchecked)
+        result = uniform_regions(nodes, shot_path, full_nodes, unchecked, other_window)
     except (OSError, ValueError, zlib.error) as exc:
         return "degraded", "SCREENSHOT_FAILED", "%s: %s" % (type(exc).__name__, exc)
     if result is not None:
@@ -1754,7 +1874,10 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         end_session(acos, env, pids, launch_may_be_pending(code, launch_to))
         collect_exit_evidence(evidence, launch_env, artifacts_dir, result=result)
         return result, code, one_line(message or launch_err)
-    if (launch_env.get("result") or {}).get("reused_live_session") is True:
+    launch_result = launch_env.get("result") or {}
+    # `relaunch` and `restarted_finished_task` restart the guest but keep its app data.
+    if any(launch_result.get(key) is True for key in (
+            "reused_live_session", "relaunch", "restarted_finished_task")):
         evidence["first_frame_ms"] = None
         end_session(acos, env, pids)
         return "degraded", "SESSION_REUSED", "launch returned the Session of an earlier launch"
@@ -1835,10 +1958,16 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
             final_result = bad[0]
             return bad
         unchecked = []
+        other_window = []
+        paint_nodes, problem = paint_check_tree(shot_env)
         bad = blank_webview_outcome(
-            shot_nodes, shot_path, full_tree_nodes(shot_env), unchecked)
+            paint_nodes, shot_path, None, unchecked, other_window)
         if unchecked:
             evidence["native_text_unchecked"] = unchecked
+        if other_window:
+            evidence["native_text_in_covered_window"] = other_window
+        if bad is None and problem:
+            bad = "degraded", "TEXT_UNVERIFIED", problem
         if bad is not None:
             final_result = bad[0]
             return bad
@@ -1850,10 +1979,15 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         collect_exit_evidence(evidence, launch_env, artifacts_dir, result=final_result)
 
 
-# Run one app up to `retries` + 1 times and stop at the first `works`. Return the
-# last attempt's record. It keeps the first result and every earlier attempt.
-def run_attempts(acos, entry, apk, env, timeout, pids, retries):
+def run_attempts(acos, entry, apk, env, timeout, pids, retries, image):
+    """Run one app up to `retries` + 1 times and stop at the first `works`.
+
+    Return the last attempt's record, with the first result and every earlier attempt.
+    An attempt that built the boot image is recorded in `image["warmups"]` and is run
+    again, at most once per app. A `hang` before the image is ready is marked.
+    """
     failed = []
+    rebuilt = False
     while True:
         evidence = {}
         try:
@@ -1862,6 +1996,15 @@ def run_attempts(acos, entry, apk, env, timeout, pids, retries):
             result, code, cause = "crash", "HARNESS_ERROR", one_line("%s: %s" % (type(exc).__name__, exc))
         attempt = {"result": result, "code": code or None, "cause": one_line(cause)}
         attempt.update(evidence)
+        state = evidence.get("boot_image_cache")
+        image["ready"] = image["ready"] or state in ("hit", "built")
+        if state == "built" and not rebuilt:
+            rebuilt = True
+            image["warmups"].append(dict(
+                attempt, apk=Path(apk).name, ok=result == "works", measured_attempt=True))
+            continue
+        if result == "hang" and not image["ready"]:
+            attempt["boot_image_unready"] = True
         if result == "works" or len(failed) >= retries:
             break
         failed.append(attempt)
@@ -1886,6 +2029,9 @@ def sweep_summary(records, retries):
         "first_attempt_pass_rate": round(first / total, 4) if total else None,
         "final_works": final,
         "final_pass_rate": round(final / total, 4) if total else None,
+        "app_hangs": sum(r["result"] == "hang" and not r.get("boot_image_unready")
+                         for r in records),
+        "boot_image_unready": sum(r.get("boot_image_unready") is True for r in records),
         "text_unverified": sum(r.get("code") == "TEXT_UNVERIFIED" for r in records),
         "works_only_after_retry": [
             r["name"] for r in records
@@ -1966,12 +2112,14 @@ def main(argv=None):
     boot_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     env["ACOS_BOOT_IMAGE_CACHE"] = str(boot_cache)
     env["ACOS_SERVE_ARTIFACTS"] = str(scratch / "sessions")
-    env.pop("ACOS_NO_DAEMON", None)
+    # These select another daemon, or the Session directories of another Zygote.
+    for key in list(env):
+        if key in ("ACOS_NO_DAEMON", "ACOS_SESSION_SOCKET") or key.startswith("ACOS_ZYGOTE_"):
+            del env[key]
     pids = set()
     records = []
     skipped = []
-    warmups = []
-    image_ready = not uses_shared_fixed_image(env)
+    image = {"ready": not uses_shared_fixed_image(env), "warmups": []}
     print("| App | Framework | Result | First failure code | Cause |")
     print("|---|---|---|---|---|")
     try:
@@ -1999,20 +2147,23 @@ def main(argv=None):
                     entry["name"].replace("|", "/"), entry["framework"].replace("|", "/"),
                     mismatch), flush=True)
                 continue
-            if not image_ready:
-                warmups.append(warm_boot_image(acos, apk, env, args.timeout, pids))
-                image_ready = warmups[-1]["boot_image_cache"] in ("hit", "built")
+            if not image["ready"]:
+                warmup = warm_boot_image(acos, apk, env, args.timeout, pids)
+                image["warmups"].append(warmup)
+                image["ready"] = warmup["boot_image_cache"] in ("hit", "built")
             record = {
                 "name": entry["name"], "framework": entry["framework"],
                 "license": entry.get("license", ""), "sha256": entry["sha256"],
             }
             record.update(run_attempts(
-                acos, entry, apk, env, args.timeout, pids, args.retries))
+                acos, entry, apk, env, args.timeout, pids, args.retries, image))
             records.append(record)
             cause = record["cause"]
             if record["attempt_count"] > 1:
                 cause = "%s (attempt %d; first: %s)" % (
                     cause, record["attempt_count"], record["first_attempt_result"])
+            if record.get("boot_image_unready"):
+                cause += " (boot image not ready)"
             print("| %s | %s | %s | %s | %s |" % (
                 entry["name"].replace("|", "/"), entry["framework"].replace("|", "/"),
                 record["result"], record["code"] or "-", cause),
@@ -2024,15 +2175,17 @@ def main(argv=None):
     summary = sweep_summary(records, args.retries)
     summary["skipped"] = skipped
     print("\nFirst attempt: %d/%d works. After up to %d retries: %d/%d works. "
+          "App hangs: %d. Timed out before the boot image was ready: %d. "
           "TEXT_UNVERIFIED: %d. Skipped (not in the totals): %d." % (
               summary["first_attempt_works"], summary["apps"], args.retries,
               summary["final_works"], summary["apps"],
+              summary["app_hangs"], summary["boot_image_unready"],
               summary["text_unverified"], len(skipped)))
     if args.json_out:
         out = Path(args.json_out)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps({
-            "summary": summary, "boot_image_warmups": warmups, "apps": records,
+            "summary": summary, "boot_image_warmups": image["warmups"], "apps": records,
         }, indent=2) + "\n")
     return 0
 
