@@ -2641,6 +2641,9 @@ struct PopupCorrelator {
     quarantines: HashMap<String, Instant>,
     quarantine_overflow: Option<Instant>,
     next_order: u64,
+    /// `setJavaScriptCanOpenWindowsAutomatically(false)`. A raw wire client
+    /// that never sends the setting is offered every popup.
+    block_automatic: bool,
 }
 
 fn concrete_popup_url(url: &str) -> bool {
@@ -2660,6 +2663,7 @@ impl PopupCorrelator {
             quarantines: HashMap::new(),
             quarantine_overflow: None,
             next_order: 0,
+            block_automatic: false,
         }
     }
 
@@ -3020,10 +3024,23 @@ impl PopupCorrelator {
         self.resolved.remove(pos).map(|(_, url, _)| url)
     }
 
+    /// Hand over the popups whose gesture is decided. With `block_automatic`
+    /// set, one without a user gesture is evicted (its target closes) and never
+    /// reaches the guest, like stock `CanCreateWindow`.
     fn flush(&mut self, now: Instant) -> Vec<ViewEvent> {
         self.expire(now);
         self.pair(now);
-        let mut out: Vec<ViewEvent> = self.ready.drain(..).collect();
+        let mut out = Vec::new();
+        for event in self.ready.drain(..) {
+            match event {
+                ViewEvent::NewWindow {
+                    target_id,
+                    is_user_gesture: false,
+                    ..
+                } if self.block_automatic => self.evicted.push_back(target_id),
+                event => out.push(event),
+            }
+        }
         for target_id in self.evicted.drain(..) {
             out.push(ViewEvent::PopupEvicted { target_id });
         }
@@ -4424,6 +4441,16 @@ impl View {
                         popup_changed = true;
                     }
                     next.support_multiple_windows = on;
+                    applied.push(key.clone());
+                }
+                "javaScriptCanOpenWindowsAutomatically" => {
+                    let on = value.as_bool().ok_or_else(|| {
+                        Error::proto(
+                            code::BAD_REQUEST,
+                            "javaScriptCanOpenWindowsAutomatically must be a boolean",
+                        )
+                    })?;
+                    self.popups.lock().expect("popups").block_automatic = !on;
                     applied.push(key.clone());
                 }
                 "mixedContentMode" => {
@@ -6682,6 +6709,40 @@ mod tests {
                 url: "https://slow.test/".into(),
                 is_dialog: false,
                 is_user_gesture: false,
+            }]
+        );
+    }
+
+    /// `setJavaScriptCanOpenWindowsAutomatically` decides popups without a user
+    /// gesture in both directions and never touches one with a gesture.
+    #[test]
+    fn popup_without_gesture_follows_the_automatic_windows_setting() {
+        let now = Instant::now();
+        let url = "https://example.test/auto";
+        let mut correlator = PopupCorrelator::new();
+        for (target, blocked, gesture) in [
+            ("blocked", true, false),
+            ("tapped", true, true),
+            ("allowed", false, false),
+        ] {
+            correlator.block_automatic = blocked;
+            correlator.on_popup(target.into(), url.into(), now);
+            correlator.on_window_open(url.into(), gesture, now);
+            let expected = if blocked && !gesture {
+                ViewEvent::PopupEvicted {
+                    target_id: target.into(),
+                }
+            } else {
+                popup_event(target, url, gesture)
+            };
+            assert_eq!(correlator.flush(now), vec![expected], "{target}");
+        }
+        correlator.block_automatic = true;
+        correlator.on_popup("unpaired".into(), url.into(), now);
+        assert_eq!(
+            correlator.flush(now + Duration::from_millis(600)),
+            vec![ViewEvent::PopupEvicted {
+                target_id: "unpaired".into(),
             }]
         );
     }

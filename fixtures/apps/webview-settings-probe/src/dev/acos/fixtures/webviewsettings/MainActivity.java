@@ -21,6 +21,7 @@ import android.webkit.WebHistoryItem;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.WebViewDatabase;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -139,6 +140,8 @@ public class MainActivity extends Activity {
             if ("windows".equals(arm)) {
                 runWindows(getIntent().getBooleanExtra("support", true),
                         getIntent().getBooleanExtra("rejectFirst", false));
+            } else if ("autopopup".equals(arm)) {
+                runAutoPopup(getIntent().getBooleanExtra("auto", true));
             } else if ("download".equals(arm)) {
                 runDownload(getIntent().getBooleanExtra("listener", true));
             } else if ("cookies".equals(arm)) {
@@ -482,6 +485,47 @@ public class MainActivity extends Activity {
         final String page = html;
         wv.runWhenSized(() -> wv.loadDataWithBaseURL(
                 "https://example.test/", page, "text/html", "utf-8", "https://example.test/"));
+    }
+
+    /** A script opens a window without a user gesture; the setting decides. */
+    private void runAutoPopup(boolean auto) {
+        LinearLayout root = armRoot();
+        final SettingsWebView wv = new SettingsWebView(this);
+        root.addView(wv, new LinearLayout.LayoutParams(900, 420));
+        WebSettings s = wv.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setSupportMultipleWindows(true);
+        s.setJavaScriptCanOpenWindowsAutomatically(auto);
+        append("autopopup ready auto=" + s.getJavaScriptCanOpenWindowsAutomatically());
+        final int[] calls = {0};
+        wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onCreateWindow(
+                    WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                append("autopopup onCreateWindow call=" + (++calls[0])
+                        + " gesture=" + isUserGesture);
+                SettingsWebView child = new SettingsWebView(MainActivity.this);
+                child.getSettings().setJavaScriptEnabled(true);
+                ((WebView.WebViewTransport) resultMsg.obj).setWebView(child);
+                resultMsg.sendToTarget();
+                root.addView(child, new LinearLayout.LayoutParams(900, 420));
+                return true;
+            }
+        });
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                view.evaluateJavascript(
+                        "setTimeout(function(){var w=window.open('about:blank');"
+                                + "if(w){w.document.write('<h1>auto popup page</h1>');"
+                                + "w.document.close();}},100);'armed'",
+                        value -> new Handler(Looper.getMainLooper()).postDelayed(
+                                () -> append("autopopup settled calls=" + calls[0]), 3000));
+            }
+        });
+        wv.runWhenSized(() -> wv.loadDataWithBaseURL("https://example.test/",
+                "<html><body>opener</body></html>", "text/html", "utf-8",
+                "https://example.test/"));
     }
 
     private void runClosedPopup() {
@@ -1096,6 +1140,23 @@ public class MainActivity extends Activity {
                     && "content://example.test/file".equals(parsed[0].toString())));
             append("parseCancel=" + (WebChromeClient.FileChooserParams.parseResult(
                     Activity.RESULT_CANCELED, intent) == null));
+            WebViewDatabase db = WebViewDatabase.getInstance(this);
+            db.clearFormData();
+            db.clearUsernamePassword();
+            db.clearHttpAuthUsernamePassword();
+            append("database singleton=" + (db == WebViewDatabase.getInstance(this))
+                    + " form=" + db.hasFormData()
+                    + " password=" + db.hasUsernamePassword()
+                    + " httpAuth=" + db.hasHttpAuthUsernamePassword()
+                    + " entry=" + db.getHttpAuthUsernamePassword("example.test", "realm"));
+            String stored;
+            try {
+                db.setHttpAuthUsernamePassword("example.test", "realm", "user", "pass");
+                stored = "stored";
+            } catch (UnsupportedOperationException e) {
+                stored = "refused";
+            }
+            append("database setHttpAuth=" + stored);
         } catch (Throwable t) {
             append("statics FAILED: " + t);
         }
