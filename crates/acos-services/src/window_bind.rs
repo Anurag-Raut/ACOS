@@ -27,11 +27,15 @@ pub struct WindowDraw {
     /// The window surface's layer id (`SurfaceControl.getLayerId()`), or `-1`.
     pub layer: i32,
     pub content: WindowContent,
-    /// Buffers the window's current `Surface` has queued.
+    /// The frame number of the newest buffer the window drew.
     pub queued: u64,
+    /// `Surface` replacements since that buffer. A relayout can replace the
+    /// `Surface` after the last draw and redraw nothing, so the screen keeps the
+    /// buffer of an earlier one.
+    pub replaced: usize,
     /// The tree is ahead of the last queued buffer: a draw is still due.
     pub pending: bool,
-    /// Monotonic time before which no buffer of the current `Surface` existed.
+    /// Monotonic time before which no buffer of the drawn `Surface` existed.
     /// A new `Surface` restarts the frame numbers on the same layer.
     pub surface_ns: i64,
 }
@@ -41,7 +45,7 @@ pub struct WindowDraw {
 pub enum WindowFrame {
     Hidden,
     Empty,
-    /// C1 composites no buffer of the window's current `Surface`.
+    /// C1 composites no buffer of the `Surface` the window drew to.
     Undrawn,
     /// C1 composites an older buffer of this window: the tree is ahead of it.
     Behind,
@@ -80,7 +84,7 @@ pub fn window_frame(window: &WindowDraw, state: &SurfaceState) -> WindowFrame {
     state
         .layers()
         .find(|layer| layer.layer_id == window.layer && !layer.hidden)
-        .and_then(|root| state.window_ui_layer(root.handle))
+        .and_then(|root| state.window_surface_layer(root.handle, window.replaced))
         .filter(|layer| !layer.hidden)
         .filter(|layer| layer.latest_stored_ns >= window.surface_ns)
         .and_then(|layer| Some((layer, layer.latest.as_ref()?)))

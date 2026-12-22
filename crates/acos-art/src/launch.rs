@@ -6137,6 +6137,7 @@ fn sampled_windows(
                     _ => return None,
                 },
                 queued: window.get("queued")?.as_u64()?,
+                replaced: usize::try_from(window.get("replaced")?.as_u64()?).ok()?,
                 pending: window.get("pending")?.as_bool()?,
                 surface_ns: window.get("surface_ns")?.as_i64()?,
             })

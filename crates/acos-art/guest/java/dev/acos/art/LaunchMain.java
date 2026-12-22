@@ -1443,8 +1443,9 @@ public final class LaunchMain {
     static volatile long sViewGeneration = 0;
     /** Roots whose ViewTreeObserver already has our listeners (identity map). */
     static java.lang.reflect.Method sNextFrameNumber;
-    static final java.util.WeakHashMap<View, Long> sSurfaceSince =
-            new java.util.WeakHashMap<View, Long>();
+    /** UI thread only. */
+    static final java.util.WeakHashMap<View, LastDraw> sLastDraws =
+            new java.util.WeakHashMap<View, LastDraw>();
     static final java.util.IdentityHashMap<View, Boolean> sWatchedRoots =
             new java.util.IdentityHashMap<View, Boolean>();
 
@@ -2091,18 +2092,42 @@ public final class LaunchMain {
         return Math.max(0, (Long) sNextFrameNumber.invoke(null, ptr) - 1);
     }
 
-    /**
-     * The monotonic time before which no buffer of this root's current
-     * `Surface` existed (0 = it was never seen empty). A new `Surface` restarts
-     * its frame numbers on the same layer; this time tells the old Surface's
-     * buffer from the new one's. Called before every draw and at every sample.
-     */
-    static long surfaceSince(View root, long queued) {
-        synchronized (sSurfaceSince) {
-            if (queued == 0) sSurfaceSince.put(root, System.nanoTime());
-            Long since = sSurfaceSince.get(root);
-            return since == null ? 0 : since;
+    /** The newest draw of one window root, recorded before it posts its buffer. */
+    static final class LastDraw {
+        /** `Surface` generation the draw went to. */
+        final int surface;
+        /** Frame number of the draw's buffer. */
+        final long frame;
+        /** Monotonic time of the first recorded draw to that `Surface`. */
+        final long sinceNs;
+
+        LastDraw(int surface, long frame, long sinceNs) {
+            this.surface = surface;
+            this.frame = frame;
+            this.sinceNs = sinceNs;
         }
+    }
+
+    /**
+     * Remember which buffer the draw that starts now will post. `ViewRootImpl`
+     * posts one only for a dirty area, an animation or a moved accessibility
+     * focus. The record outlives the
+     * `Surface`: a relayout can replace it after the draw and redraw nothing.
+     */
+    static void recordDraw(View root) throws Exception {
+        Object vr = viewRootOf(root);
+        if (((android.graphics.Rect) get(vr, "mDirty")).isEmpty()
+                && !Boolean.TRUE.equals(get(vr, "mIsAnimating"))) {
+            java.lang.reflect.Method focusDirty =
+                    vr.getClass().getDeclaredMethod("isAccessibilityFocusDirty");
+            focusDirty.setAccessible(true);
+            if (!(Boolean) focusDirty.invoke(vr)) return;
+        }
+        int surface = (Integer) get(get(vr, "mSurface"), "mGenerationId");
+        LastDraw last = sLastDraws.get(root);
+        long since = last != null && last.surface == surface ? last.sinceNs : System.nanoTime();
+        sLastDraws.put(root,
+                new LastDraw(surface, queuedFrames(surfacePointer(vr)) + 1, since));
     }
 
     /** The native pointer of the window's `Surface`, or 0 when it has none. */
@@ -2116,14 +2141,17 @@ public final class LaunchMain {
      * buffers it queued, and whether the tree is ahead of the last one. The
      * Session Controller compares it with the buffers C1 stores
      * (`acos_services::window_bind`). A traversal with nothing to redraw is not
-     * a pending draw: it posts no buffer. A window that this method cannot read
+     * a pending draw: it posts no buffer. When the current `Surface` is empty
+     * and no draw is due, the screen still shows the last draw to an earlier
+     * `Surface`: the entry then names that frame and counts the replacements. A
+     * window that this method cannot read
      * throws, so the sample carries no entries and never binds.
      */
     static String windowDrawJson(View root) throws Exception {
         Object vr = viewRootOf(root);
         if (vr == null) {
             return "{\"layer\":-1,\"content\":\"visible\",\"queued\":0"
-                    + ",\"pending\":true,\"surface_ns\":0}";
+                    + ",\"pending\":true,\"replaced\":0,\"surface_ns\":0}";
         }
         boolean first = Boolean.TRUE.equals(get(vr, "mFirst"));
         boolean scheduled = Boolean.TRUE.equals(get(vr, "mTraversalScheduled"));
@@ -2148,8 +2176,21 @@ public final class LaunchMain {
         boolean redraw = !((android.graphics.Rect) get(vr, "mDirty")).isEmpty()
                 || Boolean.TRUE.equals(get(vr, "mFullRedrawNeeded"));
         boolean pending = first || hiding || ptr == 0 || (scheduled && redraw);
+        int surface = (Integer) get(get(vr, "mSurface"), "mGenerationId");
+        LastDraw last = sLastDraws.get(root);
+        int replaced = 0;
+        long since = 0;
+        if (last != null && last.surface == surface) {
+            since = last.sinceNs;
+        } else if (queued == 0 && !pending && last != null) {
+            replaced = surface - last.surface;
+            queued = last.frame;
+            since = last.sinceNs;
+        } else if (queued == 0) {
+            since = System.nanoTime();
+        }
         return "{\"layer\":" + layer + ",\"content\":\"" + content + "\",\"queued\":" + queued
-                + ",\"pending\":" + pending + ",\"surface_ns\":" + surfaceSince(root, queued) + "}";
+                + ",\"pending\":" + pending + ",\"replaced\":" + replaced + ",\"surface_ns\":" + since + "}";
     }
 
     /** Register the dirty listeners on one window root, once. */
@@ -2176,9 +2217,9 @@ public final class LaunchMain {
                     sLastDrawMs = System.currentTimeMillis();
                     sDrawSeq++;
                     try {
-                        surfaceSince(root, queuedFrames(surfacePointer(viewRootOf(root))));
+                        recordDraw(root);
                     } catch (Throwable t) {
-                        probeError("surface-since", sDrawSeq, "", t);
+                        probeError("record-draw", sDrawSeq, "", t);
                     }
                     markTreeDirty();
                 }
@@ -4994,7 +5035,7 @@ public final class LaunchMain {
             }
             if (draws.length() > 0) draws.append(',');
             draws.append("{\"layer\":-1,\"content\":\"visible\",\"queued\":0")
-                    .append(",\"pending\":true,\"surface_ns\":0}");
+                    .append(",\"pending\":true,\"replaced\":0,\"surface_ns\":0}");
         }
         // P10: a new window root (dialog/menu/popup) is registered for dirty
         // events here, on the main thread and outside any draw dispatch.

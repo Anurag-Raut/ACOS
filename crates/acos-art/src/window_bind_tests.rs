@@ -26,6 +26,7 @@ struct Window {
     ui: (BinderId, i32),
     content: &'static str,
     queued: u64,
+    replaced: usize,
     pending: bool,
     surface_ns: i64,
 }
@@ -169,6 +170,7 @@ impl Scene {
             ui: self.rig.create_surface("bbq-wrapper", Some(root)),
             content: "visible",
             queued: 0,
+            replaced: 0,
             pending: true,
             surface_ns: 0,
         }
@@ -203,7 +205,7 @@ impl Scene {
             .iter()
             .map(|w| {
                 serde_json::json!({"layer": w.layer, "content": w.content, "queued": w.queued,
-                    "pending": w.pending, "surface_ns": w.surface_ns})
+                    "pending": w.pending, "replaced": w.replaced, "surface_ns": w.surface_ns})
             })
             .collect();
         let walk = acos_services::display_events::now_ns();
@@ -484,6 +486,46 @@ fn a_reshown_window_does_not_bind_its_old_buffer() {
         s.store(panel.ui, 1);
         s.sample(0, "panel", &[&a, &panel]);
         s.binds(mode, &tap, "panel");
+    }
+}
+
+/// A relayout after the last draw gives the window a new empty `Surface`, and
+/// the framework redraws nothing: the last buffer stays on the screen.
+#[test]
+fn a_replaced_surface_without_a_redraw_keeps_the_last_frame() {
+    for mode in BOTH {
+        let mut s = Scene::new();
+        let app = s.session(0);
+        let mut a = s.first_screen(app);
+        s.draw(&mut a);
+        s.sample(0, "a", &[&a]);
+        let split = s.act();
+
+        a.ui = s.rig.create_surface("bbq-wrapper", Some(a.root));
+        a.surface_ns = acos_services::display_events::now_ns();
+        a.queued = 1;
+        a.pending = false;
+        let drawn = a.ui;
+        s.draws += 1;
+        s.draw_ms = host_ms();
+        a.ui = s.rig.create_surface("bbq-wrapper", Some(a.root));
+        a.replaced = 1;
+        s.sample(0, "a split", &[&a]);
+        s.blocked(mode, &split, WINDOW_UNDRAWN);
+
+        s.store(drawn, 1);
+        s.sample(0, "a split", &[&a]);
+        s.binds(mode, &split, "a split");
+
+        a.queued = 0;
+        a.replaced = 0;
+        a.pending = true;
+        s.sample(0, "a changed", &[&a]);
+        s.blocked(mode, &split, WINDOW_UNDRAWN);
+        a.surface_ns = acos_services::display_events::now_ns();
+        s.draw(&mut a);
+        s.sample(0, "a changed", &[&a]);
+        s.binds(mode, &split, "a changed");
     }
 }
 

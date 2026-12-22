@@ -1071,23 +1071,36 @@ impl SurfaceState {
         rows
     }
 
-    /// The layer that carries a window's own UI buffers: the window surface
-    /// `root`, or the BLAST child its `Surface` posts to. When a new `Surface`
-    /// added a second child, the newest store wins. `SurfaceView` layers hang
-    /// below the window's bounds layer and never match.
-    #[must_use]
-    pub fn window_ui_layer(&self, root: BinderId) -> Option<&LayerRecord> {
+    /// The layers that carry a window's own UI buffers: the window surface
+    /// `root`, and one BLAST child per `Surface` the window had. `SurfaceView`
+    /// layers hang below the window's bounds layer and never match.
+    fn window_ui_layers(&self, root: BinderId) -> impl Iterator<Item = &LayerRecord> {
         self.layers
             .values()
-            .filter(|layer| {
+            .filter(move |layer| {
                 layer.handle == root
                     || (layer.parent == Some(root)
                         && (layer.name == "bbq-wrapper"
                             || (layer.name.ends_with("(BLAST)")
                                 && !layer.name.starts_with("SurfaceView"))))
             })
+    }
+
+    /// The window's UI layer with the newest store.
+    #[must_use]
+    pub fn window_ui_layer(&self, root: BinderId) -> Option<&LayerRecord> {
+        self.window_ui_layers(root)
             .filter(|layer| layer.latest.is_some())
             .max_by_key(|layer| layer.latest_generation)
+    }
+
+    /// The UI layer of the window's `Surface` that `replaced` newer ones
+    /// followed (0 = the current one). Layer ids grow with every created layer.
+    #[must_use]
+    pub fn window_surface_layer(&self, root: BinderId, replaced: usize) -> Option<&LayerRecord> {
+        let mut layers: Vec<_> = self.window_ui_layers(root).collect();
+        layers.sort_by_key(|layer| std::cmp::Reverse(layer.layer_id));
+        layers.into_iter().nth(replaced)
     }
 
     /// C1's monotonic buffer store counter (0 = no frame has landed yet).
