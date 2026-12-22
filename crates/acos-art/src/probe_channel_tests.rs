@@ -165,6 +165,29 @@ fn the_forked_child_installs_the_probe_fifo_as_stdin_before_its_sandbox() {
     );
 }
 
+/// A Host Zygote keeper initialises `LaunchMain` before it forks, so the
+/// protocol duplicates must be made in `main` (which runs in the child, on the
+/// session's own fd 1 / fd 2) and before any app code can `dup2` over them.
+#[test]
+fn the_launch_guest_duplicates_its_protocol_streams_after_the_fork_and_before_app_code() {
+    let src = include_str!("../guest/java/dev/acos/art/LaunchMain.java");
+    assert!(src.contains("static java.io.PrintStream sOrigOut = System.out;"));
+    assert!(src.contains("static java.io.PrintStream sOrigErr = System.err;"));
+    assert_eq!(src.matches(" = dupProtocolStream(").count(), 2);
+    let main_body = src
+        .split("public static void main(String[] args) {")
+        .nth(1)
+        .expect("LaunchMain.main exists");
+    let run_at = main_body.find("run(t0);").expect("main calls run");
+    for call in [
+        "sOrigOut = dupProtocolStream(java.io.FileDescriptor.out, sOrigOut);",
+        "sOrigErr = dupProtocolStream(java.io.FileDescriptor.err, sOrigErr);",
+    ] {
+        let at = main_body.find(call).expect("main duplicates the stream");
+        assert!(at < run_at, "`{call}` runs before app code");
+    }
+}
+
 fn identity_sample(seq: u64, session: &str, tag: u32, generation: u64) -> ProbeSample {
     ProbeSample {
         seq,
