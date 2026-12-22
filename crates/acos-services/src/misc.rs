@@ -2631,6 +2631,32 @@ pub(crate) fn handle_audio_player_raw(
     Ok(true)
 }
 
+/// The `IAudioService` callback lists a guest can register a dispatcher in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioDispatcherFamily {
+    /// `IRecordingConfigDispatcher`.
+    Recording,
+    /// `IPlaybackConfigDispatcher`.
+    Playback,
+    /// `IAudioServerStateDispatcher`.
+    AudioServerState,
+    /// `ICommunicationDeviceDispatcher`.
+    CommunicationDevice,
+    /// `IAudioModeDispatcher`.
+    Mode,
+}
+
+/// One registered audio dispatcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioDispatcher {
+    /// Callback list the binder is registered in.
+    pub family: AudioDispatcherFamily,
+    /// Registered callback binder.
+    pub binder: acos_parcel::BinderId,
+    /// Process that registered it.
+    pub owner_pid: i32,
+}
+
 /// `IAudioService` state (silent, no audio device).
 #[derive(Debug, Default)]
 pub struct AudioState {
@@ -2638,7 +2664,9 @@ pub struct AudioState {
     pub effects: Vec<(i32, i32)>,
     /// Tracked `PlayerBase` registrations owned by calling processes.
     pub players: PlayerTracker,
-    /// Strong references held on registered `IPlayer` binders.
+    /// Registered dispatchers, at most one entry per family and binder.
+    pub dispatchers: Vec<AudioDispatcher>,
+    /// Strong references held on registered `IPlayer` and dispatcher binders.
     pub refs: crate::refs::GuestRefs,
 }
 
@@ -2647,6 +2675,70 @@ impl AudioState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Add or remove one dispatcher registration and its strong reference.
+    ///
+    /// A null binder follows `AudioService.java`: the recording, playback and
+    /// communication-device methods ignore it, the other two throw. Removing an
+    /// unknown binder does nothing. The reference is shared by all families and
+    /// by tracked players, so it is released only after the last of them.
+    fn update_dispatcher(
+        &mut self,
+        family: AudioDispatcherFamily,
+        register: bool,
+        method: &str,
+        args: &[Value],
+    ) -> Result<()> {
+        let binder = match args.first() {
+            Some(Value::Binder(binder)) => binder.filter(|id| !id.is_null()),
+            _ => return Err(audio_bad_request(method, "expected a dispatcher binder".into())),
+        };
+        let Some(binder) = binder else {
+            return match family {
+                AudioDispatcherFamily::Recording
+                | AudioDispatcherFamily::Playback
+                | AudioDispatcherFamily::CommunicationDevice => Ok(()),
+                AudioDispatcherFamily::AudioServerState | AudioDispatcherFamily::Mode => {
+                    Err(audio_bad_request(method, "dispatcher binder is null".into()))
+                }
+            };
+        };
+        if !register {
+            self.dispatchers
+                .retain(|d| d.family != family || d.binder != binder);
+            self.release_unused(binder);
+            return Ok(());
+        }
+        if !self
+            .dispatchers
+            .iter()
+            .any(|d| d.family == family && d.binder == binder)
+        {
+            self.dispatchers.push(AudioDispatcher {
+                family,
+                binder,
+                owner_pid: acos_parcel::calling_pid(),
+            });
+        }
+        self.refs.hold(binder);
+        Ok(())
+    }
+
+    fn release_unused(&mut self, binder: acos_parcel::BinderId) {
+        if !self.dispatchers.iter().any(|d| d.binder == binder)
+            && !self.players.binder_in_use(binder)
+        {
+            self.refs.release(binder);
+        }
+    }
+
+    /// Take back references that a player release dropped although a dispatcher
+    /// still uses the same binder (`PlayerTracker` only knows its players).
+    fn rehold_dispatchers(&mut self) {
+        for dispatcher in &self.dispatchers {
+            self.refs.hold(dispatcher.binder);
+        }
     }
 }
 
@@ -2680,7 +2772,10 @@ impl ServiceObject for AudioService {
         }
         let mut state = self.state.lock().unwrap();
         let state = &mut *state;
-        handle_audio_player_raw(&mut state.players, &mut state.refs, code, data, reply)
+        let handled =
+            handle_audio_player_raw(&mut state.players, &mut state.refs, code, data, reply)?;
+        state.rehold_dispatchers();
+        Ok(handled)
     }
 
     fn drain_retained(&mut self) -> Vec<acos_parcel::BinderId> {
@@ -2692,14 +2787,34 @@ impl ServiceObject for AudioService {
     }
 
     fn release_all_refs(&mut self) -> Vec<acos_parcel::BinderId> {
-        self.state.lock().unwrap().refs.release_all()
+        let mut state = self.state.lock().unwrap();
+        state.dispatchers.clear();
+        // The host releases the returned set, so the ledger must not report
+        // the same releases again after a later call.
+        state.refs.release_all();
+        state.refs.drain_released()
     }
 
     fn process_died(&mut self, pid: i32) -> Vec<acos_parcel::BinderId> {
         let mut state = self.state.lock().unwrap();
         let state = &mut *state;
         state.players.release_for_pid(pid, &mut state.refs);
-        state.refs.drain_released()
+        if pid > 0 {
+            let (dead, live) = std::mem::take(&mut state.dispatchers)
+                .into_iter()
+                .partition::<Vec<_>, _>(|d| d.owner_pid == pid);
+            state.dispatchers = live;
+            for dispatcher in dead {
+                state.release_unused(dispatcher.binder);
+            }
+        }
+        // The host applies only the returned releases here, so a reference that
+        // was dropped and taken back must not be reported at all.
+        state.rehold_dispatchers();
+        let retained = state.refs.drain_retained();
+        let mut released = state.refs.drain_released();
+        released.retain(|id| !retained.contains(id));
+        released
     }
 
     fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
@@ -2711,7 +2826,28 @@ impl ServiceObject for AudioService {
             });
         }
         let mut state = self.state.lock().unwrap();
+        let mut update_dispatcher = |family| {
+            let register = method.name.starts_with("register");
+            state
+                .update_dispatcher(family, register, &method.name, args)
+                .map(|()| Vec::new())
+        };
         let reply = match method.name.as_str() {
+            "registerRecordingCallback" | "unregisterRecordingCallback" => {
+                update_dispatcher(AudioDispatcherFamily::Recording)?
+            }
+            "registerPlaybackCallback" | "unregisterPlaybackCallback" => {
+                update_dispatcher(AudioDispatcherFamily::Playback)?
+            }
+            "registerAudioServerStateDispatcher" | "unregisterAudioServerStateDispatcher" => {
+                update_dispatcher(AudioDispatcherFamily::AudioServerState)?
+            }
+            "registerCommunicationDeviceDispatcher" | "unregisterCommunicationDeviceDispatcher" => {
+                update_dispatcher(AudioDispatcherFamily::CommunicationDevice)?
+            }
+            "registerModeDispatcher" | "unregisterModeDispatcher" => {
+                update_dispatcher(AudioDispatcherFamily::Mode)?
+            }
             "areNavigationRepeatSoundEffectsEnabled" => vec![Value::Bool(false)],
             "playSoundEffect" => {
                 let effect = args.first().and_then(Value::as_int).unwrap_or(0);

@@ -6361,3 +6361,64 @@ The timings come from a shared Host. They are not a performance claim.
 3. **Unitto, non-fatal:** `IActivityClientController` code 10 (`SERVICE_BAD_REQUEST`) and `IAutoFillManager` code 11 (`setHasCallback`), as before.
 
 Raw evidence is outside Git in the lead archive, `v0100/CW-1/`.
+
+## CW-5
+
+Branch `v0100/cw-audio-dispatchers` from `bfc8e15c5c672ed2f8ddb8c003ca201d53367713` (`origin/release/0.10.0`). Scope: `crates/acos-services/src/misc.rs`, the new `crates/acos-services/tests/audio_dispatchers.rs` and this section.
+
+### Summary
+
+| App | Before (Q-r2) | After | Remaining problem |
+|---|---|---|---|
+| Jitsi Meet 26.5.0 | `guest_exit` 1, `GUEST_EXIT_AFTER_RESUME`, uncaught `registerModeDispatcher` (code 178) | `works`, `guest_exit` 0, 2 accepted taps | `setMode` is unsupported. The app catches the error. A call was not tested. |
+
+"Before" is the archived Q-r2 run. The base commit was not replayed again.
+
+### Cause
+
+`AudioService::call` had no dispatcher registration methods. Jitsi calls `addOnModeChangedListener` on a pool thread and does not catch the `UNSUPPORTED_ANDROID_API` error. The process stopped.
+
+### Fix
+
+| Family | Register (sync) | Unregister (oneway) | Null binder |
+|---|---|---|---|
+| Recording | 113 | 114 | Ignored |
+| Playback | 116 | 117 | Ignored |
+| Audio server state | 124 | 125 | `SERVICE_BAD_REQUEST` |
+| Communication device | 166 | 167 | Ignored |
+| Mode | 178 | 179 | `SERVICE_BAD_REQUEST` |
+
+- All ten methods take one binder and return `void`. The generated table and `IAudioService.aidl` agree.
+- The null behaviour follows `AudioService.java`. Three families return early. The other two throw a `NullPointerException` in AOSP; ACOS returns its structured bad-request error.
+- `AudioState` keeps one entry per family and binder, with the pid that registered it.
+- The families and the tracked players share one `GuestRefs`. ACOS releases a binder only after the last family and the last player drop it.
+- Process death removes only the entries of the dead process. Teardown clears the entries and reports each release once.
+- `setMode`, `setSpeakerphoneOn`, the spatializer methods, mute-await and the other registrations still return `UNSUPPORTED_ANDROID_API`.
+
+### Checks
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --test audio_dispatchers` | 8 passed |
+| `cargo test -p acos-services --test audio_player_tracking --test binder_refs` | 4 and 16 passed |
+| `cargo test -p acos-services --lib` | 488 passed, after the fixture APKs `counter`, `service-provider` and `hello-views` were built. Earlier runs failed only for missing fixture APKs. |
+| Release build (cli, art, mcp, netd, webview) | Exit 0 |
+| `build-apps.sh` with the five system apps | Exit 0 |
+| `acos-mcp` `docs`, `documentation_args`, `guide`; `acos-services` `modules_doc` | 1, 4, 14 and 2 passed |
+| `tools/verify/check-layout.sh`, `git diff --check` | Pass |
+
+### Live evidence
+
+- One replay used the pinned APK (`ca02ce30...8467`). First frame 4695 ms, launch wall 5898 ms, peak RSS 357 MiB. The Host was shared, so these values are not a performance claim.
+- The log shows `Using AudioDeviceHandlerGeneric`, then `Update audio route for mode: 0`. The app passed the call that stopped it before.
+- The frames show the welcome page with the room name field and the three tabs.
+
+### Limits
+
+1. **`setMode` (code 49):** Jitsi logs `Failed to update audio route for mode: 0` and continues. `works` means launch and two taps. Audio routing in a call is not verified. The run did not reach `setSpeakerphoneOn` or `requestAudioFocus`.
+2. **No callbacks are sent.** In the core service the mode, the communication device and the audio server state never change, and no recorder is tracked. These dispatchers have no event to report. Playback is different: the core service tracks players, but it does not send `dispatchPlaybackConfigChange` when a player starts or stops.
+3. **`media.playback` does not have this fix.** The module replaces the `audio` service, and its `call` has no dispatcher methods. From the code, Jitsi would still stop at code 178 when that module is attached. This was not run. The module accepts `setMode`, so its fix must also notify the mode dispatchers.
+4. **No permission check:** AOSP requires a system permission for the audio server state methods. The core `AudioService` has no permission state, so ACOS accepts all callers.
+5. **Other unsupported calls:** the run recorded 236 unsupported calls (the JSON keeps the first 100) on `IAudioFlingerService`, `IAudioPolicyService`, `IMediaPlayerService`, `IAudioService` and `IPackageManager`. None stopped the app.
+
+Raw evidence is outside Git in the lead archive, `v0100/CW-5/`.
