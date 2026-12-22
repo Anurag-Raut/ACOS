@@ -2,7 +2,7 @@
 //!
 //! A screen can animate forever in pixels while its *content* (what the user
 //! can read and what the tree describes) is stable — RefApp's welcome/onboarding
-//! loop is the reference case (GR3/G3e, `results/refapp/GR3.md` §4.3). Strict
+//! loop is the reference case (GR3/G3e, an internal record §4.3). Strict
 //! settle, which waits for the guest's draw/event state to go quiet, never
 //! reaches a verdict there: it is an honest `TIMEOUT`.
 //!

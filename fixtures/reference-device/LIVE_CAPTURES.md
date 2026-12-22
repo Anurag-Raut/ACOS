@@ -1,7 +1,7 @@
 # Live parity captures (`device-screenshot.png`)
 
 These are fresh live captures taken from the reference phone
-(`PHONE_SERIAL`, motorola moto g35 5G, Android 15 / API 35, 1080x2400 @ 400 dpi)
+(motorola moto g35 5G, Android 15 / API 35, 1080x2400 @ 400 dpi)
 through `acos parity --device`:
 
 | app | file | size | notes |

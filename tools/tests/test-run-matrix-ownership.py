@@ -6,7 +6,7 @@ artifacts directory): an existing directory with files in it is another run's
 evidence and is refused with INVALID_ARGUMENT. `run-matrix.sh` used to
 `mkdir` the row directory and write its own `stdout.json` into it *before*
 launching verify, so every row came back `verdict=error class=harness`
-(REL3P, `results/handoff/REL3P/art/matrix-counter-refapp.json`).
+(REL3P, an internal record).
 
 This test extracts the driver the script actually embeds, runs it against a
 stub `acos` that enforces the same ownership rule, and requires both rows to be

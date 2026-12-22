@@ -2166,7 +2166,7 @@ mod tests {
             "launcher_pid": 4242,
             "started_ms": crate::live_registry::now_ms().saturating_sub(1500),
             "client": {"name": "t3-code", "version": "1.2.3"},
-            "project_dir": "/home/user/Projects/refapp",
+            "project_dir": "/home/user/refapp",
             "apk": "/tmp/refapp.apk",
             "package": "com.refapp",
             "activity": "com.refapp/.MainActivity",
@@ -2200,7 +2200,7 @@ mod tests {
         assert_eq!(session["session_id"], "s_live");
         assert_eq!(session["client"]["name"], "t3-code");
         assert_eq!(session["client"]["version"], "1.2.3");
-        assert_eq!(session["project_dir"], "/home/user/Projects/refapp");
+        assert_eq!(session["project_dir"], "/home/user/refapp");
         assert_eq!(session["package"], "com.refapp");
         assert_eq!(session["activity"], "com.refapp/.MainActivity");
         assert_eq!(session["display"]["w"], 1080);

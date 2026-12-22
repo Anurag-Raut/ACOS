@@ -2454,7 +2454,7 @@ mod tests {
         // `uiautomator dump` prints), verified against a moto g35 (Android 15)
         // dump of RefApp's search field:
         //   <node text="猫, ねこ, neko..." ... class="android.widget.EditText"
-        //         content-desc="Search Japanese dictionary" ... />
+        //         content-desc="Search the dictionary" ... />
         // i.e. text = getText() ?: getHint() (TextView.getTextForAccessibility),
         // content-desc = getContentDescription(), hint = getHintText().
         let value = serde_json::json!({
@@ -2465,7 +2465,7 @@ mod tests {
                     "class": "android.widget.EditText",
                     "text": "猫, ねこ, neko...",
                     "hint": "猫, ねこ, neko...",
-                    "content_description": "Search Japanese dictionary",
+                    "content_description": "Search the dictionary",
                     "password": false,
                     "bounds": "[180,336][983,446]",
                     "visibility": 0
@@ -2520,7 +2520,7 @@ mod tests {
         let search = tree
             .find_one(&Selector {
                 content_desc: Some(acos_protocol::TextMatch::exact(
-                    "Search Japanese dictionary",
+                    "Search the dictionary",
                 )),
                 ..Selector::default()
             })

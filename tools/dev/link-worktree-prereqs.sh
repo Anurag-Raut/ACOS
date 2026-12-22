@@ -9,7 +9,7 @@
 # once in the shared cache (the main checkout's `.cache`). This makes a symlink
 # in `$WT/.cache` for each of them when it is missing:
 #
-#   boot/android-34  art  refapp  qemu-user  bionic-arm64  flutter-1  corpus
+#   boot/android-34  art  qemu-user  bionic-arm64  flutter-1  corpus
 #
 # plus libexec/pasta (the pinned transport), and builds the seccomp guard (`.cache/arm64-guard/libacos_seccomp_guard.so`)
 # with tools/build/build-arm64-guard.sh when it is missing. The guard is built per
@@ -25,11 +25,12 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SHARED="${ACOS_SHARED_CACHE:-/home/user/acos/.cache}"
+MAIN_ROOT="$(bash "$ROOT/tools/dev/main-root.sh")"
+SHARED="${ACOS_SHARED_CACHE:-$MAIN_ROOT/.cache}"
 mkdir -p "$ROOT/.cache" || exit 1
 
 status=0
-for name in boot/android-34 art refapp qemu-user bionic-arm64 flutter-1 corpus; do
+for name in boot/android-34 art qemu-user bionic-arm64 flutter-1 corpus; do
   src="$SHARED/$name"
   dst="$ROOT/.cache/$name"
   if [ -L "$dst" ] && [ -e "$dst" ]; then
@@ -46,6 +47,11 @@ for name in boot/android-34 art refapp qemu-user bionic-arm64 flutter-1 corpus; 
     status=1
   fi
 done
+
+# The maintainers' private reference app is optional; its tests skip loudly.
+if [ -e "$SHARED/refapp" ] && [ ! -e "$ROOT/.cache/refapp" ]; then
+  ln -sfn "$SHARED/refapp" "$ROOT/.cache/refapp"
+fi
 
 # The pinned pasta (ADR-0030) is part of the product: acos_netd_ctl::pasta looks
 # at `<checkout>/libexec/pasta` (docs/INSTALL.md). `/libexec/` is git-ignored, so

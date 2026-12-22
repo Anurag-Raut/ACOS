@@ -2145,7 +2145,7 @@ pub static SPECS: &[ParcelableSpec] = &[
     // `WifiInfo.writeToParcel` of the **image** (API 34). The AOSP `main`
     // source in the reference cache also writes `mVendorData` (`writeList`) as
     // the last field; the image's own dex does not, and the image is
-    // authoritative (BRIEF_COMMON wire-format rule).
+    // authoritative (docs/ENGINEERING_POLICY.md).
     ParcelableSpec {
         class: "android.net.wifi.WifiInfo",
         fields: &[

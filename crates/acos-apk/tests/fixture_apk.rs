@@ -130,45 +130,40 @@ fn component_kinds_are_populated() {
 /// `acos inspect` reported `launcher_activity: null` and `intent_filters: []`
 /// for every component.
 ///
-/// The APK is not checked in (114 MB), so the test skips when it is absent —
-/// asserted by the fixture-based unit tests in `src/manifest.rs`.
+/// The APK is private, so the test skips loudly when it is absent; the unit
+/// tests in `src/manifest.rs` cover the same shape.
 #[test]
 fn refapp_apk_reports_its_alias_launcher() {
     use acos_apk::manifest::ComponentKind;
 
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk");
-    if require_prereq(
-        path.is_file(),
-        "refapp_apk_reports_its_alias_launcher",
-        &format!(
-            "{} is missing — put the RefApp release APK there (.cache/refapp)",
-            path.display()
-        ),
-    )
-    .is_none()
-    {
+    let Some(path) =
+        acos_test_support::refapp_file("pinned-release.apk", "refapp_apk_reports_its_alias_launcher")
+    else {
         return;
-    }
+    };
     let apk = Apk::open(&path).expect("open refapp");
     let manifest = apk.manifest().expect("manifest");
-    assert_eq!(manifest.package, "com.refapp");
 
     let launcher = manifest.launcher_activity().expect("RefApp has a launcher");
     assert_eq!(launcher.kind, ComponentKind::ActivityAlias);
     // The enabled alias is the entry; the dark/system ones are disabled.
-    assert_eq!(launcher.name, "com.refapp.app.LauncherIconLight");
+    let prefix = launcher
+        .name
+        .strip_suffix("LauncherIconLight")
+        .expect("LauncherIconLight is the enabled alias")
+        .to_string();
+    assert_eq!(prefix, format!("{}.app.", manifest.package));
     assert_eq!(
         launcher.target_activity.as_deref(),
-        Some("com.refapp.app.LauncherActivity")
+        Some(format!("{prefix}LauncherActivity").as_str())
     );
     assert!(launcher.intent_filters.iter().any(|f| f.is_launcher()));
 
     // Every launcher alias declares its filter, enabled or not.
     for alias in [
-        "com.refapp.app.LauncherIconSystem",
-        "com.refapp.app.LauncherIconLight",
-        "com.refapp.app.LauncherIconDark",
+        format!("{prefix}LauncherIconSystem"),
+        format!("{prefix}LauncherIconLight"),
+        format!("{prefix}LauncherIconDark"),
     ] {
         let component = manifest
             .activities
@@ -182,14 +177,14 @@ fn refapp_apk_reports_its_alias_launcher() {
         );
         assert_eq!(
             component.target_activity.as_deref(),
-            Some("com.refapp.app.LauncherActivity")
+            Some(format!("{prefix}LauncherActivity").as_str())
         );
     }
     // The declared activities are still there, with no fabricated filters.
     let main = manifest
         .activities
         .iter()
-        .find(|c| c.name == "com.refapp.app.MainActivity")
+        .find(|c| c.name == format!("{prefix}MainActivity"))
         .expect("MainActivity");
     assert_eq!(main.kind, ComponentKind::Activity);
     assert!(main.intent_filters.is_empty());

@@ -5,7 +5,7 @@
 #
 #   source tools/dev/agent-env.sh
 #
-# BRIEF_COMMON tells every agent to create `.cache/env.sh` in its worktree
+# Every agent creates `.cache/env.sh` in its worktree
 # (because that path is stable while worktree names are not) and to source it
 # before building. Make that file a one-liner so there is exactly one
 # definition to maintain:
@@ -15,7 +15,7 @@
 # What it sets, and why:
 #
 #   * the ART/fixture test env the briefs require -- ACOS_FONT_DIR, the
-#     .cache/{boot/android-34,art,refapp} symlinks into the shared caches and
+#     .cache/{boot/android-34,art} symlinks into the shared caches and
 #     ACOS_VIEW_TEST_DIR (unix socket paths must fit SUN_LEN). It never sets
 #     ACOS_BOOT_DIR or XDG_RUNTIME_DIR, and it does not touch ACOS_HOME.
 #   * the small-target build flags: CARGO_PROFILE_{DEV,TEST}_DEBUG=0 and
@@ -36,16 +36,22 @@
 ACOS_WT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." && pwd)"
 export ACOS_WT
 
-# --- ART / fixture test env (BRIEF_COMMON) ---------------------------------
-export ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts
+# --- ART / fixture test env ---------------------------------
+_acos_main="$(bash "$ACOS_WT/tools/dev/main-root.sh")"
+export ACOS_FONT_DIR="$_acos_main/.cache/boot/android-34/fonts"
 export ACOS_VIEW_TEST_DIR="$ACOS_WT/.cache/lv"
 mkdir -p "$ACOS_WT/.cache/lv"
 
-# The shared prerequisites (boot, art, refapp, qemu-user, bionic-arm64, flutter-1,
+# The shared prerequisites (boot, art, qemu-user, bionic-arm64, flutter-1,
 # corpus) are linked from the main checkout, and the arm64 seccomp guard is built
 # once per worktree, by tools/dev/link-worktree-prereqs.sh (HYG4). Idempotent.
 bash "$ACOS_WT/tools/dev/link-worktree-prereqs.sh" || \
     echo "acos-env: link-worktree-prereqs reported a missing prerequisite (see above)" >&2
+
+# With the private reference app present, its tests are required, not optional.
+if [ -e "$ACOS_WT/.cache/refapp" ]; then
+    export ACOS_REFAPP_DIR="$ACOS_WT/.cache/refapp"
+fi
 
 # --- small target dirs ------------------------------------------------------
 export CARGO_PROFILE_DEV_DEBUG=0
@@ -76,7 +82,7 @@ if [ -n "$_acos_sccache" ]; then
     export RUSTC_WRAPPER="$_acos_sccache"
     # One cache for the whole host. 40 GiB is ~2x a full workspace build and is
     # evicted LRU by sccache itself.
-    export SCCACHE_DIR="${SCCACHE_DIR:-/home/user/.cache/sccache}"
+    export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache}"
     export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-40G}"
     # These roots are interchangeable checkouts of this repository: the same
     # sources under any of them hash to one cache key. The list is part of the
@@ -84,7 +90,7 @@ if [ -n "$_acos_sccache" ]; then
     # file is the only place that sets it).
     # (the three layouts worktrees are actually checked out in: the t3 tree, the
     # main checkout, and the older `Projects/acos/.cache/wt-*` worktrees)
-    export SCCACHE_BASEDIRS="${SCCACHE_BASEDIRS:-/home/user/.t3/worktrees/acos:/home/user/acos/.cache:/home/user/acos}"
+    export SCCACHE_BASEDIRS="${SCCACHE_BASEDIRS:-$HOME/.t3/worktrees/acos:$_acos_main/.cache:$_acos_main}"
     # The daemon keeps the configuration it was started with: after changing any
     # SCCACHE_* value below, run `sccache --stop-server` once so the next build
     # starts a server with the new settings (otherwise the old basedirs keep
@@ -96,7 +102,7 @@ else
     unset RUSTC_WRAPPER
     ACOS_SCCACHE_STATUS="sccache NOT installed: builds work but are uncached (run tools/sccache/build.sh)"
 fi
-unset _acos_sccache
+unset _acos_sccache _acos_main
 
 if [ "${ACOS_ENV_QUIET:-0}" != 1 ]; then
     printf 'acos-env: %s\n  font=%s view-test-dir=%s debug=0 incremental=0\n  %s\n' \

@@ -5,7 +5,7 @@
 //! cleaned up afterwards.
 //!
 //! Sources:
-//! * `ACOS_LEGACY_APK_DIR` (default `/home/user/Work/android-container/helper/build`)
+//! * `ACOS_LEGACY_APK_DIR` (a directory of APKs)
 //! * `ACOS_EXTRA_APKS` — colon-separated extra apk/jar paths
 //! * when `ACOS_SDK_APKS=1`, APKs/JARs under `~/Android/Sdk` that contain a
 //!   `classes*.dex` entry are also exercised.
@@ -44,10 +44,7 @@ fn extract_dex(apk: &Path) -> Vec<(String, Vec<u8>)> {
 fn collect_apks() -> Vec<PathBuf> {
     let mut apks = Vec::new();
 
-    let dir = std::env::var("ACOS_LEGACY_APK_DIR")
-        .unwrap_or_else(|_| "/home/user/Work/android-container/helper/build".to_string());
-    let dir = PathBuf::from(dir);
-    if dir.is_dir() {
+    if let Some(dir) = std::env::var_os("ACOS_LEGACY_APK_DIR").map(PathBuf::from) {
         if let Ok(read) = std::fs::read_dir(&dir) {
             for e in read.flatten() {
                 let p = e.path();

@@ -6,7 +6,7 @@
 #
 # Everything lands in .cache/b2/probe. No product code is touched.
 set -euo pipefail
-ROOT=/home/user/acos
+ROOT="$(bash "$(dirname "${BASH_SOURCE[0]}")/../../dev/main-root.sh")"
 OUT="$ROOT/.cache/b2/probe"
 SDK="${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"

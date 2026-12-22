@@ -18,7 +18,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/home/user/Android/Sdk}}"
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 CACHE="${ACOS_CACHE:-$ROOT/.cache}"
 AVD_NAME="${ACOS_ORACLE_AVD:-acos-oracle-34}"
 AVD_HOME="$CACHE/avd"

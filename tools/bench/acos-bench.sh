@@ -30,7 +30,7 @@
 #     tools/guard/guarded.sh --mem 8G --time N -- python3 tools/bench/acos_bench.py ...
 # (memory phase: --mem 16G), so the host-wide lock is never held for long and
 # other agents can interleave. The lock task name is --task (default H6).
-# Scratch defaults to /home/user/acos/.cache/h6/ (override with
+# Scratch defaults to <main checkout>/.cache/h6/ (override with
 # --scratch-root or ACOS_BENCH_SCRATCH; never /tmp). ACOS_FONT_DIR is exported;
 # ACOS_BOOT_DIR is not set.
 #
@@ -68,7 +68,8 @@ MD="$ROOT/results/bench/baseline-$UTC.md"
 RUN_DIR="$ROOT/results/bench/run-$UTC"
 BASELINE="$ROOT/results/bench/BASELINE.json"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-SCRATCH_ROOT="${ACOS_BENCH_SCRATCH:-/home/user/acos/.cache/h6}"
+MAIN_ROOT="$(bash "$ROOT/tools/dev/main-root.sh")"
+SCRATCH_ROOT="${ACOS_BENCH_SCRATCH:-$MAIN_ROOT/.cache/h6}"
 TASK="${ACOS_BENCH_TASK:-H6}"
 ANIMATIONS="${ACOS_BENCH_ANIMATIONS:-on}"
 REPS=3
@@ -186,7 +187,7 @@ ACOS_BENCH_PIDFILE="${ACOS_BENCH_PIDFILE:-$RUN_DIR/daemons.pids}"
 export ACOS_BENCH_PIDFILE
 : > "$ACOS_BENCH_PIDFILE"
 
-export ACOS_FONT_DIR="${ACOS_FONT_DIR:-/home/user/acos/.cache/boot/android-34/fonts}"
+export ACOS_FONT_DIR="${ACOS_FONT_DIR:-$MAIN_ROOT/.cache/boot/android-34/fonts}"
 unset ACOS_BOOT_DIR
 
 echo "acos-bench: start $STARTED_UTC"
@@ -252,7 +253,7 @@ for rep in $(seq 1 "$REPS"); do
         rc=$?
         t1=$(date +%s)
         wall=$((t1 - t0))
-        queue=$(grep "^task=$TASK " /home/user/acos/.cache/art-locks/runs.log 2>/dev/null | tail -1 | sed -n 's/.*queue_wait_s=\([0-9]*\).*/\1/p')
+        queue=$(grep "^task=$TASK " "$MAIN_ROOT/.cache/art-locks/runs.log" 2>/dev/null | tail -1 | sed -n 's/.*queue_wait_s=\([0-9]*\).*/\1/p')
         python3 - "$repdir/meta.json" "$gname" "$gphases" "$wall" "${queue:-}" "$rc" <<'PYM'
 import json, sys
 path, name, phases, wall, queue, rc = sys.argv[1:7]

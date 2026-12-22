@@ -23,7 +23,7 @@
 #   tools/fetch/fetch-bionic-sysroot.sh [SERIAL]
 #
 # Env overrides:
-#   ANDROID_SERIAL     device serial (default PHONE_SERIAL)
+#   ANDROID_SERIAL     device serial (required)
 #   ACOS_BIONIC_ROOT   destination (default <repo>/.cache/bionic-arm64)
 #
 # Exit codes: 0 assembled; 2 usage; 3 adb missing; 4 device not usable;
@@ -31,7 +31,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SERIAL="${1:-${ANDROID_SERIAL:-PHONE_SERIAL}}"
+SERIAL="${1:-${ANDROID_SERIAL:?set ANDROID_SERIAL to the adb serial}}"
 DEST="${ACOS_BIONIC_ROOT:-$ROOT/.cache/bionic-arm64}"
 LIBDIR="$DEST/system/lib64"
 BINDIR="$DEST/system/bin"

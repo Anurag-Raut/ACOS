@@ -11,7 +11,7 @@ Format: `### F-NNNN — <title> — <date>` then **Finding**, **Evidence**,
 
 ### F-0001 — The legacy ACVM AOSP track is frozen; no reusable app corpus — 2026-11-10
 
-**Finding.** The legacy engine `/home/user/Work/android-container` is frozen at
+**Finding.** The legacy engine `/home/user/legacy-acvm` is frozen at
 `main` = `d005a0d` ("docs: ACVM Lite direction (own runtime), AOSP track
 archived"); tag `aosp-track-final` = `31da75a`. The handoff
 (`docs/handoff/05`) is numerically stale: test counts (272/281 vs latest 308 +
@@ -24,7 +24,7 @@ SwiftShader/Vulkan mapping), not by Android user bookkeeping.
 
 **Evidence.** `docs/reference/ACVM_INVENTORY.md` §1 (reconciliation table),
 §2 (measured numbers), §3 (fixture inventory); `git -C
-/home/user/Work/android-container log --oneline -1` → `d005a0d`;
+/home/user/legacy-acvm log --oneline -1` → `d005a0d`;
 `git tag -l` → `aosp-track-final`.
 
 **Design impact.** The legacy engine is a frozen oracle/baseline, not a live

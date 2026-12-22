@@ -14,6 +14,7 @@
 #      no binaries/images anywhere, no run output (repro.sh, artifacts/,
 #      verdict/logs/captures), and under results/ only `.md` reports. A path
 #      the owner approved goes in tools/verify/layout-allow.txt (one glob per line).
+#   7. No private data outside the excluded folders (tools/verify/check-private.sh).
 #
 # Usage: tools/verify/check-layout.sh      (exit 0 = clean, 1 = violations listed)
 set -uo pipefail
@@ -92,6 +93,9 @@ if base=$(git merge-base HEAD "$base_ref" 2>/dev/null); then
 else
     echo "check-layout: note: no merge base with $base_ref; skipped new-file policy (rule 6)" >&2
 fi
+
+# 7. private data
+bash tools/verify/check-private.sh || fail=1
 
 [ "$fail" = 0 ] && echo "check-layout: ok"
 exit "$fail"

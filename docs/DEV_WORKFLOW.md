@@ -170,7 +170,7 @@ place that sets it up:
 source tools/dev/agent-env.sh          # in the worktree, before any build
 ```
 
-`BRIEF_COMMON` asks agents to create `.cache/env.sh` (a stable path, because
+Agents create `.cache/env.sh` (a stable path, because
 worktree names are not); make it a one-liner so there is nothing to keep in sync:
 
 ```bash
@@ -182,12 +182,12 @@ What it exports:
 | variable | value | why |
 |---|---|---|
 | `RUSTC_WRAPPER` | `~/.cargo/bin/sccache` | the cache wrapper |
-| `SCCACHE_DIR` | `/home/user/.cache/sccache` | one cache for the host (disk, LRU-evicted) |
+| `SCCACHE_DIR` | `~/.cache/sccache` | one cache for the host (disk, LRU-evicted) |
 | `SCCACHE_CACHE_SIZE` | `40G` | ~2x a full workspace build |
-| `SCCACHE_BASEDIRS` | `/home/user/.t3/worktrees/acos:/home/user/acos/.cache:/home/user/acos` | these are the layouts worktrees are checked out in; they are interchangeable checkouts, so the same sources under any of them hash to one key |
+| `SCCACHE_BASEDIRS` | `~/.t3/worktrees/acos:<main checkout>/.cache:<main checkout>` | these are the layouts worktrees are checked out in; they are interchangeable checkouts, so the same sources under any of them hash to one key |
 | `CARGO_INCREMENTAL` | `0` | sccache cannot cache incremental compiles at all |
 | `CARGO_PROFILE_{DEV,TEST,RELEASE}_DEBUG` | `0` | target dirs several times smaller (the brief's rule) |
-| `ACOS_FONT_DIR`, `ACOS_VIEW_TEST_DIR`, `.cache/{boot/android-34,art,refapp}` symlinks | as `BRIEF_COMMON` | the ART/fixture test env |
+| `ACOS_FONT_DIR`, `ACOS_VIEW_TEST_DIR`, `.cache/{boot/android-34,art}` symlinks | shared caches of the main checkout | the ART/fixture test env |
 
 It does **not** set `CARGO_TARGET_DIR`: keep one target directory per track — the
 cache is what makes that cheap. It never sets `ACOS_BOOT_DIR` or

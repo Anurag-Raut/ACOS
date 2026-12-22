@@ -862,25 +862,21 @@ mod tests {
         // aapt2 badging says "no launchable activity". OPTIONAL: the APK is
         // not in git, so its absence is a documented environment gap. The skip
         // is printed with its reason (run with --nocapture to see it).
-        let refapp = repo_path(".cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk");
-        if !refapp.is_file() {
-            acos_test_support::require_prereq(
-                false,
-                "real_apks_resolve_like_aapt2_could_not (RefApp half)",
-                &format!(
-                    "{} is absent — link the read-only RefApp cache (\
-                     .cache/refapp -> /home/user/acos/.cache/refapp) or set \
-                     ACOS_ALLOW_ART_SKIP=1 for a counted skip",
-                    refapp.display()
-                ),
-            );
+        let Some(refapp) = acos_test_support::refapp_file(
+            "pinned-release.apk",
+            "real_apks_resolve_like_aapt2_could_not (RefApp half)",
+        ) else {
             return;
-        }
+        };
         let got = launcher_activity(&refapp).unwrap();
-        assert_eq!(got.component, "com.refapp.app.LauncherIconLight");
+        let prefix = got
+            .component
+            .strip_suffix("LauncherIconLight")
+            .expect("LauncherIconLight is the enabled alias");
+        assert!(prefix.ends_with(".app."), "{prefix}");
         assert_eq!(
             got.target.as_deref(),
-            Some("com.refapp.app.LauncherActivity")
+            Some(format!("{prefix}LauncherActivity").as_str())
         );
         assert!(got.alias);
         // The release build has one classes.dex (the 31-dex shape belongs to the

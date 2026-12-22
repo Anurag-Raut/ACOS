@@ -136,7 +136,7 @@ scenario `type:` step runs through `acos_verify` and does work.
 
 **Find a control by `content_desc`.** `acos_observe_tree` returns `text` **and**
 `content_desc` per node; icon buttons usually carry their name only in
-`content_desc` (for example `Search Japanese dictionary`). Select it in a
+`content_desc` (for example `Search the dictionary`). Select it in a
 scenario with `selector: {content_desc: {contains: Search}}`, or hand the label
 to `acos_tap {"text": ...}` (text or content-desc), or tap the centre of the
 node's `bounds` with `x`/`y`. Never read a coordinate off a PNG: PNG space is
@@ -242,7 +242,7 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> fil
    and still keeps `tree_path`. Before the app has a window the reply is
    `unsupported` with `details.reason = "not_ready"` — never an empty tree.
 5. **Act.** `acos_tap {"text": "Increment"}` (preferred),
-   `acos_tap {"content_desc": "Search Japanese dictionary"}`,
+   `acos_tap {"content_desc": "Search the dictionary"}`,
    `acos_tap {"id": "inc"}`, `acos_tap {"x":.., "y":..}`,
    `acos_key {"code": "back"}`, `acos_text {"text": "hello"}` (types into the
    focused editor — the same guest `type_text` command a scenario `type` step
@@ -429,7 +429,7 @@ search flow no longer has to become a scenario. In four calls:
 
 ```
 1. acos_observe_tree                      # read the field's name from the tree
-2. acos_tap {"content_desc": "Search Japanese dictionary"}
+2. acos_tap {"content_desc": "Search the dictionary"}
 3. acos_text {"text": "kayou"}
 4. acos_observe_tree                      # the query is in the field, results below
 ```
@@ -437,7 +437,7 @@ search flow no longer has to become a scenario. In four calls:
 * **Pick the field by `content_desc`, not by `text`.** A React Native
   `TextInput` reports its *placeholder* as `text` (AOSP's accessibility mapping
   takes the hint when the field is empty) and keeps the accessibility label in
-  `content_desc`. So `acos_tap {"text": "Search Japanese dictionary"}` is
+  `content_desc`. So `acos_tap {"text": "Search the dictionary"}` is
   `ELEMENT_NOT_FOUND` while `acos_tap {"content_desc": "..."}` hits the field —
   the same value works in a scenario selector.
 * **Tap first, then type.** Typing goes to the focused editor. The tap's
@@ -549,7 +549,7 @@ acos observe --tree --apk fixtures/build/apps/counter.apk --json         # one-s
 acos observe --screenshot out/counter.png --json
 acos tap --text Increment --json
 acos tap --id inc --json
-acos tap --content-desc "Search Japanese dictionary" --json
+acos tap --content-desc "Search the dictionary" --json
 acos tap 100 400 --json
 acos key back --json
 acos swipe 540 1800 540 600 --duration-ms 300 --json

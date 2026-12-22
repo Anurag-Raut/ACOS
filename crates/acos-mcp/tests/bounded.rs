@@ -79,7 +79,7 @@ fn client_for_stub(dir: &Path) -> McpClient {
 fn verify_args(dir: &Path) -> Value {
     json!({
         "base": {"request_id": "t_bounded"},
-        "scenario": fixture_path("scenarios/refapp-home.yaml"),
+        "scenario": fixture_path("scenarios/counter.yaml"),
         "artifacts": format!("{}/artifacts", dir.display()),
     })
 }

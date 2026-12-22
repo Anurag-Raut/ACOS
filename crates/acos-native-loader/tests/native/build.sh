@@ -6,7 +6,7 @@
 # Run from anywhere:  crates/acos-native-loader/tests/native/build.sh
 set -euo pipefail
 
-NDK="${ANDROID_NDK_HOME:-/home/user/Android/Sdk/ndk/27.1.12297006}"
+NDK="${ANDROID_NDK_HOME:-$HOME/Android/Sdk/ndk/27.1.12297006}"
 BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 CC="$BIN/x86_64-linux-android26-clang"
 CXX="$BIN/x86_64-linux-android26-clang++"

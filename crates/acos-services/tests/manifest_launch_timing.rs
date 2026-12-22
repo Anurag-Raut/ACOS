@@ -41,7 +41,7 @@ struct Target {
     name: &'static str,
     /// Path relative to the repository root.
     rel: &'static str,
-    /// Expected `LauncherActivity::component`.
+    /// Expected `LauncherActivity::component`; a leading `.` means "ends with".
     launcher: &'static str,
     /// Expected `LaunchBudget::resume_ms`.
     resume_ms: u64,
@@ -62,8 +62,8 @@ const TARGETS: &[Target] = &[
     },
     Target {
         name: "refapp",
-        rel: ".cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk",
-        launcher: "com.refapp.app.LauncherIconLight",
+        rel: ".cache/refapp/pinned-release.apk",
+        launcher: ".app.LauncherIconLight",
         resume_ms: RESUME_MS_LARGE,
     },
 ];
@@ -115,7 +115,16 @@ fn report(apk: &str, call: &str, mut samples: Vec<f64>) -> f64 {
 fn manifest_parses_are_correct_and_timed_per_call() {
     let n = iterations();
     for t in TARGETS {
-        let path = repo_path(t.rel);
+        let path = match t.rel.strip_prefix(".cache/refapp/") {
+            Some(file) => {
+                let test = "manifest_parses_are_correct_and_timed_per_call apk=refapp";
+                let Some(path) = acos_test_support::refapp_file(file, test) else {
+                    continue;
+                };
+                path
+            }
+            None => repo_path(t.rel),
+        };
         if !path.is_file() {
             // HYG2: a missing APK is a missing prerequisite, not a quiet
             // `continue` — the loop used to report `ok` having timed nothing.
@@ -123,7 +132,7 @@ fn manifest_parses_are_correct_and_timed_per_call() {
                 false,
                 &format!("manifest_parses_are_correct_and_timed_per_call apk={}", t.name),
                 &format!(
-                    "{} is missing — run tools/build/build-apps.sh (and link .cache/refapp), or \
+                    "{} is missing — run tools/build/build-apps.sh or \
                      set ACOS_ALLOW_ART_SKIP=1 for a counted skip",
                     path.display()
                 ),
@@ -134,7 +143,11 @@ fn manifest_parses_are_correct_and_timed_per_call() {
         // Correctness first: these are the values the launch path consumes.
         clear_cache();
         let got = launcher_activity(&path).expect("launcher_activity");
-        assert_eq!(got.component, t.launcher, "{}: launcher", t.name);
+        if t.launcher.starts_with('.') {
+            assert!(got.component.ends_with(t.launcher), "{}: {}", t.name, got.component);
+        } else {
+            assert_eq!(got.component, t.launcher, "{}: launcher", t.name);
+        }
         let budget = launch_budget(&path).expect("launch_budget");
         assert_eq!(budget.resume_ms, t.resume_ms, "{}: resume budget", t.name);
         let labels = manifest_labels(&path).expect("manifest_labels");

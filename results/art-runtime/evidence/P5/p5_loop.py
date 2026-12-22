@@ -31,7 +31,7 @@ import threading
 import time
 from pathlib import Path
 
-REPO = Path("/home/user/acos")
+REPO = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO / "tools"))
 sys.path.insert(0, str(REPO / "tools/art-runtime"))
 

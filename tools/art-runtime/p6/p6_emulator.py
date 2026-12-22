@@ -36,13 +36,16 @@ import sys
 import time
 from pathlib import Path
 
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[3] / "tools/dev/main-root.sh")], text=True).strip())
+
 ADB = Path("/usr/bin/adb")
-EMULATOR = Path("/home/user/Android/Sdk/emulator/emulator")
-ROOT = Path("/home/user/acos")
+EMULATOR = Path.home() / "Android/Sdk/emulator/emulator"
+ROOT = MAIN_ROOT
 AVD_HOME = ROOT / ".cache/avd"
 EMU_HOME = ROOT / ".cache/emulator-home"
 AVD_NAME = "acos-oracle-34"
-SDK = Path("/home/user/Android/Sdk")
+SDK = Path.home() / "Android/Sdk"
 APK = ROOT / "fixtures/build/apps/counter.apk"
 PKG = "dev.acos.fixtures.counter"
 ACT = "dev.acos.fixtures.counter/.MainActivity"

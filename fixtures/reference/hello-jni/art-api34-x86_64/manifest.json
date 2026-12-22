@@ -12,8 +12,8 @@
     },
     {
       "path": "commands.txt",
-      "size": 1168,
-      "sha256": "e1e873b490c96990644fa589ef401869eb0b4211f6a19fc12d6e0d9403688a44"
+      "size": 1128,
+      "sha256": "121e53be2eeffb898314b4082858ec5aa9b92e0fad76d8a1b61ea17e47f65453"
     },
     {
       "path": "device-config.json",

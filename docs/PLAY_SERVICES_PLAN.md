@@ -533,5 +533,5 @@ sent as null, and the receiver `ActivityInfo` is built from the declared compone
   18.5.0, basement 18.5.0, tasks 18.2.0, cloud-messaging 17.2.0, firebase-messaging
   25.0.1, firebase-common 22.0.1, installations 19.0.0, Play review 2.0.2). Those are
   proprietary or third-party binaries: never committed, never redistributed.
-- RefApp: `scenarios/refapp-home.yaml` on `.cache/refapp/...f344272-x86_64-release-unsigned.apk`
+- RefApp: `scenarios/private/refapp-home.yaml` on `.cache/refapp/pinned-release.apk`
   passes on main; its logcat carries the `PlayCore` lines quoted above.

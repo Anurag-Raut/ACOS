@@ -15,7 +15,7 @@ use std::sync::Once;
 pub mod prereq;
 
 pub use prereq::{
-    art_inputs, art_sysroot, art_warm_data, require_art, require_prereq, require_some,
+    art_inputs, art_sysroot, art_warm_data, private_path, refapp_file, require_art, require_prereq, require_some,
     skip_allowed,
     skipped_count, ArtInputs, ALLOW_ANY_SKIP_ENV, ALLOW_SKIP_ENV, WARM_DATA_ENV,
 };
@@ -23,6 +23,17 @@ pub use prereq::{
 /// The workspace root (the parent of `crates/`).
 pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The main checkout (`tools/dev/main-root.sh`): the same path from every worktree.
+pub fn main_checkout() -> PathBuf {
+    let script = repo_root().join("tools/dev/main-root.sh");
+    let output = std::process::Command::new("bash")
+        .arg(&script)
+        .output()
+        .unwrap_or_else(|e| panic!("run {}: {e}", script.display()));
+    assert!(output.status.success(), "{} failed", script.display());
+    PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
 }
 
 /// Whether `ACOS_REQUIRE_FIXTURES` is set in the environment.

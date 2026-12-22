@@ -31,6 +31,11 @@ import os
 import sys
 import time
 import urllib.request
+import subprocess
+from pathlib import Path
+
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[2] / "tools/dev/main-root.sh")], text=True).strip())
 
 REPO = "https://f-droid.org/repo"
 INDEX_URL = REPO + "/index-v2.json"
@@ -93,13 +98,13 @@ CORPUS = {
 
 def cache_root():
     return os.environ.get(
-        "ACOS_K1_CACHE", "/home/user/acos/.cache/k1"
+        "ACOS_K1_CACHE", str(MAIN_ROOT / ".cache/k1")
     )
 
 
 def corpus_dir():
     return os.environ.get(
-        "ACOS_K1_CORPUS", "/home/user/acos/.cache/corpus/k1"
+        "ACOS_K1_CORPUS", str(MAIN_ROOT / ".cache/corpus/k1")
     )
 
 

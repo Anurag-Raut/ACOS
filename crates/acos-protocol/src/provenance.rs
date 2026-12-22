@@ -555,26 +555,13 @@ mod tests {
     /// The real APK the feedback was measured on: a 206 MB RefApp build costs
     /// ~90 ms to hash, and the second launch of the same bytes must pay ~0.
     ///
-    /// Fixture-gated: it runs where the RefApp cache exists (the shared
-    /// `.cache/refapp` directory) and is skipped elsewhere, so a clean checkout
-    /// does not fail for a missing 200 MB file.
+    /// The APK is private: without it the test is a counted skip.
     #[test]
     fn a_warm_launch_of_the_refapp_apk_pays_no_digest() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let refapp = std::fs::read_dir(root.join(".cache/refapp"))
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|extension| extension == "apk"))
-            .find(|path| path.is_file());
-        let Some(apk) = refapp else {
-            let _ = acos_test_support::require_prereq(
-                false,
-                "a_warm_launch_of_the_refapp_apk_pays_no_digest",
-                ".cache/refapp has no APK — put the RefApp release APK there",
-            );
+        let Some(apk) = acos_test_support::refapp_file(
+            "pinned-release.apk",
+            "a_warm_launch_of_the_refapp_apk_pays_no_digest",
+        ) else {
             return;
         };
         let cold = std::time::Instant::now();

@@ -5,7 +5,7 @@
 //!
 //! * **`content_desc` selectors** reach a React Native `TextInput` whose node
 //!   text is its placeholder (`猫, ねこ, neko...`) and whose *name* lives in the
-//!   content description (`Search Japanese dictionary`).
+//!   content description (`Search the dictionary`).
 //! * **typing is the scenario path.** The old live gate refused with
 //!   `UNSUPPORTED_BACKEND text.input` whenever no node ended in `EditText`
 //!   (every RN `TextInput`: an obfuscated subclass) — so an agent could focus
@@ -93,7 +93,7 @@ def tree():
         {{
             "id": "search", "class": "Z4.g",
             "text": "猫, ねこ, neko...", "hint": "猫, ねこ, neko...",
-            "content_description": "Search Japanese dictionary",
+            "content_description": "Search the dictionary",
             "bounds": "[189,170][831,286]", "bounds_on_screen": "[189,170][831,286]",
             "visible": True, "focused": state["focused"], "clickable": True,
             "password": False, "window": "main",
@@ -322,7 +322,7 @@ fn live_text_reaches_the_guest_type_text_command() {
 
     let tapped = conn.call(
         "acos_tap",
-        json!({"base": b, "content_desc": "Search Japanese dictionary"}),
+        json!({"base": b, "content_desc": "Search the dictionary"}),
     );
     assert_eq!(tapped["ok"], json!(true), "{tapped:#?}");
     assert_eq!(tapped["result"]["accepted"], json!(true));
@@ -338,7 +338,7 @@ fn live_text_reaches_the_guest_type_text_command() {
         .unwrap_or_default();
     let search = nodes
         .iter()
-        .find(|node| node["content_desc"] == json!("Search Japanese dictionary"))
+        .find(|node| node["content_desc"] == json!("Search the dictionary"))
         .expect("the search field is in the tree");
     assert_eq!(search["focused"], json!(true), "{search:#?}");
     assert_eq!(search["text"], json!("猫, ねこ, neko..."));
@@ -425,7 +425,7 @@ fn ambiguous_selector_is_refused_with_candidates() {
     // description, so the RN field's accessibility label is not its text.
     let wrong = conn.call(
         "acos_assert",
-        json!({"base": b, "text": "Search Japanese dictionary", "expect": "x"}),
+        json!({"base": b, "text": "Search the dictionary", "expect": "x"}),
     );
     assert_eq!(
         wrong["error"]["code"],
@@ -435,7 +435,7 @@ fn ambiguous_selector_is_refused_with_candidates() {
     // ... and the explicit content_desc is the field-exact way to name it.
     let ok = conn.call(
         "acos_assert",
-        json!({"base": b, "content_desc": "Search Japanese dictionary",
+        json!({"base": b, "content_desc": "Search the dictionary",
                "expect": "猫, ねこ, neko..."}),
     );
     assert_eq!(ok["ok"], json!(true), "{ok:#?}");

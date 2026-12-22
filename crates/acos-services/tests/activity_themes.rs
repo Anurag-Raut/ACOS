@@ -194,7 +194,7 @@ fn binary_manifest_activity_themes_overrides_alias_and_application_fallback() {
 fn compat_apk(file: &str) -> Option<PathBuf> {
     let dirs = [
         std::env::var_os("ACOS_COMPAT_APKS").map(PathBuf::from),
-        Some(PathBuf::from("/home/user/acos/.cache/compat-apks")),
+        Some(acos_test_support::main_checkout().join(".cache/compat-apks")),
         Some(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../.cache/compat-apks"),
@@ -262,7 +262,7 @@ fn actual_vlc_and_gotify_declarations_match_t0() {
                 "actual_vlc_and_gotify_declarations_match_t0",
                 &format!(
                     "{file} is absent — place the pinned APK under ACOS_COMPAT_APKS, \
-                     /home/user/acos/.cache/compat-apks, or .cache/compat-apks"
+                     the main checkout's .cache/compat-apks, or .cache/compat-apks"
                 ),
             );
             return;

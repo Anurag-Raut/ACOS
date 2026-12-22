@@ -16,16 +16,6 @@ fn counter_apk() -> PathBuf {
         .unwrap_or_else(|_| common::require_fixture("fixtures/build/apps/counter.apk"))
 }
 
-fn refapp_apk() -> Option<PathBuf> {
-    std::env::var_os("ACOS_REFAPP_APK")
-        .map(PathBuf::from)
-        .or_else(|| {
-            Some(repo_root().join(".cache/refapp/refapp-dev-current-x86_64-release.apk"))
-        })
-        .and_then(|path| std::fs::canonicalize(&path).ok())
-        .filter(|path| path.is_file())
-}
-
 struct ChildClient {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -45,7 +35,7 @@ impl ChildClient {
         std::fs::create_dir_all(&artifacts).expect("create artifacts dir");
         let mut child = Command::new(env!("CARGO_BIN_EXE_acos-mcp"))
             .env("ACOS_BIN", common::acos_bin())
-            .env("ACOS_ALLOWED_ROOTS", "/home/user")
+            .env("ACOS_ALLOWED_ROOTS", std::env::var("HOME").expect("HOME"))
             .env("ACOS_ARTIFACTS_DIR", &artifacts)
             .env("ACOS_MCP_QUIET", "1")
             .env_remove("ACOS_RUNTIME_DIR")
@@ -163,10 +153,9 @@ fn refapp_nodes(client: &mut ChildClient, session: &str) -> Vec<Value> {
 
 #[test]
 fn refapp_inspect_keeps_its_summary_and_full_result_path() {
-    let Some(apk) = acos_test_support::require_some(
-        refapp_apk(),
+    let Some(apk) = acos_test_support::refapp_file(
+        "current-release.apk",
         "refapp_inspect_keeps_its_summary_and_full_result_path",
-        "no RefApp x86_64 release APK (set ACOS_REFAPP_APK)",
     ) else {
         return;
     };
@@ -344,10 +333,9 @@ fn counter_replies_are_lean_and_the_opt_ins_restore_the_verbose_shape() {
 #[test]
 #[ignore = "boots a real ART guest; run under tools/guard/guarded.sh + run-exclusive.sh"]
 fn refapp_settings_launch_observe_and_tap_replies_stay_below_the_budgets() {
-    let Some(apk) = acos_test_support::require_some(
-        refapp_apk(),
+    let Some(apk) = acos_test_support::refapp_file(
+        "current-release.apk",
         "refapp_settings_launch_observe_and_tap_replies_stay_below_the_budgets",
-        "no RefApp x86_64 release APK (set ACOS_REFAPP_APK)",
     ) else {
         return;
     };
@@ -372,13 +360,14 @@ fn refapp_settings_launch_observe_and_tap_replies_stay_below_the_budgets() {
         ChildClient::text_bytes(&launch)
     );
 
-    for target in [
-        "Set up RefApp",
-        "Skip lookup mode setup",
-        "Skip Anki setup",
-        "Skip WaniKani setup and finish",
-        "Settings",
-    ] {
+    let labels: Value = serde_json::from_slice(
+        &std::fs::read(repo_root().join("scenarios/private/refapp-labels.json"))
+            .expect("scenarios/private/refapp-labels.json goes with the private app"),
+    )
+    .expect("refapp-labels.json is JSON");
+    let targets = labels["settings_flow"].as_array().expect("settings_flow");
+    assert!(!targets.is_empty());
+    for target in targets.iter().map(|t| t.as_str().expect("label")) {
         let nodes = refapp_nodes(&mut client, "lean-refapp");
         let Some(selector) = tap_label(&nodes, target) else {
             panic!(

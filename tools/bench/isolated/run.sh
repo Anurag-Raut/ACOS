@@ -5,14 +5,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-MAIN_ROOT="${ACOS_MAIN_ROOT:-}"
-if [ -z "$MAIN_ROOT" ]; then
-    common="$(git -C "$WT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
-    if [ -n "$common" ] && [ "$(basename "$common")" = ".git" ]; then
-        MAIN_ROOT="$(dirname "$common")"
-    fi
-fi
-MAIN_ROOT="${MAIN_ROOT:-/home/user/acos}"
+MAIN_ROOT="$(bash "$WT/tools/dev/main-root.sh")"
 
 IMAGE="${ACOS_ISO_IMAGE:-acos-iso-base}"
 CPUSET="${ACOS_ISO_CPUSET:-0-23}"
@@ -57,6 +50,7 @@ mounts+=(
 
 env_args=(
     -e "HOME=$HOST_HOME"
+    -e "ACOS_MAIN_ROOT=$MAIN_ROOT"
     -e "ACOS_ISO_UID=$UID_NUM"
     -e "ACOS_ISO_GID=$GID_NUM"
     -e "ACOS_FONT_DIR=$FONT_DIR"

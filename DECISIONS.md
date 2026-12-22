@@ -11,7 +11,7 @@ rewrite accepted ones (supersede instead).
 
 **Status:** accepted.
 
-**Context.** The legacy engine (`/home/user/Work/android-container`, "ACVM") is a
+**Context.** The legacy engine (`/home/user/legacy-acvm`, "ACVM") is a
 privileged-redroid container orchestrator, frozen at `aosp-track-final`. The
 handoff (`docs/handoff/02`, `AGENT_KICKOFF.md`) mandates a Rust-owned engine and
 forbids embedding C++ ART. The latest legacy commit also records a user decision

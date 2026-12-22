@@ -146,7 +146,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         media_shim: None,
         media_session_props: None,
         app_data: data.join("app-data"),
-        net_session: Some("clientapp".to_string()),
+        net_session: Some("shared-net".to_string()),
         net_join_token_file: Some(crate::spike_net::join_token_file(&relay_root)),
         net_join_token_cache: Arc::new(Mutex::new(None)),
         relay_root: relay_root.clone(),
@@ -195,7 +195,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         .collect();
     assert_eq!(program, "/bin/true");
     assert_eq!(args[0], "join");
-    assert_eq!(args[1], "acos-clientapp");
+    assert_eq!(args[1], "acos-shared-net");
     assert_eq!(args[2], "--token-file");
     assert_eq!(
         args[3],
@@ -224,7 +224,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
 
     let mut session_sb = root_for_session.sandbox();
     session_sb.run_root(run.path());
-    session_sb.net_session(Some("clientapp"));
+    session_sb.net_session(Some("shared-net"));
     session_sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(run.relay_dir())));
     session_sb.net_join_token_file(Some(&crate::spike_net::join_token_file(run.relay_dir())));
     session_sb.rw_bind(run.path(), "/data/session/session-test");

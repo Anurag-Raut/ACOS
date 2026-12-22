@@ -47,7 +47,7 @@ The patch (≈120 lines including comments, `src/compiler/rust.rs` only):
 1. **cwd** — a cwd below a base directory hashes as `<basedir>` plus its path
    below the base directory with one leading component removed. That component
    is the interchangeable part: the worktree directory (`…/acos/t3-1a2b`) or,
-   when the base directory is itself a checkout (`/home/user/acos`),
+   when the base directory is itself a checkout (`<main checkout>`),
    nothing at all.
 2. **`CARGO_*`** — a variable that rustc recorded in its dep-info as a real
    dependency of this compile is **skipped** here (it was already hashed

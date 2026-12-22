@@ -12,7 +12,7 @@
 #
 # Output: DIR/x86_64/{boot.art,boot.oat,boot.vdex,..} (named boot image).
 set -euo pipefail
-ROOT=/home/user/acos
+ROOT="$(bash "$(dirname "${BASH_SOURCE[0]}")/../../dev/main-root.sh")"
 S="$ROOT/.cache/art/sysroot"
 OUT="$ROOT/.cache/b2/image"
 FMT=uncompressed

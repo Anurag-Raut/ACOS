@@ -55,7 +55,7 @@ fn find_bin(name: &str, env_var: &str) -> Option<PathBuf> {
 fn find_fixture_apk(name: &str) -> Option<PathBuf> {
     for candidate in [
         repo_root().join("fixtures/build/apps").join(name),
-        PathBuf::from("/home/user/acos/fixtures/build/apps").join(name),
+        acos_test_support::main_checkout().join("fixtures/build/apps").join(name),
     ] {
         if candidate.is_file() {
             return Some(candidate);

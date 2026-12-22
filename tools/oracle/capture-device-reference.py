@@ -739,8 +739,7 @@ Captured with `tools/oracle/capture-device-reference.sh`.
 - **Fidelity label: `physical-device`** — a real phone, not an emulator and not
   ART-reference. It is never silently mixed with
   `fixtures/reference/<app>/art-api34-x86_64`.
-- **Device serial:** stored only as a SHA-256 hash (`{serial_hash}`); the raw
-  serial is deliberately not written to this repository.
+- **Device serial:** not recorded: a hash of a short serial can be reversed.
 - **Model:** {facts.get('manufacturer')} {facts.get('model')}
 - **Device/product:** {facts.get('device')} / {facts.get('product')}
 - **Android:** {facts.get('android_release')} (API level {facts.get('api_level')})
@@ -809,7 +808,7 @@ def main(argv=None):
 
     os.makedirs(args.out_root, exist_ok=True)
     facts = dev.facts()
-    serial_hash = hashlib.sha256(args.serial.encode()).hexdigest()
+    serial_hash = "redacted"
 
     # device facts first, so DEVICE.md exists even if every install fails
     write_device_md(args.out_root, facts, serial_hash)

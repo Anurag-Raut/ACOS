@@ -12,8 +12,8 @@
 //! `FLAG_INSTALLED` is the package manager's post-install bit
 //! ([`Manifest::application_flags_installed`]), not a parser flag.
 //!
-//! The real-APK cases need `fixtures/build/apps/` and `.cache/refapp/`. A missing
-//! APK fails its case loudly (HYG3); it is never a quiet skip.
+//! The real-APK cases need `fixtures/build/apps/` and the private RefApp. A
+//! missing fixture fails its case (HYG3); a missing RefApp is a counted skip.
 
 use std::path::{Path, PathBuf};
 
@@ -43,14 +43,22 @@ fn manifest_of(relative: &str) -> Option<Manifest> {
         "w31_manifest_flags",
         &format!(
             "{relative} is not present in this checkout — build the fixtures \
-             (tools/build/build-apps.sh), or put the RefApp APK under .cache/refapp"
+             (tools/build/build-apps.sh)"
         ),
     )?;
-    let apk = Apk::open(&path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    Some(parse(&path))
+}
+
+fn refapp_manifest(file: &str) -> Option<Manifest> {
+    acos_test_support::refapp_file(file, "w31_manifest_flags").map(|path| parse(&path))
+}
+
+fn parse(path: &Path) -> Manifest {
+    let apk = Apk::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
     let manifest = apk
         .manifest()
         .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
-    Some(manifest)
+    manifest
 }
 
 fn assert_bits(flags: i32, expected: &[(i32, &str)], absent: &[(i32, &str)]) {
@@ -143,7 +151,7 @@ fn counter_flags_follow_the_parser_defaults() {
 
 #[test]
 fn refapp_debug_declares_cleartext_debuggable_rtl_and_backup() {
-    let Some(manifest) = manifest_of(".cache/refapp/refapp-x86_64-debug.apk") else {
+    let Some(manifest) = refapp_manifest("debug.apk") else {
         return;
     };
     assert_eq!(manifest.target_sdk, Some(36));
@@ -186,7 +194,7 @@ fn refapp_debug_declares_cleartext_debuggable_rtl_and_backup() {
 
 #[test]
 fn refapp_release_does_not_claim_cleartext_or_debuggable() {
-    let Some(manifest) = manifest_of(".cache/refapp/refapp-x86_64-release.apk") else {
+    let Some(manifest) = refapp_manifest("release.apk") else {
         return;
     };
     assert_eq!(manifest.target_sdk, Some(36));

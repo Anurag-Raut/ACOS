@@ -444,7 +444,7 @@ pub struct TapArgs {
     pub id: Option<String>,
     /// Tap the node whose `content_desc` equals this value — the accessibility
     /// label a React Native pressable carries its whole name in (for example
-    /// `--content-desc "Search Japanese dictionary"`). Exactly one visible
+    /// `--content-desc "Search the dictionary"`). Exactly one visible
     /// match; several are `AMBIGUOUS_SELECTOR` with the candidates listed.
     #[arg(long = "content-desc")]
     pub content_desc: Option<String>,

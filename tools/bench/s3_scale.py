@@ -41,6 +41,10 @@ import threading
 import time
 import traceback
 from pathlib import Path
+import subprocess
+
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[2] / "tools/dev/main-root.sh")], text=True).strip())
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -54,8 +58,7 @@ import agent_loop  # noqa: E402
 import acos_bench as ab  # noqa: E402  (reuse memory_snapshot/tree_snapshot)
 
 DEFAULT_MANIFEST = REPO / ".cache/corpus/k1/manifest.json"
-DEFAULT_REFAPP = Path(
-    "/home/user/acos/.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk")
+DEFAULT_REFAPP = MAIN_ROOT / ".cache/refapp/pinned-release.apk"
 
 # Filled by main(); the mode functions read the one daemon/sampler of the run.
 serve = None
@@ -531,7 +534,7 @@ def main(argv=None):
         shutil.rmtree(scratch)
     scratch.mkdir(parents=True)
     os.environ.setdefault(
-        "ACOS_FONT_DIR", "/home/user/acos/.cache/boot/android-34/fonts")
+        "ACOS_FONT_DIR", str(MAIN_ROOT / ".cache/boot/android-34/fonts"))
     os.environ.pop("ACOS_BOOT_DIR", None)
     if not os.environ.get("ACOS_ART_DATA"):
         os.environ["ACOS_ART_DATA"] = str(scratch / "art-data")

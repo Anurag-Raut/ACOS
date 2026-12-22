@@ -33,14 +33,14 @@ Safety (phone source)
 
 Usage
 -----
-  tools/phone/replay_scenario.py --source phone --scenario scenarios/refapp-home.yaml \
-      --serial PHONE_SERIAL --out results/phone/evidence/refapp-home/phone \
+  tools/phone/replay_scenario.py --source phone --scenario scenarios/private/refapp-home.yaml \
+      --serial PHONE_SERIAL --out .cache/phone-probe/phone \
       --require-lock
 
   tools/phone/replay_scenario.py --source acos \
-      --scenario scenarios/refapp-home.yaml \
+      --scenario scenarios/private/refapp-home.yaml \
       --artifacts .cache/phone-probe/acos/refapp-home \
-      --out results/phone/evidence/refapp-home/acos
+      --out .cache/phone-probe/acos
 
 Exit codes: 0 = observation written, 2 = usage/environment error,
 3 = device/scenario unavailable, 1 = replay ran but at least one action failed.
@@ -58,6 +58,10 @@ import subprocess
 import xml.etree.ElementTree as ET
 import sys
 import time
+from pathlib import Path
+
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[2] / "tools/dev/main-root.sh")], text=True).strip())
 
 try:
     import yaml
@@ -67,7 +71,7 @@ except ImportError:  # pragma: no cover
 NOW = lambda: _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="milliseconds")
 log = lambda *a: print("[replay]", *a, file=sys.stderr, flush=True)
 
-PHONE_LOCK = "/home/user/acos/.cache/phone.lock"
+PHONE_LOCK = str(MAIN_ROOT / ".cache/phone.lock")
 EVIDENCE_MAX_WIDTH = 360
 
 
@@ -919,7 +923,8 @@ def main(argv=None):
     ap.add_argument("--scenario", required=True)
     ap.add_argument("--out", required=True, help="evidence dir for this side")
     ap.add_argument("--artifacts", help="acos verify --artifacts dir (source=acos)")
-    ap.add_argument("--serial", default="PHONE_SERIAL")
+    ap.add_argument("--serial", default=os.environ.get("ACOS_DEVICE", ""),
+                    help="adb serial (default $ACOS_DEVICE)")
     ap.add_argument("--adb", default="adb")
     ap.add_argument("--agent-device", default="agent-device")
     ap.add_argument("--require-lock", action="store_true",
@@ -962,6 +967,8 @@ def main(argv=None):
                 time.sleep(5)
 
     try:
+        if not args.serial:
+            ap.error("--source phone needs --serial or ACOS_DEVICE")
         rc, out, err = run([args.adb, "-s", args.serial, "get-state"], timeout=60)
         if rc != 0:
             print(f"no device {args.serial}: {err.strip()}", file=sys.stderr)

@@ -198,7 +198,7 @@ if r:
 
 # ---- 8. Bench* vs java -Xint (interleaved) --------------------------------
 java = shutil.which("java") or "java"
-sdk = os.environ.get("ANDROID_HOME", "/home/user/Android/Sdk")
+sdk = os.environ.get("ANDROID_HOME", os.path.expanduser("~/Android/Sdk"))
 build_tools = os.environ.get("BUILD_TOOLS_VERSION", "35.0.0")
 d8 = os.path.join(sdk, "build-tools", build_tools, "d8")
 android_jar = os.path.join(sdk, "platforms", "android-34", "android.jar")
