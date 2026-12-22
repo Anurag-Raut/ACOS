@@ -406,6 +406,9 @@ build_apk scroll-list
 # EditText (whose focus raises the soft input) are the two layers above the
 # Activity. `scenarios/back-layers.yaml` asserts which layer consumed Back.
 build_apk back-layers
+# slow-first-frame opens an Activity whose first draw takes 400 ms, below an
+# application overlay: the settle must wait for that window's own frame.
+build_apk slow-first-frame
 build_apk modal-forward
 # tap-targets is the REL3E input-handling fixture: a non-clickable label whose
 # clickable switch sits beside it (a tap there is a press the app never

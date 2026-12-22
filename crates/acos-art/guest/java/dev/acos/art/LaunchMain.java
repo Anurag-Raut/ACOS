@@ -1442,6 +1442,9 @@ public final class LaunchMain {
     static volatile long sDirtyAtMs = 0;
     static volatile long sViewGeneration = 0;
     /** Roots whose ViewTreeObserver already has our listeners (identity map). */
+    static java.lang.reflect.Method sNextFrameNumber;
+    static final java.util.WeakHashMap<View, Long> sSurfaceSince =
+            new java.util.WeakHashMap<View, Long>();
     static final java.util.IdentityHashMap<View, Boolean> sWatchedRoots =
             new java.util.IdentityHashMap<View, Boolean>();
 
@@ -2077,6 +2080,78 @@ public final class LaunchMain {
         }
     }
 
+    /** Buffers the `Surface` with native pointer `ptr` has queued so far. */
+    static long queuedFrames(long ptr) throws Exception {
+        if (ptr == 0) return 0;
+        if (sNextFrameNumber == null) {
+            sNextFrameNumber = Class.forName("android.view.Surface")
+                    .getDeclaredMethod("nativeGetNextFrameNumber", long.class);
+            sNextFrameNumber.setAccessible(true);
+        }
+        return Math.max(0, (Long) sNextFrameNumber.invoke(null, ptr) - 1);
+    }
+
+    /**
+     * The monotonic time before which no buffer of this root's current
+     * `Surface` existed (0 = it was never seen empty). A new `Surface` restarts
+     * its frame numbers on the same layer; this time tells the old Surface's
+     * buffer from the new one's. Called before every draw and at every sample.
+     */
+    static long surfaceSince(View root, long queued) {
+        synchronized (sSurfaceSince) {
+            if (queued == 0) sSurfaceSince.put(root, System.nanoTime());
+            Long since = sSurfaceSince.get(root);
+            return since == null ? 0 : since;
+        }
+    }
+
+    /** The native pointer of the window's `Surface`, or 0 when it has none. */
+    static long surfacePointer(Object vr) {
+        Object ptr = get(get(vr, "mSurface"), "mNativeObject");
+        return ptr instanceof Long ? (Long) ptr : 0;
+    }
+
+    /**
+     * One `window_draws` entry: which layer the window draws to, how many
+     * buffers it queued, and whether the tree is ahead of the last one. The
+     * Session Controller compares it with the buffers C1 stores
+     * (`acos_services::window_bind`). A traversal with nothing to redraw is not
+     * a pending draw: it posts no buffer. A window that this method cannot read
+     * throws, so the sample carries no entries and never binds.
+     */
+    static String windowDrawJson(View root) throws Exception {
+        Object vr = viewRootOf(root);
+        if (vr == null) {
+            return "{\"layer\":-1,\"content\":\"visible\",\"queued\":0"
+                    + ",\"pending\":true,\"surface_ns\":0}";
+        }
+        boolean first = Boolean.TRUE.equals(get(vr, "mFirst"));
+        boolean scheduled = Boolean.TRUE.equals(get(vr, "mTraversalScheduled"));
+        boolean shown = root.getVisibility() == View.VISIBLE
+                && (first || Boolean.TRUE.equals(get(vr, "mAppVisible")));
+        boolean hiding = !shown && scheduled && !first
+                && Integer.valueOf(View.VISIBLE).equals(get(vr, "mViewVisibility"));
+        boolean detached = !Boolean.TRUE.equals(get(vr, "mAdded"))
+                || Boolean.TRUE.equals(get(vr, "mRemoved"))
+                || Boolean.TRUE.equals(get(vr, "mStopped"));
+        String content = "visible";
+        if (detached || (!shown && !hiding)) {
+            content = "hidden";
+        } else if (!first && !scheduled
+                && ((Integer) get(vr, "mWidth") <= 0 || (Integer) get(vr, "mHeight") <= 0)) {
+            content = "empty";
+        }
+        Object control = get(vr, "mSurfaceControl");
+        int layer = (Integer) control.getClass().getMethod("getLayerId").invoke(control);
+        long ptr = surfacePointer(vr);
+        long queued = queuedFrames(ptr);
+        boolean redraw = !((android.graphics.Rect) get(vr, "mDirty")).isEmpty()
+                || Boolean.TRUE.equals(get(vr, "mFullRedrawNeeded"));
+        boolean pending = first || hiding || ptr == 0 || (scheduled && redraw);
+        return "{\"layer\":" + layer + ",\"content\":\"" + content + "\",\"queued\":" + queued
+                + ",\"pending\":" + pending + ",\"surface_ns\":" + surfaceSince(root, queued) + "}";
+    }
+
     /** Register the dirty listeners on one window root, once. */
     static void watchRoot(final View root) {
         if (root == null) return;
@@ -2100,6 +2175,11 @@ public final class LaunchMain {
                     // draw's own wall clock travels with every event-mode sample.
                     sLastDrawMs = System.currentTimeMillis();
                     sDrawSeq++;
+                    try {
+                        surfaceSince(root, queuedFrames(surfacePointer(viewRootOf(root))));
+                    } catch (Throwable t) {
+                        probeError("surface-since", sDrawSeq, "", t);
+                    }
                     markTreeDirty();
                 }
             });
@@ -4825,6 +4905,8 @@ public final class LaunchMain {
         if (gone) roots = java.util.Collections.emptyList();
         StringBuilder nodes = new StringBuilder(2048);
         StringBuilder windows = new StringBuilder(256);
+        StringBuilder draws = new StringBuilder(128);
+        boolean drawsKnown = true;
         // W31: the per-window node budget is a hard cap, so the sample must say
         // so. Before W31 a tree that stopped at the cap was reported as if it
         // were the whole hierarchy (`truncated` absent => false), which made a
@@ -4855,6 +4937,13 @@ public final class LaunchMain {
                     .append(",\"window\":\"").append(jesc(label)).append("\"")
                     .append(windowMeta(root, roots, labels));
             windows.append('}');
+            try {
+                if (draws.length() > 0) draws.append(',');
+                draws.append(windowDrawJson(root));
+            } catch (Throwable t) {
+                drawsKnown = false;
+                probeError("window-draw", seq, label, t);
+            }
             int[] budget = new int[]{PROBE_NODE_BUDGET};
             // Each root is built in its own buffer: a throw can never leave a
             // half-written object in the shared `nodes` array (W36: the missing
@@ -4903,6 +4992,9 @@ public final class LaunchMain {
                 if (nodes.length() > 0) nodes.append(',');
                 nodes.append(one);
             }
+            if (draws.length() > 0) draws.append(',');
+            draws.append("{\"layer\":-1,\"content\":\"visible\",\"queued\":0")
+                    .append(",\"pending\":true,\"surface_ns\":0}");
         }
         // P10: a new window root (dialog/menu/popup) is registered for dirty
         // events here, on the main thread and outside any draw dispatch.
@@ -4940,7 +5032,9 @@ public final class LaunchMain {
                 .append(",\"failed\":").append(rotationCmdFailed)
                 .append(",\"error\":\"").append(jesc(rotationCmdError)).append("\"}")
                 .append(",\"windows\":[").append(windows).append("]")
-                .append(",\"tree\":{\"nodes\":[").append(nodes).append(']')
+                .append(",\"walk_ns\":").append(probeStart);
+        if (drawsKnown) j.append(",\"window_draws\":[").append(draws).append(']');
+        j.append(",\"tree\":{\"nodes\":[").append(nodes).append(']')
                 .append(",\"window_count\":").append(z)
                 .append(",\"node_budget\":").append(PROBE_NODE_BUDGET)
                 .append(",\"truncated\":").append(truncated[0])

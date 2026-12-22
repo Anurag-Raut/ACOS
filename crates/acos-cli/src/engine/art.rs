@@ -5769,6 +5769,17 @@ impl ArtSession {
                 return Err(error);
             }
             let bound_probe = self.last_reply_probe_seq;
+            let frame_block = self
+                .last_tree_settle
+                .as_ref()
+                .and_then(|settle| settle.get("frame_block"))
+                .and_then(serde_json::Value::as_str);
+            if frame_block.is_some_and(|reason| reason != "window-frame-behind") {
+                if started.elapsed().as_millis() as u64 >= timeout_ms {
+                    return Err(self.content_timeout(window, started, CONTENT_WINDOW_NOT_IN_FRAME));
+                }
+                continue;
+            }
             let bound_tree = self.require_cached_tree()?;
             let bound_signature = content_signature(&bound_tree);
             if !window.binds_settled_content(bound_signature, bound_probe) {
@@ -5809,6 +5820,12 @@ impl ArtSession {
             format!(
                 "settle content: a traversal could not be proven fresh (no `probe_seq`, or a                  sample at/below the floor {}), so the content window has no evidence;                  after {traversals} proven traversal(s) / {elapsed_ms} ms",
                 window.next_floor()
+            )
+        } else if reason == CONTENT_WINDOW_NOT_IN_FRAME {
+            format!(
+                "settle content: the UI tree is stable, but a window of it has no frame in the \
+                 display after {traversals} proven traversal(s) / {elapsed_ms} ms, so the pixels \
+                 do not show this tree"
             )
         } else {
             format!(
@@ -6534,6 +6551,10 @@ impl ArtSession {
         changes.summary(before, after)
     }
 }
+
+/// Content-settle timeout reason: the content is stable, but the display holds
+/// no frame of one of its windows.
+const CONTENT_WINDOW_NOT_IN_FRAME: &str = "content-window-not-in-frame";
 
 /// REL3A: refuse a capture whose bound frame was only content-settled.
 ///

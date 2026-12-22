@@ -186,6 +186,14 @@ Manifest facts: package `dev.acos.fixtures.prefsseed`, versionCode `1`,
 versionName `1.0`, minSdk `26`, targetSdk `34`, one launcher activity
 `.MainActivity`, label `Prefs Seed`.
 
+## slow-first-frame
+
+`dev.acos.fixtures.slowfirstframe` — a red first screen with an application
+overlay on top. **`Open second`** starts a green Activity whose first draw takes
+400 ms. `scenarios/slow-first-frame.yaml` asserts that the reply shows the green
+pixels; `scenarios/negative/slow-first-frame-stale-pixels.yaml` claims the red
+ones and must fail.
+
 ## Device verification status
 
 `tools/build/build-apps.sh` runs `apksigner verify` and `aapt2 dump badging`

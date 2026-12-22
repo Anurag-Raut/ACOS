@@ -677,6 +677,7 @@
             active_view_animations: Vec::new(),
             changing_regions: Vec::new(),
             window_gone: false,
+            windows: None,
             animations_on: None,
             window_cmd: None,
             time_cmd: None,
@@ -686,46 +687,6 @@
             rotation: None,
             rotation_cmd: None,
         }
-    }
-
-    /// PERF4: the fast settle binds the sample's *own* draw only when the
-    /// guest/C1 counters prove that draw's buffer is in C1; every other shape
-    /// keeps the shipped "a store observed after the sample" rule, so this can
-    /// only ever move the bind earlier for a sample whose frame is already
-    /// there — never bind a sample from before the action.
-    #[test]
-    fn a_fast_commit_binds_its_own_draw_only_with_proof() {
-        let mut commit = sample(7, 3); // generation (C1 stores) = 3
-        commit.draw_seq = 2; // the guest's draw counter
-        commit.draw_ms = 1_000; // same clock as the host's store stamps
-        let mut baseline = sample(3, 1);
-        baseline.draw_seq = 1;
-        // Every draw stored, the store arrived after this draw, and the draw is
-        // newer than the pre-publish one: bind at once.
-        assert!(sample_own_draw_is_stored(&commit, Some(&baseline), 1_004));
-
-        // Stores behind draws: the sample's own buffer may not be in C1 yet.
-        let mut behind = commit.clone();
-        behind.generation = 1;
-        assert!(!sample_own_draw_is_stored(&behind, Some(&baseline), 1_004));
-
-        // The newest store predates this draw: a pre-draw buffer.
-        assert!(!sample_own_draw_is_stored(&commit, Some(&baseline), 999));
-
-        // The tree was taken at the pre-publish draw.
-        let mut same_draw = commit.clone();
-        same_draw.draw_seq = 1;
-        assert!(!sample_own_draw_is_stored(&same_draw, Some(&baseline), 1_004));
-
-        // No draw counter on the sample (a non-event sample): never a shortcut.
-        let mut no_draw = commit.clone();
-        no_draw.draw_seq = 0;
-        assert!(!sample_own_draw_is_stored(&no_draw, Some(&baseline), 1_004));
-
-        // No pre-publish sample (a first observation): the draw must still be
-        // real and stored.
-        assert!(sample_own_draw_is_stored(&commit, None, 1_004));
-        assert!(!sample_own_draw_is_stored(&no_draw, None, 1_004));
     }
 
     /// PERF4: the settle wait is woken by a change signal, and a signal that

@@ -1481,6 +1481,55 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A stable tree is not content-settled while the display holds no frame of
+    /// one of its windows. An older frame of the same window is normal on an
+    /// animating screen and does not hold the reply.
+    #[test]
+    fn content_settle_refuses_a_window_that_is_not_in_the_frame() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = art_bin_env_lock();
+        for (block, settles) in [("window-undrawn", false), ("window-frame-behind", true)] {
+            let dir = scratch_dir(&format!("content-{block}"));
+            let png = dir.join("tiny.png");
+            std::fs::write(&png, super::super::fake::TINY_PNG).unwrap();
+            let script = dir.join("fake-acos-art-block.sh");
+            let body = r#"#!/bin/sh
+echo '{"ok":true,"cmd":"ready","package":"dev.test","activity":"dev.test/.Main","width":1080,"height":2400,"density":420}'
+seq=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"cmd":"tree"'*)
+      seq=$((seq+1))
+      printf '{"ok":true,"cmd":"tree","frame_seq":%s,"probe_seq":%s,"md5":"m1","png":"PNG","settle":{"mode":"strict","settled":false,"frame_bound":false,"frame_block":"BLOCK"},"tree":{"nodes":[{"class":"android.widget.TextView","text":"B","bounds":"[0,0][9,9]"}]}}\n' "$seq" "$seq" ;;
+    *'"cmd":"close"'*) echo '{"ok":true,"cmd":"close"}'; exit 0 ;;
+    *) echo '{"ok":false,"code":"UNSUPPORTED_ANDROID_API","error":"unsupported"}' ;;
+  esac
+done
+"#;
+            let body = body
+                .replace("PNG", &png.display().to_string())
+                .replace("BLOCK", block);
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let apk = dir.join("fake.apk");
+            std::fs::write(&apk, b"not-a-real-apk").unwrap();
+            std::env::set_var("ACOS_ART_BIN", &script);
+            let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+            session.settle_timeout_ms = Some(1000);
+            match session.content_settle() {
+                Ok(_) => assert!(settles, "{block} must not settle"),
+                Err(BackendError::Protocol { details, .. }) => {
+                    assert!(!settles, "{block} must settle");
+                    assert_eq!(details.unwrap()["reason"], CONTENT_WINDOW_NOT_IN_FRAME);
+                }
+                Err(error) => panic!("unexpected error: {error:?}"),
+            }
+            let _ = session.close();
+            std::env::remove_var("ACOS_ART_BIN");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn content_recovery_recomputes_visual_change_after_content_settle() {
         let dir = scratch_dir("content-recovery-change");
