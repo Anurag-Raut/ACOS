@@ -1311,7 +1311,7 @@ mod tests {
             .iter()
             .find(|gap| gap["service"] == "wallpaper")
             .expect("wallpaper is a known gap");
-        assert_eq!(wallpaper["state"], "off");
+        assert_eq!(wallpaper["state"], "off_node");
     }
 
     use super::*;

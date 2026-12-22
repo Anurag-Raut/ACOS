@@ -3476,6 +3476,11 @@ impl ServiceObject for PmsService {
             // framework's `queryProperty` caller turns into an empty list,
             // never a fabricated `Property`.
             "queryProperty" => vec![Value::TypedObject(Parcelable::Null)],
+            // `getPropertyAsUser(String propertyName, String packageName, String
+            // className, int userId) -> PackageManager.Property`: same reason.
+            // `ApplicationPackageManager` turns the `null` into
+            // `NameNotFoundException`, AOSP's "property not declared" path.
+            "getPropertyAsUser" => vec![Value::TypedObject(Parcelable::Null)],
             "resolveContentProvider" => {
                 // `resolveContentProvider(String authority, long flags, int userId)`.
                 // This is the call `androidx.core.content.FileProvider` makes

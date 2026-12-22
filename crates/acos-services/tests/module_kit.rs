@@ -318,8 +318,8 @@ fn a_gap_name_answers_a_structured_tombstone_naming_the_module_and_the_attach_ca
 
 #[test]
 fn a_null_decided_name_keeps_android_s_missing_path_and_is_reported_off() {
-    // `wallpaper`: AOSP turns a null binder into a working DisabledWallpaperManager
-    // (SystemServiceRegistry.java:774-793), so the name must stay null.
+    // `nfc`: NfcAdapter gates on FEATURE_NFC before any ServiceManager lookup
+    // (NfcAdapter.java:749-780), so the name must stay null.
     let mut host = ServiceHost::new();
     let mut registry = ModuleRegistry::standard();
     registry
@@ -327,23 +327,23 @@ fn a_null_decided_name_keeps_android_s_missing_path_and_is_reported_off() {
         .expect("core attaches");
     registry.install_tombstones(&mut host);
     assert!(host
-        .check_service("wallpaper")
+        .check_service("nfc")
         .expect("lookup is infallible")
         .is_none());
 
     let status = registry.status_json();
     let gaps = status["gaps"].as_array().expect("gaps array");
-    let wallpaper = gaps
+    let nfc = gaps
         .iter()
-        .find(|gap| gap["service"] == "wallpaper")
-        .expect("wallpaper is in the gap list");
-    assert_eq!(wallpaper["state"], "off");
-    assert_eq!(wallpaper["aosp"], "null");
+        .find(|gap| gap["service"] == "nfc")
+        .expect("nfc is in the gap list");
+    assert_eq!(nfc["state"], "off");
+    assert_eq!(nfc["aosp"], "null");
     assert!(
-        wallpaper["evidence"]
+        nfc["evidence"]
             .as_str()
             .unwrap_or_default()
-            .contains("SystemServiceRegistry.java"),
+            .contains("NfcAdapter.java"),
         "the off entry must carry its AOSP evidence"
     );
 }

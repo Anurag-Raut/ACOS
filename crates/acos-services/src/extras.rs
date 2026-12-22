@@ -1228,6 +1228,40 @@ impl ServiceObject for TrustService {
     }
 }
 
+/// `appwidget`: a device whose home screen holds no widget.
+///
+/// ACOS has no widget host, so no widget id was ever allocated and every
+/// per-id or per-provider lookup has AOSP's "nothing placed" answer. Allocating,
+/// binding, pinning, updating and listening stay unsupported. So do the
+/// `getInstalledProviders*` queries: an app may declare a widget provider in its
+/// manifest, and an empty list would deny it. `AppWidgetManager`'s constructor
+/// makes that query on a background thread and logs the refusal.
+#[derive(Debug, Default)]
+pub struct AppWidgetService;
+
+impl ServiceObject for AppWidgetService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        let reply = match method.name.as_str() {
+            "getAppWidgetIds" => Value::IntArray(Some(Vec::new())),
+            "getAppWidgetInfo" => Value::TypedObject(Parcelable::Null),
+            "getAppWidgetOptions" => {
+                Value::TypedObject(crate::value::Bundle::new().parcelable())
+            }
+            "isRequestPinAppWidgetSupported" => Value::Bool(false),
+            _ => return Err(unsupported(interface, method)),
+        };
+        Ok(CallResult {
+            reply: vec![reply],
+            deliveries: Vec::new(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
