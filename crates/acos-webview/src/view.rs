@@ -1198,6 +1198,9 @@ fn settle_timeout(inner: &mut NavInner, call: &NavCall, now: Instant) -> NavOutc
 pub struct NavState {
     inner: Mutex<NavInner>,
     cv: Condvar,
+    /// Orders the wire writes of an explicit load and of an override's stop.
+    /// Taken before `inner` and never held while waiting for a reply.
+    submit: Mutex<()>,
 }
 
 impl NavState {
@@ -1260,6 +1263,42 @@ impl NavState {
         g.call
             .as_ref()
             .is_some_and(|call| call.slot.get().is_none() && call.reply_loader.is_none())
+    }
+
+    /// Submit the stop for an overridden link with `send`, unless an explicit
+    /// load already replaces that link. No load can register or be sent between
+    /// the check and `send`, so the stop never reaches a newer load.
+    fn submit_override_stop<T>(&self, send: impl FnOnce() -> T) -> Option<T> {
+        let _order = self.submit.lock().expect("nav submit");
+        if self.explicit_load_unanswered() {
+            return None;
+        }
+        Some(send())
+    }
+
+    /// Register an explicit load and write its command with `send` as one step
+    /// against [`Self::submit_override_stop`]. A failed write settles the call.
+    fn submit_call(
+        &self,
+        url: &str,
+        base_override: Option<&str>,
+        cdp_id: u64,
+        deadline: Instant,
+        ticket_deferred: bool,
+        send: impl FnOnce() -> std::result::Result<crate::cdp::PendingOrderedReply, CdpError>,
+    ) -> Result<NavCall> {
+        let _order = self.submit.lock().expect("nav submit");
+        let call = self
+            .begin_call(url, base_override, cdp_id, deadline, ticket_deferred)
+            .ok_or_else(|| Error::proto(code::NO_VIEW, "the view is closed"))?;
+        match send() {
+            Ok(reply) => self.attach_pending(call.id, reply),
+            Err(err) => {
+                self.fail_send(call.id, &err, url);
+                return Err(err.into());
+            }
+        }
+        Ok(call)
     }
 
     fn begin_call(
@@ -4018,21 +4057,14 @@ impl View {
         let ticket_deferred = self.fetch_pauses_navigation(url);
         let call = self
             .nav
-            .begin_call(url, base_url, cdp_id, deadline, ticket_deferred)
-            .ok_or_else(|| Error::proto(code::NO_VIEW, "the view is closed"))?;
-        let reply = match self.browser.cdp.send_ordered_with_id(
-            cdp_id,
-            "Page.navigate",
-            json!({"url": url}),
-            Some(&self.cdp_session),
-        ) {
-            Ok(reply) => reply,
-            Err(err) => {
-                self.nav.fail_send(call.id, &err, url);
-                return Err(err.into());
-            }
-        };
-        self.nav.attach_pending(call.id, reply);
+            .submit_call(url, base_url, cdp_id, deadline, ticket_deferred, || {
+                self.browser.cdp.send_ordered_with_id(
+                    cdp_id,
+                    "Page.navigate",
+                    json!({"url": url}),
+                    Some(&self.cdp_session),
+                )
+            })?;
         self.nav.wait_ticket_release(call.id, deadline);
         Ok(PendingNavigation { call, t0, deadline })
     }
@@ -4101,10 +4133,14 @@ impl View {
     /// answered already replaces that link (`view.loadUrl(url); return true`),
     /// so stopping then would only abort the app's own load.
     pub fn cancel_overridden_navigation(&self) -> Result<()> {
-        if self.nav.explicit_load_unanswered() {
+        let Some(stop) = self
+            .nav
+            .submit_override_stop(|| self.send("Page.stopLoading", json!({})))
+        else {
             return Ok(());
-        }
-        self.stop()
+        };
+        stop?.wait(self.browser.call_timeout)?;
+        Ok(())
     }
 
     pub fn stop(&self) -> Result<()> {
@@ -9914,6 +9950,49 @@ mod tests {
         );
         assert!(matches!(call.slot.get(), Some(NavOutcome::Loaded { .. })));
         assert!(test_load(&nav, "F", "LA").reads.is_empty());
+    }
+
+    /// A load that starts while the override's stop is being submitted is
+    /// written after that stop, so the stop cannot abort it.
+    #[test]
+    fn a_load_cannot_start_between_the_override_check_and_its_stop() {
+        let (nav, now) = test_nav();
+        let wire = Mutex::new(Vec::new());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let stopped = nav.submit_override_stop(|| {
+                scope.spawn(|| {
+                    started_tx.send(()).expect("started");
+                    let _ = nav.submit_call(
+                        "https://e.test/own",
+                        None,
+                        1,
+                        now + Duration::from_secs(30),
+                        false,
+                        || {
+                            wire.lock().expect("wire").push("Page.navigate");
+                            Err(CdpError::PipeClosed)
+                        },
+                    );
+                });
+                started_rx.recv().expect("load started");
+                std::thread::sleep(Duration::from_millis(100));
+                wire.lock().expect("wire").push("Page.stopLoading");
+            });
+            assert!(stopped.is_some(), "no load replaced the link yet");
+        });
+        assert_eq!(
+            *wire.lock().expect("wire"),
+            ["Page.stopLoading", "Page.navigate"]
+        );
+    }
+
+    /// Negative twin: a load already on the wire suppresses the stop.
+    #[test]
+    fn an_unanswered_load_suppresses_the_override_stop() {
+        let (nav, now) = test_nav();
+        let _call = begin_test(&nav, 1, "https://e.test/own", None, now);
+        assert!(nav.submit_override_stop(|| ()).is_none());
     }
 
     #[test]
