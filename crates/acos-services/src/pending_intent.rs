@@ -471,18 +471,13 @@ pub fn bundle_extras(bundle: &Bundle) -> BTreeMap<String, Extra> {
     let mut out = BTreeMap::new();
     for (key, value) in &bundle.entries {
         let extra = match value {
-            crate::value::Value::Str(Some(s)) | crate::value::Value::Str8(Some(s)) => {
-                Extra::String(s.clone())
-            }
-            crate::value::Value::Int(i) => Extra::Int(*i),
-            crate::value::Value::Bool(b) => Extra::Bool(*b),
             crate::value::Value::StringArray(Some(items)) => Extra::Strings(
                 items
                     .iter()
                     .map(|s| s.clone().unwrap_or_default())
                     .collect(),
             ),
-            _ => Extra::Present,
+            other => crate::ams::reduce_extra(other),
         };
         out.insert(key.clone(), extra);
     }
@@ -565,8 +560,8 @@ impl crate::host::ServiceObject for IntentSenderService {
         // marker means an `Intent` body follows. An **immutable** sender never
         // merges it (`PendingIntentRecord.sendInner` skips `fillIn` for
         // `FLAG_IMMUTABLE`), so its body is not decoded at all — a body this
-        // codec cannot read (an extra whose Parcelable class has no codec, a
-        // malformed field shape) must not turn a send the framework would
+        // codec cannot read (an extra that hides a binder, a malformed
+        // field shape) must not turn a send the framework would
         // perform into an error. A **mutable** sender
         // does merge it, so its body must decode: an unreadable fill-in is the
         // structured `UnsupportedParcelable`, never a send without it.
@@ -881,7 +876,8 @@ mod tests {
     /// `android.net.Uri`), to prove the sender decision comes *before* the
     /// decode.
     /// LAUNCHEXTRAS: a fill-in Intent whose one extra is a Parcelable class the
-    /// codec has no spec for. This is the "unreadable body" the mutable sender
+    /// codec has no spec for and whose length word does not cover the class name,
+    /// so it cannot be carried as opaque bytes either. This is the "unreadable body" the mutable sender
     /// must refuse; it used to be a non-null `Uri` presence word, which the
     /// Intent codec now reads (the image's StringUri shape), so the fixture uses
     /// the refusal that still exists: an extra whose type cannot be encoded.

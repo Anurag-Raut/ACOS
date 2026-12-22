@@ -144,6 +144,24 @@ versionName `1.0`, minSdk `26`, targetSdk `34`, launcher `.MainActivity`,
 non-exported `.SecondActivity`, permission `android.permission.INTERNET`,
 label `Multi Activity`.
 
+## opaque-extras-probe
+
+`dev.acos.fixtures.opaqueextras` — `MainActivity` (`Button id/start`,
+`Button id/pending`, `TextView id/result`) sends an enum Parcelable, a nested
+Parcelable and a Serializable to `TargetActivity` (`TextView id/received`,
+`Button id/again`, `Button id/finish`). ACOS does not know these classes.
+
+Expected observable behaviour:
+
+1. `start` uses `startActivityForResult`; `received` shows
+   **`choice=SECOND args=true/start/FIRST note=start/42`**.
+2. `again` reaches the same `singleTop` instance through `onNewIntent`, with the
+   label `again`.
+3. `finish` returns the extras as result data, with the label `result`.
+4. `pending` sends a mutable `PendingIntent` with the extras in the fill-in
+   Intent, with the label `fill-in`.
+5. Each reading is logged under tag **`AcosOpaqueExtras`**.
+
 ## form-validation
 
 `dev.acos.fixtures.formvalidation` — `EditText`s (`id/name`, `id/email`),

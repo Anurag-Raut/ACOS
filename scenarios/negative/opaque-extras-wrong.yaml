@@ -1,0 +1,34 @@
+# opaque-extras negative twin: the target is on screen, but its Serializable
+# extra must read as null here. A delivered value makes this check fail.
+version: 1
+name: negative-opaque-extras-wrong
+description: >-
+  Start the target with app-defined extras, then assert that the Serializable
+  extra was lost.
+app: fixtures/build/apps/opaque-extras-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+expectation: fail
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.opaqueextras/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: start}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: start}
+  - wait_for:
+      selector: {id: received}
+      timeout_ms: 5000
+  - assert_text:
+      selector: {id: received}
+      text: {exact: "choice=SECOND args=true/start/FIRST note=null"}

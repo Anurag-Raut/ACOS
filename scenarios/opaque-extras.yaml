@@ -1,0 +1,60 @@
+# opaque-extras: app-defined Parcelable and Serializable extras are delivered.
+#
+# ACOS has no codec for these classes. It must carry each value as the exact
+# bytes the app wrote, as system_server does with a lazy Bundle value. The app
+# reads the values back with its own classes, so a changed byte is visible.
+version: 1
+name: opaque-extras
+description: >-
+  Send an enum Parcelable, a nested Parcelable and a Serializable through
+  startActivityForResult, onNewIntent, the activity result and a PendingIntent
+  fill-in, and read each one back in the app.
+app: fixtures/build/apps/opaque-extras-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.opaqueextras/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: start}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: start}
+  - assert_text:
+      selector: {id: received}
+      text: {exact: "choice=SECOND args=true/start/FIRST note=start/42"}
+  - tap:
+      selector: {id: again}
+  - assert_text:
+      selector: {id: received}
+      text: {exact: "choice=SECOND args=true/again/FIRST note=again/42"}
+  - tap:
+      selector: {id: finish}
+  - assert_text:
+      selector: {id: result}
+      text: {exact: "choice=SECOND args=true/result/FIRST note=result/42"}
+  - tap:
+      selector: {id: pending}
+  - assert_text:
+      selector: {id: received}
+      text: {exact: "choice=SECOND args=true/fill-in/FIRST note=fill-in/42"}
+  - assert_log:
+      tag: AcosOpaqueExtras
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^getIntent choice=SECOND args=true/start/FIRST note=start/42$'
+        - '^onNewIntent choice=SECOND args=true/again/FIRST note=again/42$'
+        - '^onActivityResult 7 choice=SECOND args=true/result/FIRST note=result/42$'
+        - '^getIntent choice=SECOND args=true/fill-in/FIRST note=fill-in/42$'
+  - assert_no_crash: {}

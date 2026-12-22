@@ -126,9 +126,9 @@ pub fn decode(class: &str, bytes: &[u8]) -> Result<Parcelable> {
 
 /// The `Intent` payload for an intent the host recorded as [`IntentFacts`].
 ///
-/// `mExtras` is reproduced from the recorded extras (string/int/bool). An extra
-/// whose value ACOS recorded only as *present* (MPROC1 keeps no value for other
-/// types) is a structured refusal: dropping it silently would launch the
+/// `mExtras` is reproduced from the recorded extras. An extra whose value ACOS
+/// recorded only as *present* (it holds a binder or a file descriptor) is a
+/// structured refusal: dropping it silently would launch the
 /// activity without data the caller sent.
 ///
 /// # Errors
@@ -156,6 +156,7 @@ pub fn intent(facts: &IntentFacts) -> Result<Parcelable> {
             )),
             Extra::Bundle(nested) => Value::Bundle(Some(nested.clone())),
             Extra::Parcelable(payload) => Value::Parcelable(payload.clone()),
+            Extra::Dynamic(value) => Value::Dynamic(value.clone()),
             Extra::Present => {
                 return Err(ServiceError::UnsupportedParcelable {
                     class: format!("intent extra `{key}` (ACOS recorded no value)"),

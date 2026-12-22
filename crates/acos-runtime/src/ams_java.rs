@@ -982,7 +982,7 @@ pub fn materialize_intent(vm: &mut Vm, facts: &IntentFacts) -> JResult<Handle> {
                 )
                 .map_err(err)?;
             }
-            Extra::Parcelable(_) | Extra::Bundle(_) => {
+            Extra::Parcelable(_) | Extra::Bundle(_) | Extra::Dynamic(_) => {
                 return Err(err(format!(
                     "cannot re-materialise extra `{key}`: this value is a parcelable/bundle and the VM path has no class-loader construction for it"
                 )))

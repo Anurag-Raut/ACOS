@@ -314,11 +314,11 @@ build_apk native-hostile "$HOSTILE_JNI_WORK:lib"
 # scenario can prove the main looper is woken by the post itself.
 # sensor-probe (MODSENS), notif-perm-probe (MODNOTIF5),
 # permissioncontroller + perm-probe (SYSUI1), systemui (SYSUI2),
-# launch-extras-probe (LAUNCHEXTRAS), jobs-probe (JOBS: JobScheduler/AlarmManager).
+# launch-extras-probe (LAUNCHEXTRAS), opaque-extras-probe (app-defined extras), jobs-probe (JOBS: JobScheduler/AlarmManager).
 for app in counter tree-cap widget-gallery todo-list multi-activity two-activity finish-start form-validation settle-lab anim-hw-probe \
            hw-bitmap-probe thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
            notif-perm-probe permissioncontroller perm-probe systemui \
-           launcher settings settings-probe launch-extras-probe jobs-probe crash-button \
+           launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
            theme-probe theme-config-probe emu-config-probe prefs-seed; do
     build_apk "$app"
 done
