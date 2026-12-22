@@ -1231,8 +1231,10 @@ impl ServiceObject for TrustService {
 /// `appwidget`: a device whose home screen holds no widget.
 ///
 /// ACOS has no widget host, so no widget id was ever allocated and every
-/// per-id or per-provider lookup has AOSP's "nothing placed" answer. Allocating,
-/// binding, pinning, updating and listening stay unsupported. So do the
+/// per-id or per-provider lookup has AOSP's "nothing placed" answer.
+/// `notifyAppWidgetViewDataChanged` with a null or empty id array is AOSP's
+/// early-return no-op; any non-empty id list stays unsupported, as do
+/// allocating, binding, pinning, updating and listening. So do the
 /// `getInstalledProviders*` queries: an app may declare a widget provider in its
 /// manifest, and an empty list would deny it. `AppWidgetManager`'s constructor
 /// makes that query on a background thread and logs the refusal.
@@ -1244,8 +1246,22 @@ impl ServiceObject for AppWidgetService {
         &mut self,
         interface: &str,
         method: &MethodInfo,
-        _args: &[Value],
+        args: &[Value],
     ) -> Result<CallResult> {
+        if method.name == "notifyAppWidgetViewDataChanged" {
+            let empty_ids = match args.get(1) {
+                Some(Value::IntArray(None)) => true,
+                Some(Value::IntArray(Some(ids))) => ids.is_empty(),
+                _ => false,
+            };
+            if !empty_ids {
+                return Err(unsupported(interface, method));
+            }
+            return Ok(CallResult {
+                reply: Vec::new(),
+                deliveries: Vec::new(),
+            });
+        }
         let reply = match method.name.as_str() {
             "getAppWidgetIds" => Value::IntArray(Some(Vec::new())),
             "getAppWidgetInfo" => Value::TypedObject(Parcelable::Null),

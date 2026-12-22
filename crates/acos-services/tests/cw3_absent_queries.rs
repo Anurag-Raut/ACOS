@@ -202,6 +202,26 @@ fn appwidget_queries_answer_no_placed_widget() {
         .expect("non-null bundle");
     assert!(bundle.is_empty());
     assert_eq!(options.data_avail(), 0);
+
+    // Notifying zero widget ids (empty or null array) is AOSP's early-return no-op.
+    assert_ints(
+        ask((17, "notifyAppWidgetViewDataChanged"), &|d| {
+            str16(d, APP);
+            d.write_int32(0); // int[0]
+            d.write_int32(0x7f08_0001);
+        }),
+        &[],
+        "notify empty ids",
+    );
+    assert_ints(
+        ask((17, "notifyAppWidgetViewDataChanged"), &|d| {
+            str16(d, APP);
+            d.write_int32(-1); // null int[]
+            d.write_int32(0x7f08_0001);
+        }),
+        &[],
+        "notify null ids",
+    );
 }
 
 #[test]
@@ -247,5 +267,12 @@ fn appwidget_host_and_mutation_calls_stay_unsupported() {
         d.write_int32(1);
         d.write_int32(0);
         str16(d, APP);
+    });
+    // Non-empty widget id notifications stay unsupported (no placed widgets exist).
+    refuse((17, "notifyAppWidgetViewDataChanged"), &|d| {
+        str16(d, APP);
+        d.write_int32(1); // length 1
+        d.write_int32(42); // appWidgetId
+        d.write_int32(0x7f08_0001);
     });
 }

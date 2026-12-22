@@ -6806,3 +6806,38 @@ e00bb74f4fd84e53cfac643b2fa0a78b0d9b3bec3a90713d0ff3e57b164e508e  dex/classes.de
 3f47c281514cd2f5b967be45471e2930a61bbaafea12fca7c0c204e058464857  lib/libz2fork.so
 11e07ce6026c8cc8ab76806f2f60b9e3973bb5951bc8868e4d1f25a3996273a5  lib/libacos_seccomp_guest.so
 ```
+
+## Q-fix-appwidget · Honor empty-array `notifyAppWidgetViewDataChanged` no-op (`v0100/q-fix-appwidget`)
+
+| Item | Result |
+|---|---|
+| Base | `eb11a8a916dabb34df805b19c9c0a831d0cc49ba` |
+| Trigger | `Q-r3` sweep (`3b43b5f89`, archived untouched at `/home/user/acos-evidence/v0100/Q-r3/`) hit 41/50 works with 1 regression: **Markor 2026.10.0** (`works` → `crash/APP_CRASHED`, `IAppWidgetService` code 17 `notifyAppWidgetViewDataChanged` in `onPause` after `CW-3` registered `appwidget`) |
+| Changed files | `crates/acos-services/src/extras.rs`, `crates/acos-services/tests/cw3_absent_queries.rs`, `results/handoff/V0100/REPORT.md` |
+| Raw evidence | `/home/user/acos-evidence/v0100/Q-fix-appwidget/` (outside Git) |
+
+### Fix
+
+- In `AppWidgetService::call` (`crates/acos-services/src/extras.rs`), return void for `notifyAppWidgetViewDataChanged` (code 17) **only when** `appWidgetIds` (`args[1]`) is `null` (`Value::IntArray(None)`) or empty (`Value::IntArray(Some(ids))` with `ids.is_empty()`), matching AOSP's early-return no-op when zero widgets are placed.
+- Non-empty `appWidgetIds` arrays continue to return `UNSUPPORTED_ANDROID_API` (`cw3_absent_queries.rs` tests empty array, null array, and non-empty `[42]` refusal).
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --test cw3_absent_queries --test modules_doc` | 6 + 2 passed, 0 failed (`test-services.log`) |
+| `cargo test -p acos-services --lib` | 491 passed, 0 failed (`test-services-lib.log`) |
+| `cargo test -p acos-mcp --test docs --test guide --test documentation_args` | 1 + 14 + 4 = 19 passed (`test-mcp-docs.log`) |
+| Replay `Markor 2026.10.0` (`replay.json`) | `works`, first frame `598 ms`, wall `873 ms`, `guest_exit=0`, tree 4 nodes, 2 taps OK |
+| Replay `ReadYou 0.16.2` (`replay.json`) | `works`, first frame `4640 ms`, wall `4979 ms`, `guest_exit=0`, tree 6 nodes, 2 taps OK |
+| `tools/verify/check-layout.sh`, `git diff --check` | `check-layout: ok`, clean (`check-layout.log`) |
+
+Release binaries (SHA-256, `binaries.sha256`):
+
+```text
+d805bfa3b458bfe96247211efa3cb8b23fac861d03b89fd657e98da623ecefad  acos
+a8661d274d07e13d4a775c5a5a7865523d0c607d5ec3ffed86fe72edb073576c  acos-art
+b3dd0502150d747aaeb87ba6a6c2df01788a3756fa78d92136a3e73074a79765  acos-mcp
+b05b179ded89a0c7ddd368046e2b7ed6ed22abe4ebca55d0fd3387c6882f6b6d  acos-netd
+82aaec0c39cb4b776448c532b71a8386da33f1d570c2183e0d4e8b074a8438c8  acos-webview
+```
