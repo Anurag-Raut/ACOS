@@ -7100,7 +7100,7 @@ Scenarios passed: `net-check`, `net-network-real`, `net-network-offline`, `net-s
 | Scope | Close 4 P1 + 3 P2 findings from `/home/user/acos/.cache/v0100/reviews/L-FIXES-ASTRA.md`; correct `## L-FIX-1` report claims |
 | Changed files | `crates/acos-art/src/{launch.rs,lib.rs,session.rs,spike_net.rs,network_join_tests.rs,relay_pid_tests.rs}`, `crates/acos-binder-peer/native/{binder_driver.c,driver_test.c}`, `crates/acos-netd/src/main.rs`, `crates/acos-services/src/declared.rs`, `crates/acos-services/tests/appops_proxy_notes.rs`, `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`, `fixtures/apps/webview-settings-probe/src/dev/acos/fixtures/webviewsettings/MainActivity.java`, `scenarios/webview-adopt-ready.yaml`, `tools/build/{apk_append.py,test_apk_append.py}`, `results/handoff/V0100/REPORT.md` |
 | Unit tests | `acos-netd` 20 passed; `acos-binder-peer` 89 passed; `acos-services` appops tests 33 passed (14 + 10 + 9); `acos-art --lib` 326 passed, 1 ignored; `test_apk_append.py` 3 passed |
-| Binder driver TAP | Standalone `driver_test.c` 26 checks pass, `RESULT failures=0`; checks 25/26 cover two deferred releases and FIFO ordering |
+| Binder driver TAP | Standalone `driver_test.c` 33 checks pass, `RESULT failures=0`; checks 25/26 cover two deferred releases and FIFO ordering |
 | Release build | `cargo build --release --offline -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` exit 0 (`1m 07s`); rebuilt release binaries and affected APKs |
 | WebView release tests | `ACOS_WEBVIEW_TEST=1 cargo test --release --offline -p acos-webview`: 197 top-level passes across 18 result groups, 0 failed, 0 ignored (exclude nested `broker_build` subprocess: 1 passed, 6 filtered) |
 | WebView heavy gate | `tools/art-runtime/test-webview-heavy.sh v0100-lfix3`: `HEAVY WEBVIEW: ran_ok=33 skip_lines=0 rc=0` |
@@ -7182,3 +7182,54 @@ Scenario evidence: 13 pass and 1 expected pinned fail across 14 runs (`net-check
 - `microg_live_attach_rejects_a_record_without_an_apk_digest`: an ordinary record gets the Companion name, stock path and release certificate. Activation still fails because the digest is absent.
 - `microg_active_record_without_an_apk_digest_never_spoofs_replies`: if either active record has no digest, the reply contains the real certificate.
 - `microg_live_attach_rejects_replaced_untrusted_namesake_installed_record` now also asserts that each record keeps the digest of its original bytes after file replacement.
+
+## G-FIX-2 · Close G-REV-2 S1–S6 and N8 (`v0100/g-fix-emu-bcast`)
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/g-fix-emu-bcast` from `origin/release/0.10.0` (`d04598b0e83e31283b0a456f7eaadd95745926c2`) |
+| Scope | S1–S6 and N8 of `G-REV-2-BROADCAST-FCM-EMU-OPUS.md`, all closed |
+| Unit tests | `acos-netd` 20 passed; `acos-services` 1485 passed, 2 ignored (123 groups); `acos-art --lib` 328 passed, 1 ignored; `acos-cli` failure tests 24 passed; `acos-mcp` docs, guide and argument tests 19 passed |
+| Failing-first proof | With each fix removed, the new or changed test for that finding fails for the expected reason (`red-netd.log`, `red-services.log`, `red-art.log`) |
+| Scenarios | 33 run on release binaries: 18 pass, 15 pinned negative fails, 0 false pass, 0 skipped |
+| Layout / whitespace | `tools/verify/check-layout.sh` ok; `git diff --check` clean |
+| Metrics | Not measured. With `system.time` unused, the new cost is one relaxed atomic read per RTC alarm check or location control |
+| Raw evidence | `/home/user/acos-evidence/v0100/G-FIX-2/` (outside Git) |
+| PR | None |
+
+### Closures
+
+| ID | Fix |
+|---|---|
+| S1 | When a downlink cap stays and delay and loss go to zero, `set_shaping` deletes the `netem` child, then replaces the root `tbf`. |
+| S2 | `clipboard_set {html}` without `text` returns `INVALID_ARGUMENT` (`SERVICE_MODULE_REJECTED`). |
+| S3 | `set_locale` and `set_density` wait for their own `locale_cmd` / `density_cmd` done and failed counters. A guest failure returns `GUEST_CONFIG_FAILED` at once and restores the WMS state. |
+| S4 | `requiredPermissions` (argument 7 of `broadcastIntent`, 8 of `broadcastIntentWithFeature`) is enforced for manifest and dynamic receivers. |
+| S5 | A non-system send, sticky send or sticky removal of any action in the union of the built-in and `framework-res.apk` lists throws `SecurityException`. |
+| S6 | RTC alarm `due`, `early_by_ms` and re-arm, and new `location` fix times, follow the committed `system.time` offset. The secondary-process limit is documented and shown in the module report. |
+| N8 | `docs/internals/decisions.md` and `docs/BACKGROUND_JOBS_PLAN.md` name `system.time` as the module that can shift the guest clock. |
+
+- **S1 order matters.** A Host kernel probe (`tc-kernel-probe.txt`) confirmed the finding. It also showed that a delete after the root rule drops every packet, because the emptied `tbf` keeps a `noop` child. The next root replace gives it a FIFO again. `speed_shaping.rs` now reads the real qdiscs and downloads through the remaining cap after the delay is cleared.
+- **S2 image check.** The `ClipData$Item` constructor in the API 34 image `framework.jar` contains the same check and exception as the AOSP checkout (`clipdata-item-image-dex.txt`).
+- **S3 guest side.** The guest prints `locale-done`/`locale-failed` and `density-done`/`density-failed`, and its probe carries the counters. A bad argument also counts as a failure. A late failure of a timed-out command is not charged to the next command. After a density failure, the guest also restores its display info.
+- **S4 sticky case.** A sticky broadcast with required permissions returns `BROADCAST_STICKY_CANT_HAVE_PERMISSION` (`-1`) and is neither stored nor delivered, as in AOSP.
+
+### `net-speed` was flaky before this slice
+
+The first suite run failed `net-speed` in the `full` upload step. The base `acos-netd` failed 4 of 6 runs and this branch failed 2 of 6 with the old fixture, so the cause is not S1. The fixture reused a pooled TCP connection that had run under the `edge` cap, so the second upload measured that connection's old state. `net-speed-probe` now opens a new connection for each transfer. The scenario then passed 8 of 8 runs and the final suite. Its bands and assertions did not change. The scenario needs `speed.cloudflare.com`.
+
+### Remaining limits
+
+- `excludePermissions`, `excludePackages`, the app-op part of the permission check, and the `requiredPermission` of `PendingIntent.send` are still not enforced.
+- `set_theme` still accepts any newer probe as its acknowledgement. This slice covers locale and density only.
+- When a config command times out, the host rolls back, but the guest can still apply the command later (N6).
+- No scenario covers S4, S5 or the S6 alarm and location times on real ART. Unit and wire tests cover them. The tree has no `broadcast-*` scenario and no `broadcast-policy-probe` fixture.
+- The config negative twin is named `negative/emu-config-stale-wrong`.
+
+### Release-note bullets for the lead
+
+Replace the matching text in `results/release/v0.10.0-NOTES.md`:
+
+- **Time (EMU-C):** replace "Secondary processes and mixed time/window commands return unsupported." with "RTC alarms and new location fix times follow the shifted clock. Only the primary Guest App Process is shifted; secondary processes keep the Host clock and zone. Mixed time/window commands return unsupported."
+- **Broadcasts (P1a, P1b):** add "Every framework `<protected-broadcast>` action is refused for a non-system sender. A `sendBroadcast` `receiverPermission` is enforced for manifest and dynamic receivers. Excluded permissions and packages, and the `PendingIntent.send` permission, are not enforced."
+- **Emulator controls (EMU-A, EMU-B, EMU-D):** add "`set_locale` and `set_density` succeed only on their own guest acknowledgement, else `GUEST_CONFIG_FAILED` with rollback. `clipboard_set` refuses `html` without `text`. Clearing delay under an active speed cap removes `netem`."

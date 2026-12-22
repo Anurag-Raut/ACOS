@@ -222,9 +222,14 @@ fn set_time_pending_commit_sets_offset_settings_and_broadcast() {
     assert_eq!(commands[0].control_line(), "TIME 3600000");
     assert!(commands[0].is_time());
 
+    let clock_offset = std::sync::Arc::clone(session.host().guest_clock_offset_ms());
+    let clock_offset = || clock_offset.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(clock_offset(), 0, "a pending control shifts nothing");
+
     let committed = session
         .control(MODULE_ID, COMMIT_TIME_OP, &Value::Null)
         .expect("commit time");
+    assert_eq!(clock_offset(), 3_600_000, "host services follow the guest");
     assert_eq!(
         committed,
         json!({
@@ -261,6 +266,11 @@ fn set_time_pending_commit_sets_offset_settings_and_broadcast() {
         .expect("commit timestamp");
     assert_eq!(committed["offset_ms"], offset);
     assert_eq!(committed["timezone"], Value::Null);
+    assert_eq!(clock_offset(), offset);
+
+    // The guest keeps its shifted clock across a detach, so the host does too.
+    session.detach_live(MODULE_ID).expect("detach");
+    assert_eq!(clock_offset(), offset);
 }
 
 #[test]

@@ -407,14 +407,14 @@
         .expect("applied sample");
         assert_eq!(
             applied.time_cmd,
-            Some(TimeCmdCounters {
+            Some(GuestCmdCounters {
                 done: 1,
                 failed: 0,
                 error: String::new(),
             })
         );
-        assert_eq!(time_ack(&applied, 1, 0), TimeAck::Applied);
-        assert_eq!(time_ack(&applied, 2, 0), TimeAck::Pending);
+        assert_eq!(cmd_ack(applied.time_cmd.as_ref(), 1, 0), CmdAck::Applied);
+        assert_eq!(cmd_ack(applied.time_cmd.as_ref(), 2, 0), CmdAck::Pending);
 
         let stale = drain(
             "ACOSPROBE {\"seq\":3,\"time_cmd\":{\"done\":2,\"failed\":1,\"error\":\"bad tz\"},\"tree\":{\"nodes\":[]}}\n",
@@ -422,17 +422,17 @@
         .latest
         .expect("failed sample");
         assert_eq!(
-            time_ack(&stale, 2, 0),
-            TimeAck::Failed("bad tz".to_string())
+            cmd_ack(stale.time_cmd.as_ref(), 2, 0),
+            CmdAck::Failed("bad tz".to_string())
         );
-        assert_eq!(time_ack(&stale, 2, 1), TimeAck::Applied);
-        assert_eq!(time_ack(&stale, 3, 1), TimeAck::Pending);
+        assert_eq!(cmd_ack(stale.time_cmd.as_ref(), 2, 1), CmdAck::Applied);
+        assert_eq!(cmd_ack(stale.time_cmd.as_ref(), 3, 1), CmdAck::Pending);
 
         let legacy = drain("ACOSPROBE {\"seq\":4,\"tree\":{\"nodes\":[]}}\n")
             .latest
             .expect("legacy sample");
         assert_eq!(legacy.time_cmd, None);
-        assert_eq!(time_ack(&legacy, 1, 0), TimeAck::Pending);
+        assert_eq!(cmd_ack(legacy.time_cmd.as_ref(), 1, 0), CmdAck::Pending);
 
         let malformed = drain(
             "ACOSPROBE {\"seq\":5,\"time_cmd\":{\"done\":1},\"tree\":{\"nodes\":[]}}\n",
@@ -440,6 +440,143 @@
         .latest
         .expect("malformed counters dropped");
         assert_eq!(malformed.time_cmd, None);
+    }
+
+    fn feed(state: &Arc<std::sync::Mutex<ProbeState>>, line: &str) {
+        drain_stdout_lines(
+            std::io::Cursor::new(line.as_bytes().to_vec()),
+            4096,
+            Arc::clone(state),
+            None,
+            0,
+        );
+    }
+
+    /// The S3 false `ok`: a probe an animation published after the command was
+    /// written is newer but carries no acknowledgement, so it must not complete
+    /// the command. Only the counter of that same command does.
+    #[test]
+    fn an_unrelated_newer_probe_does_not_ack_a_locale_or_density_command() {
+        let state = Arc::new(std::sync::Mutex::new(ProbeState::default()));
+        let mut sent = 0;
+        let mut wrote = Vec::new();
+        feed(&state, "ACOSPROBE {\"seq\":1,\"locale_cmd\":{\"done\":0,\"failed\":0,\"error\":\"\"},\"tree\":{\"nodes\":[]}}\n");
+        let mut polls = 0;
+        // Newer sample, no ack; density finished, locale did not.
+        let refused = send_config_command(
+            &mut wrote,
+            "LOCALE fr-FR",
+            &mut sent,
+            &state,
+            |sample| sample.locale_cmd.as_ref(),
+            || {
+                polls += 1;
+                if polls == 1 {
+                    feed(&state, "ACOSPROBE {\"seq\":2,\"locale_cmd\":{\"done\":0,\"failed\":0,\"error\":\"\"},\"density_cmd\":{\"done\":1,\"failed\":0,\"error\":\"\"},\"tree\":{\"nodes\":[]}}\n");
+                }
+                None
+            },
+            Duration::from_millis(60),
+        )
+        .expect_err("an unrelated probe is not an acknowledgement");
+        assert_eq!(refused.0, "NO_FRESH_TREE");
+        assert!(polls > 1, "the wait went on after the unrelated probe");
+        assert_eq!(wrote, b"LOCALE fr-FR\n");
+
+        // The first command fails late; the second one succeeds and is not
+        // charged with that failure.
+        let mut polls = 0;
+        let sample = send_config_command(
+            &mut wrote,
+            "LOCALE de-DE",
+            &mut sent,
+            &state,
+            |sample| sample.locale_cmd.as_ref(),
+            || {
+                polls += 1;
+                match polls {
+                    1 => feed(&state, "ACOSPROBE {\"seq\":3,\"locale_cmd\":{\"done\":1,\"failed\":1,\"error\":\"late\"},\"tree\":{\"nodes\":[]}}\n"),
+                    2 => feed(&state, "ACOSPROBE {\"seq\":4,\"locale_cmd\":{\"done\":2,\"failed\":1,\"error\":\"\"},\"tree\":{\"nodes\":[\"after\"]}}\n"),
+                    _ => {}
+                }
+                None
+            },
+            Duration::from_secs(5),
+        )
+        .expect("the second command is acknowledged");
+        assert_eq!(sample.tree["nodes"][0], "after");
+        assert_eq!(sent, 2);
+    }
+
+    /// A guest-side failure is reported at once (not after the frame wait) and
+    /// puts the previous locale and density back in the WMS.
+    #[test]
+    fn a_guest_config_failure_refuses_at_once_and_rolls_the_wms_back() {
+        let wms = std::sync::Mutex::new(acos_services::wms::WmsState::default());
+        wms.lock().unwrap().set_locale(Some("en-US".to_string()));
+        let (display, density) = {
+            let state = wms.lock().unwrap();
+            (state.wm.display, state.facts.density_dpi)
+        };
+        let state = Arc::new(std::sync::Mutex::new(ProbeState::default()));
+        feed(&state, "ACOSPROBE {\"seq\":1,\"locale_cmd\":{\"done\":1,\"failed\":1,\"error\":\"IllegalStateException: no ActivityThread\"},\"density_cmd\":{\"done\":1,\"failed\":1,\"error\":\"boom\"},\"tree\":{\"nodes\":[]}}\n");
+        let started = Instant::now();
+
+        let (code, error) = with_wms_rollback(
+            &wms,
+            |wms| {
+                let previous = wms.locale().map(str::to_string);
+                wms.set_locale(Some("fr-FR".to_string()));
+                previous
+            },
+            |wms, previous| wms.set_locale(previous),
+            || {
+                assert_eq!(wms.lock().unwrap().locale(), Some("fr-FR"));
+                send_config_command(
+                    &mut Vec::new(),
+                    "LOCALE fr-FR",
+                    &mut 0,
+                    &state,
+                    |sample| sample.locale_cmd.as_ref(),
+                    || None,
+                    Duration::from_secs(30),
+                )
+            },
+        )
+        .expect_err("the guest failed");
+        assert_eq!(code, "GUEST_CONFIG_FAILED");
+        assert!(error.contains("no ActivityThread"), "{error}");
+        assert_eq!(wms.lock().unwrap().locale(), Some("en-US"));
+
+        let (code, _) = with_wms_rollback(
+            &wms,
+            |wms| {
+                let previous = (wms.wm.display, wms.facts.density_dpi);
+                wms.set_density(density as u32 + 100);
+                previous
+            },
+            |wms, (display, density_dpi)| {
+                wms.wm.display = display;
+                wms.facts.density_dpi = density_dpi;
+            },
+            || {
+                assert_ne!(wms.lock().unwrap().facts.density_dpi, density);
+                send_config_command(
+                    &mut Vec::new(),
+                    "DENSITY 520",
+                    &mut 0,
+                    &state,
+                    |sample| sample.density_cmd.as_ref(),
+                    || None,
+                    Duration::from_secs(30),
+                )
+            },
+        )
+        .expect_err("the guest failed");
+        assert_eq!(code, "GUEST_CONFIG_FAILED");
+        assert_eq!(wms.lock().unwrap().wm.display, display);
+        assert_eq!(wms.lock().unwrap().facts.density_dpi, density);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     /// A guest probe throw must reach the host with its payload, never be
@@ -490,6 +627,8 @@
             animations_on: None,
             window_cmd: None,
             time_cmd: None,
+            locale_cmd: None,
+            density_cmd: None,
             rotation: None,
             rotation_cmd: None,
         }

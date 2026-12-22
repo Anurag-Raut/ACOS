@@ -1176,8 +1176,13 @@ impl Relay {
                 self.fabric_run(&plan::up_clear_rule(&net, pid))?;
             }
         }
-        let new_down_rules =
+        let mut new_down_rules =
             plan::down_shaping_rules(&net, down_kbps, delay_ms, jitter_ms, loss_pct);
+        let old_netem_child = old_down_kbps > 0 && (old_delay_ms > 0 || old_loss_pct > 0);
+        if old_netem_child && down_kbps > 0 && delay_ms == 0 && loss_pct == 0 {
+            // Before the root rule: that rule gives the emptied `tbf` its FIFO back.
+            new_down_rules.insert(0, plan::netem_child_clear_rule(&net));
+        }
         let down_result = if new_down_rules.is_empty() {
             if old_down_active {
                 self.fabric_run(&plan::netem_clear_rule(&net)).map(|_| ())

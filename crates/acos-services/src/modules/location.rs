@@ -131,7 +131,7 @@
 //!   `onLocationChanged` payload instead of a fired sender.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -662,6 +662,9 @@ pub struct LocationState {
     /// registered `ILocationListener`/one-shot callback, released when the
     /// registration goes away or the module detaches — `crate::refs`).
     pub refs: crate::refs::GuestRefs,
+    /// The guest's wall-clock offset (`ServiceHost::guest_clock_offset_ms`):
+    /// `Location.getTime()` must agree with the app's own clock.
+    pub clock_offset_ms: Arc<AtomicI64>,
 }
 
 impl std::fmt::Debug for LocationState {
@@ -711,6 +714,7 @@ impl LocationState {
             last_error: None,
             one_shot: Vec::new(),
             refs: crate::refs::GuestRefs::new(),
+            clock_offset_ms: Arc::default(),
         }
     }
 
@@ -2430,6 +2434,7 @@ impl ServiceObject for LocationService {
         let stamp = self.stamp.clone();
         {
             let mut state = self.lock();
+            let clock_offset_ms = state.clock_offset_ms.load(Ordering::Relaxed);
             loop {
                 let Some(track) = state.track.as_mut() else {
                     break;
@@ -2443,7 +2448,7 @@ impl ServiceObject for LocationService {
                     state.track = None;
                     break;
                 };
-                fix.time_ms = now_stamp().0;
+                fix.time_ms = now_stamp().0.saturating_add(clock_offset_ms);
                 let interval = track.interval;
                 let repeat = track.repeat;
                 let total = track.points.len();
@@ -2574,14 +2579,13 @@ fn optional_f64(args: &Value, key: &str) -> Result<Option<f64>> {
 fn apply_initial_fix(state: &mut LocationState, initial: &InitialFix) {
     match initial {
         InitialFix::Default => {
+            let clock_offset_ms = state.clock_offset_ms.load(Ordering::Relaxed);
             for name in PROVIDERS {
                 if let Some(provider) = state.providers.get_mut(name) {
-                    provider.last = Some(Fix::now(
-                        name,
-                        DEFAULT_LATITUDE,
-                        DEFAULT_LONGITUDE,
-                        DEFAULT_ACCURACY,
-                    ));
+                    let mut fix =
+                        Fix::now(name, DEFAULT_LATITUDE, DEFAULT_LONGITUDE, DEFAULT_ACCURACY);
+                    fix.time_ms = fix.time_ms.saturating_add(clock_offset_ms);
+                    provider.last = Some(fix);
                 }
             }
         }
@@ -2601,17 +2605,17 @@ fn apply_initial_fix(state: &mut LocationState, initial: &InitialFix) {
     }
 }
 
-fn initial_fix_from_config(config: &ModuleConfig) -> Result<InitialFix> {
+fn initial_fix_from_config(config: &ModuleConfig, clock_offset_ms: i64) -> Result<InitialFix> {
     match config.get("initial") {
         None => Ok(InitialFix::Default),
         Some(Value::Null) => Ok(InitialFix::None),
         Some(Value::String(text)) if text == "none" => Ok(InitialFix::None),
-        Some(initial) => Ok(InitialFix::Custom(fix_from_json(initial, "gps")?)),
+        Some(initial) => Ok(InitialFix::Custom(fix_from_json(initial, "gps", clock_offset_ms)?)),
     }
 }
 
-/// Build a [`Fix`] from a control payload.
-fn fix_from_json(args: &Value, default_provider: &str) -> Result<Fix> {
+/// Build a [`Fix`] from a control payload, stamped with the guest's wall clock.
+fn fix_from_json(args: &Value, default_provider: &str, clock_offset_ms: i64) -> Result<Fix> {
     let latitude = require_f64(args, "lat")?;
     let longitude = require_f64(args, "lng")?;
     if !(-90.0..=90.0).contains(&latitude) {
@@ -2653,7 +2657,7 @@ fn fix_from_json(args: &Value, default_provider: &str) -> Result<Fix> {
         altitude: optional_f64(args, "altitude")?,
         speed: optional_f32(args, "speed")?,
         bearing: optional_f32(args, "bearing")?,
-        time_ms,
+        time_ms: time_ms.saturating_add(clock_offset_ms),
         elapsed_realtime_ns,
         mock: args.get("mock").and_then(Value::as_bool).unwrap_or(false),
     })
@@ -2781,6 +2785,7 @@ impl Module for LocationModule {
         };
         let mut state = LocationState::enabled(location_enabled, permission);
         state.profile = Some(profile);
+        state.clock_offset_ms = Arc::clone(host.guest_clock_offset_ms());
         let enabled_providers = config.string_array("providers");
         if !enabled_providers.is_empty() {
             for name in &enabled_providers {
@@ -2809,7 +2814,10 @@ impl Module for LocationModule {
         if let Some(geocoder) = config.get("geocoder") {
             state.geocoder = Some(geocoder_from_json(geocoder)?);
         }
-        let initial_fix = initial_fix_from_config(config)?;
+        let initial_fix = initial_fix_from_config(
+            config,
+            state.clock_offset_ms.load(Ordering::Relaxed),
+        )?;
         apply_initial_fix(&mut state, &initial_fix);
         // The attached state replaces the module's own, so a second attach
         // always starts from the config (never from a stale session).
@@ -2884,9 +2892,10 @@ impl Module for LocationModule {
                 detail: format!("module is off, so {op:?} was not applied"),
             });
         }
+        let clock_offset_ms = self.lock().clock_offset_ms.load(Ordering::Relaxed);
         match op {
             "set_location" => {
-                let fix = fix_from_json(args, "gps")?;
+                let fix = fix_from_json(args, "gps", clock_offset_ms)?;
                 let stored = {
                     let mut state = self.lock();
                     if !state.providers.contains_key(fix.provider.as_str()) {
@@ -2945,7 +2954,7 @@ impl Module for LocationModule {
                 }
                 let mut fixes = Vec::new();
                 for point in points {
-                    fixes.push(fix_from_json(point, default_provider)?);
+                    fixes.push(fix_from_json(point, default_provider, clock_offset_ms)?);
                 }
                 let label = args
                     .get("label")

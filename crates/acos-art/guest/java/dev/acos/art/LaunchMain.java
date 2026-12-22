@@ -1221,6 +1221,43 @@ public final class LaunchMain {
         }
     }
 
+    /** Finished/failed counters for one kind of live configuration command. */
+    static final class ConfigCmd {
+        long done;
+        long failed;
+        String error = "";
+
+        /**
+         * Count one finished LOCALE or DENSITY command (`error` null on success),
+         * print its `<name>-done`/`<name>-failed` mark and wake the probe, whose
+         * next sample carries the counters to the host as the acknowledgement.
+         */
+        void finish(String name, String detail, String failure) {
+            synchronized (this) {
+                done++;
+                if (failure != null) failed++;
+                error = failure == null ? "" : failure;
+            }
+            System.out.println("ACOSLAUNCH MARK " + name + (failure == null ? "-done " : "-failed ")
+                    + detail + (failure == null ? "" : " " + failure));
+            System.out.flush();
+            sDirtyAtMs = 0;
+            sTreeDirty.set(true);
+            synchronized (sProbeWake) {
+                sProbeRequested = true;
+                sProbeWake.notifyAll();
+            }
+        }
+
+        synchronized String json() {
+            return "{\"done\":" + done + ",\"failed\":" + failed
+                    + ",\"error\":\"" + jesc(error) + "\"}";
+        }
+    }
+
+    static final ConfigCmd sLocaleCmd = new ConfigCmd();
+    static final ConfigCmd sDensityCmd = new ConfigCmd();
+
     static void timeCmdFinished(boolean failed, String error) {
         if (failed) {
             sTimeCmdError = error == null ? "" : error;
@@ -2891,7 +2928,7 @@ public final class LaunchMain {
                 + " relaunch=" + relaunch + " via=" + rung
                 + " handled=0x" + Integer.toHexString(handled)
                 + " activity=" + (activity == null ? "<none>" : activity.getClass().getName()));
-        System.out.flush();
+        sLocaleCmd.finish("locale", "locale=" + locale, null);
     }
 
     static void finishDensity(int dpi, boolean relaunch, String rung, int handled) {
@@ -2900,14 +2937,13 @@ public final class LaunchMain {
                 + " relaunch=" + relaunch + " via=" + rung
                 + " handled=0x" + Integer.toHexString(handled)
                 + " activity=" + (activity == null ? "<none>" : activity.getClass().getName()));
-        System.out.flush();
+        sDensityCmd.finish("density", "density_dpi=" + dpi, null);
     }
 
     static void applyLocale(String want) {
         final String tag = want == null ? "" : want.trim();
         if (tag.isEmpty()) {
-            System.out.println("ACOSLAUNCH MARK locale-bad-arg locale=");
-            System.out.flush();
+            sLocaleCmd.finish("locale", "locale=", "LOCALE needs a language tag");
             return;
         }
         final String previous = sLocale;
@@ -2951,9 +2987,8 @@ public final class LaunchMain {
             });
         } catch (Throwable t) {
             sLocale = previous;
-            System.out.println("ACOSLAUNCH MARK locale-failed locale=" + tag + " " + unwrap(t));
             t.printStackTrace(System.out);
-            System.out.flush();
+            sLocaleCmd.finish("locale", "locale=" + tag, String.valueOf(unwrap(t)));
         }
     }
 
@@ -3004,10 +3039,22 @@ public final class LaunchMain {
         }
     }
 
+    /** Set the process default density and the display info the framework reads. */
+    static void applyDisplayDensity(Object thread, int dpi) throws Throwable {
+        DENSITY_DPI = dpi;
+        try {
+            Object cc = get(thread, "mConfigurationController");
+            if (cc == null) throw new IllegalStateException("no mConfigurationController");
+            invokeHidden(cc, "updateDefaultDensity", new Class<?>[]{int.class}, dpi);
+        } catch (Throwable t) {
+            setDefaultDensityFallback(dpi);
+        }
+        refreshDisplayInfoForDensity();
+    }
+
     static void applyDensity(int dpi) {
         if (dpi < 72 || dpi > 1000) {
-            System.out.println("ACOSLAUNCH MARK density-bad-arg density_dpi=" + dpi);
-            System.out.flush();
+            sDensityCmd.finish("density", "density_dpi=" + dpi, "DENSITY needs 72..=1000 dpi");
             return;
         }
         final int previous = DENSITY_DPI;
@@ -3025,15 +3072,7 @@ public final class LaunchMain {
                 });
                 return;
             }
-            DENSITY_DPI = dpi;
-            try {
-                Object cc = get(thread, "mConfigurationController");
-                if (cc == null) throw new IllegalStateException("no mConfigurationController");
-                invokeHidden(cc, "updateDefaultDensity", new Class<?>[]{int.class}, dpi);
-            } catch (Throwable t) {
-                setDefaultDensityFallback(dpi);
-            }
-            refreshDisplayInfoForDensity();
+            applyDisplayDensity(thread, dpi);
             int wDp = dp(PANEL_W);
             int hDp = dp(PANEL_H);
             int smallest = Math.min(wDp, hDp);
@@ -3072,11 +3111,15 @@ public final class LaunchMain {
                 }
             });
         } catch (Throwable t) {
-            DENSITY_DPI = previous;
-            System.out.println("ACOSLAUNCH MARK density-failed density_dpi=" + dpi + " "
-                    + unwrap(t));
             t.printStackTrace(System.out);
-            System.out.flush();
+            // The host rolls its display back; the guest must report the same one.
+            try {
+                if (DENSITY_DPI != previous) applyDisplayDensity(sThread, previous);
+            } catch (Throwable restore) {
+                System.out.println("ACOSLAUNCH MARK density-restore-failed " + unwrap(restore));
+            }
+            DENSITY_DPI = previous;
+            sDensityCmd.finish("density", "density_dpi=" + dpi, String.valueOf(unwrap(t)));
         }
     }
 
@@ -4241,8 +4284,8 @@ public final class LaunchMain {
                             try {
                                 dpi = Integer.parseInt(raw);
                             } catch (Throwable bad) {
-                                System.out.println("ACOSLAUNCH MARK density-bad-arg line=" + word);
-                                System.out.flush();
+                                sDensityCmd.finish("density", "line=" + word,
+                                        "DENSITY needs an integer dpi");
                                 continue;
                             }
                             main.post(new Runnable() {
@@ -4746,6 +4789,8 @@ public final class LaunchMain {
         final long rotationCmdFailed = sRotationCmdFailed.get();
         final String rotationCmdError = sRotationCmdError;
         final int rotationAtSample = sRotation;
+        final String localeCmd = sLocaleCmd.json();
+        final String densityCmd = sDensityCmd.json();
         Object window = activity.getClass().getMethod("getWindow").invoke(activity);
         Object decor = window.getClass().getMethod("getDecorView").invoke(window);
         if (!(decor instanceof View)) return;
@@ -4877,6 +4922,8 @@ public final class LaunchMain {
                 .append(",\"time_cmd\":{\"done\":").append(timeCmdDone)
                 .append(",\"failed\":").append(timeCmdFailed)
                 .append(",\"error\":\"").append(jesc(timeCmdError)).append("\"}")
+                .append(",\"locale_cmd\":").append(localeCmd)
+                .append(",\"density_cmd\":").append(densityCmd)
                 .append(",\"rotation\":").append(rotationAtSample)
                 .append(",\"rotation_cmd\":{\"done\":").append(rotationCmdDone)
                 .append(",\"failed\":").append(rotationCmdFailed)

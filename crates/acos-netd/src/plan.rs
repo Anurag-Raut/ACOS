@@ -375,6 +375,16 @@ pub fn down_shaping_rules(
     rules
 }
 
+/// Remove only the `netem` child, keeping the root `tbf` cap. Replacing the
+/// root `tbf` in place does not: the kernel keeps its existing child qdisc.
+///
+/// Run it **before** the root rule. A `tbf` whose child was deleted drops every
+/// packet (`noop_qdisc`) until the next root change gives it a default FIFO.
+#[must_use]
+pub fn netem_child_clear_rule(net: &SessionNet) -> String {
+    format!("tc qdisc del dev {} parent 1:1 handle 10:", net.veth)
+}
+
 /// Remove the shaping qdisc, restoring the session to the unshaped relay.
 #[must_use]
 pub fn netem_clear_rule(net: &SessionNet) -> String {

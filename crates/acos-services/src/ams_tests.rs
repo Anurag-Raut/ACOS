@@ -2077,6 +2077,180 @@
         state
     }
 
+    /// `sendBroadcast(intent, receiverPermission)`: only a receiver whose app
+    /// holds the permission gets it (`BroadcastSkipPolicy`), for manifest and
+    /// dynamic receivers and both `broadcastIntent` argument layouts.
+    #[test]
+    fn required_receiver_permissions_skip_an_app_without_the_grant() {
+        const PERMISSION: &str = "android.permission.INTERNET";
+        let mut state = AmsState::new();
+        let mut store = crate::permissions::PermissionStore::default();
+        store.set_uid_grants(vec![
+            (10_300, "app.sender".into(), vec![]),
+            (10_301, "app.granted".into(), vec![PERMISSION.into()]),
+            (10_302, "app.denied".into(), vec![]),
+        ]);
+        state.runtime_permissions = Some(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        for (package, uid, receiver) in [("app.granted", 10_301, 0x91), ("app.denied", 10_302, 0x92)]
+        {
+            let mut packages = manifest_receiver_state(package, uid, "perm.ACTION")
+                .manifests
+                .packages;
+            packages[0].receivers[0].exported = true;
+            state.manifests.packages.append(&mut packages);
+            state.install_accepted_receiver(
+                receiver,
+                package,
+                uid as u32,
+                None,
+                ReceiverFilter {
+                    actions: vec!["perm.ACTION".into()],
+                    ..ReceiverFilter::default()
+                },
+                RECEIVER_EXPORTED,
+            );
+        }
+        let intent = IntentFacts::action("perm.ACTION");
+        let mut send = |method: &str, required: Option<Vec<&str>>, sticky: bool| {
+            let mut args = if method == "broadcastIntent" {
+                broadcast_args(&intent, None, sticky)
+            } else {
+                broadcast_feature_args(&intent, None, sticky)
+            };
+            let slot = if method == "broadcastIntent" { 7 } else { 8 };
+            args[slot] = Value::StringArray(
+                required.map(|names| names.iter().map(|n| Some((*n).to_string())).collect()),
+            );
+            acos_parcel::registry::push_calling_identity(10_300, 80);
+            let reply = dispatch_ok(&mut state, method, &args);
+            acos_parcel::registry::pop_calling_identity();
+            let manifest: Vec<String> = state
+                .take_pending_manifest_receivers()
+                .into_iter()
+                .map(|r| r.package)
+                .collect();
+            let dynamic: Vec<u64> = state
+                .take_pending_receivers()
+                .into_iter()
+                .map(|r| r.receiver)
+                .collect();
+            let missing: Vec<_> = std::mem::take(&mut state.broadcast_skips)
+                .into_iter()
+                .map(|skip| (skip.receiver_package, skip.permission))
+                .collect();
+            (reply, manifest, dynamic, missing)
+        };
+        for method in ["broadcastIntent", "broadcastIntentWithFeature"] {
+            for unrestricted in [None, Some(vec![])] {
+                let (reply, manifest, dynamic, _) = send(method, unrestricted, false);
+                assert_eq!(reply, vec![Value::Int(4)], "{method}");
+                assert_eq!(manifest.len() + dynamic.len(), 4, "{method}");
+            }
+            let (reply, manifest, dynamic, missing) =
+                send(method, Some(vec![PERMISSION]), false);
+            assert_eq!(reply, vec![Value::Int(2)], "{method}");
+            assert_eq!(manifest, ["app.granted"], "{method}");
+            assert_eq!(dynamic, [0x91], "{method}");
+            let denied = ("app.denied".to_string(), Some(PERMISSION.to_string()));
+            assert_eq!(missing, vec![denied.clone(), denied], "{method}");
+            // Every permission is required, not any one of them.
+            for all in [vec![PERMISSION, "perm.NOBODY_HOLDS"], vec![""]] {
+                let (reply, manifest, dynamic, _) = send(method, Some(all), false);
+                assert_eq!(reply, vec![Value::Int(0)], "{method}");
+                assert!(manifest.is_empty() && dynamic.is_empty(), "{method}");
+            }
+            // BROADCAST_STICKY_CANT_HAVE_PERMISSION: not stored, not delivered.
+            let (reply, manifest, dynamic, _) = send(method, Some(vec![PERMISSION]), true);
+            assert_eq!(reply, vec![Value::Int(-1)], "{method}");
+            assert!(manifest.is_empty() && dynamic.is_empty(), "{method}");
+        }
+        assert!(state.sticky_broadcasts.is_empty());
+    }
+
+    /// The generated AIDL table puts `requiredPermissions` where the dispatcher
+    /// reads it, through the real request encoder and decoder.
+    #[test]
+    fn required_permissions_argument_slots_match_the_aidl_table() {
+        for (method, slot) in [("broadcastIntent", 7), ("broadcastIntentWithFeature", 8)] {
+            let info = acos_aidl::lookup_by_name("android.app.IActivityManager", method)
+                .expect("table entry");
+            assert!(
+                matches!(info.args[slot], acos_aidl::ir::WireOp::StringArray),
+                "{method}: {:?}",
+                info.args[slot]
+            );
+            assert!(
+                !matches!(info.args[slot - 1], acos_aidl::ir::WireOp::StringArray),
+                "{method}: requiredPermissions is the first String[]"
+            );
+        }
+    }
+
+    /// Every framework `<protected-broadcast>` is refused for an app sender, for
+    /// send, sticky send and sticky removal; the system sender stays allowed.
+    #[test]
+    fn an_app_cannot_send_framework_protected_broadcasts() {
+        let mut actions = vec![
+            "android.intent.action.TIMEZONE_CHANGED",
+            "android.intent.action.TIME_SET",
+            "android.intent.action.LOCALE_CHANGED",
+            "android.intent.action.BOOT_COMPLETED",
+        ];
+        // Only in the image's own list, not in the built-in one.
+        if framework_protected_broadcasts().is_some() {
+            actions.extend([
+                "android.intent.action.SCREEN_OFF",
+                "android.intent.action.PACKAGE_REPLACED",
+            ]);
+        }
+        let mut state = state_with_uid_grants(&[(10_310, "app.sender")]);
+        for action in actions {
+            let intent = IntentFacts::action(action);
+            for (uid, allowed) in [(10_310, false), (crate::permissions::SYSTEM_UID, true)] {
+                let calls = [
+                    ("broadcastIntent", broadcast_args(&intent, None, false)),
+                    ("broadcastIntent", broadcast_args(&intent, None, true)),
+                    (
+                        "unbroadcastIntent",
+                        vec![
+                            Value::Int(0),
+                            Value::Parcelable(intent.to_parcelable()),
+                            Value::Int(0),
+                        ],
+                    ),
+                ];
+                for (method, args) in calls {
+                    acos_parcel::registry::push_calling_identity(uid, 81);
+                    let result = dispatch(
+                        &mut state,
+                        "android.app.IActivityManager",
+                        &ams_method(method),
+                        &args,
+                    );
+                    acos_parcel::registry::pop_calling_identity();
+                    match result {
+                        Ok(_) => assert!(allowed, "{method} {action} from {uid}"),
+                        Err(error) => {
+                            assert!(!allowed, "{method} {action} from {uid}: {error}");
+                            assert_eq!(error.exception_code(), crate::exception::EX_SECURITY);
+                        }
+                    }
+                    if !allowed {
+                        assert!(state.sticky_broadcasts.is_empty(), "{method} {action}");
+                    }
+                }
+            }
+        }
+        // An app's own action is not affected.
+        acos_parcel::registry::push_calling_identity(10_310, 82);
+        dispatch_ok(
+            &mut state,
+            "broadcastIntent",
+            &broadcast_args(&IntentFacts::action("app.OWN"), None, false),
+        );
+        acos_parcel::registry::pop_calling_identity();
+    }
+
     #[test]
     fn broadcast_sender_resolves_from_uid_not_destination_or_ambiguous_package() {
         let mut state = state_with_uid_grants(&[

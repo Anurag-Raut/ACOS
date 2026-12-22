@@ -208,6 +208,8 @@ fn identity_sample(seq: u64, session: &str, tag: u32, generation: u64) -> ProbeS
         animations_on: None,
         window_cmd: None,
         time_cmd: None,
+        locale_cmd: None,
+        density_cmd: None,
         rotation: Some(0),
         rotation_cmd: Some(RotationCmdCounters {
             done: 1,

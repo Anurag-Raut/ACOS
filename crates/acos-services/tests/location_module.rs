@@ -1003,3 +1003,61 @@ fn reset_restores_the_attach_time_fix_and_clears_delivered_fixes() {
     assert_eq!(reply.read_int32().expect("header"), 0);
     assert_eq!(reply.read_int32().expect("present"), 0);
 }
+
+/// `system.time` shifts the app's wall clock, so a new fix must carry the
+/// shifted time: with the Host's, an app sees a fresh fix as stale.
+#[test]
+fn fix_times_follow_the_guest_clock_offset() {
+    let last_time = |host: &mut ServiceHost, binder| {
+        let mut reply = transact(host, binder, 1, write_last_location_request).expect("reply");
+        assert_eq!(reply.read_int32().expect("header"), 0);
+        assert_eq!(reply.read_int32().expect("present"), 1);
+        assert_eq!(reply.read_string8().expect("p").as_deref(), Some("gps"));
+        let _mask = reply.read_int32().expect("mask");
+        reply.read_int64().expect("time")
+    };
+    let host_now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    let close = |time: i64, expected: i64| (time - expected).abs() < 60_000;
+    const OFFSET: i64 = 10 * 365 * 86_400_000;
+
+    let ((mut host, binder), mut registry) = host_with_fire(json!({}), None);
+    assert!(close(last_time(&mut host, binder), host_now()), "no offset");
+    host.guest_clock_offset_ms()
+        .store(OFFSET, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        close(last_time(&mut host, binder), host_now()),
+        "a fix taken before the change keeps its own time, as on a device"
+    );
+    registry
+        .control(
+            &mut host,
+            "location",
+            "set_location",
+            &json!({"lat": 1.0, "lng": 2.0}),
+        )
+        .expect("set_location");
+    assert!(close(last_time(&mut host, binder), host_now() + OFFSET));
+    registry
+        .control(&mut host, "location", "reset", &json!(null))
+        .expect("reset");
+    assert!(
+        close(last_time(&mut host, binder), host_now() + OFFSET),
+        "the default fix is stamped again on reset"
+    );
+    registry
+        .control(
+            &mut host,
+            "location",
+            "play_track",
+            &json!({"points": [{"lat": 3.0, "lng": 4.0}], "interval_ms": 1}),
+        )
+        .expect("play_track");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let _ = host.take_timed_deliveries();
+    assert!(close(last_time(&mut host, binder), host_now() + OFFSET));
+}

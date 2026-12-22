@@ -109,6 +109,22 @@ fn parse_curl(text: &str) -> Result<(String, u64, f64), String> {
     Ok((code, size, time))
 }
 
+/// The qdiscs the kernel really has on the session's relay veth (including the
+/// default FIFO children `tc` hides).
+fn relay_qdiscs(client: &mut Client, veth: &str) -> Result<String, String> {
+    let status = client.status().map_err(|e| format!("status: {e:?}"))?;
+    let pid = status.fabric_pid.ok_or("status has no fabric pid")?;
+    let output = std::process::Command::new("nsenter")
+        .args(["-t", &pid.to_string(), "-U", "-n", "--preserve-credentials", "--"])
+        .args(["tc", "qdisc", "show", "invisible", "dev", veth])
+        .output()
+        .map_err(|e| format!("nsenter tc: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("tc qdisc show {veth}: {output:?}"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 fn kbps(size: u64, seconds: f64) -> f64 {
     if seconds <= 0.0 {
         return f64::INFINITY;
@@ -161,13 +177,15 @@ fn run() -> Result<(), String> {
     let trigger2 = state.join("trigger2");
     let done1 = state.join("done1");
     let done2 = state.join("done2");
+    let trigger3 = state.join("trigger3");
+    let done3 = state.join("done3");
     let results = state.join("results");
     let trace = state.join("trace.log");
     std::fs::create_dir_all(&results).map_err(|e| e.to_string())?;
     let script = format!(
         "trigger={trigger}; done={done}; out={results}; port={port}; upload={upload}; \
          exec > {trace} 2>&1; set -x; \
-         i=1; while [ \"$i\" -le 2 ]; do \
+         i=1; while [ \"$i\" -le 3 ]; do \
            while [ ! -f \"$trigger$i\" ]; do sleep 0.02; done; \
            curl -sS -o /dev/null -w '%{{http_code}} %{{size_download}} %{{time_total}}\\n' \
              \"http://127.0.0.1:$port/blob\" > \"$out/down$i.txt\"; \
@@ -272,19 +290,50 @@ fn run() -> Result<(), String> {
             ));
         }
         let _ = client
-            .speed("speed", 400, 0)
+            .speed("speed", CAP_KBPS, 0)
             .map_err(|e| format!("speed down only: {e:?}"))?;
         let both = client
-            .delay("speed", 1, 0, 0)
+            .delay("speed", 300, 0, 5)
             .map_err(|e| format!("delay with speed: {e:?}"))?;
-        if both.delay_ms != 1 || both.down_kbps != 400 {
+        if both.delay_ms != 300 || both.down_kbps != CAP_KBPS {
             return Err(format!("delay and speed did not compose: {both:?}"));
+        }
+        let veth = both.veth.clone();
+        let qdiscs = relay_qdiscs(&mut client, &veth)?;
+        if !(qdiscs.contains("qdisc tbf 1: root") && qdiscs.contains("qdisc netem 10: parent 1:1")) {
+            return Err(format!("cap and delay are not both installed: {qdiscs}"));
         }
         let delay_cleared = client
             .delay("speed", 0, 0, 0)
             .map_err(|e| format!("delay clear with speed: {e:?}"))?;
-        if delay_cleared.delay_ms != 0 || delay_cleared.down_kbps != 400 {
+        if delay_cleared.delay_ms != 0 || delay_cleared.down_kbps != CAP_KBPS {
             return Err(format!("clearing delay lost the speed cap: {delay_cleared:?}"));
+        }
+        // `delay_ms: 0` must be true in the kernel, not only in the status row,
+        // and the remaining cap must still pass traffic (a `tbf` that only lost
+        // its child drops everything).
+        let qdiscs = relay_qdiscs(&mut client, &veth)?;
+        if qdiscs.contains("netem") || !qdiscs.contains("qdisc tbf 1: root") {
+            return Err(format!("clearing delay left the wrong qdiscs: {qdiscs}"));
+        }
+        std::fs::write(&trigger3, b"3").map_err(|e| e.to_string())?;
+        wait_file(&done3, Duration::from_secs(20)).map_err(|e| {
+            format!(
+                "{e}; qdiscs={qdiscs}; trace={}",
+                std::fs::read_to_string(&trace).unwrap_or_default()
+            )
+        })?;
+        let (down_code, down_size, down_time) = parse_curl(
+            &std::fs::read_to_string(results.join("down3.txt")).map_err(|e| e.to_string())?,
+        )?;
+        let kept_down_kbps = kbps(down_size, down_time);
+        if down_code != "200"
+            || down_size != DOWN_BYTES as u64
+            || !(cap * 0.35..=cap * 1.15).contains(&kept_down_kbps)
+        {
+            return Err(format!(
+                "cap after the delay was cleared: code={down_code} size={down_size} measured {kept_down_kbps:.1} kbps"
+            ));
         }
         let final_row = client
             .speed("speed", 0, 0)

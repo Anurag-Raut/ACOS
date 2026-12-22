@@ -111,16 +111,6 @@ fn clipboard_controls_set_encodes_text_html_and_uri() {
             false,
         ),
         (
-            json!({"html": "<i>only</i>"}),
-            "",
-            "text/html",
-            Value::Null,
-            json!("<i>only</i>"),
-            Value::Null,
-            false,
-            false,
-        ),
-        (
             json!({"uri": "https://example.test/a"}),
             "",
             "text/uri-list",
@@ -169,6 +159,9 @@ fn clipboard_controls_reject_invalid_arguments() {
         json!({"label": "only-label"}),
         json!({"text": ""}),
         json!({"html": ""}),
+        // AOSP ClipData.Item refuses HTML without plain text.
+        json!({"html": "<i>only</i>"}),
+        json!({"html": "<i>only</i>", "label": "site"}),
         json!({"uri": ""}),
         json!({"text": 5}),
         json!({"text": "ok", "extra": "no"}),

@@ -4722,7 +4722,10 @@ struct ProbeSample {
     /// sample's tree walk: host WINDOW commands it has finished processing, and
     /// how many of those failed. `None` when the guest did not report.
     window_cmd: Option<WindowCmdCounters>,
-    time_cmd: Option<TimeCmdCounters>,
+    time_cmd: Option<GuestCmdCounters>,
+    /// The guest's finished/failed LOCALE and DENSITY command counters.
+    locale_cmd: Option<GuestCmdCounters>,
+    density_cmd: Option<GuestCmdCounters>,
     /// U3: the rotation the guest had applied when it walked this sample.
     rotation: Option<u8>,
     /// U3: the guest's finished/failed ROTATE command counters at the start of
@@ -4773,31 +4776,118 @@ fn window_ack(sample: &ProbeSample, sent: u64, failed_seen: u64) -> WindowAck {
     }
 }
 
+/// The guest's count of finished (and failed) TIME, LOCALE or DENSITY commands.
+/// `error` describes the newest finished command and is empty on success.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct TimeCmdCounters {
+struct GuestCmdCounters {
     done: u64,
     failed: u64,
     error: String,
 }
 
+impl GuestCmdCounters {
+    fn parse(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            done: value.get("done")?.as_u64()?,
+            failed: value.get("failed")?.as_u64()?,
+            error: value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
-enum TimeAck {
+enum CmdAck {
     Pending,
     Applied,
     Failed(String),
 }
 
-fn time_ack(sample: &ProbeSample, sent: u64, failed_seen: u64) -> TimeAck {
-    match &sample.time_cmd {
+fn cmd_ack(counters: Option<&GuestCmdCounters>, sent: u64, failed_seen: u64) -> CmdAck {
+    match counters {
         Some(c) if c.done >= sent => {
             if c.failed > failed_seen {
-                TimeAck::Failed(c.error.clone())
+                CmdAck::Failed(c.error.clone())
             } else {
-                TimeAck::Applied
+                CmdAck::Applied
             }
         }
-        _ => TimeAck::Pending,
+        _ => CmdAck::Pending,
     }
+}
+
+/// The guest's post-apply sample, or why a live LOCALE/DENSITY change was
+/// refused: a session error code and its text.
+type ConfigAck = std::result::Result<ProbeSample, (&'static str, String)>;
+
+/// Send one LOCALE or DENSITY line to the guest and wait for *its own*
+/// acknowledgement. Only the command's done/failed counter (`counters`) proves
+/// the guest processed it: a newer probe from an animation or a wake does not.
+/// Returns the post-apply sample, or the refusal the caller must roll back on.
+fn send_config_command(
+    writer: &mut dyn std::io::Write,
+    line: &str,
+    sent: &mut u64,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    counters: fn(&ProbeSample) -> Option<&GuestCmdCounters>,
+    mut exited: impl FnMut() -> Option<std::process::ExitStatus>,
+    wait: Duration,
+) -> ConfigAck {
+    writeln!(writer, "{line}")
+        .and_then(|()| writer.flush())
+        .map_err(|err| {
+            (
+                "NO_GUEST_CONTROL",
+                format!("writing `{line}` to the guest failed: {err}"),
+            )
+        })?;
+    *sent += 1;
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
+        if let Some(sample) = command_ack_probe(probe_state, 0) {
+            // A failure of an earlier, timed-out command must not be charged to
+            // this one, so the newest command's own `error` decides.
+            if let Some(c) = counters(&sample).filter(|c| c.done >= *sent) {
+                if c.error.is_empty() {
+                    return Ok(sample);
+                }
+                return Err((
+                    "GUEST_CONFIG_FAILED",
+                    format!("the guest failed to apply `{line}`: {}", c.error),
+                ));
+            }
+        }
+        if let Some(status) = exited() {
+            return Err((
+                "GUEST_EXITED",
+                format!("the guest exited before it acknowledged `{line}`: {status}"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err((
+        "NO_FRESH_TREE",
+        format!("the guest published no probe sample acknowledging `{line}`"),
+    ))
+}
+
+/// Apply a live display change to the WMS, run `send`, and restore the previous
+/// WMS state when the guest did not acknowledge the change.
+fn with_wms_rollback<S>(
+    wms: &std::sync::Mutex<acos_services::wms::WmsState>,
+    apply: impl FnOnce(&mut acos_services::wms::WmsState) -> S,
+    restore: impl FnOnce(&mut acos_services::wms::WmsState, S),
+    send: impl FnOnce() -> ConfigAck,
+) -> ConfigAck {
+    let previous = apply(&mut wms.lock().unwrap_or_else(|e| e.into_inner()));
+    let result = send();
+    if result.is_err() {
+        restore(&mut wms.lock().unwrap_or_else(|e| e.into_inner()), previous);
+    }
+    result
 }
 
 /// P9: the launcher's event-driven wake channel for the startup loop.
@@ -6425,17 +6515,9 @@ fn drain_tee_lines<R: std::io::Read>(
                             failed: c.get("failed")?.as_u64()?,
                         })
                     });
-                    let time_cmd = value.get("time_cmd").and_then(|c| {
-                        Some(TimeCmdCounters {
-                            done: c.get("done")?.as_u64()?,
-                            failed: c.get("failed")?.as_u64()?,
-                            error: c
-                                .get("error")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                        })
-                    });
+                    let time_cmd = value.get("time_cmd").and_then(GuestCmdCounters::parse);
+                    let locale_cmd = value.get("locale_cmd").and_then(GuestCmdCounters::parse);
+                    let density_cmd = value.get("density_cmd").and_then(GuestCmdCounters::parse);
                     let rotation = value
                         .get("rotation")
                         .and_then(|v| v.as_u64())
@@ -6529,6 +6611,8 @@ fn drain_tee_lines<R: std::io::Read>(
                             animations_on,
                             window_cmd,
                             time_cmd,
+                            locale_cmd,
+                            density_cmd,
                             rotation,
                             rotation_cmd,
                         };
@@ -11896,13 +11980,13 @@ fn handle_time_guest_commands(
     let mut failed: Option<String> = None;
     while Instant::now() < deadline {
         if let Some(sample) = command_ack_probe(probe_state, 0) {
-            match time_ack(&sample, *time_cmds_sent, *time_failed_seen) {
-                TimeAck::Pending => {}
-                TimeAck::Applied => {
+            match cmd_ack(sample.time_cmd.as_ref(), *time_cmds_sent, *time_failed_seen) {
+                CmdAck::Pending => {}
+                CmdAck::Applied => {
                     applied = true;
                     break;
                 }
-                TimeAck::Failed(error) => {
+                CmdAck::Failed(error) => {
                     *time_failed_seen = sample
                         .time_cmd
                         .map(|c| c.failed)
@@ -12043,6 +12127,8 @@ fn interactive_serve(
     let mut window_failed_seen: u64 = 0;
     let mut time_cmds_sent: u64 = 0;
     let mut time_failed_seen: u64 = 0;
+    let mut locale_cmds_sent: u64 = 0;
+    let mut density_cmds_sent: u64 = 0;
     let mut pending_split_focus: Option<(String, String)> = None;
     let startup_deadline = started + startup_budget;
     // P9: the drain thread signals this on every parsed probe sample, so the
@@ -13570,68 +13656,28 @@ fn interactive_serve(
                     continue;
                 };
                 let rtl = acos_wm::wms::locale_is_rtl(&tag);
-                let previous_locale = {
-                    let mut wms = live
-                        .wms
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let previous = wms.locale().map(str::to_string);
-                    wms.set_locale(Some(tag.clone()));
-                    previous
-                };
-                let before = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
-                let write_result = {
-                    use std::io::Write;
-                    writeln!(writer, "LOCALE {tag}").and_then(|()| writer.flush())
-                };
-                if let Err(error) = write_result {
-                    live.wms
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .set_locale(previous_locale);
-                    let reply = serde_json::json!({
-                        "ok": false, "cmd": cmd, "code": "NO_GUEST_CONTROL",
-                        "error": format!("writing LOCALE to the guest failed: {error}"),
-                        "rolled_back": true,
-                    });
-                    protocol_write(&reply);
-                    evidence.push(reply);
-                    continue;
-                }
-                let deadline = Instant::now() + frame_wait;
-                let mut fresh = None;
-                let mut exited = None;
-                while Instant::now() < deadline {
-                    if let Some(sample) = latest_probe(probe_state) {
-                        if sample.seq > before {
-                            fresh = Some(sample);
-                            break;
-                        }
-                    }
-                    if let Ok(Some(status)) = child.try_wait() {
-                        exited = Some(status);
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                if let Some(status) = exited {
-                    live.wms
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .set_locale(previous_locale);
-                    let reply = serde_json::json!({
-                        "ok": false, "cmd": cmd, "code": "GUEST_EXITED",
-                        "error": format!(
-                            "the guest exited before it published a localized probe: {status}"
-                        ),
-                        "rolled_back": true,
-                    });
-                    protocol_write(&reply);
-                    evidence.push(reply);
-                    continue;
-                }
-                match fresh {
-                    Some(sample) => {
+                let outcome = with_wms_rollback(
+                    &live.wms,
+                    |wms| {
+                        let previous = wms.locale().map(str::to_string);
+                        wms.set_locale(Some(tag.clone()));
+                        previous
+                    },
+                    |wms, previous| wms.set_locale(previous),
+                    || {
+                        send_config_command(
+                            writer,
+                            &format!("LOCALE {tag}"),
+                            &mut locale_cmds_sent,
+                            probe_state,
+                            |sample| sample.locale_cmd.as_ref(),
+                            || child.try_wait().ok().flatten(),
+                            frame_wait,
+                        )
+                    },
+                );
+                match outcome {
+                    Ok(sample) => {
                         let broadcast =
                             control.submit(serde_json::json!({"op": "locale_changed"}), Duration::from_secs(10));
                         let broadcast_ok = match &broadcast {
@@ -13689,14 +13735,9 @@ fn interactive_serve(
                             evidence.push(reply);
                         }
                     }
-                    None => {
-                        live.wms
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .set_locale(previous_locale);
+                    Err((code, error)) => {
                         let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": "NO_FRESH_TREE",
-                            "error": "the guest published no probe sample after the locale change",
+                            "ok": false, "cmd": cmd, "code": code, "error": error,
                             "rolled_back": true,
                         });
                         protocol_write(&reply);
@@ -13743,75 +13784,31 @@ fn interactive_serve(
                     evidence.push(reply);
                     continue;
                 };
-                let previous_state = {
-                    let mut wms = live
-                        .wms
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let previous_display = wms.wm.display;
-                    let previous_facts = wms.facts.density_dpi;
-                    wms.set_density(dpi);
-                    (previous_display, previous_facts)
-                };
-                let before = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
-                let write_result = {
-                    use std::io::Write;
-                    writeln!(writer, "DENSITY {dpi}").and_then(|()| writer.flush())
-                };
-                if let Err(error) = write_result {
-                    let mut wms = live
-                        .wms
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    wms.wm.display = previous_state.0;
-                    wms.facts.density_dpi = previous_state.1;
-                    drop(wms);
-                    let reply = serde_json::json!({
-                        "ok": false, "cmd": cmd, "code": "NO_GUEST_CONTROL",
-                        "error": format!("writing DENSITY to the guest failed: {error}"),
-                        "rolled_back": true,
-                    });
-                    protocol_write(&reply);
-                    evidence.push(reply);
-                    continue;
-                }
-                let deadline = Instant::now() + frame_wait;
-                let mut fresh = None;
-                let mut exited = None;
-                while Instant::now() < deadline {
-                    if let Some(sample) = latest_probe(probe_state) {
-                        if sample.seq > before {
-                            fresh = Some(sample);
-                            break;
-                        }
-                    }
-                    if let Ok(Some(status)) = child.try_wait() {
-                        exited = Some(status);
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                if let Some(status) = exited {
-                    let mut wms = live
-                        .wms
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    wms.wm.display = previous_state.0;
-                    wms.facts.density_dpi = previous_state.1;
-                    drop(wms);
-                    let reply = serde_json::json!({
-                        "ok": false, "cmd": cmd, "code": "GUEST_EXITED",
-                        "error": format!(
-                            "the guest exited before it published a density probe: {status}"
-                        ),
-                        "rolled_back": true,
-                    });
-                    protocol_write(&reply);
-                    evidence.push(reply);
-                    continue;
-                }
-                match fresh {
-                    Some(sample) => {
+                let outcome = with_wms_rollback(
+                    &live.wms,
+                    |wms| {
+                        let previous = (wms.wm.display, wms.facts.density_dpi);
+                        wms.set_density(dpi);
+                        previous
+                    },
+                    |wms, (display, density_dpi)| {
+                        wms.wm.display = display;
+                        wms.facts.density_dpi = density_dpi;
+                    },
+                    || {
+                        send_config_command(
+                            writer,
+                            &format!("DENSITY {dpi}"),
+                            &mut density_cmds_sent,
+                            probe_state,
+                            |sample| sample.density_cmd.as_ref(),
+                            || child.try_wait().ok().flatten(),
+                            frame_wait,
+                        )
+                    },
+                );
+                match outcome {
+                    Ok(sample) => {
                         let reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
                             "density_dpi": dpi,
@@ -13822,17 +13819,9 @@ fn interactive_serve(
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
-                    None => {
-                        let mut wms = live
-                            .wms
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        wms.wm.display = previous_state.0;
-                        wms.facts.density_dpi = previous_state.1;
-                        drop(wms);
+                    Err((code, error)) => {
                         let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": "NO_FRESH_TREE",
-                            "error": "the guest published no probe sample after the density change",
+                            "ok": false, "cmd": cmd, "code": code, "error": error,
                             "rolled_back": true,
                         });
                         protocol_write(&reply);

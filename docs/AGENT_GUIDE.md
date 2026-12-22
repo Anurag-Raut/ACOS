@@ -972,9 +972,12 @@ round-trip the app's own records, and **nothing executes** on its own. Calling
 refused with `SERVICE_MODULE_REJECTED`.
 
 **`system.jobs` (`off` / `scripted`, `hot` attach).** Owns `jobscheduler` and
-`alarm`. There is **no `real` timer thread and no virtual clock / guest clock
-shifting**: nothing runs unless the agent triggers it (`run` / `fire`), and
-`canScheduleExactAlarms()` stays `true` (reported in `status`).
+`alarm`. There is **no `real` timer thread and no virtual clock**, and
+`system.jobs` never shifts the guest clock itself: nothing runs unless the agent triggers it (`run` / `fire`), and
+`canScheduleExactAlarms()` stays `true` (reported in `status`). When
+`system.time` has shifted the guest wall clock, `due`, `early_by_ms` and the
+repeating re-arm of RTC alarms use the shifted clock; elapsed-realtime alarms and
+job times do not change.
 
 | control op | arguments | effect |
 |---|---|---|
@@ -1024,7 +1027,7 @@ the six stock zero extras, `seq=1`). Example:
 - JobScheduler backoff (`linear`/`exponential`, 10 s floor, 5 h cap) is
   bookkeeping only (`attempt`, `reschedule_in_ms`, `eligible_at_ms` updated in
   `list` and `events`); WorkManager retry/backoff uses real wall time (10 s
-  minimum) because the guest clock is never shifted.
+  minimum), and `system.time` does not shorten it.
 
 `launch.activity` takes the same component spellings Android does, expanded
 before the launch gate runs: `com.example.app/.MainActivity` (a real
@@ -1474,14 +1477,16 @@ read and write the same store through `acos_service_ctl` or scenario
 
 | op | args | effect |
 |---|---|---|
-| `clipboard_set` | `{text}` or `{uri}` or `{html}` (`html` may also take `text`); optional `label` | store one clip with MIME type `text/plain`, `text/uri-list` or `text/html`; `set: true` and `listeners_notified` are returned |
+| `clipboard_set` | `{text}`, `{uri}`, or `{text, html}` (`html` needs `text`); optional `label` | store one clip with MIME type `text/plain`, `text/uri-list` or `text/html`; `set: true` and `listeners_notified` are returned |
 | `clipboard_get` | none | read the stored clip: `present`, `label`, `mime_types`, `item_count`, `has_text`/`has_uri`/`has_intent`, `text`, `html`, `uri`, `source` (null when absent) |
 | `clipboard_clear` | none | clear the clip; returns `present: false`, `cleared`, `listeners_notified`; listeners are told only when a clip was present |
 
 The module reply `value` carries the result. Agent-set clips have source
 `dev.acos.agent`. `clipboard_set` refuses missing or empty content, non-string
-values, unknown fields, and `uri` mixed with `text` or `html`
-(`SERVICE_MODULE_REJECTED`). Registered `IOnPrimaryClipChangedListener`s get
+values, unknown fields, `uri` mixed with `text` or `html`, and `html` without
+`text` (`SERVICE_MODULE_REJECTED`, reported as `INVALID_ARGUMENT`). Android's
+`ClipData.Item` throws `IllegalArgumentException` for HTML without plain text, so
+no app could read that clip. Registered `IOnPrimaryClipChangedListener`s get
 real oneway `onPrimaryClipChanged()` binder callbacks after a set, or after a
 clear that removed a clip. Scenario: `scenarios/clipboard-controls.yaml`;
 negative twin: `scenarios/negative/clipboard-controls-wrong.yaml`.
@@ -1926,7 +1931,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   first). (`rust-vm` does not support `rotate` and returns `UNSUPPORTED_BACKEND`.)
 * **Dark theme on ART.** `acos_launch {theme:"light"|"dark"}` / `acos launch --theme dark` / a scenario's top-level `theme: dark` set `Configuration.uiMode` before the first frame, so `-night` resources and day/night themes are dark from the first frame. Change it live with `acos_service_ctl {module:"ui", op:"set_theme", args:{"theme":"dark"|"light"}}` (CLI: `acos session ctl --module ui --op set_theme --args '{"theme":"dark"}'`) or scenario `set_theme` / `service_ctl: {module: ui, op: set_theme}`. `UiModeManager.getNightMode()`/`setNightMode()` answer the same state (`MODE_NIGHT_NO=1`, `MODE_NIGHT_YES=2`; auto/custom schedules are unsupported; an invalid mode raises `IllegalArgumentException`); the Binder `setNightMode()` updates manager and WMS state but does not push a live configuration change to already-running activities, so use the `ui` control op or `set_theme` for live delivery. Activities declaring `android:configChanges="uiMode"` get `onConfigurationChanged`; others are relaunched with saved state via `ActivityRelaunchItem`, as AOSP does, and all non-finishing activities in the process are updated. Live theme is refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND`.
 * **WebView CSS color-scheme is not changed by ACOS theme control.** If the `webview` module is attached, the host-shared Chromium broker has no theme channel: `prefers-color-scheme` keeps the broker default. Theme replies and `acos verify` verdicts for a dark request carry `webview_css_color_scheme: "unchanged"` and an explicit `fidelity_note`; Android framework resources (`-night`) and `uiMode` are changed, WebView CSS is not.
-* **Locale and density on ART.** Change the live display locale with `acos_service_ctl {module:"ui", op:"set_locale", args:{"locale":"fr-FR"}}` (CLI: `acos session ctl --module ui --op set_locale --args '{"locale":"fr-FR"}'`) or scenario `set_locale` / `service_ctl: {module: ui, op: set_locale}`. The locale is BCP-47-ish (`fr-FR`, `ar-EG`, `zh-Hans-CN`; `_` normalizes to `-`). The change updates `Configuration`'s `LocaleList` and `userSetLocale` through the real `ActivityThread` configuration-change path, resolves resources by locale qualifier (e.g. `values-fr`), sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED`. Activities declaring `android:configChanges="locale|layoutDirection"` get `onConfigurationChanged`; others relaunch with saved state. The live reply carries `locale`, `layout_direction` (`0` ltr, `1` rtl), `broadcast_action` and `receivers`. Launches always start at the default locale (`en-US`); there is no launch-time locale option. Change the live display density with `acos_service_ctl {module:"ui", op:"set_density", args:{"density_dpi":320}}` (CLI: `acos session ctl --module ui --op set_density --args '{"density_dpi":320}'`) or scenario `set_density` / `service_ctl: {module: ui, op: set_density}`: `density_dpi` is `72..=1000`, updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp`, `screenLayout` and the density-derived status-bar strip. Activities declaring `android:configChanges="density|screenSize|smallestScreenSize|screenLayout"` get `onConfigurationChanged`; others relaunch with saved state. Live locale and density are refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `ui` also exposes `rotate` (`args: {"rotation": 0|90|180|270}`) and `set_theme` (`args: {"theme": "dark"|"light"}`).
+* **Locale and density on ART.** Change the live display locale with `acos_service_ctl {module:"ui", op:"set_locale", args:{"locale":"fr-FR"}}` (CLI: `acos session ctl --module ui --op set_locale --args '{"locale":"fr-FR"}'`) or scenario `set_locale` / `service_ctl: {module: ui, op: set_locale}`. The locale is BCP-47-ish (`fr-FR`, `ar-EG`, `zh-Hans-CN`; `_` normalizes to `-`). The change updates `Configuration`'s `LocaleList` and `userSetLocale` through the real `ActivityThread` configuration-change path, resolves resources by locale qualifier (e.g. `values-fr`), sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED`. The control (and `set_density`) succeeds only when the guest acknowledges that same command; a guest failure returns `GUEST_CONFIG_FAILED` (`INVALID_ARGUMENT`) at once with `rolled_back: true`. Activities declaring `android:configChanges="locale|layoutDirection"` get `onConfigurationChanged`; others relaunch with saved state. The live reply carries `locale`, `layout_direction` (`0` ltr, `1` rtl), `broadcast_action` and `receivers`. Launches always start at the default locale (`en-US`); there is no launch-time locale option. Change the live display density with `acos_service_ctl {module:"ui", op:"set_density", args:{"density_dpi":320}}` (CLI: `acos session ctl --module ui --op set_density --args '{"density_dpi":320}'`) or scenario `set_density` / `service_ctl: {module: ui, op: set_density}`: `density_dpi` is `72..=1000`, updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp`, `screenLayout` and the density-derived status-bar strip. Activities declaring `android:configChanges="density|screenSize|smallestScreenSize|screenLayout"` get `onConfigurationChanged`; others relaunch with saved state. Live locale and density are refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `ui` also exposes `rotate` (`args: {"rotation": 0|90|180|270}`) and `set_theme` (`args: {"theme": "dark"|"light"}`).
 * **Guest time zone and wall clock on ART (`system.time`).** The optional
   `system.time` module (`off` by default, `real`, hot attach, 0 MiB and 0 ms
   when unused) provides `status`, `set_timezone {tz}` and `set_time {timestamp_ms}
@@ -1941,7 +1946,13 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `ACTION_TIME_CHANGED`, and is visible to `System.currentTimeMillis()`, `Date`,
   and native `time()`, `gettimeofday()`, `clock_gettime(CLOCK_REALTIME)` and
   `timespec_get(TIME_UTC)`. Direct syscalls and vDSO clock reads bypass
-  `libartshim.so` interposition and observe the host clock. The control returns
+  `libartshim.so` interposition and observe the host clock. RTC alarms
+  (`system.jobs`) and the `time` of new `location` fixes follow the offset; a fix
+  taken before the change keeps its time. **Limits:** both controls reach only the
+  primary Guest App Process. A secondary process (`android:process`, another app, a
+  system app) keeps the host clock and zone, and the control does not refuse while
+  one runs. Other Session Controller times, such as job times, `set_at_ms` and
+  keystore creation dates, stay on the host clock. The control returns
   pending until the guest acknowledges, then commits the property/settings/
   broadcast and returns the applied state; a second control while pending is
   refused, a guest failure or timeout aborts without applying state, and

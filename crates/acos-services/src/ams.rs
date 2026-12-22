@@ -2589,11 +2589,28 @@ impl AmsState {
         Ok(())
     }
 
+    /// The first of the sender's `requiredPermissions` the receiving uid does
+    /// not hold (`BroadcastSkipPolicy`: every one must be granted).
+    fn missing_receiver_permission<'a>(
+        &self,
+        receiver_uid: u32,
+        required: &'a [String],
+    ) -> Option<&'a String> {
+        required.iter().find(|permission| {
+            // No app can hold a permission named ""; `component_permission`
+            // would read it as "no permission needed".
+            (permission.is_empty() && !caller_is_system(receiver_uid))
+                || self.component_permission(Some(permission.as_str()), receiver_uid, None, true)
+                    != crate::permissions::PERMISSION_GRANTED
+        })
+    }
+
     fn skip_dynamic_receiver(
         &mut self,
         receiver: &ReceiverRecord,
         sender: &BroadcastSender,
         action: Option<&str>,
+        required_permissions: &[String],
     ) -> bool {
         let permission = receiver.required_permission.as_deref();
         if self.component_permission(permission, sender.uid, None, true)
@@ -2638,6 +2655,19 @@ impl AmsState {
             });
             return true;
         }
+        if let Some(missing) = self.missing_receiver_permission(receiver.uid, required_permissions)
+        {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: "required receiver permission".to_string(),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(receiver.uid),
+                receiver_package: receiver.package.clone(),
+                receiver_class: None,
+                permission: Some(missing.clone()),
+            });
+            return true;
+        }
         false
     }
 
@@ -2646,6 +2676,7 @@ impl AmsState {
         component: &DeclaredComponent,
         sender: &BroadcastSender,
         action: Option<&str>,
+        required_permissions: &[String],
     ) -> bool {
         let owner_uid = self
             .manifests
@@ -2690,6 +2721,18 @@ impl AmsState {
             });
             return true;
         }
+        if let Some(missing) = self.missing_receiver_permission(owner_uid, required_permissions) {
+            self.broadcast_skips.push(BroadcastSkipDiagnostic {
+                reason: "required receiver permission".to_string(),
+                action: action.map(str::to_string),
+                sender_uid: sender.uid,
+                receiver_uid: Some(owner_uid),
+                receiver_package: component.package.clone(),
+                receiver_class: Some(component.class.clone()),
+                permission: Some(missing.clone()),
+            });
+            return true;
+        }
         false
     }
 
@@ -2726,6 +2769,7 @@ impl AmsState {
                 &candidate,
                 &sticky.sender,
                 sticky.intent.action.as_deref(),
+                &[],
             ) {
                 allowed.push(sticky);
             }
@@ -4571,11 +4615,12 @@ impl AmsState {
             result_code,
             result_data,
             sender,
-            false,
+            BroadcastOptions::default(),
         )
     }
 
-    /// [`Self::broadcast`] with the broadcast's explicit sender-sharing choice.
+    /// [`Self::broadcast`] with the caller's sender-sharing choice and the
+    /// permissions a receiver must hold.
     pub fn broadcast_with_options(
         &mut self,
         intent: &IntentFacts,
@@ -4583,7 +4628,7 @@ impl AmsState {
         result_code: i32,
         result_data: Option<String>,
         sender: &BroadcastSender,
-        share_identity: bool,
+        options: BroadcastOptions<'_>,
     ) -> Result<i32> {
         enforce_protected_broadcast(intent, sender)?;
         if result_to != 0 {
@@ -4606,7 +4651,7 @@ impl AmsState {
                         continue;
                     }
                 }
-                if self.skip_manifest_receiver(&component, sender, action) {
+                if self.skip_manifest_receiver(&component, sender, action, options.required_permissions) {
                     continue;
                 }
                 let owner_uid = self
@@ -4620,7 +4665,7 @@ impl AmsState {
                     class: component.class.clone(),
                     intent: intent.clone(),
                     sender: sender.clone(),
-                    share_identity,
+                    share_identity: options.share_identity,
                 });
                 matched += 1;
             }
@@ -4640,7 +4685,7 @@ impl AmsState {
             }
         }
         for receiver in dynamic {
-            if self.skip_dynamic_receiver(&receiver, sender, action) {
+            if self.skip_dynamic_receiver(&receiver, sender, action, options.required_permissions) {
                 continue;
             }
             self.pending_receivers.push(PendingReceiver {
@@ -4896,6 +4941,21 @@ pub const RECEIVER_VISIBLE_TO_INSTANT_APPS: i32 = 0x1;
 pub const RECEIVER_EXPORTED: i32 = 0x2;
 pub const RECEIVER_NOT_EXPORTED: i32 = 0x4;
 
+/// `ActivityManager.BROADCAST_STICKY_CANT_HAVE_PERMISSION`.
+const BROADCAST_STICKY_CANT_HAVE_PERMISSION: i32 = -1;
+
+/// What a `broadcastIntent` caller asked for beyond the intent itself.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BroadcastOptions<'a> {
+    /// `BroadcastOptions.setShareIdentityEnabled`.
+    pub share_identity: bool,
+    /// `requiredPermissions` (`sendBroadcast(intent, receiverPermission)`): the
+    /// receiving app must hold every one of them.
+    pub required_permissions: &'a [String],
+}
+
+/// Protected actions ACOS itself sends, refused for a guest sender even when
+/// the image's own list ([`framework_protected_broadcasts`]) cannot be read.
 const PROTECTED_BROADCAST_ACTIONS: &[&str] = &[
     "android.intent.action.BATTERY_CHANGED",
     "android.intent.action.BATTERY_LOW",
@@ -4906,6 +4966,10 @@ const PROTECTED_BROADCAST_ACTIONS: &[&str] = &[
     "android.intent.action.DEVICE_STORAGE_OK",
     "android.intent.action.DEVICE_STORAGE_FULL",
     "android.intent.action.DEVICE_STORAGE_NOT_FULL",
+    "android.intent.action.BOOT_COMPLETED",
+    "android.intent.action.LOCALE_CHANGED",
+    "android.intent.action.TIMEZONE_CHANGED",
+    "android.intent.action.TIME_SET",
 ];
 
 fn caller_is_system(uid: u32) -> bool {
@@ -4938,14 +5002,18 @@ fn broadcast_shares_identity(options: Option<&Bundle>) -> bool {
         .is_some_and(|flags| flags & BROADCAST_FLAG_SHARE_IDENTITY != 0)
 }
 
+/// `ActivityManagerService.broadcastIntentLocked`: only system code may send a
+/// `<protected-broadcast>` of the framework manifest.
 fn enforce_protected_broadcast(intent: &IntentFacts, sender: &BroadcastSender) -> Result<()> {
     let Some(action) = intent.action.as_deref() else {
         return Ok(());
     };
-    if !PROTECTED_BROADCAST_ACTIONS.contains(&action) {
+    if caller_is_system(sender.uid) {
         return Ok(());
     }
-    if caller_is_system(sender.uid) {
+    if !PROTECTED_BROADCAST_ACTIONS.contains(&action)
+        && !framework_protected_broadcasts().is_some_and(|list| list.contains(action))
+    {
         return Ok(());
     }
     Err(ServiceError::Android {
@@ -5190,11 +5258,13 @@ pub fn dispatch_with_caller(
             Vec::new()
         }
         "broadcastIntent" | "broadcastIntentWithFeature" => {
-            let (intent_index, result_index, code_index, data_index, sticky_index) =
+            // `IActivityManager.aidl`: `requiredPermissions` is argument 7 of
+            // `broadcastIntent` and 8 of `broadcastIntentWithFeature`.
+            let (intent_index, result_index, code_index, data_index, required_index, sticky_index) =
                 if method.name == "broadcastIntent" {
-                    (1, 3, 4, 5, 11)
+                    (1, 3, 4, 5, 7, 11)
                 } else {
-                    (2, 4, 5, 6, 14)
+                    (2, 4, 5, 6, 8, 14)
                 };
             let intent = intent(intent_index)?;
             let result_to = value(result_index)
@@ -5210,10 +5280,21 @@ pub fn dispatch_with_caller(
                 value(sticky_index - 2).and_then(Value::as_bundle),
             );
             let sender = state.sender_for_uid(acos_parcel::calling_uid());
+            let required_permissions: Vec<String> = match value(required_index) {
+                Some(Value::StringArray(Some(items))) => items.iter().flatten().cloned().collect(),
+                _ => Vec::new(),
+            };
             enforce_protected_broadcast(&intent, &sender)?;
             if sticky {
                 if result_to != 0 {
                     return Err(ordered_broadcast_unsupported());
+                }
+                if !required_permissions.is_empty() {
+                    // AOSP neither stores nor delivers this one.
+                    return Ok(Some(CallResult {
+                        reply: vec![Value::Int(BROADCAST_STICKY_CANT_HAVE_PERMISSION)],
+                        deliveries: Vec::new(),
+                    }));
                 }
                 state.set_sticky_broadcast_with_sender(intent.clone(), sender.clone());
             }
@@ -5223,7 +5304,10 @@ pub fn dispatch_with_caller(
                 result_code,
                 result_data,
                 &sender,
-                share_identity,
+                BroadcastOptions {
+                    share_identity,
+                    required_permissions: &required_permissions,
+                },
             )?;
             vec![Value::Int(count)]
         }

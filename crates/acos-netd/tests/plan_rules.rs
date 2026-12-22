@@ -307,6 +307,10 @@ fn speed_caps_are_per_session_and_compose_with_delay() {
         combined[1],
         "tc qdisc replace dev acosv1 parent 1:1 handle 10: netem delay 120ms 10ms loss 2%"
     );
+    assert_eq!(
+        plan::netem_child_clear_rule(&a),
+        "tc qdisc del dev acosv1 parent 1:1 handle 10:"
+    );
     let delay_only = plan::down_shaping_rules(&a, 0, 120, 10, 2);
     assert_eq!(delay_only, vec![plan::netem_rule(&a, 120, 10, 2)]);
     assert!(plan::down_shaping_rules(&a, 0, 0, 0, 0).is_empty());
