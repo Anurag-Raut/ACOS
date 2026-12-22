@@ -6477,3 +6477,67 @@ There is no `bindAppWidgetIdIfAllowed` transaction: the client method sends 22 `
 | `git diff --check` | exit 0 |
 
 The replay used `tools/compat/run-app-set.py` with the pinned `apps.tsv`, `--timeout 180 --keep-scratch`. First frame: ReadYou 4782 ms (permission dialog). No performance claim. Raw evidence stays local in `~/acos-evidence/v0100/CW-3/`.
+
+## CW-4 · Clear the task for `NEW_TASK | CLEAR_TASK` (`v0100/cw-clear-task`)
+
+BASE `f0354c23177853845120f19fa09f5b51f160217d`. Raw evidence: `/home/user/acos-evidence/v0100/CW-4/` (outside Git).
+
+| Item | Result |
+|---|---|
+| `startActivity` / `open_url` with `0x10008000` | Clears the matching task and starts a new root (was `UNSUPPORTED_ANDROID_API`) |
+| K-9 Mail 26.0 | `crash` → `degraded` / `BLANK_WEBVIEW`. **Not `works`.** The start crash is fixed; one guest-side blocker remains (below) |
+| Money Manager Ex 5.5.15-release | `works` → `works` |
+| Full `acos-services` suite | 1454 passed, 0 failed, 2 ignored |
+
+### Behaviour
+
+- Task lookup follows AOSP `FindTaskHelper`: front task first, a root with the same component, else the first root with the same task affinity. A task topped by a `singleInstance` activity is not an affinity match. A `singleInstance` target looks for its own component.
+- `ManifestDb` now reads `android:taskAffinity` (application default, `:` prefix, empty value, alias target). Without it, a start with a different affinity would clear the main task of the app.
+- Every live activity in the task is finished, root included. No launch mode or flag turns the start into `onNewIntent`.
+- `MULTIPLE_TASK` starts a fresh task and clears nothing. `singleTask` and `singleInstance` ignore it, as in `ActivityStarter.getReusableTask`. `open_url` still refuses `MULTIPLE_TASK`.
+- The ATMS sends `PauseActivityItem(finished)` to a resumed activity and `DestroyActivityItem(finished)` to each activity, bottom to top.
+- A cleared launch that the guest has not reported yet is destroyed when its real token arrives.
+- A caller that starts from `onCreate` is recorded before the clear, so the clear includes it.
+- A cleared activity gives up its top slot and its result links. The orientation is recomputed when the new root resumes.
+- A finished activity that reports a late `activityResumed` no longer takes the top slot. A second `finishActivity` is a no-op, as in `finishIfPossible`. K-9 Mail does both.
+- `CLEAR_TASK` without `NEW_TASK` still clears nothing. Unknown bits (`0x10008001`) are still refused before any state change.
+- The `acos_service_ctl` description of `open_url` flags is corrected. It also omitted `CLEAR_TOP`.
+
+### Replays (`run-app-set.py`, `--timeout 180 --keep-scratch`)
+
+| App | Q-r2 | CW-4 | First frame / wall (ms) |
+|---|---|---|---|
+| K-9 Mail 26.0 | `crash`/`APP_CRASHED`, code 14 flags `0x10008000` | `degraded`/`BLANK_WEBVIEW`, `guest_exit=0`, no unsupported API | 4193 / 5753 |
+| Money Manager Ex | `works` | `works`, tree 12 nodes, 2 taps. Same non-fatal `activityStopped` codec record as Q-r2 | 4036 / 4247 |
+
+K-9 Mail draws its onboarding screen (`Get started`, `Import K-9 settings`), and a tap opens `Import settings`. It does not call `getPropertyAsUser` in this run.
+
+### Remaining K-9 Mail blocker (guest harness, not fixed here)
+
+- The verdict fails on the text `Upgrading databases…`. It belongs to `UpgradeDatabaseActivity`, which is finished but still has a window under the onboarding screen.
+- Cause: `LaunchMain.runFinishSequence` resumes the activity below the finished one and waits up to 10 s for it. Here that activity (the first `MainActivity`) is already destroyed, so the wait always expires before the Stop and Destroy items go out.
+- The task clear does not cause it and cannot reach it. `UpgradeDatabaseActivity` finishes before it starts `MainActivity`, so it is in an earlier task.
+- Proof: in a kept session, the first observation contains `Upgrading databases` (2 matches). An observation 14 s later has 0 matches and still shows `Get started` (`k9-delayed-observe/`).
+- The same method then sets `sCurrentToken` to the dead activity. The next local start names a dead `previous`, so the real top is not paused.
+- Proposed fix, for a slice that owns `LaunchMain.java`: when `previous` has no live record, skip its resume, the wait and the `sCurrentToken` change. This fix is not tested. `LaunchMain.java` was outside this slice.
+
+### Other limitations
+
+- AOSP destroys the old top after the new root resumes. ACOS queues its destroy before the launch, so `onDestroy` of the old top runs before `onCreate` of the new root.
+- A cleared activity that owed a result to a caller in another task delivers none. AOSP stores `RESULT_CANCELED` for that caller.
+
+### Checks
+
+- `cargo test -p acos-services --test activity_launch_flags --test tier1_deeplinks_picker --test requested_orientation`: 12 + 13 + 24 passed.
+- `cargo test -p acos-services --lib`: 488 passed. `cargo test -p acos-services --no-fail-fast`: 1454 passed, 2 ignored. It needs the full `build-apps.sh` output, `service-provider.apk`, `dialogs-menus.apk` and the microG cache. The last three came from the main checkout.
+- `release_build` and `build-apps.sh` (five system apps): exit 0. The MCP description changed after the replay binaries were built; no runtime code changed after them.
+- `acos-mcp` `docs`, `guide`, `documentation_args`; `acos-services` `modules_doc`; `check-layout.sh`; `git diff --check`: pass.
+- No performance claim is made.
+
+Replay binaries (SHA-256):
+
+```text
+a3c6dd91d2bbb487248b559074abd331e991ef0facc061a3efd6682fb923ef63  acos
+48a46db5ef6e6b6c262e6bb718533080cf9876c5924fd721138b21e305c6e9a8  acos-art
+47200dec387b39795dd1a6990eb2539e6d9eed9ce4529a25717268476240a8e3  acos-webview
+```

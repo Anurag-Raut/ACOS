@@ -1262,8 +1262,10 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `open_url` (`{url, package?, mime_type?, flags?}`) resolves and delivers an \
              `ACTION_VIEW` deep link / App Link (when unmatched, `error.code` is \
              `INVALID_ARGUMENT` and clients should check `error.details.art_code` for \
-             `START_NOT_FOUND`; `flags` may hold only `FLAG_ACTIVITY_NEW_TASK` `0x10000000` and \
-             `FLAG_ACTIVITY_SINGLE_TOP` `0x20000000`, else `UNSUPPORTED_ANDROID_API`); \
+             `START_NOT_FOUND`; `flags` may hold only `FLAG_ACTIVITY_NEW_TASK` `0x10000000`, \
+             `FLAG_ACTIVITY_SINGLE_TOP` `0x20000000`, `FLAG_ACTIVITY_CLEAR_TOP` `0x4000000` and \
+             `FLAG_ACTIVITY_CLEAR_TASK` `0x8000` (clears the app's task with `NEW_TASK`, ignored \
+             without it), else `UNSUPPORTED_ANDROID_API`); \
              `pick_file` (`{path?, cancel?, display_name?, mime_type?, writable?, capture_seq?}`) \
              fulfills a captured file/photo picker via `content://com.acos.picker/...` or cancels \
              it with `RESULT_CANCELED`; it answers only picker captures. `pick_file` and \

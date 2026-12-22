@@ -1,12 +1,19 @@
 //! Unit and wire tests for activity launch flags (`CLEAR_TASK`, `CLEAR_TOP`,
 //! `SINGLE_TOP`, `NEW_TASK`) on both guest `startActivity` and host `open_url`.
 
+use std::sync::{Arc, Mutex};
+
 use acos_aidl::lookup_by_name;
+use acos_parcel::BinderId;
 use acos_services::ams::{
     dispatch_with_caller, AmsState, DataAuthority, DataPattern, DeclaredComponent, Filter,
     IntentFacts, LaunchOrigin, OpenUrlDelivery, PackageRecord, START_SUCCESS,
 };
+use acos_services::atms::{
+    ActivityLifecycle, AtmsInterface, AtmsService, AtmsState, ClientTransactionItem,
+};
 use acos_services::error::codes;
+use acos_services::host::{ServiceObject, Wiring};
 use acos_services::value::Value;
 
 const NEW_TASK: i32 = 0x1000_0000;
@@ -14,12 +21,16 @@ const SINGLE_TOP: i32 = 0x2000_0000;
 const CLEAR_TOP: i32 = 0x0400_0000;
 const CLEAR_TASK: i32 = 0x0000_8000;
 const NO_ANIMATION: i32 = 0x0001_0000;
+const MULTIPLE_TASK: i32 = 0x0800_0000;
+/// The exact K-9 Mail 26.0 `FeatureLauncherActivity` flag word (`0x10008000`).
+const NEW_CLEAR: i32 = NEW_TASK | CLEAR_TASK;
 
 const PKG: &str = "dev.acos.flags";
 const MAIN: &str = "dev.acos.flags.MainActivity";
 const STANDARD: &str = "dev.acos.flags.StandardActivity";
 const SINGLE_TOP_ACT: &str = "dev.acos.flags.SingleTopActivity";
 const SINGLE_TASK_ACT: &str = "dev.acos.flags.SingleTaskActivity";
+const SINGLE_INSTANCE_ACT: &str = "dev.acos.flags.SingleInstanceActivity";
 
 fn view_filter(host: &str, path: &str) -> Filter {
     Filter {
@@ -78,6 +89,14 @@ fn flags_ams() -> AmsState {
                 exported: true,
                 launch_mode: 2,
                 filters: vec![view_filter("app", "/singletask")],
+                permission: None,
+            },
+            DeclaredComponent {
+                package: PKG.into(),
+                class: SINGLE_INSTANCE_ACT.into(),
+                exported: true,
+                launch_mode: 3,
+                filters: vec![view_filter("app", "/singleinstance")],
                 permission: None,
             },
         ],
@@ -171,34 +190,319 @@ fn guest_single_top_clear_task_reuses_top_without_clearing() {
     assert_eq!(ams.pending_launches[0].class, MAIN);
 }
 
+fn guest_start(ams: &mut AmsState, class: &str, flags: i32) {
+    let reply = atm_start_activity_wire(ams, &component_intent(class, flags), 0)
+        .unwrap_or_else(|e| panic!("{class} {flags:#x}: {e}"))
+        .expect("startActivity handled");
+    assert_eq!(reply.reply, vec![Value::Int(START_SUCCESS)]);
+}
+
+/// Assert `task` holds only one fresh, launching `class` and nothing was reused.
+fn assert_new_root(ams: &AmsState, task: i32, class: &str) {
+    let tokens = &ams.tasks.last().expect("front task").activities;
+    assert_eq!(ams.tasks.last().unwrap().id, task, "the cleared task is reused");
+    assert_eq!(tokens.len(), 1, "the new activity is the task's only record");
+    let root = ams.activities.iter().find(|a| a.token == tokens[0]).unwrap();
+    assert_eq!((root.class.as_str(), root.finished), (class, false));
+    let launch = ams.pending_launches.last().expect("a fresh launch");
+    assert_eq!((launch.token, launch.task_id), (root.token, task));
+    assert!(ams.new_intents.is_empty(), "no onNewIntent to an old activity");
+    assert!(ams.pending_new_intents.is_empty());
+    assert!(ams.pending_resumes.is_empty());
+}
+
 #[test]
-fn guest_new_task_plus_clear_task_refused_before_mutation() {
+fn guest_new_task_clear_task_replaces_every_activity_in_the_task() {
+    // No task to clear: an ordinary first launch.
     let mut fresh = flags_ams();
-    let combined = component_intent(MAIN, NEW_TASK | CLEAR_TASK);
-    let err = atm_start_activity_wire(&mut fresh, &combined, 0).expect_err("combined clearing");
-    assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API);
-    assert!(err.to_string().contains("0x10008000"), "{err}");
-    assert!(fresh.tasks.is_empty());
-    assert!(fresh.activities.is_empty());
-    assert!(fresh.pending_launches.is_empty());
+    guest_start(&mut fresh, MAIN, NEW_CLEAR);
+    assert_new_root(&fresh, 1, MAIN);
+    assert!(fresh.take_pending_finishes().is_empty());
 
-    // Split across `startFlags` and `intent.flags` on a populated stack.
-    let mut populated = flags_ams();
-    let main = component_intent(MAIN, 0);
-    populated
-        .start_activity_origin_tagged(&main, 0, 0, -1, None, LaunchOrigin::Guest, Some(0))
-        .unwrap();
-    let _ = populated.take_pending_launches();
+    // MAIN is the target *and* the old root; STANDARD is a sibling that only
+    // shares the affinity; the flags may be split across `startFlags`.
+    for (class, intent_flags, start_flags) in [
+        (MAIN, NEW_CLEAR, 0),
+        (STANDARD, NEW_CLEAR | SINGLE_TOP | CLEAR_TOP, 0),
+        (SINGLE_TOP_ACT, CLEAR_TASK, NEW_TASK),
+    ] {
+        let mut ams = flags_ams();
+        guest_start(&mut ams, MAIN, 0);
+        guest_start(&mut ams, STANDARD, 0);
+        let _ = ams.take_pending_launches();
+        let old: Vec<u64> = ams.activities.iter().map(|a| a.token).collect();
+        let task = ams.tasks[0].id;
 
-    let split_intent = component_intent(STANDARD, CLEAR_TASK);
-    let err = atm_start_activity_wire(&mut populated, &split_intent, NEW_TASK)
-        .expect_err("split NEW_TASK | CLEAR_TASK");
-    assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API);
-    assert!(err.to_string().contains("0x10008000"), "{err}");
-    assert_eq!(populated.tasks.len(), 1);
-    assert_eq!(populated.activities.len(), 1);
-    assert!(!populated.activities[0].finished);
-    assert!(populated.pending_launches.is_empty());
+        let intent = component_intent(class, intent_flags);
+        atm_start_activity_wire(&mut ams, &intent, start_flags)
+            .expect("task clearing start")
+            .expect("handled");
+        assert_eq!(ams.tasks.len(), 1);
+        assert_new_root(&ams, task, class);
+        assert!(ams.activities[..2].iter().all(|a| a.finished), "{class}");
+        assert_eq!(ams.take_pending_finishes(), old, "bottom to top");
+        assert!(ams.take_pending_finishes().is_empty(), "drained once");
+    }
+}
+
+#[test]
+fn new_task_clear_task_overrides_launch_mode_reuse() {
+    for class in [SINGLE_TASK_ACT, SINGLE_TOP_ACT, SINGLE_INSTANCE_ACT] {
+        let mut ams = flags_ams();
+        guest_start(&mut ams, class, 0);
+        let task = ams.tasks[0].id;
+        let old = ams.activities[0].token;
+        let _ = ams.take_pending_launches();
+        guest_start(&mut ams, class, NEW_CLEAR);
+        assert_eq!(ams.tasks.len(), 1, "{class}");
+        assert_new_root(&ams, task, class);
+        assert_eq!(ams.take_pending_finishes(), vec![old], "{class}");
+    }
+}
+
+#[test]
+fn multiple_task_starts_a_fresh_task_and_clears_nothing() {
+    let mut ams = flags_ams();
+    guest_start(&mut ams, MAIN, 0);
+    let _ = ams.take_pending_launches();
+    guest_start(&mut ams, MAIN, NEW_CLEAR | MULTIPLE_TASK);
+    assert_eq!(ams.tasks.len(), 2);
+    assert_new_root(&ams, 2, MAIN);
+    assert!(ams.activities.iter().all(|a| !a.finished));
+    assert!(ams.take_pending_finishes().is_empty());
+
+    // `getReusableTask`: singleTask goes into its existing task regardless.
+    let mut single = flags_ams();
+    guest_start(&mut single, SINGLE_TASK_ACT, 0);
+    let _ = single.take_pending_launches();
+    guest_start(&mut single, SINGLE_TASK_ACT, NEW_CLEAR | MULTIPLE_TASK);
+    assert_eq!(single.tasks.len(), 1);
+    assert_new_root(&single, 1, SINGLE_TASK_ACT);
+    assert_eq!(single.take_pending_finishes().len(), 1);
+}
+
+#[test]
+fn only_the_matching_task_is_cleared() {
+    let affinity = |ams: &mut AmsState, class: &str, name: &str| {
+        ams.manifests
+            .activity_affinities
+            .insert((PKG.into(), class.into()), name.into());
+    };
+    // A different affinity, or none, never clears the application's main task.
+    for name in ["dev.acos.other", ""] {
+        let mut ams = flags_ams();
+        affinity(&mut ams, STANDARD, name);
+        guest_start(&mut ams, MAIN, 0);
+        let _ = ams.take_pending_launches();
+        guest_start(&mut ams, STANDARD, NEW_CLEAR);
+        assert_eq!(ams.tasks.len(), 2, "{name:?}");
+        assert_new_root(&ams, 2, STANDARD);
+        assert!(ams.take_pending_finishes().is_empty());
+        let _ = ams.take_pending_launches();
+
+        // The same component's own (background) task is found by its root.
+        guest_start(&mut ams, MAIN, NEW_TASK);
+        ams.pending_resumes.clear();
+        let standard = ams.activities[1].token;
+        guest_start(&mut ams, STANDARD, NEW_CLEAR);
+        assert_eq!(ams.tasks.len(), 2, "{name:?}");
+        assert_new_root(&ams, 2, STANDARD);
+        assert_eq!(ams.take_pending_finishes(), vec![standard]);
+        assert!(!ams.activities[0].finished, "MAIN's task is untouched");
+    }
+
+    // A task topped by a singleInstance activity is not an affinity match.
+    let mut ams = flags_ams();
+    guest_start(&mut ams, SINGLE_INSTANCE_ACT, 0);
+    let _ = ams.take_pending_launches();
+    guest_start(&mut ams, MAIN, NEW_CLEAR);
+    assert_eq!(ams.tasks.len(), 2);
+    assert!(ams.take_pending_finishes().is_empty());
+}
+
+#[test]
+fn clear_task_without_new_task_never_clears() {
+    for flags in [CLEAR_TASK, SINGLE_TOP | CLEAR_TASK] {
+        let mut ams = flags_ams();
+        guest_start(&mut ams, MAIN, 0);
+        guest_start(&mut ams, STANDARD, flags);
+        ams.open_url("flags://app/singletop", None, None, flags)
+            .expect("ordinary launch");
+        assert_eq!(ams.tasks.len(), 1, "{flags:#x}");
+        assert_eq!(ams.tasks[0].activities.len(), 3, "{flags:#x}");
+        assert!(ams.activities.iter().all(|a| !a.finished), "{flags:#x}");
+        assert!(ams.pending_finishes.is_empty(), "{flags:#x}");
+    }
+}
+
+const ATM: &str = "android.app.IActivityTaskManager";
+const CLIENT: &str = "android.app.IActivityClientController";
+const GUEST_TAG: u64 = 1 << 32;
+const ROOT: u64 = GUEST_TAG | 0x41;
+const SECOND: u64 = GUEST_TAG | 0x42;
+const FRESH: u64 = GUEST_TAG | 0x43;
+
+/// An attached primary process running MAIN, driven through the real services.
+struct Session {
+    state: Arc<Mutex<AtmsState>>,
+}
+
+impl Session {
+    fn new() -> Self {
+        let mut state = AtmsState::new();
+        state.ams.manifests = flags_ams().manifests;
+        state.set_primary_activity(PKG, MAIN);
+        state.attach_application(0x1000, 7, PKG);
+        state.finish_attach_application(7).expect("attach");
+        Self { state: Arc::new(Mutex::new(state)) }
+    }
+
+    fn call(&self, kind: AtmsInterface, iface: &str, name: &str, args: &[Value]) -> Vec<String> {
+        let method = lookup_by_name(iface, name).expect("image table");
+        AtmsService::new(kind, Arc::clone(&self.state), Wiring::default())
+            .call(iface, method, args)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .deliveries
+            .into_iter()
+            .map(|d| d.method)
+            .collect()
+    }
+
+    fn client(&self, name: &str, args: &[Value]) -> Vec<String> {
+        self.call(AtmsInterface::ClientController, CLIENT, name, args)
+    }
+
+    fn resumed(&self, token: u64) -> Vec<String> {
+        self.client("activityResumed", &[Value::Binder(Some(BinderId(token))), Value::Bool(true)])
+    }
+
+    /// `startActivity` from `caller`; returns the encoded deliveries.
+    fn start(&self, caller: u64, class: &str, flags: i32) -> Vec<String> {
+        self.call(
+            AtmsInterface::ActivityTaskManager,
+            ATM,
+            "startActivity",
+            &[
+                Value::Binder(None),
+                Value::Str(Some(PKG.into())),
+                Value::Str(None),
+                Value::Parcelable(component_intent(class, flags).to_parcelable()),
+                Value::Str(None),
+                Value::Binder(Some(BinderId(caller))),
+                Value::Str(None),
+                Value::Int(-1),
+                Value::Int(0),
+            ],
+        )
+    }
+
+    /// The lifecycle items queued by `f`, as `(token, item)`.
+    fn items(&self, f: impl FnOnce(&mut AtmsState)) -> Vec<(u64, ClientTransactionItem)> {
+        let mut state = self.state.lock().unwrap();
+        state.pending_lifecycle_calls.clear();
+        f(&mut state);
+        state
+            .pending_lifecycle_calls
+            .iter()
+            .map(|c| (c.token, c.item.clone()))
+            .collect()
+    }
+}
+
+#[test]
+fn cleared_activities_are_paused_and_destroyed_and_the_new_root_becomes_top() {
+    let session = Session::new();
+    session.resumed(ROOT);
+    assert!(session.start(ROOT, STANDARD, 0).is_empty());
+    session.client("activityPaused", &[Value::Binder(Some(BinderId(ROOT)))]);
+    session.resumed(SECOND);
+
+    let items = session.items(|state| {
+        state
+            .ams
+            .start_activity_with_caller(
+                &component_intent(SINGLE_TOP_ACT, NEW_CLEAR),
+                0,
+                SECOND,
+                -1,
+                None,
+                Some(0),
+            )
+            .expect("clearing start");
+        state.enqueue_pending_resumes();
+    });
+    assert_eq!(
+        items,
+        vec![
+            (ROOT, ClientTransactionItem::DestroyActivity { finished: true }),
+            (SECOND, ClientTransactionItem::PauseActivity { finished: true }),
+            (SECOND, ClientTransactionItem::DestroyActivity { finished: true }),
+        ]
+    );
+    {
+        let state = session.state.lock().unwrap();
+        assert!(state.activities.iter().all(|a| a.finished));
+        assert!(state.tops.is_empty(), "a cleared activity is not the top");
+        assert!(!state.task_finished_proof(), "the new root is still owed");
+        assert_eq!(state.ams.pending_launches[0].result_to, 0);
+    }
+
+    // The app finishing itself afterwards is a duplicate request, not a resume.
+    let again = session.items(|state| state.finish_activity(SECOND, 0, None).expect("finish"));
+    assert!(again.is_empty(), "{again:?}");
+
+    for token in [ROOT, SECOND] {
+        let out = session.client("activityDestroyed", &[Value::Binder(Some(BinderId(token)))]);
+        assert!(out.is_empty(), "destroy resumes nothing: {out:?}");
+    }
+    session.resumed(FRESH);
+    // K-9 Mail: a finished activity reports a late resume after the new root did.
+    session.state.lock().unwrap().activities[0].lifecycle = ActivityLifecycle::Paused;
+    session.resumed(ROOT);
+    let state = session.state.lock().unwrap();
+    assert_eq!(state.lifecycle_of(FRESH), Some(ActivityLifecycle::Resumed));
+    assert_eq!(state.tops.get(&0), Some(&FRESH));
+    assert_eq!(state.ams.tasks.len(), 1);
+    assert_eq!(state.ams.tasks[0].activities, vec![FRESH]);
+}
+
+#[test]
+fn a_clearing_start_from_on_create_destroys_its_unreported_caller() {
+    let session = Session::new();
+    // ROOT has reported nothing yet: the start itself names it. The wire call
+    // must encode both transactions for the app thread.
+    let sent = session.start(ROOT, STANDARD, NEW_CLEAR);
+    assert_eq!(sent, vec!["scheduleTransaction"], "one Destroy, never resumed");
+    session.resumed(FRESH);
+    let state = session.state.lock().unwrap();
+    assert!(state.activities.iter().any(|a| a.token == ROOT && a.finished));
+    let fresh = state.activities.iter().find(|a| a.token == FRESH).unwrap();
+    assert_eq!((fresh.activity.as_str(), fresh.finished), (STANDARD, false));
+    assert_eq!(state.ams.tasks.last().unwrap().activities, vec![FRESH]);
+}
+
+#[test]
+fn a_launch_overtaken_by_a_clear_is_destroyed_once_the_guest_reports_it() {
+    let session = Session::new();
+    session.resumed(ROOT);
+    session.start(ROOT, STANDARD, 0);
+    // STANDARD is still a placeholder; only ROOT can be torn down now.
+    let sent = session.start(ROOT, SINGLE_TOP_ACT, NEW_CLEAR);
+    assert_eq!(sent.len(), 2, "Pause + Destroy for ROOT: {sent:?}");
+    assert_eq!(session.state.lock().unwrap().ams.pending_finishes.len(), 1);
+    let sent = session.resumed(SECOND);
+    assert_eq!(sent.len(), 2, "Pause + Destroy for STANDARD: {sent:?}");
+    assert!(session.resumed(FRESH).is_empty());
+    let state = session.state.lock().unwrap();
+    assert!(state.ams.pending_finishes.is_empty());
+    assert_eq!(state.tops.get(&0), Some(&FRESH));
+    let live: Vec<&str> = state
+        .activities
+        .iter()
+        .filter(|a| !a.finished)
+        .map(|a| a.activity.as_str())
+        .collect();
+    assert_eq!(live, vec![SINGLE_TOP_ACT]);
 }
 
 #[test]
@@ -423,7 +727,7 @@ fn guest_clear_top_miss_creates_and_unmodelled_hit_refuses_before_mutation() {
 
 #[test]
 fn guest_unknown_flag_bit_refused_before_mutation() {
-    for flag in [NO_ANIMATION, i32::MIN] {
+    for flag in [NO_ANIMATION, i32::MIN, NEW_CLEAR | 1] {
         let mut ams = flags_ams();
         let err = atm_start_activity_wire(&mut ams, &component_intent(MAIN, flag), 0)
             .expect_err("unknown bit must fail");
@@ -453,15 +757,24 @@ fn host_open_url_launch_flags_cases() {
     assert!(!ams.activities[0].finished);
     assert!(ams.pending_launches.is_empty());
 
-    // 2. NEW_TASK | CLEAR_TASK refused before mutation on populated state.
-    let err = ams
-        .open_url("flags://app/main", None, None, NEW_TASK | CLEAR_TASK)
-        .expect_err("combined clearing refused");
-    assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API);
-    assert!(err.to_string().contains("0x10008000"), "{err}");
-    assert_eq!(ams.activities.len(), 1);
-    assert!(!ams.activities[0].finished);
-    assert!(ams.pending_launches.is_empty());
+    // 2. NEW_TASK | CLEAR_TASK clears the task, whatever the target's launch mode.
+    for (path, class) in [("main", MAIN), ("standard", STANDARD), ("singletask", SINGLE_TASK_ACT)] {
+        for _ in 0..2 {
+            let old = *ams.tasks[0].activities.last().unwrap();
+            let task = ams.tasks[0].id;
+            let _ = ams.take_pending_launches();
+            ams.new_intents.clear();
+            ams.pending_new_intents.clear();
+            let outcome = ams
+                .open_url(&format!("flags://app/{path}"), None, None, NEW_CLEAR | SINGLE_TOP)
+                .expect("task clearing deep link");
+            assert_eq!(outcome.delivery, OpenUrlDelivery::Launch, "{path}");
+            assert_eq!(outcome.task_id, task);
+            assert_eq!(ams.tasks.len(), 1);
+            assert_new_root(&ams, task, class);
+            assert_eq!(ams.take_pending_finishes(), vec![old], "{path}");
+        }
+    }
 
     // 3. CLEAR_TOP fresh miss creates target.
     let mut ct = flags_ams();
@@ -504,7 +817,7 @@ fn host_open_url_launch_flags_cases() {
     assert!(ct.pending_launches.is_empty());
 
     // 7. Unknown bit refused before mutation.
-    for flag in [NO_ANIMATION, i32::MIN] {
+    for flag in [NO_ANIMATION, i32::MIN, NEW_CLEAR | 1, NEW_CLEAR | MULTIPLE_TASK] {
         let err = ct
             .open_url("flags://app/main", None, None, flag)
             .expect_err("unknown bit refused");
