@@ -2562,8 +2562,11 @@ class MainFlowTest(unittest.TestCase):
               "clickable": True, "window_id": "w0"}
 
     # `reply` is the observe result. `inked` lists the striped rectangles of the screen.
-    # `launch(n)` returns the n-th launch reply: a result dict, or "timeout".
-    def _main(self, reply=None, inked=(), launch=None, names=("A",), environ=None, flags=()):
+    # `png` replaces that screen with the bytes of a file.
+    # `launch(n)` returns the n-th launch reply: a result dict, or "timeout". `error` in the
+    # dict makes the launch fail with that code.
+    def _main(self, reply=None, inked=(), launch=None, names=("A",), environ=None, flags=(),
+              png=None):
         envs, launches = [], []
 
         def pixel(x, y):
@@ -2588,10 +2591,18 @@ class MainFlowTest(unittest.TestCase):
                     (frames / "live-session.json").write_text(json.dumps(
                         {"steps": [{"boot_image": {"cache": state}}]}))
                     result["artifacts_dir"] = str(frames.parent)
+                if "error" in result:
+                    return 1, {"ok": False, "status": "error", "error": {
+                        "code": result["error"], "details": {
+                            "session_exit_path": str(frames / "session-exit.json")}}}, "", False
             elif "observe" in args:
                 result = reply or {"tree": {"nodes": [self.BUTTON]}}
                 if "--screenshot" in args:
-                    write_pixels_png(Path(args[args.index("--screenshot") + 1]), 200, 300, pixel)
+                    shot = Path(args[args.index("--screenshot") + 1])
+                    if png is None:
+                        write_pixels_png(shot, 200, 300, pixel)
+                    else:
+                        shot.write_bytes(png)
             return 0, {"ok": True, "status": "pass", "result": result}, "", False
 
         out = io.StringIO()
@@ -2642,22 +2653,44 @@ class MainFlowTest(unittest.TestCase):
 
     LOW = "[100,200][160,230]"
 
-    def _windows(self, high_nodes, inked, high_bounds=(20, 50, 180, 290), high_z=1, low=()):
+    def _windows(self, high_nodes, inked, high_z=1, low=()):
         nodes = [self._node("TextView", self.LOW, text="Cancel"), *low,
                  self._node("DecorView", "[20,50][180,290]", window_id="w1", children=[
                      dict(n, window_id="w1") for n in high_nodes])]
         windows = [{"id": "w0", "z": 0, "bounds": [0, 0, 200, 300]},
-                   {"id": "w1", "z": high_z, "bounds": list(high_bounds)}]
+                   {"id": "w1", "z": high_z, "bounds": [20, 50, 180, 290]}]
         return self._judge(nodes, inked, windows)
 
     def test_text_under_a_painted_higher_window_is_not_checked(self):
         title = self._node("TextView", "[30,60][120,90]", text="Forecast")
-        verdict, app = self._windows([title], [(30, 60, 120, 90)])
-        self.assertEqual(verdict, ("works", "-"))
-        self.assertEqual(app["native_text_in_covered_window"], ["text 'Cancel' rect " + self.LOW])
+        button = self._node("Button", "[110,250][170,280]", text="Close")
+        ink = [(30, 60, 120, 90), (110, 250, 170, 280)]
+        # A layout such as ReactSurfaceView is not an image, so it does not own that ink.
+        surface = self._node("com.facebook.react.runtime.ReactSurfaceView", "[0,0][200,300]")
+        for low in ((), [surface]):
+            verdict, app = self._windows([title, button], ink, low=low)
+            self.assertEqual(verdict, ("works", "-"))
+            self.assertEqual(app["native_text_in_covered_window"],
+                             ["text 'Cancel' rect " + self.LOW])
+
+    def test_text_beside_a_card_in_a_transparent_window_is_blank(self):
+        def judge(*labels):
+            return self._judge(
+                [self._node("TextView", "[20,60][160,90]", text="Balance"),
+                 self._node("DecorView", "[0,0][200,300]", window_id="w1", children=[
+                     dict(label, window_id="w1") for label in labels])],
+                [(20, 250, 160, 280)],
+                [{"id": "w0", "z": 0, "bounds": [0, 0, 200, 300]},
+                 {"id": "w1", "z": 1, "bounds": [0, 0, 200, 300]}])[0]
+
+        sheet = self._node("TextView", "[20,250][160,280]", text="Sheet title")
+        pane = self._node("FrameLayout", "[0,0][200,300]", content_desc="Bottom sheet")
+        self.assertEqual(judge(sheet), ("degraded", "BLANK_WEBVIEW"))
+        self.assertEqual(judge(pane, sheet), ("degraded", "BLANK_WEBVIEW"))
 
     def test_higher_window_without_own_ink_does_not_hide_blank_text(self):
         title = self._node("TextView", "[30,60][120,90]", text="Forecast")
+        button = self._node("Button", "[110,250][170,280]", text="Close")
         lower = self._node("TextView", "[30,60][120,90]", text="Lower title")
         ink = [(30, 60, 120, 90)]
         blank = ("degraded", "BLANK_WEBVIEW")
@@ -2665,12 +2698,12 @@ class MainFlowTest(unittest.TestCase):
         self.assertEqual(self._windows([self._node("View", "[30,60][120,90]",
                                                    content_desc="Logo")], [])[0], blank)
         # Transparent: the ink under the title belongs to the lower window.
-        self.assertEqual(self._windows([title], ink, low=[lower])[0], blank)
+        self.assertEqual(self._windows([title, button], ink, low=[lower])[0], blank)
         image = self._node("android.widget.ImageView", "[0,40][200,300]")
-        self.assertEqual(self._windows([title], ink, low=[image])[0], blank)
-        # The higher window does not cover the text, or is not higher.
-        self.assertEqual(self._windows([title], ink, high_bounds=(20, 50, 180, 190))[0], blank)
-        self.assertEqual(self._windows([title], ink, high_z=-1)[0], blank)
+        self.assertEqual(self._windows([title, button], ink, low=[image])[0], blank)
+        # The window is not higher. Its own texts are painted.
+        ink.append((110, 250, 170, 280))
+        self.assertEqual(self._windows([title, button], ink, high_z=-1)[0], blank)
 
     def _webview(self, over, inked):
         page = self._node("android.view.View", "[40,120][100,150]", text="Page", virtual=True)
@@ -2682,6 +2715,32 @@ class MainFlowTest(unittest.TestCase):
 
     def test_transparent_layout_containers_do_not_mask_a_painted_page(self):
         self.assertEqual(self._webview([], [self.PAGE]), ("works", "-"))
+
+    def test_hidden_node_does_not_mask_a_painted_page(self):
+        for hidden in ({"visible": False}, {"occluded": True}):
+            image = self._node("android.widget.ImageView", "[0,0][200,300]", **hidden)
+            self.assertEqual(self._webview([image], [self.PAGE]), ("works", "-"))
+            self.assertEqual(self._webview([image], []), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_damaged_screenshot_is_a_screenshot_failure(self):
+        def chunk(kind, body):
+            return (struct.pack(">I", len(body)) + kind + body
+                    + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
+
+        def png(width, height, raw):
+            return (b"\x89PNG\r\n\x1a\n"
+                    + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+                    + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+        whole = png(40, 40, b"".join(b"\0" + bytes([x % 2 * 255 for x in range(160)])
+                                     for _ in range(40)))
+        for name, data in (("cut header", whole[:20]), ("cut data", whole[:-30]),
+                           ("missing rows", png(40, 40, (b"\0" + bytes(160)) * 10)),
+                           ("no pixels", png(0, 0, b"")), ("empty", b"")):
+            with self.subTest(name=name):
+                doc, *_ = self._main(png=data)
+                self.assertEqual((doc["apps"][0]["result"], doc["apps"][0]["code"]),
+                                 ("degraded", "SCREENSHOT_FAILED"))
 
     def test_blank_page_under_layout_containers_is_degraded(self):
         self.assertEqual(self._webview([], []), ("degraded", "BLANK_WEBVIEW"))
@@ -2707,6 +2766,25 @@ class MainFlowTest(unittest.TestCase):
                          [("A.apk", None, None), ("A.apk", "built", True)])
         self.assertEqual([(a["boot_image_cache"], a["attempt_count"]) for a in doc["apps"]],
                          [("hit", 1), ("hit", 1)])
+
+    def test_crash_while_the_image_is_built_stays_the_first_result(self):
+        states = {1: "timeout", 2: {"image": "built", "error": "APP_CRASHED"}}
+        doc, launches, _envs, _out = self._main(
+            launch=lambda n: states.get(n, {"image": "hit"}), environ=self.SHARED)
+        app = doc["apps"][0]
+        self.assertEqual(launches, ["A", "A", "A"])
+        self.assertEqual((app["first_attempt_result"], app["result"], app["attempt_count"]),
+                         ("crash", "works", 2))
+        self.assertEqual([a["code"] for a in app["failed_attempts"]], ["APP_CRASHED"])
+        self.assertEqual((doc["summary"]["first_attempt_works"], doc["summary"]["final_works"],
+                          doc["summary"]["works_only_after_retry"]), (0, 1, ["A"]))
+
+    def test_hang_with_a_fallback_image_is_an_app_hang(self):
+        doc, *_ = self._main(launch=lambda n: "timeout" if n > 1 else {"image": "fallback"},
+                             environ=self.SHARED)
+        self.assertNotIn("boot_image_unready", doc["apps"][0])
+        self.assertEqual((doc["summary"]["app_hangs"], doc["summary"]["boot_image_unready"]),
+                         (1, 0))
 
     def test_rebuild_runs_again_at_most_once_per_app(self):
         doc, launches, _envs, _out = self._main(

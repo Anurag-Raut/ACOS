@@ -345,6 +345,8 @@ def _png_rows(path):
     bpp = 3 if color_type == 2 else 4
     raw = zlib.decompress(bytes(idat))
     stride = width * bpp
+    if not width or not height or len(raw) < height * (stride + 1):
+        raise ValueError("incomplete PNG")
     prev = bytearray(stride)
     rows = []
     off = 0
@@ -528,10 +530,6 @@ def pixel_region_stats(image, rect, masks=None):
 def node_bounds(node):
     if node.get("visible") is False or node.get("occluded") is True:
         return None
-    return _raw_bounds(node)
-
-
-def _raw_bounds(node):
     for key in ("visible_bounds", "bounds"):
         rect = parse_bounds(node.get(key))
         if rect is not None:
@@ -633,37 +631,42 @@ def _contains(outer, inner):
 
 
 def covered_by_window(node, nodes, image):
-    """Return True when a painted higher window covers the text of `node`.
+    """Return True when the painted content of a higher window covers the text of `node`.
 
-    The higher window must contain the text and must have a labelled node with ink of its
-    own. Ink where a lower window has content is ignored, because a transparent window
-    lets that content show through. An unlabelled lower leaf over the whole window counts
-    as content only when its class is image-like: Compose adds transparent ones.
+    The text must lie inside the box around the labelled nodes of the higher window. The
+    window bounds prove nothing, because a small card can be in a transparent full-screen
+    window. One of these nodes must have ink of its own. Ink where a lower window has
+    content is ignored, because a transparent window lets that content show through.
     """
     rect = node_bounds(node)
     window = node.get("_window")
     if rect is None or window is None:
         return False
     for top in {n["_window"] for n in nodes if n.get("_window")}:
-        if top[0] <= window[0] or not _contains(top[1], rect):
+        if top[0] <= window[0]:
             continue
+        labels = []
         below = []
-        for lower in nodes:
-            bounds = node_bounds(lower)
-            if bounds is None or not lower.get("_window") or lower["_window"][0] >= top[0]:
-                continue
-            if _is_labelled(lower) or IMAGE_CLASS_RE.search(str(lower.get("class") or "")) or not (
-                    lower.get("clickable") or _is_layout_container(lower)
-                    or _contains(bounds, top[1])):
-                below.append(bounds)
         for other in nodes:
-            if other.get("_window") != top or not _is_labelled(other):
-                continue
-            if is_webview_node(other) or other.get("virtual") is True:
-                continue
             bounds = node_bounds(other)
-            clipped = bounds and _clip_rect(bounds, image[0], image[1])
-            if not clipped:
+            if bounds is None or not other.get("_window"):
+                continue
+            if other["_window"] == top:
+                if (_is_labelled(other) and not is_webview_node(other)
+                        and other.get("virtual") is not True and not _contains(bounds, top[1])):
+                    labels.append(bounds)
+            elif other["_window"][0] < top[0] and (
+                    _is_labelled(other) or not _is_layout_container(other) and (
+                        IMAGE_CLASS_RE.search(str(other.get("class") or ""))
+                        or not (other.get("clickable") or _contains(bounds, top[1])))):
+                below.append(bounds)
+        if not labels or not _contains(
+                (min(b[0] for b in labels), min(b[1] for b in labels),
+                 max(b[2] for b in labels), max(b[3] for b in labels)), rect):
+            continue
+        for bounds in labels:
+            clipped = _clip_rect(bounds, image[0], image[1])
+            if clipped is None:
                 continue
             stats = pixel_region_stats(image, clipped, below)
             area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
@@ -791,7 +794,7 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 continue
             if other.get("virtual") is True and owners.get(other_index) == index:
                 continue
-            other_rect = _raw_bounds(other)
+            other_rect = node_bounds(other)
             if other_rect is not None:
                 dilated = (
                     other_rect[0] - WEBVIEW_INSET_MAX_PX,
@@ -803,8 +806,7 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                     continue
                 if not _is_layout_container(other):
                     masks.append(dilated)
-                elif _node_visible(other) and (
-                        not _contains(other_rect, clipped)
+                elif (not _contains(other_rect, clipped)
                         or other.get("window_id") != node.get("window_id")):
                     container_masks.append(dilated)
         text_ok = False
@@ -999,7 +1001,7 @@ def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, oth
         return "degraded", "CHROMIUM_ERROR_PAGE", "Chromium error page text %r" % error_text
     try:
         result = uniform_regions(nodes, shot_path, full_nodes, unchecked, other_window)
-    except (OSError, ValueError, zlib.error) as exc:
+    except (OSError, ValueError, zlib.error, struct.error) as exc:
         return "degraded", "SCREENSHOT_FAILED", "%s: %s" % (type(exc).__name__, exc)
     if result is not None:
         return "degraded", result[0], result[1]
@@ -1984,7 +1986,8 @@ def run_attempts(acos, entry, apk, env, timeout, pids, retries, image):
 
     Return the last attempt's record, with the first result and every earlier attempt.
     An attempt that built the boot image is recorded in `image["warmups"]` and is run
-    again, at most once per app. A `hang` before the image is ready is marked.
+    again, at most once per app. If it crashed, the crash stays the first result. A
+    `hang` before the image is ready is marked, unless the image falls back to LZ4.
     """
     failed = []
     rebuilt = False
@@ -2002,8 +2005,12 @@ def run_attempts(acos, entry, apk, env, timeout, pids, retries, image):
             rebuilt = True
             image["warmups"].append(dict(
                 attempt, apk=Path(apk).name, ok=result == "works", measured_attempt=True))
+            if result == "crash":
+                failed.append(attempt)
+                retries += 1
             continue
-        if result == "hang" and not image["ready"]:
+        if result == "hang" and not image["ready"] and not any(
+                w["boot_image_cache"] == "fallback" for w in image["warmups"]):
             attempt["boot_image_unready"] = True
         if result == "works" or len(failed) >= retries:
             break
