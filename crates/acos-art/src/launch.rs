@@ -4875,6 +4875,16 @@ fn send_config_command(
     ))
 }
 
+/// The refusal of a live LOCALE/DENSITY/THEME change. The Session Controller
+/// restored its own state; nobody checked the guest, which may have applied part
+/// of the change or may still apply it after the wait ended.
+fn config_refusal(cmd: &str, code: &str, error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false, "cmd": cmd, "code": code, "error": error,
+        "rollback": {"session_controller": "restored", "guest": "unknown"},
+    })
+}
+
 /// Apply a live display change to the WMS, run `send`, and restore the previous
 /// WMS state when the guest did not acknowledge the change.
 fn with_wms_rollback<S>(
@@ -13578,10 +13588,7 @@ fn interactive_serve(
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                             (state.night_mode, state.custom_night_mode_type) = previous_night;
                         }
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": code, "error": error,
-                            "rolled_back": true,
-                        });
+                        let reply = config_refusal(cmd, code, &error);
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
@@ -13701,17 +13708,14 @@ fn interactive_serve(
                                 "probe_seq": sample.seq,
                                 "frame_seq": latest_generation(live),
                                 "tree": sample.tree,
-                                "rolled_back": false,
+                                "rollback": {"session_controller": "kept", "guest": "applied"},
                             });
                             protocol_write(&reply);
                             evidence.push(reply);
                         }
                     }
                     Err((code, error)) => {
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": code, "error": error,
-                            "rolled_back": true,
-                        });
+                        let reply = config_refusal(cmd, code, &error);
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
@@ -13792,10 +13796,7 @@ fn interactive_serve(
                         evidence.push(reply);
                     }
                     Err((code, error)) => {
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": code, "error": error,
-                            "rolled_back": true,
-                        });
+                        let reply = config_refusal(cmd, code, &error);
                         protocol_write(&reply);
                         evidence.push(reply);
                     }

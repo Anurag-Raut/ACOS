@@ -569,6 +569,9 @@ struct KeystoreState {
     /// The guest's wall-clock offset (`ServiceHost::guest_clock_offset_ms`):
     /// key validity follows the clock the app sees after `set_time`.
     clock_offset_ms: Arc<AtomicI64>,
+    /// The activity manager's process table: `set_time` shifts only the primary
+    /// Guest App Process, so only that caller's pid gets the offset.
+    processes: Option<Arc<Mutex<crate::atms::AtmsState>>>,
 }
 
 struct KeystoreOwnerService {
@@ -623,6 +626,7 @@ impl KeystoreOwnerService {
         vault: Option<PathBuf>,
         pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
         clock_offset_ms: Arc<AtomicI64>,
+        processes: Option<Arc<Mutex<crate::atms::AtmsState>>>,
     ) -> Self {
         Self {
             state: KeystoreState {
@@ -637,12 +641,24 @@ impl KeystoreOwnerService {
                 op_seq: 0,
                 loaded: false,
                 clock_offset_ms,
+                processes,
             },
         }
     }
 
-    fn guest_now_ms(&self) -> i64 {
-        now_ms().saturating_add(self.state.clock_offset_ms.load(Ordering::Relaxed))
+    /// The wall clock process `caller_pid` sees: shifted for the primary Guest
+    /// App Process, the Host clock for every other or unrecorded process.
+    fn caller_now_ms(&self, caller_pid: i32) -> i64 {
+        let offset = self.state.clock_offset_ms.load(Ordering::Relaxed);
+        let shifted = offset != 0
+            && self.state.processes.as_ref().is_some_and(|processes| {
+                processes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .process(crate::atms::PRIMARY_PROCESS_TAG)
+                    .is_some_and(|primary| primary.pid == caller_pid)
+            });
+        now_ms().saturating_add(if shifted { offset } else { 0 })
     }
 
     fn session_nonce() -> [u8; 32] {
@@ -1650,7 +1666,7 @@ impl KeystoreOwnerService {
         let record = self
             .authorize(handle_id, generation, owner_uid, &owner_pkg)?
             .clone();
-        let now = self.guest_now_ms();
+        let now = self.caller_now_ms(caller_pid);
         let (effective_iv, effective_tag_len, effective_oaep) =
             match validate_operation_begin(&record, kind, &transform, &iv, tag_len, &oaep, now) {
                 Ok(value) => value,
@@ -1806,7 +1822,7 @@ impl KeystoreOwnerService {
         if let Err(refusal) = check_validity(
             &record.meta,
             op.kind == OpKind::CipherDecrypt,
-            self.guest_now_ms(),
+            self.caller_now_ms(caller_pid),
         ) {
             return Ok(OwnerReply::Operation {
                 op_id: 0,
@@ -4439,6 +4455,7 @@ impl Module for KeystoreModule {
                     .string(VAULT_DIR_KEY)
                     .filter(|value| !value.is_empty())
                     .map(PathBuf::from);
+                let processes = host.ams_state();
                 host.register_dynamic_named(
                     SERVICE_NAME,
                     SERVICE_DESCRIPTOR,
@@ -4446,6 +4463,7 @@ impl Module for KeystoreModule {
                         vault,
                         pms,
                         Arc::clone(host.guest_clock_offset_ms()),
+                        processes,
                     )),
                 );
             }

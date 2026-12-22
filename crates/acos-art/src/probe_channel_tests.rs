@@ -21,7 +21,6 @@
 
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::FromRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -505,11 +504,9 @@ fn missing_or_closed_rotate_writer_is_refused_before_wms_changes() {
     assert_eq!(missing, Err(RotateControlError::MissingWriter));
     assert!(!applied, "WMS action did not run without a writer");
 
-    let mut fds = [0i32; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    let read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-    let write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
-    drop(read_end);
+    let (write_end, read_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    read_end.shutdown(std::net::Shutdown::Read).unwrap();
+    let write_end = std::fs::File::from(std::os::fd::OwnedFd::from(write_end));
     let mut channel = GuestProbeChannel::fifo(write_end);
     let mut applied = false;
     let closed = rotate_after_control(Some(&mut channel), 1, deadline, || {

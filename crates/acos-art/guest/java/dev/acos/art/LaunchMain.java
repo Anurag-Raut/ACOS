@@ -2596,10 +2596,6 @@ public final class LaunchMain {
             }
             java.util.Map<?, ?> map = (java.util.Map<?, ?>) activities;
             final IBinder currentToken = currentToken();
-            Object currentRecord = currentToken == null ? null : map.get(currentToken);
-            if (currentRecord == null) {
-                throw new IllegalStateException("no ActivityClientRecord for token");
-            }
             java.util.ArrayList<Object[]> pairs = new java.util.ArrayList<Object[]>();
             for (java.util.Map.Entry<?, ?> entry : map.entrySet()) {
                 Object rec = entry.getValue();
@@ -2699,7 +2695,7 @@ public final class LaunchMain {
                     hac.invoke(thread, args);
                     rung = "handleActivityConfigurationChanged";
                 }
-                if (token == currentToken) {
+                if (token == currentToken || currentRung.isEmpty()) {
                     currentRelaunch = relaunch;
                     currentRung = rung;
                     currentHandled = handled;

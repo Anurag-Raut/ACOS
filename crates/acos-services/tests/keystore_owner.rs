@@ -4709,6 +4709,14 @@ fn shifted_session(scratch: &Scratch, offset_ms: i64) -> (SessionModules, Binder
     let binder = keystore_binder(&mut session);
     set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
     session
+        .host_mut()
+        .ensure("android.app.IActivityTaskManager")
+        .expect("activity task manager")
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<acos_services::atms::AtmsService>())
+        .expect("AtmsService")
+        .note_process_started(0, OWNER_PKG, OWNER_UID as i32, 2001);
+    session
         .host()
         .guest_clock_offset_ms()
         .store(offset_ms, std::sync::atomic::Ordering::Relaxed);
@@ -4718,6 +4726,7 @@ fn shifted_session(scratch: &Scratch, offset_ms: i64) -> (SessionModules, Binder
 fn begin_mac(
     session: &mut SessionModules,
     binder: BinderId,
+    pid: i32,
     alias: &str,
     validity: (i64, i64, i64),
 ) -> OpReply {
@@ -4725,7 +4734,7 @@ fn begin_mac(
         session,
         binder,
         OWNER_UID,
-        2001,
+        pid,
         import_parcel(
             OWNER_PKG,
             alias,
@@ -4748,7 +4757,7 @@ fn begin_mac(
         session,
         binder,
         OWNER_UID,
-        2001,
+        pid,
         OWNER_PKG,
         key.handle_id,
         key.generation,
@@ -4767,7 +4776,7 @@ fn key_validity_follows_a_guest_clock_set_forward() {
 
     let valid = (guest_now - 1_000, guest_now + HOUR_MS, 0);
     let begun = expect_op_status(
-        begin_mac(&mut session, binder, "fwd-valid", valid),
+        begin_mac(&mut session, binder, 2001, "fwd-valid", valid),
         op_status::OK,
     );
     expect_op_status(
@@ -4783,18 +4792,18 @@ fn key_validity_follows_a_guest_clock_set_forward() {
         op_status::OK,
     );
     expect_op_status(
-        begin_mac(&mut session, binder, "fwd-expired", (0, guest_now - HOUR_MS, 0)),
+        begin_mac(&mut session, binder, 2001, "fwd-expired", (0, guest_now - HOUR_MS, 0)),
         op_status::KEY_EXPIRED,
     );
     expect_op_status(
-        begin_mac(&mut session, binder, "fwd-future", (guest_now + HOUR_MS, 0, 0)),
+        begin_mac(&mut session, binder, 2001, "fwd-future", (guest_now + HOUR_MS, 0, 0)),
         op_status::KEY_NOT_YET_VALID,
     );
 
     // A key that expires while an operation is open is refused at its end.
     let ending = (0, guest_now + HOUR_MS, 0);
     let open = expect_op_status(
-        begin_mac(&mut session, binder, "fwd-ending", ending),
+        begin_mac(&mut session, binder, 2001, "fwd-ending", ending),
         op_status::OK,
     );
     session
@@ -4823,16 +4832,67 @@ fn key_validity_follows_a_guest_clock_set_backward() {
 
     let valid = (guest_now - 1_000, guest_now + HOUR_MS, 0);
     expect_op_status(
-        begin_mac(&mut session, binder, "back-valid", valid),
+        begin_mac(&mut session, binder, 2001, "back-valid", valid),
         op_status::OK,
     );
     expect_op_status(
-        begin_mac(&mut session, binder, "back-expired", (0, guest_now - HOUR_MS, 0)),
+        begin_mac(&mut session, binder, 2001, "back-expired", (0, guest_now - HOUR_MS, 0)),
         op_status::KEY_EXPIRED,
     );
     expect_op_status(
-        begin_mac(&mut session, binder, "back-future", (guest_now + HOUR_MS, 0, 0)),
+        begin_mac(&mut session, binder, 2001, "back-future", (guest_now + HOUR_MS, 0, 0)),
         op_status::KEY_NOT_YET_VALID,
+    );
+}
+
+/// `set_time` does not reach a secondary process of the same package, nor a
+/// process the activity manager has no record of: both keep the Host clock.
+#[test]
+fn key_validity_uses_the_host_clock_for_a_secondary_process() {
+    let scratch = Scratch::new("clocksecondary");
+    let (mut session, binder) = shifted_session(&scratch, 24 * HOUR_MS);
+    session
+        .host_mut()
+        .ensure("android.app.IActivityTaskManager")
+        .expect("activity task manager")
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<acos_services::atms::AtmsService>())
+        .expect("AtmsService")
+        .note_process_started(1, OWNER_PKG, OWNER_UID as i32, 2002);
+    let host_now = host_now_ms();
+    let valid = (host_now - 1_000, host_now + HOUR_MS, 0);
+
+    for (pid, name) in [(2002, "secondary"), (2003, "unrecorded")] {
+        let begun = expect_op_status(
+            begin_mac(&mut session, binder, pid, &format!("{name}-valid"), valid),
+            op_status::OK,
+        );
+        expect_op_status(
+            owner_finish(
+                &mut session,
+                binder,
+                OWNER_UID,
+                pid,
+                OWNER_PKG,
+                begun.op_id,
+                b"data",
+            ),
+            op_status::OK,
+        );
+        expect_op_status(
+            begin_mac(
+                &mut session,
+                binder,
+                pid,
+                &format!("{name}-expired"),
+                (0, host_now - HOUR_MS, 0),
+            ),
+            op_status::KEY_EXPIRED,
+        );
+    }
+    expect_op_status(
+        begin_mac(&mut session, binder, 2001, "primary-expired", valid),
+        op_status::KEY_EXPIRED,
     );
 }
 

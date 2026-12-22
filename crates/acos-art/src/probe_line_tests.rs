@@ -549,6 +549,14 @@
             theme(&state, Duration::from_secs(30)),
             (Err("GUEST_CONFIG_FAILED"), 0x11)
         );
+        assert_eq!(
+            config_refusal("set_theme", "GUEST_CONFIG_FAILED", "boom"),
+            serde_json::json!({
+                "ok": false, "cmd": "set_theme", "code": "GUEST_CONFIG_FAILED", "error": "boom",
+                "rollback": {"session_controller": "restored", "guest": "unknown"},
+            }),
+            "a refusal never claims that the guest was restored"
+        );
         feed(&state, "ACOSPROBE {\"seq\":4,\"theme_cmd\":{\"done\":1,\"failed\":0,\"error\":\"\"},\"tree\":{\"nodes\":[]}}\n");
         assert_eq!(theme(&state, Duration::from_secs(30)), (Ok(4), 0x21));
     }

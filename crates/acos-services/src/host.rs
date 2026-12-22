@@ -1950,7 +1950,7 @@ impl ServiceHost {
 
     /// The activity manager's state, when the session has one (constructed on
     /// first use).
-    fn ams_state(&mut self) -> Option<std::sync::Arc<Mutex<crate::atms::AtmsState>>> {
+    pub(crate) fn ams_state(&mut self) -> Option<std::sync::Arc<Mutex<crate::atms::AtmsState>>> {
         let object = self.ensure("android.app.IActivityTaskManager").ok()?;
         object
             .as_any_mut()
