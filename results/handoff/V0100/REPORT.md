@@ -6806,3 +6806,87 @@ e00bb74f4fd84e53cfac643b2fa0a78b0d9b3bec3a90713d0ff3e57b164e508e  dex/classes.de
 3f47c281514cd2f5b967be45471e2930a61bbaafea12fca7c0c204e058464857  lib/libz2fork.so
 11e07ce6026c8cc8ab76806f2f60b9e3973bb5951bc8868e4d1f25a3996273a5  lib/libacos_seccomp_guest.so
 ```
+
+## Q-r3 · Final 50-app compatibility sweep (`v0100/finish-q-r3`)
+
+### Summary
+
+| Item | Result |
+|---|---|
+| Base | `eb11a8a916dabb34df805b19c9c0a831d0cc49ba` (`origin/release/0.10.0`) |
+| Branch | `v0100/finish-q-r3` |
+| Scope | Final 50-app replay with default services; **no product, fixture, runner, classifier, or threshold changes**; only this report was committed |
+| Runner self-test | `python3 tools/compat/test_run_app_set.py`: `Ran 104 tests in 24.334s; OK` |
+| Release build | `release_build` exit 0 (`10:04:22Z`–`10:05:36Z`, 1m13s) |
+| Release binaries (`binaries.sha256`) | `acos` `06a130a7be295fe9652fb49c34411d0baf26c93bab6f9876244e8a068959dc24`; `acos-art` `ee0b41cc28897079b8b38123147008045f98ec50049012d0d491ca6f2cce8561`; `acos-webview` `69a24f0c504e5618d74c79f6e5971104b70d78599f761e605fa08408f7bf6d90` |
+| Binaries checksum | `sha256sum -c "$run/binaries.sha256"` passed before every batch |
+| System fixtures | `ACOS_APP_ONLY="permissioncontroller systemui launcher settings webview-provider"` built before batches; `permissioncontroller.apk` `16865` B `566b77abb3d98d4b13d45cd49ebffb550054d9af2eb0dca8eab529c4365f8391`, `systemui.apk` `12757` B `541e5891b71e0cb320330056133aef5a91f617922003a5ff904394de53f5d80b`, `launcher.apk` `16856` B `2532371bbad905186ce9456a026b41bf5d24874798b2018ddf8284fa920e1edd`, `settings.apk` `16856` B `4b0e5fdaac710233eabfc13b5203e89963d054659c10ce30676c9918a4ea3bd1`, `webview-provider.apk` `61843` B `47cde9c7357a5369e4aec0ebaadfde3cb9692bf73b25b017ed8317efc153a4b7`; all 5 non-empty |
+| Pinned APK baseline | `(cd /home/user/acos-evidence/v0100/sweep && sha256sum -c S-baseline.sha256)` → `S-baseline.json: OK` |
+| Sweep completion | **10/10 batches** (`0..9`), 50/50 apps, 0 `HARNESS_ERROR`, 0 `SHA256_MISMATCH`, all 50 `session_exit_path` files valid non-empty JSON objects, 41/41 `works` rows passed tree/PNG/taps/session-exit checks |
+| Raw 50-app count | **41 works, 6 crash, 2 degraded, 1 launched** — **target 42/50 (84%) missed by 1** |
+| Public 49-row count | **40 works, 6 crash, 2 degraded, 1 launched** (private row: RefApp control, `works`) |
+| S-baseline / original | 22 works, 26 crash, 1 degraded, 1 launched (public 49: 21 works); original `sweep.json` and `S-baseline.json` agree on all 50 rows |
+| Q-r2 comparison | 37 works → 41 works: **+5 promotions**, **1 lost prior work** (Markor 2026.10.0); net +4 |
+| Promotions vs Q-r2 | **5**: Jitsi Meet 26.5.0, K-9 Mail 26.0, KeePassDX 4.6.1, ReadYou 0.16.2, VLC 3.7.2 |
+| Lost prior works | **1**: Markor 2026.10.0 (`works` in S-baseline and Q-r2 → `crash`/`APP_CRASHED` in Q-r3) |
+| Mandatory 5 apps | **5/5 `works`** (Element X, Fossify Music Player, Open Camera, RunnerUp, Wire) |
+| Original 10 controls | **10/10 `works`** |
+| Hash reconciliation | `jq` true: 50 unique SHA-256s sorted equal both `S-baseline.json` and original `sweep.json` |
+| Q.md required/lost `jq` bar | **false** (exit 1): mandatory 5 are all `works`, but Markor is a prior S-baseline work no longer `works` |
+| Layout and diff | `tools/verify/check-layout.sh`: `check-layout: ok`; `git diff --check` clean |
+| Local evidence | `/home/user/acos-evidence/v0100/Q-r3/` (`SWEEP.md`, `sweep.json`, `binaries.sha256`, `run/`, logs); prior `sweep/`, `Q/`, `Q-r2/` untouched |
+
+### Commands and artifacts
+
+- `ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh`; `ln -sfn /home/user/acos/.cache/webview .cache/webview`
+- `source tools/dev/agent-env.sh`; `export CARGO_TARGET_DIR="$PWD/.cache/target"`; private `ACOS_SESSION_SOCKET` / `ACOS_WEBVIEW_BROKER_SOCKET` / `ACOS_ART_BIN` / `ACOS_WEBVIEW_BIN` / `PATH` / `ACOS_FONT_DIR` / `ACOS_WEBVIEW_CACHE` per Q.md (slice `v0100-finish-q-r3`)
+- `finish_capacity`, `release_guard`, `release_build`, `art_run` as in Q.md; capacity checked before every batch (disk stayed ≤ 84%; duplicate regenerated ART boot caches were hardlinked across archived pids, preserving content)
+- `python3 tools/compat/test_run_app_set.py` → `Ran 104 tests in 24.334s; OK` (`Q-tests.log`)
+- `release_build` → exit 0 (`Q-build.log`)
+- `ACOS_APP_ONLY="permissioncontroller systemui launcher settings webview-provider" release_guard bash tools/build/build-apps.sh` → exit 0 (`Q-fixtures.log`), 5 APKs verified non-empty with sizes/hashes above
+- `(cd /home/user/acos-evidence/v0100/sweep && sha256sum -c S-baseline.sha256)` → `S-baseline.json: OK` (`Q-baseline-check.log`)
+- `run="/home/user/acos-evidence/v0100/Q-r3/run"`; batches 0..9 used disjoint 5-row manifests `$run/$n.tsv` from `apps.tsv` with default services, no extra flags, `art_run python3 tools/compat/run-app-set.py --acos "$CARGO_TARGET_DIR/release/acos" --apk-dir /home/user/acos/.cache/compat-apks --manifest "$run/$n.tsv" --timeout 180 --keep-scratch --json-out "$run/batch-$n.json"`, exact Q.md `jq` assertions, and `touch "$run/batch-$n.ok"`; timestamps in `Q-sweep-console.log`
+- `jq -s '{apps:([.[].apps[]]|sort_by(.sha256))}' "$run"/batch-{0..9}.json > "$run/sweep.json"`; copied to `/home/user/acos-evidence/v0100/Q-r3/sweep.json`; reconciliation outputs in `Q-reconcile.log`
+- Scratch/session evidence archived under `run/compat-run/<pid>/sessions/...` (10 pid trees × 5 sessions); worktree `.cache/compat-run` and `.cache/target` cleaned after evidence collection
+- Report path: `/home/user/acos-evidence/v0100/Q-r3/SWEEP.md`; logs and raw artifacts remain outside Git under `/home/user/acos-evidence/v0100/Q-r3/`
+
+### Promotions over Q-r2 (5, verified app UI; no false passes)
+
+| App | Q-r2 | Q-r3 | First frame / wall (ms) | Tree/frames | Verified UI and session evidence |
+|---|---|---|---|---|---|
+| ReadYou 0.16.2 | `crash`/`APP_CRASHED` | `works` | 4203 / 4547 | 2 tree files, 5 PNG frames | Previous `WallpaperManager.getWallpaperColors` NPE gone; own `me.ash.reader` `MainActivity` reached and `Allow me.ash.reader to access?` (`show notifications`, `Deny`, `Allow`) permission dialog; `outcome=ok`, `guest_exit=0`, 2 taps OK, fresh 1080×2400 frame |
+| K-9 Mail 26.0 | `crash`/`APP_CRASHED` | `works` | 607 / 843 | 3 tree files, 5 PNG frames | Own UI `K-9 Mail`, `Get started`, `Import K-9 settings`, then import sheet `Select file`/`Scan QR code`/`Import from app`/`OK`; `outcome=ok`, `guest_exit=0`, 2 taps OK, fresh frames |
+| KeePassDX 4.6.1 | `degraded`/`AMBIGUOUS_SELECTOR` | `works` | 4471 / 4733 | 3 tree files, 5 PNG frames | Own UI `KeePass DX Pro`, `Create new vault`, `Open existing vault`, `Screenshot mode`; then file-manager notice (`A file manager that accepts the ACTION_CREATE_DOCUMENT and ACTION_OPEN_DOCUMENT intent action is required...`, `FILE MANAGER`, `Cancel`); `outcome=ok`, `guest_exit=0`, 2 taps OK; sole unsupported API `IActivityTaskManager::startActivity` is logged non-fatally |
+| Jitsi Meet 26.5.0 | `crash`/`APP_CRASHED` | `works` | 479 / 1658 | 4 tree files, 5 PNG frames | Own UI `Jitsi Meet`, `Enter room name`, empty recent-list text, tabs `Recent`/`Calendar`/`Settings`; later trees contain typed room-name text; `outcome=ok`, `guest_exit=0`, 2 taps OK; 233 non-fatal unsupported audio/media APIs, negative `AudioTrack::getMinFrameCount`/`getMinBufferSize` logs remain but no crash |
+| VLC 3.7.2 | `crash`/`NO_FRESH_FRAME` | `works` | 4938 / 5140 | 3 tree files, 5 PNG frames | Own UI `Welcome to VLC!`, then media permission screen (`Permission`, `VLC needs your permission to access media on your device`, `NEXT`, `SKIP`); `libvlc 3.0.25 Vetinari` loaded; `outcome=ok`, `guest_exit=0`, 2 taps OK; 3 non-fatal unsupported APIs |
+
+### Mandatory 5 and original 10 controls
+
+- **Element X 26.12.0** (`e5108e9a64f5746eedab1192f24258daf02cf812c43982bad06c768221babdae`): `works` (`tree 6 nodes, 2 tap(s) OK`, first frame `1122` ms, wall `2161` ms, `outcome=ok`, `guest_exit=0`); own UI `Be in your element` → QR link screen → camera permission dialog; 3 tree files, 5 frames.
+- **Fossify Music Player 1.8.6** (`bdc2adc4e75399838eebda71b53906902ab7db2df8674d9f8700bb85b17c7b92`): `works` (`tree 6 nodes, 2 tap(s) OK`, `500`/`816` ms, `outcome=ok`, `guest_exit=0`); audio permission dialog (`Allow org.fossify.musicplayer to access?`, `read audio files from shared storage`); 2 tree files, 5 frames.
+- **Open Camera 1.57** (`4a9c6d8c98d536e8858bb15c15aa405124e4190a23fe641e6e53cbeb35a930d9`): `works` (`tree 6 nodes, 2 tap(s) OK`, `3997`/`4320` ms, `outcome=ok`, `guest_exit=0`); camera permission dialog (`Allow net.sourceforge.opencamera to access?`, `take pictures and videos`); 2 tree files, 5 frames.
+- **RunnerUp 2.11.0.1** (`aea035d36c59cb7c88ad88a42f507054125cd18b97b06e5ce0b4b82ecf771824`): `works` (`tree 20 nodes, 2 tap(s) OK`, `441`/`667` ms, `outcome=ok`, `guest_exit=0`); own workout UI (`Running`, `Basic`, `Interval`, `Advanced`, `Audio cue settings`, `Target pace`, `GPS off`); 3 tree files, 5 frames.
+- **Wire 4.36.0** (`213aec73871210e267b96fd287a9f30dee179805a5c23b9fe9b487d0afd9b085`): `works` (`tree 4 nodes, 2 tap(s) OK`, `1024`/`1604` ms, `outcome=ok`, `guest_exit=0`); own onboarding (`EMAIL OR SSO CODE`, `Enter your email to start!`, `Next`); 2 tree files, 5 frames.
+- **10 original controls**: RefApp dev-f52df4f (control), Jerboa 0.0.88, Joplin 3.7.14, Breezy Weather 6.2.2, Material Files 1.7.5, Tusky 33.1, Fossify Gallery 1.14.3, NewPipe 0.29.3, Aves 1.15.14, FluffyChat 2.11.6 — **all 10 `works`**, no control lost.
+
+### Remaining non-working applications (9: 6 crash, 2 degraded, 1 launched)
+
+| App | Q-r3 result/code | Downstream cause / noted behavior |
+|---|---|---|
+| Markor 2026.10.0 | `crash`/`APP_CRASHED` | **Regression vs S-baseline and Q-r2**: `MainActivity.onPause` → `WrMarkorWidgetProvider.updateLauncherWidgets` → `UnsupportedOperationException: unsupported Android API: com.android.internal.appwidget.IAppWidgetService code 17 (notifyAppWidgetViewDataChanged)`; guest exits 1 before first live frame; non-fatal async `code 18 (getInstalledProvidersForProfile)` warning also logged |
+| AnkiDroid 2.25.3 | `degraded`/`GUEST_EXITED` | Exit status 10: ACRA catches `IllegalArgumentException: bad request for android.app.IActivityTaskManager::startActivity ... no parcelable codec for br7` from `DeckPicker`; ACRA `DialogInteraction` then fails with bundle `VAL_* tag 21`; own intro labels observed (`Study less`, `Remember more`, `Get started`, `Sync from AnkiWeb`); **LeakCanary is not launched** (0 logcat/logd/session-exit hits) |
+| Element Classic 1.6.62 | `crash`/`APP_CRASHED` | `IllegalArgumentException: bad request for android.app.IActivityTaskManager::startActivity: arg 3 ... no parcelable codec for im.vector.app.features.MainActivityArgs` (attribution moved from Q-r2 `IActivityManager::getIntentSenderWithFeature` / `HomeActivityArgs`) |
+| Tuta Calendar 375.261202.1 | `crash`/`APP_CRASHED` | `ACOS WebView provider: CookieManager.setAcceptCookie(false) cannot be honoured: the session Chromium context has no global cookie-disable control` |
+| Unitto Titanium yellow | `degraded`/`BLANK_WEBVIEW` | `text 'No history' rect [437,296][643,307] is uniform (1 colours, 0.00% non-dominant, 0 ink px, 0 edge px)`; own UI labels present; code changed from Q-r2 `AMBIGUOUS_SELECTOR`, still non-working |
+| Vinyl Music Player 1.11.0 | `crash`/`APP_CRASHED` | `RuntimeException: Unable to create service ...MusicService: PackageManager$NameNotFoundException: android` at `PackageValidator.getSystemSignature`; media services proceed past `IAudioFlingerService` codes 23/35/36 and `IAppWidgetService code 18` (4 unsupported APIs); differs from Q-r2 `AppWidgetManager.getAppWidgetIds` NPE |
+| WiFiAnalyzer 3.3.1 | `crash`/`APP_CRASHED` | `NullPointerException: Object.getClass() on null` at `MainActivity.onCreate` |
+| KDE Connect 1.37.6 | `crash`/`APP_CRASHED` | `RuntimeException: Unable to create service BackgroundService: NullPointerException: Object.getClass() on null` at `MdnsDiscovery.<init>` |
+| Twire 2.12.3 | `launched`/`-` | `no tappable targets`; own `Welcome to`/`Twire` UI, `outcome=ok`, `guest_exit=0`; no clickable visible node (visibility behavior unchanged) |
+
+Additional notes: **F-Droid 2.0.3** is `works`; ACRA logs `ACRA is enabled for org.fdroid.fdroid, initializing...` with no fatal exception (same as Q-r2). **Jitsi Meet** is `works` with its negative audio buffer query warnings and 233 non-fatal unsupported APIs still present. **Vinyl** still reaches `MusicService.onCreate` but now fails at `PackageValidator` `NameNotFoundException: android` rather than the Q-r2 `AppWidgetManager` NPE; its three `IAudioFlingerService` codes 23/35/36 remain non-fatal.
+
+### Target miss and release decision
+
+- Raw integrated default replay is **41/50 works (82.0%)**, public **40/49 (81.6%)**, versus the **42/50 (84%)** target: **miss by 1**. Q-r2 had 37/50; Q-r3 gains the 5 expected promotions and loses Markor. No classifier threshold, service flag, fixture, or runner was changed.
+- Markor 2026.10.0 is a genuine lost prior work caused by `IAppWidgetService code 17 (notifyAppWidgetViewDataChanged)` during `MainActivity.onPause`. It needs a release decision or a follow-up fix; this sweep does not treat the miss as a pass.
+- Evidence handling: prior `/home/user/acos-evidence/v0100/sweep/`, `/home/user/acos-evidence/v0100/Q/`, and `/home/user/acos-evidence/v0100/Q-r2/` were not modified. Q-r3 raw evidence is preserved under `/home/user/acos-evidence/v0100/Q-r3/`. Cleaned only this worktree's `.cache/target` and `.cache/compat-run` after copying evidence.
