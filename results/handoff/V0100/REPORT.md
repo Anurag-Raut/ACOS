@@ -6923,3 +6923,76 @@ OpenTracks transient frame note: the first batch 9 attempt (`batch-9-first-attem
 | Tuta Calendar 375.261202.1 | crash/APP_CRASHED | `ACOS WebView provider: CookieManager.setAcceptCookie(false) cannot be honoured: the session Chromium context has no global cookie-disable control` at `AcosCookieManager.setAcceptCookie:57` |
 
 No product, fixture, runner, classifier, or threshold changes were made. Full 50-app comparison is in `/home/user/acos-evidence/v0100/Q-r4/SWEEP.md`.
+
+## R
+
+Freeze release candidate for ACOS v0.10.0 on branch `v0100/finish-r`.
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-r` |
+| Base | `91d10b5da3f609cd1a4dde751e24d0e716718184` (`origin/release/0.10.0`) |
+| Changed files | `Cargo.toml`, `Cargo.lock`, `tools/build/build-negative-apps.sh`, `STATUS.md`, `docs/explorer/explorer.html`, `docs/explorer/TODO.md`, `results/release/v0.10.0-NOTES.md` (new), `results/release/v0.10.0-TRACKER.md`, `results/handoff/V0100/REPORT.md` |
+| Scope | Version, negative fixture builder, release notes, tracker, status, explorer and this report only; no Rust/C/Java runtime changes |
+| Release build | `release_build` exit 0 (`Finished release profile [optimized] target(s) in 1m 10s`); existing warnings only (`release-build.log`) |
+| Negative builder, missing key | Exit 1 with `build-negative-apps: error: missing debug keystore (.../fixtures/build/apps/debug.p12); run tools/build/build-apps.sh first` (`negative-missing-key.log`) |
+| Fresh positive fixtures | Exit 0 from fresh `fixtures/build`: 71 APKs (70 fixture apps plus `webview-provider.apk`) and `fixtures/build/apps/debug.p12` (`positive-build.log`) |
+| Fresh negative fixtures | Exit 0: `broken-wrong-text.apk`, `broken-crash.apk`, `broken-missing-symbol.apk`; 74 total APKs in `fixtures/build/apps` (`negative-build.log`) |
+| Cargo diff | `Cargo.toml` workspace version `0.9.1 -> 0.10.0`; `Cargo.lock` 30 `acos-*` entries `0.9.1 -> 0.10.0`; 0 non-`acos-*` changes; `miniz_oxide 0.9.1` unchanged |
+| Explorer | 10 domains, 21 components, 83 concepts, 32 relationships, 23 ADRs, 7 flows, 84 glossary terms; 354 repo/flow refs (195 unique paths), 0 missing; 0 external URLs/scripts; 0 literal `</script>` in `#app-data`; inline script passes `node --check` (`explorer-check.log`) |
+| Release docs | `acos-mcp` docs 1/1, `documentation_args` 4/4, `guide` 14/14; `acos-services` `modules_doc` 2/2; `check-layout: ok`; exit 0 (`release-docs.log`) |
+| Status and whitespace | `tools/verify/status-check.sh` OK (0 commits behind at base); `git diff --check` clean |
+| Archive | `/home/user/acos-evidence/v0100/R/` |
+
+### Commands
+
+```bash
+git fetch origin release/0.10.0 && git checkout -B v0100/finish-r 91d10b5da3f609cd1a4dde751e24d0e716718184
+ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh
+ln -sfn /home/user/acos/.cache/webview .cache/webview
+source /tmp/opencode/r-env.sh   # agent-env + CARGO_TARGET_DIR + sockets + finish_capacity/release_guard/release_build/release_docs
+release_build 2>&1 | tee /home/user/acos-evidence/v0100/R/release-build.log
+
+# Missing-key failure with an empty fixtures/build/apps directory:
+rm -rf fixtures/build && mkdir -p fixtures/build/apps
+release_guard tools/build/build-negative-apps.sh 2>&1 | tee /home/user/acos-evidence/v0100/R/negative-missing-key.log
+
+# Fresh positive and negative fixture builds:
+rm -rf fixtures/build && mkdir -p fixtures/build
+release_guard tools/build/build-apps.sh 2>&1 | tee /home/user/acos-evidence/v0100/R/positive-build.log
+release_guard tools/build/build-negative-apps.sh 2>&1 | tee /home/user/acos-evidence/v0100/R/negative-build.log
+
+# Explorer JSON, repo_refs/excerpt/flow paths, external URL, close-script and JS checks:
+python3 <explorer validation> > /home/user/acos-evidence/v0100/R/explorer-check.log
+node --check /tmp/opencode/explorer-inline.js
+
+release_docs 2>&1 | tee /home/user/acos-evidence/v0100/R/release-docs.log
+tools/verify/check-layout.sh
+tools/verify/status-check.sh
+git diff --check
+```
+
+`release_docs` expands to:
+
+```bash
+cargo test -p acos-mcp --test docs --test guide --test documentation_args
+cargo test -p acos-services --test modules_doc
+tools/verify/check-layout.sh
+```
+
+### Cargo diff summary
+
+- `Cargo.toml`: `[workspace.package] version` changed from `0.9.1` to `0.10.0`.
+- `Cargo.lock`: 30 package blocks named `acos-*` changed from `0.9.1` to `0.10.0` (30 removed and 30 added version lines). No third-party package changed; `miniz_oxide` stays `0.9.1`.
+- `tools/build/build-negative-apps.sh`: `KEYSTORE` now uses `$BUILD_DIR/debug.p12` (same path, alias `androiddebugkey`, and password `android` as `build-apps.sh`); the error message names the exact missing path and keeps `missing debug keystore`.
+
+### Release documentation
+
+- `results/release/v0.10.0-NOTES.md` covers WebView navigation/popups/cache, battery 20/25 thresholds, broadcast identity/policy, labelled scripted FCM, emulator controls, Q-r4 results (42/50 works = 84.0%; 41/49 public = 83.7%; 5/5 mandatory; 10/10 controls; 0 lost; Markor regression and `Q-fix-appwidget`; OpenTracks retry preservation; AnkiDroid honest `degraded`; remaining 8 non-works), orientation U1-U4/U-fix, themes T1-T2 and `@bool`, first-use `media.session`/`security.keystore` costs with the withdrawn shared-root `c=5` disclosure, Session-private storage X with no unrestricted shared storage claim, `gms: microg` contract and MG0B/MG1-MG9 costs, review gates, OSS-AUDIT as a separate preparation release, and L/M/G pending on the frozen SHA.
+- `results/release/v0.10.0-TRACKER.md` marks the completed slices, Wave 2 CW-1..CW-6/CW-FIX/CW-FIX-B4, Q-r3, `Q-fix-appwidget`, Q-r4, and R freeze; owner decisions Option B Wave 2, OSS-AUDIT separate prep release, and `net.wifi` off by default are preserved.
+- `STATUS.md` records the v0.10.0 release candidate facts. `docs/explorer/TODO.md` and `docs/explorer/explorer.html` state the v0.10.0 snapshot and feature coverage; the explorer keeps every `repo_refs`, flow source, and excerpt path valid on disk.
+- No release metrics baseline or isolated metrics result is claimed in R. L (lead regression), M (isolated metrics vs v0.9.1), and G (final review) remain pending on frozen SHA `91d10b5da3f609cd1a4dde751e24d0e716718184`.
+
+### Evidence archive
+
+`/home/user/acos-evidence/v0100/R/` contains `release-build.log`, `negative-missing-key.log`, `positive-build.log`, `negative-build.log`, `release-docs.log`, and `explorer-check.log`. No PR was opened for this slice.
