@@ -1672,11 +1672,11 @@ fn explicit_load_after_create_wins_over_initial_url() {
         "second page"
     );
     let urls = intercept_urls(&guest);
-    let first_at = urls.iter().position(|url| url == first);
-    let second_at = urls.iter().position(|url| url == second);
+    // The broker sends each intercept from its own thread, so their arrival
+    // order proves nothing. The page above proves which load won.
     assert!(
-        first_at.is_some() && second_at.is_some() && first_at < second_at,
-        "initial navigation must precede the explicit load: {urls:?}"
+        urls.iter().any(|url| url == first) && urls.iter().any(|url| url == second),
+        "both loads must reach the guest: {urls:?}"
     );
     teardown(root, guest, g);
 }
