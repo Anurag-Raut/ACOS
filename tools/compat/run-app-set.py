@@ -340,6 +340,11 @@ TEXT_MIN_INK_PIXELS = 32
 TEXT_MIN_EDGE_PIXELS = 8
 TEXT_MIN_EDGE_FRACTION = 0.005
 EDGE_LUMA_DELTA = 48
+# 8 dp at the Session's default 420 dpi. No line of text is this short.
+MIN_GLYPH_LINE_PX = 21
+
+TARGET_WAIT_SECS = 6.0
+TARGET_POLL_SECS = 0.25
 
 
 def _clip_rect(rect, width, height):
@@ -569,7 +574,65 @@ def _box_has_ink(stats):
     return edges >= TEXT_MIN_EDGE_PIXELS and edges >= total * TEXT_MIN_EDGE_FRACTION
 
 
-def uniform_regions(nodes, shot_path):
+# Return True when `node` is only the uncovered strip of a text that other nodes
+# cover, so the strip cannot hold readable ink. Compose cuts covered areas out of
+# the bounds it reports. All of these must hold in the complete tree:
+#   1. The strip is shorter than one line of text.
+#   2. A later node starts exactly where the strip is cut, and spans its width.
+#   3. Another later node contains the strip and extends past that cut.
+#   4. Another labelled node in the same window has ink, so the screen is painted.
+# Rules 2 and 3 use only nodes that are not ancestors or descendants.
+def covered_text_strip(node, full_nodes, image):
+    strip = node_bounds(node)
+    if strip is None or strip[3] - strip[1] >= MIN_GLYPH_LINE_PX:
+        return False
+    matches = [
+        i for i, other in enumerate(full_nodes)
+        if _node_visible(other) and _node_text(other) == _node_text(node)
+        and node_bounds(other) == strip
+    ]
+    if len(matches) != 1:
+        return False
+    index = matches[0]
+    window = full_nodes[index].get("window_id")
+    ancestors = _ancestors(full_nodes, index)
+    x1, y1, x2, y2 = strip
+    later = []
+    for i in range(index + 1, len(full_nodes)):
+        other = full_nodes[i]
+        rect = node_bounds(other)
+        if (rect is not None and other.get("window_id") == window
+                and rect[0] <= x1 and rect[2] >= x2
+                and index not in _ancestors(full_nodes, i)):
+            later.append(rect)
+    cut_below = (any(r[1] == y2 and r[3] - y2 >= MIN_GLYPH_LINE_PX for r in later)
+                 and any(r[1] <= y1 and r[3] >= y2 + MIN_GLYPH_LINE_PX for r in later))
+    cut_above = (any(r[3] == y1 and y1 - r[1] >= MIN_GLYPH_LINE_PX for r in later)
+                 and any(r[3] >= y2 and r[1] <= y1 - MIN_GLYPH_LINE_PX for r in later))
+    if not cut_below and not cut_above:
+        return False
+    for i, other in enumerate(full_nodes):
+        if i == index or i in ancestors or other.get("window_id") != window:
+            continue
+        if (is_webview_node(other) or other.get("virtual") is True
+                or _webview_owner(full_nodes, i) is not None):
+            continue
+        desc = other.get("content_desc")
+        if not _node_text(other) and not (isinstance(desc, str) and desc.strip()):
+            continue
+        rect = node_bounds(other)
+        if rect is None or rect[3] - rect[1] < MIN_GLYPH_LINE_PX:
+            continue
+        stats = pixel_region_stats(image, rect)
+        if stats is not None and _box_has_ink(stats):
+            return True
+    return False
+
+
+# Check native text and WebViews for paint. Return None or a (code, reason) pair.
+# `full_nodes` is the complete tree when `nodes` is a compact list. Text that
+# `covered_text_strip` skips is appended to `unchecked`; it proves nothing.
+def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None):
     image = _png_rows(shot_path)
     width, height = image[0], image[1]
     owners = {
@@ -692,6 +755,10 @@ def uniform_regions(nodes, shot_path):
         if stats is None:
             continue
         if _text_is_uniform(stats):
+            if covered_text_strip(node, full_nodes or nodes, image):
+                if unchecked is not None:
+                    unchecked.append("%s rect %s" % (label, node.get("bounds")))
+                continue
             _total, distinct, fraction, ink, edges = stats
             native_failures[index] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px, %d edge px)" % (
                 label, node.get("bounds"), distinct, fraction * 100.0, ink, edges)
@@ -796,7 +863,7 @@ def chromium_error_page(nodes):
                 return found
     return None
 
-def blank_webview_outcome(nodes, shot_path):
+def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None):
     if _old_tree_webview_uncertain(nodes):
         return "degraded", "WEBVIEW_UNVERIFIED", (
             "tree has WebView-like classes without the webview marker")
@@ -804,7 +871,7 @@ def blank_webview_outcome(nodes, shot_path):
     if error_text is not None:
         return "degraded", "CHROMIUM_ERROR_PAGE", "Chromium error page text %r" % error_text
     try:
-        result = uniform_regions(nodes, shot_path)
+        result = uniform_regions(nodes, shot_path, full_nodes, unchecked)
     except (OSError, ValueError, zlib.error) as exc:
         return "degraded", "SCREENSHOT_FAILED", "%s: %s" % (type(exc).__name__, exc)
     if result is not None:
@@ -1443,6 +1510,54 @@ def record_envelope(evidence, envelope, code, message):
                     evidence[key] = value
 
 
+# Return "hit", "built", "fallback" or another state that `acos-art` recorded in
+# live-session.json. The lean launch reply omits it. Return None when unknown.
+def boot_image_cache_state(path):
+    try:
+        steps = json.loads(path.read_text())["steps"]
+        for step in steps:
+            if isinstance(step.get("boot_image"), dict):
+                return step["boot_image"].get("cache")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+# Launch and destroy one Session when the shared cache holds no boot image, so no
+# measured app pays for the build. Return a record for the sweep JSON, or None
+# when no warm-up is needed. A failed warm-up is recorded and the sweep continues.
+def warm_boot_image(acos, apk, env, timeout, pids):
+    if env.get("ACOS_ART_BOOT_IMAGE") or env.get("ACOS_SHARED_BOOT_IMAGE"):
+        return None  # These modes do not use the default cached image.
+    pointer = Path(env["ACOS_BOOT_IMAGE_CACHE"]) / "current.json"
+    try:
+        if (Path(json.loads(pointer.read_text())["dir"]) / "x86_64/boot.art").is_file():
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    evidence = {}
+    start = time.perf_counter()
+    try:
+        _rc, launch_env, err, timed_out = run_cli(
+            acos, ["launch", str(apk), "--engine", "art", "--keep", "--json"], env, timeout)
+        ok, code, message = env_status(launch_env, timed_out)
+        result = launch_env.get("result") if isinstance(launch_env, dict) else None
+        result = result if isinstance(result, dict) else {}
+        if result.get("daemon_pid"):
+            pids.add(int(result["daemon_pid"]))
+        run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"], env, 60)
+        collect_exit_evidence(evidence, launch_env, result.get("artifacts_dir"))
+        message = message or err
+    except Exception as exc:
+        ok, code, message = False, "HARNESS_ERROR", "%s: %s" % (type(exc).__name__, exc)
+    return {
+        "apk": Path(apk).name, "ok": ok, "code": code,
+        "message": None if ok else one_line(message),
+        "wall_ms": int(round((time.perf_counter() - start) * 1000)),
+        "boot_image_cache": evidence.get("boot_image_cache"),
+    }
+
+
 def collect_exit_evidence(evidence, launch_env, artifacts_dir, result=None):
     candidates = []
     if artifacts_dir:
@@ -1470,6 +1585,9 @@ def collect_exit_evidence(evidence, launch_env, artifacts_dir, result=None):
     if doc is None:
         return
     evidence["session_exit_path"] = str(chosen)
+    cache = boot_image_cache_state(chosen.with_name("live-session.json"))
+    if cache:
+        evidence["boot_image_cache"] = cache
     evidence["peak_rss_mib"] = peak_rss_mib(doc)
     for key in ("guest_exit", "guest_signal", "guest_crash"):
         value = doc.get(key)
@@ -1588,25 +1706,42 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         collect_exit_evidence(evidence, launch_env, artifacts_dir, result=result)
         return result, code, one_line(message or launch_err)
 
-    launch_placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
+    placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
     final_result = None
-    try:
-        rc, obs_env, obs_err, obs_to = run_cli(
+
+    # Observe the full tree. Return (bad outcome or None, tap selectors).
+    def observe_targets():
+        nonlocal placeholder
+        _rc, obs_env, obs_err, obs_to = run_cli(
             acos, ["session", "observe", "--session", "s_cli", "--tree", "--full",
                    "--json"], env, min(timeout, 120))
         ok, code, message = env_status(obs_env, obs_to)
         if not ok:
             record_envelope(evidence, obs_env, code, message or obs_err)
-            final_result = classify(code, message, "degraded")
-            return final_result, code, one_line(message or obs_err)
-
-        placeholder = launch_placeholder or has_placeholder_frame(obs_env.get("result", obs_env))
+            return (classify(code, message, "degraded"), code,
+                    one_line(message or obs_err)), []
+        placeholder = placeholder or has_placeholder_frame(obs_env.get("result", obs_env))
         nodes = tree_nodes(obs_env)
         bad = initial_outcome(len(nodes), placeholder)
         if bad is not None:
+            return bad, []
+        return None, clickable_targets(nodes, full_tree_nodes(obs_env))
+
+    try:
+        bad, targets = observe_targets()
+        if bad is None and not targets:
+            # An entrance animation can hide every target. Poll for a bounded time.
+            wait_start = time.monotonic()
+            polls = 0
+            while bad is None and not targets and time.monotonic() - wait_start < TARGET_WAIT_SECS:
+                time.sleep(TARGET_POLL_SECS)
+                bad, targets = observe_targets()
+                polls += 1
+            evidence["target_polls"] = polls
+            evidence["target_wait_ms"] = int(round((time.monotonic() - wait_start) * 1000))
+        if bad is not None:
             final_result = bad[0]
             return bad
-        targets = clickable_targets(nodes, full_tree_nodes(obs_env))
         taps = 0
         for _ in range(2):
             if not targets:
@@ -1623,48 +1758,38 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
             taps += 1
             if taps == 2:
                 break
-            rc, obs_env, obs_err, obs_to = run_cli(
-                acos, ["session", "observe", "--session", "s_cli", "--tree", "--full",
-                       "--json"], env, min(timeout, 120))
-            ok, code, message = env_status(obs_env, obs_to)
-            if not ok:
-                record_envelope(evidence, obs_env, code, message or obs_err)
-                final_result = classify(code, message, "degraded")
-                return final_result, code, one_line(message or obs_err)
-            placeholder = placeholder or has_placeholder_frame(
-                obs_env.get("result", obs_env))
-            nodes = tree_nodes(obs_env)
-            bad = initial_outcome(len(nodes), placeholder)
+            bad, targets = observe_targets()
             if bad is not None:
                 final_result = bad[0]
                 return bad
-            targets = clickable_targets(nodes, full_tree_nodes(obs_env))
-        if not placeholder:
-            shot_path = screenshot_path(env, entry.get("name"))
-            shot_path.unlink(missing_ok=True)
-            rc, shot_env, shot_err, shot_to = run_cli(
-                acos, ["session", "observe", "--session", "s_cli", "--screenshot",
-                       str(shot_path), "--tree", "--full", "--json"], env,
-                min(timeout, 120))
-            ok, code, message = env_status(shot_env, shot_to)
-            if not ok:
-                record_envelope(evidence, shot_env, code, message or shot_err)
-                final_result = "degraded"
-                return "degraded", classify(code, message, "degraded"), one_line(
-                    message or shot_err)
-            placeholder = placeholder or has_placeholder_frame(
-                shot_env.get("result", shot_env))
-            shot_nodes = tree_nodes(shot_env)
-            bad = initial_outcome(len(shot_nodes), placeholder)
-            if bad is not None:
-                final_result = bad[0]
-                return bad
-            bad = blank_webview_outcome(shot_nodes, shot_path)
-            if bad is not None:
-                final_result = bad[0]
-                return bad
-            nodes = shot_nodes
-        outcome = final_outcome(len(nodes), placeholder, taps)
+        shot_path = screenshot_path(env, entry.get("name"))
+        shot_path.unlink(missing_ok=True)
+        rc, shot_env, shot_err, shot_to = run_cli(
+            acos, ["session", "observe", "--session", "s_cli", "--screenshot",
+                   str(shot_path), "--tree", "--full", "--json"], env,
+            min(timeout, 120))
+        ok, code, message = env_status(shot_env, shot_to)
+        if not ok:
+            record_envelope(evidence, shot_env, code, message or shot_err)
+            final_result = "degraded"
+            return "degraded", classify(code, message, "degraded"), one_line(
+                message or shot_err)
+        placeholder = placeholder or has_placeholder_frame(
+            shot_env.get("result", shot_env))
+        shot_nodes = tree_nodes(shot_env)
+        bad = initial_outcome(len(shot_nodes), placeholder)
+        if bad is not None:
+            final_result = bad[0]
+            return bad
+        unchecked = []
+        bad = blank_webview_outcome(
+            shot_nodes, shot_path, full_tree_nodes(shot_env), unchecked)
+        if unchecked:
+            evidence["native_text_unchecked"] = unchecked
+        if bad is not None:
+            final_result = bad[0]
+            return bad
+        outcome = final_outcome(len(shot_nodes), placeholder, taps)
         final_result = outcome[0]
         return outcome
     finally:
@@ -1676,6 +1801,48 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         collect_exit_evidence(evidence, launch_env, artifacts_dir, result=final_result)
 
 
+# Run one app up to `retries` + 1 times and stop at the first `works`. Return the
+# last attempt's record. It keeps the first result and every earlier attempt.
+def run_attempts(acos, entry, apk, env, timeout, pids, retries):
+    failed = []
+    while True:
+        evidence = {}
+        try:
+            result, code, cause = run_app(acos, entry, apk, env, timeout, pids, evidence)
+        except Exception as exc:
+            result, code, cause = "crash", "HARNESS_ERROR", one_line("%s: %s" % (type(exc).__name__, exc))
+        attempt = {"result": result, "code": code or None, "cause": one_line(cause)}
+        attempt.update(evidence)
+        if result == "works" or len(failed) >= retries:
+            break
+        failed.append(attempt)
+    record = dict(attempt)
+    record["first_attempt_result"] = (failed or [attempt])[0]["result"]
+    record["attempt_count"] = len(failed) + 1
+    if failed:
+        record["failed_attempts"] = failed
+    return record
+
+
+# Count `works` rows on the first attempt and after retries. An app that never
+# ran (SHA256_MISMATCH) stays in the total as a failure.
+def sweep_summary(records, retries):
+    total = len(records)
+    first = sum(r.get("first_attempt_result") == "works" for r in records)
+    final = sum(r["result"] == "works" for r in records)
+    return {
+        "apps": total,
+        "retries": retries,
+        "first_attempt_works": first,
+        "first_attempt_pass_rate": round(first / total, 4) if total else None,
+        "final_works": final,
+        "final_pass_rate": round(final / total, 4) if total else None,
+        "works_only_after_retry": [
+            r["name"] for r in records
+            if r["result"] == "works" and r.get("first_attempt_result") != "works"],
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="ACOS real-app compatibility runner and offline crash re-attributor",
@@ -1684,7 +1851,7 @@ def main(argv=None):
             "Modes:\n"
             "  Online run:  run-app-set.py [--acos PATH] [--manifest TSV] [--apk-dir DIR]\n"
             "               [--fetch] [--controls] [--only SUBSTR,...] [--json-out FILE]\n"
-            "               [--timeout SEC] [--keep-scratch]\n"
+            "               [--timeout SEC] [--retries N] [--keep-scratch]\n"
             "  Offline reclassify (no launch, no fetch):\n"
             "               run-app-set.py --reclassify INPUT.json --evidence-root ROOT\n"
             "               --json-out OUTPUT.json\n"
@@ -1707,9 +1874,13 @@ def main(argv=None):
                         help="root directory containing compat-run/132572/sessions/<id> for --reclassify")
     parser.add_argument("--timeout", type=int, default=180,
                         help="per-app launch timeout in seconds (default: 180)")
+    parser.add_argument("--retries", type=int, default=0,
+                        help="extra attempts for an app that does not work; the first result is always recorded (default: 0)")
     parser.add_argument("--keep-scratch", action="store_true",
                         help="keep temporary runtime and artifact scratch directory after run")
     args = parser.parse_args(argv)
+    if args.retries < 0:
+        parser.error("--retries must be 0 or more")
 
     if args.reclassify:
         if not args.evidence_root or not args.json_out:
@@ -1738,11 +1909,19 @@ def main(argv=None):
     env = dict(os.environ)
     env["ACOS_RUNTIME_DIR"] = str(runtime)
     env["ACOS_CACHE_DIR"] = str(scratch / "cache")
+    # Every sweep on this checkout shares one boot image, which is read-only to
+    # guests. It is outside the scratch directory. App data stays per Session.
+    boot_cache = Path(env.get("ACOS_BOOT_IMAGE_CACHE")
+                      or REPO / ".cache" / "compat-boot-image").absolute()
+    boot_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    env["ACOS_BOOT_IMAGE_CACHE"] = str(boot_cache)
     env["ACOS_SERVE_ARTIFACTS"] = str(scratch / "sessions")
     env.pop("ACOS_NO_DAEMON", None)
     pids = set()
-    rows = []
     records = []
+    skipped = []
+    warmup = None
+    warmup_checked = False
     print("| App | Framework | Result | First failure code | Cause |")
     print("|---|---|---|---|---|")
     try:
@@ -1763,12 +1942,11 @@ def main(argv=None):
             if apk is None:
                 print("compat: skip %s: %s" % (entry["name"], problem or "APK missing"),
                       file=sys.stderr)
+                skipped.append(entry["name"])
                 continue
             if entry["sha256"]:
                 got = sha256_file(apk)
                 if got != entry["sha256"]:
-                    rows.append((entry, "unsupported", "SHA256_MISMATCH",
-                                 "manifest sha256 %s != %s" % (entry["sha256"][:12], got[:12])))
                     records.append({
                         "name": entry["name"], "framework": entry["framework"],
                         "license": entry.get("license", ""), "sha256": entry["sha256"],
@@ -1776,31 +1954,39 @@ def main(argv=None):
                         "cause": "manifest sha256 %s != %s" % (entry["sha256"][:12], got[:12]),
                     })
                     continue
-            evidence = {}
-            try:
-                result, code, cause = run_app(acos, entry, apk, env, args.timeout, pids, evidence)
-            except Exception as exc:
-                result, code, cause = "crash", "HARNESS_ERROR", one_line("%s: %s" % (type(exc).__name__, exc))
-            rows.append((entry, result, code, cause))
+            if not warmup_checked:
+                warmup_checked = True
+                warmup = warm_boot_image(acos, apk, env, args.timeout, pids)
             record = {
                 "name": entry["name"], "framework": entry["framework"],
                 "license": entry.get("license", ""), "sha256": entry["sha256"],
-                "result": result, "code": code or None, "cause": one_line(cause),
             }
-            record.update(evidence)
+            record.update(run_attempts(
+                acos, entry, apk, env, args.timeout, pids, args.retries))
             records.append(record)
+            cause = record["cause"]
+            if record["attempt_count"] > 1:
+                cause = "%s (attempt %d; first: %s)" % (
+                    cause, record["attempt_count"], record["first_attempt_result"])
             print("| %s | %s | %s | %s | %s |" % (
                 entry["name"].replace("|", "/"), entry["framework"].replace("|", "/"),
-                result, code or "-", one_line(cause)),
+                record["result"], record["code"] or "-", cause),
                 flush=True)
     finally:
         stop_daemon(pids, runtime)
         if not args.keep_scratch:
             shutil.rmtree(scratch, ignore_errors=True)
+    summary = sweep_summary(records, args.retries)
+    summary["skipped"] = skipped
+    print("\nFirst attempt: %d/%d works. After up to %d retries: %d/%d works." % (
+        summary["first_attempt_works"], summary["apps"], args.retries,
+        summary["final_works"], summary["apps"]))
     if args.json_out:
         out = Path(args.json_out)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps({"apps": records}, indent=2) + "\n")
+        out.write_text(json.dumps({
+            "summary": summary, "boot_image_warmup": warmup, "apps": records,
+        }, indent=2) + "\n")
     return 0
 
 

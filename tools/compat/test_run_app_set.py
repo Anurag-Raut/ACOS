@@ -1976,6 +1976,325 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         self.assertEqual(Path(shot_calls[0][shot_calls[0].index("--screenshot") + 1]), stale)
 
 
+class CoveredTextStripTest(unittest.TestCase):
+    """The Unitto case: an 11 px strip of "No history" is left behind a card."""
+
+    STRIP = "[120,50][180,61]"
+
+    def _tree(self, text_bounds=STRIP, later=None):
+        def node(cls, bounds, **fields):
+            return dict({"class": cls, "bounds": bounds, "visible": True,
+                         "window_id": "w1"}, **fields)
+
+        if later is None:
+            later = [node("android.view.View", "[0,50][300,150]"),
+                     node("android.widget.EditText", "[6,61][294,120]", clickable=True)]
+        return [node("DecorView", "[0,0][300,400]", children=[
+            node("android.widget.TextView", text_bounds, text="No history"),
+            *later,
+            node("android.view.View", "[20,200][80,260]", content_desc="Pi"),
+        ])]
+
+    def _judge(self, tree, painted=True, compact=None):
+        nodes = []
+        mod.collect_nodes(tree, nodes)
+        unchecked = []
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shot.png"
+            write_png(path, 300, 400, rect=(30, 210, 60, 240) if painted else None)
+            if compact is None:
+                result = mod.blank_webview_outcome(nodes, path, None, unchecked)
+            else:
+                result = mod.blank_webview_outcome(compact, path, nodes, unchecked)
+        return result, unchecked
+
+    def _assert_blank(self, tree, painted=True):
+        result, unchecked = self._judge(tree, painted)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[:2], ("degraded", "BLANK_WEBVIEW"))
+        self.assertEqual(unchecked, [])
+
+    def test_unitto_covered_strip_is_unchecked_not_blank(self):
+        result, unchecked = self._judge(self._tree())
+        self.assertIsNone(result)
+        self.assertEqual(unchecked, ["text 'No history' rect " + self.STRIP])
+
+    def test_strip_cut_from_above_is_unchecked(self):
+        later = [{"class": "View", "bounds": "[0,0][300,61]", "visible": True, "window_id": "w1"},
+                 {"class": "View", "bounds": "[0,10][300,50]", "visible": True, "window_id": "w1"}]
+        self.assertIsNone(self._judge(self._tree(later=later))[0])
+
+    def test_compact_reply_uses_the_cover_from_the_full_tree(self):
+        # The compact list drops the unlabelled card.
+        compact = [{"class": "android.widget.TextView", "bounds": self.STRIP,
+                    "visible": True, "text": "No history"}]
+        self.assertIsNone(self._judge(self._tree(), compact=compact)[0])
+
+    def test_blank_screen_with_one_strip_is_degraded(self):
+        self._assert_blank(self._tree(), painted=False)
+
+    def test_strip_is_not_proof_for_another_strip(self):
+        tree = self._tree()
+        tree[0]["children"][-1] = dict(
+            tree[0]["children"][0], text="Other", bounds="[30,210][60,221]")
+        self._assert_blank(tree)
+
+    def test_full_height_blank_text_is_degraded(self):
+        self._assert_blank(self._tree(text_bounds="[120,30][180,61]"))
+
+    def test_text_at_the_glyph_line_limit_is_degraded(self):
+        # 21 px high with the same cut and cover: tall enough for a line.
+        self._assert_blank(self._tree(text_bounds="[120,40][180,61]", later=[
+            {"class": "View", "bounds": "[0,40][300,150]", "visible": True, "window_id": "w1"},
+            {"class": "View", "bounds": "[6,61][294,120]", "visible": True, "window_id": "w1"}]))
+
+    def test_blank_text_under_transparent_fullscreen_overlay_is_degraded(self):
+        overlay = [{"class": "View", "bounds": "[0,0][300,400]", "visible": True,
+                    "window_id": "w1"}]
+        for bounds in ("[120,30][180,80]", self.STRIP):
+            with self.subTest(bounds=bounds):
+                self._assert_blank(self._tree(text_bounds=bounds, later=overlay))
+
+    def test_short_blank_text_above_a_sibling_is_degraded(self):
+        # A column layout: the next row touches the text, but nothing covers it.
+        self._assert_blank(self._tree(later=[
+            {"class": "View", "bounds": "[0,61][300,120]", "visible": True,
+             "window_id": "w1"}]))
+
+    def test_hidden_or_other_window_cover_is_degraded(self):
+        for fields in ({"visible": False}, {"occluded": True}, {"window_id": "w2"}):
+            with self.subTest(fields=fields):
+                tree = self._tree()
+                tree[0]["children"][1].update(fields)
+                self._assert_blank(tree)
+
+    def test_earlier_drawn_cover_is_degraded(self):
+        tree = self._tree()
+        children = tree[0]["children"]
+        children.insert(2, children.pop(0))
+        self._assert_blank(tree)
+
+    def test_covered_strip_does_not_hide_a_blank_webview(self):
+        tree = self._tree()
+        tree[0]["children"].append({
+            "class": "android.webkit.WebView", "webview": True, "visible": True,
+            "bounds": "[0,270][300,400]", "window_id": "w1"})
+        result, unchecked = self._judge(tree)
+        self.assertEqual(result[:2], ("degraded", "BLANK_WEBVIEW"))
+        self.assertIn("WebView rect", result[2])
+        self.assertEqual(len(unchecked), 1)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, secs):
+        self.sleeps.append(secs)
+        self.now += secs
+
+
+class TargetPollTest(unittest.TestCase):
+    PASS = {"ok": True, "status": "pass", "result": {}}
+
+    # Run one app. `observe(n)` returns the envelope of the n-th tree observe.
+    def _run(self, observe):
+        clock = FakeClock()
+        calls = []
+
+        def fake_run_cli(acos, args, env, timeout):
+            calls.append(list(args))
+            if args[:2] == ["session", "observe"]:
+                if "--screenshot" in args:
+                    write_three_band_png(
+                        Path(args[args.index("--screenshot") + 1]), 40, 40, rect=(0, 0, 40, 40))
+                n = sum(c[:2] == ["session", "observe"] for c in calls)
+                return 0, observe(n), "", False
+            return 0, self.PASS, "", False
+
+        evidence = {}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mod, "run_cli", side_effect=fake_run_cli), \
+                mock.patch.object(mod.time, "monotonic", clock.monotonic), \
+                mock.patch.object(mod.time, "sleep", clock.sleep):
+            outcome = mod.run_app("acos", {"name": "x"}, Path("x.apk"),
+                                  {"ACOS_RUNTIME_DIR": tmp}, 30, set(), evidence)
+        taps = [c for c in calls if c[:2] == ["session", "tap"]]
+        return outcome, evidence, clock, taps
+
+    def _tree(self, visible):
+        return {"ok": True, "status": "pass", "result": {"tree": {"nodes": [
+            {"class": "android.widget.FrameLayout", "bounds": "[0,0][40,40]",
+             "visible": visible, "clickable": True}]}}}
+
+    def test_visible_target_adds_no_wait(self):
+        outcome, evidence, clock, taps = self._run(lambda n: self._tree(True))
+        self.assertEqual(outcome[0], "works")
+        self.assertEqual(clock.sleeps, [])
+        self.assertNotIn("target_polls", evidence)
+        self.assertEqual(len(taps), 2)
+
+    def test_twire_delayed_target_is_found(self):
+        # The target is visible from the 15th observe: 14 polls, 3.5 s.
+        outcome, evidence, _clock, taps = self._run(lambda n: self._tree(n >= 15))
+        self.assertEqual(outcome[0], "works")
+        self.assertEqual((evidence["target_polls"], evidence["target_wait_ms"]), (14, 3500))
+        self.assertEqual(len(taps), 2)
+
+    def test_permanent_zero_targets_expires_as_launched(self):
+        outcome, evidence, clock, taps = self._run(lambda n: self._tree(False))
+        self.assertEqual(outcome, ("launched", "-", "no tappable targets"))
+        self.assertEqual(sum(clock.sleeps), mod.TARGET_WAIT_SECS)
+        self.assertEqual(evidence["target_wait_ms"], 6000)
+        self.assertEqual(taps, [])
+
+    def test_crash_during_poll_is_reported(self):
+        crash = {"ok": False, "status": "error",
+                 "error": {"code": "APP_CRASHED", "message": "guest died"}}
+        outcome, evidence, _clock, _taps = self._run(
+            lambda n: self._tree(False) if n < 3 else crash)
+        self.assertEqual(outcome[:2], ("crash", "APP_CRASHED"))
+        self.assertEqual(evidence["target_polls"], 2)
+
+
+class SweepTest(unittest.TestCase):
+    # Run main() over fake apps. `outcomes` maps an app name to its attempt results.
+    def _sweep(self, tmp, outcomes, *flags, environ=None, run_cli=None):
+        tmp = Path(tmp)
+        rows = ["name\tframework\turl\tsha256\tlicense"]
+        for name in outcomes:
+            apk = tmp / (name + ".apk")
+            apk.write_bytes(name.encode())
+            rows.append("%s\tClassic\t%s\t%s\tMIT" % (name, apk, mod.sha256_file(apk)))
+        (tmp / "apps.tsv").write_text("\n".join(rows) + "\n")
+        (tmp / "acos").write_text("")
+        pending = {name: list(results) for name, results in outcomes.items()}
+        envs = []
+
+        def fake_run_app(acos, entry, apk, env, timeout, pids, evidence):
+            envs.append(dict(env))
+            result = pending[entry["name"]].pop(0)
+            evidence["artifacts_dir"] = "%s-%d" % (entry["name"], len(envs))
+            return result, "-" if result == "works" else "NO_FRESH_FRAME", "cause"
+
+        cli = run_cli or (lambda *a: (0, {"ok": True, "status": "pass", "result": {}}, "", False))
+        stdout = io.StringIO()
+        with mock.patch.object(mod, "REPO", tmp), \
+                mock.patch.object(mod, "run_app", side_effect=fake_run_app), \
+                mock.patch.object(mod, "run_cli", side_effect=cli), \
+                mock.patch.dict(mod.os.environ, environ or {}), redirect_stdout(stdout):
+            for key in ("ACOS_BOOT_IMAGE_CACHE", "ACOS_ART_BOOT_IMAGE", "ACOS_SHARED_BOOT_IMAGE"):
+                if key not in (environ or {}):
+                    mod.os.environ.pop(key, None)
+            rc = mod.main(["--acos", str(tmp / "acos"), "--manifest", str(tmp / "apps.tsv"),
+                           "--json-out", str(tmp / "out.json"), *flags])
+        self.assertEqual(rc, 0)
+        return json.loads((tmp / "out.json").read_text()), envs, stdout.getvalue()
+
+    # A fake `acos` whose launch publishes a boot image, as `acos-art` does.
+    def _image_cli(self, launches):
+        def run_cli(acos, args, env, timeout):
+            if args[0] == "launch":
+                launches.append(list(args))
+                cache = Path(env["ACOS_BOOT_IMAGE_CACHE"])
+                image = cache / "fixed-1/x86_64/boot.art"
+                image.parent.mkdir(parents=True, exist_ok=True)
+                image.write_bytes(b"art")
+                (cache / "current.json").write_text(json.dumps({"dir": str(cache / "fixed-1")}))
+            return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+        return run_cli
+
+    def test_sweeps_share_one_warm_boot_image_and_keep_scratch_private(self):
+        launches = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = self._image_cli(launches)
+            first, envs, _ = self._sweep(
+                tmp, {"A": ["works"], "B": ["works"]}, run_cli=cli)
+            with mock.patch.object(mod.os, "getpid", return_value=424242):
+                second, more, _ = self._sweep(tmp, {"C": ["works"]}, run_cli=cli)
+            expected = str(Path(tmp) / ".cache/compat-boot-image")
+            self.assertTrue((Path(expected) / "current.json").is_file())
+        # Only the first sweep warms the image; the scratch removal keeps it.
+        self.assertEqual(len(launches), 1)
+        self.assertTrue(first["boot_image_warmup"]["ok"])
+        self.assertIsNone(second["boot_image_warmup"])
+        envs += more
+        self.assertEqual({e["ACOS_BOOT_IMAGE_CACHE"] for e in envs}, {expected})
+        for key in ("ACOS_RUNTIME_DIR", "ACOS_CACHE_DIR", "ACOS_SERVE_ARTIFACTS"):
+            self.assertNotEqual(envs[0][key], envs[-1][key])
+            self.assertFalse(envs[0][key].startswith(expected))
+
+    def test_explicit_boot_image_cache_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            explicit = str(Path(tmp) / "mine")
+            _doc, envs, _ = self._sweep(
+                tmp, {"A": ["works"]}, environ={"ACOS_BOOT_IMAGE_CACHE": explicit})
+        self.assertEqual(envs[0]["ACOS_BOOT_IMAGE_CACHE"], explicit)
+
+    def test_failed_warmup_is_recorded_and_the_sweep_continues(self):
+        def run_cli(acos, args, env, timeout):
+            if args[0] == "launch":
+                return 1, {"ok": False, "status": "error",
+                           "error": {"code": "APP_CRASHED", "message": "boom"}}, "", False
+            return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            doc, _envs, _ = self._sweep(tmp, {"A": ["works"]}, run_cli=run_cli)
+        self.assertEqual((doc["boot_image_warmup"]["ok"], doc["boot_image_warmup"]["code"]),
+                         (False, "APP_CRASHED"))
+        self.assertEqual(doc["apps"][0]["result"], "works")
+
+    def test_boot_image_cache_state_is_recorded_per_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            frames = Path(tmp) / "art-frames"
+            frames.mkdir()
+            (frames / "session-exit.json").write_text("{}")
+            (frames / "live-session.json").write_text(json.dumps(
+                {"steps": [{"cmd": "ready", "boot_image": {"cache": "hit"}}]}))
+            evidence = {}
+            mod.collect_exit_evidence(evidence, {}, tmp)
+            self.assertEqual(evidence["boot_image_cache"], "hit")
+            (frames / "live-session.json").write_text("{")
+            evidence = {}
+            mod.collect_exit_evidence(evidence, {}, tmp)
+            self.assertNotIn("boot_image_cache", evidence)
+
+    def test_retries_report_first_attempt_and_keep_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            doc, _envs, out = self._sweep(tmp, {
+                "Good": ["works"],
+                "Flaky": ["degraded", "crash", "works"],
+                "Bad": ["crash", "degraded", "hang"],
+                "Once": ["works"],
+            }, "--retries", "2")
+        self.assertEqual(doc["summary"], {
+            "apps": 4, "retries": 2,
+            "first_attempt_works": 2, "first_attempt_pass_rate": 0.5,
+            "final_works": 3, "final_pass_rate": 0.75,
+            "works_only_after_retry": ["Flaky"], "skipped": [],
+        })
+        good, flaky, bad, _once = doc["apps"]
+        self.assertEqual((good["attempt_count"], good["first_attempt_result"]), (1, "works"))
+        self.assertNotIn("failed_attempts", good)
+        self.assertEqual((flaky["result"], flaky["first_attempt_result"]), ("works", "degraded"))
+        self.assertEqual([a["result"] for a in flaky["failed_attempts"]], ["degraded", "crash"])
+        self.assertEqual(len({a["artifacts_dir"] for a in flaky["failed_attempts"]}), 2)
+        self.assertEqual((bad["result"], bad["attempt_count"]), ("hang", 3))
+        self.assertIn("(attempt 3; first: degraded)", out)
+        self.assertIn("First attempt: 2/4 works. After up to 2 retries: 3/4 works.", out)
+
+    def test_default_has_no_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            doc, envs, _ = self._sweep(tmp, {"Flaky": ["degraded", "works"]})
+        self.assertEqual(len(envs), 1)
+        self.assertEqual(doc["apps"][0]["result"], "degraded")
+        self.assertEqual(doc["summary"]["first_attempt_pass_rate"], 0.0)
+
+
 class CrashAttributionTest(unittest.TestCase):
     def test_vinyl_warning_before_fatal_prefers_guest_crash_detail(self):
         doc = {
