@@ -624,6 +624,7 @@
             active_view_animations: Vec::new(),
             changing_regions: Vec::new(),
             window_gone: false,
+            windows: None,
             animations_on: None,
             window_cmd: None,
             time_cmd: None,
@@ -632,83 +633,6 @@
             rotation: None,
             rotation_cmd: None,
         }
-    }
-
-    /// PERF4: the fast settle binds the sample's *own* draw only when the
-    /// guest/C1 counters prove that draw's buffer is in C1; every other shape
-    /// keeps the shipped "a store observed after the sample" rule, so this can
-    /// only ever move the bind earlier for a sample whose frame is already
-    /// there — never bind a sample from before the action.
-    #[test]
-    fn a_fast_commit_binds_its_own_draw_only_with_proof() {
-        let mut commit = sample(7, 3); // generation (C1 stores) = 3
-        commit.draw_seq = 2; // the guest's draw counter
-        commit.draw_ms = 1_000; // same clock as the host's store stamps
-        let mut baseline = sample(3, 1);
-        baseline.draw_seq = 1;
-        // Every draw stored, the store arrived after this draw, and the draw is
-        // newer than the pre-publish one: bind at once.
-        assert!(sample_own_draw_is_stored(&commit, Some(&baseline), 1_004));
-
-        // Stores behind draws: the sample's own buffer may not be in C1 yet.
-        let mut behind = commit.clone();
-        behind.generation = 1;
-        assert!(!sample_own_draw_is_stored(&behind, Some(&baseline), 1_004));
-
-        // The newest store predates this draw: a pre-draw buffer.
-        assert!(!sample_own_draw_is_stored(&commit, Some(&baseline), 999));
-
-        // The tree was taken at the pre-publish draw.
-        let mut same_draw = commit.clone();
-        same_draw.draw_seq = 1;
-        assert!(!sample_own_draw_is_stored(&same_draw, Some(&baseline), 1_004));
-
-        // No draw counter on the sample (a non-event sample): never a shortcut.
-        let mut no_draw = commit.clone();
-        no_draw.draw_seq = 0;
-        assert!(!sample_own_draw_is_stored(&no_draw, Some(&baseline), 1_004));
-
-        // No pre-publish sample (a first observation): the draw must still be
-        // real and stored.
-        assert!(sample_own_draw_is_stored(&commit, None, 1_004));
-        assert!(!sample_own_draw_is_stored(&no_draw, None, 1_004));
-    }
-
-    /// The OpenTracks sequence: a tap starts an Activity, the guest samples the
-    /// new window's tree before that window draws, and the press feedback of the
-    /// closing window moves the C1 store counter from 31 to 33. Binding there
-    /// published the closing window's pixels with the new tree, or no pixels at
-    /// all once its layer was destroyed.
-    #[test]
-    fn a_fast_commit_waits_for_the_first_frame_of_the_window_the_tap_opened() {
-        let forest = |order: &[u64], top_frame: Option<u64>, generation: u64| WindowForest {
-            order: order.to_vec(),
-            top_frame,
-            generation,
-        };
-        let binds = |commit: &ProbeSample, before: &WindowForest, now: &WindowForest| {
-            fast_commit_is_stored(
-                commit,
-                false,
-                commit.at_ms + 40,
-                now.generation,
-                before.generation,
-                212,
-                new_top_window_has_no_frame(before, now),
-            )
-        };
-        let commit = sample(213, 33);
-        let before = forest(&[0x10], Some(31), 31);
-
-        assert!(!binds(&commit, &before, &forest(&[0x10, 0x20], None, 33)));
-        assert!(!binds(&commit, &before, &forest(&[0x20], None, 33)));
-        assert!(binds(&commit, &before, &forest(&[0x20], Some(1), 34)));
-
-        assert!(binds(&commit, &before, &forest(&[0x10], Some(33), 33)));
-        let dialog_open = forest(&[0x10, 0x30], Some(2), 31);
-        assert!(binds(&commit, &dialog_open, &forest(&[0x10], Some(30), 33)));
-        let never_drawn = forest(&[0x10, 0x40], None, 31);
-        assert!(binds(&commit, &never_drawn, &forest(&[0x10, 0x40], None, 33)));
     }
 
     /// PERF4: the settle wait is woken by a change signal, and a signal that

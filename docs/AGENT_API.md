@@ -519,16 +519,31 @@ optional `settle` argument (`strict` default, `fast` navigation,
   never a promise about a later message.
 * **`fast`** — for navigation and for any look at an animating screen. The
   engine snapshots the tree *before* the input is published, then binds the
-  first probe tree that differs from that baseline and the first C1 store
-  after that probe sample. If the action put a new window on top, nothing
-  binds until that window has its own stored frame: a late store of the closing
-  window is never returned with the new window's tree. A framework animation (for example a Button
+  newest probe tree that differs from that baseline, under the frame rule below.
+  A framework animation (for example a Button
   ripple) that keeps storing frames no longer gates the reply, so the returned
   frame **may be mid-animation**. If no tree change is observed within the
   bounded window (`ACOSLAUNCH_FAST_WINDOW_MS`, default 100 ms = two 50 ms
   probe periods), the fast rule's own `quiet-fallback` runs and the reply
   reports `state_changed: false`; fast never claims a change it did not
   observe in the tree. `fast` is immediate and is never assertion evidence.
+
+**The frame rule (all modes).** A reply binds a tree to pixels only when each
+visible, non-empty window of that tree has its own stored frame, from a draw at
+or after the tree sample. The guest reports how many buffers each window queued
+and whether a draw is still due; the Session Controller compares that with the
+frame number C1 stored for the same window. A store of another window, of a
+closing window or of a `SurfaceView` proves nothing. A window that is hidden or
+has no area needs no frame. While the rule is not met, the wait continues to its
+normal deadline. A timeout then names the cause in `settle.reason`:
+
+| `settle.reason` | meaning |
+|---|---|
+| `window-undrawn` | a visible window of the tree has no frame yet |
+| `window-frame-behind` | a visible window has only a frame from before the tree |
+| `window-opened-since-sample` | the app drew a window that is newer than the tree |
+| `foreground-process-changed` | another process took the foreground and has drawn |
+| `window-draws-unreported` | the guest sample carries no usable window facts |
 
 Every input reply carries a `settle` object (also copied into
 `timing.input`):
@@ -642,7 +657,13 @@ Both tree verbs accept P1's `settle` argument:
   If the newest sample predates that store, the host asks the guest for an
   immediate probe (out of its 50 ms cadence) and waits a bounded 750 ms. A fast
   tree may be mid-animation and is never assertion evidence; if no fresh sample
-  arrives the reply is `NO_FRESH_TREE`, never the old tree.
+  arrives the reply is `NO_FRESH_TREE`, never the old tree. A fast tree does not
+  wait for the frame rule of §8.6.1.
+
+When the frame rule is not met for the returned tree (a fast tree, or a strict
+timeout), `settle` also has `frame_bound: false` and `frame_block` with one of
+the reasons of §8.6.1. A tree-only reply then has no `buffer_generation` or
+`frame_number`: no stored frame shows that tree.
 
 A strict tree request uses the event rule from §8.6.1: it waits for a fresh
 settled sample after request entry (`bound:"strict-event"`,
@@ -853,7 +874,8 @@ that bound it. A content settle reply is
 object is written into `steps/<i>-<kind>.json` (`settle`). A timeout carries
 `settled:false`, `bound:"content-timeout"`, the last signature and
 `reason:"content-not-stable"`, and the step fails `TIMEOUT` like any other
-settle timeout.
+settle timeout. `reason:"content-window-not-in-frame"` means that the content is
+stable, but the display holds no frame of one of its windows.
 
 **Pixel assertions stay honest.** A screenshot comparison, a region pixel check
 or any other frame/pixel claim cannot be justified by content stability. In

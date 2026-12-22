@@ -574,6 +574,8 @@ pub struct LayerRecord {
     /// `BufferData` buffer, across all layers. A capture is a new observation
     /// when this is greater than the previous capture's value.
     pub latest_generation: u64,
+    /// Monotonic time C1 stored `latest`.
+    pub latest_stored_ns: i64,
     /// The client's own position/z for this layer (`setPosition`/`setLayer`).
     pub geometry: LayerGeometry,
     /// Window alpha from `gui::WindowInfo` (1.0 when the transaction carried no
@@ -1069,6 +1071,25 @@ impl SurfaceState {
         rows
     }
 
+    /// The layer that carries a window's own UI buffers: the window surface
+    /// `root`, or the BLAST child its `Surface` posts to. When a new `Surface`
+    /// added a second child, the newest store wins. `SurfaceView` layers hang
+    /// below the window's bounds layer and never match.
+    #[must_use]
+    pub fn window_ui_layer(&self, root: BinderId) -> Option<&LayerRecord> {
+        self.layers
+            .values()
+            .filter(|layer| {
+                layer.handle == root
+                    || (layer.parent == Some(root)
+                        && (layer.name == "bbq-wrapper"
+                            || (layer.name.ends_with("(BLAST)")
+                                && !layer.name.starts_with("SurfaceView"))))
+            })
+            .filter(|layer| layer.latest.is_some())
+            .max_by_key(|layer| layer.latest_generation)
+    }
+
     /// C1's monotonic buffer store counter (0 = no frame has landed yet).
     #[must_use]
     pub fn latest_generation(&self) -> u64 {
@@ -1556,6 +1577,7 @@ impl SurfaceState {
             transactions: 0,
             posted_frames: Vec::new(),
             latest_generation: 0,
+            latest_stored_ns: 0,
             geometry: LayerGeometry::default(),
             alpha: 1.0,
             placement: None,
@@ -2132,6 +2154,7 @@ fn apply_layer_state(
         transactions: 0,
         posted_frames: Vec::new(),
         latest_generation: 0,
+        latest_stored_ns: 0,
         geometry: LayerGeometry::default(),
         alpha: 1.0,
         placement: None,
@@ -2326,6 +2349,7 @@ fn apply_layer_state(
                 crop: buffer.crop.or(Some(layer.buffer_crop)),
             });
             record.latest_generation = generation;
+            record.latest_stored_ns = latch_time;
             if std::env::var_os("ACOS_W6_DUMP").is_some() {
                 if let (Some(dir), Some(stored)) =
                     (std::env::var_os("ACOS_W6_DUMP"), record.latest.as_ref())

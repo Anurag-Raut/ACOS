@@ -290,6 +290,7 @@
                 active_view_animations: Vec::new(),
                 changing_regions: Vec::new(),
                 window_gone: false,
+                windows: None,
                 animations_on: None,
                 window_cmd: None,
                 time_cmd: None,

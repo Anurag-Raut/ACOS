@@ -1,0 +1,42 @@
+# slow-first-frame: a tap opens a window whose first draw takes 400 ms, below an
+# application overlay, while the closing window stores its own press feedback.
+# The reply may bind the new tree only to the new window's own frame.
+version: 1
+name: slow-first-frame
+description: >-
+  The pixels after an Activity start belong to the new Activity, also when its first draw is slow and an overlay is the top window.
+app: fixtures/build/apps/slow-first-frame.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+  - screenshot
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.slowfirstframe/.MainActivity
+      clear_state: true
+  - tap:
+      selector: {text: {exact: "Open second"}}
+  - assert_region:
+      x: 520
+      y: 900
+      w: 40
+      h: 20
+      hash: "f87eda9d0d571188ba140dbeab244884c2ed878d27756f2bfe414a965ef4ba1c"
+  - assert_text:
+      selector: {text: {exact: "Second screen"}}
+      text: {exact: "Second screen"}
+  - assert_no_crash: {}

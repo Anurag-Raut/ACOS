@@ -4716,6 +4716,9 @@ struct ProbeSample {
     /// destroyed and no window root is attached (`settle.window_gone`). The
     /// tree of such a sample is an empty window forest.
     window_gone: bool,
+    /// The sampled windows and their own draw state, for [`sample_bind_block`].
+    /// `None` when the guest did not report them.
+    windows: Option<acos_services::window_bind::SampledWindows>,
     /// P12: the guest's applied animation state (`None` if it did not report).
     animations_on: Option<bool>,
     /// CR1FIX #20: the guest's `window_cmd` counters at the START of this
@@ -6102,6 +6105,57 @@ fn unsupported_configuration_result(opts: &LaunchOpts, package: &str) -> LaunchR
     }
 }
 
+/// Read the per-window draw state of one probe line. `None` when the line does
+/// not carry it or an entry is malformed, so nothing binds on a guess.
+fn sampled_windows(
+    line: &serde_json::Value,
+    process: u32,
+) -> Option<acos_services::window_bind::SampledWindows> {
+    use acos_services::window_bind::{SampledWindows, WindowContent, WindowDraw};
+    let windows = line
+        .get("window_draws")?
+        .as_array()?
+        .iter()
+        .map(|window| {
+            Some(WindowDraw {
+                layer: i32::try_from(window.get("layer")?.as_i64()?).ok()?,
+                content: match window.get("content")?.as_str()? {
+                    "hidden" => WindowContent::Hidden,
+                    "empty" => WindowContent::Empty,
+                    "visible" => WindowContent::Visible,
+                    _ => return None,
+                },
+                queued: window.get("queued")?.as_u64()?,
+                pending: window.get("pending")?.as_bool()?,
+                surface_ns: window.get("surface_ns")?.as_i64()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(SampledWindows {
+        process,
+        walk_ns: line.get("walk_ns")?.as_i64()?,
+        windows,
+    })
+}
+
+/// Why this sample's tree may not be bound to C1's current pixels, or `None`
+/// when it may. This is the one freshness rule of the fast, quiet-fallback,
+/// strict and observe paths; see [`acos_services::window_bind`].
+fn sample_bind_block(
+    live: &acos_services::registry::LiveHandles,
+    sample: &ProbeSample,
+) -> Option<&'static str> {
+    let Some(windows) = &sample.windows else {
+        return Some("window-draws-unreported");
+    };
+    let foreground = live
+        .top_process
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+    acos_services::window_bind::tree_bind_block(windows, foreground, &wms, &state)
+}
+
 fn latest_probe(state: &Arc<std::sync::Mutex<ProbeState>>) -> Option<ProbeSample> {
     let state = state.lock().unwrap_or_else(|e| e.into_inner());
     let top = state.top_process.load(std::sync::atomic::Ordering::Relaxed);
@@ -6504,6 +6558,7 @@ fn drain_tee_lines<R: std::io::Read>(
                         .and_then(|v| v.get("window_gone"))
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let windows = sampled_windows(&value, process_tag.unwrap_or(tag));
                     // P12: the guest is the authority on what it applied.
                     let animations_on = value
                         .get("animations")
@@ -6608,6 +6663,7 @@ fn drain_tee_lines<R: std::io::Read>(
                             active_view_animations,
                             changing_regions,
                             window_gone,
+                            windows,
                             animations_on,
                             window_cmd,
                             time_cmd,
@@ -7905,8 +7961,8 @@ fn write_session_evidence(out: &Path, evidence: &[serde_json::Value]) {
 ///
 /// `strict` is the unchanged quiet-window rule and stays the default for
 /// assertions and pixel checks. `fast` is the navigation mode approved by the
-/// owner: bind the first probe tree that differs from the pre-action baseline,
-/// then the first C1 store after that probe sample. A fast frame may therefore
+/// owner: bind the newest probe tree that differs from the pre-action baseline
+/// once C1 holds its windows' own frames ([`sample_bind_block`]). A fast frame may therefore
 /// be mid-animation; its reply says so (`mode`, `bound`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettleMode {
@@ -8138,16 +8194,6 @@ fn window_forest(live: &acos_services::registry::LiveHandles) -> WindowForest {
     }
 }
 
-/// Did this action put a new window on top that C1 holds no frame for?
-///
-/// An Activity start shows this state between the new window's `addToDisplay`
-/// and its first buffer. The guest tree already describes the new window, but
-/// every stored buffer belongs to the old one, so nothing may bind yet. A window
-/// that was in the stack before the action never blocks.
-fn new_top_window_has_no_frame(before: &WindowForest, now: &WindowForest) -> bool {
-    now.top_frame.is_none() && now.top().is_some_and(|top| !before.order.contains(&top))
-}
-
 /// BACKSETTLE: settle on a host-recorded window-forest change.
 ///
 /// Back can end in a screen transition the app does not draw: the framework
@@ -8354,13 +8400,15 @@ enum SettleEnd {
 /// pixel checks use.
 ///
 /// **`fast`** (P1 navigation mode, approved by the owner): the baseline tree is
-/// snapshotted *before* the input is published. The first probe sample whose
-/// tree differs from it is the commit sample; the first C1 store after that
-/// sample is the bound frame. A ripple that keeps storing frames afterwards no
+/// snapshotted *before* the input is published. The newest probe sample whose
+/// tree differs from it is the commit sample; it binds once each of its windows
+/// has its own frame in C1 ([`sample_bind_block`]). A ripple that keeps storing frames afterwards no
 /// longer gates the reply (W59). If no tree change is seen within a bounded
 /// window (`ACOSLAUNCH_FAST_WINDOW_MS`, default 100 ms = two probe periods), the strict quiet rule
 /// takes over and the reply reports `state_changed:false`: a fast observation
-/// never claims a change it did not see.
+/// never claims a change it did not see. Only the newest sample can bind: a held
+/// one can describe windows that are gone. While it is blocked, the wait asks
+/// the guest for a sample, because a traversal without a buffer sends none.
 ///
 /// **P10**: the guest probe is event-driven (view dirty -> one sample after the
 /// frame), so an *idle* screen no longer produces a sample every 50 ms. The
@@ -8681,6 +8729,11 @@ fn wait_for_event_settled(
                     // (the caller still holds exactly this tree). Keep waiting;
                     // the guest's own dirty-draw events drive the next sample.
                     last_reason = "tree-unchanged".to_string();
+                } else if let Some(reason) = (sample.settled || await_tree.is_some())
+                    .then(|| sample_bind_block(live, sample))
+                    .flatten()
+                {
+                    last_reason = reason.to_string();
                 } else if await_tree.is_some() {
                     // G3f1: the tree changed; it is a valid content bind once the
                     // draw behind it has been committed to C1 (a store at/after
@@ -9110,10 +9163,8 @@ fn wait_for_settled_observation(
     // it; `None` keeps the strict draw requirement for every other caller.
     // Precedence over the unhandled shortcut: see [`wait_for_event_settled`].
     window_removal: Option<(acos_parcel::BinderId, u64)>,
-    // The window forest before this action's effect. Strict: taken at the ack, see
-    // [`wait_for_event_settled`]. Fast: taken before the publish, see
-    // [`new_top_window_has_no_frame`].
-    window_baseline: Option<WindowForest>,
+    // BACKSETTLE: see [`wait_for_event_settled`].
+    window_reshown: Option<WindowForest>,
 ) -> SettleEnd {
     if mode == SettleMode::Strict {
         return wait_for_event_settled(
@@ -9131,10 +9182,10 @@ fn wait_for_settled_observation(
             unhandled_ack_floor,
             entry_fnv,
             window_removal,
-            window_baseline,
+            window_reshown,
         );
     }
-    // ---- fast (P1): first probe tree that differs from the pre-action baseline.
+    // ---- fast (P1): newest probe tree that differs from the pre-action baseline.
     // Its 150 ms fallback below only runs when the fast window expired with no
     // observed change; it is labelled `quiet-fallback`, never `strict-quiet`.
     let quiet = Duration::from_millis(150);
@@ -9144,8 +9195,9 @@ fn wait_for_settled_observation(
     let mut last_generation = min_generation;
     let mut last_change = Instant::now();
     let mut last_change_ms = host_ms();
-    let mut first_change_probe: Option<ProbeSample> = None;
-    let mut traced_undrawn = false;
+    let mut first_change_ms: Option<u64> = None;
+    let mut traced_block: Option<&'static str> = None;
+    let mut blocked_since: Option<(u64, Instant)> = None;
     let (unsupported_baseline, _) = latest_unsupported(probe_state);
     let mut last_wake = Instant::now();
     // PERF4: the session's own change signal (see [`wait_for_change`]) and the
@@ -9200,66 +9252,49 @@ fn wait_for_settled_observation(
             (Some(baseline), Some(sample)) => sample.tree != baseline.tree,
             _ => false,
         };
-        if tree_changed && first_change_probe.is_none() {
-            first_change_probe = probe.clone();
+        if let (true, None, Some(sample)) = (tree_changed, first_change_ms, &probe) {
+            first_change_ms = Some(sample.at_ms.saturating_sub(publish_epoch_ms));
         }
-        let first_change_ms = first_change_probe
-            .as_ref()
-            .map(|sample| sample.at_ms.saturating_sub(publish_epoch_ms));
         let frame_ms = |store_ms: u64| store_ms.checked_sub(publish_epoch_ms);
-        // The commit store: the C1 buffer the sample is bound to must be at
-        // least as new as the state the sample's tree describes.
-        //
-        // The shipped rule is *observation order* — a store the host saw after
-        // the sample (`last_change_ms > commit.at_ms`). That is satisfied by
-        // whichever store happens to be noticed next, and with the fixed poll a
-        // build that notices the sample's own store in time has to wait for the
-        // **following** frame: measured, the same loop resolves `frame_ms` 16 or
-        // 29 depending on which side of a poll tick the store landed
-        // (diagnosis/tap-split-*.txt).
-        //
-        // PERF4 adds the precise form of the same fact, from what the sample
-        // reports: `generation` is C1's store counter when the host parsed the
-        // sample and `draw_seq` is the guest's `ViewTreeObserver.OnDraw` counter.
-        // When they are **equal** every draw so far has been stored and nothing
-        // else was, so store #draw_seq is the buffer of the very draw this tree
-        // was taken at — the tree and the frame describe one UI state, which is
-        // the property the observation-order rule approximates. It can never bind
-        // an earlier sample: it requires a draw newer than the pre-publish one,
-        // with its own buffer already in C1.
-        //
-        // Anything the equality cannot prove (a store without a draw, a draw
-        // whose buffer has not landed, no draw counter on the sample) falls back
-        // to the shipped rule exactly.
-        let own_draw_stored = match &first_change_probe {
-            Some(commit) => {
-                sample_own_draw_is_stored(commit, baseline_probe.as_ref(), last_change_ms)
-            }
-            None => false,
-        };
-        let new_window_undrawn = window_baseline
+        let block = probe
             .as_ref()
-            .is_some_and(|before| new_top_window_has_no_frame(before, &window_forest(live)));
-        if new_window_undrawn != traced_undrawn {
-            traced_undrawn = new_window_undrawn;
+            .and_then(|sample| sample_bind_block(live, sample));
+        if block != traced_block {
+            traced_block = block;
             trace_host(
                 probe_state,
-                &format!("settle fast new_window_undrawn={new_window_undrawn} gen={generation}"),
+                &format!(
+                    "settle fast block={} gen={generation} probe_seq={}",
+                    block.unwrap_or("none"),
+                    probe.as_ref().map(|p| p.seq).unwrap_or(0)
+                ),
             );
         }
-        let committed_now = first_change_probe.as_ref().is_some_and(|commit| {
-            fast_commit_is_stored(
-                commit,
-                own_draw_stored,
-                last_change_ms,
-                generation,
-                min_generation,
-                min_probe_seq,
-                new_window_undrawn,
-            )
-        });
+        match (&probe, block) {
+            (Some(sample), Some(_)) => match blocked_since {
+                Some((seq, since)) if seq == sample.seq => {
+                    if since.elapsed() >= Duration::from_millis(20)
+                        && last_wake.elapsed() >= Duration::from_millis(20)
+                    {
+                        ctx.request_probe(live, probe_state, false);
+                        last_wake = Instant::now();
+                    }
+                }
+                _ => blocked_since = Some((sample.seq, Instant::now())),
+            },
+            _ => blocked_since = None,
+        }
+        let acted = generation > min_generation
+            || window_removal
+                .is_some_and(|(token, mark)| live.input.window_removed_since(token, mark));
+        let committed_now = tree_changed
+            && block.is_none()
+            && acted
+            && probe
+                .as_ref()
+                .is_some_and(|sample| sample.seq > min_probe_seq);
         if committed_now {
-            let commit = first_change_probe.expect("committed without a probe");
+            let commit = probe.expect("committed without a probe");
             let timing = SettleTiming {
                 mode,
                 first_change_ms,
@@ -9276,13 +9311,12 @@ fn wait_for_settled_observation(
                 probe_state,
                 &format!(
                     "settle fast ready gen={generation} probe_seq={} first_change_ms={} frame_ms={} \
-                     commit_gen={} draw_seq={} own_draw={}",
+                     commit_gen={} draw_seq={}",
                     commit.seq,
                     first_change_ms.unwrap_or(0),
                     timing.frame_ms.unwrap_or(0),
                     commit.generation,
-                    commit.draw_seq,
-                    own_draw_stored
+                    commit.draw_seq
                 ),
             );
             return SettleEnd::Settled(Settled {
@@ -9304,7 +9338,7 @@ fn wait_for_settled_observation(
                     ),
                 );
             }
-            if !new_window_undrawn
+            if block.is_none()
                 && generation > min_generation
                 && probe
                     .as_ref()
@@ -9366,7 +9400,7 @@ fn wait_for_settled_observation(
                     state_changed: Some(false),
                     bound: "timeout",
                     rule: None,
-                    reason: None,
+                    reason: block.map(str::to_string),
                     pixels_changed: None,
                     task_finished: false,
                     window_reshown: None,
@@ -9383,67 +9417,6 @@ fn wait_for_settled_observation(
         // counter), so the eager wake is a win here.
         wait_for_change(&wake, &mut seen);
     }
-}
-
-/// May the fast settle bind `commit` to the newest C1 store?
-///
-/// The store must be newer than the action and at least as new as the sample's
-/// tree. The store counter covers all layers, so a store of the closing window
-/// also moves it. `new_window_undrawn` refuses that store while the window the
-/// action opened has no frame of its own.
-fn fast_commit_is_stored(
-    commit: &ProbeSample,
-    own_draw_stored: bool,
-    last_change_ms: u64,
-    generation: u64,
-    min_generation: u64,
-    min_probe_seq: u64,
-    new_window_undrawn: bool,
-) -> bool {
-    !new_window_undrawn
-        && (last_change_ms > commit.at_ms || own_draw_stored)
-        && commit.seq > min_probe_seq
-        && generation > min_generation
-}
-
-/// PERF4: does the store the fast settle is about to bind hold the buffer of the
-/// very draw this sample's tree was taken at?
-///
-/// The shipped rule is *observation order*: a C1 store the host saw **after**
-/// the sample. That is satisfied by whichever store is noticed next, and because
-/// a draw's own buffer is stored before the probe sample describing it is
-/// parsed, it always binds the *following* frame. Measured: the same loop
-/// resolves `frame_ms` 16 or 29 ms depending on which side of a poll tick the
-/// store landed (`results/handoff/PERF4/diagnosis/tap-split-*.txt`).
-///
-/// The sample already reports the two facts that make the precise statement
-/// possible: `generation` is C1's store counter when the host parsed it and
-/// `draw_seq` is the guest's `ViewTreeObserver.OnDraw` counter. All three must
-/// hold, or the caller keeps the shipped rule:
-///
-/// * `generation >= draw_seq` — every draw so far has been stored (a session may
-///   store more than it draws, never fewer), so the sample's own draw has a
-///   buffer in C1;
-/// * `last_change_ms >= draw_ms` — the store the host holds arrived after that
-///   draw's own wall clock (`draw_ms` comes from the same clock), so it is not a
-///   pre-draw buffer left behind;
-/// * `draw_seq > baseline.draw_seq` (or no baseline) — the sample's draw is newer
-///   than the pre-publish one, so the tree cannot predate the gesture.
-///
-/// With all three the tree and the bound frame describe one UI state, which is
-/// the property the observation-order rule approximates; nothing here can bind a
-/// sample taken before the action.
-fn sample_own_draw_is_stored(
-    commit: &ProbeSample,
-    baseline: Option<&ProbeSample>,
-    last_change_ms: u64,
-) -> bool {
-    commit.draw_seq > 0
-        && commit.generation >= commit.draw_seq
-        && last_change_ms >= commit.draw_ms
-        && baseline
-            .map(|b| commit.draw_seq > b.draw_seq)
-            .unwrap_or(true)
 }
 
 /// Is this probe sample usable for a fast tree request that started when C1 was
@@ -12919,6 +12892,13 @@ fn interactive_serve(
                         );
                     }
                 }
+                let block = sample_bind_block(live, &probe);
+                if let Some(reason) = block {
+                    if let Some(map) = settle_json.as_object_mut() {
+                        map.insert("frame_bound".into(), serde_json::json!(false));
+                        map.insert("frame_block".into(), serde_json::json!(reason));
+                    }
+                }
                 if !want_pixels {
                     // Metadata-only frame identity: no buffer clone, no PNG
                     // encode/write, no md5 (P3: that capture was 34.5 ms of the
@@ -12950,8 +12930,8 @@ fn interactive_serve(
                         // buffer this probe is bound to.
                         "frame_seq": captures,
                     });
-                    if let Some(meta) = meta {
-                        let map = reply.as_object_mut().expect("tree reply is an object");
+                    let map = reply.as_object_mut().expect("tree reply is an object");
+                    if let Some(meta) = meta.filter(|_| block.is_none()) {
                         map.insert(
                             "buffer_generation".into(),
                             serde_json::json!(meta.generation),
@@ -14606,7 +14586,6 @@ fn interactive_serve(
                     }
                 }
                 let baseline_probe = latest_probe(probe_state);
-                let entry_forest = (mode == SettleMode::Fast).then(|| window_forest(live));
                 let publish_epoch_ms = host_ms();
                 let p0 = baseline_probe.as_ref().map(|p| p.seq).unwrap_or(0);
                 let g0 = latest_generation(live);
@@ -14979,13 +14958,9 @@ fn interactive_serve(
                 // BACKSETTLE: the window forest as it is **now** - every ack of
                 // this gesture has arrived (the collect above returned), so a
                 // top-window change observed later is this gesture's, and one
-                // that already happened is not. `fast` compares with the forest
-                // before the publish: a window this gesture opened must have a
-                // frame before anything binds.
-                let window_baseline = match mode {
-                    SettleMode::Strict => Some(window_forest(live)),
-                    SettleMode::Fast => entry_forest,
-                };
+                // that already happened is not. Strict inputs only: `fast` has
+                // no re-show rule.
+                let window_reshown = (mode == SettleMode::Strict).then(|| window_forest(live));
                 let mut ctx = SettleContext {
                     guest_stdin: &mut guest_stdin,
                     secondary,
@@ -15009,7 +14984,7 @@ fn interactive_serve(
                     entry_fnv,
                     (!is_home_key && injected.token.0 != 0)
                         .then_some((injected.token, removal_mark)),
-                    window_baseline,
+                    window_reshown,
                 );
                 let (settled_probe, g1, p1, settle_timing) = match settled {
                     SettleEnd::Settled(settled) => (
@@ -17165,6 +17140,12 @@ mod rel3h_unhandled_input_tests;
 #[cfg(test)]
 #[path = "backsettle_tests.rs"]
 mod backsettle_tests;
+
+/// The one freshness rule, driven through the real settle loops: which windows
+/// of a guest tree must have their own stored frame before the tree is bound.
+#[cfg(test)]
+#[path = "window_bind_tests.rs"]
+mod window_bind_tests;
 
 /// REFAPPE2E: the final logd dump keeps the sink's absolute ordinals.
 #[cfg(test)]
