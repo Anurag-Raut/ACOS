@@ -6541,3 +6541,73 @@ a3c6dd91d2bbb487248b559074abd331e991ef0facc061a3efd6682fb923ef63  acos
 48a46db5ef6e6b6c262e6bb718533080cf9876c5924fd721138b21e305c6e9a8  acos-art
 47200dec387b39795dd1a6990eb2539e6d9eed9ce4529a25717268476240a8e3  acos-webview
 ```
+
+## CW-2
+
+Protect the guest `ACOSLAUNCH`/`ACOSPROBE` streams from an app that calls `dup2()` on fd 1 or fd 2.
+
+| Item | Result |
+|---|---|
+| Base / branch | `f0354c23177853845120f19fa09f5b51f160217d` / `v0100/cw-dup-stdio` |
+| VLC 3.7.2 | before `crash`/`NO_FRESH_FRAME`; after `works`, 2 taps OK, `guest_exit=0` |
+| `stdio-dup2-redirect` | before `NO_FRESH_FRAME`; after `pass`; negative twin `fail`/`ASSERTION_FAILED` |
+| Host Zygote (`ACOS_ART_ZYGOTE=on`) | `counter` `pass` before and after; the new pair moves from `NO_FRESH_FRAME` to its expected results |
+
+### Root cause and fix
+
+- `LaunchMain` kept `System.out`/`System.err` as its protocol streams. Those objects write to fd 1 and fd 2. `libvlcjni.so` replaces both descriptors with its own log pipe, so the Session Controller received no probe.
+- `LaunchMain.main` now replaces both streams with streams on private `Os.dup` duplicates marked `FD_CLOEXEC`. If a duplicate fails, the guest closes it, prints an `ACOSLAUNCH WARN` line and keeps the original stream.
+- The duplicates are made in `main`, not in the static initializer that the CW-B report proposed. A Host Zygote keeper initialises `LaunchMain` before it forks (`ZygoteApp.main` calls `LaunchMain.registerNatives`). At that time fd 1 and fd 2 are the keeper's log. The child puts `<session>/guest.fifo` on fd 1 and fd 2 in `spawnSession`, and then calls `LaunchMain.main`. A duplicate from the initializer would send every child's protocol to the keeper. No Zygote source changed.
+
+### Changed files
+
+- `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`
+- `crates/acos-art/src/probe_channel_tests.rs` (source-order guard for the Zygote rule above)
+- `fixtures/apps/compat-calls-probe/src/dev/acos/fixtures/compatcalls/MainActivity.java`
+- `scenarios/stdio-dup2-redirect.yaml`, `scenarios/negative/stdio-dup2-redirect-wrong.yaml`
+
+The fixture redirects fd 1 and fd 2 to `/dev/null` in `onCreate`, leaves an unterminated raw write on fd 1 and an unterminated `System.out.print`, and then counts taps.
+
+### VLC 3.7.2 (`727693d59c4d678c046386812a103209a25423460c9d22e38e12460f12402ab6`)
+
+| Measure | Before | After |
+|---|---|---|
+| Result | `crash`/`NO_FRESH_FRAME` (`probe=false`, `c1_generation=7`) | `works` |
+| `ACOSLAUNCH`/`ACOSPROBE` lines in `VLC-std` logcat | 100 | 0 (VLC's own `VLC-std` line still arrives) |
+| Launch wall / first frame | 64700 ms / none | 7392 ms / 7191 ms (includes a 3801 ms cold boot-image build) |
+| Trees / C1 frames | none / none | 3 / 5 |
+| `guest_exit` | none | 0 |
+
+The first tree shows `Welcome to VLC!`, `NEXT` and `SKIP`. The first tap opens the `Permission` page. The second tap selects the no-access card, and the description changes to `You won't be able to auto-discover your media.` The first and last frames were inspected and show the same content as the trees.
+
+Remaining VLC refusals, not fatal in this replay: `IAudioFlingerService` codes 23 and 35 (`media.playback` is not attached) and `IActivityManager` code 24 (`finishReceiver`). Media playback was not exercised.
+
+### Commands and counts
+
+```bash
+release_guard env -u TMPDIR -u ACOS_WEBVIEW_BROKER_SOCKET -u ACOS_SESSION_SOCKET cargo test -p acos-art --lib   # 321 passed, 0 failed, 1 ignored
+release_guard env -u TMPDIR -u ACOS_WEBVIEW_BROKER_SOCKET -u ACOS_SESSION_SOCKET cargo test -p acos-cli zygote  # 9 passed, 0 failed
+release_build                                                                    # exit 0
+ACOS_APP_ONLY="permissioncontroller systemui launcher settings webview-provider compat-calls-probe counter" release_guard tools/build/build-apps.sh
+release_scenarios "scenario:stdio-dup2-redirect,scenario:negative/stdio-dup2-redirect-wrong,scenario:counter"  # 3 run: 2 passed, 1 pinned fail, 0 false pass
+tools/compat/run-app-set.py --only "VLC" --timeout 180 --keep-scratch            # 1/1 works
+ACOS_CACHE=$PWD/.cache ZBUILD=z3-fix research/zygote-proto/z3/build.sh
+release_guard env ACOS_ART_ZYGOTE=on ACOS_ART_ZYGOTE_BUILD=$PWD/.cache/z3-fix ACOS_ART_BOOT_IMAGE=lz4 \
+  acos verify scenarios/{counter,stdio-dup2-redirect,negative/stdio-dup2-redirect-wrong}.yaml --engine art
+release_docs                                                                     # 1 + 4 + 14 + 2 passed; layout ok
+git diff --check                                                                 # clean
+```
+
+The Zygote keeper log contains `ZP1 forked tag=0` and no `ACOSPROBE` line, so the child ran in Zygote mode and its protocol reached its own Session.
+
+The first `acos-art --lib` runs failed or hung because of the slice shell, not the change. `ACOS_WEBVIEW_BROKER_SOCKET` breaks `default_host_dir_is_the_short_runtime_session_directory`, and other tests then fail or hang in the same process. A custom `TMPDIR` breaks socket-path and mount assertions. The counts above come from a run with those variables unset.
+
+### Limitations
+
+- Native guest diagnostics that write directly to fd 2 (the Binder driver log and native crash dump) still follow an app redirect. The structured protocol does not use that path.
+- An app that closes every descriptor (`closefrom`) can still close the duplicates.
+- An app can still redirect fd 0, which carries the probe wake channel.
+- An unredirected raw native write to fd 1 without a newline can still share a line with a protocol record, as before.
+- Cost: two `dup` and two `fcntl` calls per guest process. No performance comparison was run.
+
+Raw evidence stays outside Git in `~/acos-evidence/v0100/CW-2/`.

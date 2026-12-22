@@ -1,0 +1,34 @@
+version: 1
+name: stdio-dup2-redirect
+description: "An app that dup2()s fd 1 and fd 2 to /dev/null, as native stdout loggers do, still delivers its UI tree, frames and taps."
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.compatcalls/.MainActivity
+      intent_action: dev.acos.fixtures.compatcalls.STDIO_DUP2_REDIRECT
+      clear_state: true
+  - wait_for:
+      selector:
+        id: tasks_report
+        text: {exact: "stdio fd1=/dev/null fd2=/dev/null taps=0"}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: tasks_report}
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "stdio fd1=/dev/null fd2=/dev/null taps=1"}
+  - assert_log:
+      tag: W2Probe
+      ordered: true
+      timeout_ms: 20000
+      patterns:
+        - '^stdio fd1=/dev/null fd2=/dev/null taps=0$'
+        - '^stdio fd1=/dev/null fd2=/dev/null taps=1$'
+  - assert_no_crash: {}

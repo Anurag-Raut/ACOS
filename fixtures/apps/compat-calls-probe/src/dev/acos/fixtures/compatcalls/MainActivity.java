@@ -21,10 +21,12 @@ import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
 import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 import android.widget.TextView;
 
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -47,6 +49,8 @@ public class MainActivity extends Activity {
             "dev.acos.fixtures.compatcalls.AUDIO_RECORD_MIN_BUFFER";
     private static final String ACTION_STORAGE_PROBE =
             "dev.acos.fixtures.compatcalls.STORAGE_PROBE";
+    private static final String ACTION_STDIO_DUP2_REDIRECT =
+            "dev.acos.fixtures.compatcalls.STDIO_DUP2_REDIRECT";
     private static final String EXTRA_STORAGE_SECONDARY = "storage_secondary";
     private static final String STORAGE_MARKER_NAME = "latest.log";
     private static final byte[] STORAGE_MARKER =
@@ -74,6 +78,11 @@ public class MainActivity extends Activity {
         if (getIntent() != null
                 && ACTION_STORAGE_PROBE.equals(getIntent().getAction())) {
             runStorageProbe((TextView) findViewById(R.id.tasks_report));
+            return;
+        }
+        if (getIntent() != null
+                && ACTION_STDIO_DUP2_REDIRECT.equals(getIntent().getAction())) {
+            runStdioDup2Probe((TextView) findViewById(R.id.tasks_report));
             return;
         }
         if (getIntent() != null
@@ -114,6 +123,39 @@ public class MainActivity extends Activity {
                 Log.i(TAG, "second_task main drawn=" + mSecondTaskDraws);
             });
             out.invalidate();
+        }
+    }
+
+    /**
+     * Redirect POSIX fd 1 and fd 2 to /dev/null, as a native library's
+     * `dup2()` does (libvlcjni.so `std_logger_Open`), before the first frame.
+     * Then leave an unterminated raw line on fd 1 and on `System.out`, and
+     * count taps. The UI reaches the agent only if neither the redirect nor the
+     * partial lines disturb the harness's own stream.
+     */
+    private void runStdioDup2Probe(final TextView out) {
+        try {
+            FileDescriptor devNull = Os.open("/dev/null", OsConstants.O_WRONLY, 0);
+            Os.dup2(devNull, 1);
+            Os.dup2(devNull, 2);
+            Os.close(devNull);
+            byte[] partial = "raw partial ".getBytes(StandardCharsets.UTF_8);
+            Os.write(FileDescriptor.out, partial, 0, partial.length);
+            System.out.print("java partial ");
+            System.out.flush();
+            final String report = "stdio fd1=" + Os.readlink("/proc/self/fd/1")
+                    + " fd2=" + Os.readlink("/proc/self/fd/2") + " taps=";
+            final AtomicInteger taps = new AtomicInteger();
+            out.setOnClickListener(view -> {
+                String tapped = report + taps.incrementAndGet();
+                Log.i(TAG, tapped);
+                out.setText(tapped);
+            });
+            Log.i(TAG, report + "0");
+            out.setText(report + "0");
+        } catch (Throwable t) {
+            Log.e(TAG, "stdio FAIL " + t, t);
+            out.setText("stdio FAIL " + t);
         }
     }
 

@@ -119,9 +119,15 @@ public final class LaunchMain {
     static final long[] sProbeDeltas = new long[PROBE_TARGET_FRAMES];
     static volatile long sProbeFirst;
     static volatile long sProbeLast;
-    /** Original process stdout/stderr before app stream redirection to logcat. */
-    static final java.io.PrintStream sOrigOut = System.out;
-    static final java.io.PrintStream sOrigErr = System.err;
+    /**
+     * The harness protocol streams (stdout/stderr of this session). {@link #main}
+     * replaces them with private duplicates of fd 1 / fd 2, so app code that
+     * {@code dup2()}s those descriptors cannot take the protocol with it. The
+     * duplicates must not be made in this initializer: a Host Zygote keeper runs
+     * it before the fork, when fd 1 / fd 2 are still the keeper's own log.
+     */
+    static java.io.PrintStream sOrigOut = System.out;
+    static java.io.PrintStream sOrigErr = System.err;
     /**
      * The one lock that serialises every byte reaching {@link #sOrigOut} /
      * {@link #sOrigErr}: the redirected {@code System.out}/{@code System.err}
@@ -204,8 +210,38 @@ public final class LaunchMain {
         }
     }
 
+    /**
+     * A stream on a private close-on-exec duplicate of {@code fd}. Returns
+     * {@code fallback}, and says so on it, if the descriptor cannot be
+     * duplicated; a half-made duplicate is closed.
+     */
+    private static java.io.PrintStream dupProtocolStream(
+            java.io.FileDescriptor fd, java.io.PrintStream fallback) {
+        java.io.FileDescriptor dup = null;
+        try {
+            dup = android.system.Os.dup(fd);
+            android.system.Os.fcntlInt(dup, android.system.OsConstants.F_SETFD,
+                    android.system.OsConstants.FD_CLOEXEC);
+            return new java.io.PrintStream(new FileOutputStream(dup), false, "UTF-8");
+        } catch (Throwable t) {
+            if (dup != null) {
+                try {
+                    android.system.Os.close(dup);
+                } catch (Throwable ignored) {
+                }
+            }
+            fallback.println("ACOSLAUNCH WARN protocol stream not duplicated: " + t);
+            fallback.flush();
+            return fallback;
+        }
+    }
+
     public static void main(String[] args) {
         long t0 = System.currentTimeMillis();
+        // Before any app code or app library, and after a Host Zygote fork: the
+        // child's fd 1 / fd 2 are its own session's by now.
+        sOrigOut = dupProtocolStream(java.io.FileDescriptor.out, sOrigOut);
+        sOrigErr = dupProtocolStream(java.io.FileDescriptor.err, sOrigErr);
         if (args.length < 3) {
             System.out.println("ACOSLAUNCH {\"outcome\":\"crash\",\"code\":\"BAD_ARGS\"}");
             System.exit(2);
