@@ -2555,7 +2555,8 @@ public final class LaunchMain {
                 throw new IllegalStateException("no ActivityThread.mActivities map");
             }
             java.util.Map<?, ?> map = (java.util.Map<?, ?>) activities;
-            Object currentRecord = sCurrentToken == null ? null : map.get(sCurrentToken);
+            final IBinder currentToken = currentToken();
+            Object currentRecord = currentToken == null ? null : map.get(currentToken);
             if (currentRecord == null) {
                 throw new IllegalStateException("no ActivityClientRecord for token");
             }
@@ -2633,7 +2634,7 @@ public final class LaunchMain {
                         rotationBitsStatic = prevBits;
                     }
                     Object lifecycleItem =
-                            token == sCurrentToken ? lifecycleRequestForRecord(r) : null;
+                            token == currentToken ? lifecycleRequestForRecord(r) : null;
                     java.util.ArrayList<Object> callbacks = new java.util.ArrayList<Object>();
                     callbacks.add(item);
                     setPrivateField(ctxCls, tx, "mActivityCallbacks", callbacks);
@@ -2658,7 +2659,7 @@ public final class LaunchMain {
                     hac.invoke(thread, args);
                     rung = "handleActivityConfigurationChanged";
                 }
-                if (token == sCurrentToken) {
+                if (token == currentToken) {
                     currentRelaunch = relaunch;
                     currentRung = rung;
                     currentHandled = handled;
@@ -2817,7 +2818,7 @@ public final class LaunchMain {
                     rotationBitsStatic = prevBits;
                 }
                 Object lifecycleItem =
-                        token == sCurrentToken ? lifecycleRequestForRecord(r) : null;
+                        token == currentToken() ? lifecycleRequestForRecord(r) : null;
                 java.util.ArrayList<Object> callbacks = new java.util.ArrayList<Object>();
                 callbacks.add(item);
                 setPrivateField(ctxCls, tx, "mActivityCallbacks", callbacks);
@@ -2842,7 +2843,7 @@ public final class LaunchMain {
                 hac.invoke(thread, args);
                 rung = "handleActivityConfigurationChanged";
             }
-            if (token == sCurrentToken || result.rung.isEmpty()) {
+            if (token == currentToken() || result.rung.isEmpty()) {
                 result.relaunch = relaunch;
                 result.rung = rung;
                 result.handled = handled;
@@ -3171,7 +3172,7 @@ public final class LaunchMain {
                 }
             }
         }
-        IBinder tokenArg = sCurrentToken;
+        IBinder tokenArg = currentToken();
         for (Object o : objects) {
             if (o instanceof IBinder) {
                 tokenArg = (IBinder) o;
@@ -3480,7 +3481,7 @@ public final class LaunchMain {
             Object thread = sThread;
             if (thread == null) throw new IllegalStateException("no ActivityThread");
             Object activities = get(thread, "mActivities");
-            IBinder token = sCurrentToken;
+            IBinder token = currentToken();
             Object record = null;
             if (target != null) {
                 Object[] found = findActivityRecord(target);
@@ -6521,8 +6522,24 @@ public final class LaunchMain {
     /** W38: the app's `IApplicationThread` interface object and its ActivityThread. */
     static Object sClient;
     static Object sThread;
-    /** W38: token of the activity on top of the guest stack (a real Binder). */
+    /**
+     * W38: token of the activity on top of the guest stack (a real Binder).
+     * Guarded by {@link #sForegroundLock}; read it with {@link #currentToken}.
+     */
     static IBinder sCurrentToken;
+    /**
+     * Serializes every change of the foreground Activity: a launch and a finish
+     * handoff each check the owner and queue their lifecycle items as one step.
+     * Nothing blocks while it is held (`scheduleTransaction` only posts).
+     */
+    static final Object sForegroundLock = new Object();
+
+    static IBinder currentToken() {
+        synchronized (sForegroundLock) {
+            return sCurrentToken;
+        }
+    }
+
     static final java.util.ArrayList<IBinder> sActivityLaunchOrder = new java.util.ArrayList<>();
 
     static void recordActivityToken(IBinder token) {
@@ -6687,7 +6704,7 @@ public final class LaunchMain {
             while (true) {
                 ResultTarget recorded = sResultRequesters.get(captureSeq);
                 if (recorded != null) return recorded;
-                if (requestCode < 0) return new ResultTarget(sCurrentToken, null, null);
+                if (requestCode < 0) return new ResultTarget(currentToken(), null, null);
                 if (sPendingStarts <= 0) {
                     return new ResultTarget(null, null, "requester-not-recorded");
                 }
@@ -7165,7 +7182,9 @@ public final class LaunchMain {
             }
             Object hostToken = get(launched, "mToken");
             if (hostToken instanceof IBinder) {
-                sCurrentToken = (IBinder) hostToken;
+                synchronized (sForegroundLock) {
+                    sCurrentToken = (IBinder) hostToken;
+                }
                 recordActivityToken((IBinder) hostToken);
                 // ROT6: the Activity is the top of the task and the last one, so
                 // when it finishes (`Activity.finish()`) the **server** owns the
@@ -7175,7 +7194,7 @@ public final class LaunchMain {
                 // `ActivityResultItem`. It starts here for a resumed Activity
                 // and for one that already finished inside `onCreate`: both owe
                 // the same destroy before the caller's result can be delivered.
-                startTopFinishWatcher(sCurrentToken);
+                startTopFinishWatcher((IBinder) hostToken);
             }
             boolean resumed = Boolean.TRUE.equals(get(launched, "mResumed"));
             boolean finishedDuringCreate = !resumed
@@ -7188,16 +7207,13 @@ public final class LaunchMain {
             releaseHostLaunchObservation();
             System.out.println("ACOSLAUNCH MARK host-transaction-resumed activity="
                     + launched.getClass().getName()
-                    + " token=" + (sCurrentToken == null ? "none" : "binder:"
-                            + Integer.toHexString(System.identityHashCode(sCurrentToken))));
+                    + " token=" + tokenName(hostToken));
             System.out.flush();
         } else {
             IBinder token = new android.os.Binder();
             try {
                 Object tx = buildLaunchTransaction(sClient, token, app, sActivity);
-                scheduleLocal(tx);
-                sCurrentToken = token;
-                recordActivityToken(token);
+                launchOverCurrent(token, tx);
                 // ROT6: the Activity was launched, so it is the top of the task and the
                 // last one: when the app finishes it (`Activity.finish()`), the *server*
                 // side owns the rest of the lifecycle. Start the watcher that delivers
@@ -9079,26 +9095,15 @@ public final class LaunchMain {
         String pkg = cn.getPackageName();
         if (!sPkg.equals(pkg)) return false;
 
-        Class<?> ctxCls = Class.forName("android.app.servertransaction.ClientTransaction");
-        Class<?> pauseCls = Class.forName("android.app.servertransaction.PauseActivityItem");
-        IBinder previous = sCurrentToken;
-        if (previous != null) {
-            Object pauseItem = obtainPrimitiveItem(pauseCls, new boolean[]{false, false, false, false});
-            scheduleLocal(lifecycleTransaction(previous, pauseItem));
-            System.out.println("ACOSLAUNCH MARK activity-paused-for-launch token=binder:"
-                    + Integer.toHexString(System.identityHashCode(previous)) + " activity=" + activity);
-        }
         IBinder token = new android.os.Binder();
         ApplicationInfo appInfo = buildAppInfo();
         Object activityInfo = buildActivityInfoNamed(appInfo, activity);
         Configuration[] cfg = currentAndOverrideConfig(null);
         Object tx = buildLaunchTransactionForIntent(sClient, token, null, intent, activityInfo, cfg);
-        scheduleLocal(tx);
-        sCurrentToken = token;
-        recordActivityToken(token);
+        IBinder previous = launchOverCurrent(token, tx);
         if (previous != null) {
             startStopWatcher(token, previous);
-            startFinishWatcher(token, previous);
+            startFinishWatcher(token);
         }
         System.out.println("ACOSLAUNCH MARK start-activity-launched component=" + pkg + "/" + activity
                 + " token=binder:" + Integer.toHexString(System.identityHashCode(token))
@@ -9107,6 +9112,131 @@ public final class LaunchMain {
         System.out.flush();
         return true;
     }
+
+    /**
+     * Pause the foreground Activity, queue the launch `tx` of `token` over it and
+     * make `token` the foreground, as one step. Returns the Activity it replaced,
+     * or null.
+     */
+    static IBinder launchOverCurrent(IBinder token, Object tx) throws Throwable {
+        IBinder previous;
+        synchronized (sForegroundLock) {
+            previous = sCurrentToken;
+            if (previous != null) {
+                sLifecycleStage.schedule(previous, "pause-for-launch");
+                sFinishPrevious.put(token, previous);
+                sLocallyWatchedFinishes.add(token);
+            }
+            sLifecycleStage.launch(tx);
+            sCurrentToken = token;
+        }
+        recordActivityToken(token);
+        if (previous != null) {
+            System.out.println("ACOSLAUNCH MARK activity-paused-for-launch token="
+                    + tokenName(previous) + " by=" + tokenName(token));
+        }
+        return previous;
+    }
+
+    static String tokenName(Object token) {
+        return token == null ? "none"
+                : "binder:" + Integer.toHexString(System.identityHashCode(token));
+    }
+
+    /**
+     * What a launch and a finish handoff ask of `ActivityThread` (the host-JVM
+     * driver test replaces it).
+     */
+    interface LifecycleStage {
+        /** Queue one item: pause-for-launch, pause-finished, resume, stop, destroy. */
+        void schedule(IBinder token, String item) throws Throwable;
+
+        /** Queue a launch transaction. */
+        void launch(Object tx) throws Throwable;
+
+        /** Run `read` on the main thread; false when it did not run in time. */
+        boolean runOnMain(Runnable read) throws InterruptedException;
+
+        /** True also when `token` has no Activity. */
+        boolean isDestroyed(IBinder token) throws Throwable;
+
+        boolean isFinishing(IBinder token);
+
+        boolean isResumed(IBinder token);
+    }
+
+    static LifecycleStage sLifecycleStage = new LifecycleStage() {
+        @Override
+        public void schedule(IBinder token, String item) throws Throwable {
+            String name;
+            boolean[] args = {false};
+            switch (item) {
+                case "pause-for-launch":
+                    name = "PauseActivityItem";
+                    break;
+                case "pause-finished":
+                    name = "PauseActivityItem";
+                    args = new boolean[]{true, false, false};
+                    break;
+                case "resume":
+                    name = "ResumeActivityItem";
+                    break;
+                case "stop":
+                    name = "StopActivityItem";
+                    break;
+                case "destroy":
+                    name = "DestroyActivityItem";
+                    args = new boolean[]{true, false, false};
+                    break;
+                default:
+                    throw new IllegalArgumentException(item);
+            }
+            Class<?> cls = Class.forName("android.app.servertransaction." + name);
+            scheduleLocal(lifecycleTransaction(token, "resume".equals(item)
+                    ? obtainResume(cls) : obtainPrimitiveItem(cls, args)));
+        }
+
+        @Override
+        public void launch(Object tx) throws Throwable {
+            scheduleLocal(tx);
+        }
+
+        @Override
+        public boolean runOnMain(final Runnable read) throws InterruptedException {
+            final java.util.concurrent.CountDownLatch done =
+                    new java.util.concurrent.CountDownLatch(1);
+            new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        read.run();
+                    } finally {
+                        done.countDown();
+                    }
+                }
+            });
+            return done.await(10, java.util.concurrent.TimeUnit.SECONDS);
+        }
+
+        @Override
+        public boolean isDestroyed(IBinder token) throws Throwable {
+            Object activity = activityForToken(token);
+            return activity == null || Boolean.TRUE.equals(
+                    activity.getClass().getMethod("isDestroyed").invoke(activity));
+        }
+
+        @Override
+        public boolean isFinishing(IBinder token) {
+            Object activity = activityForToken(token);
+            return activity != null && Boolean.TRUE.equals(get(activity, "mFinished"));
+        }
+
+        @Override
+        public boolean isResumed(IBinder token) {
+            Object activity = activityForToken(token);
+            return activity != null && Boolean.TRUE.equals(get(activity, "mResumed"));
+        }
+    };
 
     /** The live `Activity` object for a token, from `ActivityThread.mActivities`. */
     static Object activityForToken(IBinder token) {
@@ -9145,22 +9275,27 @@ public final class LaunchMain {
                     }
                     // Let `handleResumeActivity` and the first traversal finish.
                     Thread.sleep(200);
-                    synchronized (sFinishPrevious) {
-                        Object prevActivity = activityForToken(previous);
-                        Object currentActivity = activityForToken(token);
-                        if (sCurrentToken == previous
-                                || sPendingResumeTokens.contains(previous)
-                                || (prevActivity != null && Boolean.TRUE.equals(get(prevActivity, "mResumed")))
-                                || (sCurrentToken == token && currentActivity != null
-                                        && Boolean.TRUE.equals(get(currentActivity, "mFinished")))) {
-                            return;
+                    synchronized (sForegroundLock) {
+                        LifecycleStage stage = sLifecycleStage;
+                        if (sCurrentToken == token && stage.isFinishing(token)) return;
+                        // `previous` can be a trampoline that finished before its
+                        // own stop watcher ran: the ones below it stop here too.
+                        for (IBinder below = previous; below != null;
+                                below = sFinishPrevious.get(below)) {
+                            if (sCurrentToken == below || sPendingResumeTokens.contains(below)
+                                    || stage.isResumed(below)) {
+                                break;
+                            }
+                            Object covered = activityForToken(below);
+                            if (covered == null
+                                    || Boolean.TRUE.equals(get(covered, "mStopped"))) {
+                                continue;
+                            }
+                            stage.schedule(below, "stop");
+                            System.out.println("ACOSLAUNCH MARK activity-stopped-after-launch"
+                                    + " token=" + tokenName(below));
                         }
-                        Class<?> stopCls = Class.forName("android.app.servertransaction.StopActivityItem");
-                        Object stopItem = obtainPrimitiveItem(stopCls, new boolean[]{false});
-                        scheduleLocal(lifecycleTransaction(previous, stopItem));
                     }
-                    System.out.println("ACOSLAUNCH MARK activity-stopped-after-launch token=binder:"
-                            + Integer.toHexString(System.identityHashCode(previous)));
                     System.out.flush();
                 } catch (Throwable x) {
                     System.out.println("ACOSLAUNCH MARK stop-watcher-error " + x);
@@ -9199,17 +9334,16 @@ public final class LaunchMain {
     private static final java.util.Set<IBinder> sLocallyWatchedFinishes =
             java.util.Collections.synchronizedSet(new java.util.HashSet<IBinder>());
     /**
-     * CR1FIX #10: the Activity below each in-guest started Activity, kept while the
-     * local finish watcher may give up (it waits 60 s), so a LATE finish that falls
-     * through to the general dispatcher resumes the previous Activity just like the
-     * local path does.
+     * The Activity below each in-guest started Activity. An entry stays after the
+     * finish: a handoff walks down past the ones that are gone. CR1FIX #10: a LATE
+     * finish (the local watcher gives up after 60 s) uses it like the local path.
      */
-    private static final java.util.Map<IBinder, IBinder> sFinishPrevious =
+    static final java.util.Map<IBinder, IBinder> sFinishPrevious =
             java.util.Collections.synchronizedMap(new java.util.HashMap<IBinder, IBinder>());
     /**
      * Tracks a previous Activity token whose finish-handoff resume is in flight
      * so the stop guard avoids stopping it without updating `sCurrentToken` before
-     * resume scheduling succeeds.
+     * resume scheduling succeeds. Guarded by {@link #sForegroundLock}.
      */
     private static final java.util.Set<IBinder> sPendingResumeTokens =
             new java.util.HashSet<IBinder>();
@@ -9431,8 +9565,7 @@ public final class LaunchMain {
 
     static void deliverTopFinishTransactions(final IBinder tkn) throws Throwable {
         if (!sTopFinishHandled.add(tkn)) return;
-        final IBinder lateFinishPrevious = sFinishPrevious.remove(tkn);
-        if (lateFinishPrevious != null) {
+        if (sFinishPrevious.containsKey(tkn)) {
             // The local watcher timed out before this finish: run the same
             // ordered sequence it would have (the previous Activity is resumed
             // before the finished one is stopped and destroyed).
@@ -9440,7 +9573,7 @@ public final class LaunchMain {
                 @Override
                 public void run() {
                     try {
-                        runFinishSequence(tkn, lateFinishPrevious, activityForToken(tkn));
+                        runFinishSequence(tkn);
                     } catch (Throwable x) {
                         System.out.println("ACOSLAUNCH MARK late-finish-error " + x);
                         x.printStackTrace(System.out);
@@ -9530,11 +9663,7 @@ public final class LaunchMain {
      * host-side), send the two transactions AMS sends next: `DestroyActivityItem`
      * for it, then `ResumeActivityItem` for the Activity below it.
      */
-    static void startFinishWatcher(final IBinder token, final IBinder previous) {
-        if (token != null) {
-            sLocallyWatchedFinishes.add(token);
-            if (previous != null) sFinishPrevious.put(token, previous);
-        }
+    static void startFinishWatcher(final IBinder token) {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -9553,8 +9682,7 @@ public final class LaunchMain {
                         sLocallyWatchedFinishes.remove(token);
                         return;
                     }
-                    sFinishPrevious.remove(token);
-                    runFinishSequence(token, previous, activity);
+                    runFinishSequence(token);
                 } catch (Throwable x) {
                     System.out.println("ACOSLAUNCH MARK finish-watcher-error " + x);
                     x.printStackTrace(System.out);
@@ -9565,133 +9693,113 @@ public final class LaunchMain {
         t.start();
     }
 
-    /** Whether `token` still has an Activity that `onDestroy` has not run for. */
-    static boolean isNotDestroyed(IBinder token) throws Throwable {
-        Object activity = activityForToken(token);
-        return activity != null && !Boolean.TRUE.equals(
-                activity.getClass().getMethod("isDestroyed").invoke(activity));
-    }
-
     /**
-     * `{previous can be resumed, token is not destroyed}`, read on the main
-     * thread: lifecycle items queued earlier (a task clear's destroy) have run by
-     * then, and a relaunch, which removes the record while it runs, is never seen
-     * half done. When the main thread does not answer within 10 s, or the read
-     * fails, existing tokens are reported live, so the full sequence runs.
+     * `{token when it is not destroyed, the nearest Activity below it that can be
+     * resumed}`, null for neither. Read on the main thread: lifecycle items queued
+     * earlier (a task clear's destroy) have run by then, and a relaunch, which
+     * removes the record while it runs, is never seen half done. When the main
+     * thread does not answer, or the read fails, the direct tokens are reported
+     * live, so the full sequence runs.
      */
-    static boolean[] finishSequenceLiveness(final IBinder token, final IBinder previous)
-            throws InterruptedException {
-        final java.util.concurrent.atomic.AtomicReference<boolean[]> live =
-                new java.util.concurrent.atomic.AtomicReference<boolean[]>(
-                        new boolean[]{previous != null, true});
-        final java.util.concurrent.CountDownLatch read =
-                new java.util.concurrent.CountDownLatch(1);
-        new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+    static IBinder[] finishSequenceLiveness(final IBinder token) throws InterruptedException {
+        final LifecycleStage stage = sLifecycleStage;
+        final java.util.concurrent.atomic.AtomicReference<IBinder[]> live =
+                new java.util.concurrent.atomic.AtomicReference<IBinder[]>(
+                        new IBinder[]{token, sFinishPrevious.get(token)});
+        boolean read = stage.runOnMain(new Runnable() {
             @Override
             public void run() {
                 try {
-                    boolean previousLive = isNotDestroyed(previous)
-                            && !Boolean.TRUE.equals(
-                                    get(activityForToken(previous), "mFinished"));
-                    live.set(new boolean[]{previousLive, isNotDestroyed(token)});
+                    IBinder below = sFinishPrevious.get(token);
+                    while (below != null
+                            && (stage.isDestroyed(below) || stage.isFinishing(below))) {
+                        below = sFinishPrevious.get(below);
+                    }
+                    live.set(new IBinder[]{stage.isDestroyed(token) ? null : token, below});
                 } catch (Throwable x) {
                     System.out.println("ACOSLAUNCH MARK finish-liveness-error " + x);
-                } finally {
-                    read.countDown();
                 }
             }
         });
-        if (!read.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
-            System.out.println("ACOSLAUNCH MARK finish-liveness-timeout");
-        }
+        if (!read) System.out.println("ACOSLAUNCH MARK finish-liveness-timeout");
         return live.get();
     }
 
     /**
-     * The ordered teardown for a finished Activity that was started over
-     * `previous`, shared by the local finish watcher and a late finish.
+     * The ordered teardown for a finished Activity that was started over another
+     * one, shared by the local finish watcher and a late finish.
      *
-     * <p>With a live `previous`: Pause(finished), Resume(previous), Stop, Destroy.
-     * When `previous` is gone (finished, or destroyed by a task clear) there is
-     * nothing to resume or to wait for: Pause(finished), Stop, Destroy, and
-     * `sCurrentToken` never moves to the dead token.
+     * <p>`token` owns the foreground and an Activity below it is live:
+     * Pause(finished), Resume(below), Stop, Destroy (ROT8, the order stock ATMS
+     * uses: the Activity below is redrawn while the finished one is still alive,
+     * so the user never sees an empty task).
+     *
+     * <p>Nothing below is live (finished, or destroyed by a task clear):
+     * Pause(finished), Stop, Destroy, and no Activity owns the foreground.
+     *
+     * <p>A newer launch owns the foreground, before or during the pause: Stop and
+     * Destroy only. That launch has paused `token`, and a second pause would
+     * restart an Activity that is already stopped.
+     *
+     * <p>`token` is already destroyed: nothing.
      */
-    static void runFinishSequence(IBinder token, IBinder previous, Object activity)
-            throws Throwable {
-        // ROT8: the order stock ATMS uses when a non-last Activity
-        // finishes (ActivityTaskSupervisor / ActivityRecord.
-        // completePause + resumeTopActivity + activityStopped):
-        //   B.onPause -> A.onStart/onResume (A is redrawn)
-        //   -> B.onStop -> B.onDestroy
-        // The previous Activity is resumed BEFORE the finished one is
-        // stopped/destroyed, so the user never sees an empty task and
-        // A's window is relaid out and drawn while B is still alive.
-        Class<?> pauseCls = Class.forName("android.app.servertransaction.PauseActivityItem");
-        Class<?> stopCls = Class.forName("android.app.servertransaction.StopActivityItem");
-        Class<?> destroyCls = Class.forName("android.app.servertransaction.DestroyActivityItem");
-        Class<?> resumeCls = Class.forName("android.app.servertransaction.ResumeActivityItem");
-        boolean[] live = finishSequenceLiveness(token, previous);
-        if (!live[0]) {
-            synchronized (sFinishPrevious) {
-                if (sCurrentToken == token) sCurrentToken = null;
-            }
-            String tokens = " token=binder:" + Integer.toHexString(System.identityHashCode(token))
-                    + " previous=" + (previous == null ? "none" : "binder:"
-                            + Integer.toHexString(System.identityHashCode(previous)));
-            if (!live[1]) {
-                System.out.println("ACOSLAUNCH MARK finish-previous-not-live" + tokens
-                        + " order=none(already destroyed)");
-                System.out.flush();
-                return;
-            }
-            // The items run in order on the main thread, so no wait is needed.
-            scheduleLocal(lifecycleTransaction(token,
-                    obtainPrimitiveItem(pauseCls, new boolean[]{true, false, false})));
-            scheduleLocal(lifecycleTransaction(token,
-                    obtainPrimitiveItem(stopCls, new boolean[]{false})));
-            scheduleLocal(lifecycleTransaction(token,
-                    obtainPrimitiveItem(destroyCls, new boolean[]{true, false, false})));
-            System.out.println("ACOSLAUNCH MARK finish-previous-not-live" + tokens
-                    + " order=Pause(finished)->Stop->Destroy");
+    static void runFinishSequence(IBinder token) throws Throwable {
+        LifecycleStage stage = sLifecycleStage;
+        IBinder[] live = finishSequenceLiveness(token);
+        IBinder below = live[1];
+        String names = " token=" + tokenName(token) + " below=" + tokenName(below);
+        if (live[0] == null) {
+            System.out.println("ACOSLAUNCH MARK finish-already-destroyed" + names);
             System.out.flush();
             return;
         }
-        synchronized (sFinishPrevious) {
-            sPendingResumeTokens.add(previous);
-        }
-        try {
-            scheduleLocal(lifecycleTransaction(token,
-                    obtainPrimitiveItem(pauseCls, new boolean[]{true, false, false})));
-            long pdl = System.currentTimeMillis() + 5000;
-            while (System.currentTimeMillis() < pdl && activity != null
-                    && Boolean.TRUE.equals(get(activity, "mResumed"))) {
-                Thread.sleep(5);
-            }
-            scheduleLocal(lifecycleTransaction(previous, obtainResume(resumeCls)));
-            synchronized (sFinishPrevious) {
-                sCurrentToken = previous;
-            }
-        } finally {
-            synchronized (sFinishPrevious) {
-                sPendingResumeTokens.remove(previous);
+        boolean owner;
+        synchronized (sForegroundLock) {
+            owner = sCurrentToken == token;
+            if (owner) {
+                stage.schedule(token, "pause-finished");
+                if (below == null) {
+                    sCurrentToken = null;
+                } else {
+                    sPendingResumeTokens.add(below);
+                }
             }
         }
-        System.out.println("ACOSLAUNCH MARK activity-resumed-after-finish token=binder:"
-                + Integer.toHexString(System.identityHashCode(previous)));
-        long rdl = System.currentTimeMillis() + 10000;
-        Object below = null;
-        while (System.currentTimeMillis() < rdl) {
-            below = activityForToken(previous);
-            if (below != null && Boolean.TRUE.equals(get(below, "mResumed"))) break;
-            Thread.sleep(5);
+        String order = owner ? "Pause(finished)->" : "";
+        if (owner && below != null) {
+            try {
+                long pdl = System.currentTimeMillis() + 5000;
+                while (System.currentTimeMillis() < pdl && stage.isResumed(token)) {
+                    Thread.sleep(5);
+                }
+                synchronized (sForegroundLock) {
+                    owner = sCurrentToken == token;
+                    if (owner) {
+                        stage.schedule(below, "resume");
+                        sCurrentToken = below;
+                    }
+                }
+            } finally {
+                synchronized (sForegroundLock) {
+                    sPendingResumeTokens.remove(below);
+                }
+            }
+            if (owner) {
+                order += "Resume(previous)->";
+                System.out.println("ACOSLAUNCH MARK activity-resumed-after-finish token="
+                        + tokenName(below));
+                long rdl = System.currentTimeMillis() + 10000;
+                while (System.currentTimeMillis() < rdl && currentToken() == below
+                        && !stage.isResumed(below)) {
+                    Thread.sleep(5);
+                }
+            }
         }
-        scheduleLocal(lifecycleTransaction(token,
-                obtainPrimitiveItem(stopCls, new boolean[]{false})));
-        scheduleLocal(lifecycleTransaction(token,
-                obtainPrimitiveItem(destroyCls, new boolean[]{true, false, false})));
-        System.out.println("ACOSLAUNCH MARK activity-destroyed-after-finish token=binder:"
-                + Integer.toHexString(System.identityHashCode(token))
-                + " order=Pause(finished)->Resume(previous)->Stop->Destroy");
+        // The items run in order on the main thread.
+        stage.schedule(token, "stop");
+        stage.schedule(token, "destroy");
+        System.out.println("ACOSLAUNCH MARK activity-destroyed-after-finish" + names
+                + " order=" + order + "Stop->Destroy" + (owner ? "" : " (superseded)"));
         System.out.flush();
     }
 

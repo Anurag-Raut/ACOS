@@ -91,22 +91,22 @@ impl Config {
         self.language.is_empty() && self.country.is_empty() && self.density == 0
     }
 
-    /// The `-vNN` qualifier (`ResTable_config.sdkVersion`, `0` for none) when it
-    /// is the only qualifier of this configuration, otherwise `None`.
-    fn version_only(&self) -> Option<u16> {
+    /// The `-vNN` qualifier (`ResTable_config.sdkVersion`), `0` for none.
+    fn sdk(&self) -> u16 {
+        self.raw
+            .get(24..26)
+            .map_or(0, |sdk| u16::from_le_bytes([sdk[0], sdk[1]]))
+    }
+
+    /// Whether this configuration has no qualifier other than `-vNN`.
+    fn is_version_only(&self) -> bool {
         let set_elsewhere = self
             .raw
             .iter()
             .enumerate()
             // Bytes 0..4 are the struct size, 24..28 the sdk and minor version.
             .any(|(at, byte)| *byte != 0 && at >= 4 && !(24..28).contains(&at));
-        if !self.is_default() || set_elsewhere {
-            return None;
-        }
-        Some(match self.raw.get(24..26) {
-            Some(sdk) => u16::from_le_bytes([sdk[0], sdk[1]]),
-            None => 0,
-        })
+        self.is_default() && !set_elsewhere
     }
 
     /// A short label such as `""`, `"en"`, `"en-rUS"`, `"xxhdpi"`.
@@ -266,20 +266,24 @@ impl ResourceTable {
     /// Unlike [`Self::resolve_value`] this honours `values-vNN`: manifests gate
     /// components on it (WorkManager's `enable_system_job_service_default` is
     /// `false` by default and `true` in `values-v23`). Other qualifiers are not
-    /// matched; such an id falls back to [`Self::resolve`].
+    /// matched: such an id uses its first entry. An entry newer than
+    /// [`PLATFORM_SDK`] is never used, at any hop; without another one the
+    /// result is `None`.
     pub fn resolve_bool(&self, id: u32) -> Option<bool> {
         let mut current = id;
         for _ in 0..=16 {
-            let versioned = self
-                .packages
-                .iter()
-                .flat_map(|p| &p.entries)
-                .filter(|e| e.id == current)
-                .filter_map(|e| Some((e.config.version_only()?, e)))
-                .filter(|(sdk, _)| *sdk <= PLATFORM_SDK)
-                .max_by_key(|(sdk, _)| *sdk)
-                .map(|(_, e)| e);
-            match &versioned.or_else(|| self.resolve(current))?.value {
+            let compatible = || {
+                self.packages
+                    .iter()
+                    .flat_map(|p| &p.entries)
+                    .filter(|e| e.id == current && e.config.sdk() <= PLATFORM_SDK)
+            };
+            let entry = compatible()
+                .filter(|e| e.config.is_version_only())
+                .max_by_key(|e| e.config.sdk())
+                .or_else(|| compatible().find(|e| e.config.is_default()))
+                .or_else(|| compatible().next())?;
+            match &entry.value {
                 ResValue::Reference(next) => current = *next,
                 ResValue::Boolean(value) => return Some(*value),
                 ResValue::IntDec(value) => return Some(*value != 0),

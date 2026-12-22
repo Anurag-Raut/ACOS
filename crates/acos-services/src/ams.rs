@@ -1239,6 +1239,14 @@ impl ManifestDb {
             })
     }
 
+    fn task_root(&self, package: &str, class: &str) -> TaskRoot {
+        TaskRoot {
+            package: package.to_string(),
+            class: self.resolve_activity_alias(package, class),
+            affinity: self.activity_affinity(package, class).map(str::to_string),
+        }
+    }
+
     /// The record for a package.
     #[must_use]
     pub fn package(&self, name: &str) -> Option<&PackageRecord> {
@@ -1684,12 +1692,28 @@ pub struct ActivityEntry {
 }
 
 /// One task/back-stack.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Task {
     /// Monotonic task id.
     pub id: i32,
     /// Activity tokens from bottom to top.
     pub activities: Vec<u64>,
+    /// The activity that created the task. It stays the same when that activity
+    /// finishes or a task clear gives the task a new root (AOSP `Task.setIntent`
+    /// keeps the first identity; `relinquishTaskIdentity` is not modelled).
+    /// `None` matches no lookup.
+    pub root: Option<TaskRoot>,
+}
+
+/// The identity AOSP `FindTaskHelper` compares when it looks for a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRoot {
+    /// Package of the original root.
+    pub package: String,
+    /// Class of the original root with an alias resolved (`Task.realActivity`).
+    pub class: String,
+    /// `Task.rootAffinity`; `None` for an empty affinity.
+    pub affinity: Option<String>,
 }
 
 /// One started/bound service.
@@ -2757,7 +2781,7 @@ impl AmsState {
 
     /// Start (or reuse) an activity and queue the launch transaction.
     ///
-    /// `flags` is the `Intent` flag word; `FLAG_ACTIVITY_NEW_TASK` (`0x1000_0000`),
+    /// Launch flags come only from `intent.flags`: `FLAG_ACTIVITY_NEW_TASK` (`0x1000_0000`),
     /// `FLAG_ACTIVITY_CLEAR_TOP` (`0x0400_0000`, miss creation and modelled
     /// reuse paths), `FLAG_ACTIVITY_SINGLE_TOP` (`0x2000_0000`),
     /// `FLAG_ACTIVITY_RESET_TASK_IF_NEEDED` (`0x0020_0000`), and
@@ -2767,17 +2791,18 @@ impl AmsState {
     /// the activity as its new root ([`Self::clear_task_for_reuse`]).
     /// Any other launch-affecting flag is a structured error (never ignored).
     ///
-    /// Bit `0x1` of the `flags` argument is `ActivityManager`'s
-    /// `START_FLAG_ONLY_IF_NEEDED`, not an `Intent` flag. In the `Intent` the same
-    /// bit is `FLAG_GRANT_READ_URI_PERMISSION`, which stays refused.
+    /// `start_flags` is the separate Binder `startFlags` word. Only `0` and
+    /// `ActivityManager.START_FLAG_ONLY_IF_NEEDED` (`0x1`) are accepted
+    /// ([`check_start_flags`]). In the `Intent` the bit `0x1` is
+    /// `FLAG_GRANT_READ_URI_PERMISSION`, which stays refused.
     pub fn start_activity(
         &mut self,
         intent: &IntentFacts,
-        flags: i32,
+        start_flags: i32,
         result_to: u64,
         request_code: i32,
     ) -> Result<i32> {
-        self.start_activity_with_who(intent, flags, result_to, request_code, None)
+        self.start_activity_with_who(intent, start_flags, result_to, request_code, None)
     }
 
     /// [`Self::start_activity`] for a launch **the host asked for**
@@ -2787,16 +2812,21 @@ impl AmsState {
     /// The guest never sees this `startActivity` call, so it cannot materialise
     /// the launch itself; the peer delivers it
     /// ([`PendingLaunch::origin`], [`Self::pending_launch_for_tag`]).
+    ///
+    /// `launch_flags` are `Intent` flags the host adds, as `Intent.addFlags` does;
+    /// there is no Binder `startFlags` word here.
     pub fn start_activity_from_host(
         &mut self,
         intent: &IntentFacts,
-        flags: i32,
+        launch_flags: i32,
         result_to: u64,
         request_code: i32,
     ) -> Result<i32> {
+        let mut intent = intent.clone();
+        intent.flags |= launch_flags;
         self.start_activity_origin_tagged(
-            intent,
-            flags,
+            &intent,
+            0,
             result_to,
             request_code,
             None,
@@ -2816,14 +2846,14 @@ impl AmsState {
     pub fn start_activity_with_who(
         &mut self,
         intent: &IntentFacts,
-        flags: i32,
+        start_flags: i32,
         result_to: u64,
         request_code: i32,
         result_who: Option<String>,
     ) -> Result<i32> {
         self.start_activity_origin(
             intent,
-            flags,
+            start_flags,
             result_to,
             request_code,
             result_who,
@@ -2837,7 +2867,7 @@ impl AmsState {
     pub fn start_activity_with_caller(
         &mut self,
         intent: &IntentFacts,
-        flags: i32,
+        start_flags: i32,
         result_to: u64,
         request_code: i32,
         result_who: Option<String>,
@@ -2845,7 +2875,7 @@ impl AmsState {
     ) -> Result<i32> {
         self.start_activity_origin_tagged(
             intent,
-            flags,
+            start_flags,
             result_to,
             request_code,
             result_who,
@@ -2859,7 +2889,7 @@ impl AmsState {
     pub fn start_activity_origin(
         &mut self,
         intent: &IntentFacts,
-        flags: i32,
+        start_flags: i32,
         result_to: u64,
         request_code: i32,
         result_who: Option<String>,
@@ -2871,7 +2901,7 @@ impl AmsState {
         };
         self.start_activity_origin_tagged(
             intent,
-            flags,
+            start_flags,
             result_to,
             request_code,
             result_who,
@@ -2896,15 +2926,7 @@ impl AmsState {
                 detail: format!("saved intent {intent_id} not found (expired or invalid id)"),
             })?;
         const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
-        self.start_activity_origin_tagged(
-            &saved.intent,
-            saved.flags | FLAG_ACTIVITY_NEW_TASK,
-            0,
-            -1,
-            None,
-            LaunchOrigin::Host,
-            None,
-        )
+        self.start_activity_from_host(&saved.intent, FLAG_ACTIVITY_NEW_TASK, 0, -1)
     }
 
     /// Deliver a host-initiated deep link (`ACTION_VIEW` + `CATEGORY_DEFAULT` +
@@ -2933,10 +2955,6 @@ impl AmsState {
         mime_type: Option<&str>,
         flags: i32,
     ) -> Result<OpenUrlOutcome> {
-        const NEW_TASK: i32 = 0x1000_0000;
-        const SINGLE_TOP: i32 = 0x2000_0000;
-        const CLEAR_TOP: i32 = 0x0400_0000;
-        const CLEAR_TASK: i32 = 0x0000_8000;
         if flags & !(NEW_TASK | SINGLE_TOP | CLEAR_TOP | CLEAR_TASK) != 0 {
             return Err(ServiceError::UnsupportedAndroidApi {
                 interface: "acos.intents".into(),
@@ -3161,61 +3179,19 @@ impl AmsState {
     pub fn start_activity_origin_tagged(
         &mut self,
         intent: &IntentFacts,
-        flags: i32,
+        start_flags: i32,
         result_to: u64,
         request_code: i32,
         result_who: Option<String>,
         origin: LaunchOrigin,
         caller_tag: Option<u32>,
     ) -> Result<i32> {
-        // `Instrumentation.execStartActivity` passes `0` as the AIDL
-        // `startFlags` argument; the flags the caller set live **in the
-        // `Intent`** (`intent.getFlags()`), and stock `ActivityStarter` ORs the
-        // two (`mLaunchFlags`). Reading only the argument made
-        // `FLAG_ACTIVITY_SINGLE_TOP` invisible (MPROC7: B's `startActivity` with
-        // the flag arrived as a second launch instead of `onNewIntent`).
-        //
-        // `START_FLAG_ONLY_IF_NEEDED` (`Activity.startActivityIfNeeded`) exists
-        // only in `startFlags`. Its value is also the `Intent`'s
-        // `FLAG_GRANT_READ_URI_PERMISSION`, so it must leave the word first.
-        const START_FLAG_ONLY_IF_NEEDED: i32 = 1;
-        let only_if_needed = flags & START_FLAG_ONLY_IF_NEEDED != 0;
-        let flags = (flags & !START_FLAG_ONLY_IF_NEEDED) | intent.flags;
-        const NEW_TASK: i32 = 0x1000_0000;
-        const CLEAR_TOP: i32 = 0x0400_0000;
-        /// `Intent.FLAG_ACTIVITY_SINGLE_TOP` (MPROC7).
-        const SINGLE_TOP: i32 = 0x2000_0000;
-        /// `Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED`: AOSP uses it inside
-        /// `ActivityStarter` only when an existing task is reused for a **new
-        /// root** (the task is reset to its root activity before the start,
-        /// `Task.resetTaskIfNeeded`). ACOS keeps one task per process and a
-        /// launch is always that task's root, so there is nothing to reset:
-        /// accepting the flag is the faithful read, not a silently ignored
-        /// semantic difference — NEW_TASK already selects the same behaviour.
-        /// RefApp's `LauncherActivity` starts `MainActivity` with
-        /// `NEW_TASK|RESET_TASK_IF_NEEDED` (`0x10200000`), which is why the
-        /// strict set below has to name it.
-        const RESET_TASK_IF_NEEDED: i32 = 0x0020_0000;
-        /// `Intent.FLAG_ACTIVITY_MULTIPLE_TASK`: with `NEW_TASK`, always start a
-        /// fresh task instead of bringing a matching task to the front.
-        const MULTIPLE_TASK: i32 = 0x0800_0000;
-        /// `Intent.FLAG_ACTIVITY_CLEAR_TASK`: AOSP (`Intent.java:7443`,
-        /// `ActivityStarter.java:2279`) honours it only together with
-        /// `FLAG_ACTIVITY_NEW_TASK`. Without `NEW_TASK` it is ignored.
-        const CLEAR_TASK: i32 = 0x0000_8000;
-        const HONOURED: i32 = NEW_TASK
-            | CLEAR_TOP
-            | SINGLE_TOP
-            | RESET_TASK_IF_NEEDED
-            | MULTIPLE_TASK
-            | CLEAR_TASK;
-        if flags & !HONOURED != 0 {
-            return Err(ServiceError::UnsupportedAndroidApi {
-                interface: "android.app.IActivityManager".into(),
-                code: 14,
-                method: format!("startActivity flags {flags:#x}"),
-            });
-        }
+        check_start_flags(start_flags, intent.flags)?;
+        let only_if_needed = start_flags & START_FLAG_ONLY_IF_NEEDED != 0;
+        // `ActivityStarter.setInitialState` takes the launch flags from the
+        // `Intent` alone (MPROC7: `Instrumentation.execStartActivity` passes 0 in
+        // `startFlags`).
+        let flags = intent.flags;
         let clear_task = flags & (NEW_TASK | CLEAR_TASK) == NEW_TASK | CLEAR_TASK;
         let component = match self.manifests.resolve_activity(intent) {
             Ok(component) => component,
@@ -3771,27 +3747,17 @@ impl AmsState {
         if self.activities.iter().any(|a| a.token == token) {
             return;
         }
-        let task_id = if self.tasks.is_empty() {
-            let id = self.next_task_id;
-            self.next_task_id += 1;
-            self.tasks.push(Task {
-                id,
-                activities: Vec::new(),
-            });
-            id
-        } else {
-            // Put primary root in its own task if tasks already exist, else task 1.
-            let id = self.next_task_id;
-            self.next_task_id += 1;
-            self.tasks.insert(
-                0,
-                Task {
-                    id,
-                    activities: Vec::new(),
-                },
-            );
-            id
-        };
+        // The primary root gets its own task, below any task that already exists.
+        let task_id = self.next_task_id;
+        self.next_task_id += 1;
+        self.tasks.insert(
+            0,
+            Task {
+                id: task_id,
+                activities: vec![token],
+                root: Some(self.manifests.task_root(package, class)),
+            },
+        );
         self.activities.push(ActivityEntry {
             token,
             package: package.to_string(),
@@ -3800,9 +3766,6 @@ impl AmsState {
             finished: false,
             reused: false,
         });
-        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-            task.activities.push(token);
-        }
     }
 
     /// Drain the activities a task clear removed, bottom to top.
@@ -3822,9 +3785,9 @@ impl AmsState {
     ///
     /// Finds the task the way AOSP does, front task first: `singleInstance` looks
     /// for the component itself (`RootWindowContainer.findActivity`); any other
-    /// mode takes a task whose root is the component, else the first task whose
-    /// root has the same task affinity (`FindTaskHelper`), never one topped by a
-    /// `singleInstance` activity. Every live activity in it, root included, is
+    /// mode takes a task created by the component, else the first task created
+    /// with the same task affinity (`FindTaskHelper`, [`Task::root`]), never one
+    /// topped by a `singleInstance` activity. Every live activity in it is
     /// then finished and queued on `pending_finishes`
     /// (`Task.performClearTaskForReuse`), and the empty task moves to the front.
     ///
@@ -3852,7 +3815,7 @@ impl AmsState {
                 .iter()
                 .filter_map(|tok| self.activities.iter().find(|a| a.token == *tok && !a.finished))
                 .collect();
-            let (Some(root), Some(top)) = (live.first(), live.last()) else {
+            let (Some(root), Some(top)) = (task.root.as_ref(), live.last()) else {
                 continue;
             };
             let exact = if component.launch_mode == 3 {
@@ -3860,7 +3823,7 @@ impl AmsState {
             } else if is_single_instance(top) {
                 continue;
             } else {
-                is_target(root)
+                root.package == component.package && root.class == class
             };
             if exact {
                 exact_match = Some(task.id);
@@ -3869,7 +3832,7 @@ impl AmsState {
             if component.launch_mode != 3
                 && affinity_match.is_none()
                 && affinity.is_some()
-                && manifests.activity_affinity(&root.package, &root.class) == affinity
+                && root.affinity.as_deref() == affinity
             {
                 affinity_match = Some(task.id);
             }
@@ -4767,13 +4730,17 @@ impl AmsState {
         std::mem::take(&mut self.pending_manifest_receivers)
     }
 
-    fn task_for(&mut self, _component: &DeclaredComponent, behaviour: LaunchBehaviour) -> i32 {
+    fn task_for(&mut self, component: &DeclaredComponent, behaviour: LaunchBehaviour) -> i32 {
         if behaviour == LaunchBehaviour::NewTask || self.tasks.is_empty() {
             let id = self.next_task_id;
             self.next_task_id += 1;
             self.tasks.push(Task {
                 id,
                 activities: Vec::new(),
+                root: Some(
+                    self.manifests
+                        .task_root(&component.package, &component.class),
+                ),
             });
             return id;
         }
@@ -4781,12 +4748,6 @@ impl AmsState {
     }
 
     fn task_mut(&mut self, id: i32) -> &mut Task {
-        if !self.tasks.iter().any(|t| t.id == id) {
-            self.tasks.push(Task {
-                id,
-                activities: Vec::new(),
-            });
-        }
         self.tasks
             .iter_mut()
             .find(|t| t.id == id)
@@ -4802,6 +4763,57 @@ impl AmsState {
         };
         task.activities.split_off(index + 1)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Activity start flags
+// ---------------------------------------------------------------------------
+
+/// `Intent.FLAG_ACTIVITY_NEW_TASK`.
+const NEW_TASK: i32 = 0x1000_0000;
+/// `Intent.FLAG_ACTIVITY_CLEAR_TOP`.
+const CLEAR_TOP: i32 = 0x0400_0000;
+/// `Intent.FLAG_ACTIVITY_SINGLE_TOP` (MPROC7).
+const SINGLE_TOP: i32 = 0x2000_0000;
+/// `Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED`: AOSP uses it inside
+/// `ActivityStarter` only when an existing task is reused for a **new root**
+/// (the task is reset to its root activity before the start,
+/// `Task.resetTaskIfNeeded`). ACOS keeps one task per process and a launch is
+/// always that task's root, so there is nothing to reset: accepting the flag is
+/// the faithful read, not a silently ignored semantic difference, because
+/// `NEW_TASK` already selects the same behaviour. RefApp's `LauncherActivity`
+/// starts `MainActivity` with `NEW_TASK|RESET_TASK_IF_NEEDED` (`0x10200000`),
+/// which is why the strict set below has to name it.
+const RESET_TASK_IF_NEEDED: i32 = 0x0020_0000;
+/// `Intent.FLAG_ACTIVITY_MULTIPLE_TASK`: with `NEW_TASK`, always start a fresh
+/// task instead of bringing a matching task to the front.
+const MULTIPLE_TASK: i32 = 0x0800_0000;
+/// `Intent.FLAG_ACTIVITY_CLEAR_TASK`: AOSP (`Intent.java:7443`,
+/// `ActivityStarter.java:2279`) honours it only together with
+/// `FLAG_ACTIVITY_NEW_TASK`. Without `NEW_TASK` it is ignored.
+const CLEAR_TASK: i32 = 0x0000_8000;
+/// `ActivityManager.START_FLAG_ONLY_IF_NEEDED` (`Activity.startActivityIfNeeded`),
+/// the only Binder `startFlags` bit ACOS honours.
+pub(crate) const START_FLAG_ONLY_IF_NEEDED: i32 = 1;
+
+/// Refuse a start whose Binder `startFlags` or `Intent` flags hold a bit ACOS does
+/// not honour. Each word has its own set: the same bit means different things in
+/// them, and neither can supply a flag for the other.
+pub(crate) fn check_start_flags(start_flags: i32, intent_flags: i32) -> Result<()> {
+    const HONOURED: i32 =
+        NEW_TASK | CLEAR_TOP | SINGLE_TOP | RESET_TASK_IF_NEEDED | MULTIPLE_TASK | CLEAR_TASK;
+    let method = if start_flags & !START_FLAG_ONLY_IF_NEEDED != 0 {
+        format!("startActivity startFlags {start_flags:#x}")
+    } else if intent_flags & !HONOURED != 0 {
+        format!("startActivity flags {intent_flags:#x}")
+    } else {
+        return Ok(());
+    };
+    Err(ServiceError::UnsupportedAndroidApi {
+        interface: "android.app.IActivityManager".into(),
+        code: 14,
+        method,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4955,6 +4967,14 @@ fn ordered_broadcast_unsupported() -> ServiceError {
     }
 }
 
+/// Decode an `Intent` argument, or `None` when `value` does not hold one.
+pub(crate) fn intent_from_value(value: &Value) -> Option<IntentFacts> {
+    value
+        .as_parcelable()
+        .map(IntentFacts::from_parcelable)
+        .or_else(|| value.as_bundle().map(intent_from_bundle))
+}
+
 pub fn dispatch_with_caller(
     state: &mut AmsState,
     interface: &str,
@@ -4965,9 +4985,7 @@ pub fn dispatch_with_caller(
     let value = |i: usize| args.get(i);
     let intent = |i: usize| -> Result<IntentFacts> {
         value(i)
-            .and_then(Value::as_parcelable)
-            .map(IntentFacts::from_parcelable)
-            .or_else(|| value(i).and_then(Value::as_bundle).map(intent_from_bundle))
+            .and_then(intent_from_value)
             .ok_or_else(|| ServiceError::BadRequest {
                 interface: interface.to_string(),
                 method: method.name.clone(),
@@ -4985,6 +5003,8 @@ pub fn dispatch_with_caller(
                 }
             })?;
             let intent = intent(positions.intent)?;
+            let start_flags = value(positions.flags).and_then(Value::as_int).unwrap_or(0);
+            check_start_flags(start_flags, intent.flags)?;
             // MODNOTIF2 / SYSUI1: `Activity.requestPermissions` starts an Intent
             // at the permission controller package (`buildRequestPermissionsIntent`,
             // `PackageManager.java:7049`). ADR-0029 amendment: the dialog is the
@@ -5003,7 +5023,6 @@ pub fn dispatch_with_caller(
                 }
                 None => intent,
             };
-            let flags = value(positions.flags).and_then(Value::as_int).unwrap_or(0);
             let result_to = value(positions.result_to)
                 .and_then(Value::as_binder)
                 .map(|b| b.0)
@@ -5016,7 +5035,7 @@ pub fn dispatch_with_caller(
                 .map(str::to_string);
             let code = match state.start_activity_with_caller(
                 &intent,
-                flags,
+                start_flags,
                 result_to,
                 request_code,
                 result_who,

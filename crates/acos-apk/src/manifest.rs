@@ -2164,7 +2164,9 @@ mod launcher_tests {
 
     /// `@bool/...` ids of a table: 1 = false, 2 = true, 3 -> 4 -> 1 (chain),
     /// 5 -> 6 -> 5 (cycle), 7 = false with `true` in `values-v23` and `false` in
-    /// `values-v35`, 8 = false with `true` in `values-v23-port`.
+    /// `values-v35`, 8 = false with `true` in `values-v23-port`, 10 = false only in
+    /// `values-v35`, 11 -> 10, 12 = false only in `values-v35-port`, 13 -> 1 in
+    /// `values-v35` and -> 2 in `values-port`.
     fn bool_table() -> ResourceTable {
         use crate::arsc::{Config, ResourceEntry, ResourcePackage};
 
@@ -2208,6 +2210,11 @@ mod launcher_tests {
                     entry(7, config(35, 0), ResValue::Boolean(false)),
                     plain(8, ResValue::Boolean(false)),
                     entry(8, config(23, 1), ResValue::Boolean(true)),
+                    entry(10, config(35, 0), ResValue::Boolean(false)),
+                    plain(11, ResValue::Reference(0x7f01_000a)),
+                    entry(12, config(35, 1), ResValue::Boolean(false)),
+                    entry(13, config(35, 0), ResValue::Reference(0x7f01_0001)),
+                    entry(13, config(0, 1), ResValue::Reference(0x7f01_0002)),
                 ],
             }],
         }
@@ -2224,6 +2231,10 @@ mod launcher_tests {
             (7, Some(true)),
             (8, Some(false)),
             (9, None),
+            (10, None),
+            (11, None),
+            (12, None),
+            (13, Some(true)),
         ] {
             assert_eq!(table.resolve_bool(0x7f01_0000 | id), expected, "bool {id}");
         }
@@ -2282,13 +2293,15 @@ mod launcher_tests {
             ])
         };
         let table = bool_table();
-        // (alias enabled, resolved value, launcher). A cycle does not resolve,
-        // so the platform default (enabled) applies.
+        // (alias enabled, resolved value, launcher). A cycle and a `values-v35`
+        // only entry do not resolve, so the platform default (enabled) applies.
         for (id, enabled, launcher) in [
             (1, Some(false), "pkg.Real"),
             (2, Some(true), "pkg.Alias"),
             (3, Some(false), "pkg.Real"),
             (5, None, "pkg.Alias"),
+            (10, None, "pkg.Alias"),
+            (11, None, "pkg.Alias"),
         ] {
             let dom = dom(id);
             assert!(Manifest::has_boolean_reference(&dom));

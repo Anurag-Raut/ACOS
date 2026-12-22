@@ -221,12 +221,12 @@ fn guest_new_task_clear_task_replaces_every_activity_in_the_task() {
     assert_new_root(&fresh, 1, MAIN);
     assert!(fresh.take_pending_finishes().is_empty());
 
-    // MAIN is the target *and* the old root; STANDARD is a sibling that only
-    // shares the affinity; the flags may be split across `startFlags`.
-    for (class, intent_flags, start_flags) in [
-        (MAIN, NEW_CLEAR, 0),
-        (STANDARD, NEW_CLEAR | SINGLE_TOP | CLEAR_TOP, 0),
-        (SINGLE_TOP_ACT, CLEAR_TASK, NEW_TASK),
+    // MAIN is the target *and* the old root; the others are siblings that only
+    // share the affinity.
+    for (class, flags) in [
+        (MAIN, NEW_CLEAR),
+        (STANDARD, NEW_CLEAR | SINGLE_TOP | CLEAR_TOP),
+        (SINGLE_TOP_ACT, NEW_CLEAR),
     ] {
         let mut ams = flags_ams();
         guest_start(&mut ams, MAIN, 0);
@@ -235,10 +235,7 @@ fn guest_new_task_clear_task_replaces_every_activity_in_the_task() {
         let old: Vec<u64> = ams.activities.iter().map(|a| a.token).collect();
         let task = ams.tasks[0].id;
 
-        let intent = component_intent(class, intent_flags);
-        atm_start_activity_wire(&mut ams, &intent, start_flags)
-            .expect("task clearing start")
-            .expect("handled");
+        guest_start(&mut ams, class, flags);
         assert_eq!(ams.tasks.len(), 1);
         assert_new_root(&ams, task, class);
         assert!(ams.activities[..2].iter().all(|a| a.finished), "{class}");
@@ -320,6 +317,69 @@ fn only_the_matching_task_is_cleared() {
     guest_start(&mut ams, MAIN, NEW_CLEAR);
     assert_eq!(ams.tasks.len(), 2);
     assert!(ams.take_pending_finishes().is_empty());
+}
+
+/// A (affinity X) starts B (affinity Y) in its task and finishes. The task keeps
+/// A's identity: Y does not select it, and a relaunch of A does.
+#[test]
+fn a_finished_root_keeps_the_identity_of_its_task() {
+    let task_of_a_topped_by_b = || {
+        let mut ams = flags_ams();
+        for class in [STANDARD, SINGLE_TOP_ACT] {
+            ams.manifests
+                .activity_affinities
+                .insert((PKG.into(), class.into()), "dev.acos.y".into());
+        }
+        guest_start(&mut ams, MAIN, 0);
+        guest_start(&mut ams, STANDARD, 0);
+        let _ = ams.take_pending_launches();
+        let tokens = ams.tasks[0].activities.clone();
+        assert!(ams.finish_activity(tokens[0]));
+        assert_eq!(ams.tasks[0].activities, vec![tokens[1]]);
+        (ams, tokens[1])
+    };
+
+    // C shares B's affinity, not A's. B itself was never the root either.
+    for class in [SINGLE_TOP_ACT, STANDARD] {
+        let (mut ams, b) = task_of_a_topped_by_b();
+        guest_start(&mut ams, class, NEW_CLEAR);
+        assert_eq!(ams.tasks.len(), 2, "{class}");
+        assert_eq!(ams.tasks[0].activities, vec![b], "{class}");
+        assert_new_root(&ams, 2, class);
+        assert!(ams.take_pending_finishes().is_empty(), "{class}");
+    }
+
+    let (mut ams, b) = task_of_a_topped_by_b();
+    guest_start(&mut ams, MAIN, NEW_CLEAR);
+    assert_eq!(ams.tasks.len(), 1);
+    assert_new_root(&ams, 1, MAIN);
+    assert_eq!(ams.take_pending_finishes(), vec![b]);
+
+    // A sibling of A (affinity X) reuses the task. A new root does not change the
+    // task's identity (`Task.setIntent`).
+    let (mut ams, b) = task_of_a_topped_by_b();
+    guest_start(&mut ams, SINGLE_TASK_ACT, NEW_CLEAR);
+    assert_new_root(&ams, 1, SINGLE_TASK_ACT);
+    assert_eq!(ams.take_pending_finishes(), vec![b]);
+    assert_eq!(ams.tasks[0].root.as_ref().unwrap().class, MAIN);
+}
+
+/// The primary activity enters its task when the guest reports it. The task gets
+/// the same identity as one the host created.
+#[test]
+fn an_adopted_root_keeps_the_identity_of_its_task() {
+    let mut ams = flags_ams();
+    ams.manifests
+        .activity_affinities
+        .insert((PKG.into(), STANDARD.into()), "dev.acos.y".into());
+    ams.register_adopted_activity(ROOT, PKG, MAIN);
+    guest_start(&mut ams, STANDARD, 0);
+    let _ = ams.take_pending_launches();
+    let b = ams.tasks[0].activities[1];
+    assert!(ams.finish_activity(ROOT));
+    guest_start(&mut ams, MAIN, NEW_CLEAR);
+    assert_eq!(ams.tasks.len(), 1);
+    assert_eq!(ams.take_pending_finishes(), vec![b]);
 }
 
 #[test]
@@ -755,6 +815,70 @@ fn guest_unknown_flag_bit_refused_before_mutation() {
     }
 }
 
+/// `startFlags` is not a second `Intent` flag word: a launch flag in it is an
+/// unknown start flag, alone or combined with a valid `Intent` word.
+#[test]
+fn unsupported_start_flags_are_refused_before_mutation() {
+    for (intent_flags, start_flags) in [
+        (CLEAR_TASK, NEW_TASK),
+        (0, NEW_CLEAR),
+        (NEW_CLEAR, 2),
+        (NEW_CLEAR, ONLY_IF_NEEDED | 2),
+        (NEW_CLEAR, i32::MIN),
+    ] {
+        let mut ams = flags_ams();
+        guest_start(&mut ams, MAIN, 0);
+        guest_start(&mut ams, STANDARD, 0);
+        let (tasks, activities) = (ams.tasks.clone(), ams.activities.clone());
+        let launches = ams.pending_launches.clone();
+        let err =
+            atm_start_activity_wire(&mut ams, &component_intent(MAIN, intent_flags), start_flags)
+                .expect_err("unsupported startFlags");
+        assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API);
+        assert!(err.to_string().contains(&format!("startFlags {start_flags:#x}")), "{err}");
+        assert_eq!((&ams.tasks, &ams.activities), (&tasks, &activities));
+        assert_eq!(ams.pending_launches, launches);
+        assert!(ams.pending_finishes.is_empty());
+    }
+}
+
+/// S1: ATMS adopts the `resultTo` of a clearing or if-needed start. That binds the
+/// token to the first pending launch, so a refused start must not reach it.
+#[test]
+fn a_refused_start_does_not_adopt_its_caller() {
+    let session = Session::new();
+    session.resumed(ROOT);
+    session.start(ROOT, STANDARD, 0);
+    let snapshot = || {
+        let state = session.state.lock().unwrap();
+        (
+            state.ams.pending_launches.clone(),
+            state.ams.activities.clone(),
+            state.ams.tasks.clone(),
+            state.activities.iter().map(|a| (a.token, a.activity.clone())).collect::<Vec<_>>(),
+        )
+    };
+    let before = snapshot();
+    assert_eq!(before.0.len(), 1, "STANDARD waits for its guest token");
+    for (flags, start_flags) in [
+        (NEW_CLEAR | 1, 0),
+        (NEW_CLEAR | 1, ONLY_IF_NEEDED),
+        (NEW_CLEAR, 2),
+        (CLEAR_TASK, NEW_TASK | ONLY_IF_NEEDED),
+    ] {
+        session
+            .start_with(SECOND, SINGLE_TOP_ACT, flags, start_flags)
+            .expect_err("a refused start");
+        assert!(snapshot() == before, "{flags:#x}/{start_flags:#x} changed the state");
+    }
+    // The same call with valid words does adopt SECOND as STANDARD.
+    session
+        .start_with(SECOND, SINGLE_TOP_ACT, NEW_CLEAR, ONLY_IF_NEEDED)
+        .expect("a valid start");
+    let after = snapshot();
+    assert!(after.3.contains(&(SECOND, STANDARD.to_string())), "{:?}", after.3);
+}
+
 /// `Activity.startActivityIfNeeded` passes `START_FLAG_ONLY_IF_NEEDED` in
 /// `startFlags` (AnkiDroid 2.25.3's `IntentHandler`, intent flags `0x10008000`).
 /// AOSP drops it when the caller is another component.
@@ -773,11 +897,15 @@ fn only_if_needed_starts_a_component_other_than_the_caller() {
 #[test]
 fn only_if_needed_for_the_callers_own_component_is_refused() {
     let session = Session::new();
-    let err = session
-        .start_with(ROOT, MAIN, 0, ONLY_IF_NEEDED)
-        .expect_err("the caller's own component");
-    assert!(err.contains("START_FLAG_ONLY_IF_NEEDED"), "{err}");
-    assert!(session.state.lock().unwrap().ams.pending_launches.is_empty());
+    for flags in [0, NEW_CLEAR] {
+        let err = session
+            .start_with(ROOT, MAIN, flags, ONLY_IF_NEEDED)
+            .expect_err("the caller's own component");
+        assert!(err.contains("START_FLAG_ONLY_IF_NEEDED"), "{err}");
+        let state = session.state.lock().unwrap();
+        assert!(state.ams.pending_launches.is_empty());
+        assert_eq!(state.ams.tasks[0].activities, vec![ROOT], "nothing is cleared");
+    }
 
     // An unknown caller counts as the front task's top activity.
     let mut ams = flags_ams();

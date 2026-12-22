@@ -7,4 +7,6 @@
     <string name="upgrading">Upgrading</string>
     <string name="done">Done</string>
     <string name="home">Home</string>
+    <string name="stack">Stack</string>
+    <string name="next">Next</string>
 </resources>

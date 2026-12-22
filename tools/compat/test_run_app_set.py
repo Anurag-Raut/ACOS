@@ -121,6 +121,24 @@ class CompatClassificationTest(unittest.TestCase):
         self.assertEqual(targets, [["--bounds", "[0,0][1080,2400]", "--index", "1"],
                                    ["--bounds", "[0,0][900,100]"]])
 
+    def test_unknown_full_tree_leaves_the_selector_unindexed(self):
+        bounds = "[0,0][10,10]"
+        # The complete tree can hold a third node with these bounds before them.
+        compact = [{"class": "android.widget.Button", "bounds": bounds,
+                    "visible": True, "clickable": True} for _ in range(2)]
+        with tempfile.TemporaryDirectory() as tmp:
+            invalid = Path(tmp) / "invalid.json"
+            invalid.write_text("{")
+            empty = Path(tmp) / "empty.json"
+            empty.write_text("{}")
+            for tree_path in (None, str(Path(tmp) / "missing.json"), str(invalid), str(empty)):
+                with self.subTest(tree_path=tree_path):
+                    env = {"result": {"tree": {"compact": True, "nodes": compact},
+                                      "tree_path": tree_path}}
+                    self.assertEqual(
+                        mod.clickable_targets(mod.tree_nodes(env), mod.full_tree_nodes(env)),
+                        [["--bounds", bounds]])
+
     def test_early_bad_outcome_destroys_kept_session(self):
         calls = []
 

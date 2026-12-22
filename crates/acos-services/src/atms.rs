@@ -1699,22 +1699,34 @@ impl AtmsState {
     /// An activity that starts another from `onCreate` has reported no callback
     /// yet, so its task does not hold it: the clear would miss it, and it could
     /// not be compared with the started component. The start's `resultTo` names it.
-    fn adopt_start_caller(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) {
+    ///
+    /// An adoption can use up a pending launch, so a start with a flag word ACOS
+    /// refuses fails here, before it changes anything.
+    fn adopt_start_caller(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        args: &[Value],
+    ) -> Result<()> {
         const NEW_TASK_CLEAR_TASK: i32 = 0x1000_8000;
-        const START_FLAG_ONLY_IF_NEEDED: i32 = 1;
         let Some(positions) = crate::ams::start_activity_args(interface, &method.name) else {
-            return;
+            return Ok(());
         };
-        let intent_flags = args
+        let Some(intent_flags) = args
             .get(positions.intent)
-            .and_then(Value::as_parcelable)
-            .map_or(0, |p| crate::ams::IntentFacts::from_parcelable(p).flags);
+            .and_then(crate::ams::intent_from_value)
+            .map(|intent| intent.flags)
+        else {
+            return Ok(());
+        };
         let start_flags = args.get(positions.flags).and_then(Value::as_int).unwrap_or(0);
-        if (intent_flags | start_flags) & NEW_TASK_CLEAR_TASK == NEW_TASK_CLEAR_TASK
-            || start_flags & START_FLAG_ONLY_IF_NEEDED != 0
+        crate::ams::check_start_flags(start_flags, intent_flags)?;
+        if intent_flags & NEW_TASK_CLEAR_TASK == NEW_TASK_CLEAR_TASK
+            || start_flags & crate::ams::START_FLAG_ONLY_IF_NEEDED != 0
         {
             self.adopt_activity(binder_u64(args.get(positions.result_to)));
         }
+        Ok(())
     }
 
     /// Index of the record for `token`, adopting a guest-minted token first.
@@ -4638,7 +4650,7 @@ impl AtmsService {
                     .and_then(Value::as_binder)
                     .map(|b| process_tag_of(b.0))
                     .or(Some(PRIMARY_PROCESS_TAG));
-                state.adopt_start_caller(interface, method, args);
+                state.adopt_start_caller(interface, method, args)?;
                 let Some(result) = crate::ams::dispatch_with_caller(
                     &mut state.ams,
                     interface,

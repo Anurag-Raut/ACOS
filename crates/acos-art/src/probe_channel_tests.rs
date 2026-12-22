@@ -188,42 +188,6 @@ fn the_launch_guest_duplicates_its_protocol_streams_after_the_fork_and_before_ap
     }
 }
 
-/// CW-6: a finish over a dead predecessor schedules no resume, waits for nothing
-/// and never moves `sCurrentToken` to the dead token; a finish over a live one
-/// keeps the ROT8 order Pause -> Resume(previous) -> Stop -> Destroy. The
-/// behaviour is driven by `scenarios/finish-cleared-previous.yaml` and
-/// `scenarios/multi-activity-finish.yaml`; this pins the source order.
-#[test]
-fn finish_sequence_skips_only_a_dead_previous_activity() {
-    let src = include_str!("../guest/java/dev/acos/art/LaunchMain.java");
-    let body = src
-        .split("static void runFinishSequence(")
-        .nth(1)
-        .and_then(|rest| rest.split("static Object obtainItem(").next())
-        .expect("runFinishSequence exists");
-    let (dead, live) = body
-        .split_once("if (!live[0]) {")
-        .and_then(|(_, rest)| rest.split_once("sPendingResumeTokens.add(previous);"))
-        .expect("the dead path comes before the live one");
-
-    for forbidden in ["obtainResume", "sCurrentToken = previous", "Thread.sleep"] {
-        assert!(!dead.contains(forbidden), "dead path has `{forbidden}`");
-        assert!(live.contains(forbidden), "live path lost `{forbidden}`");
-    }
-    assert!(dead.contains("if (sCurrentToken == token) sCurrentToken = null;"));
-
-    let in_order = |text: &str, steps: &[&str]| {
-        let mut from = 0;
-        for step in steps {
-            let at = text[from..].find(step).unwrap_or_else(|| panic!("`{step}` out of order"));
-            from += at + step.len();
-        }
-    };
-    in_order(dead, &["(pauseCls", "(stopCls", "(destroyCls"]);
-    in_order(live, &["(pauseCls", "obtainResume(resumeCls)", "(stopCls", "(destroyCls"]);
-    assert!(live.contains("order=Pause(finished)->Resume(previous)->Stop->Destroy"));
-}
-
 fn identity_sample(seq: u64, session: &str, tag: u32, generation: u64) -> ProbeSample {
     ProbeSample {
         seq,

@@ -37,12 +37,25 @@ public class SplashActivity extends Activity {
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
             }
         });
+        ((Button) findViewById(R.id.stack)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Log.i(TAG, "Splash.stack");
+                startActivity(new Intent(SplashActivity.this, UpgradeActivity.class));
+            }
+        });
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         Log.i(TAG, "Splash.onResume");
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        Log.i(TAG, "Splash.onStop");
     }
 
     @Override

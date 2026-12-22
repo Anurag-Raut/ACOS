@@ -876,8 +876,12 @@ def unambiguous_selector(full_nodes, target, args, bounds):
 # Pick up to two tap selectors, largest clickable node first. `full_nodes` is the
 # tree `acos session tap` resolves against. The compact list keeps every visible
 # clickable node in document order, so the n-th one is the same node in both.
+# `None` means that `nodes` is the complete tree. An empty list means that the
+# complete tree is unknown: no `--index` is computed, and an ambiguous selector
+# fails in the CLI as AMBIGUOUS_SELECTOR.
 def clickable_targets(nodes, full_nodes=None):
-    full_nodes = full_nodes or nodes
+    if full_nodes is None:
+        full_nodes = nodes
     full_clickable = [n for n in full_nodes if _node_visible(n) and n.get("clickable")]
     ordinal = 0
     candidates = []

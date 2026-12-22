@@ -6706,3 +6706,61 @@ dfc70304df8409e55e172d5d1e0c6cf98964d07b51656f3dddf70654cc83c250  acos-art
 b05b179ded89a0c7ddd368046e2b7ed6ed22abe4ebca55d0fd3387c6882f6b6d  acos-netd
 ce2aee819627e33da873da03693c0c4aca4b629e5626571c5b94e97820aafeb1  acos-webview
 ```
+
+## CW-FIX · Resolve Astra Wave 2 review B1–B3 & S1–S3 (`v0100/cw-fix-wave2`)
+
+| Item | Result |
+|---|---|
+| Base | `60c5025af6a237692978f2479b5fa744d360e552` |
+| Review closed | Astra 6.3 `CW-WAVE2-ASTRA.md`: B1, B2, B3, S1, S2, S3 (plus N1 archive completeness) |
+| Changed files | 22 (19 modified + 2 new scenarios + `REPORT.md`) |
+| Replays (7 apps) | 6/6 target/control `works` (ReadYou, K-9 Mail, VLC, KeePassDX, Money Manager Ex, Jitsi Meet); AnkiDroid honestly `degraded`/`GUEST_EXITED` |
+| Raw evidence | `/home/user/acos-evidence/v0100/CW-FIX/` (outside Git) |
+
+### Findings resolved
+
+- **B1 (`crates/acos-services/src/ams.rs`, `tests/activity_launch_flags.rs`, `tests/sysui1_permission_dialog.rs`):** Validated Binder `start_flags` (`0` or `START_FLAG_ONLY_IF_NEEDED = 0x1`) and `intent.flags` strictly separately via `check_start_flags` before dispatch; stopped ORing `start_flags` into `intent.flags`. Separated host-initiated `start_activity_from_host` (`launch_flags` added onto `intent.flags`, `start_flags = 0`). Replaced split-word success test with refusal test asserting tasks remain unchanged.
+- **B2 (`crates/acos-services/src/ams.rs`, `tests/activity_launch_flags.rs`, `tests/app_tasks.rs`, `tests/mproc5_top_of_task.rs`):** Stored `Task.root: Option<TaskRoot>` (original root package, alias-resolved class, and `rootAffinity`) at task creation so finishing root A (affinity X) while B (affinity Y) remains alive retains A's identity and `rootAffinity` per AOSP `Task.setIntent` / `FindTaskHelper`.
+- **B3 (`crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-art/src/service_control_hot_attach_tests.rs`, `fixtures/apps/finish-start/`, `scenarios/finish-superseded.yaml`, `scenarios/negative/finish-superseded-wrong.yaml`):** Serialized all `sCurrentToken` reads/writes under `sForegroundLock`, checked `token` destruction independently at entry of `runFinishSequence`, and rechecked foreground ownership (`sCurrentToken == token`) before pausing and before resuming `previous` (still stopping/destroying a superseded live finishing `token` without disturbing the new foreground activity). Added live-vs-old guest proof (`oldguest-finish-superseded.json` fails at step 7 `ASSERTION_FAILED`; fixed guest passes `scn-finish-superseded` and `zygote-finish-superseded`, negative fails `ELEMENT_OFFSCREEN`).
+- **S1 (`crates/acos-services/src/atms.rs`, `crates/acos-services/src/ams_tests.rs`, `tests/activity_launch_flags.rs`):** `adopt_start_caller` now calls `check_start_flags(start_flags, intent_flags)?` before adopting `resultTo`, preventing rejected launches from consuming pending launches or creating `ActivityRecord` entries.
+- **S2 (`crates/acos-apk/src/arsc.rs`, `crates/acos-apk/src/manifest.rs`):** `ResourceTable::resolve_bool` filters every candidate hop by `e.config.sdk() <= PLATFORM_SDK` before selecting version-only / default / fallback entries, returning `None` when only future-SDK (`values-v35`) entries exist.
+- **S3 (`tools/compat/run-app-set.py`, `tools/compat/test_run_app_set.py`):** `clickable_targets` only treats `full_nodes is None` as complete; when `full_tree_nodes` returns `[]` (missing/invalid `tree_path`), no `--index` is emitted so the CLI reports `AMBIGUOUS_SELECTOR`.
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `python3 tools/compat/test_run_app_set.py` | 104 tests OK (`test-compat.log`) |
+| `cargo test -p acos-apk` | 70 passed, 0 failed (`test-apk.log`) |
+| `cargo test -p acos-services --lib` | 491 passed, 0 failed (`test-services-lib.log`) |
+| `cargo test -p acos-services --test activity_launch_flags --test requested_orientation --test activity_themes --test w35_start_activity --test launch_origin` | 62 passed, 0 failed (`test-services-focus.log`) |
+| `cargo test --no-fail-fast -p acos-services` | 1478 passed, 0 failed, 2 ignored (`test-services-all.log`) |
+| `cargo test -p acos-art --lib` | 322 passed, 0 failed, 1 ignored (`test-art-lib.log`) |
+| `acos-mcp` `docs`, `guide`, `documentation_args` | 1 + 4 + 14 = 19 passed (`test-mcp-docs.log`) |
+| `acos-services` `modules_doc` | 2 passed (`test-modules-doc.log`) |
+| Scenarios: `finish-cleared-previous`, `finish-superseded`, `finish-start`, `multi-activity`, `multi-activity-finish`, `multi-activity-late-finish`, `rot1-rotate`, `orientation-restore`, `orientation-secondary`, `requested-orientation-rotate` | 10/10 `pass` |
+| Negative scenarios: `finish-cleared-previous-wrong`, `finish-superseded-wrong` | 2/2 `fail` as pinned (`ELEMENT_NOT_FOUND`, `ELEMENT_OFFSCREEN`) |
+| Host Zygote (`ACOS_ART_ZYGOTE=on`): `finish-cleared-previous`, `finish-superseded`, `multi-activity-finish` | 3/3 `pass` |
+| `tools/verify/check-layout.sh`, `git diff --check` | `check-layout: ok`, clean (`check-layout.log`) |
+
+### Replays (`run-app-set.py --timeout 180 --keep-scratch`, `replay.json`)
+
+| App | Result | First failure code | First frame / wall (ms) | `guest_exit` |
+|---|---|---|---|---:|
+| ReadYou 0.16.2 | `works` | `-` | 4184 / 4500 | 0 |
+| K-9 Mail 26.0 | `works` | `-` | 572 / 818 | 0 |
+| AnkiDroid 2.25.3 | `degraded` | `GUEST_EXITED` | 975 / 1173 | 10 |
+| VLC 3.7.2 | `works` | `-` | 984 / 1184 | 0 |
+| KeePassDX 4.6.1 | `works` | `-` | 566 / 805 | 0 |
+| Money Manager Ex 5.5.15-release | `works` | `-` | 385 / 565 | 0 |
+| Jitsi Meet 26.5.0 | `works` | `-` | 652 / 1764 | 0 |
+
+Replay binaries (SHA-256, `binaries.sha256`):
+
+```text
+4def6dbbdceb783e09a9ba6545751d9bf41aa195a2ecefb654d0e14287e1ff0c  acos
+35bee13e2507bb5c6e2bc7b8d03ede8e9240d1e1cb34188c89a6cb7a7c47e6b9  acos-art
+e52fb0d946703d96a922b87dac58e50636fe10efe4e57d63d7265f0e0bb9405a  acos-mcp
+b05b179ded89a0c7ddd368046e2b7ed6ed22abe4ebca55d0fd3387c6882f6b6d  acos-netd
+676346633f673c490d94f93e573289cfb50fb24b477c1a8a80f374c8769ec368  acos-webview
+```

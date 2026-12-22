@@ -577,10 +577,14 @@
             "dev.acos.fixtures.svcprovider",
             "dev.acos.fixtures.svcprovider.MainActivity",
         );
-        let err = state
-            .start_activity(&intent, 0x0000_0020, 0, 0)
-            .expect_err("flags");
-        assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }));
+        for (start_flags, intent_flags) in [(0x20, 0), (0, 0x20)] {
+            let mut intent = intent.clone();
+            intent.flags = intent_flags;
+            let err = state
+                .start_activity(&intent, start_flags, 0, 0)
+                .expect_err("flags");
+            assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }));
+        }
     }
 
     fn dynamic_filter(actions: &[&str], categories: &[&str]) -> ReceiverFilter {
@@ -784,13 +788,14 @@
     fn reset_task_if_needed_is_accepted_and_launches() {
         let mut state = AmsState::new();
         state.manifests = db_with_fixture();
-        let intent = IntentFacts::explicit(
+        let mut intent = IntentFacts::explicit(
             "dev.acos.fixtures.svcprovider",
             "dev.acos.fixtures.svcprovider.MainActivity",
         );
+        intent.flags = 0x1020_0000;
         assert_eq!(
             state
-                .start_activity(&intent, 0x1020_0000, 0, -1)
+                .start_activity(&intent, 0, 0, -1)
                 .expect("RESET_TASK_IF_NEEDED launches"),
             START_SUCCESS
         );
@@ -1148,10 +1153,11 @@
             action: Some("android.intent.action.MAIN".into()),
             categories: vec!["android.intent.category.LAUNCHER".into()],
             component: Some(("dev.acos.app".into(), "dev.acos.app.MainActivity".into())),
+            flags: 0x1000_0000,
             ..Default::default()
         };
         assert_eq!(
-            ams.start_activity_with_caller(&launch_app, 0x1000_0000, 0, 0, None, Some(1))
+            ams.start_activity_with_caller(&launch_app, 0, 0, 0, None, Some(1))
                 .expect("bring app to front"),
             START_SUCCESS
         );
