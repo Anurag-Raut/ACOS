@@ -7007,3 +7007,39 @@ tools/verify/check-layout.sh
 | Changed files | `scenarios/multiwindow-split.yaml`, `scenarios/multiwindow-freeform.yaml`, `scenarios/w15-two-activity.yaml`, `results/handoff/V0100/REPORT.md` (zero runtime or fixture changes) |
 | Verification | `cargo test -p acos-cli --test cr1fix_window_relayout` `2 passed; 0 failed`; `acos verify --engine art` passed 5/5: `multiwindow-split`, `multiwindow-freeform`, `w15-two-activity`, `multiwindow-two-activity`, `initial-display-bounds` |
 | Raw evidence | `/home/user/acos-evidence/v0100/L-fix-initial-config/` (outside Git) |
+
+## L-FIX-2 · Fix WebView crash, release test gate, multi-dex APK append, and 4 fixture/scenario reconciliations (`v0100/l-fix-webview-fixtures`)
+
+| Item | Result |
+|---|---|
+| Base | `7cbfe07e41af0d89b5fa661ec6ad8d940b8031c7` (`origin/release/0.10.0`) |
+| Fix 1 | `WebViewChromiumCore.java`: added `runOnViewExecutor()` to drop/ignore tasks when `!mCreated` or the worker is shut down, and recreate the executor in `resetCancelledAdoption()` after `adoptTarget()` called `destroy()`. `webview-closed-popup` now `pass`; `negative/webview-closed-popup-crashed` now `FAIL(pinned)` with `ASSERTION_FAILED` |
+| Fix 2 | `crates/acos-webview/src/server.rs`: removed `#[cfg(debug_assertions)]` from the `ACOS_WEBVIEW_TEST_RELEASE_GATE` check. `wv_fix_b::closing_popup_during_adoption_with_no_cache_never_returns_internal` passes in release and debug |
+| Fix 3 | `tools/build/apk_append.py`: normalize added entry paths by dropping `.` segments (`arc == "."` or `./` becomes root-relative). `camerax-probe.apk` and `rn-hello.apk` have 0 `./` entries (`classes.dex` at root; RN has `classes.dex`, `classes2.dex`, `classes3.dex`) |
+| Fix 4 | `service-provider` registers `uiReceiver` with `Context.RECEIVER_NOT_EXPORTED`; `theme-config-probe.yaml` and `theme-service-ctl.yaml` use `cb=0/1/2`; `media-off-honest.yaml` expects `PLAYER ... res=err:IllegalStateException` |
+| Changed files | `crates/acos-webview/src/server.rs`, `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`, `fixtures/apps/service-provider/src/dev/acos/fixtures/svcprovider/MainActivity.java`, `tools/build/apk_append.py`, `scenarios/theme-config-probe.yaml`, `scenarios/theme-service-ctl.yaml`, `scenarios/media-off-honest.yaml`, `results/handoff/V0100/REPORT.md` |
+| Release build | `cargo build --release --offline -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` exit 0 (`1m 04s`) |
+| WebView release tests | `ACOS_WEBVIEW_TEST=1 cargo test --release --offline -p acos-webview`: `197 passed; 0 failed; 0 ignored` across all 18 test targets (`wv_fix_b` `32 passed; 0 failed`) |
+| WebView debug tests | `ACOS_WEBVIEW_TEST=1 cargo test --offline -p acos-webview`: `197 passed; 0 failed; 0 ignored` |
+| WebView heavy gate | `tools/art-runtime/test-webview-heavy.sh v0100-lfix2`: `HEAVY WEBVIEW: ran_ok=33 skip_lines=0 rc=0` |
+| Scenario results | `webview-closed-popup` pass; `negative/webview-closed-popup-crashed` fail/`ASSERTION_FAILED` (pinned); `camerax-probe` pass; `negative/camerax-probe-wrong` fail/`ASSERTION_FAILED` (pinned); `w15-rn-hello`, `w19-rn-wait-timeout`, `w21-rn-hello`, `w23-rn-hello-tap`, `w15-service-provider`, `theme-config-probe`, `theme-service-ctl`, `media-off-honest` all pass (12/12 expected outcomes) |
+| Layout / whitespace | `tools/verify/check-layout.sh` -> `check-layout: ok`; `git diff --check` clean |
+| Binary SHA-256 | `acos` `982c7ed4dace3e5e795ac3e9324538fc988a000dbb6a1ba2aec0de6c0b10d372`; `acos-art` `00bad448e3d50010893ffe2ce6e8727df7954d892b579c13a05da682b93de08e`; `acos-mcp` `b8bf2057a541bbcc6f7cb8883bca563ec08f9ae8f5e26d550d6808c757f46fca`; `acos-netd` `b2276ceb6211ff308939655037129dc8ad38b9c705fd083c86fb3302a49a2981`; `acos-webview` `14fa1e692d114b6596ba88295e1674005936f7d86626b65993d01a13f2c1c4dd` |
+| Raw evidence | `/home/user/acos-evidence/v0100/L-FIX-2/` (outside Git) |
+
+### Commands
+
+```bash
+ACOS_APP_ONLY="webview-provider service-provider theme-config-probe media-playback-probe webview-settings-probe" tools/build/build-apps.sh
+ACOS_APP_ONLY="webview-provider permissioncontroller" tools/build/build-apps.sh
+tools/build/build-camerax-probe.sh
+tools/build/build-rn-hello.sh
+ACOS_WEBVIEW_TEST=1 ACOS_WEBVIEW_CACHE="$PWD/.cache/webview" cargo test --release --offline -p acos-webview
+ACOS_WEBVIEW_TEST=1 ACOS_WEBVIEW_CACHE="$PWD/.cache/webview" cargo test --offline -p acos-webview
+ACOS_WEBVIEW_CACHE="$PWD/.cache/webview" tools/art-runtime/test-webview-heavy.sh v0100-lfix2
+.cache/target/release/acos verify scenarios/<name>.yaml --engine art --json --artifacts <dir>
+tools/verify/check-layout.sh
+git diff --check
+```
+
+No PR was opened for this slice.

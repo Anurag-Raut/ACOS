@@ -127,12 +127,15 @@ public final class WebViewChromiumCore {
      * request queuing) and never blocks the UI thread, which must answer
      * `nav.shouldOverride` and intercept callbacks.
      */
-    private final java.util.concurrent.ExecutorService mViewExecutor =
-            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                Thread thread = new Thread(r, "acos-webview-call");
-                thread.setDaemon(true);
-                return thread;
-            });
+    private static java.util.concurrent.ExecutorService newViewExecutor() {
+        return java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            Thread thread = new Thread(r, "acos-webview-call");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    private volatile java.util.concurrent.ExecutorService mViewExecutor = newViewExecutor();
     private volatile boolean mPaused;
     private volatile int mScrollX;
     private volatile int mScrollY;
@@ -607,6 +610,9 @@ public final class WebViewChromiumCore {
         mLayoutHeight = 0;
         mLoadSeq.incrementAndGet();
         invalidateAxSnapshot();
+        if (mViewExecutor.isShutdown()) {
+            mViewExecutor = newViewExecutor();
+        }
         Log.i(TAG, "view.create cancelled adoption view=" + mView);
     }
 
@@ -858,6 +864,28 @@ public final class WebViewChromiumCore {
         }
     }
 
+    /**
+     * Run a task on the ordered view worker unless the view is destroyed or
+     * the worker is shut down. Late framework callbacks after destroy() must
+     * not crash the guest with RejectedExecutionException.
+     */
+    private void runOnViewExecutor(Runnable task) {
+        if (!mCreated) {
+            Log.i(TAG, "view executor closed, dropping task view=" + mView);
+            return;
+        }
+        java.util.concurrent.ExecutorService executor = mViewExecutor;
+        if (executor.isShutdown()) {
+            Log.i(TAG, "view executor closed, dropping task view=" + mView);
+            return;
+        }
+        try {
+            executor.execute(task);
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            Log.i(TAG, "view executor rejected task view=" + mView + ": " + e);
+        }
+    }
+
     void destroy() {
         mCreated = false;
         sCores.remove(mView);
@@ -1020,7 +1048,7 @@ public final class WebViewChromiumCore {
         }
         final int seq = mLoadSeq.incrementAndGet();
         Log.i(TAG, "view.loadUrl view=" + mView + " url=" + url);
-        mViewExecutor.execute(() -> {
+        runOnViewExecutor(() -> {
             if (seq != mLoadSeq.get()) {
                 Log.i(TAG, "view.loadUrl superseded view=" + mView);
                 return;
@@ -1070,7 +1098,7 @@ public final class WebViewChromiumCore {
         } catch (org.json.JSONException e) {
             throw failure("view.clearCache", e);
         }
-        mViewExecutor.execute(() -> {
+        runOnViewExecutor(() -> {
             try {
                 long started = System.nanoTime();
                 JSONObject result = mTransport.call("view.clearCache", params).result();
@@ -1116,7 +1144,7 @@ public final class WebViewChromiumCore {
             params.put("encoding", "base64".equalsIgnoreCase(encoding) ? "base64" : "utf8");
             final JSONObject sent = params;
             final int seq = mLoadSeq.incrementAndGet();
-            mViewExecutor.execute(() -> {
+            runOnViewExecutor(() -> {
                 if (seq != mLoadSeq.get()) {
                     return;
                 }
@@ -1160,7 +1188,7 @@ public final class WebViewChromiumCore {
             }
             final JSONObject sent = params;
             final int seq = mLoadSeq.incrementAndGet();
-            mViewExecutor.execute(() -> {
+            runOnViewExecutor(() -> {
                 if (seq != mLoadSeq.get()) {
                     return;
                 }

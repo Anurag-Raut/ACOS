@@ -1055,7 +1055,6 @@ impl Conn {
                 if deferred {
                     if let Some(target) = adopted_target.as_deref() {
                         eprintln!("acos-webview: adoption release target={target}");
-                        #[cfg(debug_assertions)]
                         if let Ok(gate) = std::env::var("ACOS_WEBVIEW_TEST_RELEASE_GATE") {
                             let deadline = Instant::now() + Duration::from_secs(10);
                             while Instant::now() < deadline {

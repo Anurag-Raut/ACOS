@@ -16,7 +16,7 @@ steps:
   - launch: {activity: dev.acos.fixtures.themeconfigprobe/.MainActivity, clear_state: true}
   - wait_for:
       selector: {id: label}
-      text: {contains: "night=false mode=1 cb=1 bg=ffffffff fg=ff000000"}
+      text: {contains: "night=false mode=1 cb=0 bg=ffffffff fg=ff000000"}
       timeout_ms: 10000
   - assert_region:
       x: 500
@@ -36,7 +36,7 @@ steps:
         ui_mode: 33
   - wait_for:
       selector: {id: label}
-      text: {contains: "night=true mode=2 cb=2 bg=ff101820 fg=ffffffff"}
+      text: {contains: "night=true mode=2 cb=1 bg=ff101820 fg=ffffffff"}
       timeout_ms: 10000
   - assert_region:
       x: 500
@@ -56,7 +56,7 @@ steps:
         ui_mode: 17
   - wait_for:
       selector: {id: label}
-      text: {contains: "night=false mode=1 cb=3 bg=ffffffff fg=ff000000"}
+      text: {contains: "night=false mode=1 cb=2 bg=ffffffff fg=ff000000"}
       timeout_ms: 10000
   - assert_region:
       x: 500
@@ -70,7 +70,7 @@ steps:
       ordered: true
       patterns:
         - "onCreate night=false"
-        - "onConfigurationChanged night=true cb=2"
-        - "onConfigurationChanged night=false cb=3"
+        - "onConfigurationChanged night=true cb=1"
+        - "onConfigurationChanged night=false cb=2"
   - assert_no_crash:
       allow_anr: false

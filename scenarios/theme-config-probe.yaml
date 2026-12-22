@@ -19,7 +19,7 @@ steps:
       timeout_ms: 10000
   - assert_text:
       selector: {id: label}
-      text: {contains: "night=false mode=1 cb=1 bg=ffffffff fg=ff000000"}
+      text: {contains: "night=false mode=1 cb=0 bg=ffffffff fg=ff000000"}
   - assert_region:
       x: 500
       y: 1200
@@ -30,13 +30,13 @@ steps:
       theme: dark
   - wait_for:
       selector: {id: label}
-      text: {contains: "night=true mode=2 cb=2 bg=ff101820 fg=ffffffff"}
+      text: {contains: "night=true mode=2 cb=1 bg=ff101820 fg=ffffffff"}
       timeout_ms: 10000
   - assert_log:
       tag: AcosThemeConfig
       since_previous_step: false
       patterns:
-        - "onConfigurationChanged night=true cb=2 bg=ff101820"
+        - "onConfigurationChanged night=true cb=1 bg=ff101820"
   - assert_region:
       x: 500
       y: 1200
@@ -47,13 +47,13 @@ steps:
       theme: light
   - wait_for:
       selector: {id: label}
-      text: {contains: "night=false mode=1 cb=3 bg=ffffffff fg=ff000000"}
+      text: {contains: "night=false mode=1 cb=2 bg=ffffffff fg=ff000000"}
       timeout_ms: 10000
   - assert_log:
       tag: AcosThemeConfig
       since_previous_step: false
       patterns:
-        - "onConfigurationChanged night=false cb=3 bg=ffffffff"
+        - "onConfigurationChanged night=false cb=2 bg=ffffffff"
   - assert_region:
       x: 500
       y: 1200

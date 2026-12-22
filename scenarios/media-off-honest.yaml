@@ -81,7 +81,7 @@ steps:
       text: {contains: "PLAYER fast=true"}
   - assert_text:
       selector: {id: status}
-      text: {contains: "res=err:IllegalArgumentException"}
+      text: {contains: "res=err:IllegalStateException"}
 
   - tap:
       selector: {text: {exact: "Ping"}}

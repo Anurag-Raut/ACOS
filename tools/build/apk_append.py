@@ -17,6 +17,11 @@ import zipfile
 FIXED_TIMESTAMP = (2024, 1, 1, 0, 0, 0)
 
 
+def normalize_name(name):
+    parts = [p for p in name.replace(os.sep, "/").split("/") if p and p != "."]
+    return "/".join(parts)
+
+
 def normalize_entry(name, data, compress_type):
     info = zipfile.ZipInfo(name.replace(os.sep, "/"), date_time=FIXED_TIMESTAMP)
     info.compress_type = compress_type
@@ -51,12 +56,12 @@ def main() -> int:
                     name = os.path.join(arc, rel) if sep and arc else rel
                     with open(full, "rb") as handle:
                         data = handle.read()
-                    entries[name.replace(os.sep, "/")] = (data, zipfile.ZIP_DEFLATED)
+                    entries[normalize_name(name)] = (data, zipfile.ZIP_DEFLATED)
         else:
             name = arc if sep and arc else os.path.basename(src)
             with open(src, "rb") as handle:
                 data = handle.read()
-            entries[name.replace(os.sep, "/")] = (data, zipfile.ZIP_DEFLATED)
+            entries[normalize_name(name)] = (data, zipfile.ZIP_DEFLATED)
     tmp = apk + ".tmp"
     with zipfile.ZipFile(tmp, "w") as zout:
         for name in sorted(entries):
