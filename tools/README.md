@@ -117,7 +117,8 @@ python3 tools/tests/test-workability.py
 | `tools/bench/isolated/systemd-run` | Minimal `systemd-run --user --scope` shim for the container; creates cgroup v2 scopes and applies memory, PID and OOM properties. |
 | `tools/bench/isolated/Dockerfile` | Defines the Arch Linux base image (`acos-iso-base`) used by `tools/bench/isolated/run.sh`. |
 | `tools/bench/run-metrics.py` | Unified metrics runner (`--tier pr\|release\|ab\|modules`) emitting `acos-metrics-report/1` (release tiers) or `acos-module-metrics-report/1` (`modules` tier), with `--compare`, `--accept-baseline`, `--emit-release` and host-gate waiting. |
-| `tools/bench/test_run_metrics.py` | Unit tests for the unified runner, module manifest and sample validation and the live module sampler. Use it as the measurement gate for MA and MG8. |
+| `tools/build/make-large-apk.py` | Builds the signed ~100 MiB padded copy of `counter.apk` (`fixtures/build/apps/counter-large.apk`, never committed) for `run-metrics.py --arm large-apk`. |
+| `tools/bench/test_run_metrics.py` | Unit tests for the unified runner, the large-APK arm, module manifest and sample validation and the live module sampler. Use it as the measurement gate for MA and MG8. |
 | `tools/bench/test_metrics_truth.py` | Unit tests for metrics truth, warm sampling and baseline rendering. |
 | `tools/bench/metrics_compare.py` | Compares two report JSONs with statistical and practical thresholds into four states (`PASS`, `WARN`, `REGRESSION`, `INCONCLUSIVE`), exit codes 0/0/1/2. |
 | `tools/bench/agent_efficiency.py` | Live MCP budget suite for help size, counter replies, covered-node ratio, tree caps and MCP-vs-CLI inspection overhead. |
@@ -144,6 +145,24 @@ python3 tools/tests/test-agent-efficiency.py
 python3 tools/bench/test_metrics_truth.py
 python3 tools/bench/test_run_metrics.py
 ```
+
+### Large-APK arm
+
+`--arm large-apk` measures the cost of APK size. The release fixtures are
+smaller than 25 KB, so the standard tiers cannot show it. The arm launches the padded APK and
+its base `counter.apk` in ABBA order. It records strict launch time, APK-ready
+time and Session Controller peak RSS for both, and `size_cost` holds the median
+differences. It writes its own `acos-large-apk-report/1` report, so the standard
+74 metrics and their baselines do not change. `--compare` accepts only an earlier
+report of this arm with the same two APKs. `--reps` sets the outer repetitions
+(default 3) and `--latency-reps` the launches per APK (default 10).
+
+```bash
+tools/build/make-large-apk.py            # on the Host: needs the Android SDK and Java
+tools/bench/metrics.sh --arm large-apk --out .cache/metrics/large-apk.json
+```
+
+To measure an older build, pass both `--acos` and `--acos-art`.
 
 ### Module workload tier (MI)
 
@@ -248,6 +267,12 @@ Run `python3 tools/bench/test_run_metrics.py` before MA and MG8 measurement
 dispatches. Both slices gate on successful sampler tests. They also require
 `python3 tools/bench/test_metrics_truth.py` and
 `python3 tools/tests/test-metrics-compare.py` to pass.
+
+## Release tooling
+
+| Script | What it does |
+|---|---|
+| `tools/tests/test-install-strip.sh` | Smoke test for `tools/release/install.sh --strip --symbols-dir DIR` with tiny ELF binaries: installed copies are stripped, originals stay untouched, archived symbols match their SHA-256. |
 
 ## Fixture tooling
 

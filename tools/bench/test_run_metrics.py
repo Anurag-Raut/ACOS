@@ -7,8 +7,10 @@ import io
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -17,6 +19,14 @@ SCRIPT = Path(__file__).resolve().parent / "run-metrics.py"
 spec = importlib.util.spec_from_file_location("run_metrics", SCRIPT)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+
+sys.path.insert(0, str(SCRIPT.parent))
+import acos_bench  # noqa: E402
+
+PAD_SCRIPT = SCRIPT.parents[1] / "build/make-large-apk.py"
+pad_spec = importlib.util.spec_from_file_location("make_large_apk", PAD_SCRIPT)
+pad = importlib.util.module_from_spec(pad_spec)
+pad_spec.loader.exec_module(pad)
 
 
 def hex_sha(text):
@@ -1840,6 +1850,239 @@ class ModuleSamplerTest(unittest.TestCase):
         self.assertEqual(sampler.sample_calls, 1)
         self.assertEqual(stdout, "")
         self.assertEqual(stderr, "")
+
+
+class LargeApkTest(unittest.TestCase):
+    """Synthetic 1 MiB APKs only; no SDK, ART or binary is used."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.apps = self.root / "apps"
+        self.apps.mkdir()
+        self.control = self.apps / "counter.apk"
+        with zipfile.ZipFile(self.control, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("AndroidManifest.xml", b"manifest" * 40)
+            archive.writestr("classes.dex", b"dex" * 200)
+            archive.writestr("resources.arsc", b"arsc" * 30, zipfile.ZIP_STORED)
+            archive.writestr("META-INF/MANIFEST.MF", b"old")
+            archive.writestr("META-INF/CERT.SF", b"old")
+        self.large = self.apps / "counter-large.apk"
+        self.bins = {}
+        for name in ("acos", "acos-art"):
+            self.bins[name] = self.root / name
+            self.bins[name].write_text(name)
+
+    def pad_large(self):
+        return pad.write_padded(self.control, self.large, pad.MIB)
+
+    def test_padding_is_exact_deterministic_and_stored(self):
+        for target in (pad.MIB, pad.MIB + 1, pad.CHUNK + pad.ENTRY_OVERHEAD + 777):
+            out = self.root / "a.apk"
+            again = self.root / "b.apk"
+            padding = pad.write_padded(self.control, out, target)
+            pad.write_padded(self.control, again, target)
+            self.assertEqual(out.stat().st_size, target)
+            self.assertEqual(out.read_bytes(), again.read_bytes())
+            with zipfile.ZipFile(out) as archive:
+                self.assertIsNone(archive.testzip())
+                pads = [i for i in archive.infolist()
+                        if i.filename.startswith(mod.LARGE_APK_PAD_PREFIX)]
+                self.assertEqual(archive.read("classes.dex"), b"dex" * 200)
+                self.assertNotIn("META-INF/CERT.SF", archive.namelist())
+            self.assertEqual(sum(i.file_size for i in pads), padding)
+            self.assertEqual({i.compress_type for i in pads}, {zipfile.ZIP_STORED})
+
+    def test_target_without_room_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "no room"):
+            pad.write_padded(self.control, self.large, 200)
+
+    def build_with_fake_sdk(self, verify_rc=0):
+        """Run the real build command; the fake SDK tools only copy files."""
+        tools = self.root / "sdk/build-tools/35.0.0"
+        tools.mkdir(parents=True, exist_ok=True)
+        (tools / "zipalign").write_text('#!/bin/sh\ncp "$3" "$4"\n')
+        (tools / "apksigner").write_text(
+            '#!/bin/sh\n[ "$1" = verify ] && exit %d\n'
+            'while [ "$1" != --out ]; do shift; done\ncp "$3" "$2"\n' % verify_rc)
+        for tool in tools.iterdir():
+            tool.chmod(0o755)
+        key = self.apps / "debug.p12"
+        key.write_text("key")
+        env = {"ANDROID_HOME": str(self.root / "sdk"), "BUILD_TOOLS_VERSION": "35.0.0"}
+        with mock.patch.dict(os.environ, env), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return pad.main(["--base", str(self.control), "--out", str(self.large),
+                             "--size-mib", "1", "--keystore", str(key)])
+
+    def test_build_publishes_only_a_verified_apk(self):
+        self.assertEqual(self.build_with_fake_sdk(verify_rc=1), 1)
+        self.assertFalse(self.large.exists())
+        self.assertEqual(self.build_with_fake_sdk(), 0)
+        self.assertEqual(self.large.stat().st_size, pad.MIB)
+        self.assertEqual(sorted(p.name for p in self.apps.iterdir()),
+                         ["counter-large.apk", "counter.apk", "debug.p12"])
+
+    def test_fixture_must_be_a_padded_copy_of_the_control(self):
+        padding = self.pad_large()
+        fixture = mod.large_apk_fixture(self.large, self.control)
+        self.assertEqual(fixture["padding_bytes"], padding)
+        self.assertEqual(fixture["large_bytes"], pad.MIB)
+        with self.assertRaisesRegex(ValueError, "no STORED padding"):
+            mod.large_apk_fixture(self.control, self.control)
+        with zipfile.ZipFile(self.control, "a") as archive:
+            archive.writestr("assets/new.txt", b"changed after padding")
+        with self.assertRaisesRegex(ValueError, "not a padded copy"):
+            mod.large_apk_fixture(self.large, self.control)
+
+    def run_arm(self, *extra, large_ms=300.0, drop_row=False, gate_ok=True):
+        """Run main() with a fake phase; returns (exit code, report, phase calls)."""
+        out = self.root / "report.json"
+        out.unlink(missing_ok=True)
+        calls = []
+
+        def phase(name, acos, artifacts, run_dir, rep, reps, *_args, **kwargs):
+            calls.append((name, rep, kwargs))
+            rows = [{"arm": role, "rep": i,
+                     "launch_strict_ms": (large_ms if role == "large" else 200.0) + i,
+                     "apk_ready_ms": 60 if role == "large" else 20,
+                     "controller_peak_rss_mib": 250.0 if role == "large" else 50.0}
+                    for i in range(reps) for role in mod.LARGE_APK_ROLES]
+            return 0, {"ok": True, "rows": rows[1:] if drop_row else rows}
+
+        argv = ["--arm", "large-apk", "--large-apk", str(self.large),
+                "--acos", str(self.bins["acos"]), "--acos-art", str(self.bins["acos-art"]),
+                "--reps", "2", "--latency-reps", "4", "--artifacts", str(self.root / "art"),
+                "--out", str(out), *extra]
+        with mock.patch.object(mod, "APPS", self.apps), \
+                mock.patch.object(mod, "bench_phase", side_effect=phase), \
+                mock.patch.object(mod, "wait_host",
+                                  return_value={"ok": gate_ok, "reasons": ["busy"]}), \
+                mock.patch.object(mod.benchlib, "provenance", return_value={}), \
+                mock.patch.dict(os.environ), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = mod.main(argv)
+        self.stderr = err.getvalue()
+        return rc, json.loads(out.read_text()) if out.exists() else None, calls
+
+    def test_arm_writes_a_valid_separate_report(self):
+        self.pad_large()
+        rc, report, calls = self.run_arm()
+        self.assertEqual((rc, report["overall_verdict"], report["errors"]), (0, "PASS", []))
+        self.assertEqual([c[:2] for c in calls], [("large-apk", 1), ("large-apk", 2)])
+        self.assertEqual(calls[0][2]["extra_args"], ("--large-apk", str(self.large)))
+        self.assertEqual(report["schema"], mod.LARGE_APK_SCHEMA)
+        self.assertEqual(report["tier"], "large-apk")
+        self.assertEqual(mod.validate_large_apk_report(report, 8), [])
+        self.assertEqual(report["size_cost"]["launch_strict_ms"], 100.0)
+        self.assertEqual(report["size_cost"]["controller_peak_rss_mib"], 200.0)
+        report["metrics"].pop("large_apk_large_apk_ready_ms")
+        report["fixture"]["large_sha256"] = "x"
+        self.assertEqual(len(mod.validate_large_apk_report(report, 8)), 2)
+
+    def test_arm_never_passes_on_missing_rows_or_a_failed_gate(self):
+        self.pad_large()
+        rc, report, _ = self.run_arm(drop_row=True)
+        self.assertEqual((rc, report["overall_verdict"]), (2, "INCONCLUSIVE"))
+        self.assertTrue(any("has 6 samples, expected 8" in e for e in report["errors"]))
+        rc, report, calls = self.run_arm(gate_ok=False)
+        self.assertEqual((rc, report["overall_verdict"], calls), (2, "INCONCLUSIVE", []))
+
+    def test_arm_compare_detects_a_size_regression(self):
+        self.pad_large()
+        baseline = self.root / "baseline.json"
+        baseline.write_text(json.dumps(self.run_arm()[1]))
+        rc, report, _ = self.run_arm("--compare", str(baseline))
+        self.assertEqual((rc, report["overall_verdict"]), (0, "PASS"))
+        rc, report, _ = self.run_arm("--compare", str(baseline), large_ms=400.0)
+        self.assertEqual((rc, report["overall_verdict"]), (1, "REGRESSION"))
+        self.assertEqual([k for k, v in report["comparison"].items()
+                          if v["verdict"] == "REGRESSION"],
+                         ["large_apk_large_launch_strict_ms"])
+
+    def test_arm_refuses_release_use_and_foreign_baselines(self):
+        release = SCRIPT.parent / "baselines/v0.9.1.json"
+        self.assertEqual(self.run_arm()[0], 2)
+        self.assertIn("make-large-apk.py", self.stderr)
+        self.pad_large()
+        for extra, message in (
+                (("--compare", str(release)), "--compare needs"),
+                (("--accept-baseline", str(self.root / "b.json")), "--accept-baseline"),
+                (("--emit-release", "v9.9.9"), "--emit-release"),
+                (("--tier", "release"), "runs alone")):
+            with self.subTest(extra=extra):
+                rc, report, calls = self.run_arm(*extra)
+                self.assertEqual((rc, report, calls), (2, None, []))
+                self.assertIn(message, self.stderr)
+        self.assertTrue(any("--arm must be" in e for e in mod.validate_module_args(
+            module_args(arm=mod.LARGE_APK_ARM))))
+
+    def test_standard_metric_set_is_not_polluted(self):
+        release = json.loads((SCRIPT.parent / "baselines/v0.9.1.json").read_text())
+        self.assertEqual(len(release["metrics"]), 74)
+        for names in (release["metrics"], acos_bench.METRICS):
+            self.assertFalse([k for k in names if "large_apk" in k])
+        for tier in ("pr", "release"):
+            args = mod.build_parser().parse_args(["--tier", tier])
+            self.assertIsNone(args.arm)
+            self.assertNotIn(mod.LARGE_APK_ARM, mod.tier_config(args, tier)["phases"])
+        result = mod.metrics_compare.compare_reports(release, release)
+        self.assertEqual(result["counts"]["total"], 74)
+        self.assertEqual(result["counts"]["regression"], 0)
+
+    def test_controller_peak_needs_exactly_one_controller(self):
+        proc = self.root / "proc"
+
+        def process(pid, ppid, exe, hwm_kib):
+            entry = proc / str(pid)
+            entry.mkdir(parents=True)
+            (entry / "stat").write_text("%d (x y) S %d 0 0" % (pid, ppid))
+            (entry / "status").write_text("Name:\tx\nVmHWM:\t  %d kB\n" % hwm_kib)
+            (entry / "exe").symlink_to("/opt/%s" % exe)
+
+        process(10, 1, "acos", 9999)
+        process(11, 10, "java", 4096)
+        self.assertIsNone(acos_bench.controller_peak_rss_mib(10, proc))
+        process(12, 10, "acos-art", 2048)
+        process(13, 12, "acos-art", 8192)
+        self.assertEqual(acos_bench.controller_peak_rss_mib(10, proc), 2.0)
+        process(14, 10, "acos-art", 1024)
+        self.assertIsNone(acos_bench.controller_peak_rss_mib(10, proc))
+
+    def test_phase_alternates_order_and_drops_failed_launches(self):
+        launched = []
+
+        def fake_launch(_d, base, settle, apk, **_kw):
+            launched.append(Path(apk).name)
+            return {"wall_ms": 100.0, "envelope": {"ok": len(launched) != 3}}
+
+        def fake_launch_ok(reply):
+            return reply["envelope"]["ok"], {"settle": {"settled": True}}
+
+        log = self.root / "launcher.stderr.log"
+        log.write_text("acos-art: stage launch-entry exec=10ms\n"
+                       "acos-art: stage guest-exec exec=50ms\n")
+        args = SimpleNamespace(animations="on", scratch=str(self.root / "scratch"), reps=2,
+                               acos=str(self.bins["acos"]), large_apk=str(self.large))
+        with mock.patch.object(acos_bench.d2_warm, "Serve") as serve, \
+                mock.patch.object(acos_bench, "launch", side_effect=fake_launch), \
+                mock.patch.object(acos_bench, "launch_ok", side_effect=fake_launch_ok), \
+                mock.patch.object(acos_bench, "destroy", return_value={"ok": True}), \
+                mock.patch.object(acos_bench, "newest_launcher_log", return_value=log), \
+                mock.patch.object(acos_bench, "controller_peak_rss_mib", return_value=42.0), \
+                mock.patch.dict(os.environ):
+            doc = acos_bench.phase_large_apk(args)
+        small, large = "counter.apk", "counter-large.apk"
+        self.assertEqual(launched, [small, large, small, large, large, small])
+        self.assertEqual([(r["arm"], r["rep"]) for r in doc["rows"]],
+                         [("large", 0), ("large", 1), ("control", 1)])
+        self.assertEqual(doc["rows"][0]["apk_ready_ms"], 40)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["failures"]["failed_steps"], 1)
+        serve.return_value.close.assert_called_once()
 
 
 if __name__ == "__main__":

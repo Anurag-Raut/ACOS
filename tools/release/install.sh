@@ -2,7 +2,7 @@
 # Install ACOS into a self-contained prefix (REL1a).
 #
 #   tools/release/install.sh [--prefix DIR] [--version V] [--from-target DIR] [--force]
-#                             [--register-mcp]
+#                             [--register-mcp] [--strip [--symbols-dir DIR]]
 #
 # The install root is a copy of the checkout's *runtime* trees under
 # <prefix>/share/acos/<version>/ with the same relative layout the code already
@@ -28,6 +28,8 @@ FORCE=0
 REGISTER_MCP=0
 PASTA=
 PROFILE=release
+STRIP=0
+SYMBOLS_DIR=
 
 die() {
     printf 'install.sh: %s\n' "$*" >&2
@@ -55,6 +57,11 @@ Options:
                      something else
   --register-mcp     register the installed wrappers with Claude Code (user
                      scope) after installing; default off
+  --strip            strip the symbol tables of the installed binaries (default
+                     off). The built binaries stay untouched. Panic messages and
+                     locations survive; RUST_BACKTRACE and perf lose Rust names
+  --symbols-dir DIR  with --strip: keep each unstripped binary as
+                     DIR/<sha256>/<name>; MANIFEST.txt records the SHA-256
   -h, --help         this text
 
 Layout (under <prefix>/share/acos/<version>/):
@@ -88,6 +95,9 @@ while [ $# -gt 0 ]; do
         --pasta=*) PASTA=${1#*=}; shift ;;
         --force) FORCE=1; shift ;;
         --register-mcp) REGISTER_MCP=1; shift ;;
+        --strip) STRIP=1; shift ;;
+        --symbols-dir) SYMBOLS_DIR=$2; shift 2 ;;
+        --symbols-dir=*) SYMBOLS_DIR=${1#*=}; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
@@ -99,6 +109,12 @@ case "$PROFILE" in release|debug) ;; *) die "--profile must be release|debug (go
 case "$VERSION" in
     */*|.*) die "--version must be a plain directory name (got '$VERSION')" ;;
 esac
+
+if [ "$STRIP" -eq 1 ]; then
+    command -v strip >/dev/null || die "--strip needs \`strip\` (binutils) on PATH"
+elif [ -n "$SYMBOLS_DIR" ]; then
+    die "--symbols-dir needs --strip"
+fi
 
 SHARE="$PREFIX/share/acos"
 DEST="$SHARE/$VERSION"
@@ -137,6 +153,39 @@ fi
 for bin in "${BINS[@]}"; do
     [ -x "$BIN_DIR/$bin" ] || die "missing $BIN_DIR/$bin"
 done
+
+# --strip writes stripped copies to a staging directory before the version
+# directory changes. A failure here leaves the build and any existing install as
+# they were.
+INSTALL_BIN_DIR="$BIN_DIR"
+UNSTRIPPED=
+if [ "$STRIP" -eq 1 ]; then
+    if [ -n "$SYMBOLS_DIR" ]; then
+        # --force deletes the version directory, and an install must not carry symbols.
+        case "$(realpath -m -- "$SYMBOLS_DIR")/" in
+            "$(realpath -m -- "$SHARE")"/*) die "--symbols-dir must be outside $SHARE" ;;
+        esac
+    fi
+    mkdir -p "$PREFIX"
+    INSTALL_BIN_DIR=$(mktemp -d "$PREFIX/.acos-strip.XXXXXX")
+    trap 'rm -rf -- "$INSTALL_BIN_DIR"' EXIT
+    for bin in "${BINS[@]}"; do
+        sha=$(sha256sum <"$BIN_DIR/$bin" | cut -d' ' -f1)
+        if [ -n "$SYMBOLS_DIR" ]; then
+            archived="$SYMBOLS_DIR/$sha/$bin"
+            mkdir -p "$SYMBOLS_DIR/$sha"
+            cp --reflink=auto -- "$BIN_DIR/$bin" "$archived.tmp.$$"
+            [ "$(sha256sum <"$archived.tmp.$$" | cut -d' ' -f1)" = "$sha" ] ||
+                die "$BIN_DIR/$bin changed while it was archived"
+            mv -f -- "$archived.tmp.$$" "$archived"
+        fi
+        strip --strip-all -o "$INSTALL_BIN_DIR/$bin" "$BIN_DIR/$bin" ||
+            die "strip failed on $BIN_DIR/$bin"
+        UNSTRIPPED+="unstripped $bin sha256 $sha"$'\n'
+        printf 'strip %s: %s -> %s bytes (unstripped sha256 %s)\n' "$bin" \
+            "$(stat -L -c '%s' "$BIN_DIR/$bin")" "$(stat -c '%s' "$INSTALL_BIN_DIR/$bin")" "$sha"
+    done
+fi
 
 # ------------------------------------------------------------ version dir
 
@@ -445,7 +494,7 @@ done)
 $escaped"
 
 for bin in "${BINS[@]}"; do
-    install -m 0755 "$BIN_DIR/$bin" "$DEST/bin/$bin"
+    install -m 0755 "$INSTALL_BIN_DIR/$bin" "$DEST/bin/$bin"
 done
 
 # --------------------------------------------------- software GL (GLSHIP)
@@ -481,6 +530,7 @@ printf '%s\n' "$VERSION" >"$DEST/VERSION"
     printf 'installed %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'source %s\n' "${FROM_TARGET:-$BIN_DIR}"
     printf 'gles %s\n' "$GLES_LINE"
+    printf '%s' "$UNSTRIPPED"
     printf 'assets:\n'
     ( cd "$DEST" && find "${MANIFEST_ROOTS[@]}" -type f -print | LC_ALL=C sort )
 } >"$DEST/MANIFEST.txt"

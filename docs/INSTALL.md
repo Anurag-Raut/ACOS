@@ -19,10 +19,19 @@ tools/release/install.sh --prefix ~/.local --from-target target
 
 Options: `--prefix DIR` (default `$ACOS_PREFIX`, else `~/.local`), `--version V`
 (default: workspace version in `Cargo.toml`), `--from-target DIR`, `--pasta PATH`, `--force`,
-`--register-mcp`. It prints the install size and the next steps. No root, no
+`--register-mcp`, `--strip`, `--symbols-dir DIR`. It prints the install size and the next steps. No root, no
 downloads. `--force` is
 required only when the version directory already exists and was not left by this
 installer for that version.
+
+`--strip` (default off) removes the symbol tables from the **installed** copies
+of the five binaries (about 16 MiB on disk; no RAM change). The built binaries
+stay untouched. Panic messages, source locations and the `HOST_PANIC` envelope
+are compiled-in strings, so they do not change. `RUST_BACKTRACE` and `perf` lose
+Rust function names. Add `--symbols-dir DIR` to keep each unstripped binary as
+`DIR/<sha256>/<name>`; `MANIFEST.txt` records those SHA-256 values. Keep `DIR`
+outside Git and outside the install. The `binary_size_bytes.*` metrics measure
+the built binaries, not the stripped copies.
 
 `--register-mcp` (default off) registers the **installed wrappers** with Claude
 Code at user scope by calling `tools/release/register-mcp.sh --prefix <prefix>`;

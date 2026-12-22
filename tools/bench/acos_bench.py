@@ -14,6 +14,8 @@ One phase per invocation, always inside
   --phase loop20      full P5 agent loop at N=20 (24G guarded arm, S3)
   --phase loop30      full P5 agent loop at N=30 (24G guarded arm, S3 ceiling probe)
   --phase cold        M3 cold start (page cache evicted per rep; reuses P7)
+  --phase large-apk   padded APK against its small base (opt-in; run-metrics.py
+                      --arm large-apk). Never part of --merge or a baseline
   --phase p11         P11 settle-lab false passes (reuses P11's harness)
   --phase scenarios   scenarios/p11-*.yaml sweep through `acos verify`
 
@@ -1869,6 +1871,95 @@ def phase_install(args):
             serve.close()
 
 
+def controller_peak_rss_mib(serve_pid, proc_root="/proc"):
+    """Peak RSS (VmHWM) of the one Session Controller under this daemon.
+
+    `None` unless exactly one direct `acos-art` child exists: a guess between
+    two Sessions would attribute one APK's memory to the other.
+    """
+    root = Path(proc_root)
+    peaks = []
+    for pid in d2_warm.ppid_map(proc_root).get(int(serve_pid), []):
+        try:
+            if Path(os.readlink(root / str(pid) / "exe")).name != "acos-art":
+                continue
+            status = (root / str(pid) / "status").read_text()
+        except OSError:
+            continue
+        match = re.search(r"(?m)^VmHWM:\s+(\d+) kB", status)
+        if match:
+            peaks.append(int(match.group(1)) / 1024.0)
+    return round(peaks[0], 3) if len(peaks) == 1 else None
+
+
+def phase_large_apk(args):
+    """Launch the padded APK and its small base in ABBA order, one Session at a time.
+
+    Each rep records strict launch time, the APK-ready window and the Session
+    Controller peak RSS for both APKs. Both carry the same code, so the
+    difference is the cost of the file size. A failed step gives no row.
+    """
+    set_arm(getattr(args, "animations", "on"))
+    scratch = Path(args.scratch)
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    scratch.mkdir(parents=True)
+    apks = {"large": Path(args.large_apk), "control": COUNTER}
+    rows, teardowns, errors = [], [], []
+    failures = StepFailures()
+    host_before = host_now()
+    serve = None
+    try:
+        serve = d2_warm.Serve(args.acos, scratch, max_sessions=2,
+                              extra_env={"ACOS_ART_STAGE_TIMING": "1"})
+        d = serve.client()
+        d.call("ping", {})
+
+        def measure(arm, tag, i):
+            base = new_base("large-apk-%s-%s" % (arm, tag), i)
+            started = time.time()
+            reply = launch(d, base, "strict", apk=apks[arm])
+            ok, value = launch_ok(reply)
+            settled = (value.get("settle") or {}).get("settled") is True
+            peak = controller_peak_rss_mib(serve.proc.pid)
+            log = newest_launcher_log(scratch / "sessions", started)
+            stages = parse_stages(log.read_text(errors="replace")) if log else []
+            ready = apk_ready_from_stages(stages)
+            gone = destroy(d, base, teardowns, "large-apk-%s" % arm)
+            if not (ok and settled and gone["ok"] and peak and ready):
+                failures.add("%s-%s-%d" % (arm, tag, i), "measure", reply,
+                             detail={"screen_ok": ok, "settled": settled,
+                                     "destroyed": gone["ok"], "peak_rss_mib": peak,
+                                     "apk_ready": ready})
+                return None
+            return {"arm": arm, "rep": i, "launch_strict_ms": round(reply["wall_ms"], 3),
+                    "apk_ready_ms": ready["ms"], "controller_peak_rss_mib": peak}
+
+        # Discarded: the first launch builds the shared boot image and caches.
+        for arm in ("control", "large"):
+            measure(arm, "warm", 0)
+        for i in range(args.reps):
+            for arm in (("large", "control") if i % 2 else ("control", "large")):
+                row = measure(arm, "rep", i)
+                if row:
+                    rows.append(row)
+    except Exception as exc:  # noqa: BLE001
+        errors.append("%s: %s" % (type(exc).__name__, exc))
+    finally:
+        if serve is not None:
+            serve.close()
+    if failures.total:
+        errors.append("%d failed step(s): %s" % (failures.total, failures.by_code))
+    return {
+        "schema": "acos-bench-phase/2", "phase": "large-apk", "utc": utc(),
+        "acos": args.acos, "binary_sha256": benchlib.sha256_file(args.acos),
+        "host_before": host_before, "host_after": host_now(),
+        "env": {"animations": ARM["animations"], "ACOS_ART_STAGE_TIMING": "1"},
+        "rows": rows, "teardowns": teardowns, "failures": failures.summary(),
+        "ok": not errors, "errors": errors,
+    }
+
+
 def make_reference(d, scratch):
     """P9/P7 rule: count 0, two identical settled captures, launch frame same.
 
@@ -3022,7 +3113,11 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--phase", choices=["latency", "memory", "loop1", "loop5",
                                         "loop10", "loop20", "loop30", "cold",
-                                        "p11", "scenarios", "install"])
+                                        "p11", "scenarios", "install",
+                                        "large-apk"])
+    ap.add_argument("--large-apk", default="",
+                    help="padded APK for --phase large-apk "
+                         "(tools/build/make-large-apk.py)")
     ap.add_argument("--bundle", default="",
                     help="comma-separated phases run in one lock acquisition")
     ap.add_argument("--acos", default=str(REPO / "target/release/acos"))
@@ -3069,12 +3164,15 @@ def main(argv=None):
         ap.error("--out and --scratch are required for a phase")
     if not Path(args.acos).exists():
         raise SystemExit("acos-bench: missing binary %s" % args.acos)
+    if args.phase == "large-apk" and not Path(args.large_apk).is_file():
+        ap.error("--phase large-apk requires --large-apk PATH")
     handler = {
         "latency": phase_latency, "memory": phase_memory,
         "loop1": phase_loop, "loop5": phase_loop, "loop10": phase_loop,
         "loop20": phase_loop, "loop30": phase_loop,
         "cold": phase_cold, "p11": phase_p11,
         "scenarios": phase_scenarios, "install": phase_install,
+        "large-apk": phase_large_apk,
     }[args.phase]
     if args.phase in ("loop1", "loop5", "loop10", "loop20", "loop30"):
         args.n = {"loop1": 1, "loop5": 5, "loop10": 10, "loop20": 20,
