@@ -761,7 +761,7 @@ fn open_url_refuses_flags_it_does_not_honour() {
     let mut ams = deep_link_ams();
     for flags in [
         NEW_TASK | 0x0020_0000, // FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
-        NEW_TASK | CLEAR_TASK,
+        NEW_TASK | CLEAR_TASK | 1,
         i32::MIN,
     ] {
         let err = ams
@@ -791,6 +791,21 @@ fn open_url_refuses_flags_it_does_not_honour() {
     assert_eq!(clear_task_outcome.delivery, OpenUrlDelivery::Launch);
     assert_eq!(clear_task_ams.pending_launches.len(), 1);
     assert_eq!(clear_task_ams.activities.len(), 1);
+
+    // With NEW_TASK it clears the task: a fresh root replaces the old one.
+    let _ = clear_task_ams.take_pending_launches();
+    let replaced = clear_task_ams
+        .open_url(url, None, None, NEW_TASK | CLEAR_TASK)
+        .expect("NEW_TASK | CLEAR_TASK clears the task");
+    assert_eq!(replaced.delivery, OpenUrlDelivery::Launch);
+    assert_eq!(replaced.task_id, clear_task_outcome.task_id);
+    assert_ne!(replaced.token, clear_task_outcome.token);
+    assert_eq!(clear_task_ams.tasks.len(), 1);
+    assert_eq!(clear_task_ams.tasks[0].activities, vec![replaced.token]);
+    assert_eq!(
+        clear_task_ams.take_pending_finishes(),
+        vec![clear_task_outcome.token]
+    );
 
     // NEW_TASK | SINGLE_TOP stays honoured.
     ams.open_url(url, None, None, NEW_TASK | SINGLE_TOP)

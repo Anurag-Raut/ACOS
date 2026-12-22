@@ -1050,6 +1050,10 @@ pub struct ManifestDb {
     pub activity_aliases: std::collections::BTreeMap<(String, String), String>,
     /// Declared `android:screenOrientation` per `(package, activity class)`.
     pub activity_orientations: std::collections::BTreeMap<(String, String), i32>,
+    /// Effective `android:taskAffinity` per `(package, activity class)`, only
+    /// where it differs from the default (the package name). An empty string is
+    /// AOSP's "no affinity".
+    pub activity_affinities: std::collections::BTreeMap<(String, String), String>,
     /// Packages installed from a synthetic host manifest (not an APK).
     pub synthetic_packages: std::collections::BTreeSet<String>,
 }
@@ -1095,6 +1099,16 @@ impl ManifestDb {
         let Some(application) = dom.root.children_named("application").next() else {
             return;
         };
+        // `ParsingPackageUtils`: an activity inherits the application's affinity,
+        // which defaults to the package; a leading `:` is package-relative.
+        let affinity = |node: &acos_apk::XmlNode, inherited: &str| {
+            match manifest_string_attr(node, "taskAffinity", resources) {
+                Some(name) if name.starts_with(':') => format!("{package}{name}"),
+                Some(name) => name,
+                None => inherited.to_string(),
+            }
+        };
+        let application_affinity = affinity(application, &package);
         for node in &application.children {
             if node.name != "activity" {
                 continue;
@@ -1106,7 +1120,12 @@ impl ManifestDb {
             let orientation = manifest_screen_orientation(node, resources)
                 .unwrap_or(crate::atms::SCREEN_ORIENTATION_UNSPECIFIED);
             self.activity_orientations
-                .insert((package.clone(), class), orientation);
+                .insert((package.clone(), class.clone()), orientation);
+            let task_affinity = affinity(node, &application_affinity);
+            if task_affinity != package {
+                self.activity_affinities
+                    .insert((package.clone(), class), task_affinity);
+            }
         }
     }
 
@@ -1120,6 +1139,8 @@ impl ManifestDb {
         self.activity_aliases
             .retain(|(package, _), _| *package != manifest.package);
         self.activity_orientations
+            .retain(|(package, _), _| *package != manifest.package);
+        self.activity_affinities
             .retain(|(package, _), _| *package != manifest.package);
         let app_default = manifest.application.resizeable_activity;
         for activity in &manifest.activities {
@@ -1193,6 +1214,18 @@ impl ManifestDb {
             .unwrap_or(crate::atms::SCREEN_ORIENTATION_UNSPECIFIED)
     }
 
+    /// `ActivityInfo.taskAffinity` of an activity or alias; `None` when the
+    /// manifest declares an empty affinity.
+    #[must_use]
+    pub fn activity_affinity<'a>(&'a self, package: &'a str, class: &str) -> Option<&'a str> {
+        let target = self.resolve_activity_alias(package, class);
+        self.activity_affinities
+            .get(&(package.to_string(), target))
+            .map_or(Some(package), |affinity| {
+                (!affinity.is_empty()).then_some(affinity.as_str())
+            })
+    }
+
     /// The record for a package.
     #[must_use]
     pub fn package(&self, name: &str) -> Option<&PackageRecord> {
@@ -1240,6 +1273,8 @@ impl ManifestDb {
             .retain(|(package, _), _| *package != manifest.package);
         self.activity_orientations
             .retain(|(package, _), _| *package != manifest.package);
+        self.activity_affinities
+            .retain(|(package, _), _| *package != manifest.package);
         self.packages
             .push(PackageRecord::from_manifest(manifest, uid));
         self.synthetic_packages.insert(manifest.package.clone());
@@ -1266,6 +1301,8 @@ impl ManifestDb {
             .retain(|(name, _), _| name != package);
         self.activity_orientations
             .retain(|(name, _), _| name != package);
+        self.activity_affinities
+            .retain(|(name, _), _| name != package);
         true
     }
 
@@ -1277,6 +1314,8 @@ impl ManifestDb {
         self.activity_aliases
             .retain(|(package, _), _| package != name);
         self.activity_orientations
+            .retain(|(package, _), _| package != name);
+        self.activity_affinities
             .retain(|(package, _), _| package != name);
         let before = self.packages.len();
         self.packages.retain(|p| p.package != name);
@@ -2329,6 +2368,9 @@ pub struct AmsState {
     /// Tokens of existing paused/stopped activities that must be brought to the
     /// front (`ResumeActivityItem`) by a `NEW_TASK` / task-switch start.
     pub pending_resumes: Vec<u64>,
+    /// Activities a `NEW_TASK | CLEAR_TASK` start removed from their task, bottom
+    /// to top, that the ATMS still has to pause and destroy in the guest.
+    pub pending_finishes: Vec<u64>,
     /// MPROC4 step 3b: components that resolved to a package the service layer
     /// cannot run by itself. The launcher drains them and spawns the guest; a
     /// request names only what was resolved, never a pid, a tag or a command
@@ -2708,7 +2750,8 @@ impl AmsState {
     /// `FLAG_ACTIVITY_RESET_TASK_IF_NEEDED` (`0x0020_0000`), and
     /// `FLAG_ACTIVITY_MULTIPLE_TASK` (`0x0800_0000`) are honoured.
     /// `FLAG_ACTIVITY_CLEAR_TASK` (`0x0000_8000`) is ignored without
-    /// `FLAG_ACTIVITY_NEW_TASK` and refused together with it. Any other
+    /// `FLAG_ACTIVITY_NEW_TASK`; together they clear the matching task and start
+    /// the activity as its new root ([`Self::clear_task_for_reuse`]). Any other
     /// launch-affecting flag is a structured error (never ignored).
     pub fn start_activity(
         &mut self,
@@ -2862,6 +2905,8 @@ impl AmsState {
     /// * If the matched activity is `singleTop` (or `FLAG_ACTIVITY_SINGLE_TOP`
     ///   is set) and is already the foreground task's top unfinished activity,
     ///   reuses it via `NewIntentItem` (`onNewIntent`).
+    /// * `NEW_TASK | CLEAR_TASK` overrides both reuse rules: the matching task is
+    ///   cleared and the activity starts as its new root.
     /// * Otherwise launches a fresh instance with [`LaunchOrigin::Host`] and
     ///   requests the target process if needed.
     pub fn open_url(
@@ -2875,20 +2920,19 @@ impl AmsState {
         const SINGLE_TOP: i32 = 0x2000_0000;
         const CLEAR_TOP: i32 = 0x0400_0000;
         const CLEAR_TASK: i32 = 0x0000_8000;
-        if flags & !(NEW_TASK | SINGLE_TOP | CLEAR_TOP | CLEAR_TASK) != 0
-            || (flags & (NEW_TASK | CLEAR_TASK) == (NEW_TASK | CLEAR_TASK))
-        {
+        if flags & !(NEW_TASK | SINGLE_TOP | CLEAR_TOP | CLEAR_TASK) != 0 {
             return Err(ServiceError::UnsupportedAndroidApi {
                 interface: "acos.intents".into(),
                 code: 0,
                 method: format!(
                     "open_url flags {flags:#x} (honoured: FLAG_ACTIVITY_NEW_TASK \
                      {NEW_TASK:#x}, FLAG_ACTIVITY_SINGLE_TOP {SINGLE_TOP:#x}, \
-                     FLAG_ACTIVITY_CLEAR_TOP {CLEAR_TOP:#x}; \
-                     FLAG_ACTIVITY_CLEAR_TASK {CLEAR_TASK:#x} ignored without NEW_TASK)"
+                     FLAG_ACTIVITY_CLEAR_TOP {CLEAR_TOP:#x}, \
+                     FLAG_ACTIVITY_CLEAR_TASK {CLEAR_TASK:#x} (ignored without NEW_TASK))"
                 ),
             });
         }
+        let clear_task = flags & (NEW_TASK | CLEAR_TASK) == NEW_TASK | CLEAR_TASK;
         let trimmed = url.trim();
         if trimmed.is_empty() || parse_intent_data(trimmed).is_none() {
             return Err(ServiceError::BadRequest {
@@ -2960,7 +3004,7 @@ impl AmsState {
 
         // 1. `singleTask` (2) / `singleInstance` (3): reuse an existing live
         //    instance anywhere in the task stack and deliver `onNewIntent`.
-        if matches!(component.launch_mode, 2 | 3) {
+        if !clear_task && matches!(component.launch_mode, 2 | 3) {
             let found = self.tasks.iter().rev().find_map(|task| {
                 task.activities
                     .iter()
@@ -2999,7 +3043,7 @@ impl AmsState {
 
         // 2. `singleTop` (1) or `FLAG_ACTIVITY_SINGLE_TOP`: reuse when already
         //    the foreground task's top unfinished activity.
-        if component.launch_mode == 1 || (flags & SINGLE_TOP) != 0 {
+        if !clear_task && (component.launch_mode == 1 || (flags & SINGLE_TOP) != 0) {
             let top = self.tasks.last().and_then(|task| {
                 task.activities
                     .iter()
@@ -3055,7 +3099,12 @@ impl AmsState {
                 });
             }
         }
-        let task_id = self.task_for(&component, behaviour);
+        let cleared_task = if clear_task {
+            self.clear_task_for_reuse(&component)
+        } else {
+            None
+        };
+        let task_id = cleared_task.unwrap_or_else(|| self.task_for(&component, behaviour));
         let token = self.next_token;
         self.next_token += 1;
         self.activities.push(ActivityEntry {
@@ -3129,8 +3178,7 @@ impl AmsState {
         const MULTIPLE_TASK: i32 = 0x0800_0000;
         /// `Intent.FLAG_ACTIVITY_CLEAR_TASK`: AOSP (`Intent.java:7443`,
         /// `ActivityStarter.java:2279`) honours it only together with
-        /// `FLAG_ACTIVITY_NEW_TASK`. Without `NEW_TASK` it is ignored; combined
-        /// task clearing is rejected until implemented.
+        /// `FLAG_ACTIVITY_NEW_TASK`. Without `NEW_TASK` it is ignored.
         const CLEAR_TASK: i32 = 0x0000_8000;
         const HONOURED: i32 = NEW_TASK
             | CLEAR_TOP
@@ -3138,13 +3186,14 @@ impl AmsState {
             | RESET_TASK_IF_NEEDED
             | MULTIPLE_TASK
             | CLEAR_TASK;
-        if flags & !HONOURED != 0 || (flags & (NEW_TASK | CLEAR_TASK) == (NEW_TASK | CLEAR_TASK)) {
+        if flags & !HONOURED != 0 {
             return Err(ServiceError::UnsupportedAndroidApi {
                 interface: "android.app.IActivityManager".into(),
                 code: 14,
                 method: format!("startActivity flags {flags:#x}"),
             });
         }
+        let clear_task = flags & (NEW_TASK | CLEAR_TASK) == NEW_TASK | CLEAR_TASK;
         let component = match self.manifests.resolve_activity(intent) {
             Ok(component) => component,
             Err(ServiceError::IllegalState { .. }) => {
@@ -3245,7 +3294,8 @@ impl AmsState {
         // 1. `singleTask` (2) / `singleInstance` (3): search ALL live tasks
         //    first (even when `NEW_TASK` is set, as for Launcher / Settings /
         //    HOME) for an existing non-finished instance of this component.
-        if matches!(component.launch_mode, 2 | 3) {
+        //    `NEW_TASK | CLEAR_TASK` never reuses an instance (steps 1 and 2).
+        if !clear_task && matches!(component.launch_mode, 2 | 3) {
             let found = self.tasks.iter().rev().find_map(|task| {
                 task.activities
                     .iter()
@@ -3278,7 +3328,11 @@ impl AmsState {
         // 2. `FLAG_ACTIVITY_NEW_TASK` (e.g. Launcher tapping an already-running
         //    app): find an existing task whose root (or live) activity matches
         //    this component and bring that task to the front.
-        if flags & NEW_TASK != 0 && flags & MULTIPLE_TASK == 0 && component.launch_mode == 0 {
+        if !clear_task
+            && flags & NEW_TASK != 0
+            && flags & MULTIPLE_TASK == 0
+            && component.launch_mode == 0
+        {
             let found_task = self.tasks.iter().rev().find_map(|task| {
                 let root = task.activities.first().copied()?;
                 let root_matches = self.activities.iter().any(|a| {
@@ -3363,7 +3417,23 @@ impl AmsState {
             });
         }
 
-        let task_id = self.task_for(&component, behaviour);
+        // `ActivityStarter.getReusableTask`: `MULTIPLE_TASK` asks for a fresh task
+        // beside the existing ones, except for `singleTask`/`singleInstance`,
+        // which always go into their existing task.
+        let cleared_task = if clear_task
+            && (flags & MULTIPLE_TASK == 0 || matches!(component.launch_mode, 2 | 3))
+        {
+            self.clear_task_for_reuse(&component)
+        } else {
+            None
+        };
+        let task_id = cleared_task.unwrap_or_else(|| self.task_for(&component, behaviour));
+        // A caller this start just cleared cannot receive a result.
+        let result_to = if self.pending_finishes.contains(&result_to) {
+            0
+        } else {
+            result_to
+        };
         let top = self
             .tasks
             .iter()
@@ -3682,6 +3752,91 @@ impl AmsState {
         }
     }
 
+    /// Drain the activities a task clear removed, bottom to top.
+    ///
+    /// A cleared activity whose launch the guest has not materialised yet stays
+    /// queued: its token is a placeholder no process knows, and it is destroyed
+    /// once the real token is bound ([`Self::rebind_activity_token`]).
+    pub fn take_pending_finishes(&mut self) -> Vec<u64> {
+        let (waiting, ready) = std::mem::take(&mut self.pending_finishes)
+            .into_iter()
+            .partition(|token| self.pending_launches.iter().any(|l| l.token == *token));
+        self.pending_finishes = waiting;
+        ready
+    }
+
+    /// Clear the task a `NEW_TASK | CLEAR_TASK` start of `component` reuses.
+    ///
+    /// Finds the task the way AOSP does, front task first: `singleInstance` looks
+    /// for the component itself (`RootWindowContainer.findActivity`); any other
+    /// mode takes a task whose root is the component, else the first task whose
+    /// root has the same task affinity (`FindTaskHelper`), never one topped by a
+    /// `singleInstance` activity. Every live activity in it, root included, is
+    /// then finished and queued on `pending_finishes`
+    /// (`Task.performClearTaskForReuse`), and the empty task moves to the front.
+    ///
+    /// Returns the task id, or `None` (nothing changed) when no task matches.
+    fn clear_task_for_reuse(&mut self, component: &DeclaredComponent) -> Option<i32> {
+        let manifests = &self.manifests;
+        let class = manifests.resolve_activity_alias(&component.package, &component.class);
+        let affinity = manifests.activity_affinity(&component.package, &component.class);
+        let is_target = |a: &ActivityEntry| {
+            a.package == component.package
+                && manifests.resolve_activity_alias(&a.package, &a.class) == class
+        };
+        let is_single_instance = |a: &ActivityEntry| {
+            manifests.package(&a.package).is_some_and(|p| {
+                p.activities
+                    .iter()
+                    .any(|c| c.class == a.class && c.launch_mode == 3)
+            })
+        };
+        let mut affinity_match = None;
+        let mut exact_match = None;
+        for task in self.tasks.iter().rev() {
+            let live: Vec<&ActivityEntry> = task
+                .activities
+                .iter()
+                .filter_map(|tok| self.activities.iter().find(|a| a.token == *tok && !a.finished))
+                .collect();
+            let (Some(root), Some(top)) = (live.first(), live.last()) else {
+                continue;
+            };
+            let exact = if component.launch_mode == 3 {
+                live.iter().any(|a| is_target(a))
+            } else if is_single_instance(top) {
+                continue;
+            } else {
+                is_target(root)
+            };
+            if exact {
+                exact_match = Some(task.id);
+                break;
+            }
+            if component.launch_mode != 3
+                && affinity_match.is_none()
+                && affinity.is_some()
+                && manifests.activity_affinity(&root.package, &root.class) == affinity
+            {
+                affinity_match = Some(task.id);
+            }
+        }
+        let task_id = exact_match.or(affinity_match)?;
+
+        self.bring_task_to_front(task_id);
+        let cleared = std::mem::take(&mut self.task_mut(task_id).activities);
+        for activity in &mut self.activities {
+            if cleared.contains(&activity.token) && !activity.finished {
+                activity.finished = true;
+                self.pending_finishes.push(activity.token);
+            }
+        }
+        self.pending_new_intents
+            .retain(|(token, _)| !cleared.contains(token));
+        self.pending_resumes.retain(|token| !cleared.contains(token));
+        Some(task_id)
+    }
+
     /// Drain tokens of existing activities that a task-to-front start must resume.
     pub fn take_pending_resumes(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.pending_resumes)
@@ -3731,7 +3886,8 @@ impl AmsState {
     }
 
     /// Move everything keyed by an activity's token from `old` to `new`: its
-    /// record, its task slot and the `onNewIntent` deliveries queued for it.
+    /// record, its task slot and the `onNewIntent` deliveries and task-clear
+    /// finish queued for it.
     fn rebind_activity_token(&mut self, old: u64, new: u64) {
         for activity in &mut self.activities {
             if activity.token == old {
@@ -3746,6 +3902,11 @@ impl AmsState {
             }
         }
         for (token, _) in &mut self.pending_new_intents {
+            if *token == old {
+                *token = new;
+            }
+        }
+        for token in &mut self.pending_finishes {
             if *token == old {
                 *token = new;
             }

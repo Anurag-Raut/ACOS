@@ -1053,6 +1053,42 @@ fn manifest_string_and_numeric_orientation_seed_activity_and_alias_lookup() {
 }
 
 #[test]
+fn manifest_task_affinity_inherits_and_normalises() {
+    let package = "dev.acos.fixtures.affinity";
+    let named = |name: &str, affinity: &str| {
+        let mut node = activity_node(name, None);
+        node.attributes.push(xml_attr(
+            "taskAffinity",
+            acos_apk::TypedValue::String(affinity.into()),
+        ));
+        node
+    };
+    let activities = vec![
+        activity_node(".Default", None),
+        named(".Named", "com.example.other"),
+        named(".Relative", ":settings"),
+        named(".Empty", ""),
+        alias_node(".Alias", ".Named"),
+    ];
+    let (document, manifest) = manifest_with_activities(package, activities);
+    let mut db = ManifestDb::new();
+    db.add_manifest_dom(&manifest, &document, None, 10_303);
+    for (class, expected) in [
+        ("Default", Some(package)),
+        ("Named", Some("com.example.other")),
+        ("Relative", Some("dev.acos.fixtures.affinity:settings")),
+        ("Empty", None),
+        ("Alias", Some("com.example.other")),
+    ] {
+        assert_eq!(
+            db.activity_affinity(package, &format!("{package}.{class}")),
+            expected,
+            "{class}"
+        );
+    }
+}
+
+#[test]
 fn manifest_resource_reference_resolves_screen_orientation() {
     let package = "dev.acos.fixtures.orientres";
     let activities = vec![

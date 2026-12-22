@@ -1693,6 +1693,26 @@ impl AtmsState {
         true
     }
 
+    /// Record the caller of a `NEW_TASK | CLEAR_TASK` start before it runs.
+    ///
+    /// An activity that starts another from `onCreate` has reported no callback
+    /// yet, so its task does not hold it and the clear would miss it. The start's
+    /// `resultTo` names it.
+    fn adopt_task_clearing_caller(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) {
+        const NEW_TASK_CLEAR_TASK: i32 = 0x1000_8000;
+        let Some(positions) = crate::ams::start_activity_args(interface, &method.name) else {
+            return;
+        };
+        let intent_flags = args
+            .get(positions.intent)
+            .and_then(Value::as_parcelable)
+            .map_or(0, |p| crate::ams::IntentFacts::from_parcelable(p).flags);
+        let start_flags = args.get(positions.flags).and_then(Value::as_int).unwrap_or(0);
+        if (intent_flags | start_flags) & NEW_TASK_CLEAR_TASK == NEW_TASK_CLEAR_TASK {
+            self.adopt_activity(binder_u64(args.get(positions.result_to)));
+        }
+    }
+
     /// Index of the record for `token`, adopting a guest-minted token first.
     fn ensure_known(&mut self, token: u64) -> Result<usize> {
         if let Some(index) = self.activities.iter().position(|a| a.token == token) {
@@ -2117,14 +2137,24 @@ impl AtmsState {
                 // A repeated report (the framework sends one per resume): the
                 // record is already where it belongs.
                 self.activities[index].resumed = true;
-                self.top_of_task(token);
+                if !self.activities[index].finished {
+                    self.top_of_task(token);
+                }
+                self.enqueue_pending_finishes();
                 self.recompute_orientation_for_top();
                 return Ok(());
             }
             _ => {}
         }
         self.transition(token, Transition::Resume)?;
-        self.top_of_task(token);
+        // A finishing activity (one cleared while its launch was still running)
+        // can report a late resume; it never takes the top from its successor.
+        if !self.activities[index].finished {
+            self.top_of_task(token);
+        }
+        // A launch that a task clear overtook is only destroyable now that its
+        // real token is known.
+        self.enqueue_pending_finishes();
         self.recompute_orientation_for_top();
         Ok(())
     }
@@ -2212,14 +2242,69 @@ impl AtmsState {
             .unwrap_or_else(|| process_tag_of(token))
     }
 
-    /// Queue `ResumeActivityItem` for any existing stopped/paused tasks brought
-    /// to front by `NEW_TASK` / `launch_home`.
+    /// Queue the lifecycle items a start left behind: the teardown of the
+    /// activities it cleared ([`Self::enqueue_pending_finishes`]), then
+    /// `ResumeActivityItem` for any existing stopped/paused tasks brought to
+    /// front by `NEW_TASK` / `launch_home`.
     pub fn enqueue_pending_resumes(&mut self) {
+        self.enqueue_pending_finishes();
         let resumes = self.ams.take_pending_resumes();
         for token in resumes {
             let tag = self.activity_tag(token);
             self.withdraw_pending_pause_stop(tag, token);
             self.queue_lifecycle(tag, token, ClientTransactionItem::ResumeActivity);
+        }
+    }
+
+    /// Tear down the activities a `NEW_TASK | CLEAR_TASK` start cleared.
+    ///
+    /// Same items as [`Self::remove_task`], bottom to top: a resumed activity gets
+    /// `PauseActivityItem(finished)` first, then each gets
+    /// `DestroyActivityItem(finished)`. Nothing below is resumed and the
+    /// orientation is not recomputed, because the launch that cleared the task
+    /// supplies the next top; its `activityResumed` does both. Result links to or
+    /// from a cleared activity are dropped, so its destroy cannot resume a caller
+    /// over the new root.
+    fn enqueue_pending_finishes(&mut self) {
+        for token in self.ams.take_pending_finishes() {
+            let tag = self.activity_tag(token);
+            let Some(record) = self.activities.iter_mut().find(|a| a.token == token) else {
+                self.log_event(
+                    "ActivityManagerLifecycle",
+                    acos_protocol::LogLevel::Warn,
+                    format!("tag={tag} token={token:#x} cleared from its task but never created"),
+                );
+                continue;
+            };
+            let destroyed = record.lifecycle == ActivityLifecycle::Destroyed;
+            let resumed = record.resumed || record.lifecycle == ActivityLifecycle::Resumed;
+            record.finished = true;
+            record.result_to = 0;
+            for other in &mut self.activities {
+                if other.result_to == token {
+                    other.result_to = 0;
+                }
+            }
+            self.tops.retain(|_, top| *top != token);
+            self.previous_top = self.previous_top.filter(|(_, top)| *top != token);
+            self.discard_queued_orientation_for(token);
+            if destroyed {
+                continue;
+            }
+            self.withdraw_pending_pause_stop(tag, token);
+            if resumed {
+                self.queue_lifecycle(
+                    tag,
+                    token,
+                    ClientTransactionItem::PauseActivity { finished: true },
+                );
+            }
+            self.queue_lifecycle(
+                tag,
+                token,
+                ClientTransactionItem::DestroyActivity { finished: true },
+            );
+            self.mark_process_active(tag);
         }
     }
 
@@ -2400,7 +2485,19 @@ impl AtmsState {
         // MPROC7: the activity is gone; the result it set (if any) is final and
         // goes to the caller's own app thread.
         self.deliver_result(token);
-        self.recompute_orientation_for_top();
+        // While its task still waits for a launch, the activity below is not the
+        // next top: the launched activity's `activityResumed` recomputes.
+        let replaced = self.ams.activities.iter().any(|a| {
+            a.token == token
+                && self
+                    .ams
+                    .pending_launches
+                    .iter()
+                    .any(|l| l.task_id == a.task_id)
+        });
+        if !replaced {
+            self.recompute_orientation_for_top();
+        }
         Ok(())
     }
 
@@ -2567,6 +2664,11 @@ impl AtmsState {
                 return Err(e);
             }
         };
+        // `ActivityRecord.finishIfPossible`: a second finish request (an app that
+        // finishes itself after a start that already cleared its task) is a no-op.
+        if self.activities[index].finished {
+            return Ok(());
+        }
         self.activities[index].finished = true;
         self.activities[index].result_code = result_code;
         if result_data.is_some() {
@@ -4532,6 +4634,7 @@ impl AtmsService {
                     .and_then(Value::as_binder)
                     .map(|b| process_tag_of(b.0))
                     .or(Some(PRIMARY_PROCESS_TAG));
+                state.adopt_task_clearing_caller(interface, method, args);
                 let Some(result) = crate::ams::dispatch_with_caller(
                     &mut state.ams,
                     interface,
