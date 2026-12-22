@@ -1325,9 +1325,12 @@ pub struct InstalledPackage {
     pub installer_package: Option<String>,
     /// `sourceDir` the state was built from.
     pub apk_path: PathBuf,
-    /// SHA-256 of the exact APK bytes used to build this record (`[0; 32]`
-    /// for a synthetic record that has no backing APK).
-    pub file_sha256: [u8; 32],
+    /// SHA-256 of the exact APK bytes used to build this record. Set only for
+    /// the microG package names ([`crate::modules::gms::is_microg_package`]),
+    /// whose identity checks are the only consumer: hashing every APK slows
+    /// each launch in proportion to APK size. `None` never matches a verified
+    /// identity, so those checks fail closed.
+    pub file_sha256: Option<[u8; 32]>,
     /// The reduced manifest (`ams::PackageRecord`): the intent filters the
     /// package declared. `queryIntentActivities`/`resolveIntent` match against
     /// this table, the same one ATMS resolves `startActivity` with.
@@ -1339,10 +1342,13 @@ impl InstalledPackage {
     /// package's own uid (`PackageManagerService` allocates one per package).
     pub fn from_opened(path: impl AsRef<Path>, apk: &acos_apk::Apk, uid: i32) -> Result<Self> {
         let path = path.as_ref();
-        let file_sha256: [u8; 32] = Sha256::digest(apk.raw_bytes()).into();
         let manifest = apk
             .manifest()
             .map_err(|e| ServiceError::Internal(format!("manifest: {e}")))?;
+        // Hash the held bytes now. A later re-read of `path` could see a
+        // replaced file.
+        let file_sha256 = crate::modules::gms::is_microg_package(&manifest.package)
+            .then(|| Sha256::digest(apk.raw_bytes()).into());
         let app = AppInfo::from_manifest(&manifest, path, uid);
         let activities = manifest
             .activities
@@ -1537,7 +1543,7 @@ impl InstalledPackage {
             declared_permissions: manifest.permissions.clone(),
             installer_package: None,
             apk_path: PathBuf::new(),
-            file_sha256: [0; 32],
+            file_sha256: None,
             manifest: crate::ams::PackageRecord::from_manifest(manifest, uid),
         })
     }
@@ -1584,11 +1590,13 @@ fn verify_installed_microg_record(
             verified.package, record.app.uid, verified.uid
         ));
     }
-    if record.file_sha256 != verified.file_sha256 {
+    if record.file_sha256 != Some(verified.file_sha256) {
         return Err(format!(
             "installed microG APK {} record bytes do not match verified identity (sha256 {} != {})",
             verified.package,
-            crate::modules::gms::hex_encode(&record.file_sha256),
+            record
+                .file_sha256
+                .map_or_else(|| "none".to_string(), |digest| crate::modules::gms::hex_encode(&digest)),
             crate::modules::gms::hex_encode(&verified.file_sha256)
         ));
     }
@@ -1735,7 +1743,7 @@ impl PmsState {
                 declared_permissions: Vec::new(),
                 installer_package: None,
                 apk_path: apk,
-                file_sha256: [0; 32],
+                file_sha256: None,
                 manifest,
             }],
             primary: 0,
@@ -1885,7 +1893,7 @@ impl PmsState {
             if installed.app.uid != verified.uid {
                 return None;
             }
-            if installed.file_sha256 != verified.file_sha256 {
+            if installed.file_sha256 != Some(verified.file_sha256) {
                 return None;
             }
             let [certificate] = installed.package.signatures.as_slice() else {
@@ -1904,7 +1912,7 @@ impl PmsState {
             .packages
             .iter()
             .find(|package| package.package.package_name == name)?;
-        if installed.app.uid != verified.uid || installed.file_sha256 != verified.file_sha256 {
+        if installed.app.uid != verified.uid || installed.file_sha256 != Some(verified.file_sha256) {
             return None;
         }
         Some(fake)

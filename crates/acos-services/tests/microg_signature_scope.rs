@@ -610,6 +610,45 @@ fn microg_signature_replies_are_scoped_to_active_primary_pair_and_signing_flags(
 }
 
 #[test]
+fn microg_active_record_without_an_apk_digest_never_spoofs_replies() {
+    let cache = CacheEnv::new();
+    let mut session = active_microg_session(&cache);
+    let primary_uid = with_pms(&mut session, |state| state.primary().app.uid as u32);
+    let real = stored_signatures(&mut session, SYNTHETIC_PACKAGE);
+    let reply = |session: &mut SessionModules| {
+        with_caller(primary_uid, || {
+            legacy_signatures(
+                &package_info(session.host_mut(), SYNTHETIC_PACKAGE, GET_SIGNATURES)
+                    .expect("gms installed"),
+            )
+        })
+    };
+    assert_ne!(reply(&mut session), real, "active pair replies with the fake signature");
+
+    // Either record without a digest stops the spoofed reply.
+    for package in [SYNTHETIC_PACKAGE, VENDING_PACKAGE] {
+        let digest = with_pms(&mut session, |state| {
+            let record = state
+                .packages
+                .iter_mut()
+                .find(|record| record.package.package_name == package)
+                .expect("microG record");
+            record.file_sha256.take()
+        });
+        assert!(digest.is_some());
+        assert_eq!(reply(&mut session), real, "{package} without a digest");
+        with_pms(&mut session, |state| {
+            let record = state
+                .packages
+                .iter_mut()
+                .find(|record| record.package.package_name == package)
+                .expect("microG record");
+            record.file_sha256 = digest;
+        });
+    }
+}
+
+#[test]
 fn microg_pending_detach_and_namesake_sessions_never_spoof_replies() {
     let cache = CacheEnv::new();
     let (gms_path, vending_path) = stock_pair(&cache);

@@ -7149,3 +7149,36 @@ git diff --check
 ```
 
 Scenario evidence: 13 pass and 1 expected pinned fail across 14 runs (`net-check`, `net-network-real`, `perm-dialog-network-real`, `appops-location`, `settings-intents` x3, `location-geocoder` x3, `webview-windows`, `webview-closed-popup`, `webview-adopt-ready`, `negative/webview-closed-popup-crashed`). The negative run fails with `ASSERTION_FAILED` at step 4 as designed. No PR was opened for this slice.
+
+## G-FIX-3 · Hash only microG APKs at record build (`v0100/g-fix-apk-hash`)
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/g-fix-apk-hash` from `origin/release/0.10.0` (`d04598b0e83e31283b0a456f7eaadd95745926c2`) |
+| Scope | Regression R1: `InstalledPackage::from_opened` computed a full-file SHA-256 of every APK at each record build |
+| Fix | `InstalledPackage.file_sha256` is now `Option<[u8; 32]>`. It is `Some` only if the manifest package is `com.google.android.gms` or `com.android.vending` (`gms::is_microg_package`) |
+| Changed files | `crates/acos-services/src/pms.rs`, `crates/acos-services/tests/{microg_identity.rs,microg_signature_scope.rs}`, `results/handoff/V0100/REPORT.md` |
+| Targeted tests | 77 passed, 0 failed: `gms_module` 52, `microg_identity` 19 (2 new), `microg_signature_scope` 6 (1 new) |
+| Library tests | `cargo test -p acos-services --lib`: 491 passed, 0 failed |
+| Neighbour tests | `activity_themes` 2 passed, `mproc_pms` 9 passed. All `acos-services` test targets compile |
+| Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp`: exit 0 |
+| Layout / whitespace | `tools/verify/check-layout.sh` and `git diff --check`: clean |
+| Not measured | First-frame time. The R1 latency data is a correlation, so an A/B run on large APKs must confirm the gain |
+| Raw evidence | `/home/user/acos-evidence/v0100/G-FIX-3/` (outside Git) |
+| PR | None |
+
+### Security invariant (MR-code #2)
+
+- `from_opened` hashes the held `apk.raw_bytes()`, the same bytes that supplied the manifest and the certificates. No code reopens a path to fill a record digest.
+- The package name comes from those bytes. An untrusted APK that claims a microG name gets the digest of its own bytes, so it cannot match the verified identity.
+- `verify_installed_microg_record` and `microg_reply_signature` compare with `Some(verified.file_sha256)`. A record with `None` fails closed at activation and at each signature reply.
+- `MicrogApkIdentity` and `MicrogVerifiedPackage` keep a mandatory `[u8; 32]`. The checks in `prepare_microg` and `install_extra_with` did not change.
+- Synthetic records now carry `None` instead of the `[0; 32]` sentinel.
+- `file_sha256` on `InstalledPackage` has no consumer outside `pms.rs`. The `file_sha256` function in `acos-cli` bench code is unrelated.
+
+### New test coverage
+
+- `only_microg_package_names_record_an_apk_digest`: both stock APKs record their pinned digests. The Companion APK, renamed to `com.android.vendinh`, records `None` as an extra package and as the primary package.
+- `microg_live_attach_rejects_a_record_without_an_apk_digest`: an ordinary record gets the Companion name, stock path and release certificate. Activation still fails because the digest is absent.
+- `microg_active_record_without_an_apk_digest_never_spoofs_replies`: if either active record has no digest, the reply contains the real certificate.
+- `microg_live_attach_rejects_replaced_untrusted_namesake_installed_record` now also asserts that each record keeps the digest of its original bytes after file replacement.

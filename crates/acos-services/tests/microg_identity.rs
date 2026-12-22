@@ -1629,6 +1629,18 @@ fn microg_live_attach_rejects_replaced_untrusted_namesake_installed_record() {
     std::fs::write(&installed_gms, &gms_stock_bytes).expect("replace gms backing file");
     std::fs::write(&installed_vending, &vending_stock_bytes)
         .expect("replace vending backing file");
+    with_pms(&mut session, |state| {
+        for (package, bytes) in [
+            (SYNTHETIC_PACKAGE, &untrusted_gms),
+            (VENDING_PACKAGE, &untrusted_vending),
+        ] {
+            assert_eq!(
+                state.lookup(Some(package)).expect("record").file_sha256,
+                Some(Sha256::digest(bytes).into()),
+                "{package}: the record keeps the digest of the bytes it was built from"
+            );
+        }
+    });
 
     let grants_before = microg_grants_snapshot(&mut session);
     let uid_grants_before = with_store(&mut session, |store| store.uid_grants.clone());
@@ -1697,7 +1709,7 @@ fn microg_live_attach_rejects_installed_record_with_forged_identity_fields() {
             .iter_mut()
             .find(|record| record.package.package_name == SYNTHETIC_PACKAGE)
             .expect("gms record");
-        record.file_sha256[0] ^= 0xff;
+        record.file_sha256.as_mut().expect("microG record digest")[0] ^= 0xff;
     });
     let error = expect_error(session.attach_live(
         MODULE_ID,
@@ -1706,4 +1718,113 @@ fn microg_live_attach_rejects_installed_record_with_forged_identity_fields() {
     ));
     assert!(error.contains("record bytes do not match verified identity"), "{error}");
     assert_microg_inactive_with_denied_location(&mut session, gms_uid, vending_uid);
+}
+
+/// Rename the package of the stock Companion APK to `com.android.vendinh`, so
+/// every other manifest fact stays the same.
+fn ordinary_apk(stock: &[u8]) -> Vec<u8> {
+    let pool_entry = |name: &str| -> Vec<u8> {
+        let mut units = vec![name.len() as u16];
+        units.extend(name.encode_utf16());
+        units.push(0);
+        units.iter().flat_map(|unit| unit.to_le_bytes()).collect()
+    };
+    let from = pool_entry(VENDING_PACKAGE);
+    let to = pool_entry(ORDINARY_PACKAGE);
+    rewrite_apk_entry(stock, "AndroidManifest.xml", |data| {
+        let positions: Vec<usize> = data
+            .windows(from.len())
+            .enumerate()
+            .filter(|(_, window)| *window == from.as_slice())
+            .map(|(offset, _)| offset)
+            .collect();
+        assert_eq!(positions.len(), 1, "unique package name string");
+        data[positions[0]..positions[0] + to.len()].copy_from_slice(&to);
+    })
+}
+
+const ORDINARY_PACKAGE: &str = "com.android.vendinh";
+
+#[test]
+fn only_microg_package_names_record_an_apk_digest() {
+    let cache = CacheEnv::new();
+    stock_pair_paths(&cache);
+    let mut session = core_session();
+    install_stock_pair_from_paths(&mut session);
+    let ordinary = ordinary_apk(&std::fs::read(stock_apk(VENDING_PACKAGE)).expect("read stock"));
+    let ordinary_path = cache.root.join("ordinary.apk");
+    std::fs::write(&ordinary_path, &ordinary).expect("write ordinary APK");
+    session
+        .host_mut()
+        .install_extra_package_from_apk_as(&ordinary_path, None, None)
+        .expect("install ordinary APK");
+
+    with_pms(&mut session, |state| {
+        let digest = |package: &str| {
+            state
+                .lookup(Some(package))
+                .unwrap_or_else(|| panic!("{package} installed"))
+                .file_sha256
+                .map(|digest| hex(&digest))
+        };
+        assert_eq!(digest(SYNTHETIC_PACKAGE).as_deref(), Some(STOCK_GMS_SHA256));
+        assert_eq!(digest(VENDING_PACKAGE).as_deref(), Some(STOCK_VENDING_SHA256));
+        assert_eq!(digest(ORDINARY_PACKAGE), None);
+    });
+
+    // The primary-package path uses the same rule.
+    let primary = PmsState::from_apk(&ordinary_path).expect("ordinary primary");
+    assert_eq!(primary.primary().file_sha256, None);
+}
+
+#[test]
+fn microg_live_attach_rejects_a_record_without_an_apk_digest() {
+    let cache = CacheEnv::new();
+    stock_pair_paths(&cache);
+    let vending_stock = stock_apk(VENDING_PACKAGE);
+    let ordinary_path = cache.root.join("ordinary.apk");
+    std::fs::write(
+        &ordinary_path,
+        ordinary_apk(&std::fs::read(&vending_stock).expect("read stock")),
+    )
+    .expect("write ordinary APK");
+
+    let mut session = core_session();
+    let gms_uid = session
+        .host_mut()
+        .install_extra_package_from_apk_as(&stock_apk(SYNTHETIC_PACKAGE), None, None)
+        .expect("install stock gms");
+    let ordinary_uid = session
+        .host_mut()
+        .install_extra_package_from_apk_as(&ordinary_path, None, None)
+        .expect("install ordinary APK");
+
+    // Give the ordinary record every other Companion fact: its name, a path to
+    // the stock file and the release certificate. Only the digest is absent.
+    let certificates = acos_apk::Apk::open(&vending_stock)
+        .expect("open stock vending")
+        .signing_certificates
+        .clone();
+    with_pms(&mut session, |state| {
+        let record = state
+            .packages
+            .iter_mut()
+            .find(|record| record.package.package_name == ORDINARY_PACKAGE)
+            .expect("ordinary record");
+        assert_eq!(record.file_sha256, None);
+        record.package.package_name = VENDING_PACKAGE.to_string();
+        record.apk_path = vending_stock.clone();
+        record.package.signatures = certificates;
+    });
+
+    let error = expect_error(session.attach_live(
+        MODULE_ID,
+        Profile::Microg,
+        &ModuleConfig::default(),
+    ));
+    assert!(
+        error.contains("record bytes do not match verified identity (sha256 none != "),
+        "{error}"
+    );
+    assert_microg_inactive_with_denied_location(&mut session, gms_uid, ordinary_uid);
 }
