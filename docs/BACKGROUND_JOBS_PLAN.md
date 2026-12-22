@@ -10,6 +10,9 @@ Status: owner decisions D1-D6 recorded in section 9 (2026-12-01); slices J1a-J10
 > schedulers are not reused (D5=A); `canScheduleExactAlarms` stays `true` (D6=A). Sections 4.4-9 below are
 > simplified accordingly; section 4.2 (options) is kept as the historical analysis and, where older text
 > mentions a virtual clock or `advance_clock`, section 9 wins.
+>
+> **v0.10.0 update.** `system.jobs` still never shifts the guest clock. The separate opt-in `system.time`
+> module can. RTC alarm due times then follow the shifted guest clock; job times stay on the Host clock.
 Measured 2026-12-01 on `origin/main` f33c86aae, real ART (`acos verify --engine art`, API 34 x86_64).
 Probe sources (`jobs-probe`, `wm-probe`) stay untracked in the spec worktree; slice J2 commits the framework-only one.
 

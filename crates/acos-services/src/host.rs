@@ -796,6 +796,10 @@ pub struct ServiceHost {
     /// weak reference keeps the host from extending the provider state's
     /// lifetime past `core`'s registration scope.
     settings: Option<std::sync::Weak<std::sync::Mutex<crate::provider::SettingsState>>>,
+    /// The `CLOCK_REALTIME` offset `system.time` applied to the guest (0 until
+    /// a `set_time` commits). Host services that compare or report the app's
+    /// wall clock add it: RTC alarms (`system.jobs`) and fix times (`location`).
+    guest_clock_offset_ms: Arc<std::sync::atomic::AtomicI64>,
     /// MULTIWIN3 (ADR-0029, 2026-11-18 amendment): the session's live window
     /// manager state (`WmsState`), published by `registry::install_*` just like
     /// `atms`, so modules such as `multiwindow` mutate the real WMS state.
@@ -1118,6 +1122,7 @@ impl ServiceHost {
             delivery_wake: None,
             wms: None,
             settings: None,
+            guest_clock_offset_ms: Arc::default(),
             compositor: CompositorSlot::default(),
             guest_commands: Vec::new(),
             prompts: None,
@@ -1130,6 +1135,12 @@ impl ServiceHost {
             pending_alarm_completion: None,
             alarm_delivery_watch: Vec::new(),
         }
+    }
+
+    /// The session's guest wall-clock offset from the Host clock, in ms.
+    #[must_use]
+    pub fn guest_clock_offset_ms(&self) -> &Arc<std::sync::atomic::AtomicI64> {
+        &self.guest_clock_offset_ms
     }
 
     /// MPROC5c: the handle a service uses to create a new host node while

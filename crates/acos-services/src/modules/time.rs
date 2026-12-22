@@ -355,6 +355,8 @@ impl Module for TimeModule {
                         let matched = host.broadcast_intent(&intent)?;
                         self.pending = None;
                         self.offset_ms = offset_ms;
+                        host.guest_clock_offset_ms()
+                            .store(offset_ms, std::sync::atomic::Ordering::Relaxed);
                         Ok(json!({
                             "timezone": self.timezone,
                             "offset_ms": offset_ms,
@@ -383,7 +385,7 @@ impl Module for TimeModule {
         let mut report = ModuleReport::of(manifest_ref(), self.profile);
         if self.profile.is_attached() {
             report.reason = Some(
-                "per-session guest time zone and CLOCK_REALTIME offset; monotonic clocks are unchanged"
+                "guest time zone and CLOCK_REALTIME offset, applied to the primary Guest App Process only (secondary processes keep the Host clock and zone); RTC alarms and location fix times follow the offset; monotonic clocks are unchanged"
                     .to_string(),
             );
             report.details = Some(json!({

@@ -56,7 +56,7 @@ At launch the session also auto-attaches `system.permissions` (`real`) when the 
 | module | op | args |
 |---|---|---|
 | `core` | `started_services` | none (read-only): started/foreground services, start ids, onStartCommand results and events |
-| `core` | `clipboard_set` | {text | uri | html, label?} — set the primary clip and notify primary-clip-changed listeners |
+| `core` | `clipboard_set` | {text | uri | text + html, label?} — set the primary clip and notify primary-clip-changed listeners |
 | `core` | `clipboard_get` | none (read-only): stored clip label, MIME types, text, html, uri and source |
 | `core` | `clipboard_clear` | none: clear the primary clip and notify listeners when a clip was present |
 | `accessibility` | `enable` | {"services": ["pkg/.Class"]} — the Settings UI's switch: writes Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES/ACCESSIBILITY_ENABLED and lets the system's settings observer bind the service (AccessibilityManagerService.setEnabledServices -> bindServices) |

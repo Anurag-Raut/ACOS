@@ -1280,7 +1280,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              unknown op is a structured error, never a silent success. `intents` is a core service \
              and answers without attaching. A detached scripted module says so (`attach` it \
              first with `acos_services`). The `core` module exposes the clipboard controls \
-             `clipboard_set` (`{text|uri|html, label?}` — also accepts `text` with `html`), \
+             `clipboard_set` (`{text, html?|uri, label?}`; `html` needs `text`), \
              `clipboard_get` (stored clip facts: label, MIME types, text, html, uri, source) and \
              `clipboard_clear`; they use the real in-memory `IClipboard` store and deliver \
              `IOnPrimaryClipChangedListener.onPrimaryClipChanged()` to registered apps. \

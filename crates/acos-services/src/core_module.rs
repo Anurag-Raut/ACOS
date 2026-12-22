@@ -113,7 +113,7 @@ const CONTROLS: [ControlOp; 4] = [
     },
     ControlOp {
         name: "clipboard_set",
-        args: "{text | uri | html, label?} — set the primary clip and notify primary-clip-changed listeners",
+        args: "{text | uri | text + html, label?} — set the primary clip and notify primary-clip-changed listeners",
     },
     ControlOp {
         name: "clipboard_get",

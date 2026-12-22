@@ -483,7 +483,7 @@ fn expect_no_args(op: &str, args: &JsonValue) -> Result<()> {
 fn parse_agent_clip(args: &JsonValue) -> Result<AgentClip> {
     let Some(object) = args.as_object() else {
         return Err(rejected(
-            "clipboard_set needs an object with text, uri or html",
+            "clipboard_set needs an object with text, uri, or html with text",
         ));
     };
     let mut label = None;
@@ -537,6 +537,13 @@ fn parse_agent_clip(args: &JsonValue) -> Result<AgentClip> {
         });
     }
     if html.is_some() {
+        // AOSP `ClipData.Item` throws `IllegalArgumentException` for this shape,
+        // so an app could never read the clip.
+        if text.is_none() {
+            return Err(rejected(
+                "clipboard_set `html` needs `text`: plain text must be supplied if HTML text is supplied",
+            ));
+        }
         return Ok(AgentClip {
             label,
             text,
@@ -553,7 +560,7 @@ fn parse_agent_clip(args: &JsonValue) -> Result<AgentClip> {
         });
     }
     Err(rejected(
-        "clipboard_set needs at least one of `text`, `uri` or `html`",
+        "clipboard_set needs `text`, `uri`, or `html` with `text`",
     ))
 }
 

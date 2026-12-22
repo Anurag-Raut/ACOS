@@ -86,12 +86,22 @@ public class MainActivity extends Activity {
         return "mid";
     }
 
+    /**
+     * Every transfer needs its own TCP connection. A pooled one keeps the
+     * congestion state it learned under the previous cap, so it would measure
+     * the old link speed after the cap changed.
+     */
+    private static void closeAfterUse(HttpURLConnection conn) {
+        conn.setRequestProperty("Connection", "close");
+    }
+
     private static long[] measureDownload() throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(DOWN_URL).openConnection();
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(120000);
         conn.setInstanceFollowRedirects(true);
         conn.setUseCaches(false);
+        closeAfterUse(conn);
         long start = SystemClock.elapsedRealtime();
         int code = conn.getResponseCode();
         if (code != 200) {
@@ -116,6 +126,7 @@ public class MainActivity extends Activity {
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(120000);
         conn.setUseCaches(false);
+        closeAfterUse(conn);
         conn.setDoOutput(true);
         conn.setRequestMethod("POST");
         conn.setFixedLengthStreamingMode(UP_BYTES);
