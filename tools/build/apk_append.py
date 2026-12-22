@@ -18,8 +18,28 @@ FIXED_TIMESTAMP = (2024, 1, 1, 0, 0, 0)
 
 
 def normalize_name(name):
-    parts = [p for p in name.replace(os.sep, "/").split("/") if p and p != "."]
+    path = name.replace(os.sep, "/")
+    if path.startswith("/"):
+        raise ValueError(f"absolute archive path is not allowed: {name!r}")
+    raw_parts = path.split("/")
+    if any(part == ".." for part in raw_parts):
+        raise ValueError(f"parent path component is not allowed: {name!r}")
+    parts = [part for part in raw_parts if part and part != "."]
+    if not parts:
+        raise ValueError(f"empty archive entry name: {name!r}")
     return "/".join(parts)
+
+
+def add_entry(entries, added_sources, name, data, compress_type):
+    normalized = normalize_name(name)
+    previous = added_sources.get(normalized)
+    if previous is not None and previous != name:
+        raise ValueError(
+            f"archive entry collision: {name!r} and {previous!r} "
+            f"both normalize to {normalized!r}"
+        )
+    added_sources[normalized] = name
+    entries[normalized] = (data, compress_type)
 
 
 def normalize_entry(name, data, compress_type):
@@ -43,25 +63,30 @@ def main() -> int:
     with zipfile.ZipFile(apk, "r") as zin:
         for info in zin.infolist():
             entries[info.filename] = (zin.read(info.filename), info.compress_type)
-    for arg in sys.argv[2:]:
-        src, sep, arc = arg.partition(":")
-        if not os.path.exists(src):
-            print(f"apk_append: no such source: {src}", file=sys.stderr)
-            return 2
-        if os.path.isdir(src):
-            for root, _dirs, files in os.walk(src):
-                for f in sorted(files):
-                    full = os.path.join(root, f)
-                    rel = os.path.relpath(full, src)
-                    name = os.path.join(arc, rel) if sep and arc else rel
-                    with open(full, "rb") as handle:
-                        data = handle.read()
-                    entries[normalize_name(name)] = (data, zipfile.ZIP_DEFLATED)
-        else:
-            name = arc if sep and arc else os.path.basename(src)
-            with open(src, "rb") as handle:
-                data = handle.read()
-            entries[normalize_name(name)] = (data, zipfile.ZIP_DEFLATED)
+    added_sources = {}
+    try:
+        for arg in sys.argv[2:]:
+            src, sep, arc = arg.partition(":")
+            if not os.path.exists(src):
+                print(f"apk_append: no such source: {src}", file=sys.stderr)
+                return 2
+            if os.path.isdir(src):
+                for root, _dirs, files in os.walk(src):
+                    for f in sorted(files):
+                        full = os.path.join(root, f)
+                        rel = os.path.relpath(full, src)
+                        name = os.path.join(arc, rel) if sep and arc else rel
+                        with open(full, "rb") as handle:
+                            data = handle.read()
+                        add_entry(entries, added_sources, name, data, zipfile.ZIP_DEFLATED)
+            else:
+                name = arc if sep and arc else os.path.basename(src)
+                with open(src, "rb") as handle:
+                    data = handle.read()
+                add_entry(entries, added_sources, name, data, zipfile.ZIP_DEFLATED)
+    except ValueError as e:
+        print(f"apk_append: {e}", file=sys.stderr)
+        return 2
     tmp = apk + ".tmp"
     with zipfile.ZipFile(tmp, "w") as zout:
         for name in sorted(entries):

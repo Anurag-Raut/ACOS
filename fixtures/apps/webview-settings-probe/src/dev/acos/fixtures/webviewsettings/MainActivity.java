@@ -148,6 +148,8 @@ public class MainActivity extends Activity {
                         getIntent().getBooleanExtra("fromFileUrls", true));
             } else if ("closedpopup".equals(arm)) {
                 runClosedPopup();
+            } else if ("adoptready".equals(arm)) {
+                runAdoptReady();
             } else if ("fileswap".equals(arm)) {
                 runFileSwap();
             } else if ("statics".equals(arm)) {
@@ -541,6 +543,59 @@ public class MainActivity extends Activity {
                 + "<button id='b1' onclick=\"window.__w=window.open('about:blank');"
                 + "document.getElementById('r').textContent='opened='+(window.__w?'yes':'no')\">"
                 + "open and close</button><div id='r'>result</div></body></html>";
+        opener.runWhenSized(() -> opener.loadDataWithBaseURL(
+                "https://example.test/", html, "text/html", "utf-8", "https://example.test/"));
+    }
+
+    private void runAdoptReady() {
+        LinearLayout root = armRoot();
+        final SettingsWebView opener = new SettingsWebView(this);
+        root.addView(opener, new LinearLayout.LayoutParams(900, 360));
+        WebSettings s = opener.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setSupportMultipleWindows(true);
+        final SettingsWebView child = new SettingsWebView(this);
+        child.getSettings().setJavaScriptEnabled(true);
+        child.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                append("adoptready child finished " + url);
+            }
+        });
+        append("adoptready ready");
+        opener.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onCreateWindow(
+                    WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                append("adoptready onCreateWindow gesture=" + isUserGesture);
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(child);
+                root.addView(child, new LinearLayout.LayoutParams(900, 420));
+                child.measure(
+                        android.view.View.MeasureSpec.makeMeasureSpec(
+                                900, android.view.View.MeasureSpec.EXACTLY),
+                        android.view.View.MeasureSpec.makeMeasureSpec(
+                                420, android.view.View.MeasureSpec.EXACTLY));
+                child.layout(0, 0, 900, 420);
+                append("adoptready destination precreated");
+                new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                    append("adoptready adopting");
+                    resultMsg.sendToTarget();
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        append("adoptready destination calls");
+                        child.clearCache(true);
+                        child.loadUrl(dataUrl("<html><body style='font-size:20px'>"
+                                + "<h1 id='a'>adopted ready page</h1></body></html>"));
+                    }, 600);
+                }, 300);
+                return true;
+            }
+        });
+        opener.setWebViewClient(new WebViewClient());
+        String html = "<html><body style='font-size:20px'>"
+                + "<button id='b1' onclick=\"window.__a=window.open('about:blank');"
+                + "document.getElementById('r').textContent='opened='+(window.__a?'yes':'no')\">"
+                + "open adopt ready</button><div id='r'>result</div></body></html>";
         opener.runWhenSized(() -> opener.loadDataWithBaseURL(
                 "https://example.test/", html, "text/html", "utf-8", "https://example.test/"));
     }

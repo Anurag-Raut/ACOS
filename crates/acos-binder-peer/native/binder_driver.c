@@ -698,8 +698,45 @@ static uint32_t node_wire_for(uint64_t binder, uint64_t cookie) {
 // (measured: the geocoder's one-shot `IGeocodeListener.onResults` was released
 // in the same turn, and the app never got the answer). Deferred releases are
 // retried once the inbound queue no longer names that wire.
-static struct { uint32_t wire; uint32_t op; } g_deferred_refs[64];
-static int g_n_deferred_refs;
+struct deferred_ref {
+    uint32_t wire;
+    uint32_t op;
+};
+static struct deferred_ref* g_deferred_refs;
+static size_t g_deferred_head;
+static size_t g_deferred_count;
+static size_t g_deferred_cap;
+static pthread_mutex_t g_deferred_drain_mu = PTHREAD_MUTEX_INITIALIZER;
+
+// Append one deferred operation to the tail of the queue (caller holds
+// `g_obj_mu`). Returns 0 on allocation failure; the caller must keep the node
+// rooted and never apply a release immediately while a delivery is queued.
+static int deferred_ref_enqueue_locked(uint32_t wire, uint32_t op) {
+    if (g_deferred_head + g_deferred_count == g_deferred_cap) {
+        if (g_deferred_head > 0) {
+            if (g_deferred_count > 0)
+                memmove(g_deferred_refs, g_deferred_refs + g_deferred_head,
+                        g_deferred_count * sizeof(g_deferred_refs[0]));
+            g_deferred_head = 0;
+        }
+        if (g_deferred_count == g_deferred_cap) {
+            size_t next = g_deferred_cap ? g_deferred_cap * 2 : 64;
+            if (next < g_deferred_cap ||
+                next > ((size_t)-1) / sizeof(g_deferred_refs[0])) {
+                return 0;
+            }
+            struct deferred_ref* grown =
+                realloc(g_deferred_refs, next * sizeof(g_deferred_refs[0]));
+            if (grown == NULL) return 0;
+            g_deferred_refs = grown;
+            g_deferred_cap = next;
+        }
+    }
+    g_deferred_refs[g_deferred_head + g_deferred_count].wire = wire;
+    g_deferred_refs[g_deferred_head + g_deferred_count].op = op;
+    g_deferred_count++;
+    return 1;
+}
 
 // Is a queued inbound transaction addressed at `wire`? (caller holds `g.mu`)
 static int inbound_names_wire(uint32_t wire) {
@@ -717,18 +754,17 @@ static int node_apply_ref(uint32_t wire, uint32_t op) {
     int inbound = inbound_names_wire(wire);
     pthread_mutex_unlock(&g.mu);
     if (op == REF_RELEASE && inbound) {
-        // Keep the node rooted until the queued delivery has run.
+        // Keep the node rooted until the queued delivery has run. Never fall
+        // through to an immediate release when the queue cannot grow.
         pthread_mutex_lock(&g_obj_mu);
-        if (g_n_deferred_refs < (int)(sizeof(g_deferred_refs) / sizeof(g_deferred_refs[0]))) {
-            g_deferred_refs[g_n_deferred_refs].wire = wire;
-            g_deferred_refs[g_n_deferred_refs].op = op;
-            g_n_deferred_refs++;
-            pthread_mutex_unlock(&g_obj_mu);
-            TRACE("tid=%d node release wire=%u deferred (delivery queued)",
-                  (int)syscall(__NR_gettid), wire);
-            return 1;
-        }
+        int queued = deferred_ref_enqueue_locked(wire, op);
         pthread_mutex_unlock(&g_obj_mu);
+        if (!queued) {
+            WARN("deferred node release queue allocation failed; wire %u stays rooted", wire);
+        }
+        TRACE("tid=%d node release wire=%u deferred (delivery queued, queued=%d)",
+              (int)syscall(__NR_gettid), wire, queued);
+        return 1;
     }
     pthread_mutex_lock(&g_obj_mu);
     for (int i = 0; i < g.n_nodes; i++) {
@@ -770,27 +806,33 @@ static int node_apply_ref(uint32_t wire, uint32_t op) {
 
 // Retry the releases that were deferred because a delivery was still queued for
 // the node. Called on the reader side once the queue no longer names them.
+//
+// One pass processes only the entries present at its start, FIFO. A blocked
+// entry is re-enqueued at the tail and is not revisited until the next turn, so
+// it cannot starve ready entries behind it or spin on its own queued delivery.
 static void drain_deferred_refs(void) {
-    for (;;) {
+    pthread_mutex_lock(&g_deferred_drain_mu);
+    size_t turn;
+    pthread_mutex_lock(&g_obj_mu);
+    turn = g_deferred_count;
+    pthread_mutex_unlock(&g_obj_mu);
+    for (size_t i = 0; i < turn; i++) {
         uint32_t wire = 0, op = 0;
         int have = 0;
         pthread_mutex_lock(&g_obj_mu);
-        if (g_n_deferred_refs > 0) {
-            g_n_deferred_refs--;
-            wire = g_deferred_refs[g_n_deferred_refs].wire;
-            op = g_deferred_refs[g_n_deferred_refs].op;
+        if (g_deferred_count > 0) {
+            wire = g_deferred_refs[g_deferred_head].wire;
+            op = g_deferred_refs[g_deferred_head].op;
+            g_deferred_head++;
+            g_deferred_count--;
+            if (g_deferred_count == 0) g_deferred_head = 0;
             have = 1;
         }
         pthread_mutex_unlock(&g_obj_mu);
-        if (!have) return;
-        if (node_apply_ref(wire, op)) {
-            // The delivery for this wire is still queued; retrying it here
-            // would spin on the same entry forever (and starve the looper that
-            // has to drain that delivery). Leave it deferred for the next
-            // delivery turn.
-            return;
-        }
+        if (!have) break;
+        (void)node_apply_ref(wire, op);
     }
+    pthread_mutex_unlock(&g_deferred_drain_mu);
 }
 
 // Move every owed BR_RELEASE/BR_DECREFS into this thread's pending output.

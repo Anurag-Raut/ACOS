@@ -135,6 +135,8 @@ public final class WebViewChromiumCore {
         });
     }
 
+    private final Object mExecutorLock = new Object();
+    private long mViewExecutorGeneration;
     private volatile java.util.concurrent.ExecutorService mViewExecutor = newViewExecutor();
     private volatile boolean mPaused;
     private volatile int mScrollX;
@@ -610,9 +612,7 @@ public final class WebViewChromiumCore {
         mLayoutHeight = 0;
         mLoadSeq.incrementAndGet();
         invalidateAxSnapshot();
-        if (mViewExecutor.isShutdown()) {
-            mViewExecutor = newViewExecutor();
-        }
+        resetViewExecutor();
         Log.i(TAG, "view.create cancelled adoption view=" + mView);
     }
 
@@ -865,22 +865,62 @@ public final class WebViewChromiumCore {
     }
 
     /**
-     * Run a task on the ordered view worker unless the view is destroyed or
-     * the worker is shut down. Late framework callbacks after destroy() must
-     * not crash the guest with RejectedExecutionException.
+     * Retire the current ordered worker and install a fresh one. The generation
+     * bump invalidates every task queued on the old worker before shutdownNow
+     * drops its queue, so stale work cannot overlap a reused destination view.
+     */
+    private void resetViewExecutor() {
+        java.util.concurrent.ExecutorService previous;
+        synchronized (mExecutorLock) {
+            mViewExecutorGeneration++;
+            previous = mViewExecutor;
+            mViewExecutor = newViewExecutor();
+        }
+        previous.shutdownNow();
+    }
+
+    /** Terminal shutdown: invalidate and close the worker without a replacement. */
+    private void closeViewExecutor() {
+        java.util.concurrent.ExecutorService previous;
+        synchronized (mExecutorLock) {
+            mViewExecutorGeneration++;
+            previous = mViewExecutor;
+        }
+        previous.shutdownNow();
+    }
+
+    /**
+     * Run a task on the ordered view worker unless the view is destroyed, the
+     * worker is shut down, or the task belongs to a retired executor generation.
+     * Late framework callbacks after destroy() must not crash the guest with
+     * RejectedExecutionException, and stale queued work must not run against a
+     * replacement view.
      */
     private void runOnViewExecutor(Runnable task) {
-        if (!mCreated) {
-            Log.i(TAG, "view executor closed, dropping task view=" + mView);
-            return;
-        }
-        java.util.concurrent.ExecutorService executor = mViewExecutor;
-        if (executor.isShutdown()) {
-            Log.i(TAG, "view executor closed, dropping task view=" + mView);
-            return;
+        final long generation;
+        final java.util.concurrent.ExecutorService executor;
+        synchronized (mExecutorLock) {
+            if (!mCreated) {
+                Log.i(TAG, "view executor closed, dropping task view=" + mView);
+                return;
+            }
+            if (mViewExecutor.isShutdown()) {
+                Log.i(TAG, "view executor closed, dropping task view=" + mView);
+                return;
+            }
+            generation = mViewExecutorGeneration;
+            executor = mViewExecutor;
         }
         try {
-            executor.execute(task);
+            executor.execute(() -> {
+                synchronized (mExecutorLock) {
+                    if (generation != mViewExecutorGeneration || !mCreated) {
+                        Log.i(TAG, "view executor stale task dropped view=" + mView);
+                        return;
+                    }
+                }
+                task.run();
+            });
         } catch (java.util.concurrent.RejectedExecutionException e) {
             Log.i(TAG, "view executor rejected task view=" + mView + ": " + e);
         }
@@ -893,7 +933,7 @@ public final class WebViewChromiumCore {
         synchronized (mPendingCalls) {
             mPendingCalls.clear();
         }
-        mViewExecutor.shutdown();
+        closeViewExecutor();
         try {
             mTransport.call("view.destroy", params().put("view", mView));
         } catch (Exception e) {
@@ -1779,6 +1819,7 @@ public final class WebViewChromiumCore {
         if (mCreated) {
             destroy();
         }
+        resetViewExecutor();
         mAdoptTargetId = targetId;
         if (mWidth > 0 && mHeight > 0) {
             ensureCreated();

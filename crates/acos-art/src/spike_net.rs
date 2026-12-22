@@ -358,10 +358,18 @@ pub fn relay_join_wrap(
 }
 
 /// The host path where a relay session's `acos-netd` proxy publishes the
-/// supervisor's guest PID (the ancestor of the guest process).
+/// supervisor's guest PID (the ancestor of the guest process). The file lives
+/// in the run's private relay directory, never inside a guest mount source.
 #[must_use]
-pub fn guest_pid_file(run_root: &Path) -> PathBuf {
-    run_root.join("session/net-guest.pid")
+pub fn guest_pid_file(relay_dir: &Path) -> PathBuf {
+    relay_dir.join("net-guest.pid")
+}
+
+/// The host path of a relay session's join token, in the same private relay
+/// directory as the guest PID file.
+#[must_use]
+pub fn join_token_file(relay_dir: &Path) -> PathBuf {
+    relay_dir.join("net-join.token")
 }
 
 /// True when this session uses the relay arm (network enabled and selected).

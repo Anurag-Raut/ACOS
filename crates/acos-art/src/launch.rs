@@ -752,9 +752,14 @@ struct SecondaryShared {
     net_session: Option<String>,
     net_join_token_file: Option<PathBuf>,
     net_join_token_cache: Arc<Mutex<Option<String>>>,
+    relay_root: PathBuf,
 }
 
 impl SecondaryShared {
+    fn relay_dir(&self, tag: u32) -> PathBuf {
+        self.relay_root.join(format!("tag-{tag}"))
+    }
+
     fn load_join_token(&self) -> Result<String> {
         if let Some(token) = self
             .net_join_token_cache
@@ -840,7 +845,9 @@ impl SecondaryShared {
             sb.with_image(Some(image.clone()));
         }
         sb.run_root(&spec.run_root);
-        sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(&spec.run_root)));
+        let relay_dir = self.relay_dir(spec.tag);
+        crate::secure_private_dir(&relay_dir).map_err(Error::Io)?;
+        sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(&relay_dir)));
         sb.app_data(&self.app_data);
         // UID: this process carries **its package's** uid (AOSP allocates one
         // per installed package), not the session's. A spawn whose package has
@@ -1080,9 +1087,12 @@ fn spawn_secondary(
     let mut cmd = shared.command(spec, app_meta, providers, &peer_sock)?;
     let argv = format!("{cmd:?}");
     let relay_pid_file = crate::spike_net::relay_arm_active()
-        .then(|| crate::spike_net::guest_pid_file(&spec.run_root));
+        .then(|| crate::spike_net::guest_pid_file(&shared.relay_dir(spec.tag)));
     if let Some(path) = &relay_pid_file {
-        let _ = fs::remove_file(path);
+        if let Err(error) = remove_stale_guest_pid(path) {
+            unsafe { libc::close(listener) };
+            return Err(error);
+        }
     }
     let scope_info = std::fs::canonicalize(&spec.run_root)
         .unwrap_or_else(|_| spec.run_root.clone())
@@ -3213,7 +3223,7 @@ pub(crate) fn launch_session(
         let watch_stop = Arc::clone(&stop);
         std::thread::spawn(move || {
             while !watch_stop.load(Ordering::Acquire) {
-                if let Some(pid) = read_private_pid_file(&expected_path) {
+                if let PrivatePid::Valid(pid) = read_private_pid_file(&expected_path) {
                     if watch_listeners.bind_expected_pid(0, pid) {
                         let tmp = ack_tmp.clone();
                         if write_private_file(&tmp, format!("{pid}\n").as_bytes()).is_ok() {
@@ -3249,7 +3259,7 @@ pub(crate) fn launch_session(
     let keystore_env = resolve_keystore_env(&module_specs, inherited_keystore.as_deref());
     let net_join_token_file = net_session_id
         .as_ref()
-        .map(|_| run.path().join("session/net-join.token"));
+        .map(|_| crate::spike_net::join_token_file(run.relay_dir()));
     let secondary_shared = SecondaryShared {
         root: root.clone(),
         image: boot_image.as_ref().map(|image| image.dir.clone()),
@@ -3285,6 +3295,7 @@ pub(crate) fn launch_session(
         net_session: net_session_id.clone(),
         net_join_token_file: net_join_token_file.clone(),
         net_join_token_cache: Arc::new(Mutex::new(None)),
+        relay_root: run.relay_dir().to_path_buf(),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -3308,7 +3319,7 @@ pub(crate) fn launch_session(
         sb.with_image(Some(image.dir.clone()));
     }
     sb.run_root(run.path());
-    sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(run.path())));
+    sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(run.relay_dir())));
     sb.app_data(&app_data);
     // UID: this guest runs as the launched package's uid (AOSP: one uid per
     // installed package, shared by that package's processes). The secondary
@@ -3762,9 +3773,9 @@ pub(crate) fn launch_session(
         _ => sb.command(dalvik, &argv)?,
     };
     let relay_pid_file = crate::spike_net::relay_arm_active()
-        .then(|| crate::spike_net::guest_pid_file(run.path()));
+        .then(|| crate::spike_net::guest_pid_file(run.relay_dir()));
     if let Some(path) = &relay_pid_file {
-        let _ = fs::remove_file(path);
+        remove_stale_guest_pid(path)?;
     }
     crate::stage("guest-exec");
     let started = Instant::now();
@@ -5628,20 +5639,63 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Read a positive PID from a private `0600` regular control file owned by
-/// this uid. Returns `None` until the host has published a valid binding.
-fn read_private_pid_file(path: &Path) -> Option<i32> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
-        return None;
+/// Remove a stale relay guest PID file before a new proxy starts. Absence is
+/// expected; any other failure fails closed so a readable stale file cannot win.
+fn remove_stale_guest_pid(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::Io(error)),
     }
-    fs::read_to_string(path)
-        .ok()?
-        .trim()
-        .parse::<i32>()
-        .ok()
-        .filter(|pid| *pid > 0)
+}
+
+enum PrivatePid {
+    Missing,
+    Valid(i32),
+    Invalid(String),
+}
+
+/// Read a positive PID from a private `0600` regular control file owned by
+/// this uid. One no-follow open serves both the metadata check and the read,
+/// so a concurrent rename cannot make a valid file look invalid.
+fn read_private_pid_file(path: &Path) -> PrivatePid {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return PrivatePid::Missing;
+        }
+        Err(error) => {
+            return PrivatePid::Invalid(format!("cannot open: {error}"));
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => return PrivatePid::Invalid(format!("cannot stat: {error}")),
+    };
+    if !meta.is_file() {
+        return PrivatePid::Invalid("not a regular file".into());
+    }
+    if meta.uid() != unsafe { libc::getuid() } {
+        return PrivatePid::Invalid("not owned by this user".into());
+    }
+    if meta.mode() & 0o077 != 0 {
+        return PrivatePid::Invalid("file mode is not private".into());
+    }
+    let mut text = String::new();
+    if let Err(error) = file.read_to_string(&mut text) {
+        return PrivatePid::Invalid(format!("cannot read: {error}"));
+    }
+    match text.trim().parse::<i32>() {
+        Ok(pid) if pid > 0 => PrivatePid::Valid(pid),
+        _ => PrivatePid::Invalid("not a positive PID".into()),
+    }
 }
 
 /// Bounded wait for the relay proxy's guest PID file. Fail closed on proxy exit,
@@ -5650,16 +5704,30 @@ fn read_private_pid_file(path: &Path) -> Option<i32> {
 fn wait_guest_pid(child: &mut std::process::Child, path: &Path) -> Result<i32> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(pid) = read_private_pid_file(path) {
-            return Ok(pid);
-        }
-        if fs::symlink_metadata(path).is_ok() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::Layout(format!(
-                "relay proxy published an invalid guest pid file {}",
-                path.display()
-            )));
+        match read_private_pid_file(path) {
+            PrivatePid::Valid(pid) => match child.try_wait() {
+                Ok(None) => return Ok(pid),
+                Ok(Some(status)) => {
+                    return Err(Error::Layout(format!(
+                        "relay proxy exited before guest pid {} was accepted: {status}",
+                        path.display()
+                    )));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::Io(error));
+                }
+            },
+            PrivatePid::Invalid(reason) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Layout(format!(
+                    "relay proxy published an invalid guest pid file {}: {reason}",
+                    path.display()
+                )));
+            }
+            PrivatePid::Missing => {}
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -5954,6 +6022,20 @@ fn latest_probe(state: &Arc<std::sync::Mutex<ProbeState>>) -> Option<ProbeSample
         // Before ATMS has a top (startup), the newest sample of any process is
         // the only one there is; tag 0 is the launched app.
         .or_else(|| state.latest.clone())
+}
+
+/// Read the foreground process tag and its own newest sample sequence under one
+/// lock, with no fallback to another process's sample. Pacing for a switched
+/// tag must never compare against a sample that process does not own.
+fn foreground_probe_seq(state: &Arc<std::sync::Mutex<ProbeState>>) -> (u32, u64) {
+    let state = state.lock().unwrap_or_else(|e| e.into_inner());
+    let top = state.top_process.load(std::sync::atomic::Ordering::Relaxed);
+    let seq = state
+        .by_process
+        .get(&top)
+        .map(|sample| sample.seq)
+        .unwrap_or(0);
+    (top, seq)
 }
 
 fn command_ack_probe(
@@ -8373,10 +8455,7 @@ fn wait_for_event_settled(
     // sample has not moved since the previous request, and at a lower cadence;
     // an idle screen still gets a sample, a drawing one uses its own events.
     let wake_ms = env_u64("ACOS_STRICT_SETTLE_WAKE_MS", 50);
-    let mut last_requested_top = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
-    let mut last_requested_seq = latest_probe(probe_state)
-        .map(|sample| sample.seq)
-        .unwrap_or(0);
+    let (mut last_requested_top, mut last_requested_seq) = foreground_probe_seq(probe_state);
     // ROT8b: was the window forest already empty when the request began?
     let entry_tree_empty = latest_probe(probe_state)
         .map(|sample| {
@@ -8856,7 +8935,7 @@ fn wait_for_event_settled(
         // guest fallback used to hide that bug; H4's 5 s fallback exposes it
         // (a type/tap leaves the main queue pending and strict settle needs a
         // fresh sample after the queue drains).
-        let current_top = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
+        let (current_top, current_probe_seq) = foreground_probe_seq(probe_state);
         if current_top != last_requested_top {
             // A foreground-process switch changes which process's counter a
             // wake request must pace. The new top's newest sample can be older
@@ -8865,9 +8944,6 @@ fn wait_for_event_settled(
             last_requested_top = current_top;
             last_requested_seq = 0;
         }
-        let current_probe_seq = latest_probe(probe_state)
-            .map(|sample| sample.seq)
-            .unwrap_or(0);
         if current_probe_seq > last_requested_seq {
             last_requested_seq = current_probe_seq;
             last_wake = Instant::now();
@@ -17139,6 +17215,10 @@ mod wait_for_alarm_completion_tests;
 #[cfg(test)]
 #[path = "network_join_tests.rs"]
 mod network_join_tests;
+
+#[cfg(test)]
+#[path = "relay_pid_tests.rs"]
+mod relay_pid_tests;
 
 #[cfg(test)]
 #[path = "activity_theme_tests.rs"]

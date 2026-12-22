@@ -367,9 +367,25 @@ fn publish_guest_pid(name: &str, path: &str, pid: Option<i32>) -> Result<(), Pro
 
 fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), ProtoError> {
     use std::io::Write as _;
+    use std::os::unix::fs::DirBuilderExt as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(io)?;
+        match std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+        {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io(error)),
+        }
+        let meta = std::fs::symlink_metadata(parent).map_err(io)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(invalid(&format!(
+                "pid/token parent {} is not a real directory",
+                parent.display()
+            )));
+        }
     }
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
@@ -483,9 +499,12 @@ fn positional(args: &[String], n: usize) -> Result<String, ProtoError> {
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.iter()
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let proxy_args = &args[..end];
+    proxy_args
+        .iter()
         .position(|a| a == flag)
-        .and_then(|i| args.get(i + 1))
+        .and_then(|i| proxy_args.get(i + 1))
         .cloned()
 }
 
@@ -509,4 +528,64 @@ fn name_and_argv(args: &[String]) -> Result<(String, Vec<String>), ProtoError> {
         return Err(invalid("missing command"));
     }
     Ok((name, argv))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_value_parses_only_before_the_command_separator() {
+        let args = |values: &[&str]| -> Vec<String> {
+            values.iter().map(|value| (*value).to_string()).collect()
+        };
+        assert_eq!(
+            flag_value(&args(&["name", "--pid-file", "/a", "--", "cmd", "--pid-file", "/b"]), "--pid-file"),
+            Some("/a".to_string())
+        );
+        assert_eq!(
+            flag_value(&args(&["name", "--", "cmd", "--pid-file", "/b"]), "--pid-file"),
+            None
+        );
+        assert_eq!(
+            flag_value(&args(&["name", "--pid-file", "--", "cmd"]), "--pid-file"),
+            None
+        );
+    }
+
+    #[test]
+    fn write_private_atomic_creates_an_owner_only_parent_and_private_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!(
+            "acos-netd-private-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let parent = root.join("relay");
+        let path = parent.join("net-guest.pid");
+        write_private_atomic(&path, b"123\n").expect("write private file");
+        let parent_mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o700);
+        let file_meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "123\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_private_atomic_rejects_a_symlink_parent() {
+        let root = std::env::temp_dir().join(format!(
+            "acos-netd-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = write_private_atomic(&link.join("guest.pid"), b"123\n")
+            .expect_err("symlink parent must be rejected");
+        assert_eq!(error.code, ErrorCode::Invalid);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

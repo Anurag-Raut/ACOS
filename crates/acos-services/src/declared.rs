@@ -529,21 +529,44 @@ fn attribution_source_trusted(_source: &crate::parcelable::AttributionSourceData
     false
 }
 
-/// True when the kernel's `/proc/<pid>/status` `NSpid:` line lists `pid` among
-/// this process's PID-namespace translations (the host PID first, then each
-/// nested namespace PID). Only positive integers count.
+/// True when the kernel's `/proc/<pid>/status` has exactly one complete
+/// `NSpid:` line whose first positive token is `calling_pid` (the outer PID)
+/// and which also lists `source_pid`. Malformed, multiple, empty or non-positive
+/// lists fail closed.
 #[must_use]
-pub fn proc_status_has_nspid(status: &str, pid: i32) -> bool {
-    if pid <= 0 {
+pub fn proc_status_has_nspid(status: &str, calling_pid: i32, source_pid: i32) -> bool {
+    if calling_pid <= 0 || source_pid <= 0 {
         return false;
     }
-    status.lines().any(|line| {
-        line.strip_prefix("NSpid:").is_some_and(|rest| {
-            rest.split_whitespace()
-                .filter_map(|token| token.parse::<i32>().ok())
-                .any(|value| value == pid)
-        })
-    })
+    let mut lines = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("NSpid:"));
+    let Some(rest) = lines.next() else {
+        return false;
+    };
+    if lines.next().is_some() {
+        return false;
+    }
+    let mut first = true;
+    let mut saw_source = false;
+    for token in rest.split_whitespace() {
+        let Ok(pid) = token.parse::<i32>() else {
+            return false;
+        };
+        if pid <= 0 {
+            return false;
+        }
+        if first {
+            if pid != calling_pid {
+                return false;
+            }
+            first = false;
+        }
+        if pid == source_pid {
+            saw_source = true;
+        }
+    }
+    !first && saw_source
 }
 
 /// Whether `source_pid` names the caller process inside one of its nested PID
@@ -556,7 +579,7 @@ fn calling_pid_has_inner_namespace_pid(calling_pid: i32, source_pid: i32) -> boo
     let Ok(status) = std::fs::read_to_string(format!("/proc/{calling_pid}/status")) else {
         return false;
     };
-    proc_status_has_nspid(&status, source_pid)
+    proc_status_has_nspid(&status, calling_pid, source_pid)
 }
 
 /// Android 14 r75 `AttributionSource(Parcel)` outer PID validation

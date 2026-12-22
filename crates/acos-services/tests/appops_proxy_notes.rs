@@ -897,18 +897,28 @@ fn source_with_matching_proxied(pid: i32, uid: i32, package: Option<&str>, tag: 
 }
 
 #[test]
-fn proc_status_nspid_parser_accepts_only_listed_positive_pids() {
+fn proc_status_nspid_parser_accepts_only_one_complete_positive_list() {
     use acos_services::declared::proc_status_has_nspid;
     let status = "Name:\tdalvikvm64\nPid:\t12345\nNSpid:\t12345\t2\t1\nPPid:\t1\n";
-    assert!(proc_status_has_nspid(status, 12345));
-    assert!(proc_status_has_nspid(status, 2));
-    assert!(proc_status_has_nspid(status, 1));
-    assert!(!proc_status_has_nspid(status, 3));
-    assert!(!proc_status_has_nspid(status, 0));
-    assert!(!proc_status_has_nspid(status, -1));
-    assert!(!proc_status_has_nspid("Pid:\t99\n", 99));
-    assert!(!proc_status_has_nspid("NSpid:\t12345\n", 2345));
-    assert!(!proc_status_has_nspid("nspid:\t12345\t2\n", 2));
+    assert!(proc_status_has_nspid(status, 12345, 12345));
+    assert!(proc_status_has_nspid(status, 12345, 2));
+    assert!(proc_status_has_nspid(status, 12345, 1));
+    assert!(!proc_status_has_nspid(status, 12345, 3));
+    assert!(!proc_status_has_nspid(status, 999, 2));
+    assert!(!proc_status_has_nspid(status, 12345, 0));
+    assert!(!proc_status_has_nspid(status, 12345, -1));
+    assert!(!proc_status_has_nspid("Pid:\t99\n", 99, 99));
+    assert!(!proc_status_has_nspid("NSpid:\t12345\n", 12345, 2345));
+    assert!(!proc_status_has_nspid("nspid:\t12345\t2\n", 12345, 2));
+    assert!(!proc_status_has_nspid("NSpid:\t12345\tbad\t2\n", 12345, 2));
+    assert!(!proc_status_has_nspid("NSpid:\t12345\t0\t2\n", 12345, 2));
+    assert!(!proc_status_has_nspid("NSpid:\t12345\t-2\t2\n", 12345, 2));
+    assert!(!proc_status_has_nspid(
+        "NSpid:\t12345\t2\nNSpid:\t12345\t2\n",
+        12345,
+        2
+    ));
+    assert!(!proc_status_has_nspid("NSpid:\t12345\t2\n", 0, 2));
 }
 
 #[test]
@@ -929,29 +939,38 @@ fn proxy_operations_accept_inner_namespace_pid_and_reject_forged_pid() {
     ]);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::null());
-    let Ok(mut child) = cmd.spawn() else {
-        return;
-    };
-    let nspid = {
+    let mut child = cmd
+        .spawn()
+        .expect("unshare must start for the inner namespace PID test");
+    let line = {
         let stdout = child.stdout.take().expect("unshare stdout");
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
-        let _ = reader.read_line(&mut line);
-        line.trim_start_matches("NSpid:").to_string()
+        let read = reader
+            .read_line(&mut line)
+            .expect("read NSpid line from unshare child");
+        assert!(read > 0, "unshare child produced no NSpid line: {line:?}");
+        line
     };
+    let nspid = line
+        .trim()
+        .strip_prefix("NSpid:")
+        .unwrap_or_else(|| panic!("unexpected unshare status line: {line:?}"));
     let mut parts = nspid.split_whitespace();
-    let (Some(host_pid), Some(inner_pid)) = (
-        parts.next().and_then(|v| v.parse::<i32>().ok()),
-        parts.next().and_then(|v| v.parse::<i32>().ok()),
-    ) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return;
-    };
-    let status = std::fs::read_to_string(format!("/proc/{host_pid}/status")).unwrap_or_default();
+    let host_pid = parts
+        .next()
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or_else(|| panic!("missing outer NSpid: {line:?}"));
+    let inner_pid = parts
+        .next()
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or_else(|| panic!("missing inner NSpid: {line:?}"));
+    assert_ne!(host_pid, inner_pid, "NSpid must show two namespaces: {line:?}");
+    let status = std::fs::read_to_string(format!("/proc/{host_pid}/status"))
+        .unwrap_or_else(|e| panic!("read /proc/{host_pid}/status: {e}"));
     assert!(
-        proc_status_has_nspid(&status, inner_pid),
-        "the nested process must expose its inner pid in NSpid"
+        proc_status_has_nspid(&status, host_pid, inner_pid),
+        "the nested process must expose its inner pid in NSpid: {line:?}"
     );
 
     let (state, mut svc, _store) = service(&[WAKE_LOCK], &[WAKE_LOCK]);

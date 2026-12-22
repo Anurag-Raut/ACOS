@@ -528,19 +528,29 @@ impl ArtRoot {
                     .flatten()
             })
             .unwrap_or_else(|| "0".to_string());
-        fs::write(
-            path.join("owner"),
-            format!(
-                "pid={}\nstart={}\ntag={}\n",
-                std::process::id(),
-                start,
-                label
-            ),
-        )?;
+        let owner = format!(
+            "pid={}\nstart={}\ntag={}\n",
+            std::process::id(),
+            start,
+            label
+        );
+        fs::write(path.join("owner"), &owner)?;
+        // Relay control files (guest PID, join token) live outside every guest
+        // bind-mount source, in a fresh owner-only sibling directory.
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_else(|| "run".into());
+        let mut relay_name = file_name;
+        relay_name.push("-relay");
+        let relay_dir = path.with_file_name(relay_name);
+        secure_private_dir(&relay_dir)?;
+        fs::write(relay_dir.join("owner"), &owner)?;
         let keep = std::env::var_os("ACOS_ART_KEEP_RUN").is_some()
             || std::env::var_os("ACOS_ZYGOTE_SESSION").is_some();
         Ok(RunDir {
             path: path.to_path_buf(),
+            relay_dir,
             keep,
         })
     }
@@ -1123,12 +1133,19 @@ impl ArtRoot {
 /// [`ArtRoot::sweep_stale_runs`]. See `results/art-runtime/S4.md`.
 pub struct RunDir {
     pub path: PathBuf,
+    relay_dir: PathBuf,
     keep: bool,
 }
 
 impl RunDir {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Host-only control directory for relay PID/token files. It is outside
+    /// every guest mount source and private to the owning uid (mode 0700).
+    pub fn relay_dir(&self) -> &Path {
+        &self.relay_dir
     }
 
     /// Create (if needed) and return a writable subdirectory of the run root.
@@ -1365,13 +1382,15 @@ impl Drop for RunDir {
             return;
         }
         crate::webview_socket::cleanup_session_dir(&self.path);
-        match fs::remove_dir_all(&self.path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!(
-                "acos-art: warning: could not remove run dir {}: {e}",
-                self.path.display()
-            ),
+        for dir in [&self.path, &self.relay_dir] {
+            match fs::remove_dir_all(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!(
+                    "acos-art: warning: could not remove run dir {}: {e}",
+                    dir.display()
+                ),
+            }
         }
     }
 }
@@ -2459,7 +2478,7 @@ fn write_synthetic_etc_pair(dir: &Path) -> std::io::Result<(PathBuf, PathBuf, Pa
 /// owned by this euid and not group/world-writable. A directory an older ACOS
 /// made with the default umask (0755) is tightened to 0700 through the opened
 /// descriptor; anything else is refused.
-fn secure_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn secure_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::fs::MetadataExt;

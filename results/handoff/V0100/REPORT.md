@@ -7053,7 +7053,7 @@ No PR was opened for this slice.
 | Changed files | `crates/acos-netd/src/main.rs`, `crates/acos-art/src/{launch.rs,lib.rs,session.rs,spike_net.rs,network_join_tests.rs}`, `crates/acos-binder-peer/native/{binder_driver.c,driver_test.c}`, `crates/acos-services/src/declared.rs`, `crates/acos-services/tests/appops_proxy_notes.rs`, `results/handoff/V0100/REPORT.md` |
 | Unit tests | `acos-netd` 17 passed; `acos-binder-peer` 89 passed; `acos-services` appops tests 33 passed (9 + 10 + 14); `acos-art --lib` 322 passed, 1 ignored |
 | New tests | `proc_status_nspid_parser_accepts_only_listed_positive_pids`, `proxy_operations_accept_inner_namespace_pid_and_reject_forged_pid`, plus deferred-ref livelock regression 12 in `driver_test.c` |
-| Scenarios | 17/17 pass on release binaries (`acos verify --engine art`): 12 single runs + `settings-intents` 3/3 + `location-geocoder` 3/3 |
+| Scenarios | 18/18 pass on release binaries (`acos verify --engine art`): 12 single runs + `settings-intents` 3/3 + `location-geocoder` 3/3 |
 | Layout / diff | `tools/verify/check-layout.sh` `check-layout: ok`; `git diff --check` clean |
 | Archive | `/home/user/acos-evidence/v0100/L-FIX-1/` (outside Git; `binaries.sha256`, `check-layout.log`, `tests/`, `scenarios/`) |
 | PR | None |
@@ -7061,17 +7061,17 @@ No PR was opened for this slice.
 ### Bug 1 — `acos-netd` relay arm rejected by `PROCESS_PID_MISMATCH`
 
 - **Root cause:** Relay sessions bind the listener to the sandbox PID, but the relay identity check authorizes against the relay process PID. The guest PID inside the PID namespace is not the sandbox host PID.
-- **Fix:** `acos-netd run`/`join` accept `--pid-file` and atomically write their own positive PID at mode 0600. `spike_net::guest_pid_file` names the per-session file; the launcher removes stale files, waits for the PID file while checking `try_wait`, and fails closed by killing the child/cgroup on timeout, invalid file, or early exit. Listener registration uses the guest PID only on relay paths; direct and zygote paths keep the existing PID. Strict PID auth is unchanged.
+- **Fix:** `acos-netd run`/`join` accept `--pid-file` and publish the supervisor child's guest PID (`s.pid`) at mode 0600 with a create-new temporary file, sync and rename; a missing or non-positive PID fails closed and attempts detach. `spike_net::guest_pid_file` names the per-session file; the launcher removes stale files, waits for the PID file while checking `try_wait`, and fails closed by killing the child/cgroup on timeout, invalid file, or early exit. Listener registration uses the guest PID only on relay paths; direct and zygote paths keep the existing PID. Strict PID auth is unchanged.
 
 ### Bug 2 — `appops-location` host PID vs inner-namespace PID
 
 - **Root cause:** A sandboxed guest reports its PID inside the nested PID namespace (`source.pid = 2`), while the Binder peer reports the host PID. `verify_incoming_proxy_pid` required exact equality and returned `EX_SECURITY`.
-- **Fix:** `declared::proc_status_has_nspid` parses the kernel `/proc/<calling_pid>/status` `NSpid:` line and accepts a positive `source_pid` only when it appears in that process's namespace PID list. Exact outer PID match still works, and any PID absent from `NSpid` still fails with the same `EX_SECURITY`. Tests cover the parser, a real nested PID namespace via `unshare`, and forged-PID rejection.
+- **Fix:** `declared::proc_status_has_nspid` parses the kernel `/proc/<calling_pid>/status` `NSpid:` line and accepts a positive `source_pid` only when it appears in that process's namespace PID list. Exact outer PID match still works, and any PID absent from `NSpid` still fails with the same `EX_SECURITY`. The original `unshare` integration test returned success when `unshare` or two `NSpid` values were unavailable, so the L-FIX-1 archived `ok` does not by itself prove the nested assertions ran; L-FIX-3 makes missing prerequisites fail and exercised the nested call on this host.
 
 ### Bug 3 — `settings-intents` `probe-floor` timeout and `location-geocoder` `NO_FRESH_FRAME`
 
-- **`settings-intents`:** The settle pacing compared a global probe sequence across a foreground tag change. The new top tag had an older latest sample than the previous top's `last_requested_seq`, so no probe wake was sent. The launcher now tracks `last_requested_top` and resets `last_requested_seq` when the foreground tag changes, forcing a wake for the new top.
-- **`location-geocoder`:** `binder_driver.c::drain_deferred_refs` livelocked when `node_apply_ref` re-deferred a release because its delivery was still queued: the loop popped and retried the same entry forever, spammed `node release wire=10 deferred (delivery queued)`, and starved later deliveries (`IGeocodeListener`, `IWindow.dispatchAppVisibility`). `node_apply_ref` now reports the deferral and `drain_deferred_refs` returns early. Regression test 12 in `driver_test.c` queues two stuck deliveries plus releases behind them and asserts both deliver and release.
+- **`settings-intents`:** The settle pacing compared a global probe sequence across a foreground tag change. The new top tag had an older latest sample than the previous top's `last_requested_seq`, so no probe wake was sent. The launcher now tracks `last_requested_top` and resets `last_requested_seq` when the foreground tag changes. A positive sample restarts the wake timer; it does not force an immediate wake for the new top.
+- **`location-geocoder`:** `binder_driver.c::drain_deferred_refs` livelocked when `node_apply_ref` re-deferred a release because its delivery was still queued: the loop popped and retried the same entry forever, spammed `node release wire=10 deferred (delivery queued)`, and starved later deliveries (`IGeocodeListener`, `IWindow.dispatchAppVisibility`). `node_apply_ref` now reports the deferral and `drain_deferred_refs` returns early. This stopped the spin, but a ready independent release could still wait behind a blocked entry (fixed by the FIFO drain in L-FIX-3). Regression test 12 in `driver_test.c` queues two stuck deliveries and one deferred release (`wb`) behind its queued delivery and asserts delivery and release; it did not test two deferred releases at once.
 - **Build note:** `binder_driver.c` is embedded in `acos-art` via `include_str!`; rebuild `acos-art` after any driver edit.
 
 ### Verification commands
@@ -7091,3 +7091,61 @@ tools/art-runtime/run-exclusive.sh --task sc -- tools/guard/guarded.sh --mem 8G 
 ```
 
 Scenarios passed: `net-check`, `net-network-real`, `net-network-offline`, `net-speed`, `jobs-offline-sync`, `perm-dialog-network-real`, `perm-dialog-network-real-deny`, `modfill-wifi-network-real`, `appops-location`, `settings-intents` (3/3, 25 steps each), `location-geocoder` (3/3, 3 steps each), `finish-cleared-previous`, `finish-superseded`, `multi-activity-finish`.
+
+## L-FIX-3 · Close Astra P1/P2 findings and correct L-FIX-1 evidence (`v0100/l-fix-astra`)
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/l-fix-astra` from `origin/release/0.10.0` (`166fa102b2cb46628c4f5283cffdea643599707d`) |
+| Scope | Close 4 P1 + 3 P2 findings from `/home/user/acos/.cache/v0100/reviews/L-FIXES-ASTRA.md`; correct `## L-FIX-1` report claims |
+| Changed files | `crates/acos-art/src/{launch.rs,lib.rs,session.rs,spike_net.rs,network_join_tests.rs,relay_pid_tests.rs}`, `crates/acos-binder-peer/native/{binder_driver.c,driver_test.c}`, `crates/acos-netd/src/main.rs`, `crates/acos-services/src/declared.rs`, `crates/acos-services/tests/appops_proxy_notes.rs`, `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`, `fixtures/apps/webview-settings-probe/src/dev/acos/fixtures/webviewsettings/MainActivity.java`, `scenarios/webview-adopt-ready.yaml`, `tools/build/{apk_append.py,test_apk_append.py}`, `results/handoff/V0100/REPORT.md` |
+| Unit tests | `acos-netd` 20 passed; `acos-binder-peer` 89 passed; `acos-services` appops tests 33 passed (14 + 10 + 9); `acos-art --lib` 326 passed, 1 ignored; `test_apk_append.py` 3 passed |
+| Binder driver TAP | Standalone `driver_test.c` 26 checks pass, `RESULT failures=0`; checks 25/26 cover two deferred releases and FIFO ordering |
+| Release build | `cargo build --release --offline -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` exit 0 (`1m 07s`); rebuilt release binaries and affected APKs |
+| WebView release tests | `ACOS_WEBVIEW_TEST=1 cargo test --release --offline -p acos-webview`: 197 top-level passes across 18 result groups, 0 failed, 0 ignored (exclude nested `broker_build` subprocess: 1 passed, 6 filtered) |
+| WebView heavy gate | `tools/art-runtime/test-webview-heavy.sh v0100-lfix3`: `HEAVY WEBVIEW: ran_ok=33 skip_lines=0 rc=0` |
+| Scenario results | 13 pass + 1 expected pinned fail on release binaries: `net-check` (10 steps), `net-network-real` (9), `perm-dialog-network-real` (14), `appops-location` (5), `settings-intents` 3/3 (25 steps each), `location-geocoder` 3/3 (3 steps each), `webview-windows` (11), `webview-closed-popup` (11), `webview-adopt-ready` (10); `negative/webview-closed-popup-crashed` fails pinned `ASSERTION_FAILED` at step 4 |
+| Layout / whitespace | `tools/verify/check-layout.sh` -> `check-layout: ok`; `git diff --check` clean |
+| Binary SHA-256 | `acos` `d17070cdc2b717f510394a06f72040bd7c2ce8ee6c83a0feef51d9fdc0eb7752`; `acos-art` `726bb116b7bb52e1b7d06fb9442a102b6eb106b4e9e283679623a9acc31f42ab`; `acos-mcp` `f700267edf72a0d8db77f11a41cd0d739c5abf6dbd3a28a404a13b77aabbc7fe`; `acos-netd` `6cbe8f882da73d64ab3e1a1a416a49a4495150412b2c42ffaac9731426006dfa`; `acos-webview` `8348902055f5aa8f569b54520c5468b4f173f9acf69a451a971d448a7c42e2da` |
+| Raw evidence | `/home/user/acos-evidence/v0100/L-FIX-3/` (outside Git; `binaries.sha256`, `fixture-apks.sha256`, `tests/`, `scenarios/`, `build-apps.log`, `release-build.log`, `check-layout.log`, `diff-check.log`) |
+| PR | None |
+
+### P1 closures
+
+- **P1 Relay files exposed through Session mount:** `ArtRoot::run_dir_at` now creates a fresh sibling `<run>-relay` directory with mode 0700 and its own `owner` record; `RunDir::relay_dir()` exposes it and `RunDir::drop` removes both directories. The relay PID and join token live in that directory, outside every guest bind-mount source. `session.rs` uses `run.relay_dir()`; primary launch uses `run.relay_dir()`; secondary launch uses `<primary relay_dir>/tag-<tag>`, created 0700, via `SecondaryShared::relay_root`. `acos-netd::write_private_atomic` creates a private 0700 parent, rejects a symlink/non-directory parent, writes a 0600 temp file, syncs and renames. `network_join_tests.rs` asserts relay paths are outside the Session mount sources for both secondary and session-style bwrap argv, and asserts the relay directories are 0700 and outside the run root.
+- **P1 PID publication race:** `read_private_pid_file` uses one `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` open and reads metadata and content from that same handle. It returns `PrivatePid::{Missing,Valid,Invalid}`; `wait_guest_pid` retries only `Missing`, rejects symlinks, non-regular files, wrong owner/mode, and non-positive PIDs, and rejects a valid file if the proxy has already exited (`try_wait`). Stale-file removal fails closed on non-`NotFound` errors; the expected-PID watcher accepts only `Valid`. `acos-netd` parses `--pid-file`/`--token-file` only before the first `--` separator, and publishes the supervisor child's guest PID (`s.pid`) atomically at mode 0600, failing closed on missing/non-positive PID. New `relay_pid_tests.rs` covers delayed publication, symlink/non-private mode, stale cleanup directory error, and exited-proxy rejection. Strict peer ancestry auth is unchanged.
+- **P1 Binder blocked release stops progress:** `g_deferred_refs` is now a dynamically reallocated FIFO queue with head/count/capacity and compaction. A failed allocation warns and keeps the node rooted; it never applies an immediate release while delivery is queued. `drain_deferred_refs` serializes drains with `g_deferred_drain_mu`, snapshots the count present at drain start, processes that many entries FIFO, and re-enqueues blocked entries at the tail without revisiting them in the same pass. `driver_test.c` test 12 now queues two deferred releases (`wa`, `wb`) behind stuck deliveries, orders them as release A, transaction B, release B, and requires each release exactly once.
+- **P1 Popup adoption leaves a closed executor:** `WebViewChromiumCore.java` adds an executor lock and generation counter. `resetViewExecutor()` bumps the generation, installs a fresh executor, and calls `shutdownNow()` on the old one; `runOnViewExecutor` checks the generation and `mCreated` inside the queued task so stale work is dropped. `closeViewExecutor()` is the terminal destroy path without replacement. `resetCancelledAdoption()` and both adoption outcomes restore a live executor before reuse. The `webview-settings-probe` `adoptready` arm pre-creates and lays out the destination, delays adoption, then submits `clearCache(true)` and `loadUrl`. New `scenarios/webview-adopt-ready.yaml` asserts both provider log completions, the child finish marker, and the loaded "adopted ready page" text; release WebView tests and the heavy gate pass.
+
+### P2 closures
+
+- **P2 APK entry validation:** `normalize_name` rejects leading `/`, any `..` component, and empty normalized names. `add_entry` rejects normalized alias collisions between newly added entries while preserving replacement of existing named APK entries and the `dex:.` root behavior. New `tools/build/test_apk_append.py` has 3 passing tests.
+- **P2 AppOps NSpid parser and unshare test:** `proc_status_has_nspid` requires exactly one complete `NSpid:` line, parses every token as a positive integer, requires the first token to match `calling_pid`, and requires `source_pid` in the list; malformed, duplicate, zero/negative, and outer-mismatch inputs fail closed. The integration test now panics when `unshare` cannot start or two distinct namespace IDs are unavailable, asserts two namespace IDs, and invokes the real nested check; it passed on this host.
+- **P2 Settle pacing switching race:** `foreground_probe_seq` reads the top process tag and its own `by_process` sample sequence under one lock, using 0 when that tag has no sample and never falling back to `state.latest`. The settle loop and its initialization use this helper; a positive sample restarts the wake timer and does not force an immediate wake. `settings-intents` 3/3 and `location-geocoder` 3/3 pass on release binaries.
+
+### Verification commands
+
+```bash
+source tools/dev/agent-env.sh
+export CARGO_TARGET_DIR="$PWD/.cache/target"
+tools/art-runtime/run-exclusive.sh --task test-acos-netd -- tools/guard/guarded.sh --mem 12G --time 1800 -- cargo test --offline -p acos-netd
+tools/art-runtime/run-exclusive.sh --task test-acos-binder-peer -- tools/guard/guarded.sh --mem 12G --time 1800 -- cargo test --offline -p acos-binder-peer
+tools/art-runtime/run-exclusive.sh --task test-acos-services-appops -- tools/guard/guarded.sh --mem 12G --time 1800 -- cargo test --offline -p acos-services --test appops_proxy_notes --test appops_direct_notes --test appops_checks
+tools/art-runtime/run-exclusive.sh --task test-acos-art-lib -- tools/guard/guarded.sh --mem 12G --time 1800 -- env -u ACOS_WEBVIEW_BROKER_SOCKET -u TMPDIR cargo test --offline -p acos-art --lib
+python3 -m unittest tools/build/test_apk_append.py -v
+ACOS_WEBVIEW_TEST=1 ACOS_WEBVIEW_CACHE="$PWD/.cache/webview" \
+  tools/art-runtime/run-exclusive.sh --task v0100-lfix3 -- tools/guard/guarded.sh --mem 12G --time 1800 -- \
+  cargo test --release --offline -p acos-webview
+ACOS_WEBVIEW_CACHE="$PWD/.cache/webview" tools/art-runtime/test-webview-heavy.sh v0100-lfix3
+tools/art-runtime/run-exclusive.sh --task v0100-lfix3 -- tools/guard/guarded.sh --mem 12G --time 1800 -- \
+  cargo build --release --offline -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview
+tools/art-runtime/run-exclusive.sh --task v0100-lfix3 -- tools/guard/guarded.sh --mem 6G --time 1800 -- \
+  env ACOS_GUARDED=1 ACOS_APP_ONLY="webview-provider webview-settings-probe webview-probe net-check location-probe settings settings-probe permissioncontroller systemui launcher perm-probe compat-calls-probe" tools/build/build-apps.sh
+tools/art-runtime/run-exclusive.sh --task sc-<label> -- tools/guard/guarded.sh --mem 8G --time 300 -- \
+  env -u ACOS_HOME -u ACOS_WEBVIEW_BROKER_SOCKET .cache/target/release/acos verify scenarios/<name>.yaml \
+  --engine art --json --artifacts /home/user/acos-evidence/v0100/L-FIX-3/scenarios/artifacts-<label>
+tools/verify/check-layout.sh
+git diff --check
+```
+
+Scenario evidence: 13 pass and 1 expected pinned fail across 14 runs (`net-check`, `net-network-real`, `perm-dialog-network-real`, `appops-location`, `settings-intents` x3, `location-geocoder` x3, `webview-windows`, `webview-closed-popup`, `webview-adopt-ready`, `negative/webview-closed-popup-crashed`). The negative run fails with `ASSERTION_FAILED` at step 4 as designed. No PR was opened for this slice.
