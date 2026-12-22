@@ -95,6 +95,7 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
         // directly. It exits with the guest's own status.
         "run" => {
             let token_file = flag_value(rest, "--token-file");
+            let pid_file = flag_value(rest, "--pid-file");
             let (name, argv) = name_and_argv(rest)?;
             // Fail closed: an attached session on a down relay reports the
             // network unavailable instead of restarting the relay.
@@ -107,7 +108,13 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             let (s, ms, token) =
                 c.spawn_stdio_with_token(&name, argv, &fds, Some(std::process::id()), cgroup)?;
             if let Some(path) = token_file {
-                if let Err(e) = write_token_file(std::path::Path::new(&path), &token) {
+                if let Err(e) = write_private_atomic(std::path::Path::new(&path), token.as_bytes()) {
+                    let _ = c.detach(&name);
+                    return Err(e);
+                }
+            }
+            if let Some(path) = pid_file {
+                if let Err(e) = publish_guest_pid(&name, &path, s.pid) {
                     let _ = c.detach(&name);
                     return Err(e);
                 }
@@ -132,6 +139,7 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
         }
         "join" => {
             let token_path = flag_value(rest, "--token-file").ok_or_else(|| invalid("--token-file"))?;
+            let pid_file = flag_value(rest, "--pid-file");
             let token = std::fs::read_to_string(&token_path)
                 .map_err(|e| ProtoError {
                     code: ErrorCode::Io,
@@ -156,6 +164,12 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
                 Some(std::process::id()),
                 cgroup,
             )?;
+            if let Some(path) = pid_file {
+                if let Err(e) = publish_guest_pid(&name, &path, s.pid) {
+                    let _ = c.detach(&name);
+                    return Err(e);
+                }
+            }
             eprintln!(
                 "acos-netd: session {name} joined {target} idx={} addr={} gw={} pid={:?} attach_ms={ms:.1}",
                 s.index, s.address, s.gateway, s.pid
@@ -338,7 +352,20 @@ fn joined_exec(args: &[String]) -> Result<i32, ProtoError> {
     Err(io(err))
 }
 
-fn write_token_file(path: &std::path::Path, token: &str) -> Result<(), ProtoError> {
+/// Publish the supervisor's guest PID for the launcher's strict PID binding.
+/// A missing or non-positive PID fails closed: no pid file is written and the
+/// caller detaches the session.
+fn publish_guest_pid(name: &str, path: &str, pid: Option<i32>) -> Result<(), ProtoError> {
+    let Some(pid) = pid.filter(|pid| *pid > 0) else {
+        return Err(ProtoError {
+            code: ErrorCode::Invalid,
+            message: format!("session {name} has no guest pid to publish to {path}"),
+        });
+    };
+    write_private_atomic(std::path::Path::new(path), format!("{pid}\n").as_bytes())
+}
+
+fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), ProtoError> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(parent) = path.parent() {
@@ -352,7 +379,7 @@ fn write_token_file(path: &std::path::Path, token: &str) -> Result<(), ProtoErro
         .mode(0o600)
         .open(&tmp)
         .map_err(io)?;
-    if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.sync_all()) {
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(&tmp);
         return Err(io(e));
     }

@@ -7043,3 +7043,51 @@ git diff --check
 ```
 
 No PR was opened for this slice.
+
+## L-FIX-1 · Fix peer/appops regressions (`v0100/l-fix-peer-appops`)
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/l-fix-peer-appops` from `origin/release/0.10.0` (`7cbfe07e41af0d89b5fa661ec6ad8d940b8031c7`) |
+| Scope | Fix three regressions in `acos-netd`, `acos-art`, `acos-binder-peer`, and `acos-services` declared AppOps PID checks; strict PID auth and `CW-FIX-B4` finish handoff invariants preserved |
+| Changed files | `crates/acos-netd/src/main.rs`, `crates/acos-art/src/{launch.rs,lib.rs,session.rs,spike_net.rs,network_join_tests.rs}`, `crates/acos-binder-peer/native/{binder_driver.c,driver_test.c}`, `crates/acos-services/src/declared.rs`, `crates/acos-services/tests/appops_proxy_notes.rs`, `results/handoff/V0100/REPORT.md` |
+| Unit tests | `acos-netd` 17 passed; `acos-binder-peer` 89 passed; `acos-services` appops tests 33 passed (9 + 10 + 14); `acos-art --lib` 322 passed, 1 ignored |
+| New tests | `proc_status_nspid_parser_accepts_only_listed_positive_pids`, `proxy_operations_accept_inner_namespace_pid_and_reject_forged_pid`, plus deferred-ref livelock regression 12 in `driver_test.c` |
+| Scenarios | 17/17 pass on release binaries (`acos verify --engine art`): 12 single runs + `settings-intents` 3/3 + `location-geocoder` 3/3 |
+| Layout / diff | `tools/verify/check-layout.sh` `check-layout: ok`; `git diff --check` clean |
+| Archive | `/home/user/acos-evidence/v0100/L-FIX-1/` (outside Git; `binaries.sha256`, `check-layout.log`, `tests/`, `scenarios/`) |
+| PR | None |
+
+### Bug 1 — `acos-netd` relay arm rejected by `PROCESS_PID_MISMATCH`
+
+- **Root cause:** Relay sessions bind the listener to the sandbox PID, but the relay identity check authorizes against the relay process PID. The guest PID inside the PID namespace is not the sandbox host PID.
+- **Fix:** `acos-netd run`/`join` accept `--pid-file` and atomically write their own positive PID at mode 0600. `spike_net::guest_pid_file` names the per-session file; the launcher removes stale files, waits for the PID file while checking `try_wait`, and fails closed by killing the child/cgroup on timeout, invalid file, or early exit. Listener registration uses the guest PID only on relay paths; direct and zygote paths keep the existing PID. Strict PID auth is unchanged.
+
+### Bug 2 — `appops-location` host PID vs inner-namespace PID
+
+- **Root cause:** A sandboxed guest reports its PID inside the nested PID namespace (`source.pid = 2`), while the Binder peer reports the host PID. `verify_incoming_proxy_pid` required exact equality and returned `EX_SECURITY`.
+- **Fix:** `declared::proc_status_has_nspid` parses the kernel `/proc/<calling_pid>/status` `NSpid:` line and accepts a positive `source_pid` only when it appears in that process's namespace PID list. Exact outer PID match still works, and any PID absent from `NSpid` still fails with the same `EX_SECURITY`. Tests cover the parser, a real nested PID namespace via `unshare`, and forged-PID rejection.
+
+### Bug 3 — `settings-intents` `probe-floor` timeout and `location-geocoder` `NO_FRESH_FRAME`
+
+- **`settings-intents`:** The settle pacing compared a global probe sequence across a foreground tag change. The new top tag had an older latest sample than the previous top's `last_requested_seq`, so no probe wake was sent. The launcher now tracks `last_requested_top` and resets `last_requested_seq` when the foreground tag changes, forcing a wake for the new top.
+- **`location-geocoder`:** `binder_driver.c::drain_deferred_refs` livelocked when `node_apply_ref` re-deferred a release because its delivery was still queued: the loop popped and retried the same entry forever, spammed `node release wire=10 deferred (delivery queued)`, and starved later deliveries (`IGeocodeListener`, `IWindow.dispatchAppVisibility`). `node_apply_ref` now reports the deferral and `drain_deferred_refs` returns early. Regression test 12 in `driver_test.c` queues two stuck deliveries plus releases behind them and asserts both deliver and release.
+- **Build note:** `binder_driver.c` is embedded in `acos-art` via `include_str!`; rebuild `acos-art` after any driver edit.
+
+### Verification commands
+
+```bash
+source tools/dev/agent-env.sh
+export CARGO_TARGET_DIR="$PWD/.cache/target"
+tools/art-runtime/run-exclusive.sh --task test -- tools/guard/guarded.sh --mem 10G --time 1200 -- cargo test -p acos-netd
+tools/art-runtime/run-exclusive.sh --task test -- tools/guard/guarded.sh --mem 10G --time 1200 -- cargo test -p acos-binder-peer
+tools/art-runtime/run-exclusive.sh --task test -- tools/guard/guarded.sh --mem 10G --time 1200 -- cargo test -p acos-services --test appops_proxy_notes --test appops_direct_notes --test appops_checks
+unset ACOS_WEBVIEW_BROKER_SOCKET
+tools/art-runtime/run-exclusive.sh --task test -- tools/guard/guarded.sh --mem 12G --time 1800 -- cargo test -p acos-art --lib
+export ACOS_ART_BIN="$PWD/.cache/target/release/acos-art"
+tools/art-runtime/run-exclusive.sh --task sc -- tools/guard/guarded.sh --mem 8G --time 300 -- \
+  env -u ACOS_HOME .cache/target/release/acos verify scenarios/<name>.yaml --engine art \
+  --artifacts /home/user/acos-evidence/v0100/L-FIX-1/scenarios/<name> --overwrite
+```
+
+Scenarios passed: `net-check`, `net-network-real`, `net-network-offline`, `net-speed`, `jobs-offline-sync`, `perm-dialog-network-real`, `perm-dialog-network-real-deny`, `modfill-wifi-network-real`, `appops-location`, `settings-intents` (3/3, 25 steps each), `location-geocoder` (3/3, 3 steps each), `finish-cleared-previous`, `finish-superseded`, `multi-activity-finish`.

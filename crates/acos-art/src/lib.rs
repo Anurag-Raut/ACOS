@@ -1564,6 +1564,8 @@ pub struct Sandbox<'a> {
     net_session: Option<String>,
     net_join: Option<String>,
     net_join_token_file: Option<PathBuf>,
+    /// Relay arm: host path of the guest PID published by the `acos-netd` proxy.
+    net_pid_file: Option<PathBuf>,
 }
 
 /// The guest's `ANDROID_ROOT`.
@@ -1633,6 +1635,7 @@ impl<'a> Sandbox<'a> {
             net_session: None,
             net_join: None,
             net_join_token_file: None,
+            net_pid_file: None,
         }
     }
 
@@ -1650,6 +1653,12 @@ impl<'a> Sandbox<'a> {
 
     pub fn net_join_token_file(&mut self, path: Option<&Path>) -> &mut Self {
         self.net_join_token_file = path.map(Path::to_path_buf);
+        self
+    }
+
+    /// Relay arm: host path where the `acos-netd` proxy publishes the guest PID.
+    pub fn net_pid_file(&mut self, path: Option<&Path>) -> &mut Self {
+        self.net_pid_file = path.map(Path::to_path_buf);
         self
     }
 
@@ -2253,11 +2262,21 @@ impl<'a> Sandbox<'a> {
                                     "the relay join arm needs the primary join token file".into(),
                                 ));
                             };
+                            let Some(pid_file) = self.net_pid_file.as_deref() else {
+                                return Err(Error::Layout(
+                                    "the relay join arm needs a guest pid file path".into(),
+                                ));
+                            };
                             commit_package_storage(
                                 &mut package_storage,
                                 package_name.as_deref(),
                             );
-                            return Ok(spike_net::relay_join_wrap(&a, target, token_file));
+                            return Ok(spike_net::relay_join_wrap(
+                                &a,
+                                target,
+                                token_file,
+                                Some(pid_file),
+                            ));
                         }
                         // NET4: a relay session is *named by the session id* and
                         // nothing else. A session without one could not be
@@ -2277,8 +2296,13 @@ impl<'a> Sandbox<'a> {
                                 "the relay arm needs a join token file path".into(),
                             ));
                         };
+                        let Some(pid_file) = self.net_pid_file.as_deref() else {
+                            return Err(Error::Layout(
+                                "the relay arm needs a guest pid file path".into(),
+                            ));
+                        };
                         commit_package_storage(&mut package_storage, package_name.as_deref());
-                        return Ok(spike_net::relay_wrap(&a, id, token_file));
+                        return Ok(spike_net::relay_wrap(&a, id, token_file, Some(pid_file)));
                     }
                 }
                 Err(e) => return Err(Error::Layout(format!("{e}"))),

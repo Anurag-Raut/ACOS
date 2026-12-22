@@ -475,6 +475,7 @@ pub fn session(root: &ArtRoot, opts: &SessionOpts) -> Result<SessionReport> {
     crate::seccomp::enable(root)?;
     let mut sb = root.sandbox();
     sb.run_root(run.path());
+    sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(run.path())));
     // NET2: the relay session is addressed by this id (`acos-<id>`), which is
     // what the live session API's net controls name.
     sb.net_session(Some(&session_id));
