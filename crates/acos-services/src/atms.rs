@@ -1693,13 +1693,15 @@ impl AtmsState {
         true
     }
 
-    /// Record the caller of a `NEW_TASK | CLEAR_TASK` start before it runs.
+    /// Record the caller of a start that depends on it before it runs: a
+    /// `NEW_TASK | CLEAR_TASK` start, or one with `START_FLAG_ONLY_IF_NEEDED`.
     ///
     /// An activity that starts another from `onCreate` has reported no callback
-    /// yet, so its task does not hold it and the clear would miss it. The start's
-    /// `resultTo` names it.
-    fn adopt_task_clearing_caller(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) {
+    /// yet, so its task does not hold it: the clear would miss it, and it could
+    /// not be compared with the started component. The start's `resultTo` names it.
+    fn adopt_start_caller(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) {
         const NEW_TASK_CLEAR_TASK: i32 = 0x1000_8000;
+        const START_FLAG_ONLY_IF_NEEDED: i32 = 1;
         let Some(positions) = crate::ams::start_activity_args(interface, &method.name) else {
             return;
         };
@@ -1708,7 +1710,9 @@ impl AtmsState {
             .and_then(Value::as_parcelable)
             .map_or(0, |p| crate::ams::IntentFacts::from_parcelable(p).flags);
         let start_flags = args.get(positions.flags).and_then(Value::as_int).unwrap_or(0);
-        if (intent_flags | start_flags) & NEW_TASK_CLEAR_TASK == NEW_TASK_CLEAR_TASK {
+        if (intent_flags | start_flags) & NEW_TASK_CLEAR_TASK == NEW_TASK_CLEAR_TASK
+            || start_flags & START_FLAG_ONLY_IF_NEEDED != 0
+        {
             self.adopt_activity(binder_u64(args.get(positions.result_to)));
         }
     }
@@ -4634,7 +4638,7 @@ impl AtmsService {
                     .and_then(Value::as_binder)
                     .map(|b| process_tag_of(b.0))
                     .or(Some(PRIMARY_PROCESS_TAG));
-                state.adopt_task_clearing_caller(interface, method, args);
+                state.adopt_start_caller(interface, method, args);
                 let Some(result) = crate::ams::dispatch_with_caller(
                     &mut state.ams,
                     interface,

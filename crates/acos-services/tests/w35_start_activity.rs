@@ -50,6 +50,7 @@ fn manifest_db() -> ManifestDb {
         services: vec![],
         receivers: vec![],
         providers: vec![],
+        disabled: Default::default(),
         target_sdk: None,
     });
     db

@@ -6611,3 +6611,98 @@ The first `acos-art --lib` runs failed or hung because of the slice shell, not t
 - Cost: two `dup` and two `fcntl` calls per guest process. No performance comparison was run.
 
 Raw evidence stays outside Git in `~/acos-evidence/v0100/CW-2/`.
+
+## CW-6 · Dead previous Activity, `@bool` manifest values, `startActivityIfNeeded` (`v0100/cw-finish-and-bool`)
+
+BASE `7288eab387f3b89f2e46c4a4af0f2755c6e21ce5`. Raw evidence: `/home/user/acos-evidence/v0100/CW-6/` (outside Git).
+
+| Item | Result |
+|---|---|
+| K-9 Mail 26.0 | `degraded`/`BLANK_WEBVIEW` → **`works`**. No `Upgrading databases…` in any tree; onboarding and `Import settings` drawn |
+| AnkiDroid 2.25.3 | LeakCanary → its real `IntentHandler` and its own intro screen. **`degraded`/`GUEST_EXITED`, not `works`**: the app crashes after `Get started` (below) |
+| Money Manager Ex, VLC 3.7.2, ReadYou 0.16.2, KeePassDX 4.6.1 | 4/4 `works` |
+| Full `acos-services` suite | 1474 passed, 0 failed, 2 ignored |
+
+### 1. Finish over a dead previous Activity (`LaunchMain.runFinishSequence`)
+
+- The liveness of `previous` is now read before the sequence. It is live when it has a record in `mActivities`, is not finished and is not destroyed.
+- Dead `previous`: `Pause(finished)`, `Stop`, `Destroy` go out at once. There is no resume and no wait. `sCurrentToken` is cleared only if it is the finished token. An already destroyed `token` gets no item. Marker: `finish-previous-not-live`.
+- Live `previous`: the ROT8 order and its markers are unchanged.
+- The read runs on the main thread. A relaunch removes the record while it runs, so another thread could see a live Activity as dead. If the main thread does not answer in 10 s, the full sequence runs.
+- No static initializer changed, so the CW-2 fork rule holds.
+
+New scenario `finish-cleared-previous` and its negative twin repeat the K-9 Mail shape. With the old `LaunchMain.java` the scenario fails (`ASSERTION_FAILED`: no `Upgrade.onDestroy` in 5 s). With the fix it passes.
+
+### 2. `@bool/...` in the manifest
+
+- All boolean attributes in `Manifest::parse_with_resources` use `bool_attr_resolved`. Launcher resolution uses the same function through `resolve_from_dom_with_resources`.
+- New `ResourceTable::resolve_bool` follows chains (at most 16 hops, a cycle gives `None`) and honours `values-vNN` up to 34. The version rule is necessary: older WorkManager has `enable_system_job_service_default` = `false`, and `true` in `values-v23`. The default value alone would disable its job service.
+- Not resolved (no table, cycle, framework `@android:bool`): the platform default applies, as before.
+- PMS `queryIntentActivities`, `resolveIntent`, `queryIntentServices`, `resolveService` and `queryIntentReceivers` now skip manifest-disabled components. `setComponentEnabledSetting` overrides the manifest. `MATCH_DISABLED_COMPONENTS` returns them with `enabled=false`. Before, even a literal `enabled="false"` was not applied there.
+- `apk_facts` parses `resources.arsc` only when the application, an activity or an alias has a reference in `enabled`. The parse takes 0.5 to 42 ms in the 19 APKs measured (AnkiDroid 19 ms). The `open_count` tests pass unchanged.
+
+### 3. AnkiDroid `0x10008001`: the brief's premise was wrong
+
+The `0x1` bit is **not** `FLAG_GRANT_READ_URI_PERMISSION`. A temporary diagnostic binary (not committed) logged the decoded transaction:
+
+```text
+startFlags=0x1 intent.flags=0x10008000 data=None clip=None component=com.ichi2.anki/.DeckPicker
+```
+
+- `IntentHandler` calls `Activity.startActivityIfNeeded`, which passes `ActivityManager.START_FLAG_ONLY_IF_NEEDED` (`1<<0`) in `startFlags`. ACOS merged `startFlags` into the intent flags, and the two bits have the same value.
+- The proposed URI-grant exception was therefore not added. `FLAG_GRANT_READ_URI_PERMISSION` in an `Intent` is still refused in all cases.
+- ACOS now separates the start flag. As in `ActivityStarter.setInitialState`, it has no effect when the caller is a different component. When the caller is the same component, ACOS refuses with `UNSUPPORTED_ANDROID_API`, because `START_RETURN_INTENT_TO_CALLER` is not modelled.
+
+AnkiDroid now runs `IntentHandler` → `DeckPicker` → `IntroductionActivity` and draws `Study less / Remember more`, `Get started`, `Sync from AnkiWeb` (frame and tree inspected). The runner taps `Get started`. `DeckPicker` then starts its permission screen with an app-defined `Parcelable` extra, and the app exits with status 10:
+
+```text
+SERVICE_BAD_REQUEST IActivityTaskManager.startActivity arg 3 (Intent): no parcelable codec for br7
+```
+
+The ACRA crash dialog fails in the same way (`unmodelled Parcel.VAL_* tag 21`). The remaining blocker is that the `Intent` extras codec must know every value type. AOSP keeps such extras as opaque bytes. This is a separate slice.
+
+### Replays (`run-app-set.py --timeout 180 --keep-scratch`, `--apk-dir` main checkout `compat-apks`)
+
+| App | Result | First frame / wall (ms) | Tree nodes / taps |
+|---|---|---|---|
+| K-9 Mail 26.0 | `works` | 585 / 821 | 4 / 2 |
+| AnkiDroid 2.25.3 | `degraded`/`GUEST_EXITED` | 922 / 1121 | intro screen, then app crash |
+| Money Manager Ex 5.5.15 | `works` | 357 / 543 | 12 / 2 |
+| VLC 3.7.2 | `works` | 1033 / 1232 | 8 / 2 |
+| ReadYou 0.16.2 | `works` | 4127 / 4456 (first launch of the run) | 6 / 2 |
+| KeePassDX 4.6.1 | `works` | 571 / 2120 | 10 / 2 |
+
+KeePassDX still logs one non-fatal refusal, `startActivity flags 0xc3` (real URI grant flags). It is also in the CW-1 sweep. No performance claim is made.
+
+### Checks
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-apk` | 70 passed |
+| `cargo test -p acos-services --lib` | 491 passed |
+| `... --test activity_launch_flags --test requested_orientation --test activity_themes` | 15 + 24 + 2 passed |
+| `cargo test --no-fail-fast -p acos-services` | 1474 passed, 2 ignored (needs all fixture APKs, `build-dogfood-apps.sh` output and the microG cache) |
+| `cargo test -p acos-art --lib` | 322 passed, 1 ignored |
+| `acos-mcp` `docs`, `guide`, `documentation_args` | 1 + 14 + 4 passed |
+| `acos-services` `modules_doc` | 2 passed |
+| `acos verify --engine art`: `finish-cleared-previous`, `finish-start`, `multi-activity`, `multi-activity-finish`, `multi-activity-late-finish`, `rot1-rotate`, `orientation-restore`, `orientation-secondary`, `requested-orientation-rotate` | 9/9 `pass` |
+| `negative/finish-cleared-previous-wrong` | `fail`/`ELEMENT_NOT_FOUND`, as pinned |
+| Host Zygote (`ACOS_ART_ZYGOTE=on`): `finish-cleared-previous`, `multi-activity-finish` | 2/2 `pass`; keeper log has `ZP1 forked tag=0` |
+| `check-layout.sh`, `git diff --check` | pass |
+
+### Limitations
+
+- `startActivity` and broadcast delivery do not apply the enabled state. An explicit or implicit start can still reach a disabled component. This was so before, also for a literal `false`.
+- `getActivityInfo`, `getServiceInfo` and the provider queries also do not filter disabled components.
+- `resolve_bool` matches only the version qualifier. For `values-land`, `values-sw600dp` and others it uses the default value.
+- `<supports-screens>` references are still recorded and not resolved.
+
+Replay binaries (SHA-256):
+
+```text
+6b66a31efa530c76e1999d81e7650d060e859da791fa23869d06d65789f9dfbe  acos
+dfc70304df8409e55e172d5d1e0c6cf98964d07b51656f3dddf70654cc83c250  acos-art
+087d02a8949b185138a5750e95fa596df3b6c192ae2aeec0723ae87ffa071ae0  acos-mcp
+b05b179ded89a0c7ddd368046e2b7ed6ed22abe4ebca55d0fd3387c6882f6b6d  acos-netd
+ce2aee819627e33da873da03693c0c4aca4b629e5626571c5b94e97820aafeb1  acos-webview
+```

@@ -9565,9 +9565,56 @@ public final class LaunchMain {
         t.start();
     }
 
+    /** Whether `token` still has an Activity that `onDestroy` has not run for. */
+    static boolean isNotDestroyed(IBinder token) throws Throwable {
+        Object activity = activityForToken(token);
+        return activity != null && !Boolean.TRUE.equals(
+                activity.getClass().getMethod("isDestroyed").invoke(activity));
+    }
+
+    /**
+     * `{previous can be resumed, token is not destroyed}`, read on the main
+     * thread: lifecycle items queued earlier (a task clear's destroy) have run by
+     * then, and a relaunch, which removes the record while it runs, is never seen
+     * half done. When the main thread does not answer within 10 s, or the read
+     * fails, existing tokens are reported live, so the full sequence runs.
+     */
+    static boolean[] finishSequenceLiveness(final IBinder token, final IBinder previous)
+            throws InterruptedException {
+        final java.util.concurrent.atomic.AtomicReference<boolean[]> live =
+                new java.util.concurrent.atomic.AtomicReference<boolean[]>(
+                        new boolean[]{previous != null, true});
+        final java.util.concurrent.CountDownLatch read =
+                new java.util.concurrent.CountDownLatch(1);
+        new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    boolean previousLive = isNotDestroyed(previous)
+                            && !Boolean.TRUE.equals(
+                                    get(activityForToken(previous), "mFinished"));
+                    live.set(new boolean[]{previousLive, isNotDestroyed(token)});
+                } catch (Throwable x) {
+                    System.out.println("ACOSLAUNCH MARK finish-liveness-error " + x);
+                } finally {
+                    read.countDown();
+                }
+            }
+        });
+        if (!read.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
+            System.out.println("ACOSLAUNCH MARK finish-liveness-timeout");
+        }
+        return live.get();
+    }
+
     /**
      * The ordered teardown for a finished Activity that was started over
      * `previous`, shared by the local finish watcher and a late finish.
+     *
+     * <p>With a live `previous`: Pause(finished), Resume(previous), Stop, Destroy.
+     * When `previous` is gone (finished, or destroyed by a task clear) there is
+     * nothing to resume or to wait for: Pause(finished), Stop, Destroy, and
+     * `sCurrentToken` never moves to the dead token.
      */
     static void runFinishSequence(IBinder token, IBinder previous, Object activity)
             throws Throwable {
@@ -9583,10 +9630,34 @@ public final class LaunchMain {
         Class<?> stopCls = Class.forName("android.app.servertransaction.StopActivityItem");
         Class<?> destroyCls = Class.forName("android.app.servertransaction.DestroyActivityItem");
         Class<?> resumeCls = Class.forName("android.app.servertransaction.ResumeActivityItem");
-        synchronized (sFinishPrevious) {
-            if (previous != null) {
-                sPendingResumeTokens.add(previous);
+        boolean[] live = finishSequenceLiveness(token, previous);
+        if (!live[0]) {
+            synchronized (sFinishPrevious) {
+                if (sCurrentToken == token) sCurrentToken = null;
             }
+            String tokens = " token=binder:" + Integer.toHexString(System.identityHashCode(token))
+                    + " previous=" + (previous == null ? "none" : "binder:"
+                            + Integer.toHexString(System.identityHashCode(previous)));
+            if (!live[1]) {
+                System.out.println("ACOSLAUNCH MARK finish-previous-not-live" + tokens
+                        + " order=none(already destroyed)");
+                System.out.flush();
+                return;
+            }
+            // The items run in order on the main thread, so no wait is needed.
+            scheduleLocal(lifecycleTransaction(token,
+                    obtainPrimitiveItem(pauseCls, new boolean[]{true, false, false})));
+            scheduleLocal(lifecycleTransaction(token,
+                    obtainPrimitiveItem(stopCls, new boolean[]{false})));
+            scheduleLocal(lifecycleTransaction(token,
+                    obtainPrimitiveItem(destroyCls, new boolean[]{true, false, false})));
+            System.out.println("ACOSLAUNCH MARK finish-previous-not-live" + tokens
+                    + " order=Pause(finished)->Stop->Destroy");
+            System.out.flush();
+            return;
+        }
+        synchronized (sFinishPrevious) {
+            sPendingResumeTokens.add(previous);
         }
         try {
             scheduleLocal(lifecycleTransaction(token,
@@ -9602,9 +9673,7 @@ public final class LaunchMain {
             }
         } finally {
             synchronized (sFinishPrevious) {
-                if (previous != null) {
-                    sPendingResumeTokens.remove(previous);
-                }
+                sPendingResumeTokens.remove(previous);
             }
         }
         System.out.println("ACOSLAUNCH MARK activity-resumed-after-finish token=binder:"

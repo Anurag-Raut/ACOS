@@ -401,24 +401,37 @@ impl Manifest {
         })
     }
 
+    /// Whether a boolean manifest attribute this model reads is a resource
+    /// reference (e.g. `android:enabled="@bool/..."`), which needs
+    /// `resources.arsc` to resolve.
     #[must_use]
-    pub fn has_resizeable_activity_reference(doc: &XmlDocument) -> bool {
-        let is_ref = |node: &XmlNode| {
-            matches!(
-                node.attribute("resizeableActivity").map(|a| &a.value),
-                Some(TypedValue::Reference(id)) if *id != 0
-            )
+    pub fn has_boolean_reference(doc: &XmlDocument) -> bool {
+        let any_ref = |node: &XmlNode, names: &[&str]| {
+            names.iter().any(|name| {
+                matches!(
+                    node.attribute(name).map(|a| &a.value),
+                    Some(TypedValue::Reference(id)) if *id != 0
+                )
+            })
         };
-        doc.root.children_named("application").any(|app| {
-            is_ref(app)
-                || app.children.iter().any(|child| {
-                    matches!(child.name.as_str(), "activity" | "activity-alias") && is_ref(child)
-                })
+        doc.root.children.iter().any(|child| match child.name.as_str() {
+            "uses-feature" => any_ref(child, &["required"]),
+            "application" => {
+                any_ref(child, APPLICATION_BOOLS)
+                    || child.children.iter().any(|node| {
+                        matches!(
+                            node.name.as_str(),
+                            "activity" | "activity-alias" | "service" | "receiver" | "provider"
+                        ) && any_ref(node, COMPONENT_BOOLS)
+                    })
+            }
+            _ => false,
         })
     }
 
-    /// Build the typed model from an AXML DOM, resolving `<meta-data
-    /// android:value="@...">` references against `res` when supplied.
+    /// Build the typed model from an AXML DOM, resolving resource references
+    /// (`<meta-data android:value>`, component strings, boolean attributes)
+    /// against `res` when supplied.
     pub fn parse_with_resources(
         doc: &XmlDocument,
         res: Option<&ResourceTable>,
@@ -459,7 +472,7 @@ impl Manifest {
                     if let Some(name) = attr_string(child, "name") {
                         uses_features.push(UsesFeature {
                             name,
-                            required: attr_bool(child, "required"),
+                            required: bool_attr_resolved(child, "required", res),
                             version: attr_u32(child, "version"),
                         });
                     }
@@ -705,28 +718,55 @@ impl Manifest {
     }
 }
 
+/// The boolean `<application>` attributes [`parse_application`] reads.
+const APPLICATION_BOOLS: &[&str] = &[
+    "debuggable",
+    "allowBackup",
+    "extractNativeLibs",
+    "hardwareAccelerated",
+    "enabled",
+    "resizeableActivity",
+    "hasCode",
+    "usesCleartextTraffic",
+    "largeHeap",
+    "supportsRtl",
+    "isGame",
+    "vmSafeMode",
+    "allowClearUserData",
+    "allowTaskReparenting",
+    "testOnly",
+    "multiArch",
+];
+/// The boolean component attributes [`parse_component`] reads.
+const COMPONENT_BOOLS: &[&str] = &[
+    "exported",
+    "grantUriPermissions",
+    "enabled",
+    "resizeableActivity",
+];
+
 fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) -> ApplicationInfo {
     let (label, label_ref) = label_of(app);
     ApplicationInfo {
         name: attr_string_resolved(app, "name", res).map(|n| fq_name(package, &n)),
         label,
         label_ref,
-        debuggable: attr_bool(app, "debuggable"),
-        allow_backup: attr_bool(app, "allowBackup"),
-        extract_native_libs: attr_bool(app, "extractNativeLibs"),
-        hardware_accelerated: attr_bool(app, "hardwareAccelerated"),
-        enabled: attr_bool(app, "enabled"),
+        debuggable: bool_attr_resolved(app, "debuggable", res),
+        allow_backup: bool_attr_resolved(app, "allowBackup", res),
+        extract_native_libs: bool_attr_resolved(app, "extractNativeLibs", res),
+        hardware_accelerated: bool_attr_resolved(app, "hardwareAccelerated", res),
+        enabled: bool_attr_resolved(app, "enabled", res),
         resizeable_activity: bool_attr_resolved(app, "resizeableActivity", res),
-        has_code: attr_bool(app, "hasCode"),
-        uses_cleartext_traffic: attr_bool(app, "usesCleartextTraffic"),
-        large_heap: attr_bool(app, "largeHeap"),
-        supports_rtl: attr_bool(app, "supportsRtl"),
-        is_game: attr_bool(app, "isGame"),
-        vm_safe_mode: attr_bool(app, "vmSafeMode"),
-        allow_clear_user_data: attr_bool(app, "allowClearUserData"),
-        allow_task_reparenting: attr_bool(app, "allowTaskReparenting"),
-        test_only: attr_bool(app, "testOnly"),
-        multi_arch: attr_bool(app, "multiArch"),
+        has_code: bool_attr_resolved(app, "hasCode", res),
+        uses_cleartext_traffic: bool_attr_resolved(app, "usesCleartextTraffic", res),
+        large_heap: bool_attr_resolved(app, "largeHeap", res),
+        supports_rtl: bool_attr_resolved(app, "supportsRtl", res),
+        is_game: bool_attr_resolved(app, "isGame", res),
+        vm_safe_mode: bool_attr_resolved(app, "vmSafeMode", res),
+        allow_clear_user_data: bool_attr_resolved(app, "allowClearUserData", res),
+        allow_task_reparenting: bool_attr_resolved(app, "allowTaskReparenting", res),
+        test_only: bool_attr_resolved(app, "testOnly", res),
+        multi_arch: bool_attr_resolved(app, "multiArch", res),
         supports_screens: SupportsScreens::default(),
         theme: attr_ref(app, "theme"),
         process: attr_string_resolved(app, "process", res),
@@ -890,14 +930,14 @@ fn parse_component(
         kind,
         name: fq_name(package, &raw_name),
         authorities,
-        exported: attr_bool(node, "exported"),
+        exported: bool_attr_resolved(node, "exported", res),
         launch_mode: attr_string_resolved(node, "launchMode", res),
         process: attr_string_resolved(node, "process", res),
         permission,
         foreground_service_type: (kind == ComponentKind::Service)
             .then(|| attr_i32(node, "foregroundServiceType"))
             .flatten(),
-        grant_uri_permissions: attr_bool(node, "grantUriPermissions"),
+        grant_uri_permissions: bool_attr_resolved(node, "grantUriPermissions", res),
         init_order: init_order_of(node, res),
         label,
         label_ref,
@@ -907,7 +947,7 @@ fn parse_component(
         intent_filters,
         target_activity: attr_string_resolved(node, "targetActivity", res)
             .map(|t| fq_name(package, &t)),
-        enabled: attr_bool(node, "enabled"),
+        enabled: bool_attr_resolved(node, "enabled", res),
         meta_data: parse_meta_data(node, res),
         resizeable_activity: bool_attr_resolved(node, "resizeableActivity", res),
     })
@@ -1041,14 +1081,6 @@ fn attr_string(node: &XmlNode, name: &str) -> Option<String> {
     }
 }
 
-fn attr_bool(node: &XmlNode, name: &str) -> Option<bool> {
-    match &attribute(node, name)?.value {
-        TypedValue::Boolean(b) => Some(*b),
-        TypedValue::IntDec(i) => Some(*i != 0),
-        _ => None,
-    }
-}
-
 fn attr_u32(node: &XmlNode, name: &str) -> Option<u32> {
     match &attribute(node, name)?.value {
         TypedValue::IntDec(i) if *i >= 0 => Some(*i as u32),
@@ -1078,15 +1110,16 @@ fn init_order_of(node: &XmlNode, res: Option<&ResourceTable>) -> Option<i32> {
     }
 }
 
-fn bool_attr_resolved(node: &XmlNode, name: &str, res: Option<&ResourceTable>) -> Option<bool> {
+/// A boolean attribute, with a `@bool/...` reference resolved through `res` as
+/// `TypedArray.getBoolean` does. `None` when it is absent or does not resolve;
+/// the caller applies the platform default.
+#[must_use]
+pub fn bool_attr_resolved(node: &XmlNode, name: &str, res: Option<&ResourceTable>) -> Option<bool> {
     match &attribute(node, name)?.value {
-        TypedValue::Reference(id) => match res?.resolve_value(*id)? {
-            ResValue::Boolean(value) => Some(*value),
-            ResValue::IntDec(value) => Some(*value != 0),
-            ResValue::IntHex(value) => Some(*value != 0),
-            _ => None,
-        },
-        _ => attr_bool(node, name),
+        TypedValue::Boolean(b) => Some(*b),
+        TypedValue::IntDec(i) => Some(*i != 0),
+        TypedValue::Reference(id) => res?.resolve_bool(*id),
+        _ => None,
     }
 }
 
@@ -2114,7 +2147,7 @@ mod launcher_tests {
                 )],
             ),
         };
-        assert!(Manifest::has_resizeable_activity_reference(&dom));
+        assert!(Manifest::has_boolean_reference(&dom));
 
         let unresolved = Manifest::parse(&dom).expect("manifest");
         assert_eq!(unresolved.application.resizeable_activity, None);
@@ -2127,6 +2160,164 @@ mod launcher_tests {
         assert_eq!(manifest.activities[0].resizeable_activity, Some(true));
         assert_eq!(manifest.activities[1].resizeable_activity, Some(false));
         assert_eq!(manifest.activities[2].resizeable_activity, Some(true));
+    }
+
+    /// `@bool/...` ids of a table: 1 = false, 2 = true, 3 -> 4 -> 1 (chain),
+    /// 5 -> 6 -> 5 (cycle), 7 = false with `true` in `values-v23` and `false` in
+    /// `values-v35`, 8 = false with `true` in `values-v23-port`.
+    fn bool_table() -> ResourceTable {
+        use crate::arsc::{Config, ResourceEntry, ResourcePackage};
+
+        let config = |sdk: u16, orientation: u8| {
+            let mut raw = vec![0u8; 64];
+            raw[0] = 64;
+            raw[12] = orientation;
+            raw[24..26].copy_from_slice(&sdk.to_le_bytes());
+            Config {
+                raw,
+                ..Config::default()
+            }
+        };
+        let entry = |entry_id: u16, config: Config, value: ResValue| ResourceEntry {
+            id: 0x7f01_0000 | u32::from(entry_id),
+            type_id: 1,
+            entry_id,
+            type_name: "bool".into(),
+            key: format!("b{entry_id}"),
+            config,
+            value,
+        };
+        let plain = |entry_id, value| entry(entry_id, config(0, 0), value);
+        ResourceTable {
+            global_strings: Vec::new(),
+            packages: vec![ResourcePackage {
+                id: 0x7f,
+                name: "pkg".into(),
+                type_names: vec!["bool".into()],
+                key_names: Vec::new(),
+                type_specs: Vec::new(),
+                entries: vec![
+                    plain(1, ResValue::Boolean(false)),
+                    plain(2, ResValue::Boolean(true)),
+                    plain(3, ResValue::Reference(0x7f01_0004)),
+                    plain(4, ResValue::Reference(0x7f01_0001)),
+                    plain(5, ResValue::Reference(0x7f01_0006)),
+                    plain(6, ResValue::Reference(0x7f01_0005)),
+                    plain(7, ResValue::Boolean(false)),
+                    entry(7, config(23, 0), ResValue::Boolean(true)),
+                    entry(7, config(35, 0), ResValue::Boolean(false)),
+                    plain(8, ResValue::Boolean(false)),
+                    entry(8, config(23, 1), ResValue::Boolean(true)),
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn bool_resources_follow_chains_and_platform_version() {
+        let table = bool_table();
+        for (id, expected) in [
+            (1, Some(false)),
+            (2, Some(true)),
+            (3, Some(false)),
+            (5, None),
+            (7, Some(true)),
+            (8, Some(false)),
+            (9, None),
+        ] {
+            assert_eq!(table.resolve_bool(0x7f01_0000 | id), expected, "bool {id}");
+        }
+    }
+
+    #[test]
+    fn boolean_attribute_references_resolve_against_resource_table() {
+        let reference = |id: u32| TypedValue::Reference(0x7f01_0000 | id);
+        let launcher = || {
+            node(
+                "intent-filter",
+                Vec::new(),
+                vec![
+                    node(
+                        "action",
+                        vec![attr("name", TypedValue::String("android.intent.action.MAIN".into()))],
+                        Vec::new(),
+                    ),
+                    node(
+                        "category",
+                        vec![attr(
+                            "name",
+                            TypedValue::String("android.intent.category.LAUNCHER".into()),
+                        )],
+                        Vec::new(),
+                    ),
+                ],
+            )
+        };
+        let dom = |alias_enabled: u32| {
+            document(vec![
+                node(
+                    "activity",
+                    vec![attr("name", TypedValue::String(".Real".into()))],
+                    vec![launcher()],
+                ),
+                node(
+                    "activity-alias",
+                    vec![
+                        attr("name", TypedValue::String(".Alias".into())),
+                        attr("targetActivity", TypedValue::String(".Real".into())),
+                        attr("enabled", reference(alias_enabled)),
+                        attr("exported", reference(1)),
+                    ],
+                    vec![launcher()],
+                ),
+                node(
+                    "provider",
+                    vec![
+                        attr("name", TypedValue::String(".Files".into())),
+                        attr("exported", reference(1)),
+                        attr("grantUriPermissions", reference(2)),
+                    ],
+                    Vec::new(),
+                ),
+            ])
+        };
+        let table = bool_table();
+        // (alias enabled, resolved value, launcher). A cycle does not resolve,
+        // so the platform default (enabled) applies.
+        for (id, enabled, launcher) in [
+            (1, Some(false), "pkg.Real"),
+            (2, Some(true), "pkg.Alias"),
+            (3, Some(false), "pkg.Real"),
+            (5, None, "pkg.Alias"),
+        ] {
+            let dom = dom(id);
+            assert!(Manifest::has_boolean_reference(&dom));
+            let manifest = Manifest::parse_with_resources(&dom, Some(&table)).expect("manifest");
+            assert_eq!(manifest.activities[1].enabled, enabled, "bool {id}");
+            assert_eq!(manifest.activities[1].exported, Some(false));
+            assert_eq!(manifest.providers[0].exported, Some(false));
+            assert_eq!(manifest.providers[0].grant_uri_permissions, Some(true));
+            assert_eq!(manifest.launcher_activity().expect("launcher").name, launcher);
+        }
+        let unresolved = Manifest::parse(&dom(1)).expect("manifest");
+        assert_eq!(unresolved.activities[1].enabled, None);
+        assert_eq!(unresolved.providers[0].grant_uri_permissions, None);
+    }
+
+    #[test]
+    fn application_enabled_reference_disables_the_launcher() {
+        let table = bool_table();
+        let mut dom = document(vec![node(
+            "activity",
+            vec![attr("name", TypedValue::String(".Real".into()))],
+            Vec::new(),
+        )]);
+        dom.root.children[0]
+            .attributes
+            .push(attr("enabled", TypedValue::Reference(0x7f01_0001)));
+        assert!(Manifest::has_boolean_reference(&dom));
+        let manifest = Manifest::parse_with_resources(&dom, Some(&table)).expect("manifest");
+        assert_eq!(manifest.application.enabled, Some(false));
     }
 
     #[test]

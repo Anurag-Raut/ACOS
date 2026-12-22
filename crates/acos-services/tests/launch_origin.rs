@@ -50,6 +50,7 @@ fn state_with_manifests() -> AmsState {
             services: vec![],
             receivers: vec![],
             providers: vec![],
+            disabled: Default::default(),
             target_sdk: None,
         });
     }

@@ -2834,14 +2834,22 @@ impl PmsState {
             .unwrap_or(Self::COMPONENT_ENABLED_STATE_DEFAULT)
     }
 
+    /// Whether an activity, alias, service or receiver is enabled: its
+    /// `setComponentEnabledSetting` override, else its manifest state. A
+    /// disabled application disables all of them.
     #[must_use]
     pub fn is_component_enabled(&self, package: &str, class: &str) -> bool {
-        !matches!(
-            self.component_setting(package, class),
+        let record = self.lookup(Some(package));
+        if record.is_some_and(|record| !record.app_enabled) {
+            return false;
+        }
+        match self.component_setting(package, class) {
+            Self::COMPONENT_ENABLED_STATE_ENABLED => true,
             Self::COMPONENT_ENABLED_STATE_DISABLED
-                | Self::COMPONENT_ENABLED_STATE_DISABLED_USER
-                | Self::COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED
-        )
+            | Self::COMPONENT_ENABLED_STATE_DISABLED_USER
+            | Self::COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED => false,
+            _ => record.is_none_or(|record| !record.manifest.disabled.contains(class)),
+        }
     }
 
     /// Record a `setComponentEnabledSetting` override. Returns `false` (and
@@ -3543,6 +3551,11 @@ impl ServiceObject for PmsService {
                 };
                 let mut resolved: Vec<ResolvedActivity> = Vec::new();
                 for declared in db.matching_activities(&intent) {
+                    if flags & MATCH_DISABLED_COMPONENTS == 0
+                        && !state.is_component_enabled(&declared.package, &declared.class)
+                    {
+                        continue;
+                    }
                     let Some(record) = state.lookup(Some(&declared.package)) else {
                         continue;
                     };
@@ -3567,7 +3580,11 @@ impl ServiceObject for PmsService {
                 }
                 let to_resolve_info = |m: &ResolvedActivity| -> Parcelable {
                     resolve_info_parcelable(
-                        m.activity.to_parcelable_with_flags(&m.app, flags),
+                        m.activity.to_parcelable_with_flags_and_enabled(
+                            &m.app,
+                            flags,
+                            state.is_component_enabled(&m.declared.package, &m.declared.class),
+                        ),
                         i32::from((m.app.flags & 1) != 0),
                     )
                 };
@@ -4595,6 +4612,87 @@ mod tests {
             )
             .expect("intent mime_type preserved");
         assert_eq!(no_override.reply[0], Value::TypedObject(Parcelable::Null));
+    }
+
+    /// `android:enabled="false"` hides an alias, service or receiver from the
+    /// default queries until `setComponentEnabledSetting` enables it.
+    #[test]
+    fn intent_queries_honor_the_manifest_enabled_state() {
+        let mut state = service_receiver_test_state();
+        let pkg = state.primary().app.package_name.clone();
+        let alias = format!("{pkg}.LeakLauncher");
+        let launcher = crate::ams::DeclaredComponent {
+            package: pkg.clone(),
+            class: alias.clone(),
+            exported: true,
+            launch_mode: 0,
+            filters: vec![crate::ams::Filter {
+                actions: vec![format!("{pkg}.HANDLE")],
+                categories: vec!["android.intent.category.DEFAULT".into()],
+                mime_types: vec!["text/plain".into()],
+                ..crate::ams::Filter::default()
+            }],
+            permission: None,
+        };
+        let record = state.primary_mut();
+        let mut activity = record.package.activities[0].clone();
+        activity.name = alias.clone();
+        record.package.activities.push(activity);
+        record.manifest.activities.push(launcher);
+        let classes = [
+            ("queryIntentActivities", alias),
+            ("queryIntentServices", format!("{pkg}.MimeService")),
+            ("queryIntentReceivers", format!("{pkg}.MimeReceiver")),
+        ];
+        record.manifest.disabled = classes.iter().map(|(_, class)| class.clone()).collect();
+
+        let state = Arc::new(Mutex::new(state));
+        let mut svc = PmsService::new(Arc::clone(&state), crate::host::Wiring::default());
+        let intent = crate::ams::IntentFacts {
+            action: Some(format!("{pkg}.HANDLE")),
+            mime_type: Some("text/plain".into()),
+            ..crate::ams::IntentFacts::default()
+        };
+        let mut query = |method: &str, flags: i64| -> Vec<Option<i32>> {
+            let reply = svc
+                .call(
+                    "android.content.pm.IPackageManager",
+                    &pms_method(method),
+                    &[
+                        Value::TypedObject(intent.to_parcelable()),
+                        Value::Str(None),
+                        Value::Long(flags),
+                        Value::Int(0),
+                    ],
+                )
+                .expect(method);
+            let Value::TypedObject(slice) = &reply.reply[0] else {
+                panic!("slice");
+            };
+            parcelable::parceled_list_items(slice)
+                .expect("items")
+                .iter()
+                .map(|item| {
+                    let ri = item.as_parcelable().expect("ResolveInfo");
+                    // `ComponentInfo.enabled`.
+                    resolve_info_component(ri).field(14).and_then(Value::as_int)
+                })
+                .collect()
+        };
+        for (method, class) in &classes {
+            assert!(query(method, 0).is_empty(), "{method}");
+            assert_eq!(query(method, MATCH_DISABLED_COMPONENTS), [Some(0)], "{method}");
+            assert!(state.lock().unwrap().set_component_setting(
+                &pkg,
+                class,
+                PmsState::COMPONENT_ENABLED_STATE_ENABLED
+            ));
+            assert_eq!(query(method, 0), [Some(1)], "{method}");
+        }
+        state.lock().unwrap().primary_mut().app_enabled = false;
+        for (method, _) in &classes {
+            assert!(query(method, 0).is_empty(), "{method}: disabled application");
+        }
     }
 
     #[test]

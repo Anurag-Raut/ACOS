@@ -24,6 +24,8 @@ const NO_ANIMATION: i32 = 0x0001_0000;
 const MULTIPLE_TASK: i32 = 0x0800_0000;
 /// The exact K-9 Mail 26.0 `FeatureLauncherActivity` flag word (`0x10008000`).
 const NEW_CLEAR: i32 = NEW_TASK | CLEAR_TASK;
+/// `ActivityManager.START_FLAG_ONLY_IF_NEEDED` (a `startFlags` bit).
+const ONLY_IF_NEEDED: i32 = 1;
 
 const PKG: &str = "dev.acos.flags";
 const MAIN: &str = "dev.acos.flags.MainActivity";
@@ -357,19 +359,23 @@ impl Session {
         Self { state: Arc::new(Mutex::new(state)) }
     }
 
-    fn call(&self, kind: AtmsInterface, iface: &str, name: &str, args: &[Value]) -> Vec<String> {
+    fn try_call(
+        &self,
+        kind: AtmsInterface,
+        iface: &str,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Vec<String>, String> {
         let method = lookup_by_name(iface, name).expect("image table");
         AtmsService::new(kind, Arc::clone(&self.state), Wiring::default())
             .call(iface, method, args)
-            .unwrap_or_else(|e| panic!("{name}: {e}"))
-            .deliveries
-            .into_iter()
-            .map(|d| d.method)
-            .collect()
+            .map(|result| result.deliveries.into_iter().map(|d| d.method).collect())
+            .map_err(|e| format!("{name}: {e}"))
     }
 
     fn client(&self, name: &str, args: &[Value]) -> Vec<String> {
-        self.call(AtmsInterface::ClientController, CLIENT, name, args)
+        self.try_call(AtmsInterface::ClientController, CLIENT, name, args)
+            .expect("client call")
     }
 
     fn resumed(&self, token: u64) -> Vec<String> {
@@ -378,7 +384,17 @@ impl Session {
 
     /// `startActivity` from `caller`; returns the encoded deliveries.
     fn start(&self, caller: u64, class: &str, flags: i32) -> Vec<String> {
-        self.call(
+        self.start_with(caller, class, flags, 0).expect("start")
+    }
+
+    fn start_with(
+        &self,
+        caller: u64,
+        class: &str,
+        flags: i32,
+        start_flags: i32,
+    ) -> Result<Vec<String>, String> {
+        self.try_call(
             AtmsInterface::ActivityTaskManager,
             ATM,
             "startActivity",
@@ -391,7 +407,7 @@ impl Session {
                 Value::Binder(Some(BinderId(caller))),
                 Value::Str(None),
                 Value::Int(-1),
-                Value::Int(0),
+                Value::Int(start_flags),
             ],
         )
     }
@@ -734,6 +750,63 @@ fn guest_unknown_flag_bit_refused_before_mutation() {
         assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API, "{flag:#x}");
         assert!(err.to_string().contains(&format!("{flag:#x}")), "{err}");
         assert!(ams.tasks.is_empty());
+        assert!(ams.activities.is_empty());
+        assert!(ams.pending_launches.is_empty());
+    }
+}
+
+/// `Activity.startActivityIfNeeded` passes `START_FLAG_ONLY_IF_NEEDED` in
+/// `startFlags` (AnkiDroid 2.25.3's `IntentHandler`, intent flags `0x10008000`).
+/// AOSP drops it when the caller is another component.
+#[test]
+fn only_if_needed_starts_a_component_other_than_the_caller() {
+    let session = Session::new();
+    // ROOT (MAIN) starts STANDARD from `onCreate`: it has reported nothing yet.
+    let sent = session.start_with(ROOT, STANDARD, NEW_CLEAR, ONLY_IF_NEEDED);
+    assert_eq!(sent.map(|sent| sent.len()), Ok(1), "Destroy for ROOT");
+    let state = session.state.lock().unwrap();
+    assert_new_root(&state.ams, state.ams.tasks[0].id, STANDARD);
+    assert_eq!(state.ams.pending_launches[0].intent.flags, NEW_CLEAR);
+}
+
+/// "Not needed" (`START_RETURN_INTENT_TO_CALLER`) is not modelled: refuse it.
+#[test]
+fn only_if_needed_for_the_callers_own_component_is_refused() {
+    let session = Session::new();
+    let err = session
+        .start_with(ROOT, MAIN, 0, ONLY_IF_NEEDED)
+        .expect_err("the caller's own component");
+    assert!(err.contains("START_FLAG_ONLY_IF_NEEDED"), "{err}");
+    assert!(session.state.lock().unwrap().ams.pending_launches.is_empty());
+
+    // An unknown caller counts as the front task's top activity.
+    let mut ams = flags_ams();
+    guest_start(&mut ams, MAIN, 0);
+    let _ = ams.take_pending_launches();
+    let err = ams
+        .start_activity(&component_intent(MAIN, 0), ONLY_IF_NEEDED, 0, -1)
+        .expect_err("the top activity's own component");
+    assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API);
+    assert_eq!(ams.activities.len(), 1);
+    ams.start_activity(&component_intent(STANDARD, 0), ONLY_IF_NEEDED, 0, -1)
+        .expect("another component");
+}
+
+/// The same bit in the `Intent` is `FLAG_GRANT_READ_URI_PERMISSION`. ACOS does
+/// not model the grant, so it is refused with or without `startFlags`.
+#[test]
+fn intent_grant_read_uri_is_refused_and_not_taken_for_only_if_needed() {
+    let base = component_intent(MAIN, NEW_CLEAR | 1);
+    let with_data = IntentFacts {
+        data: Some("content://dev.acos.flags.files/deck".into()),
+        ..base.clone()
+    };
+    for (intent, start_flags) in [(&base, 0), (&with_data, 0), (&with_data, ONLY_IF_NEEDED)] {
+        let mut ams = flags_ams();
+        let err = atm_start_activity_wire(&mut ams, intent, start_flags)
+            .expect_err("a URI grant is not modelled");
+        assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API);
+        assert!(err.to_string().contains("0x10008001"), "{err}");
         assert!(ams.activities.is_empty());
         assert!(ams.pending_launches.is_empty());
     }

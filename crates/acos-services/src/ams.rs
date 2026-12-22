@@ -930,6 +930,11 @@ pub struct PackageRecord {
     pub receivers: Vec<DeclaredComponent>,
     /// Declared providers.
     pub providers: Vec<DeclaredProvider>,
+    /// Classes of the activities, aliases, services and receivers with
+    /// `android:enabled="false"`. The package manager's queries apply it
+    /// together with `setComponentEnabledSetting`
+    /// ([`crate::pms::PmsState::is_component_enabled`]).
+    pub disabled: std::collections::BTreeSet<String>,
 }
 
 impl PackageRecord {
@@ -970,6 +975,14 @@ impl PackageRecord {
                         .unwrap_or_else(|| c.name.clone()),
                     exported: c.exported.unwrap_or(false),
                 })
+                .collect(),
+            disabled: manifest
+                .activities
+                .iter()
+                .chain(&manifest.services)
+                .chain(&manifest.receivers)
+                .filter(|c| c.enabled == Some(false))
+                .map(|c| acos_apk::manifest::fq_name(&manifest.package, &c.name))
                 .collect(),
         }
     }
@@ -2751,8 +2764,12 @@ impl AmsState {
     /// `FLAG_ACTIVITY_MULTIPLE_TASK` (`0x0800_0000`) are honoured.
     /// `FLAG_ACTIVITY_CLEAR_TASK` (`0x0000_8000`) is ignored without
     /// `FLAG_ACTIVITY_NEW_TASK`; together they clear the matching task and start
-    /// the activity as its new root ([`Self::clear_task_for_reuse`]). Any other
-    /// launch-affecting flag is a structured error (never ignored).
+    /// the activity as its new root ([`Self::clear_task_for_reuse`]).
+    /// Any other launch-affecting flag is a structured error (never ignored).
+    ///
+    /// Bit `0x1` of the `flags` argument is `ActivityManager`'s
+    /// `START_FLAG_ONLY_IF_NEEDED`, not an `Intent` flag. In the `Intent` the same
+    /// bit is `FLAG_GRANT_READ_URI_PERMISSION`, which stays refused.
     pub fn start_activity(
         &mut self,
         intent: &IntentFacts,
@@ -3157,7 +3174,13 @@ impl AmsState {
         // two (`mLaunchFlags`). Reading only the argument made
         // `FLAG_ACTIVITY_SINGLE_TOP` invisible (MPROC7: B's `startActivity` with
         // the flag arrived as a second launch instead of `onNewIntent`).
-        let flags = flags | intent.flags;
+        //
+        // `START_FLAG_ONLY_IF_NEEDED` (`Activity.startActivityIfNeeded`) exists
+        // only in `startFlags`. Its value is also the `Intent`'s
+        // `FLAG_GRANT_READ_URI_PERMISSION`, so it must leave the word first.
+        const START_FLAG_ONLY_IF_NEEDED: i32 = 1;
+        let only_if_needed = flags & START_FLAG_ONLY_IF_NEEDED != 0;
+        let flags = (flags & !START_FLAG_ONLY_IF_NEEDED) | intent.flags;
         const NEW_TASK: i32 = 0x1000_0000;
         const CLEAR_TOP: i32 = 0x0400_0000;
         /// `Intent.FLAG_ACTIVITY_SINGLE_TOP` (MPROC7).
@@ -3277,6 +3300,36 @@ impl AmsState {
             }
             Err(other) => return Err(other),
         };
+        // `ActivityStarter.setInitialState`: the flag matters only when the
+        // caller (or the front task's top, for an unknown caller) is the
+        // component being started; otherwise the start is always needed. The
+        // "not needed" answer (`START_RETURN_INTENT_TO_CALLER`) is not modelled.
+        if only_if_needed {
+            let live = |token: &u64| {
+                self.activities
+                    .iter()
+                    .find(|a| a.token == *token && !a.finished)
+            };
+            let caller = self
+                .activities
+                .iter()
+                .find(|a| result_to != 0 && a.token == result_to)
+                .or_else(|| self.tasks.last()?.activities.iter().rev().find_map(live));
+            if caller.is_some_and(|caller| {
+                caller.package == component.package
+                    && self.manifests.resolve_activity_alias(&caller.package, &caller.class)
+                        == self
+                            .manifests
+                            .resolve_activity_alias(&component.package, &component.class)
+            }) {
+                return Err(ServiceError::UnsupportedAndroidApi {
+                    interface: "android.app.IActivityManager".into(),
+                    code: 14,
+                    method: "startActivity START_FLAG_ONLY_IF_NEEDED for the caller's own component"
+                        .into(),
+                });
+            }
+        }
         // AOSP's `ActivityStarter` resolves an implicit intent and hands the
         // launch on with the component set (`intent.setComponent(aInfo
         // .getComponentName())`); `ActivityThread.performLaunchActivity` reads

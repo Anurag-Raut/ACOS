@@ -29,6 +29,14 @@ public class SplashActivity extends Activity {
                 startActivity(new Intent(SplashActivity.this, HomeActivity.class));
             }
         });
+        ((Button) findViewById(R.id.upgrade)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Log.i(TAG, "Splash.upgrade");
+                startActivity(new Intent(SplashActivity.this, UpgradeActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            }
+        });
     }
 
     @Override

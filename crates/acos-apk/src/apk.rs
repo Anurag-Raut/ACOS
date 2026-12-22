@@ -347,8 +347,8 @@ impl Apk {
         &self.raw
     }
 
-    /// Parse the typed `AndroidManifest.xml`, resolving `<meta-data
-    /// android:value="@...">` references against `resources.arsc` when present.
+    /// Parse the typed `AndroidManifest.xml`, resolving resource references
+    /// against `resources.arsc` when present.
     pub fn manifest(&self) -> Result<Manifest> {
         let raw = self
             .manifest_raw
@@ -358,7 +358,7 @@ impl Apk {
         let res = if self.arsc_raw.is_some()
             && (Manifest::has_meta_data_value_reference(&doc)
                 || Manifest::has_provider_init_order_reference(&doc)
-                || Manifest::has_resizeable_activity_reference(&doc)
+                || Manifest::has_boolean_reference(&doc)
                 || Manifest::has_component_string_reference(&doc))
         {
             self.resources().ok().flatten()

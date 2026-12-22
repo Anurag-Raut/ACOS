@@ -153,6 +153,7 @@
                 exported: false,
             }],
             target_sdk: None,
+            disabled: Default::default(),
         });
         db
     }
@@ -1482,6 +1483,7 @@
             ],
             providers: vec![],
             target_sdk: None,
+            disabled: Default::default(),
         });
         state.manifests = db;
 
@@ -1621,6 +1623,7 @@
             receivers: vec![],
             providers: vec![],
             target_sdk: None,
+            disabled: Default::default(),
         });
         state.manifests = db;
 
@@ -1933,6 +1936,7 @@
             }],
             providers: vec![],
             target_sdk: None,
+            disabled: Default::default(),
         });
         state.manifests = db;
         state.register_receiver(
@@ -2062,6 +2066,7 @@
             }],
             providers: vec![],
             target_sdk: None,
+            disabled: Default::default(),
         });
         state
     }
@@ -2278,6 +2283,7 @@
             receivers: vec![],
             providers: vec![],
             target_sdk: None,
+            disabled: Default::default(),
         });
         assert_eq!(
             manifest_state

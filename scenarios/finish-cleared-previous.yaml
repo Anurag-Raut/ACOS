@@ -1,0 +1,49 @@
+# CW-6: an Activity finishes after a NEW_TASK | CLEAR_TASK start destroyed the
+# Activity it replaced (K-9 Mail's UpgradeDatabaseActivity). There is no previous
+# Activity to resume, so Stop and Destroy must not wait 10 s for one: the log
+# deadline below is shorter than that wait.
+version: 1
+name: finish-cleared-previous
+description: >-
+  Splash is cleared by the Upgrade start. Done finishes Upgrade and starts Home;
+  Upgrade is destroyed at once and leaves no window behind.
+app: fixtures/build/apps/finish-start.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.finishstart/.SplashActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: upgrade}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: upgrade}
+  - wait_for:
+      selector: {id: done}
+      timeout_ms: 20000
+  - assert_log:
+      tag: AcosFinishStart
+      since_previous_step: false
+      timeout_ms: 5000
+      patterns:
+        - '^Splash.onDestroy$'
+  - tap:
+      selector: {id: done}
+  - assert_log:
+      tag: AcosFinishStart
+      since_previous_step: false
+      timeout_ms: 5000
+      patterns:
+        - '^Upgrade.onDestroy$'
+  - assert_text:
+      selector: {id: home_title}
+      text: {exact: Home}
+  - assert_not_visible:
+      selector: {id: upgrade_title}
+  - assert_no_crash: {}
