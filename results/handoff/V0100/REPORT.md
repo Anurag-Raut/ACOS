@@ -7278,13 +7278,136 @@ Replace the matching text in `results/release/v0.10.0-NOTES.md`:
 - The opt-out list has an older name, `file_iframe_img_and_android_res_are_refused_and_continue_fails_closed`, that matches no test. The heavy script therefore lists 39 names and runs 38 tests. This branch does not change that entry.
 - The checks ran on the base above, not on later commits of `release/0.10.0`.
 
+## L (r3) · Clean Lead Regression Gate (`v0100/finish-l-r3`)
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-l-r3` from frozen `origin/release/0.10.0` (`f5dd92a7b77dd2898a4ce907f4d8961f8b0d718d`) |
+| Status | **BLOCKED** by `check:status` in Tier 0 and Tier 1: `STATUS.md` records HEAD `91d10b5da`, 15 commits behind `f5dd92a7b` (max 3). No product, fixture, runner, classifier, or scenario files changed |
+| Changed files | `results/handoff/V0100/REPORT.md` only (this section) |
+| Release build | Pass (`acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`) |
+| Fixture builds | Pass: `build-apps.sh`, `service-provider`, `build-negative-apps.sh`, `build-dogfood-apps.sh`, `build-camerax-probe.sh`, `build-rn-hello.sh` + `debug`, `build-fixtures.sh`, `fixtures/build-hostile-probe.sh`. `camerax-probe.apk`, `rn-hello.apk`, `rn-debug.apk` have 0 `./` entries |
+| Rust tests | Final: `2253 passed; 0 failed; 34 ignored` across 171 test targets (169 targets + 2 doc-test targets), `ACOS_S8_LIVE_HOSTILE=1`, `--no-fail-fast`, `.cache/microg` linked |
+| Docs and layout | Pass: `acos-mcp` docs `1 + 4 + 14 = 19 passed`; `modules_doc` `2 passed`; `--test schemas` part of protocol pass; `check-layout: ok` |
+| Framework overlay | Pass: `Ran 5 tests ... OK` |
+| Tier 0 | **FAIL** 6/7: `check:status` fails (stale `STATUS.md`); 0 skipped, 0 false pass |
+| Tier 1 | **FAIL** 27 passed, 18 pinned_failed, 1 failed (`check:status`), 0 skipped, 0 unsupported, 0 quarantined, 0 false pass, 0 expectation_mismatch |
+| WebView heavy | Pass: `HEAVY WEBVIEW: ran_ok=38 skip_lines=0 rc=0` |
+| WebView release engine | Pass: `209 passed; 0 failed; 0 ignored`; `acos-webview` rebuilt hash changed as in L-r2 |
+| Named GMS/bind | Pass: `total=10 passed=4 pinned_failed=6 failed=0 skipped=0 unsupported=0 false_pass=0 expectation_mismatch=0`; both profiles `scripted` and `off`, tokens, push message, denials, and ack records inspected |
+| Scenario inventory | `base=445`, `candidate=505`, `missing=0`; union of 3 disjoint batches equals `candidate` (505/505) |
+| Full `scenario:*` sweep | `297 PASS`, `205 FAIL(pinned)`, `2 FAIL` (baseline-only non-default), `1 UNSUPPORTED` (declared), `0 skipped`, `0 false_pass`, `0 expectation_mismatch` |
+| Determinism | `webview-fair` 6/6 (sweep run 1 + rounds 2–6), `webview-pinch-clamp` 5/5 (sweep run 1 + rounds 2–5) |
+| Mandatory 7 apps | **7/7 `works`**: 5 mandatory apps + Markor + K-9 Mail, pinned SHA-256 matched |
+| Diff/layout hygiene | `git diff --check 1bf2e253a...HEAD` empty; `tools/verify/check-layout.sh` -> `check-layout: ok`; `git diff --check` empty |
+| Raw evidence | `/home/user/acos-evidence/v0100/L-r3/` (outside Git; includes `verify/`, `mandatory7/`, logs, JSON reports, hashes) |
+
+### Blocking failure (`check:status`, Tier 0 and Tier 1)
+
+Both `tools/verify/workability.sh --tier 0/1 --profile release --no-build` runs fail the `check:status` item with:
+
+```text
+status-check: FAIL: STATUS.md HEAD 91d10b5da is 15 commits behind git HEAD f5dd92a7b77dd2898a4ce907f4d8961f8b0d718d (max 3)
+```
+
+`STATUS.md` still claims `HEAD 91d10b5da` (release candidate freeze), while the frozen integration SHA `f5dd92a7b` is 15 commits ahead. L-r2 passed because its branch was within the 3-commit allowance. Fixing this needs a `STATUS.md` update in a lead-owned slice; this gate slice is restricted to appending this report, so it did not edit `STATUS.md`. No other Tier 0/Tier 1 item failed.
+
+### Rust test prerequisite history (preserved)
+
+The first runs ended rc=101 before the final pass. None of the failures is the known `cache_matches_fresh_reads_and_invalidates_on_change` list item:
+
+- `cargo-test-protocol-cli-services-initial.log`: `acos-cli --test crash_button::crash_button_scenario_fails_fast_in_wait_for_with_the_exception` missing `.cache/target/debug/acos-art`; fixed by `cargo build -p acos-art` (debug).
+- `cargo-test-protocol-cli-services-rerun1.log`: `acos-cli --test sandbox_s8::hostile_live_run_is_gated_and_recorded_separately` missing `ACOS_S8_LIVE_HOSTILE=1`; fixed by setting that documented opt-in.
+- `cargo-test-protocol-cli-services-rerun2.log`: `acos-services --test microg_identity` (17 tests) and `--test microg_signature_scope` (4 tests) missing `.cache/microg`; fixed by linking the shared cache.
+- Final `cargo-test-protocol-cli-services.log`: `2253 passed; 0 failed; 34 ignored`.
+
+### Scenario sweep reconciliation
+
+Commands:
+
+```bash
+git grep -l -E '^steps[[:blank:]]*:' 0cc274637 -- 'scenarios/*.yaml' | sed -e 's|^0cc274637:scenarios/|scenario:|' -e 's|\.yaml$||' | sort > base
+tools/verify/workability.sh --tier 2 --profile release --no-build --list --only 'scenario:*' | grep '^scenario:' | sort > candidate
+comm -23 base candidate > missing   # 0 lines
+```
+
+Ran all 505 `scenario:*` IDs in 3 disjoint batches (`results-batch-00..02.json`), merged to `results.json`; `ran` set equals `candidate` (505/505). Totals from merged records: `297 PASS`, `205 FAIL(pinned)`, `2 FAIL`, `1 UNSUPPORTED`, `0 skipped`, `0 false_pass`, `0 expectation_mismatch`.
+
+All 205 pinned negatives reported `FAIL(pinned)` with their expected error code, including `ASSERTION_FAILED 158`, `APP_CRASHED 9`, `ELEMENT_NOT_FOUND 9`, `TIMEOUT 8`, `ELEMENT_OFFSCREEN 5`, `INPUT_NOT_HANDLED 5`, `INVALID_ARGUMENT 4`, `INSUFFICIENT_HOST_EVIDENCE 3`, `SYSTEM_APK_MISSING 2`, `UNSUPPORTED_BACKEND 2`.
+
+Explicit non-pass reconciliation (all 3 are identical to L-r2; no new failure):
+
+| Scenario | Status/code | Failing step and exact cause | Baseline reconciliation |
+|---|---|---|---|
+| `scenario:gles-mesa-host` | `FAIL` / `ASSERTION_FAILED` | Step 1 (`assert_log`): `log assertion did not hold` (requires `ACOS_GUEST_GLES=mesa-host` host GPU provider; non-default baseline-only scenario) | L-r2 same `FAIL`/`ASSERTION_FAILED` and same message |
+| `scenario:v2-art-type-unsupported` | `FAIL` / `INPUT_NOT_HANDLED` | Step 2 (`type`, step index 2): every key event delivered, `finishInputEvent(handled)=false`, `InputConnection.commitText` reports no focused editor; scenario is `engine: rust-vm` mismatch warning on ART (non-default baseline-only) | L-r2 same `FAIL`/`INPUT_NOT_HANDLED` and same message |
+| `scenario:launch-extras-parcelable` | `UNSUPPORTED` / `UNSUPPORTED_ANDROID_API` | Step 0 (`launch`): launch Intent cannot carry the `device` `Parcelable` (`android.os.Bundle`) without the app class loader; declared `expectation: unsupported` | L-r2 same `UNSUPPORTED`/`UNSUPPORTED_ANDROID_API` and same message |
+
+All 35 L-r2 `FAIL` outcomes are now expected or fixed: 33 are now `PASS` or `FAIL(pinned)` with expected code; the remaining 2 are the baseline-only non-default scenarios above. Two new negatives (`negative/webview-nav-abort-wrong`, `negative/webview-teardown-wrong`) are `FAIL(pinned)` with `ASSERTION_FAILED`. `scenario:webview-fair` and `scenario:webview-pinch-clamp` PASS in the sweep and in all determinism repeats.
+
+### Named GMS and bind evidence
+
+`--only 'scenario:gms-*,scenario:negative/gms-*,scenario:same-package-bind,scenario:negative/same-package-bind-wrong'` ran 10 items: `gms-absent`, `gms-fcm-push`, `gms-fcm-token`, `same-package-bind` PASS; 6 negatives `FAIL(pinned)` with expected codes. Inspected artifacts under `verify/20261222T154240Z/`: token replies `first-token-abc123` and `second-token-xyz789`; push `push-msg-1`; acks `req=201 ack=true` and `req=202 ack=false`; profiles `scripted` and `off`; protected/private/missing-grant denial text present. `battery-transitions` PASS and `negative/battery-transitions-wrong` `FAIL(pinned) ASSERTION_FAILED` in the full sweep. MG7/MG7N evidence remains at `/home/user/acos-evidence/v0100/MG7/` and `/home/user/acos-evidence/v0100/MG7N/`.
+
+### Determinism repeats
+
+```bash
+tools/verify/workability.sh --tier 2 --profile release --no-build --only 'scenario:webview-fair'          # runs 2..6
+tools/verify/workability.sh --tier 2 --profile release --no-build --only 'scenario:webview-pinch-clamp'   # runs 2..5
+```
+
+Each repeat: `total=1 passed=1 pinned_failed=0 failed=0 skipped=0 false_pass=0 expectation_mismatch=0`, rc=0. Combined with sweep run 1: `webview-fair` 6/6 and `webview-pinch-clamp` 5/5.
+
+### Mandatory 7-app replay
+
+Command:
+
+```bash
+tools/art-runtime/run-exclusive.sh --task v0100-finish-l-r3 -- tools/guard/guarded.sh --mem 12G --time 1800 -- \
+  python3 tools/compat/run-app-set.py --acos "$CARGO_TARGET_DIR/release/acos" \
+  --apk-dir /home/user/acos/.cache/compat-apks --keep-scratch \
+  --json-out "$E/mandatory7/sweep.json" \
+  --only "Fossify Music Player 1.8.6,Open Camera 1.57,RunnerUp 2.11.0.1,Element X 26.12.0,Wire 4.36.0,Markor 2026.10.0,K-9 Mail 26.0"
+```
+
+Result: **7/7 `works`**, rc=0; all pinned SHA-256 values matched `tools/compat/apps.tsv`:
+
+| App | Result | Tree/taps |
+|---|---|---|
+| Element X 26.12.0 | works | 6 nodes, 2 taps OK |
+| K-9 Mail 26.0 | works | 4 nodes, 2 taps OK |
+| Fossify Music Player 1.8.6 | works | 6 nodes, 2 taps OK |
+| Open Camera 1.57 | works | 6 nodes, 2 taps OK |
+| Wire 4.36.0 | works | 4 nodes, 2 taps OK |
+| Markor 2026.10.0 | works | 4 nodes, 2 taps OK |
+| RunnerUp 2.11.0.1 | works | 20 nodes, 2 taps OK |
+
+Full output, JSON, and copied scratch run are in `/home/user/acos-evidence/v0100/L-r3/mandatory7/`.
+
+### Binary hashes
+
+`binaries.sha256` (initial release build) and `binaries-final.sha256` (after WebView release engine test rebuild; only `acos-webview` changed, as in L-r2):
+
+| Binary | Initial SHA-256 | Final SHA-256 |
+|---|---|---|
+| `acos` | `e83fed98b395cff7892d73393c60fcd6ccbef379710a165512f1cdaee76a486b` | same |
+| `acos-art` | `2077ab37148988833ed14b102a436a44866785c4013922c133d09fdcfd16e343` | same |
+| `acos-mcp` | `2841a8abae346afed6d6699e0102abddb84b8e1dc1e4331a4a8a575471fa6d7e` | same |
+| `acos-netd` | `2b6549bd1283ea71c4ac3d973fb01842df205961fd42e49acf80ad97f2d6142d` | same |
+| `acos-webview` | `a41e84b58b4878f26e337a06876b6a21bc78894bc6aee09052419acac02904f4` | `b6ac58ae7412434bde107df75980f6dd94a998dcd5254771223a69271f98191d` |
+
+### Cleanup
+
+Stopped the `acos-webview` and `acos-netd` daemons bound to `v0100-finish-l-r3` sockets and removed their slice sockets. Removed disposable `.cache/target`, `fixtures/build`, and temporary `.cache` run/test directories. No Android runtime or product file changed. This slice is committed locally only and is **not pushed** because the gate is blocked by `check:status`.
+
 ## G-DOCS · Correct the release documents after G-REV-3 (`v0100/finish-g-docs`)
 
 | Item | Result |
 |---|---|
 | Base | `f5dd92a7b77dd2898a4ce907f4d8961f8b0d718d` (final runtime) |
 | Scope | Documents only: R1 to R5 and R9 corrected; R6, R7, A1 and A2 documented as known limits |
-| Final gates | L (r3) and M stay **pending**. The result fields are in `results/release/v0.10.0-NOTES.md` (Final gates) and `STATUS.md` |
+| Final gates | L (r3) is recorded in the notes, the tracker and `STATUS.md`. M stays **pending** |
+| `check:status` | This slice updates the `STATUS.md` header to `f5dd92a7b`, which removes the cause of the L (r3) block. `tools/verify/status-check.sh` passes on this branch. Tier 0 and Tier 1 did not run again |
 | Binary effect | `docs/AGENT_GUIDE.md` is embedded in `acos-mcp`, and `acos` links that crate. The build ID of `acos`, `acos-mcp` and `acos-webview` also contains the git SHA. These binaries change, but no runtime source changes |
 
 These statements in earlier sections of this report need a correction:
