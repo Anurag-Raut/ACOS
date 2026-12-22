@@ -22,5 +22,8 @@
             android:name=".TargetActivity"
             android:exported="false"
             android:launchMode="singleTop" />
+        <service
+            android:name=".ProbeService"
+            android:exported="false" />
     </application>
 </manifest>

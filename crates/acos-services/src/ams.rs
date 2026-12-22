@@ -121,8 +121,7 @@ pub struct IntentFacts {
     pub clip_data: Option<Parcelable>,
     /// `Intent.getContentUserHint()` (`UserHandle.USER_CURRENT` =-2 when unset).
     pub content_user_hint: i32,
-    /// `Intent.getExtras()`, by value. Only an extra that holds a binder or a
-    /// file descriptor outside a known shape is recorded as [`Extra::Present`].
+    /// `Intent.getExtras()`, by value.
     pub extras: BTreeMap<String, Extra>,
 }
 
@@ -158,10 +157,11 @@ pub enum Extra {
     /// A parcelable extra (a `BluetoothDevice` on `ACTION_FOUND`). The payload
     /// is written with its class name, exactly like `Intent.putExtra(Parcelable)`.
     Parcelable(crate::value::Parcelable),
-    /// Any other binder-free value (an opaque `Serializable`, a list, a float,
-    /// a null): carried as its `writeValue` payload and delivered unchanged.
+    /// Any other value (a `Serializable`, a list, an array, a binder, a float, a
+    /// null): carried as its `writeValue` payload and delivered unchanged.
     Dynamic(crate::value::DynamicValue),
-    /// An extra that exists but has no value ACOS can deliver.
+    /// An extra that exists but has no value ACOS can deliver. Every delivery
+    /// that would carry it is refused; it never becomes null.
     Present,
 }
 
@@ -505,7 +505,7 @@ fn categories_equal(a: &[String], b: &[String]) -> bool {
     set_a == set_b
 }
 
-fn intent_filter_equals(a: &IntentFacts, b: &IntentFacts) -> bool {
+pub(crate) fn intent_filter_equals(a: &IntentFacts, b: &IntentFacts) -> bool {
     a.action == b.action
         && a.data == b.data
         && a.mime_type == b.mime_type
@@ -515,7 +515,7 @@ fn intent_filter_equals(a: &IntentFacts, b: &IntentFacts) -> bool {
         && categories_equal(&a.categories, &b.categories)
 }
 
-fn reduce_extras(bundle: &Bundle) -> BTreeMap<String, Extra> {
+pub(crate) fn reduce_extras(bundle: &Bundle) -> BTreeMap<String, Extra> {
     bundle
         .entries
         .iter()
@@ -524,11 +524,11 @@ fn reduce_extras(bundle: &Bundle) -> BTreeMap<String, Extra> {
 }
 
 /// One decoded `Bundle` value as an [`Extra`].
-pub(crate) fn reduce_extra(value: &Value) -> Extra {
+fn reduce_extra(value: &Value) -> Extra {
     match value {
         Value::Str(Some(s)) | Value::Str8(Some(s)) => Extra::String(s.clone()),
-        Value::StringArray(Some(items)) => {
-            Extra::Strings(items.iter().filter_map(|item| item.clone()).collect())
+        Value::StringArray(Some(items)) if items.iter().all(Option::is_some) => {
+            Extra::Strings(items.iter().flatten().cloned().collect())
         }
         Value::IntArray(Some(items)) => Extra::Ints(items.clone()),
         Value::Int(i) => Extra::Int(*i),
@@ -554,12 +554,12 @@ pub(crate) fn reduce_extra(value: &Value) -> Extra {
             )
         }
         Value::Skipped => Extra::Present,
-        other => crate::parcelable::object_free_dynamic(other)
+        other => crate::parcelable::encodable_dynamic(other)
             .map_or(Extra::Present, Extra::Dynamic),
     }
 }
 
-fn encode_extras(extras: &BTreeMap<String, Extra>) -> Bundle {
+pub(crate) fn encode_extras(extras: &BTreeMap<String, Extra>) -> Bundle {
     let mut bundle = Bundle::new();
     for (key, value) in extras {
         match value {
@@ -585,7 +585,12 @@ fn encode_extras(extras: &BTreeMap<String, Extra>) -> Bundle {
                 )),
             ),
             Extra::Dynamic(value) => bundle.put(key, Value::Dynamic(value.clone())),
-            Extra::Present => bundle.put(key, Value::Skipped),
+            Extra::Present => bundle.put(
+                key,
+                Value::Dynamic(crate::value::DynamicValue::Skipped {
+                    tag: crate::parcelable::val::NULL,
+                }),
+            ),
         }
     }
     bundle
@@ -5185,6 +5190,7 @@ pub fn dispatch_with_caller(
             }
             Vec::new()
         }
+        "unbindFinished" if state.host_services.enabled => Vec::new(),
         "stopServiceToken" if state.host_services.enabled => {
             let token = value(1)
                 .and_then(Value::as_binder)

@@ -468,20 +468,7 @@ impl SenderTable {
 /// The bundle `FLAG_UPDATE_CURRENT` stored, as intent extras.
 #[must_use]
 pub fn bundle_extras(bundle: &Bundle) -> BTreeMap<String, Extra> {
-    let mut out = BTreeMap::new();
-    for (key, value) in &bundle.entries {
-        let extra = match value {
-            crate::value::Value::StringArray(Some(items)) => Extra::Strings(
-                items
-                    .iter()
-                    .map(|s| s.clone().unwrap_or_default())
-                    .collect(),
-            ),
-            other => crate::ams::reduce_extra(other),
-        };
-        out.insert(key.clone(), extra);
-    }
-    out
+    crate::ams::reduce_extras(bundle)
 }
 
 /// The binder id of a sender node.

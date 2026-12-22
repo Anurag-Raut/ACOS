@@ -127,44 +127,22 @@ pub fn decode(class: &str, bytes: &[u8]) -> Result<Parcelable> {
 /// The `Intent` payload for an intent the host recorded as [`IntentFacts`].
 ///
 /// `mExtras` is reproduced from the recorded extras. An extra whose value ACOS
-/// recorded only as *present* (it holds a binder or a file descriptor) is a
-/// structured refusal: dropping it silently would launch the
-/// activity without data the caller sent.
+/// recorded only as *present* is a structured refusal: dropping it silently
+/// would launch the activity without data the caller sent.
 ///
 /// # Errors
 /// [`ServiceError::UnsupportedParcelable`] for an extra with no recorded value.
 pub fn intent(facts: &IntentFacts) -> Result<Parcelable> {
-    let mut bundle = Bundle::new();
-    for (key, extra) in &facts.extras {
-        let value = match extra {
-            Extra::String(s) => Value::Str(Some(s.clone())),
-            Extra::Int(i) => Value::Int(*i),
-            Extra::Long(l) => Value::Long(*l),
-            Extra::Short(i) => Value::Int(i32::from(*i)),
-            Extra::Bool(b) => Value::Bool(*b),
-            Extra::Strings(items) => {
-                Value::StringArray(Some(items.iter().cloned().map(Some).collect()))
-            }
-            Extra::Ints(items) => Value::IntArray(Some(items.clone())),
-            Extra::Bytes(bytes) => Value::ByteArray(Some(bytes.clone())),
-            Extra::ByteArrays(arrays) => Value::ObjectArray(Some(
-                arrays
-                    .iter()
-                    .cloned()
-                    .map(|bytes| Value::ByteArray(Some(bytes)))
-                    .collect(),
-            )),
-            Extra::Bundle(nested) => Value::Bundle(Some(nested.clone())),
-            Extra::Parcelable(payload) => Value::Parcelable(payload.clone()),
-            Extra::Dynamic(value) => Value::Dynamic(value.clone()),
-            Extra::Present => {
-                return Err(ServiceError::UnsupportedParcelable {
-                    class: format!("intent extra `{key}` (ACOS recorded no value)"),
-                })
-            }
-        };
-        bundle.put(key.clone(), value);
+    if let Some((key, _)) = facts
+        .extras
+        .iter()
+        .find(|(_, extra)| matches!(extra, Extra::Present))
+    {
+        return Err(ServiceError::UnsupportedParcelable {
+            class: format!("intent extra `{key}` (ACOS recorded no value)"),
+        });
     }
+    let bundle = crate::ams::encode_extras(&facts.extras);
     Ok(intent_payload_with_data(
         facts.action.as_deref(),
         facts.data.as_deref(),

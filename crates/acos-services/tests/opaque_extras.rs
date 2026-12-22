@@ -13,8 +13,12 @@ use acos_services::ams::{
 };
 use acos_services::atms::AtmsState;
 use acos_services::client_transaction as ctx;
+use acos_services::host::PendingDelivery;
 use acos_services::parcelable::{self, val, INTENT_CLASS};
 use acos_services::pending_intent::{FillIn, FLAG_MUTABLE, TYPE_ACTIVITY};
+use acos_services::pms::{AppInfo, ServiceInfo};
+use acos_services::service_bind::HostServices;
+use acos_services::service_start::ProcessHandle;
 use acos_services::value::{DynamicValue, Parcelable, Value};
 use acos_services::{codec, ServiceError};
 
@@ -73,14 +77,131 @@ fn list_value() -> Vec<u8> {
     })
 }
 
+/// A value without a length word: the tag, then the body.
+fn plain_value(tag: i32, body: impl FnOnce(&mut Parcel)) -> Vec<u8> {
+    let mut out = Parcel::new();
+    out.write_int32(tag);
+    body(&mut out);
+    out.marshall()
+}
+
+/// A `Parcelable[]` of one app element and one null (`writeParcelableArray`).
+fn app_array_value() -> Vec<u8> {
+    value(val::PARCELABLEARRAY, |p| {
+        p.write_int32(2);
+        p.write_string16(ENUM_CLASS).unwrap();
+        p.write_string16("SECOND").unwrap();
+        p.write_string16_opt(None).unwrap();
+    })
+}
+
+/// A `Parcelable[]` whose class has a codec.
+fn point_array_value() -> Vec<u8> {
+    value(val::PARCELABLEARRAY, |p| {
+        p.write_int32(3);
+        for (x, y) in [(3, 4), (5, 6)] {
+            p.write_string16("android.graphics.Point").unwrap();
+            p.write_int32(x);
+            p.write_int32(y);
+        }
+        p.write_string16_opt(None).unwrap();
+    })
+}
+
+/// A list of lists: every nested value carries its own tag and length.
+fn nested_list_value() -> Vec<u8> {
+    value(val::LIST, |p| {
+        p.write_int32(3);
+        p.write_raw_bytes(&list_value());
+        p.write_raw_bytes(&plain_value(val::SHORT, |p| p.write_int32(-7)));
+        p.write_raw_bytes(&value_null());
+    })
+}
+
 /// One key per value; the keys ascend by `String.hashCode`, as `ArrayMap` does.
 fn entries() -> Vec<(&'static str, Vec<u8>)> {
+    let ints = |tag, items: &[i32]| {
+        plain_value(tag, |p| {
+            p.write_int32(items.len() as i32);
+            items.iter().for_each(|item| p.write_int32(*item));
+        })
+    };
     vec![
         ("a", enum_value()),
         ("b", nested_value()),
         ("c", serializable_value()),
         ("d", list_value()),
         ("e", value_null()),
+        ("f", plain_value(val::BYTE, |p| p.write_int32(-2))),
+        ("g", plain_value(val::SHORT, |p| p.write_int32(-300))),
+        ("h", plain_value(val::CHAR, |p| p.write_int32(0x20ac))),
+        ("i", plain_value(val::LONG, |p| p.write_int64(5_000_000_000))),
+        ("j", plain_value(val::FLOAT, |p| p.write_int32(1.5_f32.to_bits() as i32))),
+        ("k", plain_value(val::DOUBLE, |p| p.write_int64(2.5_f64.to_bits() as i64))),
+        ("l", plain_value(val::BOOLEAN, |p| p.write_int32(1))),
+        (
+            "m",
+            plain_value(val::BYTEARRAY, |p| p.write_byte_array(Some(&[1, 2, 3])).unwrap()),
+        ),
+        ("n", ints(val::BOOLEANARRAY, &[1, 0, 1])),
+        ("o", ints(val::SHORTARRAY, &[7, -7])),
+        ("p", ints(val::CHARARRAY, &[0x41, 0x20ac])),
+        (
+            "q",
+            plain_value(val::LONGARRAY, |p| {
+                p.write_int32(2);
+                p.write_int64(5_000_000_000);
+                p.write_int64(-1);
+            }),
+        ),
+        (
+            "r",
+            ints(val::FLOATARRAY, &[1.5_f32.to_bits() as i32, (-0.0_f32).to_bits() as i32]),
+        ),
+        (
+            "s",
+            plain_value(val::DOUBLEARRAY, |p| {
+                p.write_int32(1);
+                p.write_int64(2.5_f64.to_bits() as i64);
+            }),
+        ),
+        (
+            "t",
+            plain_value(val::CHARSEQUENCEARRAY, |p| {
+                p.write_int32(2);
+                p.write_int32(1);
+                p.write_string8("plain").unwrap();
+                p.write_int32(1);
+                p.write_string8_opt(None).unwrap();
+            }),
+        ),
+        (
+            "u",
+            plain_value(val::STRINGARRAY, |p| {
+                p.write_int32(2);
+                p.write_string16("one").unwrap();
+                p.write_string16_opt(None).unwrap();
+            }),
+        ),
+        ("v", app_array_value()),
+        ("w", point_array_value()),
+        ("x", nested_list_value()),
+        (
+            "y",
+            plain_value(val::PERSISTABLEBUNDLE, |p| {
+                p.write_raw_bytes(&bundle_wire(&[(
+                    "k",
+                    plain_value(val::INTEGER, |p| p.write_int32(1)),
+                )]));
+            }),
+        ),
+        (
+            "z",
+            plain_value(val::SIZEF, |p| {
+                p.write_int32(1.5_f32.to_bits() as i32);
+                p.write_int32(2.5_f32.to_bits() as i32);
+            }),
+        ),
     ]
 }
 
@@ -187,12 +308,15 @@ fn unknown_values_round_trip_byte_for_byte() {
 #[test]
 fn a_body_with_a_binder_or_a_descriptor_is_refused() {
     let fd = acos_parcel::ParcelFd::memfd("opaque-extras").expect("memfd");
-    for tag in [val::PARCELABLE, val::SERIALIZABLE] {
+    for tag in [val::PARCELABLE, val::SERIALIZABLE, val::PARCELABLEARRAY] {
         for with_fd in [false, true] {
             let mut parcel = Parcel::new();
             parcel.write_int32(tag);
             parcel.write_int32(0);
             let start = parcel.data_size();
+            if tag == val::PARCELABLEARRAY {
+                parcel.write_int32(1);
+            }
             parcel.write_string16(ENUM_CLASS).unwrap();
             if with_fd {
                 parcel.write_file_descriptor(fd.as_fd()).unwrap();
@@ -225,7 +349,7 @@ fn an_object_after_the_body_does_not_refuse_it() {
 
 #[test]
 fn a_length_beyond_the_parcel_is_refused() {
-    for mut wire in [enum_value(), serializable_value()] {
+    for mut wire in [enum_value(), serializable_value(), app_array_value()] {
         let declared = i32::from_le_bytes(wire[4..8].try_into().unwrap());
         wire[4..8].copy_from_slice(&(declared + 4).to_le_bytes());
         let error = parcelable::read_dynamic(&mut rewound(&wire)).expect_err("too long");
@@ -364,25 +488,268 @@ fn a_broadcast_delivers_the_extras() {
 }
 
 #[test]
-fn an_extra_that_holds_a_binder_is_not_claimed_as_deliverable() {
+fn a_styled_element_and_an_impossible_count_are_refused() {
+    let styled = plain_value(val::CHARSEQUENCEARRAY, |p| {
+        p.write_int32(1);
+        p.write_int32(0);
+        p.write_string8("styled").unwrap();
+        p.write_int32(0);
+    });
+    let error = parcelable::read_dynamic(&mut rewound(&styled)).expect_err("spans have no length");
+    assert!(matches!(error, ServiceError::UnsupportedParcelable { .. }), "{error:?}");
+    for tag in [val::FLOATARRAY, val::DOUBLEARRAY, val::LONGARRAY, val::CHARSEQUENCEARRAY] {
+        let wire = plain_value(tag, |p| p.write_int32(i32::MAX));
+        parcelable::read_dynamic(&mut rewound(&wire)).expect_err("the count passes the parcel");
+    }
+}
+
+/// An intent with a raw binder and a list that holds one, as the codec reads it.
+fn binder_intent() -> IntentFacts {
     let mut bundle = acos_services::Bundle::new();
     bundle.put("binder", Value::Binder(Some(BinderId(31))));
     bundle.put(
         "list",
-        Value::List(Some(vec![Value::Binder(Some(BinderId(31)))])),
+        Value::List(Some(vec![Value::Binder(Some(BinderId(32)))])),
     );
-    let mut intent = IntentFacts::default().to_parcelable();
+    let mut parcel = Parcel::new();
+    parcelable::write_bundle(&mut parcel, Some(&bundle)).unwrap();
+    parcel.set_data_position(0);
+    let declared = parcel.read_int32().unwrap() as usize;
+    assert_eq!(
+        declared,
+        parcel.data_size() - 8 + 2 * 4,
+        "the length counts the stability record of each binder"
+    );
+    let mut intent = IntentFacts::explicit(PACKAGE, TARGET).to_parcelable();
     let Parcelable::Ordered { class, values } = &mut intent else {
         panic!("an Intent is ordered");
     };
     assert_eq!(class, INTENT_CLASS);
     values[parcelable::INTENT_EXTRAS] = Value::Bundle(Some(bundle));
-    let facts = IntentFacts::from_parcelable(&intent);
-    assert_eq!(facts.extras.get("binder"), Some(&Extra::Present));
-    assert_eq!(facts.extras.get("list"), Some(&Extra::Present));
-    ctx::intent(&facts).expect_err("a launch without the binder would be a false delivery");
+    IntentFacts::from_parcelable(&intent)
+}
+
+fn assert_delivers_the_binders(path: &str, data: &Parcel) {
+    let ids: Vec<u64> = data.binder_ids().into_iter().map(|id| id.0).collect();
+    assert!(ids.contains(&31) && ids.contains(&32), "{path}: {ids:?}");
+}
+
+#[test]
+fn raw_binder_extras_are_delivered_by_every_path() {
+    let intent = binder_intent();
+    let mut launch = Parcel::new();
+    parcelable::write_payload(&mut launch, &ctx::intent(&intent).expect("a launch")).unwrap();
+    assert_delivers_the_binders("startActivity", &launch);
+
+    let mut atms = atms();
+    atms.ams
+        .register_receiver(0x77, PACKAGE, vec!["ping".into()], vec![], 0);
+    let mut ping = intent.clone();
+    ping.component = None;
+    ping.action = Some("ping".into());
+    atms.ams
+        .broadcast(&ping, 0, 0, None, &BroadcastSender::system())
+        .expect("broadcast");
+    let delivery = atms.ams.pending_receivers[0].receiver_delivery().unwrap();
+    assert_delivers_the_binders("performReceive", &delivery.data);
+
+    assert_delivers_the_binders("scheduleServiceArgs", &start(&mut services(), &intent)[1].data);
+    assert_delivers_the_binders(
+        "scheduleBindService",
+        &bind(&mut services(), CLIENT, &intent).unwrap()[1].data,
+    );
+}
+
+#[test]
+fn an_extra_without_a_value_is_refused_by_every_path_and_never_null() {
+    let mut intent = IntentFacts::explicit(PACKAGE, TARGET);
+    intent.extras.insert("lost".into(), Extra::Present);
+    ctx::intent(&intent).expect_err("a launch without the value would be a false delivery");
 
     let mut merged = IntentFacts::explicit(PACKAGE, TARGET);
-    merged.fill_in(&facts, 0);
+    merged.fill_in(&intent, 0);
     ctx::intent(&merged).expect_err("a fill-in must not turn the missing value into null");
+
+    let mut atms = atms();
+    atms.ams
+        .register_receiver(0x77, PACKAGE, vec!["ping".into()], vec![], 0);
+    let mut ping = intent.clone();
+    ping.component = None;
+    ping.action = Some("ping".into());
+    atms.ams
+        .broadcast(&ping, 0, 0, None, &BroadcastSender::system())
+        .expect("broadcast");
+    atms.ams.pending_receivers[0]
+        .receiver_delivery()
+        .expect_err("performReceive");
+
+    let mut started = services();
+    assert!(start(&mut started, &intent).is_empty());
+    assert_eq!(started.starts.events()[0].kind, "delivery_failed");
+    let mut bound = services();
+    let error = bind(&mut bound, CLIENT, &intent).expect_err("scheduleBindService");
+    assert!(matches!(error, ServiceError::UnsupportedParcelable { .. }), "{error:?}");
+    assert!(bound.services.is_empty());
+}
+
+const THREAD: u64 = 0x1000;
+const SERVICE_TOKEN: BinderId = BinderId(0x2000);
+/// `IServiceConnection` binders of two client processes (tags 2 and 3).
+const CLIENT: u64 = (1 << 32) | (2 << 34) | 7;
+const OTHER_CLIENT: u64 = (1 << 32) | (3 << 34) | 8;
+const PUBLISHED: u64 = 0x3000;
+
+fn services() -> HostServices {
+    let mut services = HostServices::new();
+    services.enabled = true;
+    services
+}
+
+fn service_infos() -> (ServiceInfo, AppInfo) {
+    (
+        ServiceInfo {
+            name: TARGET.into(),
+            package_name: PACKAGE.into(),
+            process_name: PACKAGE.into(),
+            permission: String::new(),
+            exported: true,
+            enabled: true,
+            flags: 0,
+            foreground_service_type: 0,
+            meta_data: Vec::new(),
+        },
+        AppInfo::hello_views_fallback(std::path::Path::new("/data/app/probe.apk")),
+    )
+}
+
+fn start(services: &mut HostServices, intent: &IntentFacts) -> Vec<PendingDelivery> {
+    let key = format!("{PACKAGE}/{TARGET}");
+    services.record_start(PACKAGE, TARGET, intent, false, Some(1));
+    services.apply_starts(
+        &[ProcessHandle {
+            tag: 1,
+            package: PACKAGE.into(),
+            thread: THREAD,
+        }],
+        &[(key.clone(), service_infos())].into(),
+        &[(key, SERVICE_TOKEN)].into(),
+        std::time::Instant::now(),
+    )
+}
+
+fn bind(
+    services: &mut HostServices,
+    connection: u64,
+    intent: &IntentFacts,
+) -> acos_services::Result<Vec<PendingDelivery>> {
+    let (service, app) = service_infos();
+    services.bind(
+        &manifests().packages[0].activities[0],
+        SERVICE_TOKEN,
+        connection,
+        intent,
+        &service,
+        &app,
+        Some((1, THREAD)),
+        true,
+    )
+}
+
+fn methods(deliveries: &[PendingDelivery]) -> Vec<&str> {
+    deliveries.iter().map(|d| d.method.as_str()).collect()
+}
+
+/// The `rebind` argument of a `scheduleBindService` and its Intent.
+fn bind_arguments(delivery: &PendingDelivery) -> (IntentFacts, bool) {
+    let method = acos_aidl::lookup_by_name("android.app.IApplicationThread", &delivery.method)
+        .expect("the image's table");
+    let mut data = delivery.data.clone();
+    data.set_data_position(0);
+    data.enforce_interface(&delivery.interface).unwrap();
+    let args = codec::read_args(&mut data, &method.args, &delivery.interface, &delivery.method)
+        .expect("the delivery decodes");
+    (
+        IntentFacts::from_parcelable(args[1].as_parcelable().expect("an Intent")),
+        args.get(2) == Some(&Value::Bool(true)),
+    )
+}
+
+#[test]
+fn a_started_service_gets_the_extras() {
+    let out = start(&mut services(), &received_intent("start"));
+    assert_eq!(methods(&out), ["scheduleCreateService", "scheduleServiceArgs"]);
+    assert_delivers_the_extras("onStartCommand", &out[1].data.marshall());
+}
+
+#[test]
+fn a_bound_service_gets_the_whole_first_intent_in_every_callback() {
+    let mut services = services();
+    let mut first = received_intent("bind");
+    first.data = Some("content://probe/1".into());
+    first.mime_type = Some("text/plain".into());
+    first.categories = vec!["dev.acos.CATEGORY".into()];
+    let out = bind(&mut services, CLIENT, &first).unwrap();
+    assert_eq!(methods(&out), ["scheduleCreateService", "scheduleBindService"]);
+    assert_delivers_the_extras("onBind", &out[1].data.marshall());
+    assert_eq!(bind_arguments(&out[1]), (first.clone(), false));
+    let published = services
+        .publish_service(SERVICE_TOKEN.0, &first, PUBLISHED)
+        .unwrap()
+        .unwrap();
+    assert_eq!(methods(&published), ["connected"]);
+
+    start(&mut services, &IntentFacts::explicit(PACKAGE, TARGET));
+    let (out, gone) = services.unbind(CLIENT);
+    assert_eq!(methods(&out), ["scheduleUnbindService"]);
+    assert!(gone.is_empty(), "the start keeps the service");
+    assert_eq!(bind_arguments(&out[0]).0, first, "onUnbind");
+    assert!(services
+        .unbind_finished(SERVICE_TOKEN.0, &first)
+        .unwrap()
+        .is_empty());
+
+    let mut second = first.clone();
+    second.extras = [("other".to_string(), Extra::Int(1))].into();
+    let out = bind(&mut services, OTHER_CLIENT, &second).unwrap();
+    assert_eq!(methods(&out), ["connected", "scheduleBindService"]);
+    assert_eq!(
+        bind_arguments(&out[1]),
+        (first, true),
+        "onRebind gets the first Intent; extras do not make a new binding"
+    );
+}
+
+#[test]
+fn a_second_client_shares_a_binding_only_when_the_filter_is_equal() {
+    let mut services = services();
+    let first = received_intent("bind");
+    bind(&mut services, CLIENT, &first).unwrap();
+    services
+        .publish_service(SERVICE_TOKEN.0, &first, PUBLISHED)
+        .unwrap();
+
+    let mut other_extras = first.clone();
+    other_extras.extras.clear();
+    let out = bind(&mut services, OTHER_CLIENT, &other_extras).unwrap();
+    assert_eq!(methods(&out), ["connected"], "onBind does not run again");
+
+    let mut other_action = other_extras.clone();
+    other_action.action = Some("other".into());
+    let out = bind(&mut services, OTHER_CLIENT, &other_action).unwrap();
+    assert_eq!(methods(&out), ["scheduleBindService"]);
+    assert_eq!(bind_arguments(&out[0]), (other_action, false));
+}
+
+#[test]
+fn a_service_whose_on_unbind_returned_false_gets_no_rebind() {
+    let mut services = services();
+    let first = received_intent("bind");
+    bind(&mut services, CLIENT, &first).unwrap();
+    services
+        .publish_service(SERVICE_TOKEN.0, &first, PUBLISHED)
+        .unwrap();
+    start(&mut services, &IntentFacts::explicit(PACKAGE, TARGET));
+    services.unbind(CLIENT);
+    let out = bind(&mut services, OTHER_CLIENT, &first).unwrap();
+    assert_eq!(methods(&out), ["connected"]);
 }

@@ -6,9 +6,10 @@
 version: 1
 name: opaque-extras
 description: >-
-  Send an enum Parcelable, a nested Parcelable and a Serializable through
-  startActivityForResult, onNewIntent, the activity result and a PendingIntent
-  fill-in, and read each one back in the app.
+  Send an enum Parcelable, a nested Parcelable, a Serializable, a short, a
+  long[], a Parcelable[] and a raw binder through startActivityForResult,
+  onNewIntent, the activity result, a PendingIntent fill-in, startService and
+  bindService, and read each one back in the app.
 app: fixtures/build/apps/opaque-extras-probe.apk
 engine: native-preferred
 fallback: forbid
@@ -29,32 +30,48 @@ steps:
       selector: {id: start}
       timeout_ms: 5000
   - tap:
+      selector: {id: bind}
+  - assert_text:
+      selector: {id: result}
+      text: {exact: "probe choice=SECOND args=true/bind/FIRST note=bind/42 small=7 longs=[5000000000, -1] choices=[FIRST, SECOND] remote=true"}
+  # The second bind has other extras and the same filter: onRebind must get the
+  # Intent of the first bind.
+  - tap:
+      selector: {id: rebind}
+  - assert_text:
+      selector: {id: result}
+      text: {exact: "rebind probe choice=SECOND args=true/bind/FIRST note=bind/42 small=7 longs=[5000000000, -1] choices=[FIRST, SECOND] remote=true"}
+  - tap:
       selector: {id: start}
   - assert_text:
       selector: {id: received}
-      text: {exact: "choice=SECOND args=true/start/FIRST note=start/42"}
+      text: {exact: "choice=SECOND args=true/start/FIRST note=start/42 small=7 longs=[5000000000, -1] choices=[FIRST, SECOND] remote=true"}
   - tap:
       selector: {id: again}
   - assert_text:
       selector: {id: received}
-      text: {exact: "choice=SECOND args=true/again/FIRST note=again/42"}
+      text: {exact: "choice=SECOND args=true/again/FIRST note=again/42 small=7 longs=[5000000000, -1] choices=[FIRST, SECOND] remote=true"}
   - tap:
       selector: {id: finish}
   - assert_text:
       selector: {id: result}
-      text: {exact: "choice=SECOND args=true/result/FIRST note=result/42"}
+      text: {exact: "choice=SECOND args=true/result/FIRST note=result/42 small=7 longs=[5000000000, -1] choices=[FIRST, SECOND] remote=true"}
   - tap:
       selector: {id: pending}
   - assert_text:
       selector: {id: received}
-      text: {exact: "choice=SECOND args=true/fill-in/FIRST note=fill-in/42"}
+      text: {exact: "choice=SECOND args=true/fill-in/FIRST note=fill-in/42 small=7 longs=[5000000000, -1] choices=[FIRST, SECOND] remote=true"}
   - assert_log:
       tag: AcosOpaqueExtras
       since_previous_step: false
       ordered: true
       patterns:
-        - '^getIntent choice=SECOND args=true/start/FIRST note=start/42$'
-        - '^onNewIntent choice=SECOND args=true/again/FIRST note=again/42$'
-        - '^onActivityResult 7 choice=SECOND args=true/result/FIRST note=result/42$'
-        - '^getIntent choice=SECOND args=true/fill-in/FIRST note=fill-in/42$'
+        - '^onStartCommand null choice=SECOND args=true/service/FIRST note=service/42 small=7 longs=\[5000000000, -1\] choices=\[FIRST, SECOND\] remote=true$'
+        - '^onBind probe choice=SECOND args=true/bind/FIRST note=bind/42 small=7 longs=\[5000000000, -1\] choices=\[FIRST, SECOND\] remote=true$'
+        - '^onUnbind probe choice=SECOND args=true/bind/FIRST note=bind/42 small=7 longs=\[5000000000, -1\] choices=\[FIRST, SECOND\] remote=true$'
+        - '^onRebind probe choice=SECOND args=true/bind/FIRST note=bind/42 small=7 longs=\[5000000000, -1\] choices=\[FIRST, SECOND\] remote=true$'
+        - '^getIntent choice=SECOND args=true/start/FIRST note=start/42 small=7 longs=\[5000000000, -1\] choices=\[FIRST, SECOND\] remote=true$'
+        - '^onNewIntent choice=SECOND args=true/again/FIRST note=again/42 small=7 longs=\[5000000000, -1\] choices=\[FIRST, SECOND\] remote=true$'
+        - '^onActivityResult 7 choice=SECOND args=true/result/FIRST note=result/42 small=7 longs=\[5000000000, -1\] choices=\[FIRST, SECOND\] remote=true$'
+        - '^getIntent choice=SECOND args=true/fill-in/FIRST note=fill-in/42 small=7 longs=\[5000000000, -1\] choices=\[FIRST, SECOND\] remote=true$'
   - assert_no_crash: {}

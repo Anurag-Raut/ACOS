@@ -2380,13 +2380,14 @@ impl Peer {
                 state.txn_delivered = true;
             }
             let seq = self.next_launch_seq();
+            let exported = self.export_for_process(tag, &parcel);
             let mut frame = frame_from_parcel(
                 F_TXN,
                 &Frame {
                     seq,
                     ..Default::default()
                 },
-                &parcel,
+                &exported,
             );
             frame.target = u64::from(wire);
             frame.code = SCHEDULE_TRANSACTION_CODE;
@@ -2582,13 +2583,14 @@ impl Peer {
                     state.txn_delivered = true;
                 }
                 let seq = self.next_launch_seq();
+                let exported = self.export_for_process(tag, &parcel);
                 let mut frame = frame_from_parcel(
                     F_TXN,
                     &Frame {
                         seq,
                         ..Default::default()
                     },
-                    &parcel,
+                    &exported,
                 );
                 frame.target = u64::from(wire);
                 frame.code = SCHEDULE_TRANSACTION_CODE;

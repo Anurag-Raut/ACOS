@@ -295,7 +295,7 @@ fn bundle_for_dispatch(decoded: DecodedBundle, getter: &str) -> Result<crate::va
             interface: "android.app.job.JobParameters".into(),
             code: 0,
             method: format!(
-                "{getter} (the job's non-empty extras hold a value ACOS cannot decode, such as a nested PersistableBundle, so it is not dispatched with cleared extras)"
+                "{getter} (the job's non-empty extras hold a value ACOS cannot decode, such as styled text, so it is not dispatched with cleared extras)"
             ),
         }),
     }
@@ -718,7 +718,7 @@ mod tests {
         let payload_start = parcel.data_size();
         parcel.write_int32(1);
         parcel.write_string16("nested").unwrap();
-        parcel.write_int32(25);
+        parcel.write_int32(10);
         parcel.write_int32(0);
         parcel.write_int32(parcelable::BUNDLE_MAGIC as i32);
         let payload_end = parcel.data_size();

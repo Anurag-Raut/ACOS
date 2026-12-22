@@ -54,7 +54,6 @@
 use acos_parcel::{BinderId, Parcel};
 
 use crate::ams::{DeclaredComponent, IntentFacts};
-use crate::client_transaction;
 use crate::error::{Result, ServiceError};
 use crate::host::PendingDelivery;
 use crate::pms::{AppInfo, ServiceInfo};
@@ -93,25 +92,31 @@ pub struct ServiceConnection {
     /// brings the service up and keeps it up
     /// (`ServiceRecord.hasAutoCreateConnections`).
     pub auto_create: bool,
+    /// Index of its [`IntentBinding`] in [`BoundService::bindings`]. One
+    /// `IServiceConnection` has one entry per binding it uses.
+    pub binding: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BoundIntentFilter {
-    pub action: Option<String>,
-    pub data: Option<String>,
-    pub mime_type: Option<String>,
-    pub categories: Vec<String>,
-}
-
-impl BoundIntentFilter {
-    fn from_facts(facts: &IntentFacts) -> Self {
-        Self {
-            action: facts.action.clone(),
-            data: facts.data.clone(),
-            mime_type: facts.mime_type.clone(),
-            categories: facts.categories.clone(),
-        }
-    }
+/// The binding of a service to one Intent (AOSP `IntentBindRecord`).
+///
+/// AOSP keys the records by `Intent.FilterComparison`: two binds with equal
+/// action, data, type, identifier, package, component and categories share one
+/// record, whatever their extras are. The service sees the Intent of the
+/// **first** bind in `onBind`, `onRebind` and `onUnbind`, extras included.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntentBinding {
+    /// The first bind's Intent, as the caller sent it.
+    pub intent: IntentFacts,
+    /// `onBind` was requested. It runs once; later binds get the same binder.
+    pub requested: bool,
+    /// The service has not been told to unbind since the last bind or rebind.
+    pub has_bound: bool,
+    /// The app published the result of `onBind`.
+    pub received: bool,
+    /// The binder `Service.onBind` returned (`0` until then, and for null).
+    pub binder: u64,
+    /// `onUnbind` returned true, so the next client is an `onRebind`.
+    pub do_rebind: bool,
 }
 
 /// One bound service (AOSP `ServiceRecord`, reduced to what a session needs).
@@ -119,7 +124,7 @@ impl BoundIntentFilter {
 /// The record lives from the first `bindService` until the last connection
 /// leaves **and** the service has been stopped in the app, or until the owning
 /// process dies.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoundService {
     /// Owning package.
     pub package: String,
@@ -134,19 +139,14 @@ pub struct BoundService {
     /// `scheduleCreateService` was delivered (the app has the service in
     /// `mServices`).
     pub created: bool,
-    /// `scheduleBindService` was delivered (`onBind` is about to run).
-    pub bound: bool,
-    /// The binder `Service.onBind` returned (`0` until `publishService`).
-    pub binder: u64,
-    pub published: bool,
+    /// One record per distinct bind Intent. A record stays until the service
+    /// goes, so indices are stable.
+    pub bindings: Vec<IntentBinding>,
     /// The process tag that owns the service, once it attached.
     pub owner_tag: Option<u32>,
     /// The owner's `IApplicationThread` (the delivery target for
     /// `scheduleUnbindService`/`scheduleStopService`), once it attached.
     pub app_thread: u64,
-    /// The `bindSeq` the last `scheduleBindService` carried.
-    pub bind_seq: i64,
-    pub intent_filter: BoundIntentFilter,
     /// Host-owned record for a synthetic service whose binder is a host node.
     pub host_owned: bool,
 }
@@ -156,6 +156,44 @@ impl BoundService {
     #[must_use]
     pub fn key(&self) -> String {
         format!("{}/{}", self.package, self.class)
+    }
+
+    /// AOSP `retrieveAppBindingLocked` plus the new `ConnectionRecord`: record
+    /// `connection` on the binding for `intent`, creating the binding for the
+    /// first such Intent. Returns the binding and whether the connection is new
+    /// to it.
+    fn connect(&mut self, connection: u64, auto_create: bool, intent: &IntentFacts) -> (usize, bool) {
+        let binding = self.binding_of(intent).unwrap_or_else(|| {
+            self.bindings.push(IntentBinding {
+                intent: intent.clone(),
+                requested: false,
+                has_bound: false,
+                received: false,
+                binder: 0,
+                do_rebind: false,
+            });
+            self.bindings.len() - 1
+        });
+        if let Some(existing) = self
+            .connections
+            .iter_mut()
+            .find(|c| c.binder == connection && c.binding == binding)
+        {
+            existing.auto_create |= auto_create;
+            return (binding, false);
+        }
+        self.connections.push(ServiceConnection {
+            binder: connection,
+            auto_create,
+            binding,
+        });
+        (binding, true)
+    }
+
+    fn binding_of(&self, intent: &IntentFacts) -> Option<usize> {
+        self.bindings
+            .iter()
+            .position(|b| crate::ams::intent_filter_equals(&b.intent, intent))
     }
 
     /// The component the caller sees in `connected(ComponentName, …)`.
@@ -268,6 +306,7 @@ impl HostServices {
                 detail: "a null IServiceConnection cannot be bound".into(),
             });
         }
+        crate::parcelable::write_intent(&mut Parcel::new(), &intent.to_parcelable())?;
         self.dead_connections.retain(|c| *c != connection);
         self.starts.note_manifest_facts(
             &resolved.package,
@@ -277,22 +316,7 @@ impl HostServices {
         );
         let key = format!("{}/{}", resolved.package, resolved.class);
         if let Some(record) = self.services.iter_mut().find(|s| s.key() == key) {
-            let is_new = !record.connections.iter().any(|c| c.binder == connection);
-            if is_new {
-                record.connections.push(ServiceConnection {
-                    binder: connection,
-                    auto_create,
-                });
-            } else if let Some(existing) = record
-                .connections
-                .iter_mut()
-                .find(|c| c.binder == connection)
-            {
-                existing.auto_create |= auto_create;
-            }
-            if !record.bound {
-                record.intent_filter = BoundIntentFilter::from_facts(intent);
-            }
+            let (binding, is_new) = record.connect(connection, auto_create, intent);
             let mut out = Vec::new();
             let existing_token = BinderId(record.token);
             if let Some((tag, thread)) = app_thread.filter(|_| auto_create || record.created) {
@@ -306,13 +330,22 @@ impl HostServices {
                     &mut self.next_bind_seq,
                 )?);
             }
-            if is_new && record.published {
+            if is_new && record.bindings[binding].received {
                 out.push(connected_delivery_for(
                     record,
                     connection,
-                    record.binder,
+                    record.bindings[binding].binder,
                     false,
                 )?);
+                let first_client = record
+                    .connections
+                    .iter()
+                    .filter(|c| c.binding == binding)
+                    .map(|c| crate::atms::process_tag_of(c.binder))
+                    .all(|tag| tag == crate::atms::process_tag_of(connection));
+                if first_client && record.bindings[binding].do_rebind {
+                    out.push(bind_delivery(record, binding, true, &mut self.next_bind_seq)?);
+                }
             }
             return Ok(out);
         }
@@ -320,20 +353,14 @@ impl HostServices {
             package: resolved.package.clone(),
             class: resolved.class.clone(),
             token: token_binder.0,
-            connections: vec![ServiceConnection {
-                binder: connection,
-                auto_create,
-            }],
+            connections: Vec::new(),
             created: false,
-            bound: false,
-            binder: 0,
-            published: false,
+            bindings: Vec::new(),
             owner_tag: None,
             app_thread: 0,
-            bind_seq: 0,
-            intent_filter: BoundIntentFilter::from_facts(intent),
             host_owned: false,
         };
+        record.connect(connection, auto_create, intent);
         let mut out = Vec::new();
         if let Some((tag, thread)) = app_thread.filter(|_| auto_create) {
             out.extend(ensure_running(
@@ -381,6 +408,7 @@ impl HostServices {
                 record.connections.push(ServiceConnection {
                     binder: connection,
                     auto_create,
+                    binding: 0,
                 });
             } else if let Some(existing) = record
                 .connections
@@ -389,10 +417,7 @@ impl HostServices {
             {
                 existing.auto_create |= auto_create;
             }
-            record.binder = binder;
-            record.created = true;
-            record.bound = true;
-            record.published = true;
+            record.bindings[0].binder = binder;
             let mut out = Vec::new();
             if is_new {
                 out.push(connected_delivery_for(record, connection, binder, false)?);
@@ -406,15 +431,19 @@ impl HostServices {
             connections: vec![ServiceConnection {
                 binder: connection,
                 auto_create,
+                binding: 0,
             }],
             created: true,
-            bound: true,
-            binder,
-            published: true,
+            bindings: vec![IntentBinding {
+                intent: intent.clone(),
+                requested: true,
+                has_bound: true,
+                received: true,
+                binder,
+                do_rebind: false,
+            }],
             owner_tag: None,
             app_thread: 0,
-            bind_seq: 0,
-            intent_filter: BoundIntentFilter::from_facts(intent),
             host_owned: true,
         };
         let out = vec![connected_delivery_for(&record, connection, binder, false)?];
@@ -549,36 +578,68 @@ impl HostServices {
     /// `IActivityManager.publishService(token, intent, binder)`: the app reports
     /// the binder `Service.onBind` returned.
     ///
-    /// Returns the `connected` deliveries for every caller still waiting. `None`
+    /// `intent` names the binding, as `publishServiceLocked` looks it up. A
+    /// binding that already has its result keeps it. A null `binder` is
+    /// `connected(name, null, false)`, i.e. `onNullBinding`.
+    ///
+    /// Returns the `connected` deliveries for every caller of that binding. `None`
     /// when this token is not a guest-initiated bind (another subsystem owns it).
     pub fn publish_service(
         &mut self,
         token: u64,
+        intent: &IntentFacts,
         binder: u64,
     ) -> Result<Option<Vec<PendingDelivery>>> {
-        let Some(index) = self
-            .services
-            .iter()
-            .position(|s| !s.host_owned && s.token == token)
-        else {
+        let Some(record) = self.by_token_mut(token) else {
             return Ok(None);
         };
-        if binder == 0 {
-            // `Service.onBind` returned null: AOSP tells the caller
-            // `connected(name, null, false)`, i.e. `onNullBinding`. That is a
-            // real answer, never a guessed success.
-            let record = &mut self.services[index];
-            record.binder = 0;
-            record.published = true;
-            return Ok(Some(connected_deliveries(record, 0, false)?));
-        }
-        let record = &mut self.services[index];
-        if !record.bound {
+        let Some(binding) = record
+            .binding_of(intent)
+            .filter(|index| !record.bindings[*index].received)
+        else {
             return Ok(Some(Vec::new()));
+        };
+        record.bindings[binding].binder = binder;
+        record.bindings[binding].requested = true;
+        record.bindings[binding].received = true;
+        record
+            .connections
+            .iter()
+            .filter(|c| c.binding == binding)
+            .map(|c| connected_delivery_for(record, c.binder, binder, false))
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+
+    /// `IActivityManager.unbindFinished(token, intent, doRebind)`: the app calls
+    /// it only when `onUnbind` returned true. A client that bound meanwhile gets
+    /// its `onRebind` now, otherwise the next client does
+    /// (`unbindFinishedLocked`).
+    pub fn unbind_finished(
+        &mut self,
+        token: u64,
+        intent: &IntentFacts,
+    ) -> Result<Vec<PendingDelivery>> {
+        let Some(record) = self
+            .services
+            .iter_mut()
+            .find(|s| !s.host_owned && s.token == token)
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(binding) = record.binding_of(intent) else {
+            return Ok(Vec::new());
+        };
+        if record.connections.iter().any(|c| c.binding == binding) {
+            return Ok(vec![bind_delivery(
+                record,
+                binding,
+                true,
+                &mut self.next_bind_seq,
+            )?]);
         }
-        record.binder = binder;
-        record.published = true;
-        Ok(Some(connected_deliveries(record, binder, false)?))
+        record.bindings[binding].do_rebind = true;
+        Ok(Vec::new())
     }
 
     /// `unbindService(connection)`: drop one caller.
@@ -635,25 +696,20 @@ impl HostServices {
             .any(|c| c.binder == connection && c.auto_create);
         record.connections.retain(|c| c.binder != connection);
         let needed = record.connections.iter().any(|c| c.auto_create);
-        if !record.connections.is_empty() && !(was_auto_create && !needed) {
-            return (Vec::new(), None);
-        }
-        if self.starts.is_started(&record.package, &record.class) {
-            let mut out = Vec::new();
-            if record.connections.is_empty() && record.created && record.bound {
-                let thread = record.app_thread;
-                if thread != 0 {
-                    if let Ok(delivery) = unbind_delivery(record, thread) {
-                        out.push(delivery);
-                    }
-                }
-                record.bound = false;
-                record.binder = 0;
-                record.published = false;
+        let mut out = Vec::new();
+        for binding in 0..record.bindings.len() {
+            if !record.connections.iter().any(|c| c.binding == binding) {
+                out.extend(unbind_delivery(record, binding));
             }
+        }
+        if !record.connections.is_empty() && !(was_auto_create && !needed) {
             return (out, None);
         }
-        let (out, gone) = self.bring_down(index, &alive);
+        if self.starts.is_started(&record.package, &record.class) {
+            return (out, None);
+        }
+        let (down, gone) = self.bring_down(index, &alive);
+        out.extend(down);
         (out, Some(gone))
     }
 
@@ -662,7 +718,7 @@ impl HostServices {
         index: usize,
         alive: &dyn Fn(u64) -> bool,
     ) -> (Vec<PendingDelivery>, BoundService) {
-        let record = &self.services[index];
+        let record = &mut self.services[index];
         let mut out = Vec::new();
         for remaining in record.connections.iter().filter(|c| alive(c.binder)) {
             if let Ok(delivery) = connected_delivery_for(record, remaining.binder, 0, true) {
@@ -672,10 +728,8 @@ impl HostServices {
         let thread = record.app_thread;
         let mut stop_queued = false;
         if thread != 0 && record.created {
-            if record.bound {
-                if let Ok(delivery) = unbind_delivery(record, thread) {
-                    out.push(delivery);
-                }
+            for binding in 0..record.bindings.len() {
+                out.extend(unbind_delivery(record, binding));
             }
             if let Ok(data) = request(
                 SCHEDULE_STOP_SERVICE,
@@ -836,47 +890,68 @@ pub(crate) fn ensure_running(
         });
         record.created = true;
     }
-    if !record.bound {
-        let seq = *next_bind_seq;
-        *next_bind_seq += 1;
-        let data = request(
-            SCHEDULE_BIND_SERVICE,
-            vec![
-                Value::Binder(Some(token_binder)),
-                Value::Parcelable(bind_intent_for(
-                    &record.package,
-                    &record.class,
-                    &record.intent_filter,
-                )),
-                Value::Bool(false),
-                Value::Int(PROCESS_STATE_TOP),
-                Value::Long(seq),
-            ],
-        )?;
-        out.push(PendingDelivery {
-            target: BinderId(thread),
-            interface: APP_THREAD.to_string(),
-            code: SCHEDULE_BIND_SERVICE,
-            method: "scheduleBindService".into(),
-            data,
-        });
-        record.bound = true;
-        record.bind_seq = seq;
+    for binding in 0..record.bindings.len() {
+        if !record.bindings[binding].requested
+            && record.connections.iter().any(|c| c.binding == binding)
+        {
+            out.push(bind_delivery(record, binding, false, next_bind_seq)?);
+        }
     }
     Ok(out)
 }
 
-fn unbind_delivery(record: &BoundService, thread: u64) -> Result<PendingDelivery> {
-    let intent = bind_intent_for(&record.package, &record.class, &record.intent_filter);
+/// AOSP `requestServiceBindingLocked`: `scheduleBindService` for one binding,
+/// which runs `onBind`, or `onRebind` when `rebind` is set.
+fn bind_delivery(
+    record: &mut BoundService,
+    binding: usize,
+    rebind: bool,
+    next_bind_seq: &mut i64,
+) -> Result<PendingDelivery> {
+    let seq = *next_bind_seq;
+    let data = request(
+        SCHEDULE_BIND_SERVICE,
+        vec![
+            Value::Binder(Some(BinderId(record.token))),
+            Value::Parcelable(record.bindings[binding].intent.to_parcelable()),
+            Value::Bool(rebind),
+            Value::Int(PROCESS_STATE_TOP),
+            Value::Long(seq),
+        ],
+    )?;
+    *next_bind_seq += 1;
+    let bound = &mut record.bindings[binding];
+    bound.requested = true;
+    bound.has_bound = true;
+    bound.do_rebind = false;
+    Ok(PendingDelivery {
+        target: BinderId(record.app_thread),
+        interface: APP_THREAD.to_string(),
+        code: SCHEDULE_BIND_SERVICE,
+        method: "scheduleBindService".into(),
+        data,
+    })
+}
+
+/// `scheduleUnbindService` for one binding, or `None` when the app has nothing
+/// to unbind. The binder stays published: `onBind` does not run again for the
+/// same Intent while the service lives.
+fn unbind_delivery(record: &mut BoundService, binding: usize) -> Option<PendingDelivery> {
+    if record.app_thread == 0 || !record.bindings[binding].has_bound {
+        return None;
+    }
+    record.bindings[binding].has_bound = false;
+    record.bindings[binding].do_rebind = false;
     let data = request(
         SCHEDULE_UNBIND_SERVICE,
         vec![
             Value::Binder(Some(BinderId(record.token))),
-            Value::Parcelable(intent),
+            Value::Parcelable(record.bindings[binding].intent.to_parcelable()),
         ],
-    )?;
-    Ok(PendingDelivery {
-        target: BinderId(thread),
+    )
+    .ok()?;
+    Some(PendingDelivery {
+        target: BinderId(record.app_thread),
         interface: APP_THREAD.to_string(),
         code: SCHEDULE_UNBIND_SERVICE,
         method: "scheduleUnbindService".into(),
@@ -922,19 +997,6 @@ fn connected_deliveries(
         )?);
     }
     Ok(out)
-}
-
-pub(crate) fn bind_intent_for(package: &str, class: &str, filter: &BoundIntentFilter) -> Parcelable {
-    client_transaction::intent_payload_with_data(
-        filter.action.as_deref(),
-        filter.data.as_deref(),
-        filter.mime_type.as_deref(),
-        0,
-        Some(package),
-        Some((package, class)),
-        &filter.categories,
-        None,
-    )
 }
 
 /// `android.content.ComponentName` in `writeToParcel` order.
@@ -1060,7 +1122,7 @@ mod tests {
         // The app publishes the binder it made in its own process.
         let service_binder = 0x0000_0001_0000_0009;
         let connected = services
-            .publish_service(0x0000_0200_0000_0001, service_binder)
+            .publish_service(0x0000_0200_0000_0001, &facts(), service_binder)
             .expect("publish")
             .expect("a guest bind owns this token");
         assert_eq!(connected.len(), 1);
@@ -1272,7 +1334,7 @@ mod tests {
             .any(|w| w == action_bytes));
         let service_binder = 0x0000_0001_0000_0009;
         let connected = services
-            .publish_service(token.0, service_binder)
+            .publish_service(token.0, &implicit, service_binder)
             .expect("publish")
             .expect("owned");
         assert_eq!(connected.len(), 1);
@@ -1318,7 +1380,7 @@ mod tests {
         assert_eq!(first.len(), 2);
         let service_binder = 0x0000_0001_0000_0009;
         let _ = services
-            .publish_service(token1.0, service_binder)
+            .publish_service(token1.0, &facts(), service_binder)
             .expect("publish")
             .expect("owned");
         let second = services
@@ -1389,7 +1451,7 @@ mod tests {
         parcel.enforce_interface(APP_THREAD).expect("interface");
         assert_eq!(parcel.read_strong_binder().expect("token"), Some(token1));
         let connected = services
-            .publish_service(token1.0, 0x0000_0002_0000_0009)
+            .publish_service(token1.0, &facts(), 0x0000_0002_0000_0009)
             .expect("publish")
             .expect("owned");
         assert_eq!(connected.len(), 2);
@@ -1486,7 +1548,7 @@ mod tests {
         assert_eq!(out[0].code, SCHEDULE_CREATE_SERVICE);
         assert_eq!(out[1].code, SCHEDULE_BIND_SERVICE);
         let connected = services
-            .publish_service(token.0, 0x0000_0001_0000_0009)
+            .publish_service(token.0, &facts(), 0x0000_0001_0000_0009)
             .expect("publish")
             .expect("owned");
         let mut targets: Vec<u64> = connected.iter().map(|d| d.target.0).collect();
@@ -1532,7 +1594,7 @@ mod tests {
             )
             .expect("auto bind");
         services
-            .publish_service(token.0, 0x0000_0001_0000_0009)
+            .publish_service(token.0, &facts(), 0x0000_0001_0000_0009)
             .expect("publish");
 
         let (deliveries, gone) = services.unbind(plain);
@@ -1821,7 +1883,7 @@ mod tests {
             )
             .expect("plain");
         services
-            .publish_service(token.0, 0x0000_0001_0000_0009)
+            .publish_service(token.0, &facts(), 0x0000_0001_0000_0009)
             .expect("publish");
 
         let (out, released) = services.process_died(2).expect("client death");

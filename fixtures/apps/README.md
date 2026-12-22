@@ -146,21 +146,29 @@ label `Multi Activity`.
 
 ## opaque-extras-probe
 
-`dev.acos.fixtures.opaqueextras` — `MainActivity` (`Button id/start`,
-`Button id/pending`, `TextView id/result`) sends an enum Parcelable, a nested
-Parcelable and a Serializable to `TargetActivity` (`TextView id/received`,
-`Button id/again`, `Button id/finish`). ACOS does not know these classes.
+`dev.acos.fixtures.opaqueextras` — `MainActivity` (`Button id/bind`,
+`Button id/rebind`, `Button id/start`, `Button id/pending`,
+`TextView id/result`) sends an enum Parcelable, a nested Parcelable, a
+Serializable, a `short`, a `long[]`, a `Parcelable[]` and a raw binder to
+`ProbeService` and to `TargetActivity` (`TextView id/received`,
+`Button id/again`, `Button id/finish`). ACOS does not know the app classes.
 
-Expected observable behaviour:
+Expected observable behaviour (each line ends with
+**`small=7 longs=[5000000000, -1] choices=[FIRST, SECOND] remote=true`**):
 
-1. `start` uses `startActivityForResult`; `received` shows
-   **`choice=SECOND args=true/start/FIRST note=start/42`**.
-2. `again` reaches the same `singleTop` instance through `onNewIntent`, with the
+1. `bind` starts and binds the service. `result` shows the Intent of `onBind`:
+   **`probe choice=SECOND args=true/bind/FIRST note=bind/42 …`**.
+2. `rebind` unbinds, then binds with the label `second`. `result` shows
+   `rebind` and the Intent of `onRebind`, which still has the label `bind`: the
+   system ignores extras when it compares bind Intents.
+3. `start` uses `startActivityForResult`; `received` shows
+   **`choice=SECOND args=true/start/FIRST note=start/42 …`**.
+4. `again` reaches the same `singleTop` instance through `onNewIntent`, with the
    label `again`.
-3. `finish` returns the extras as result data, with the label `result`.
-4. `pending` sends a mutable `PendingIntent` with the extras in the fill-in
+5. `finish` returns the extras as result data, with the label `result`.
+6. `pending` sends a mutable `PendingIntent` with the extras in the fill-in
    Intent, with the label `fill-in`.
-5. Each reading is logged under tag **`AcosOpaqueExtras`**.
+7. Each reading is logged under tag **`AcosOpaqueExtras`**.
 
 ## form-validation
 

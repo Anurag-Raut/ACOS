@@ -3998,7 +3998,7 @@ mod tests {
             let payload_start = raw.data_size();
             raw.write_int32(1);
             raw.write_string16("nested").unwrap();
-            raw.write_int32(25);
+            raw.write_int32(10);
             raw.write_int32(0);
             raw.write_int32(crate::parcelable::BUNDLE_MAGIC as i32);
             let payload_end = raw.data_size();

@@ -222,9 +222,17 @@ pub enum DynamicValue {
     /// `VAL_LIST`: `Parcel.writeList(List)` — the Bluetooth bonded-device
     /// result (a `List<BluetoothDevice>`) is written as one.
     List(Option<Vec<DynamicValue>>),
-    /// `VAL_SERIALIZABLE`: the length-delimited body (class name, then the Java
-    /// serialization stream), never interpreted and replayed byte for byte.
-    Serializable(Vec<u8>),
+    /// `VAL_PARCELABLEARRAY` whose element classes all have a codec.
+    ParcelableArray(Vec<Parcelable>),
+    /// A value that is never interpreted and is replayed byte for byte: a
+    /// `VAL_SERIALIZABLE`, a `VAL_PARCELABLEARRAY` of an app class, or a
+    /// fixed-layout type (`char`, `short[]`, `float[]`, `Size`, ...).
+    Raw {
+        /// `Parcel.VAL_*` tag. It decides whether a length word is written.
+        tag: i32,
+        /// The bytes after the tag and the length word.
+        body: Vec<u8>,
+    },
     /// A value this crate does not model; its bytes were skipped.
     Skipped {
         /// `Parcel.VAL_*` tag.

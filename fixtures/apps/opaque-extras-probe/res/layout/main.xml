@@ -17,6 +17,18 @@
         android:layout_height="wrap_content"
         android:text="Pending" />
 
+    <Button
+        android:id="@+id/bind"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Bind" />
+
+    <Button
+        android:id="@+id/rebind"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Rebind" />
+
     <TextView
         android:id="@+id/result"
         android:layout_width="wrap_content"

@@ -2153,13 +2153,14 @@ impl ServiceHost {
     fn host_service_hook(&mut self, method: &str, args: &[crate::value::Value]) {
         match method {
             "bindService" | "bindServiceInstance" => {
-                let Some(mut intent) = args
+                let Some(sent) = args
                     .get(2)
                     .and_then(crate::value::Value::as_parcelable)
                     .map(crate::ams::IntentFacts::from_parcelable)
                 else {
                     return;
                 };
+                let mut intent = sent.clone();
                 if intent.component.is_none() && intent.mime_type.is_none() {
                     intent.mime_type = args
                         .get(3)
@@ -2226,7 +2227,7 @@ impl ServiceHost {
                         &resolved,
                         token,
                         connection,
-                        &intent,
+                        &sent,
                         &service_info,
                         &app_info,
                         target,
@@ -2285,6 +2286,29 @@ impl ServiceHost {
                     self.release_binder(BinderId(connection));
                 }
                 self.deliveries.extend(deliveries);
+            }
+            "unbindFinished" => {
+                let token = args.first().and_then(crate::value::Value::as_binder);
+                let intent = args.get(1).and_then(crate::value::Value::as_parcelable);
+                let (Some(token), Some(intent)) = (token, intent) else {
+                    return;
+                };
+                let intent = crate::ams::IntentFacts::from_parcelable(intent);
+                let Some(state) = self.ams_state() else {
+                    return;
+                };
+                let rebind = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ams
+                    .host_services
+                    .unbind_finished(token.0, &intent);
+                match rebind {
+                    Ok(deliveries) => self.deliveries.extend(deliveries),
+                    Err(error) => {
+                        eprintln!("acos-services: onRebind could not be delivered: {error}");
+                    }
+                }
             }
             "attachApplication" => {
                 let thread = args
@@ -4419,12 +4443,17 @@ impl ServiceHost {
                     .and_then(crate::value::Value::as_binder)
                     .map(|b| b.0)
                     .unwrap_or(0);
+                let intent = args
+                    .get(1)
+                    .and_then(crate::value::Value::as_parcelable)
+                    .map(crate::ams::IntentFacts::from_parcelable)
+                    .unwrap_or_default();
                 if let Some(state) = self.ams_state() {
                     let published = {
                         let mut state = state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        state.ams.host_services.publish_service(token, binder)?
+                        state.ams.host_services.publish_service(token, &intent, binder)?
                     };
                     if let Some(deliveries) = published {
                         self.deliveries.extend(deliveries);
