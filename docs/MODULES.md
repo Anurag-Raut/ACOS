@@ -11,7 +11,7 @@ At launch the session also auto-attaches `system.permissions` (`real`) when the 
 
 | module | profiles | attach | security | RAM (MiB) | startup (ms) | summary | provides | controls |
 |---|---|---|---|---|---|---|---|---|
-| `core` | `off`, `real` | `at-launch` | `in-process` | 16 | 250 | the Android system services every session boots with (AMS, ATMS, PMS, WMS, IME, clipboard, settings, display, extras) | `activity`, `window`, `activity_task`, `package`, `display`, `autofill`, `textservices`, `audio`, `graphicsstats`, `network_management`, `game`, `virtualdevice`, `content_capture`, `voiceinteraction`, `content`, `settings`, `input`, `input_method`, `ime_session`, `ime_tracker`, `clipboard`, `user`, `uimode`, `notification`, `statusbar`, `permission`, `appops`, `connectivity`, `androidfuture`, `SurfaceFlinger`, `mount`, `shortcut`, `jobscheduler`, `power`, `account`, `thermalservice`, `alarm`, `trust`, `restrictions`, provider `settings` | `started_services`, `clipboard_set`, `clipboard_get`, `clipboard_clear` |
+| `core` | `off`, `real` | `at-launch` | `in-process` | 16 | 250 | the Android system services every session boots with (AMS, ATMS, PMS, WMS, IME, clipboard, settings, display, extras) | `activity`, `window`, `activity_task`, `package`, `display`, `autofill`, `textservices`, `audio`, `graphicsstats`, `network_management`, `game`, `virtualdevice`, `content_capture`, `voiceinteraction`, `content`, `settings`, `input`, `input_method`, `ime_session`, `ime_tracker`, `clipboard`, `user`, `uimode`, `notification`, `statusbar`, `permission`, `appops`, `connectivity`, `androidfuture`, `SurfaceFlinger`, `mount`, `shortcut`, `jobscheduler`, `power`, `account`, `thermalservice`, `alarm`, `trust`, `restrictions`, `appwidget`, provider `settings` | `started_services`, `clipboard_set`, `clipboard_get`, `clipboard_clear` |
 | `accessibility` | `off`, `real` | `hot` | `in-process` | 2 | 10 | AccessibilityManagerService: enable services via secure settings, bind one service (any installed package), relay app events and window/node reads, overlay token, screenshots and gestures | `accessibility`, window `TYPE_ACCESSIBILITY_OVERLAY` | `enable`, `disable`, `list_events`, `global_action`, `status` |
 | `system.permissions` | `off`, `real` | `hot` | `in-process` | 1 | 2 | runtime permissions: one shared store behind both checkPermission paths, flags, rationale, grant/deny/revoke, and the permission dialog served by the com.android.permissioncontroller system app | `permission`, app `com.android.permissioncontroller` | `grant`, `deny`, `revoke`, `state` |
 | `system.notifications` | `off`, `real` | `hot` | `in-process` | 1 | 2 | notification channels, posting with the POST_NOTIFICATIONS gate, taps/actions fired through the real PendingIntent sender, dismiss (no status-bar pixels: the shade is the system-UI track) | `notification`, app `com.android.systemui` | `list`, `tap`, `action`, `dismiss`, `state`, `open_shade` |
@@ -39,7 +39,7 @@ At launch the session also auto-attaches `system.permissions` (`real`) when the 
 | `hw.midi` | `off` | `hot` | `in-process` | 1 | 1 | MIDI: off (no MIDI hardware), off node answers empty device lists and null device info | `midi` | — |
 | `system.dropbox` | `off`, `stub` | `hot` | `in-process` | 1 | 2 | DropBox: stub (no system DropBox), no entries and no enabled tags | `dropbox` | — |
 | `hw.nfc` | `off` | `hot` | `in-process` | 1 | 1 | NFC: off (no NFC hardware) | `nfc` | — |
-| `system.wallpaper` | `off` | `hot` | `in-process` | 1 | 1 | wallpaper: off (no wallpaper service; AOSP's DisabledWallpaperManager is the honest manager) | `wallpaper` | — |
+| `system.wallpaper` | `off` | `hot` | `in-process` | 1 | 1 | wallpaper: off (no wallpaper configured), off node answers no colors, no info and id -1; setters are refused | `wallpaper` | — |
 | `system.print` | `off` | `hot` | `in-process` | 1 | 1 | print: off (no print service; the client is feature-gated) | `print` | — |
 | `system.search` | `off` | `hot` | `in-process` | 1 | 1 | search: off (no search service and no searchable index) | `search` | — |
 | `system.usage` | `off` | `hot` | `in-process` | 1 | 1 | usage stats: off (nothing records app usage) | `usagestats` | — |
@@ -198,7 +198,7 @@ A name a phone publishes that this build does not. Each row says what the app ob
 | `auth` | `hw.biometric` | Android's no-hardware answer (off node: manager reports no hardware) | no biometric authentication service |
 | `print` | `system.print` | structured `UNSUPPORTED_ANDROID_API` | no print service |
 | `country_detector` | `geo.country` | structured `UNSUPPORTED_ANDROID_API` | no country detector |
-| `wallpaper` | `system.wallpaper` | Android's missing path (`null`) | no wallpaper service |
+| `wallpaper` | `system.wallpaper` | Android's no-hardware answer (off node: manager reports no hardware) | no wallpaper is configured and none can be set |
 | `wifi` | `net.wifi` | Android's missing path (`null`) | no Wi-Fi stack (the network module owns real internet, ADR-0030) |
 | `phone` | `net.telephony` | Android's missing path (`null`) | no telephony stack |
 | `bluetooth` | `hw.bluetooth` | Android's missing path (`null`) | no Bluetooth stack |

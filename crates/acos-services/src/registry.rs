@@ -152,6 +152,12 @@ pub const NAMES: &[(&str, &str)] = &[
     // dereferences it in `Application.onCreate` (an unmanaged device answers an
     // empty restrictions Bundle).
     ("restrictions", "android.content.IRestrictionsManager"),
+    // CW-3: a stock device always publishes `appwidget`; without it
+    // `AppWidgetManager.getInstance()` is null and app code dereferences it.
+    (
+        "appwidget",
+        "com.android.internal.appwidget.IAppWidgetService",
+    ),
 ];
 
 /// Names in [`NAMES`] that are backed by an **aux** binder rather than a service
@@ -885,6 +891,11 @@ pub fn install_with_handles_and_insets(
     host.register("thermalservice", "android.os.IThermalService", move |_w| {
         Box::new(crate::extras::ThermalService::new()) as Box<dyn ServiceObject>
     });
+    host.register(
+        "appwidget",
+        "com.android.internal.appwidget.IAppWidgetService",
+        move |_w| Box::new(crate::extras::AppWidgetService) as Box<dyn ServiceObject>,
+    );
     let alarm_pms = Arc::clone(&pms_shared);
     host.register("alarm", "android.app.IAlarmManager", move |w| {
         Box::new(crate::alarm_manager::AlarmService::with_pms_and_nodes(

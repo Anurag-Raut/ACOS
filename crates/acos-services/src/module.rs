@@ -1322,9 +1322,9 @@ pub const TOMBSTONES: &[Tombstone] = &[
         name: "wallpaper",
         descriptor: "android.app.IWallpaperManager",
         module: "system.wallpaper",
-        reason: "no wallpaper service",
-        reaction: AospReaction::Null,
-        evidence: "SystemServiceRegistry.java:774-793 turns a null binder into `DisabledWallpaperManager` (config_enableWallpaperService false) — a working, honest \"no wallpaper\" manager; a throwing binder would replace that graceful path with a hard error",
+        reason: "no wallpaper is configured and none can be set",
+        reaction: AospReaction::OffNode,
+        evidence: "SystemServiceRegistry.java:774-799 answers a null binder with `DisabledWallpaperManager` only when config_enableWallpaperService is false; this image sets it true, so a null binder logs `No wallpaper service` and builds a WallpaperManager without `sGlobals` (WallpaperManager.java:907-912) that NPEs on getWallpaperColors(); the system.wallpaper off node answers the no-wallpaper state instead (colors and info null, id -1, supported/allowed false) and every setter stays UNSUPPORTED_ANDROID_API",
     },
     Tombstone {
         name: "wifi",

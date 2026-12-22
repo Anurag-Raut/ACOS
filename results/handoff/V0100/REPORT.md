@@ -6422,3 +6422,58 @@ Branch `v0100/cw-audio-dispatchers` from `bfc8e15c5c672ed2f8ddb8c003ca201d533677
 5. **Other unsupported calls:** the run recorded 236 unsupported calls (the JSON keeps the first 100) on `IAudioFlingerService`, `IAudioPolicyService`, `IMediaPlayerService`, `IAudioService` and `IPackageManager`. None stopped the app.
 
 Raw evidence is outside Git in the lead archive, `v0100/CW-5/`.
+
+## CW-3 · Honest absent/empty answers for `getPropertyAsUser`, `wallpaper` and `appwidget` (`v0100/cw-pms-wallpaper-appwidget`)
+
+| Item | Result |
+|---|---|
+| Base | `f0354c23177853845120f19fa09f5b51f160217d` |
+| ReadYou 0.16.2 | `crash` → **`works`**. A live run past the notification dialog shows its own `Welcome` screen |
+| AnkiDroid 2.25.3 | `crash` → runner says `works`, but **do not count it**: the launched screen is LeakCanary's, not AnkiDroid's (see below) |
+| Vinyl Music Player 1.11.0 | still `crash`: the `appwidget` NPE is gone, the next cause is `NameNotFoundException: android` |
+| 10 original controls | 10/10 `works` |
+| Net proven promotions | **1** (ReadYou) |
+
+### Change
+
+- `IPackageManager.getPropertyAsUser` answers a null `Property`, as `queryProperty` does. AOSP turns it into `NameNotFoundException`. `acos-apk` does not parse `<property>`, so an app that does declare one also gets "not declared".
+- `wallpaper` is now an off node of `system.wallpaper` (it was `null`). The old AOSP evidence was wrong for this image: `config_enableWallpaperService` is true, so a null binder gives a `WallpaperManager` without `sGlobals`. The colours callbacks are accepted because no colour ever changes. Every other call is `UNSUPPORTED_ANDROID_API`.
+- `appwidget` is a new `core` service with the zero-placed-widgets answers. Every other call is `UNSUPPORTED_ANDROID_API`.
+- Both interfaces are in `DECLARED_INTERFACES`, so their tables are generated from the image. The 54 existing interfaces are byte-identical after regeneration.
+- `module_kit`'s null-decided case now uses `nfc`, because `wallpaper` is no longer null.
+
+### API-34 codes (decoded from the image's `framework.jar`)
+
+| Interface | Answered | Refused (tested) |
+|---|---|---|
+| `IPackageManager` | 202 `getPropertyAsUser` → null | 105 `notifyPackageUse` |
+| `android.app.IWallpaperManager` | 6 `getWallpaperIdForUser` → -1; 7 `getWallpaperInfo`, 8 `getWallpaperInfoWithFlags`, 22 `getWallpaperColors` → null; 18 `isWallpaperSupported`, 19 `isSetWallpaperAllowed` → false; 25/26 `(un)registerWallpaperColorsCallback` → void | 1, 2, 3, 10, 12, 30 |
+| `com.android.internal.appwidget.IAppWidgetService` | 13 `getAppWidgetOptions` → empty `Bundle`; 19 `getAppWidgetInfo` → null; 25 `getAppWidgetIds` → `int[0]` (length 0); 28 `isRequestPinAppWidgetSupported` → false | 1, 3, 4, 15, 18, 22, 27 |
+
+There is no `bindAppWidgetIdIfAllowed` transaction: the client method sends 22 `bindAppWidgetId`.
+
+### Limitations
+
+- `getInstalledProvidersForProfile` (18) stays unsupported. An empty list would be false for an app that declares a widget provider. `AppWidgetManager`'s constructor makes this call on a background thread and catches the refusal, so it adds a log line and an `unsupported_apis` row. ReadYou's background `WidgetUpdateWorker` fails on it (WorkManager logs the failure; the app continues).
+- `updateAppWidget*` stays unsupported as briefed. On AOSP it is a no-op with no placed widget, so an app that updates without checking ids will still crash.
+
+### Downstream causes (not fixed here, outside the slice scope)
+
+1. **AnkiDroid opens the wrong activity.** Its `leakcanary.internal.activity.LeakLauncherActivity` alias has `android:enabled=@bool/leak_canary_add_launcher_icon`, which is `false`. `attr_bool` (`crates/acos-services/src/manifest_resolve.rs`) returns `None` for a resource reference and the resolver reads that as enabled; aliases go first, so the alias wins. `acos-apk`'s `launcher_activity` uses the same default. The bug is in `BASE` and can affect any app with a resource-valued `enabled`.
+2. **AnkiDroid's real launcher still crashes.** A diagnostic binary (uncommitted patch that disables only the LeakCanary aliases) starts `IntentHandler`. `Application.onCreate` passes, then `startActivity` with flags `0x10008001` is unsupported (`FLAG_ACTIVITY_CLEAR_TASK`, the CW-1 area).
+3. **Vinyl** `PackageValidator.getSystemSignature` calls `getPackageInfo("android", ...)` in `MusicService.onCreate`. PMS has no `android` platform package.
+
+### Checks
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-services --lib` | 488 passed |
+| `cargo test -p acos-services --test module_kit --test cw3_absent_queries` | 43 + 6 passed |
+| `cargo test --no-fail-fast -p acos-services --tests` | 1449 passed, 3 failed: missing `service-provider.apk`/`dialogs-menus.apk`. After `tools/build/build-dogfood-apps.sh` those 3 pass |
+| `cargo test -p acos-aidl` | 7 passed (includes codes against DEX and determinism) |
+| `cargo test -p acos-mcp --lib capabilities` | 2 passed |
+| `release_build`; five system apps with `ACOS_APP_ONLY` | exit 0 |
+| `release_docs` | 1 + 4 + 14 + 2 passed, `check-layout: ok` |
+| `git diff --check` | exit 0 |
+
+The replay used `tools/compat/run-app-set.py` with the pinned `apps.tsv`, `--timeout 180 --keep-scratch`. First frame: ReadYou 4782 ms (permission dialog). No performance claim. Raw evidence stays local in `~/acos-evidence/v0100/CW-3/`.
