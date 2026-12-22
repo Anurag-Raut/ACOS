@@ -6841,3 +6841,85 @@ b3dd0502150d747aaeb87ba6a6c2df01788a3756fa78d92136a3e73074a79765  acos-mcp
 b05b179ded89a0c7ddd368046e2b7ed6ed22abe4ebca55d0fd3387c6882f6b6d  acos-netd
 82aaec0c39cb4b776448c532b71a8386da33f1d570c2183e0d4e8b074a8438c8  acos-webview
 ```
+
+## Q-r4 · Final 50-app compatibility replay (`v0100/finish-q-r4`)
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/finish-q-r4` |
+| Base | `05381973f20deb7d5fe41b4c6efd3f99f4da2c88` (`origin/release/0.10.0`, includes `Q-fix-appwidget`) |
+| Changed files | `results/handoff/V0100/REPORT.md` only |
+| Raw evidence | `/home/user/acos-evidence/v0100/Q-r4/` (outside Git; prior `sweep/`, `Q/`, `Q-r2/`, `Q-r3/` untouched) |
+| Runner unit tests | `python3 tools/compat/test_run_app_set.py`: Ran 104 tests in 23.481s, OK (`Q-tests.log`) |
+| Release build | `release_build` exit 0 (`Finished release profile [optimized] target(s) in 1m 12s`); `Q-build.log` |
+| System fixtures | `ACOS_APP_ONLY="permissioncontroller systemui launcher settings webview-provider" release_guard bash tools/build/build-apps.sh` exit 0; `permissioncontroller.apk` exists (`16865` B); all 5 fixture hashes match Q-r3 |
+| Pinned APK baseline | `(cd /home/user/acos-evidence/v0100/sweep && sha256sum -c S-baseline.sha256)` → `S-baseline.json: OK` |
+| Sweep | 10/10 batches (`0..9`), 50/50 apps, default services (no extra flags), `--timeout 180 --keep-scratch`, `sha256sum -c "$run/binaries.sha256"` before every batch/attempt |
+| Raw 50-app result | **42 works, 5 crash, 2 degraded, 1 launched = 42/50 (84.0%)**, target met |
+| Public 49-row result | **41 works, 5 crash, 2 degraded, 1 launched = 41/49 (83.7%)** (private row: RefApp control, works) |
+| Mandatory 5 apps | **5/5 works**: Fossify Music Player 1.8.6, Open Camera 1.57, RunnerUp 2.11.0.1, Element X 26.12.0, Wire 4.36.0 |
+| Original 10 controls | **10/10 works**: Aves, Breezy Weather, FluffyChat, Fossify Gallery, RefApp, Jerboa, Joplin, Material Files, NewPipe, Tusky |
+| Promotions vs Q-r2 | **5**: ReadYou 0.16.2, K-9 Mail 26.0, KeePassDX 4.6.1, Jitsi Meet 26.5.0, VLC 3.7.2 |
+| Restored vs Q-r3 | **1**: Markor 2026.10.0 (`crash`/`APP_CRASHED` → `works`); `Q-fix-appwidget` honored empty-id `notifyAppWidgetViewDataChanged` |
+| Lost prior works | **0** vs `S-baseline.json` and **0** vs `Q-r2` |
+| Reconciliation | 50 unique SHA-256s equal `S-baseline.json` and original `sweep.json` (`jq` true); mandatory + no-lost `jq` bar **true** (exit 0) |
+| AnkiDroid 2.25.3 | Honestly `degraded`/`GUEST_EXITED` (`guest_exit=10`), own intro labels, `br7` bad request (4 hits), **0 LeakCanary launches** |
+
+### Binary SHA-256 (`binaries.sha256`)
+
+```text
+597f05a7994bc13207b9860481dd77cd19b8af546e0f6c25215bd21a8c91336d  acos
+33fc836a5cc7af5315f91bc7c970a362d8ccbad26694dd28d40ec95240102910  acos-art
+2f712e822c56279f05c4ab6f4a03fc2ac4da2983e906d6b3991b55ca4cc4daec  acos-webview
+```
+
+### Commands
+
+```bash
+git fetch origin release/0.10.0 && git checkout -B v0100/finish-q-r4 05381973f20deb7d5fe41b4c6efd3f99f4da2c88
+ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh
+ln -sfn /home/user/acos/.cache/webview .cache/webview
+source tools/dev/agent-env.sh
+export CARGO_TARGET_DIR="$PWD/.cache/target"
+# Q.md env/guards: ACOS_SESSION_SOCKET, ACOS_WEBVIEW_BROKER_SOCKET, ACOS_ART_BIN,
+# ACOS_WEBVIEW_BIN, PATH, ACOS_FONT_DIR, ACOS_WEBVIEW_CACHE, finish_capacity,
+# release_guard, release_build, art_run
+python3 tools/compat/test_run_app_set.py
+release_build
+ACOS_APP_ONLY="permissioncontroller systemui launcher settings webview-provider" release_guard bash tools/build/build-apps.sh
+(cd "$HOME/acos-evidence/v0100/sweep" && sha256sum -c S-baseline.sha256)
+sha256sum "$CARGO_TARGET_DIR/release/acos" "$CARGO_TARGET_DIR/release/acos-art" "$CARGO_TARGET_DIR/release/acos-webview" > "$run/binaries.sha256"
+# 10 disjoint batches 0..9, exact Q.md jq assertions per batch:
+art_run python3 tools/compat/run-app-set.py --acos "$CARGO_TARGET_DIR/release/acos" --apk-dir /home/user/acos/.cache/compat-apks --manifest "$run/$n.tsv" --timeout 180 --keep-scratch --json-out "$run/batch-$n.json"
+jq -s '{apps:([.[].apps[]]|sort_by(.sha256))}' "$run"/batch-{0..9}.json > "$run/sweep.json"
+tools/verify/check-layout.sh
+git diff --check
+```
+
+### Promotion and restoration evidence
+
+Inspected tree, real taps, live frames and `session-exit.json` for every promotion over Q-r2 and for restored Markor:
+
+- **ReadYou 0.16.2**: `works`; 18-node tree (`Allow me.ash.reader to access?`, `Deny`, `Allow`), 2 real taps at `(540,532)`, 5 frames 1080x2400, `outcome=ok`, `guest_exit=0`.
+- **K-9 Mail 26.0**: `works`; own onboarding tree (`K-9 Mail`, `Get started`, `Import K-9 settings`) then `Import settings`/`Select file`, 2 real taps at `(540,2022)` and `(540,1075)`, 5 frames, `outcome=ok`, `guest_exit=0`.
+- **KeePassDX 4.6.1**: `works`; own vault UI (`KeePass`, `Create new vault`, `Open existing vault`) plus file-manager notice, 2 real taps at `(540,1200)` and `(799,2253)`, 5 frames, `outcome=ok`, `guest_exit=0`.
+- **Jitsi Meet 26.5.0**: `works`; own welcome/room UI (`Jitsi Meet`, `Enter room name`, `Recent`, `Settings`), 2 real taps at `(540,696)`, 5 frames, `outcome=ok`, `guest_exit=0`.
+- **VLC 3.7.2**: `works`; own welcome UI (`Welcome to VLC!`, `NEXT`, `SKIP`) and media permission screen, 2 real taps at `(922,2232)` and `(235,985)`, 5 frames, `outcome=ok`, `guest_exit=0`.
+- **Markor 2026.10.0** (restored): `works`; own UI (`Main View`, notebook text), 2 real taps OK, 5 frames 1080x2400, `outcome=ok`, `guest_exit=0`.
+
+OpenTracks transient frame note: the first batch 9 attempt (`batch-9-first-attempt.json`, pid `1073804`) and two single-app replays hit `NO_FRESH_FRAME` on the second tap (`C1 stored no buffer`) despite `guest_exit=0` and tree 7 nodes. Batch 9 attempts 2 (`1084491`) and 3 (`1086372`) were preserved; attempt 3 (`batch-9.json`) passed OpenTracks `works` (tree 7 nodes, 2 taps OK). No prior attempt was overwritten.
+
+### Remaining 8 non-works (5 crash, 2 degraded, 1 launched)
+
+| App | Result/code | Exact cause |
+|---|---|---|
+| WiFiAnalyzer 3.3.1 | crash/APP_CRASHED | `NullPointerException`: `Object.getClass()` on null at `com.vrem.wifianalyzer.MainActivity.onCreate(...:78)` |
+| Twire 2.12.3 | launched/- | `no tappable targets` (welcome UI nodes reported `visible=false`) |
+| Element Classic 1.6.62 | crash/APP_CRASHED | `IActivityTaskManager::startActivity: arg 3 (Intent): no parcelable codec for im.vector.app.features.MainActivityArgs` |
+| Unitto Titanium yellow | degraded/BLANK_WEBVIEW | `text 'No history' rect [437,296][643,307] is uniform (1 colours, 0.00% non-dominant, 0 ink px, 0 edge px)` |
+| KDE Connect 1.37.6 | crash/APP_CRASHED | `NullPointerException`: `Object.getClass()` on null at `org.kde.kdeconnect.backends.lan.MdnsDiscovery.<init>(...:39)` |
+| AnkiDroid 2.25.3 | degraded/GUEST_EXITED | `IActivityTaskManager::startActivity` `no parcelable codec for br7` caught by ACRA; `System.exit(10)`; 0 LeakCanary launches |
+| Vinyl Music Player 1.11.0 | crash/APP_CRASHED | `Unable to create service com.poupa.vinylmusicplayer...`; `PackageManager$NameNotFoundException` in `getPackageInfoAsUser(ApplicationPackageManager.java:256)` |
+| Tuta Calendar 375.261202.1 | crash/APP_CRASHED | `ACOS WebView provider: CookieManager.setAcceptCookie(false) cannot be honoured: the session Chromium context has no global cookie-disable control` at `AcosCookieManager.setAcceptCookie:57` |
+
+No product, fixture, runner, classifier, or threshold changes were made. Full 50-app comparison is in `/home/user/acos-evidence/v0100/Q-r4/SWEEP.md`.
