@@ -739,7 +739,7 @@ Captured with `tools/oracle/capture-device-reference.sh`.
 - **Fidelity label: `physical-device`** — a real phone, not an emulator and not
   ART-reference. It is never silently mixed with
   `fixtures/reference/<app>/art-api34-x86_64`.
-- **Device serial:** not recorded: a hash of a short serial can be reversed.
+- **Device serial:** not recorded.
 - **Model:** {facts.get('manufacturer')} {facts.get('model')}
 - **Device/product:** {facts.get('device')} / {facts.get('product')}
 - **Android:** {facts.get('android_release')} (API level {facts.get('api_level')})

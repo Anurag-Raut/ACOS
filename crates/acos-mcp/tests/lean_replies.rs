@@ -339,6 +339,12 @@ fn refapp_settings_launch_observe_and_tap_replies_stay_below_the_budgets() {
     ) else {
         return;
     };
+    let Some(labels) = acos_test_support::refapp_file(
+        "refapp-labels.json",
+        "refapp_settings_launch_observe_and_tap_replies_stay_below_the_budgets",
+    ) else {
+        return;
+    };
     let mut client = ChildClient::spawn();
     client.init();
     let launch = client.call(
@@ -360,11 +366,9 @@ fn refapp_settings_launch_observe_and_tap_replies_stay_below_the_budgets() {
         ChildClient::text_bytes(&launch)
     );
 
-    let labels: Value = serde_json::from_slice(
-        &std::fs::read(repo_root().join("scenarios/private/refapp-labels.json"))
-            .expect("scenarios/private/refapp-labels.json goes with the private app"),
-    )
-    .expect("refapp-labels.json is JSON");
+    let labels: Value =
+        serde_json::from_slice(&std::fs::read(labels).expect("read refapp-labels.json"))
+            .expect("refapp-labels.json is JSON");
     let targets = labels["settings_flow"].as_array().expect("settings_flow");
     assert!(!targets.is_empty());
     for target in targets.iter().map(|t| t.as_str().expect("label")) {

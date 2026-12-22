@@ -68,7 +68,7 @@ Commit what the product needs to build, run and be understood. Nothing else.
 - **No binaries or images.** Generate them at build or test time instead (example: the camera test frames come from `acos_services::modules::camera::write_test_frames`, written to `fixtures/build/` by `tools/build/build-apps.sh`). APKs, jars, `.so`, zips and fonts are build output.
 - **No run output.** `repro.sh`, `artifacts/` folders, `verdict.json`, logcat/log/JSON/TXT captures, frames, screenshots and generated benchmark tables stay local. Summarise what matters in the task's `.md` report, quote the key numbers, and archive raw evidence outside git.
 - **No one-off scripts under `results/`.** If a script is worth keeping, it belongs in `tools/<topic>/` with a README line.
-- **No private data.** Use neutral or relative paths, `example.com` addresses, and fixture app names. The maintainers' private test app is called RefApp; its scenarios live in `scenarios/private/`, and tests that need it skip loudly without `ACOS_REFAPP_DIR`.
+- **No private data.** Use neutral or relative paths, `example.com` addresses, and fixture app names. Tests that need the unpublished RefApp build skip loudly without `ACOS_REFAPP_DIR`.
 - **Exceptions** need a maintainer's approval and a line in `tools/verify/layout-allow.txt`.
 
 `tools/verify/check-layout.sh` enforces this for every file a branch adds (rule 6), and the `repo layout` GitHub check runs it on every PR. It also runs `tools/verify/check-private.sh`, which rejects home paths, email addresses, and names from the untracked `.cache/private-names.txt`. `tools/verify/public-exclude.txt` lists the folders that stay out of the public snapshot. Run the check before you push.

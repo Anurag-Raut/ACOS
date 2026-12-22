@@ -1122,7 +1122,8 @@ def main() -> int:
     args = ap.parse_args()
     labels = {}
     if args.mode.startswith("refapp"):
-        path = Path(__file__).resolve().parents[2] / "scenarios/private/refapp-labels.json"
+        refapp_dir = os.environ.get("ACOS_REFAPP_DIR") or Path(__file__).resolve().parents[2] / ".cache/refapp"
+        path = Path(refapp_dir) / "refapp-labels.json"
         if not path.is_file():
             print(f"mcp_smoke: --mode {args.mode} needs the private {path}", file=sys.stderr)
             return 2

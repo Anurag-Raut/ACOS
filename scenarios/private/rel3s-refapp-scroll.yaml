@@ -9,7 +9,7 @@
 #
 # Onboarding taps are navigation (`settle: fast`); the search-result wait and the
 # captures are strict. The APK is never committed: it comes from
-# `.cache/refapp/` (the owner's build cache).
+# `.cache/refapp/` (a local build cache).
 version: 1
 name: rel3s-refapp-scroll
 description: >-
