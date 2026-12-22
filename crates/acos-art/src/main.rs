@@ -4,6 +4,7 @@
 //! acos-art run   --dex classes.dex [--class Main] [--json]
 //! acos-art verify [--fixtures DIR] [--json OUT]      # the 27-program corpus
 //! acos-art build-image [--out DIR] [--force]         # AOT boot image (dex2oat64)
+//! acos-art warm-boot-image                           # fill the shared cache
 //! acos-art build-shim                                # libartshim.so
 //! acos-art props [print|write|get KEY]
 //! acos-art doctor                                    # layout/capability report
@@ -24,6 +25,8 @@ USAGE:
   acos-art run   --dex FILE [--dex FILE]... [--class NAME] [ARGS...]
   acos-art verify [--programs DIR] [--expected DIR] [--json FILE]
   acos-art build-image [--out DIR] [--force]
+  acos-art warm-boot-image              # build or validate the shared boot image
+                                        # a launch uses; prints cache=built|hit
   acos-art build-shim
   acos-art props [print|write|get KEY]
   acos-art doctor
@@ -340,6 +343,15 @@ fn real_main() -> Result<ExitCode> {
         "build-image" => {
             let dir = build_image(&root, out, force)?;
             println!("{}", dir.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        "warm-boot-image" => {
+            let report = acos_art::boot_image::warm(&root)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!("{}", report.line());
+            }
             Ok(ExitCode::SUCCESS)
         }
         "build-shim" => {

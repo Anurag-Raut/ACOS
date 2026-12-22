@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Smoke test for `tools/release/install.sh --strip [--symbols-dir DIR]`.
+# Smoke test for `tools/release/install.sh`: --strip, --symbols-dir and the
+# boot-image step.
 # It installs tiny ELF binaries from a fake checkout. It needs cc and binutils,
 # and runs no cargo, ART or network.
 set -euo pipefail
@@ -33,10 +34,33 @@ for apk in com.android.webview com.acos.launcher com.android.settings \
     com.android.permissioncontroller com.android.systemui; do
     echo fake >"$APPS/$apk.apk"
 done
-for bin in "${BINS[@]}"; do
+for bin in acos acos-mcp acos-netd acos-webview; do
     printf '#include <stdio.h>\nint named_symbol(void){return puts("%s");}\nint main(void){return named_symbol()<0;}\n' \
         "$bin" | cc -x c -o "$TARGET/release/$bin" -
 done
+# This acos-art records its environment and reports FAKE_BOOT_CACHE.
+cc -x c -o "$TARGET/release/acos-art" - <<'FAKE'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+extern char **environ;
+int main(int argc, char **argv) {
+    const char *cache = getenv("FAKE_BOOT_CACHE"), *log = getenv("FAKE_BOOT_LOG");
+    if (argc < 2 || strcmp(argv[1], "warm-boot-image")) return puts("acos-art") < 0;
+    if (log) {
+        FILE *f = fopen(log, "w");
+        for (char **e = environ; *e; e++) fprintf(f, "%s\n", *e);
+        char current[4096];
+        snprintf(current, sizeof current, "%s/../current", getenv("ACOS_HOME"));
+        FILE *c = fopen(strcat(current, "/VERSION"), "r");
+        fprintf(f, "current=%s\n", c ? "switched" : "pending");
+        fclose(f);
+    }
+    if (!cache) return 2;
+    printf("boot_image: mode=shared-fixed cache=%s dir=/x input=1\n", cache);
+    return 0;
+}
+FAKE
 (cd "$TARGET/release" && sha256sum "${BINS[@]}") >"$WORK/before.sha256"
 originals_unchanged() { (cd "$TARGET/release" && sha256sum --quiet -c "$WORK/before.sha256"); }
 
@@ -122,5 +146,36 @@ check "the installed binary is the hashed one" \
     test "$("$WORK/raced/share/acos/0.0.1/bin/acos")" = acos
 check "the archived symbols are the hashed ones" \
     test "$(sha "$WORK/raced-symbols/$old_sha/acos")" = "$old_sha"
+
+# The boot-image step: right environment, before the `current` switch.
+boot="$WORK/boot"
+ACOS_CACHE_DIR=/a ACOS_BOOT_IMAGE_CACHE=/b ACOS_ART_BOOT_IMAGE=lz4 ACOS_SHARED_BOOT_IMAGE=/c \
+    ACOS_ART_SYSROOT=/d ACOS_ART_DATA=/e ACOS_HOME=/f \
+    FAKE_BOOT_CACHE=built FAKE_BOOT_LOG="$WORK/boot.env" run_install "$boot" >"$WORK/out" 2>&1
+check "a built image is reported" grep -qE '^boot image: built in [0-9]+ ms$' "$WORK/out"
+check "the step runs before the current switch" grep -qx 'current=pending' "$WORK/boot.env"
+check "ACOS_HOME is the new version directory" \
+    grep -qxF "ACOS_HOME=$boot/share/acos/0.0.1" "$WORK/boot.env"
+check "the cache and image overrides are cleared" \
+    test "$(grep -cE '^ACOS_(CACHE_DIR|BOOT_IMAGE_CACHE|ART_BOOT_IMAGE|SHARED_BOOT_IMAGE|ART_SYSROOT|ART_DATA)=' \
+        "$WORK/boot.env")" = 0
+FAKE_BOOT_CACHE=hit run_install "$boot" >"$WORK/out" 2>&1
+check "a second install reports a hit" grep -qE '^boot image: hit in [0-9]+ ms$' "$WORK/out"
+
+# A failed or unknown result warns, never claims an image, and still installs.
+for cache in "" fallback; do
+    rm -rf "$boot"
+    if [ -n "$cache" ]; then export FAKE_BOOT_CACHE=$cache; fi
+    run_install "$boot" >"$WORK/out" 2>&1
+    check "result '$cache' warns" grep -q 'warning: the shared boot image was not built' "$WORK/out"
+    check "result '$cache' claims no image" test "$(grep -cE 'built in|hit in' "$WORK/out")" = 0
+    check "result '$cache' still installs" test "$(readlink "$boot/share/acos/current")" = 0.0.1
+done
+unset FAKE_BOOT_CACHE
+
+rm -f "$WORK/boot.env"
+FAKE_BOOT_LOG="$WORK/boot.env" run_install "$boot" --no-boot-image >"$WORK/out" 2>&1
+check "--no-boot-image skips the step" test ! -e "$WORK/boot.env"
+check "--no-boot-image is reported" grep -q '^boot image: not built (--no-boot-image)' "$WORK/out"
 
 echo "test-install-strip: ok ($CHECKS checks)"

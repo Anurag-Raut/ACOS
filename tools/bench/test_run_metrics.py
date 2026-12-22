@@ -2097,5 +2097,147 @@ class LargeApkTest(unittest.TestCase):
         serve.return_value.close.assert_called_once()
 
 
+class FirstLaunchTest(unittest.TestCase):
+    """Fake install.sh, daemon and eviction; nothing is installed or launched."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.release = self.root / "target/release"
+        self.release.mkdir(parents=True)
+        for name in mod.BINARIES:
+            (self.release / name).write_text(name)
+        self.apps = self.root / "apps"
+        self.apps.mkdir()
+        (self.apps / "counter.apk").write_text("apk")
+
+    def run_arm(self, *extra, cache_rows=1, first_ms=900.0, javac="/usr/bin/javac"):
+        out = self.root / "report.json"
+        out.unlink(missing_ok=True)
+        calls = []
+
+        def phase(name, _acos, _artifacts, _run_dir, rep, *_args, **_kwargs):
+            calls.append((name, rep))
+            rows = [{"m3_first_launch_after_install_ms": first_ms + rep,
+                     "install_boot_image_ms": 4000 + rep}]
+            return 0, {"ok": rep <= cache_rows or cache_rows == 1,
+                       "rows": rows if rep <= cache_rows or cache_rows == 1 else []}
+
+        with mock.patch.object(mod, "APPS", self.apps), \
+                mock.patch.object(mod, "bench_phase", side_effect=phase), \
+                mock.patch.object(mod, "wait_host", return_value={"ok": True, "reasons": []}), \
+                mock.patch.object(mod.shutil, "which", return_value=javac), \
+                mock.patch.object(mod.benchlib, "provenance", return_value={}), \
+                mock.patch.dict(os.environ), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = mod.main(["--arm", "first-launch", "--acos", str(self.release / "acos"),
+                           "--reps", "4", "--artifacts", str(self.root / "art"),
+                           "--out", str(out), *extra])
+        self.stderr = err.getvalue()
+        return rc, json.loads(out.read_text()) if out.exists() else None, calls
+
+    def test_arm_reports_the_two_new_metrics_only(self):
+        rc, report, calls = self.run_arm()
+        self.assertEqual((rc, report["overall_verdict"]), (0, "PASS"))
+        self.assertEqual(calls, [("first-launch", r) for r in (1, 2, 3, 4)])
+        self.assertEqual(report["schema"], mod.FIRST_LAUNCH_SCHEMA)
+        self.assertEqual(set(report["metrics"]),
+                         {"m3_first_launch_after_install_ms", "install_boot_image_ms"})
+        self.assertEqual(report["metrics"]["install_boot_image_ms"]["samples"],
+                         [4001, 4002, 4003, 4004])
+        baseline = self.root / "baseline.json"
+        baseline.write_text(json.dumps(report))
+        rc, report, _ = self.run_arm("--compare", str(baseline), first_ms=2000.0)
+        self.assertEqual((rc, report["overall_verdict"]), (1, "REGRESSION"))
+
+    def test_a_missing_sample_is_never_a_pass(self):
+        rc, report, _ = self.run_arm(cache_rows=2)
+        self.assertEqual((rc, report["overall_verdict"]), (2, "INCONCLUSIVE"))
+        self.assertIn("2 of 4 first launches measured", report["errors"])
+
+    def test_arm_refuses_unsupported_use(self):
+        release = SCRIPT.parent / "baselines/v0.9.1.json"
+        for extra, message in (
+                (("--compare", str(release)), "--compare needs"),
+                (("--accept-baseline", "b.json"), "--accept-baseline"),
+                (("--tier", "release"), "runs alone"),
+                (("--acos-art", "x"), "siblings of --acos")):
+            with self.subTest(extra=extra):
+                rc, report, calls = self.run_arm(*extra)
+                self.assertEqual((rc, report, calls), (2, None, []))
+                self.assertIn(message, self.stderr)
+        self.assertEqual(self.run_arm(javac=None)[0], 2)
+        self.assertIn("run this arm on the Host", self.stderr)
+
+    def test_new_metrics_stay_outside_the_pinned_set(self):
+        release = json.loads((SCRIPT.parent / "baselines/v0.9.1.json").read_text())["metrics"]
+        self.assertEqual(len(release), 74)
+        for key in mod.FIRST_LAUNCH_METRICS:
+            self.assertNotIn(key, release)
+            self.assertNotIn(key, acos_bench.METRICS)
+
+    def run_phase(self, cache="hit", boot_line="boot image: built in 4012 ms", after=0):
+        """Run the real phase over fakes; returns (doc, Serve kwargs, install kwargs)."""
+        scratch = self.root / "scratch"
+        home = scratch / "p/share/acos/9.9.9"
+
+        def install(_argv, **_kwargs):
+            (home / "bin").mkdir(parents=True)
+            (home / "bin/acos").write_text("acos")
+            (scratch / "p/share/acos/current").symlink_to("9.9.9")
+            return SimpleNamespace(returncode=0, stdout=boot_line + "\n", stderr="")
+
+        p7 = SimpleNamespace(
+            cold_files=lambda _cache: [],
+            fadv_drop=lambda paths: {str(p): {"before": 100, "after": after} for p in paths})
+        reply = {"wall_ms": 1.0, "envelope": {"ok": True}}
+        value = {"settle": {"settled": True}, "boot_image": {"cache": cache}}
+        args = SimpleNamespace(animations="on", scratch=str(scratch),
+                               acos=str(self.release / "acos"))
+        B = acos_bench
+        with mock.patch.object(B.subprocess, "run", side_effect=install) as run, \
+                mock.patch.object(B, "load_module", return_value=p7), \
+                mock.patch.object(B, "wait_host_load", return_value={"ok": True}), \
+                mock.patch.object(B.os, "sync"), \
+                mock.patch.object(B.d2_warm, "Serve") as serve, \
+                mock.patch.object(B, "launch", return_value=reply), \
+                mock.patch.object(B, "launch_ok", return_value=(True, value)), \
+                mock.patch.object(B.bench_reply, "require_tree_read", return_value=({}, {})), \
+                mock.patch.object(B, "count_text", return_value="0"), \
+                mock.patch.object(B, "destroy", return_value={"ok": True}), \
+                mock.patch.dict(os.environ, {"ACOS_HOME": "/x", "ACOS_BOOT_IMAGE_CACHE": "/y",
+                                             "ACOS_RUNTIME_DIR": "/z"}):
+            serve.return_value.client.return_value.call.return_value = {"envelope": {"ok": True}}
+            doc = B.phase_first_launch(args)
+        self.assertFalse((scratch / "p").exists())
+        return doc, serve.call_args, run.call_args
+
+    def test_phase_measures_the_installed_wrapper_on_a_hit(self):
+        doc, serve, run = self.run_phase()
+        self.assertEqual((doc["ok"], doc["errors"]), (True, []))
+        self.assertEqual(doc["rows"][0]["install_boot_image_ms"], 4012)
+        self.assertGreater(doc["rows"][0]["m3_first_launch_after_install_ms"], 0)
+        self.assertTrue(serve.args[0].endswith("/p/bin/acos"))
+        dropped = serve.kwargs["drop_env"]
+        self.assertLessEqual({"ACOS_HOME", "ACOS_BOOT_IMAGE_CACHE", "ACOS_CACHE_DIR"}, dropped)
+        self.assertNotIn("ACOS_RUNTIME_DIR", dropped)
+        self.assertFalse([k for k in run.kwargs["env"] if k.startswith("ACOS_")])
+        self.assertIn(str(self.release.parent), run.args[0])
+
+    def test_phase_gives_no_row_without_a_hit_a_build_or_an_eviction(self):
+        for kwargs, message in (
+                ({"cache": "built"}, "'boot_image_cache': 'built'"),
+                ({"cache": "fallback"}, "'boot_image_cache': 'fallback'"),
+                ({"boot_line": "boot image: hit in 9 ms"}, "built no boot image"),
+                ({"boot_line": "boot image: not built"}, "built no boot image"),
+                ({"after": 90}, "page cache not evicted")):
+            with self.subTest(kwargs=kwargs):
+                doc = self.run_phase(**kwargs)[0]
+                self.assertEqual((doc["ok"], doc["rows"]), (False, []))
+                self.assertIn(message, doc["errors"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

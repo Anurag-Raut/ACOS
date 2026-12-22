@@ -3,6 +3,7 @@
 #
 #   tools/release/install.sh [--prefix DIR] [--version V] [--from-target DIR] [--force]
 #                             [--register-mcp] [--strip [--symbols-dir DIR]]
+#                             [--no-boot-image]
 #
 # The install root is a copy of the checkout's *runtime* trees under
 # <prefix>/share/acos/<version>/ with the same relative layout the code already
@@ -30,6 +31,7 @@ PASTA=
 PROFILE=release
 STRIP=0
 SYMBOLS_DIR=
+BOOT_IMAGE=1
 
 die() {
     printf 'install.sh: %s\n' "$*" >&2
@@ -62,6 +64,8 @@ Options:
                      locations survive; RUST_BACKTRACE and perf lose Rust names
   --symbols-dir DIR  with --strip: keep each unstripped binary as
                      DIR/<sha256>/<name>; MANIFEST.txt records the SHA-256
+  --no-boot-image    do not build the shared boot image now (saves ~173 MiB and
+                     ~4 s here); the first launch then builds it
   -h, --help         this text
 
 Layout (under <prefix>/share/acos/<version>/):
@@ -96,6 +100,7 @@ while [ $# -gt 0 ]; do
         --force) FORCE=1; shift ;;
         --register-mcp) REGISTER_MCP=1; shift ;;
         --strip) STRIP=1; shift ;;
+        --no-boot-image) BOOT_IMAGE=0; shift ;;
         --symbols-dir) SYMBOLS_DIR=${2-}; [ -n "$SYMBOLS_DIR" ] || die "--symbols-dir must not be empty"; shift 2 ;;
         --symbols-dir=*) SYMBOLS_DIR=${1#*=}; [ -n "$SYMBOLS_DIR" ] || die "--symbols-dir must not be empty"; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -547,6 +552,29 @@ for rel in "$PROVIDER_REL" \
         die "installed MANIFEST.txt is missing required system app $rel"
 done
 
+# ------------------------------------------------------------ boot image
+# Built here with this Host's own sysroot, never shipped: the cache key holds
+# file mtimes. The variables that move the image or select another one are
+# cleared, so the entry lands where a launch of this install looks.
+BOOT_LINE="not built (--no-boot-image); the first launch builds it"
+warm_boot_image() {
+    local started out cache
+    started=$(date +%s%3N)
+    if out=$(env -u ACOS_CACHE_DIR -u ACOS_BOOT_IMAGE_CACHE -u ACOS_ART_BOOT_IMAGE \
+        -u ACOS_SHARED_BOOT_IMAGE -u ACOS_ART_SYSROOT -u ACOS_ART_DATA \
+        ACOS_HOME="$DEST" "$DEST/bin/acos-art" warm-boot-image); then
+        cache=$(sed -n 's/^boot_image: mode=shared-fixed cache=\(built\|hit\) .*/\1/p' <<<"$out")
+        if [ -n "$cache" ]; then
+            BOOT_LINE="$cache in $(($(date +%s%3N) - started)) ms"
+            return 0
+        fi
+    fi
+    BOOT_LINE="not built (see the warning above); the first launch builds it"
+    printf 'install.sh: warning: the shared boot image was not built; the first launch builds it\n' >&2
+}
+if [ "$BOOT_IMAGE" -eq 1 ]; then warm_boot_image; fi
+printf 'boot image: %s\n' "$BOOT_LINE"
+
 # -------------------------------------------------------------- wrappers
 # ACOS_HOME names the *versioned* root, not `current`, so an install that
 # lands while a session runs cannot swap the tree underneath it.
@@ -586,6 +614,7 @@ installed ACOS $VERSION
   current $SHARE/current -> $VERSION
   wrapper $PREFIX/bin/acos, $PREFIX/bin/acos-mcp
   gles    $GLES_LINE
+  boot    $BOOT_LINE
 
 Next steps
   1. preflight:   $PREFIX/bin/acos doctor   (the network line reads "pasta: <version>" or missing)

@@ -19,7 +19,7 @@ tools/release/install.sh --prefix ~/.local --from-target target
 
 Options: `--prefix DIR` (default `$ACOS_PREFIX`, else `~/.local`), `--version V`
 (default: workspace version in `Cargo.toml`), `--from-target DIR`, `--pasta PATH`, `--force`,
-`--register-mcp`, `--strip`, `--symbols-dir DIR`. It prints the install size and the next steps. No root, no
+`--register-mcp`, `--strip`, `--symbols-dir DIR`, `--no-boot-image`. It prints the install size and the next steps. No root, no
 downloads. `--force` is
 required only when the version directory already exists and was not left by this
 installer for that version.
@@ -32,6 +32,16 @@ Rust function names. Add `--symbols-dir DIR` to keep each unstripped binary as
 `DIR/<sha256>/<name>`; `MANIFEST.txt` records those SHA-256 values. Keep `DIR`
 outside Git and outside the install. The `binary_size_bytes.*` metrics measure
 the built binaries, not the stripped copies.
+
+The installer builds the shared ART boot image with `acos-art warm-boot-image`
+(about 4 s and 173 MiB), so the first launch does not pay for it. The image is
+always built on this Host and never shipped: its cache key holds the file times
+of the installed sysroot. It lands in
+`<version>/.cache/acos/art/boot-images`, and a later install of the same version
+reports `hit`. If the build fails, the installer prints a warning and
+completes; the first launch then builds the image. `--no-boot-image` skips the
+step. If you launch with `ACOS_CACHE_DIR`, `ACOS_BOOT_IMAGE_CACHE` or
+`ACOS_ART_BOOT_IMAGE`, the launch uses that setting and not this image.
 
 `--register-mcp` (default off) registers the **installed wrappers** with Claude
 Code at user scope by calling `tools/release/register-mcp.sh --prefix <prefix>`;

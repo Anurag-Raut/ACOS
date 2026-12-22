@@ -118,7 +118,7 @@ python3 tools/tests/test-workability.py
 | `tools/bench/isolated/Dockerfile` | Defines the Arch Linux base image (`acos-iso-base`) used by `tools/bench/isolated/run.sh`. |
 | `tools/bench/run-metrics.py` | Unified metrics runner (`--tier pr\|release\|ab\|modules`) emitting `acos-metrics-report/1` (release tiers) or `acos-module-metrics-report/1` (`modules` tier), with `--compare`, `--accept-baseline`, `--emit-release` and host-gate waiting. |
 | `tools/build/make-large-apk.py` | Builds the signed ~100 MiB padded copy of `counter.apk` (`fixtures/build/apps/counter-large.apk`, never committed) for `run-metrics.py --arm large-apk`. |
-| `tools/bench/test_run_metrics.py` | Unit tests for the unified runner, the large-APK arm, module manifest and sample validation and the live module sampler. Use it as the measurement gate for MA and MG8. |
+| `tools/bench/test_run_metrics.py` | Unit tests for the unified runner, the large-APK and first-launch arms, module manifest and sample validation and the live module sampler. Use it as the measurement gate for MA and MG8. |
 | `tools/bench/test_metrics_truth.py` | Unit tests for metrics truth, warm sampling and baseline rendering. |
 | `tools/bench/metrics_compare.py` | Compares two report JSONs with statistical and practical thresholds into four states (`PASS`, `WARN`, `REGRESSION`, `INCONCLUSIVE`), exit codes 0/0/1/2. |
 | `tools/bench/agent_efficiency.py` | Live MCP budget suite for help size, counter replies, covered-node ratio, tree caps and MCP-vs-CLI inspection overhead. |
@@ -163,6 +163,25 @@ tools/bench/metrics.sh --arm large-apk --out .cache/metrics/large-apk.json
 ```
 
 To measure an older build, pass both `--acos` and `--acos-art`.
+
+### First-launch arm
+
+`--arm first-launch` measures what `install.sh` moves out of the first launch.
+Each repetition installs into a new prefix (about 1.7 GB, deleted afterwards),
+evicts the page cache and launches `counter.apk` once from that prefix. Its
+`acos-first-launch-report/1` report holds two metrics outside the standard 74:
+
+- `m3_first_launch_after_install_ms`: spawn the installed `acos serve` to the
+  first correct screen. A launch without `boot_image.cache=hit` gives no sample.
+- `install_boot_image_ms`: the boot-image step of `install.sh`.
+
+`m3_cold_start_ms` and `m9_apk_ready_cold_ms` keep their definitions. The arm
+needs `javac`, so run it on the Host and not in the metrics container. `--reps`
+sets the number of installs (default 5).
+
+```bash
+tools/bench/metrics.sh --arm first-launch --acos target/release/acos --out .cache/metrics/first-launch.json
+```
 
 ### Module workload tier (MI)
 
@@ -272,7 +291,7 @@ dispatches. Both slices gate on successful sampler tests. They also require
 
 | Script | What it does |
 |---|---|
-| `tools/tests/test-install-strip.sh` | Smoke test for `tools/release/install.sh --strip --symbols-dir DIR` with tiny ELF binaries: installed copies are stripped, originals stay untouched, archived symbols match their SHA-256. |
+| `tools/tests/test-install-strip.sh` | Smoke test for `tools/release/install.sh` with tiny ELF binaries: `--strip` and `--symbols-dir` (installed copies are stripped, originals stay untouched, archived symbols match their SHA-256) and the boot-image step (environment, order, failure, `--no-boot-image`). |
 
 ## Fixture tooling
 

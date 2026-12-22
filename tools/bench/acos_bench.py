@@ -16,6 +16,9 @@ One phase per invocation, always inside
   --phase cold        M3 cold start (page cache evicted per rep; reuses P7)
   --phase large-apk   padded APK against its small base (opt-in; run-metrics.py
                       --arm large-apk). Never part of --merge or a baseline
+  --phase first-launch
+                      fresh install.sh prefix -> its first launch (opt-in;
+                      run-metrics.py --arm first-launch). Never merged either
   --phase p11         P11 settle-lab false passes (reuses P11's harness)
   --phase scenarios   scenarios/p11-*.yaml sweep through `acos verify`
 
@@ -1960,6 +1963,106 @@ def phase_large_apk(args):
     }
 
 
+INSTALL_BOOT_RE = re.compile(r"(?m)^boot image: (built|hit) in (\d+) ms$")
+
+
+def install_boot_image_ms(text):
+    """The installer's own boot-image time; `None` unless this install built it."""
+    match = INSTALL_BOOT_RE.search(text)
+    return int(match.group(2)) if match and match.group(1) == "built" else None
+
+
+def phase_first_launch(args):
+    """Install into an empty prefix, then time the first launch of that install.
+
+    The clock runs like M3: nothing running, page cache evicted -> spawn the
+    installed `acos serve` -> strict launch -> a following strict tree reads 0.
+    Every `ACOS_*` variable of the caller is dropped, so the installed wrapper
+    finds its own files. A launch that did not report a boot-image cache hit
+    gives no row.
+    """
+    set_arm(getattr(args, "animations", "on"))
+    scratch = Path(args.scratch)
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    scratch.mkdir(parents=True)
+    prefix = scratch / "p"
+    release = Path(args.acos).resolve().parent
+    rows, errors, checks = [], [], {}
+    failures = StepFailures()
+    host_before = host_now()
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("ACOS_")}
+    serve = None
+    try:
+        installed = subprocess.run(
+            [str(REPO / "tools/release/install.sh"), "--prefix", str(prefix),
+             "--from-target", str(release.parent), "--profile", release.name],
+            cwd=str(REPO), env=clean_env, capture_output=True, text=True, timeout=900)
+        if installed.returncode != 0:
+            raise RuntimeError("install.sh failed: %s" % installed.stderr[-500:])
+        boot_ms = install_boot_image_ms(installed.stdout)
+        if boot_ms is None:
+            raise RuntimeError("install.sh built no boot image: %s" % installed.stderr[-500:])
+        home = (prefix / "share/acos/current").resolve()
+
+        p7 = load_module("h6_p7", P7_HARNESS)
+        p7.SYSROOT = home / ".cache/art/sysroot"
+        p7.APK = COUNTER
+        files = p7.cold_files(home / ".cache/acos/art/boot-images")
+        files.extend(sorted((home / "bin").iterdir()))
+        checks["cooldown"] = wait_host_load(3.5, 120.0)
+        if not checks["cooldown"]["ok"]:
+            raise RuntimeError("the Host stayed loaded after the install")
+        os.sync()
+        evicted = [e for e in p7.fadv_drop(files).values() if e.get("before") is not None]
+        checks["cache_bytes_before"] = sum(e["before"] for e in evicted)
+        checks["cache_bytes_after"] = sum(e["after"] or 0 for e in evicted)
+        if (not checks["cache_bytes_before"]
+                or checks["cache_bytes_after"] >= 0.1 * checks["cache_bytes_before"]):
+            raise RuntimeError("page cache not evicted: %s" % checks)
+
+        started = time.perf_counter()
+        serve = d2_warm.Serve(str(prefix / "bin/acos"), scratch, max_sessions=1, poll=0.0005,
+                              drop_env=({k for k in os.environ if k.startswith("ACOS_")}
+                                        | {"ACOS_CACHE_DIR"})
+                              - {"ACOS_RUNTIME_DIR", "ACOS_SERVE_ARTIFACTS"})
+        d = serve.client()
+        base = new_base("first-launch", 0)
+        reply = launch(d, base, "strict", verbose=True)
+        ok, value = launch_ok(reply)
+        verify = d.call("acos_observe_tree", {"base": base, "settle": "strict",
+                                              "max_nodes": 2000}).get("envelope") or {}
+        elapsed = (time.perf_counter() - started) * 1000.0
+        tree = (bench_reply.require_tree_read(verify, "first-launch verify tree")[1]
+                if verify.get("ok") else None)
+        verified = tree is not None and count_text(tree) == "0"
+        settled = (value.get("settle") or {}).get("settled") is True
+        cache = (value.get("boot_image") or {}).get("cache")
+        gone = destroy(d, base, None, "first-launch")
+        if ok and settled and verified and cache == "hit" and gone["ok"]:
+            rows.append({"m3_first_launch_after_install_ms": round(elapsed, 3),
+                         "install_boot_image_ms": boot_ms})
+        else:
+            failures.add("first-launch", "launch", reply,
+                         detail={"screen_ok": ok, "settled": settled, "verified": verified,
+                                 "boot_image_cache": cache, "destroyed": gone["ok"]})
+            errors.append("first launch refused: %s" % failures.rows[-1]["detail"])
+    except Exception as exc:  # noqa: BLE001
+        errors.append("%s: %s" % (type(exc).__name__, exc))
+    finally:
+        if serve is not None:
+            serve.close()
+        shutil.rmtree(prefix, ignore_errors=True)
+    return {
+        "schema": "acos-bench-phase/2", "phase": "first-launch", "utc": utc(),
+        "acos": args.acos, "binary_sha256": benchlib.sha256_file(args.acos),
+        "host_before": host_before, "host_after": host_now(),
+        "env": {"animations": ARM["animations"]},
+        "rows": rows, "checks": checks, "failures": failures.summary(),
+        "ok": not errors, "errors": errors,
+    }
+
+
 def make_reference(d, scratch):
     """P9/P7 rule: count 0, two identical settled captures, launch frame same.
 
@@ -3114,7 +3217,7 @@ def main(argv=None):
     ap.add_argument("--phase", choices=["latency", "memory", "loop1", "loop5",
                                         "loop10", "loop20", "loop30", "cold",
                                         "p11", "scenarios", "install",
-                                        "large-apk"])
+                                        "large-apk", "first-launch"])
     ap.add_argument("--large-apk", default="",
                     help="padded APK for --phase large-apk "
                          "(tools/build/make-large-apk.py)")
@@ -3172,7 +3275,7 @@ def main(argv=None):
         "loop20": phase_loop, "loop30": phase_loop,
         "cold": phase_cold, "p11": phase_p11,
         "scenarios": phase_scenarios, "install": phase_install,
-        "large-apk": phase_large_apk,
+        "large-apk": phase_large_apk, "first-launch": phase_first_launch,
     }[args.phase]
     if args.phase in ("loop1", "loop5", "loop10", "loop20", "loop30"):
         args.n = {"loop1": 1, "loop5": 5, "loop10": 10, "loop20": 20,
