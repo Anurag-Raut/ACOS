@@ -2266,18 +2266,16 @@ pub(crate) fn launch_session(
     // PERF-REL3c: the launch opens its source APK once. The native-library install,
     // the package state (`installed`) and the manifest facts (budget, launcher,
     // labels, config changes) all read that one open. The facts are cached
-    // (`prime_from`) and the open is dropped at the end of this block, so only the
-    // small facts outlive it.
+    // (`prime_from`). The open stays alive until the peer setup below has given
+    // the same bytes to the package and activity managers, then it is dropped.
     let (native_libs, installed) = {
-        let source = Arc::clone(&source_apk);
         let native_libs =
-            acos_services::native_libs::install_from(&source, &opts.apk, &native_lib_root)
+            acos_services::native_libs::install_from(&source_apk, &opts.apk, &native_lib_root)
                 .map_err(|e| Error::Layout(format!("native libs: {e}")))?;
-        acos_services::apk_facts::prime_from(&opts.apk, &source);
-        let installed = acos_services::pms::PmsState::from_opened(&opts.apk, &source).ok();
+        acos_services::apk_facts::prime_from(&opts.apk, &source_apk);
+        let installed = acos_services::pms::PmsState::from_opened(&opts.apk, &source_apk).ok();
         (native_libs, installed)
     };
-    drop(source_apk);
     match &native_libs {
         acos_services::native_libs::NativeLibInstall::Installed { libs, .. } => {
             eprintln!(
@@ -2662,6 +2660,8 @@ pub(crate) fn launch_session(
         // fails the launch: a session that silently lacks a package the caller
         // asked for is exactly the fake success the rules forbid.
         for extra in &mut extras {
+            let _extra_open = acos_services::apk_facts::open_shared(&extra.staged)
+                .map_err(|e| Error::Layout(format!("extra APK {}: open: {e}", extra.package)))?;
             let uid = host
                 .install_extra_package_from_apk_as(
                     &extra.staged,
@@ -2707,6 +2707,7 @@ pub(crate) fn launch_session(
                 }
             }
         }
+        drop(source_apk);
         // UID: the uid the package manager allocated for the launched package.
         // AOSP allocates one uid per installed package, and this process must
         // run as **its** uid (a second package in the same session gets its

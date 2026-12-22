@@ -133,7 +133,7 @@ impl Apk {
 
     /// Open and index an APK from an in-memory byte buffer.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        let mut archive = zip::ZipArchive::new(Cursor::new(bytes.clone()))
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice()))
             .map_err(|e| ApkError::new(APK_NOT_ZIP, e.to_string()))?;
 
         let mut entries = Vec::new();
