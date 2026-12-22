@@ -96,8 +96,8 @@ while [ $# -gt 0 ]; do
         --force) FORCE=1; shift ;;
         --register-mcp) REGISTER_MCP=1; shift ;;
         --strip) STRIP=1; shift ;;
-        --symbols-dir) SYMBOLS_DIR=$2; shift 2 ;;
-        --symbols-dir=*) SYMBOLS_DIR=${1#*=}; shift ;;
+        --symbols-dir) SYMBOLS_DIR=${2-}; [ -n "$SYMBOLS_DIR" ] || die "--symbols-dir must not be empty"; shift 2 ;;
+        --symbols-dir=*) SYMBOLS_DIR=${1#*=}; [ -n "$SYMBOLS_DIR" ] || die "--symbols-dir must not be empty"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
@@ -170,20 +170,23 @@ if [ "$STRIP" -eq 1 ]; then
     INSTALL_BIN_DIR=$(mktemp -d "$PREFIX/.acos-strip.XXXXXX")
     trap 'rm -rf -- "$INSTALL_BIN_DIR"' EXIT
     for bin in "${BINS[@]}"; do
-        sha=$(sha256sum <"$BIN_DIR/$bin" | cut -d' ' -f1)
+        # One private copy feeds the hash, the archive and the strip, so a build
+        # that replaces the binary meanwhile cannot mix two versions.
+        copy="$INSTALL_BIN_DIR/$bin.unstripped"
+        cp --reflink=auto -- "$BIN_DIR/$bin" "$copy"
+        sha=$(sha256sum <"$copy" | cut -d' ' -f1)
         if [ -n "$SYMBOLS_DIR" ]; then
             archived="$SYMBOLS_DIR/$sha/$bin"
             mkdir -p "$SYMBOLS_DIR/$sha"
-            cp --reflink=auto -- "$BIN_DIR/$bin" "$archived.tmp.$$"
-            [ "$(sha256sum <"$archived.tmp.$$" | cut -d' ' -f1)" = "$sha" ] ||
-                die "$BIN_DIR/$bin changed while it was archived"
+            cp --reflink=auto -- "$copy" "$archived.tmp.$$"
             mv -f -- "$archived.tmp.$$" "$archived"
         fi
-        strip --strip-all -o "$INSTALL_BIN_DIR/$bin" "$BIN_DIR/$bin" ||
+        strip --strip-all -o "$INSTALL_BIN_DIR/$bin" "$copy" ||
             die "strip failed on $BIN_DIR/$bin"
         UNSTRIPPED+="unstripped $bin sha256 $sha"$'\n'
         printf 'strip %s: %s -> %s bytes (unstripped sha256 %s)\n' "$bin" \
-            "$(stat -L -c '%s' "$BIN_DIR/$bin")" "$(stat -c '%s' "$INSTALL_BIN_DIR/$bin")" "$sha"
+            "$(stat -c '%s' "$copy")" "$(stat -c '%s' "$INSTALL_BIN_DIR/$bin")" "$sha"
+        rm -f -- "$copy"
     done
 fi
 

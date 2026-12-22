@@ -2913,6 +2913,8 @@ def validate_large_apk_report(report, samples):
     for key in ("large_sha256", "control_sha256"):
         if not _is_hex64(fixture.get(key)):
             errors.append("fixture.%s is not a SHA-256" % key)
+    if report.get("animations") not in ("on", "off"):
+        errors.append("animations must be on or off")
     expected = {"large_apk_%s_%s" % (role, field)
                 for role in LARGE_APK_ROLES for field in LARGE_APK_FIELDS}
     metrics = report.get("metrics") or {}
@@ -2954,6 +2956,9 @@ def run_large_apk_arm(args, out_path, artifacts):
             problems.append("--compare needs an %s report" % LARGE_APK_SCHEMA)
         elif baseline.get("fixture") != fixture:
             problems.append("--compare baseline used different APKs")
+        elif baseline.get("animations") != args.animations:
+            problems.append("--compare baseline used animations=%s, this run uses %s"
+                            % (baseline.get("animations"), args.animations))
     if problems:
         for problem in problems:
             print("run-metrics: %s" % problem, file=sys.stderr)
@@ -2984,6 +2989,7 @@ def run_large_apk_arm(args, out_path, artifacts):
                              "schema": LARGE_APK_SCHEMA,
                              "phases": [LARGE_APK_ARM],
                              "fixture": fixture,
+                             "animations": args.animations,
                              "size_cost": large_apk_size_cost(metrics, fixture),
                              "notes": ["Opt-in large-APK arm; not part of the release metric set.",
                                        "Large and control APKs carry the same code; size_cost is "

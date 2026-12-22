@@ -77,6 +77,10 @@ check "no staging directory is left" \
 # Refusals happen before the install root changes.
 refuses "--symbols-dir alone" "--symbols-dir needs --strip" \
     run_install "$WORK/no1" --symbols-dir "$SYMBOLS"
+refuses "empty --symbols-dir" "--symbols-dir must not be empty" \
+    run_install "$WORK/no1" --strip --symbols-dir ""
+refuses "empty --symbols-dir=" "--symbols-dir must not be empty" \
+    run_install "$WORK/no1" --strip --symbols-dir=
 refuses "symbols inside the install" "must be outside" \
     run_install "$WORK/no1" --strip --symbols-dir "$WORK/no1/share/acos/symbols"
 
@@ -98,5 +102,25 @@ check "a failed strip keeps the old install" test "$(sha "$DEST/bin/acos")" = "$
 check "a failed strip leaves no staging directory" \
     test -z "$(find "$WORK/slim" -maxdepth 1 -name '.acos-strip.*')"
 check "originals are still untouched" originals_unchanged
+
+# A build that replaces a binary after the first hash: hash, archive and
+# installed copy still describe one binary.
+cp -r "$TARGET" "$WORK/racing"
+mkdir "$WORK/racebin"
+cat >"$WORK/racebin/sha256sum" <<RACE
+#!/bin/sh
+/usr/bin/sha256sum "\$@"
+cp "$TARGET/release/acos-mcp" "$WORK/racing/release/acos.new"
+mv "$WORK/racing/release/acos.new" "$WORK/racing/release/acos"
+RACE
+chmod +x "$WORK/racebin/sha256sum"
+PATH="$WORK/racebin:$PATH" ACOS_NET_PASTA=/nonexistent "$REPO/tools/release/install.sh" \
+    --prefix "$WORK/raced" --from-target "$WORK/racing" --strip --symbols-dir "$WORK/raced-symbols" >/dev/null
+old_sha=$(sha "$TARGET/release/acos")
+check "the race replaced the build" cmp -s "$WORK/racing/release/acos" "$TARGET/release/acos-mcp"
+check "the installed binary is the hashed one" \
+    test "$("$WORK/raced/share/acos/0.0.1/bin/acos")" = acos
+check "the archived symbols are the hashed ones" \
+    test "$(sha "$WORK/raced-symbols/$old_sha/acos")" = "$old_sha"
 
 echo "test-install-strip: ok ($CHECKS checks)"

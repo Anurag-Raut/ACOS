@@ -2003,6 +2003,18 @@ class LargeApkTest(unittest.TestCase):
                           if v["verdict"] == "REGRESSION"],
                          ["large_apk_large_launch_strict_ms"])
 
+    def test_arm_compare_requires_the_same_animation_mode(self):
+        self.pad_large()
+        report = self.run_arm("--animations", "off")[1]
+        self.assertEqual(report["animations"], "off")
+        baseline = self.root / "baseline.json"
+        for recorded in ("off", None):
+            report["animations"] = recorded
+            baseline.write_text(json.dumps(report))
+            rc, out, calls = self.run_arm("--compare", str(baseline), "--animations", "on")
+            self.assertEqual((rc, out, calls), (2, None, []))
+            self.assertIn("used animations=%s" % recorded, self.stderr)
+
     def test_arm_refuses_release_use_and_foreign_baselines(self):
         release = SCRIPT.parent / "baselines/v0.9.1.json"
         self.assertEqual(self.run_arm()[0], 2)
