@@ -1,0 +1,73 @@
+ACOS
+Copyright 2026 The ACOS Authors
+
+Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
+
+1. Code derived from the Android Open Source Project (AOSP)
+-----------------------------------------------------------
+
+This product includes software and data developed by The Android Open Source
+Project, licensed under the Apache License, Version 2.0
+(https://source.android.com/). The per-file copyright notices are kept in the
+files that carry them:
+
+  Copyright (C) 2006-2022 The Android Open Source Project
+
+  crates/acos-sfgeom/third_party/aosp/
+      Unmodified libui sources (Rect, Transform and their headers), tag
+      android-14.0.0_r75. PROVENANCE.md in that directory lists each file.
+
+  crates/acos-sfgeom/cpp/sfgeom_kernel.cpp
+      Contains SurfaceFlinger geometry function bodies adapted from tag
+      android-14.0.0_r75. The file names each source file and change.
+
+  crates/acos-vm/src/natives/keychars/Generic.kcm
+      The AOSP generic key character map.
+
+  crates/acos-services/src/permission_catalog.rs
+      Permission names, groups, labels and descriptions transcribed from the
+      AOSP framework resources, tag android-14.0.0_r75.
+
+  crates/acos-aidl/src/generated/tables.rs
+      Interface names, method signatures and transaction codes of the API 34
+      framework AIDL interfaces, generated from an API 34 boot class path.
+
+  crates/acos-framework-natives/src/res/config.rs
+      Rust port of the ResTable_config matching rules in AOSP
+      ResourceTypes.cpp.
+
+The headers in crates/acos-sfgeom/third_party/stubs/ are ACOS code. They are
+not copies of AOSP files.
+
+
+2. FreeType and libpng
+----------------------
+
+Portions of this software are copyright (C) 1996-2024 The FreeType Project
+(https://www.freetype.org). All rights reserved.
+
+ACOS binaries statically link FreeType, under the FreeType License (FTL), and
+libpng, under the PNG Reference Library License version 2. The software is
+based in part on the work of the FreeType Team. THIRD_PARTY_NOTICES.md
+contains both licence texts.
+
+
+3. pasta / passt (separate program)
+-----------------------------------
+
+The optional "network: real" module starts pasta, from the passt project
+(https://passt.top/passt), as a separate executable. ACOS does not link to it
+and does not include it in this repository. pasta is licensed under
+GPL-2.0-or-later, with some components under BSD-3-Clause. If an ACOS
+installation contains libexec/pasta, the two programs are only aggregated, and
+the pasta licence texts and source notice are in share/doc/acos/pasta/.
+
+
+4. Other third-party components
+-------------------------------
+
+THIRD_PARTY_NOTICES.md lists the third-party Rust crates and their licence
+texts. It also lists the external components that ACOS uses but does not
+distribute, such as the Android SDK system image and chrome-headless-shell.
+The Apache License, Version 2.0 for ACOS does not apply to those components.

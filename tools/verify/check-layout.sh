@@ -28,7 +28,7 @@ while IFS= read -r f; do
 done < <(git ls-files 'tools/*' | awk -F/ 'NF==2')
 
 # 2. root markdown allow-list
-ALLOWED_ROOT_MD=" README.md AGENTS.md CLAUDE.md STATUS.md BENCHMARKS.md COMPATIBILITY.md DECISIONS.md EXPERIMENTS.md "
+ALLOWED_ROOT_MD=" README.md AGENTS.md CLAUDE.md STATUS.md BENCHMARKS.md COMPATIBILITY.md DECISIONS.md EXPERIMENTS.md THIRD_PARTY_NOTICES.md "
 while IFS= read -r f; do
     case "$ALLOWED_ROOT_MD" in *" $f "*) ;; *) bad "unexpected root file: $f (docs belong under docs/)";; esac
 done < <(git ls-files '*.md' | grep -v '/')

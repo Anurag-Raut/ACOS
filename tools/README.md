@@ -28,6 +28,12 @@ release signer, SHA-256 digests and LICENSE before publishing the pair with
 LICENSE and NOTICE. Set `ANDROID_HOME` or `ANDROID_SDK_ROOT` and have
 `apksigner` on `PATH` (or in the SDK build-tools). Cached APKs stay outside Git.
 
+## Third-party notices
+
+`tools/release/gen-third-party-notices.py` regenerates the Rust section of
+`THIRD_PARTY_NOTICES.md` from `cargo metadata --offline`. Run it after each
+`Cargo.lock` change. `--check` reports an out-of-date file.
+
 ## Agent ergonomics
 
 | Command | What it does |
@@ -125,7 +131,7 @@ python3 tools/tests/test-workability.py
 | `tools/bench/acos_bench.py` | Phase benchmark harness (latency, cold, memory, loop1/5/10) merged into reports by the runner. |
 | `tools/bench/benchlib.py` | Shared statistics (`iqr`, `mad`, `trimmed_mean`, `summary`, `mann_whitney_u`, `bootstrap_diff_ci`), host gate and JSON helpers. |
 | `tools/compat/run-app-set.py` | Real-app compatibility report over the manifest `tools/compat/apps.tsv` (inspect → launch → observe → up to 2 taps; report only, exit 0). Result values: `works` (non-empty non-placeholder tree and ≥1 tap OK), `launched` (tree present, no tappable targets), `degraded` (empty/placeholder tree or backend error), `hang`, `unsupported`, `crash`. |
-| `tools/compat/apps.tsv` | Text manifest (name, framework, F-Droid version URL, sha256) of the 9 real F-Droid apps + RefApp control. |
+| `tools/compat/apps.tsv` | Text manifest (name, framework, F-Droid version URL, sha256) of the 9 real F-Droid apps and one local control app. |
 
 ```bash
 python3 tools/bench/agent_efficiency.py --out .cache/metrics/agent-eff.json
@@ -252,7 +258,7 @@ dispatches. Both slices gate on successful sampler tests. They also require
 ## Fixture tooling
 
 Build scripts for the executable fixture corpus. They need the Android SDK
-(`ANDROID_HOME`, default `/home/user/Android/Sdk`) and OpenJDK 17. Both are
+(set `ANDROID_HOME`) and OpenJDK 17. Both are
 idempotent and write only under `fixtures/build/` (gitignored) plus the
 intentionally checked-in `fixtures/expected/`.
 
