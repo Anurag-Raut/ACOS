@@ -550,6 +550,59 @@ fn window_surface_destroy_drops_its_blast_child() {
     );
 }
 
+/// A window has a stored frame only when its own layer subtree holds a buffer: a
+/// store of the window below never counts for it, and its frame is still found
+/// after the window below is removed without another `relayout`.
+#[test]
+fn a_stored_frame_belongs_to_its_own_window() {
+    let mut rig = rig();
+    let mut wms = WmsState::new();
+    let open = |rig: &Rig, wms: &mut WmsState, token: u64, name: &str| {
+        let params = acos_wm::codec::LayoutParams::application("dev.acos.fixtures", name);
+        let window = wms
+            .add_to_display_as_user(BinderId(token), params.clone(), 0)
+            .expect("addToDisplay")
+            .window;
+        let mut surface = wms.relayout(window, params, -1).expect("relayout").surface;
+        let binding = wms
+            .bind_surface_layer(&mut surface, &rig.state)
+            .expect("a compositor layer is bound");
+        wms.publish_layer_placement(binding, window, &rig.state);
+        (window, binding.handle)
+    };
+    let (old, old_layer) = open(&rig, &mut wms, 0x77, "Old");
+    let (old_child, old_child_id) = rig.create_surface("old-bbq", Some(old_layer));
+    let red = Buf::solid(8, 8, 8, 0x42_0000_0041, RED);
+    rig.apply(&mut transaction(&[buffered(old_child, old_child_id, 1, &red)]));
+
+    let (new, new_layer) = open(&rig, &mut wms, 0x78, "New");
+    let (new_child, new_child_id) = rig.create_surface("new-bbq", Some(new_layer));
+    {
+        let state = rig.state.lock().expect("state");
+        assert!(wms.window_stored_frame(old, &state).is_some());
+        assert_eq!(wms.window_stored_frame(new, &state), None);
+    }
+
+    wms.destroy_surface_layer(old, &rig.state)
+        .expect("the old window had a layer");
+    wms.remove(old).expect("IWindowSession.remove");
+    assert!(matches!(
+        rig.capture(),
+        Err(surface_client::CompositeError::NoFrame)
+    ));
+    assert_eq!(
+        wms.window_stored_frame(new, &rig.state.lock().expect("state")),
+        None
+    );
+
+    let blue = Buf::solid(8, 8, 8, 0x42_0000_0042, BLUE);
+    rig.apply(&mut transaction(&[buffered(new_child, new_child_id, 1, &blue)]));
+    let mut state = rig.state.lock().expect("state");
+    assert!(wms.window_stored_frame(new, &state).is_some());
+    assert!(state.set_layer_hidden(new_layer, true));
+    assert_eq!(wms.window_stored_frame(new, &state), None);
+}
+
 /// METRO2c: a destroyed layer gives its handle binder back. The pool is
 /// pre-allocated (`LAYER_HANDLE_POOL`), so before this a session could only ever
 /// create that many layers *in total*: a React Native dev loop (each reload

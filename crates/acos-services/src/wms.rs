@@ -881,6 +881,46 @@ impl WmsState {
         state.set_layer_hidden(binding.handle, !visible)
     }
 
+    /// The newest complete buffer C1 stores for `window`: its producer frame
+    /// number, from the window's own layer or a child (the pixels arrive on the
+    /// BLAST child). Hidden layers are not composited and do not count. The layer
+    /// comes from the window's surface binding, because `placement.z` is only
+    /// republished on `relayout` and goes stale when another window is removed.
+    #[must_use]
+    pub fn window_stored_frame(
+        &self,
+        window: WindowId,
+        state: &crate::surface_client::SurfaceState,
+    ) -> Option<u64> {
+        let surface_handle = self.wm.windows.get(&window)?.surface_handle?;
+        let root = self.surface_layers.get(&surface_handle)?.handle;
+        if state.layer(root)?.hidden {
+            return None;
+        }
+        let mut subtree = vec![root];
+        let mut index = 0;
+        while index < subtree.len() {
+            let parent = subtree[index];
+            for layer in state.layers() {
+                if layer.parent == Some(parent) && !subtree.contains(&layer.handle) {
+                    subtree.push(layer.handle);
+                }
+            }
+            index += 1;
+        }
+        subtree
+            .into_iter()
+            .filter_map(|handle| state.layer(handle))
+            .filter(|layer| !layer.hidden)
+            .filter_map(|layer| {
+                let buffer = layer.latest.as_ref()?;
+                (buffer.frame_number > 0 && buffer.width > 0 && buffer.height > 0)
+                    .then_some((layer.latest_generation, buffer.frame_number))
+            })
+            .max_by_key(|(generation, _)| *generation)
+            .map(|(_, frame)| frame)
+    }
+
     /// `IWindowSession.finishDrawing`: records the drawing callback. It does
     /// **not** publish a frame; only a real compositor buffer submission does
     /// (see `acos-runtime`'s `WmSurfaceBackend`).

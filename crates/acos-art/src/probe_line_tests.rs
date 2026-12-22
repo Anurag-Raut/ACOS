@@ -674,6 +674,43 @@
         assert!(!sample_own_draw_is_stored(&no_draw, None, 1_004));
     }
 
+    /// The OpenTracks sequence: a tap starts an Activity, the guest samples the
+    /// new window's tree before that window draws, and the press feedback of the
+    /// closing window moves the C1 store counter from 31 to 33. Binding there
+    /// published the closing window's pixels with the new tree, or no pixels at
+    /// all once its layer was destroyed.
+    #[test]
+    fn a_fast_commit_waits_for_the_first_frame_of_the_window_the_tap_opened() {
+        let forest = |order: &[u64], top_frame: Option<u64>, generation: u64| WindowForest {
+            order: order.to_vec(),
+            top_frame,
+            generation,
+        };
+        let binds = |commit: &ProbeSample, before: &WindowForest, now: &WindowForest| {
+            fast_commit_is_stored(
+                commit,
+                false,
+                commit.at_ms + 40,
+                now.generation,
+                before.generation,
+                212,
+                new_top_window_has_no_frame(before, now),
+            )
+        };
+        let commit = sample(213, 33);
+        let before = forest(&[0x10], Some(31), 31);
+
+        assert!(!binds(&commit, &before, &forest(&[0x10, 0x20], None, 33)));
+        assert!(!binds(&commit, &before, &forest(&[0x20], None, 33)));
+        assert!(binds(&commit, &before, &forest(&[0x20], Some(1), 34)));
+
+        assert!(binds(&commit, &before, &forest(&[0x10], Some(33), 33)));
+        let dialog_open = forest(&[0x10, 0x30], Some(2), 31);
+        assert!(binds(&commit, &dialog_open, &forest(&[0x10], Some(30), 33)));
+        let never_drawn = forest(&[0x10, 0x40], None, 31);
+        assert!(binds(&commit, &never_drawn, &forest(&[0x10, 0x40], None, 33)));
+    }
+
     /// PERF4: the settle wait is woken by a change signal, and a signal that
     /// arrived before the wait is not lost (the tick is compared, not cleared) —
     /// the two properties the loops depend on now that they no longer sleep.

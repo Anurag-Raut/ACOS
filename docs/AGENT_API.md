@@ -520,7 +520,9 @@ optional `settle` argument (`strict` default, `fast` navigation,
 * **`fast`** — for navigation and for any look at an animating screen. The
   engine snapshots the tree *before* the input is published, then binds the
   first probe tree that differs from that baseline and the first C1 store
-  after that probe sample. A framework animation (for example a Button
+  after that probe sample. If the action put a new window on top, nothing
+  binds until that window has its own stored frame: a late store of the closing
+  window is never returned with the new window's tree. A framework animation (for example a Button
   ripple) that keeps storing frames no longer gates the reply, so the returned
   frame **may be mid-animation**. If no tree change is observed within the
   bounded window (`ACOSLAUNCH_FAST_WINDOW_MS`, default 100 ms = two 50 ms

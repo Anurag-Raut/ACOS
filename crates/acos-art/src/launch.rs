@@ -8118,21 +8118,19 @@ impl WindowForest {
 /// Read the host's window forest: the LAYER1 stack plus the top window's stored
 /// frame.
 fn window_forest(live: &acos_services::registry::LiveHandles) -> WindowForest {
-    let order: Vec<u64> = {
-        let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
-        wms.wm
-            .layer_stack()
-            .ordered()
-            .iter()
-            .map(|entry| entry.window)
-            .collect()
-    };
-    let (top_frame, generation) = {
-        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-        let top_z = order.len().checked_sub(1).map(|index| index as i32);
-        let frame = top_z.and_then(|z| top_window_frame(&state, z));
-        (frame, state.latest_generation())
-    };
+    let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+    let order: Vec<u64> = wms
+        .wm
+        .layer_stack()
+        .ordered()
+        .iter()
+        .map(|entry| entry.window)
+        .collect();
+    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+    let top_frame = order
+        .last()
+        .and_then(|window| wms.window_stored_frame(*window, &state));
+    let generation = state.latest_generation();
     WindowForest {
         order,
         top_frame,
@@ -8140,49 +8138,14 @@ fn window_forest(live: &acos_services::registry::LiveHandles) -> WindowForest {
     }
 }
 
-/// BACKSETTLE: the newest **complete** buffer stored for the top window's layer
-/// subtree - the frame the host composites on top of the display.
+/// Did this action put a new window on top that C1 holds no frame for?
 ///
-/// The window's own `SurfaceControl` layer carries the WMS placement
-/// (`placement.z` is the LAYER1 stack index) but the pixels arrive on its BLAST
-/// child layers, so the frame is looked up in the subtree rather than on the
-/// root record alone. A hidden layer is not composited and a layer without a
-/// stored buffer has no frame, so `None` here means "no frame the host could
-/// have composited" - the placeholder this rule must never bind.
-fn top_window_frame(state: &acos_services::surface_client::SurfaceState, top_z: i32) -> Option<u64> {
-    let root = state
-        .layers()
-        .find(|layer| !layer.hidden && layer.placement.map(|placement| placement.z) == Some(top_z))?;
-    let mut subtree = vec![root.handle.0];
-    // Walk the parent links until no new child appears (BLAST children are
-    // direct, a deeper buffer chain is followed too).
-    loop {
-        let mut grew = false;
-        for layer in state.layers() {
-            let handle = layer.handle.0;
-            if subtree.contains(&handle) {
-                continue;
-            }
-            if layer.parent.is_some_and(|parent| subtree.contains(&parent.0)) {
-                subtree.push(handle);
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    state
-        .layers()
-        .filter(|layer| !layer.hidden && subtree.contains(&layer.handle.0))
-        .filter_map(|layer| {
-            layer.latest.as_ref().and_then(|buffer| {
-                (buffer.frame_number > 0 && buffer.width > 0 && buffer.height > 0)
-                    .then_some((layer.latest_generation, buffer.frame_number))
-            })
-        })
-        .max_by_key(|(generation, _)| *generation)
-        .map(|(_, frame)| frame)
+/// An Activity start shows this state between the new window's `addToDisplay`
+/// and its first buffer. The guest tree already describes the new window, but
+/// every stored buffer belongs to the old one, so nothing may bind yet. A window
+/// that was in the stack before the action never blocks.
+fn new_top_window_has_no_frame(before: &WindowForest, now: &WindowForest) -> bool {
+    now.top_frame.is_none() && now.top().is_some_and(|top| !before.order.contains(&top))
 }
 
 /// BACKSETTLE: settle on a host-recorded window-forest change.
@@ -9147,8 +9110,10 @@ fn wait_for_settled_observation(
     // it; `None` keeps the strict draw requirement for every other caller.
     // Precedence over the unhandled shortcut: see [`wait_for_event_settled`].
     window_removal: Option<(acos_parcel::BinderId, u64)>,
-    // BACKSETTLE: see [`wait_for_event_settled`].
-    window_reshown: Option<WindowForest>,
+    // The window forest before this action's effect. Strict: taken at the ack, see
+    // [`wait_for_event_settled`]. Fast: taken before the publish, see
+    // [`new_top_window_has_no_frame`].
+    window_baseline: Option<WindowForest>,
 ) -> SettleEnd {
     if mode == SettleMode::Strict {
         return wait_for_event_settled(
@@ -9166,7 +9131,7 @@ fn wait_for_settled_observation(
             unhandled_ack_floor,
             entry_fnv,
             window_removal,
-            window_reshown,
+            window_baseline,
         );
     }
     // ---- fast (P1): first probe tree that differs from the pre-action baseline.
@@ -9180,6 +9145,7 @@ fn wait_for_settled_observation(
     let mut last_change = Instant::now();
     let mut last_change_ms = host_ms();
     let mut first_change_probe: Option<ProbeSample> = None;
+    let mut traced_undrawn = false;
     let (unsupported_baseline, _) = latest_unsupported(probe_state);
     let mut last_wake = Instant::now();
     // PERF4: the session's own change signal (see [`wait_for_change`]) and the
@@ -9271,17 +9237,27 @@ fn wait_for_settled_observation(
             }
             None => false,
         };
-        let committed_store = first_change_probe
+        let new_window_undrawn = window_baseline
             .as_ref()
-            .map(|commit| last_change_ms > commit.at_ms || own_draw_stored)
-            .unwrap_or(false);
-        let committed_now = mode == SettleMode::Fast
-            && committed_store
-            && first_change_probe
-                .as_ref()
-                .map(|commit| commit.seq > min_probe_seq)
-                .unwrap_or(false)
-            && generation > min_generation;
+            .is_some_and(|before| new_top_window_has_no_frame(before, &window_forest(live)));
+        if new_window_undrawn != traced_undrawn {
+            traced_undrawn = new_window_undrawn;
+            trace_host(
+                probe_state,
+                &format!("settle fast new_window_undrawn={new_window_undrawn} gen={generation}"),
+            );
+        }
+        let committed_now = first_change_probe.as_ref().is_some_and(|commit| {
+            fast_commit_is_stored(
+                commit,
+                own_draw_stored,
+                last_change_ms,
+                generation,
+                min_generation,
+                min_probe_seq,
+                new_window_undrawn,
+            )
+        });
         if committed_now {
             let commit = first_change_probe.expect("committed without a probe");
             let timing = SettleTiming {
@@ -9328,7 +9304,8 @@ fn wait_for_settled_observation(
                     ),
                 );
             }
-            if generation > min_generation
+            if !new_window_undrawn
+                && generation > min_generation
                 && probe
                     .as_ref()
                     .map(|p| p.seq > min_probe_seq)
@@ -9406,6 +9383,27 @@ fn wait_for_settled_observation(
         // counter), so the eager wake is a win here.
         wait_for_change(&wake, &mut seen);
     }
+}
+
+/// May the fast settle bind `commit` to the newest C1 store?
+///
+/// The store must be newer than the action and at least as new as the sample's
+/// tree. The store counter covers all layers, so a store of the closing window
+/// also moves it. `new_window_undrawn` refuses that store while the window the
+/// action opened has no frame of its own.
+fn fast_commit_is_stored(
+    commit: &ProbeSample,
+    own_draw_stored: bool,
+    last_change_ms: u64,
+    generation: u64,
+    min_generation: u64,
+    min_probe_seq: u64,
+    new_window_undrawn: bool,
+) -> bool {
+    !new_window_undrawn
+        && (last_change_ms > commit.at_ms || own_draw_stored)
+        && commit.seq > min_probe_seq
+        && generation > min_generation
 }
 
 /// PERF4: does the store the fast settle is about to bind hold the buffer of the
@@ -14608,6 +14606,7 @@ fn interactive_serve(
                     }
                 }
                 let baseline_probe = latest_probe(probe_state);
+                let entry_forest = (mode == SettleMode::Fast).then(|| window_forest(live));
                 let publish_epoch_ms = host_ms();
                 let p0 = baseline_probe.as_ref().map(|p| p.seq).unwrap_or(0);
                 let g0 = latest_generation(live);
@@ -14980,9 +14979,13 @@ fn interactive_serve(
                 // BACKSETTLE: the window forest as it is **now** - every ack of
                 // this gesture has arrived (the collect above returned), so a
                 // top-window change observed later is this gesture's, and one
-                // that already happened is not. Strict inputs only: `fast` is a
-                // navigation rule that never binds a frame.
-                let window_reshown = (mode == SettleMode::Strict).then(|| window_forest(live));
+                // that already happened is not. `fast` compares with the forest
+                // before the publish: a window this gesture opened must have a
+                // frame before anything binds.
+                let window_baseline = match mode {
+                    SettleMode::Strict => Some(window_forest(live)),
+                    SettleMode::Fast => entry_forest,
+                };
                 let mut ctx = SettleContext {
                     guest_stdin: &mut guest_stdin,
                     secondary,
@@ -15006,7 +15009,7 @@ fn interactive_serve(
                     entry_fnv,
                     (!is_home_key && injected.token.0 != 0)
                         .then_some((injected.token, removal_mark)),
-                    window_reshown,
+                    window_baseline,
                 );
                 let (settled_probe, g1, p1, settle_timing) = match settled {
                     SettleEnd::Settled(settled) => (
