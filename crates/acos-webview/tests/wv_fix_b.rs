@@ -3337,3 +3337,61 @@ fn overridden_link_keeps_the_apps_own_load() {
     assert_eq!(eval_view(&guest, 1, "document.title"), "Slow");
     teardown(root, guest, g);
 }
+
+/// Destroying a view while the engine still owes it replies must not hold the
+/// engine-wide frame gate: every other view on the Host pulls through it.
+#[test]
+fn destroying_a_busy_view_frees_the_frame_gate() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "destroying_a_busy_view_frees_the_frame_gate",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("busygate");
+    let server = NavServer::start(|path, _| match path {
+        "/busy" => html(page(
+            "Busy",
+            "<script>const end = Date.now() + 8000; while (Date.now() < end) {}</script>",
+        )),
+        _ => html(page("Ok", "<p>ok</p>")),
+    });
+    let fast = Duration::from_secs(5);
+    load_within(&guest, &server.url("/ok"), fast).expect("load view 1");
+    guest.render(1);
+    guest
+        .call(
+            "view.create",
+            json!({"view": 2, "width": 900, "height": 420, "density": 2.625}),
+        )
+        .expect("view 2");
+    std::thread::scope(|scope| {
+        let url = server.url("/busy");
+        let load = scope.spawn({
+            let guest = &guest;
+            move || guest.call("view.loadUrl", json!({"view": 2, "url": url}))
+        });
+        wait_until("busy commit", fast, || {
+            !events_for(&guest, 2, "navigation.committed").is_empty()
+        });
+        // The new document's viewport and frame both wait for the busy page.
+        let frame = scope.spawn(|| guest.call("render", json!({"view": 2, "format": "png"})));
+        std::thread::sleep(Duration::from_millis(300));
+        guest
+            .call("view.destroy", json!({"view": 2}))
+            .expect("destroy");
+        let started = Instant::now();
+        guest.render(1);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "view 1 waited {:?} behind a destroyed view",
+            started.elapsed()
+        );
+        load.join().expect("load thread").expect_err("destroyed load");
+        frame.join().expect("frame thread").expect_err("destroyed frame");
+    });
+    teardown(root, guest, g);
+}

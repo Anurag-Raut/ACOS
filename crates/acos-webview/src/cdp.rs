@@ -191,7 +191,10 @@ impl EventQueue {
 }
 
 enum Pending {
-    Direct(SyncSender<Result<Value, CdpError>>),
+    Direct {
+        session: String,
+        tx: SyncSender<Result<Value, CdpError>>,
+    },
     Ordered {
         command: String,
         session: String,
@@ -449,7 +452,13 @@ impl CdpClient {
         self.pending
             .lock()
             .expect("pending")
-            .insert(id, Pending::Direct(tx));
+            .insert(
+                id,
+                Pending::Direct {
+                    session: session.unwrap_or("").to_string(),
+                    tx,
+                },
+            );
         let mut msg = json!({"id": id, "method": method, "params": params});
         if let Some(s) = session {
             msg["sessionId"] = Value::String(s.to_string());
@@ -554,7 +563,13 @@ impl CdpClient {
         self.pending
             .lock()
             .expect("pending")
-            .insert(id, Pending::Direct(tx));
+            .insert(
+                id,
+                Pending::Direct {
+                    session: session.unwrap_or("").to_string(),
+                    tx,
+                },
+            );
         let mut msg = json!({"id": id, "method": method, "params": params});
         if let Some(s) = session {
             msg["sessionId"] = Value::String(s.to_string());
@@ -603,6 +618,11 @@ impl CdpClient {
             if let Some(id) = msg.get("id").and_then(Value::as_u64) {
                 route_reply(&self.pending, &self.queues, id, msg);
                 continue;
+            }
+            if msg.get("method").and_then(Value::as_str) == Some("Target.detachedFromTarget") {
+                if let Some(gone) = msg.pointer("/params/sessionId").and_then(Value::as_str) {
+                    fail_session(&self.pending, gone);
+                }
             }
             if msg.get("method").is_some() {
                 let session = msg
@@ -717,7 +737,7 @@ fn route_reply(
         return;
     };
     match entry {
-        Pending::Direct(tx) => {
+        Pending::Direct { tx, .. } => {
             let _ = tx.send(reply_outcome(&msg, None));
         }
         Pending::Ordered {
@@ -740,6 +760,28 @@ fn route_reply(
     }
 }
 
+/// Fail every request still waiting on a detached session. The engine never
+/// answers them, so a waiter would otherwise sit out its whole timeout, and one
+/// that holds the engine-wide frame gate would stall every view on the Host.
+fn fail_session(pending: &Arc<Mutex<HashMap<u64, Pending>>>, gone: &str) {
+    let mut guard = pending.lock().expect("pending");
+    let ids: Vec<u64> = guard
+        .iter()
+        .filter(|(_, entry)| match entry {
+            Pending::Direct { session, .. } | Pending::Ordered { session, .. } => session == gone,
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        if let Some(Pending::Direct { tx, .. } | Pending::Ordered { tx, .. }) = guard.remove(&id) {
+            let _ = tx.send(Err(CdpError::Remote {
+                method: "Target.detachedFromTarget".to_string(),
+                message: "session closed: its target detached".to_string(),
+            }));
+        }
+    }
+}
+
 fn disconnect(
     pending: &Arc<Mutex<HashMap<u64, Pending>>>,
     queues: &Arc<Mutex<HashMap<String, Arc<EventQueue>>>>,
@@ -752,7 +794,7 @@ fn disconnect(
         .collect();
     for entry in drained {
         match entry {
-            Pending::Direct(tx) => {
+            Pending::Direct { tx, .. } => {
                 let _ = tx.send(Err(CdpError::PipeClosed));
             }
             Pending::Ordered { tx, .. } => {
@@ -846,7 +888,13 @@ mod tests {
         pending
             .lock()
             .expect("pending")
-            .insert(id, Pending::Direct(tx));
+            .insert(
+                id,
+                Pending::Direct {
+                    session: "sess".to_string(),
+                    tx,
+                },
+            );
         (
             PendingReply {
                 id,
@@ -1002,6 +1050,19 @@ mod tests {
         assert!(!items
             .iter()
             .any(|item| matches!(item, QueueItem::Ordered(_))));
+    }
+
+    #[test]
+    fn detached_session_fails_only_its_own_waiters() {
+        let (reply, pending, _queues, _queue) = ordered_setup(6);
+        fail_session(&pending, "other");
+        assert!(reply.try_wait().is_none());
+        fail_session(&pending, "sess");
+        assert!(matches!(
+            reply.try_wait(),
+            Some(Err(CdpError::Remote { message, .. })) if message.contains("session closed")
+        ));
+        assert!(pending.lock().expect("pending").is_empty());
     }
 
     #[test]

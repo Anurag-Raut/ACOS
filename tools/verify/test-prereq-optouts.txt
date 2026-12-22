@@ -33,6 +33,7 @@ uncommitted_navigation_keeps_document_for_fragments the real engine (ACOS_WEBVIE
 fragment_urls_normalize_and_later_fragments_finish the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
 stop_loading_finishes_once_before_and_after_commit the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
 overridden_link_keeps_the_apps_own_load the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
+destroying_a_busy_view_frees_the_frame_gate the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
 renderer_history_same_and_cross_document_wire_events the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
 history_state_and_navigation_follow_engine_history the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
 popup_target_created_emits_new_window_and_adopts_or_closes the real engine (ACOS_WEBVIEW_TEST=1; release gate runs it)
