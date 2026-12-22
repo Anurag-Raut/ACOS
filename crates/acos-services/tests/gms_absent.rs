@@ -261,7 +261,7 @@ fn get_installed_packages_lists_this_session_and_no_gms() {
             info.field(0).and_then(Value::as_str).unwrap().to_string()
         })
         .collect();
-    assert_eq!(names, vec![OWN.to_string()]);
+    assert_eq!(names, [OWN, "android"]);
     assert_eq!(
         prompts.lock().unwrap().gms_probes().total,
         0,

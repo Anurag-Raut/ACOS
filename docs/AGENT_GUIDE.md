@@ -2149,7 +2149,7 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   Android does: `getPackageInfo`/`getApplicationInfo` throw `NameNotFoundException`,
   `resolveService` is `null`, `queryIntentServices`/`queryBroadcastReceivers` are
   empty, `checkSignatures` is `SIGNATURE_UNKNOWN_PACKAGE` (-4), `getInstalledPackages`
-  lists only what the session installed, `bindService` returns `false`,
+  lists only what the session installed plus the image's own `android` package, `bindService` returns `false`,
   `startService` returns `null` (an implicit, package-less service intent still throws
   `IllegalArgumentException: Service Intent must be explicit` on targetSdk >= 21, from
   the framework itself). Real Google client libraries degrade on that (the
