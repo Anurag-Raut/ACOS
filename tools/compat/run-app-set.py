@@ -75,6 +75,9 @@ def read_manifest(path):
     return rows
 
 
+FETCH_SHA_MISMATCH = "sha256 mismatch after fetch"
+
+
 def resolve_apk(entry, apk_dir, fetch):
     url = entry["url"]
     if url.startswith(("http://", "https://")):
@@ -94,7 +97,7 @@ def resolve_apk(entry, apk_dir, fetch):
             shutil.copyfileobj(resp, out, length=1024 * 1024)
         if entry["sha256"] and sha256_file(part) != entry["sha256"]:
             part.unlink(missing_ok=True)
-            return None, "sha256 mismatch after fetch"
+            return None, FETCH_SHA_MISMATCH
         part.replace(target)
         return target, None
     except Exception as exc:
@@ -631,8 +634,10 @@ def covered_text_strip(node, full_nodes, image):
 
 # Check native text and WebViews for paint. Return None or a (code, reason) pair.
 # `full_nodes` is the complete tree when `nodes` is a compact list. Text that
-# `covered_text_strip` skips is appended to `unchecked`; it proves nothing.
+# `covered_text_strip` skips is appended to `unchecked`. The tree cannot prove that
+# the cover is opaque, so such text yields TEXT_UNVERIFIED when all else passes.
 def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None):
+    unchecked = [] if unchecked is None else unchecked
     image = _png_rows(shot_path)
     width, height = image[0], image[1]
     owners = {
@@ -756,8 +761,7 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None):
             continue
         if _text_is_uniform(stats):
             if covered_text_strip(node, full_nodes or nodes, image):
-                if unchecked is not None:
-                    unchecked.append("%s rect %s" % (label, node.get("bounds")))
+                unchecked.append("%s rect %s" % (label, node.get("bounds")))
                 continue
             _total, distinct, fraction, ink, edges = stats
             native_failures[index] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px, %d edge px)" % (
@@ -807,6 +811,9 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None):
     for code, reason in host_results:
         if code == "WEBVIEW_UNVERIFIED":
             return code, reason
+    if unchecked:
+        return "TEXT_UNVERIFIED", "%d covered text(s) not checked, first: %s" % (
+            len(unchecked), unchecked[0])
     return None
 
 CHROMIUM_ERROR_MARKERS = (
@@ -1005,26 +1012,73 @@ def process_has_runtime(pid, runtime):
     return ("ACOS_RUNTIME_DIR=" + str(runtime)).encode() in env.split(b"\0")
 
 
-def stop_daemon(pids, runtime):
-    for pid in pids:
-        if not pid or not process_has_runtime(pid, runtime):
-            continue
+def serve_pids(runtime):
+    """Return the PIDs of every `acos serve` that uses this sweep's runtime directory.
+
+    A launch client that times out can auto-start a daemon without reporting its PID.
+    """
+    pids = set()
+    for proc in Path("/proc").glob("[0-9]*"):
         try:
-            os.kill(int(pid), signal.SIGTERM)
+            argv = (proc / "cmdline").read_bytes().split(b"\0")
         except OSError:
             continue
-    deadline = time.time() + 5.0
-    while time.time() < deadline:
-        alive = [p for p in pids if p and process_has_runtime(p, runtime)]
-        if not alive:
-            break
-        time.sleep(0.1)
-    for pid in pids:
-        if pid and process_has_runtime(pid, runtime):
-            try:
-                os.kill(int(pid), signal.SIGKILL)
-            except OSError:
-                pass
+        if b"serve" in argv[1:] and process_has_runtime(proc.name, runtime):
+            pids.add(int(proc.name))
+    return pids
+
+
+def stop_daemon(pids, runtime):
+    """Stop this sweep's daemons: SIGTERM, then SIGKILL after 5 s. Wait for the exit."""
+    pids = {pid for pid in set(pids) | serve_pids(runtime) if pid}
+    for sig, wait_secs in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
+        for pid in pids:
+            if process_has_runtime(pid, runtime):
+                try:
+                    os.kill(int(pid), sig)
+                except OSError:
+                    pass
+        deadline = time.time() + wait_secs
+        while any(process_has_runtime(pid, runtime) for pid in pids):
+            if time.time() >= deadline:
+                break
+            time.sleep(0.1)
+        else:
+            return
+
+
+def start_daemon(acos, env, pids):
+    _rc, reply, _err, _timed_out = run_cli(
+        acos, ["serve", "--detach", "--json", "--engine", "art",
+               "--idle-timeout", "120"], env, 60)
+    if isinstance(reply, dict):
+        for key in ("pid", "daemon_pid"):
+            if reply.get(key):
+                pids.add(int(reply[key]))
+
+
+def launch_may_be_pending(code, timed_out):
+    """Return True when a failed launch can still register its Session later.
+
+    The daemon finishes a launch after its client is gone, and `session destroy`
+    answers `already_absent` until then.
+    """
+    return timed_out or "TIMEOUT" in str(code) or code in ("NO_JSON", "INTERNAL")
+
+
+def end_session(acos, env, pids, pending=False):
+    """Destroy the Session. Restart the daemon if a launch is pending or destroy fails."""
+    if not pending:
+        try:
+            _rc, reply, _err, timed_out = run_cli(
+                acos, ["session", "destroy", "--session", "s_cli", "--json"], env, 60)
+            if env_status(reply, timed_out)[0]:
+                return
+        except Exception:
+            pass
+    stop_daemon(pids, env["ACOS_RUNTIME_DIR"])
+    pids.clear()
+    start_daemon(acos, env, pids)
 
 
 def screenshot_path(env, app_name):
@@ -1523,18 +1577,17 @@ def boot_image_cache_state(path):
     return None
 
 
-# Launch and destroy one Session when the shared cache holds no boot image, so no
-# measured app pays for the build. Return a record for the sweep JSON, or None
-# when no warm-up is needed. A failed warm-up is recorded and the sweep continues.
+def uses_shared_fixed_image(env):
+    mode = env.get("ACOS_ART_BOOT_IMAGE", "shared-fixed").strip().lower()
+    return mode == "shared-fixed" and "ACOS_SHARED_BOOT_IMAGE" not in env
+
+
 def warm_boot_image(acos, apk, env, timeout, pids):
-    if env.get("ACOS_ART_BOOT_IMAGE") or env.get("ACOS_SHARED_BOOT_IMAGE"):
-        return None  # These modes do not use the default cached image.
-    pointer = Path(env["ACOS_BOOT_IMAGE_CACHE"]) / "current.json"
-    try:
-        if (Path(json.loads(pointer.read_text())["dir"]) / "x86_64/boot.art").is_file():
-            return None
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
+    """Launch and destroy one unmeasured Session, so no measured app builds the image.
+
+    Only `acos-art` can validate the image. The warm-up is complete when the returned
+    `boot_image_cache` is `hit` or `built`, even if the app itself failed.
+    """
     evidence = {}
     start = time.perf_counter()
     try:
@@ -1545,7 +1598,7 @@ def warm_boot_image(acos, apk, env, timeout, pids):
         result = result if isinstance(result, dict) else {}
         if result.get("daemon_pid"):
             pids.add(int(result["daemon_pid"]))
-        run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"], env, 60)
+        end_session(acos, env, pids, not ok and launch_may_be_pending(code, timed_out))
         collect_exit_evidence(evidence, launch_env, result.get("artifacts_dir"))
         message = message or err
     except Exception as exc:
@@ -1698,13 +1751,13 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
     if not ok:
         record_envelope(evidence, launch_env, code, message or launch_err)
         result = classify(code, message, "crash")
-        try:
-            run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"],
-                    env, 60)
-        except Exception:
-            pass
+        end_session(acos, env, pids, launch_may_be_pending(code, launch_to))
         collect_exit_evidence(evidence, launch_env, artifacts_dir, result=result)
         return result, code, one_line(message or launch_err)
+    if (launch_env.get("result") or {}).get("reused_live_session") is True:
+        evidence["first_frame_ms"] = None
+        end_session(acos, env, pids)
+        return "degraded", "SESSION_REUSED", "launch returned the Session of an earlier launch"
 
     placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
     final_result = None
@@ -1793,11 +1846,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         final_result = outcome[0]
         return outcome
     finally:
-        try:
-            run_cli(acos, ["session", "destroy", "--session", "s_cli", "--json"],
-                    env, 60)
-        except Exception:
-            pass
+        end_session(acos, env, pids)
         collect_exit_evidence(evidence, launch_env, artifacts_dir, result=final_result)
 
 
@@ -1837,6 +1886,7 @@ def sweep_summary(records, retries):
         "first_attempt_pass_rate": round(first / total, 4) if total else None,
         "final_works": final,
         "final_pass_rate": round(final / total, 4) if total else None,
+        "text_unverified": sum(r.get("code") == "TEXT_UNVERIFIED" for r in records),
         "works_only_after_retry": [
             r["name"] for r in records
             if r["result"] == "works" and r.get("first_attempt_result") != "works"],
@@ -1920,43 +1970,38 @@ def main(argv=None):
     pids = set()
     records = []
     skipped = []
-    warmup = None
-    warmup_checked = False
+    warmups = []
+    image_ready = not uses_shared_fixed_image(env)
     print("| App | Framework | Result | First failure code | Cause |")
     print("|---|---|---|---|---|")
     try:
         if acos.is_file():
-            rc, det, err, to = run_cli(
-                acos, ["serve", "--detach", "--json", "--engine", "art",
-                       "--idle-timeout", "120"], env, 60)
-            if isinstance(det, dict):
-                for key in ("pid", "daemon_pid"):
-                    if det.get(key):
-                        pids.add(int(det[key]))
-            if not pids:
-                sock = Path(env["ACOS_RUNTIME_DIR"]) / "session.sock"
-                if sock.exists():
-                    pass
+            start_daemon(acos, env, pids)
         for entry in entries:
             apk, problem = resolve_apk(entry, args.apk_dir, args.fetch)
-            if apk is None:
+            if apk is None and problem != FETCH_SHA_MISMATCH:
                 print("compat: skip %s: %s" % (entry["name"], problem or "APK missing"),
                       file=sys.stderr)
                 skipped.append(entry["name"])
                 continue
-            if entry["sha256"]:
+            mismatch = problem
+            if apk is not None and entry["sha256"]:
                 got = sha256_file(apk)
                 if got != entry["sha256"]:
-                    records.append({
-                        "name": entry["name"], "framework": entry["framework"],
-                        "license": entry.get("license", ""), "sha256": entry["sha256"],
-                        "result": "unsupported", "code": "SHA256_MISMATCH",
-                        "cause": "manifest sha256 %s != %s" % (entry["sha256"][:12], got[:12]),
-                    })
-                    continue
-            if not warmup_checked:
-                warmup_checked = True
-                warmup = warm_boot_image(acos, apk, env, args.timeout, pids)
+                    mismatch = "manifest sha256 %s != %s" % (entry["sha256"][:12], got[:12])
+            if mismatch:
+                records.append({
+                    "name": entry["name"], "framework": entry["framework"],
+                    "license": entry.get("license", ""), "sha256": entry["sha256"],
+                    "result": "unsupported", "code": "SHA256_MISMATCH", "cause": mismatch,
+                })
+                print("| %s | %s | unsupported | SHA256_MISMATCH | %s |" % (
+                    entry["name"].replace("|", "/"), entry["framework"].replace("|", "/"),
+                    mismatch), flush=True)
+                continue
+            if not image_ready:
+                warmups.append(warm_boot_image(acos, apk, env, args.timeout, pids))
+                image_ready = warmups[-1]["boot_image_cache"] in ("hit", "built")
             record = {
                 "name": entry["name"], "framework": entry["framework"],
                 "license": entry.get("license", ""), "sha256": entry["sha256"],
@@ -1978,14 +2023,16 @@ def main(argv=None):
             shutil.rmtree(scratch, ignore_errors=True)
     summary = sweep_summary(records, args.retries)
     summary["skipped"] = skipped
-    print("\nFirst attempt: %d/%d works. After up to %d retries: %d/%d works." % (
-        summary["first_attempt_works"], summary["apps"], args.retries,
-        summary["final_works"], summary["apps"]))
+    print("\nFirst attempt: %d/%d works. After up to %d retries: %d/%d works. "
+          "TEXT_UNVERIFIED: %d. Skipped (not in the totals): %d." % (
+              summary["first_attempt_works"], summary["apps"], args.retries,
+              summary["final_works"], summary["apps"],
+              summary["text_unverified"], len(skipped)))
     if args.json_out:
         out = Path(args.json_out)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps({
-            "summary": summary, "boot_image_warmup": warmup, "apps": records,
+            "summary": summary, "boot_image_warmups": warmups, "apps": records,
         }, indent=2) + "\n")
     return 0
 

@@ -2,7 +2,11 @@
 import importlib.util
 import io
 import json
+import os
+import signal
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -2014,21 +2018,25 @@ class CoveredTextStripTest(unittest.TestCase):
         self.assertEqual(result[:2], ("degraded", "BLANK_WEBVIEW"))
         self.assertEqual(unchecked, [])
 
-    def test_unitto_covered_strip_is_unchecked_not_blank(self):
+    def _assert_unverified(self, result):
+        self.assertIsNotNone(result)
+        self.assertEqual(result[:2], ("degraded", "TEXT_UNVERIFIED"))
+
+    def test_unitto_covered_strip_is_unverified_not_blank(self):
         result, unchecked = self._judge(self._tree())
-        self.assertIsNone(result)
+        self._assert_unverified(result)
         self.assertEqual(unchecked, ["text 'No history' rect " + self.STRIP])
 
     def test_strip_cut_from_above_is_unchecked(self):
         later = [{"class": "View", "bounds": "[0,0][300,61]", "visible": True, "window_id": "w1"},
                  {"class": "View", "bounds": "[0,10][300,50]", "visible": True, "window_id": "w1"}]
-        self.assertIsNone(self._judge(self._tree(later=later))[0])
+        self._assert_unverified(self._judge(self._tree(later=later))[0])
 
     def test_compact_reply_uses_the_cover_from_the_full_tree(self):
         # The compact list drops the unlabelled card.
         compact = [{"class": "android.widget.TextView", "bounds": self.STRIP,
                     "visible": True, "text": "No history"}]
-        self.assertIsNone(self._judge(self._tree(), compact=compact)[0])
+        self._assert_unverified(self._judge(self._tree(), compact=compact)[0])
 
     def test_blank_screen_with_one_strip_is_degraded(self):
         self._assert_blank(self._tree(), painted=False)
@@ -2073,6 +2081,51 @@ class CoveredTextStripTest(unittest.TestCase):
         children = tree[0]["children"]
         children.insert(2, children.pop(0))
         self._assert_blank(tree)
+
+    def _view(self, bounds, **fields):
+        return dict({"class": "View", "bounds": bounds, "visible": True,
+                     "window_id": "w1"}, **fields)
+
+    def _run_app(self, tree):
+        def cli(acos, args, env, timeout):
+            if "--screenshot" in args:
+                write_png(Path(args[args.index("--screenshot") + 1]), 300, 400,
+                          rect=(30, 210, 60, 240))
+            result = {"tree": {"nodes": tree}} if "observe" in args else {}
+            return 0, {"ok": True, "status": "pass", "result": result}, "", False
+
+        evidence = {}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mod, "run_cli", side_effect=cli):
+            outcome = mod.run_app("acos", {"name": "x"}, Path("x.apk"),
+                                  {"ACOS_RUNTIME_DIR": tmp}, 30, set(), evidence)
+        return outcome, evidence
+
+    def test_blank_text_under_row_and_transparent_overlay_never_works(self):
+        outcome, evidence = self._run_app(self._tree(later=[
+            self._view("[0,61][300,120]", clickable=True), self._view("[0,0][300,400]")]))
+        self.assertEqual(outcome[:2], ("degraded", "TEXT_UNVERIFIED"))
+        self.assertEqual(len(evidence["native_text_unchecked"]), 1)
+
+    def test_eight_blank_captions_under_rows_and_overlay_never_work(self):
+        tree = self._tree(later=[])
+        pi = tree[0]["children"].pop()
+        tree[0]["children"] = [
+            *(self._view("[10,%d][290,%d]" % (20 * i, 20 * i + 20), text="caption %d" % i)
+              for i in range(8)),
+            self._view("[0,160][300,199]", clickable=True),
+            *(self._view("[0,%d][300,%d]" % (20 * i + 20, 20 * i + 60)) for i in range(8)),
+            self._view("[0,0][300,400]"), pi]
+        outcome, evidence = self._run_app(tree)
+        self.assertEqual(outcome[:2], ("degraded", "TEXT_UNVERIFIED"))
+        self.assertEqual(len(evidence["native_text_unchecked"]), 8)
+
+    def test_painted_screen_without_covered_text_still_works(self):
+        tree = self._tree(later=[self._view("[0,61][300,120]", clickable=True)])
+        del tree[0]["children"][0]
+        outcome, evidence = self._run_app(tree)
+        self.assertEqual(outcome[0], "works")
+        self.assertNotIn("native_text_unchecked", evidence)
 
     def test_covered_strip_does_not_hide_a_blank_webview(self):
         tree = self._tree()
@@ -2195,17 +2248,23 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         return json.loads((tmp / "out.json").read_text()), envs, stdout.getvalue()
 
-    # A fake `acos` whose launch publishes a boot image, as `acos-art` does.
+    # A fake `acos` that validates or builds the boot image, as `acos-art` does.
     def _image_cli(self, launches):
         def run_cli(acos, args, env, timeout):
+            result = {}
             if args[0] == "launch":
-                launches.append(list(args))
-                cache = Path(env["ACOS_BOOT_IMAGE_CACHE"])
-                image = cache / "fixed-1/x86_64/boot.art"
+                image = Path(env["ACOS_BOOT_IMAGE_CACHE"]) / "fixed-1/x86_64/boot.art"
+                state = "hit" if image.is_file() and image.read_bytes() == b"art" else "built"
+                launches.append((Path(args[1]).stem, state))
                 image.parent.mkdir(parents=True, exist_ok=True)
                 image.write_bytes(b"art")
-                (cache / "current.json").write_text(json.dumps({"dir": str(cache / "fixed-1")}))
-            return 0, {"ok": True, "status": "pass", "result": {}}, "", False
+                frames = Path(env["ACOS_SERVE_ARTIFACTS"]) / str(len(launches)) / "art-frames"
+                frames.mkdir(parents=True)
+                (frames / "session-exit.json").write_text("{}")
+                (frames / "live-session.json").write_text(json.dumps(
+                    {"steps": [{"cmd": "ready", "boot_image": {"cache": state}}]}))
+                result = {"artifacts_dir": str(frames.parent)}
+            return 0, {"ok": True, "status": "pass", "result": result}, "", False
         return run_cli
 
     def test_sweeps_share_one_warm_boot_image_and_keep_scratch_private(self):
@@ -2217,11 +2276,11 @@ class SweepTest(unittest.TestCase):
             with mock.patch.object(mod.os, "getpid", return_value=424242):
                 second, more, _ = self._sweep(tmp, {"C": ["works"]}, run_cli=cli)
             expected = str(Path(tmp) / ".cache/compat-boot-image")
-            self.assertTrue((Path(expected) / "current.json").is_file())
-        # Only the first sweep warms the image; the scratch removal keeps it.
-        self.assertEqual(len(launches), 1)
-        self.assertTrue(first["boot_image_warmup"]["ok"])
-        self.assertIsNone(second["boot_image_warmup"])
+            self.assertTrue((Path(expected) / "fixed-1/x86_64/boot.art").is_file())
+        # One warm-up per sweep. The scratch removal keeps the image for the second.
+        self.assertEqual(launches, [("A", "built"), ("C", "hit")])
+        self.assertEqual([w["boot_image_cache"] for w in first["boot_image_warmups"]], ["built"])
+        self.assertEqual([w["boot_image_cache"] for w in second["boot_image_warmups"]], ["hit"])
         envs += more
         self.assertEqual({e["ACOS_BOOT_IMAGE_CACHE"] for e in envs}, {expected})
         for key in ("ACOS_RUNTIME_DIR", "ACOS_CACHE_DIR", "ACOS_SERVE_ARTIFACTS"):
@@ -2244,9 +2303,82 @@ class SweepTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             doc, _envs, _ = self._sweep(tmp, {"A": ["works"]}, run_cli=run_cli)
-        self.assertEqual((doc["boot_image_warmup"]["ok"], doc["boot_image_warmup"]["code"]),
-                         (False, "APP_CRASHED"))
+        warmup, = doc["boot_image_warmups"]
+        self.assertEqual((warmup["ok"], warmup["code"]), (False, "APP_CRASHED"))
         self.assertEqual(doc["apps"][0]["result"], "works")
+
+    def test_corrupt_image_is_rebuilt_by_the_warmup(self):
+        launches = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / ".cache/compat-boot-image"
+            image = cache / "fixed-1/x86_64/boot.art"
+            image.parent.mkdir(parents=True)
+            image.write_bytes(b"")
+            (cache / "current.json").write_text(json.dumps({"dir": str(cache / "fixed-1")}))
+            self._sweep(tmp, {"A": ["works"], "B": ["works"]}, run_cli=self._image_cli(launches))
+        self.assertEqual(launches, [("A", "built")])
+
+    def test_failed_warmup_is_repeated_with_the_next_app(self):
+        launches = []
+        image_cli = self._image_cli(launches)
+
+        def run_cli(acos, args, env, timeout):
+            if args[0] == "launch" and Path(args[1]).stem == "A":
+                return 1, {"ok": False, "status": "error",
+                           "error": {"code": "UNSUPPORTED_ABI"}}, "", False
+            return image_cli(acos, args, env, timeout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            doc, _envs, _ = self._sweep(
+                tmp, {"A": ["unsupported"], "B": ["works"], "C": ["works"]}, run_cli=run_cli)
+        self.assertEqual([(w["apk"], w["code"], w["boot_image_cache"])
+                          for w in doc["boot_image_warmups"]],
+                         [("A.apk", "UNSUPPORTED_ABI", None), ("B.apk", None, "built")])
+
+    def test_only_the_shared_fixed_image_is_warmed(self):
+        for environ, warmups in (
+                ({"ACOS_ART_BOOT_IMAGE": "lz4"}, 0),
+                ({"ACOS_ART_BOOT_IMAGE": "shared-aslr"}, 0),
+                ({"ACOS_SHARED_BOOT_IMAGE": "/image"}, 0),
+                ({"ACOS_ART_BOOT_IMAGE": "shared-fixed"}, 1)):
+            launches = []
+            with self.subTest(environ=environ), tempfile.TemporaryDirectory() as tmp:
+                self._sweep(tmp, {"A": ["works"]}, environ=environ,
+                            run_cli=self._image_cli(launches))
+                self.assertEqual(len(launches), warmups)
+
+    def test_skipped_and_mismatched_apps_are_reported(self):
+        resolve = mod.resolve_apk
+
+        def fake_resolve(entry, apk_dir, fetch):
+            problem = {"Missing": "missing locally",
+                       "BadFetch": mod.FETCH_SHA_MISMATCH}.get(entry["name"])
+            return (None, problem) if problem else resolve(entry, apk_dir, fetch)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mod, "resolve_apk", side_effect=fake_resolve), \
+                redirect_stderr(io.StringIO()):
+            doc, _envs, out = self._sweep(tmp, {"A": ["works"], "Missing": [], "BadFetch": []})
+        self.assertEqual([(a["name"], a["result"], a["code"]) for a in doc["apps"]],
+                         [("A", "works", "-"), ("BadFetch", "unsupported", "SHA256_MISMATCH")])
+        self.assertEqual(doc["summary"]["skipped"], ["Missing"])
+        self.assertEqual(doc["summary"]["final_pass_rate"], 0.5)
+        self.assertIn("1/2 works. TEXT_UNVERIFIED: 0. Skipped (not in the totals): 1.", out)
+        self.assertIn("| BadFetch | Classic | unsupported | SHA256_MISMATCH |", out)
+
+    def test_fetch_with_a_wrong_checksum_is_a_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                mod.urllib.request, "urlopen", return_value=io.BytesIO(b"wrong")):
+            got = mod.resolve_apk({"url": "https://example.test/a.apk", "sha256": "0" * 64},
+                                  tmp, True)
+        self.assertEqual(got, (None, mod.FETCH_SHA_MISMATCH))
+
+    def test_text_unverified_is_counted_separately(self):
+        summary = mod.sweep_summary([
+            {"name": "A", "result": "degraded", "code": "TEXT_UNVERIFIED",
+             "first_attempt_result": "degraded"},
+            {"name": "B", "result": "works", "code": None, "first_attempt_result": "works"}], 0)
+        self.assertEqual((summary["text_unverified"], summary["final_works"]), (1, 1))
 
     def test_boot_image_cache_state_is_recorded_per_row(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2274,7 +2406,7 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(doc["summary"], {
             "apps": 4, "retries": 2,
             "first_attempt_works": 2, "first_attempt_pass_rate": 0.5,
-            "final_works": 3, "final_pass_rate": 0.75,
+            "final_works": 3, "final_pass_rate": 0.75, "text_unverified": 0,
             "works_only_after_retry": ["Flaky"], "skipped": [],
         })
         good, flaky, bad, _once = doc["apps"]
@@ -2293,6 +2425,132 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(len(envs), 1)
         self.assertEqual(doc["apps"][0]["result"], "degraded")
         self.assertEqual(doc["summary"]["first_attempt_pass_rate"], 0.0)
+
+
+class FakeDaemon:
+    """Follow engine/serve.rs: a launch outlives its client and registers later."""
+
+    NODE = {"class": "B", "text": "Go", "bounds": "[0,0][40,40]", "visible": True,
+            "clickable": True}
+
+    def __init__(self, timeouts, destroy_fails=0):
+        self.timeouts = timeouts
+        self.destroy_fails = destroy_fails
+        self.live = self.pending = None
+        self.log = []
+
+    def stop(self, pids, runtime):
+        self.live = self.pending = None
+        self.log.append("stop")
+
+    def cli(self, acos, args, env, timeout):
+        def reply(**result):
+            return 0, {"ok": True, "status": "pass", "result": result}, "", False
+
+        if args[0] == "launch":
+            if self.live == args[1]:
+                self.log.append("reused")
+                return reply(reused_live_session=True)
+            if self.timeouts:
+                self.timeouts -= 1
+                self.pending = args[1]
+                self.log.append("timeout")
+                return None, None, "", True
+            self.live = args[1]
+            self.log.append("launch")
+            return reply(reused_live_session=False)
+        if args[:2] == ["session", "destroy"]:
+            if self.destroy_fails:
+                self.destroy_fails -= 1
+                return None, None, "", True
+            self.log.append("destroy" if self.live else "already_absent")
+            self.live, self.pending = self.pending, None
+            return reply()
+        if "--screenshot" in args:
+            write_three_band_png(Path(args[args.index("--screenshot") + 1]), 40, 40,
+                                 rect=(0, 0, 40, 40))
+        return reply(tree={"nodes": [self.NODE]}) if "observe" in args else reply()
+
+
+class PendingLaunchTest(unittest.TestCase):
+    def _sweep(self, daemon, *flags, stop=None, environ=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "A.apk").write_bytes(b"A")
+            (tmp / "acos").write_text("")
+            (tmp / "apps.tsv").write_text("h\nA\tC\t%s\t\t\n" % (tmp / "A.apk"))
+            with mock.patch.object(mod, "REPO", tmp), \
+                    mock.patch.object(mod, "run_cli", daemon.cli), \
+                    mock.patch.object(mod, "stop_daemon", stop or daemon.stop), \
+                    mock.patch.dict(mod.os.environ, environ or {}), \
+                    redirect_stdout(io.StringIO()):
+                if not environ:
+                    mod.os.environ.pop("ACOS_ART_BOOT_IMAGE", None)
+                mod.os.environ.pop("ACOS_SHARED_BOOT_IMAGE", None)
+                mod.os.environ.pop("ACOS_BOOT_IMAGE_CACHE", None)
+                mod.main(["--acos", str(tmp / "acos"), "--manifest", str(tmp / "apps.tsv"),
+                          "--json-out", str(tmp / "out.json"), *flags])
+            return json.loads((tmp / "out.json").read_text())
+
+    def test_warmup_timeout_does_not_leak_into_the_first_attempt(self):
+        daemon = FakeDaemon(timeouts=1)
+        doc = self._sweep(daemon)
+        self.assertEqual(daemon.log[:3], ["timeout", "stop", "launch"])
+        self.assertNotIn("reused", daemon.log)
+        self.assertEqual(doc["boot_image_warmups"][0]["code"], "TIMEOUT")
+
+    def test_retry_after_timeout_gets_a_fresh_launch(self):
+        daemon = FakeDaemon(timeouts=1)
+        doc = self._sweep(daemon, "--retries", "1", environ={"ACOS_ART_BOOT_IMAGE": "lz4"})
+        self.assertEqual(daemon.log[:3], ["timeout", "stop", "launch"])
+        self.assertEqual((doc["apps"][0]["first_attempt_result"], doc["apps"][0]["result"]),
+                         ("hang", "works"))
+
+    def test_reused_session_fails_the_attempt_and_is_destroyed(self):
+        # The restart is disabled here, so only the reuse guard protects the verdict.
+        daemon = FakeDaemon(timeouts=1)
+
+        def broken_stop(pids, runtime):
+            daemon.live, daemon.pending = daemon.pending, None
+
+        doc = self._sweep(daemon, "--retries", "1", stop=broken_stop,
+                          environ={"ACOS_ART_BOOT_IMAGE": "lz4"})
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]), ("degraded", "SESSION_REUSED"))
+        self.assertEqual(daemon.log, ["timeout", "reused", "destroy"])
+        self.assertIsNone(app["first_frame_ms"])
+
+    def test_failed_destroy_restarts_the_daemon(self):
+        daemon = FakeDaemon(timeouts=0, destroy_fails=1)
+        doc = self._sweep(daemon, environ={"ACOS_ART_BOOT_IMAGE": "lz4"})
+        self.assertEqual(daemon.log, ["launch", "stop", "stop"])  # restart, then sweep end
+        self.assertEqual(doc["apps"][0]["result"], "works")
+
+    def test_clean_launch_failure_does_not_restart(self):
+        self.assertFalse(mod.launch_may_be_pending("APP_CRASHED", False))
+        for code, timed_out in (("TIMEOUT", True), ("LAUNCH_TIMEOUT", False),
+                                ("NO_JSON", False), ("INTERNAL", False)):
+            self.assertTrue(mod.launch_may_be_pending(code, timed_out))
+
+    def test_stop_daemon_finds_only_its_own_unreported_daemon(self):
+        def spawn(runtime, *args):
+            return subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)", *args],
+                env=dict(os.environ, ACOS_RUNTIME_DIR=str(runtime)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mine, other = Path(tmp) / "mine", Path(tmp) / "other"
+            procs = [spawn(mine, "serve"), spawn(other, "serve"), spawn(mine)]
+            try:
+                self.assertEqual(mod.serve_pids(mine), {procs[0].pid})
+                mod.stop_daemon(set(), mine)
+                self.assertEqual(procs[0].wait(timeout=5), -signal.SIGTERM)
+                self.assertIsNone(procs[1].poll())
+                self.assertIsNone(procs[2].poll())
+            finally:
+                for proc in procs:
+                    proc.kill()
+                    proc.wait()
 
 
 class CrashAttributionTest(unittest.TestCase):
