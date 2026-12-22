@@ -4693,6 +4693,149 @@ fn owner_operations_enforce_purposes_modes_paddings_digests_and_validity() {
     assert_no_operation_temp_files(&scratch.vault);
 }
 
+const HOUR_MS: i64 = 3_600_000;
+
+fn host_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64
+}
+
+/// A Session whose guest clock is `offset_ms` away from the Host clock, the
+/// state `system.time` commits after `set_time`.
+fn shifted_session(scratch: &Scratch, offset_ms: i64) -> (SessionModules, BinderId) {
+    let mut session = attach_real(scratch);
+    let binder = keystore_binder(&mut session);
+    set_packages(&mut session, &[(OWNER_UID, OWNER_PKG)]);
+    session
+        .host()
+        .guest_clock_offset_ms()
+        .store(offset_ms, std::sync::atomic::Ordering::Relaxed);
+    (session, binder)
+}
+
+fn begin_mac(
+    session: &mut SessionModules,
+    binder: BinderId,
+    alias: &str,
+    validity: (i64, i64, i64),
+) -> OpReply {
+    let (key, _) = owner_import(
+        session,
+        binder,
+        OWNER_UID,
+        2001,
+        import_parcel(
+            OWNER_PKG,
+            alias,
+            1,
+            "HmacSHA256",
+            256,
+            4,
+            &[],
+            &[],
+            &[],
+            &["SHA-256"],
+            true,
+            validity,
+            &[0x11u8; 32],
+            &[],
+            &[],
+        ),
+    );
+    owner_begin(
+        session,
+        binder,
+        OWNER_UID,
+        2001,
+        OWNER_PKG,
+        key.handle_id,
+        key.generation,
+        3,
+        "HmacSHA256",
+        &[],
+        0,
+    )
+}
+
+#[test]
+fn key_validity_follows_a_guest_clock_set_forward() {
+    let scratch = Scratch::new("clockfwd");
+    let (mut session, binder) = shifted_session(&scratch, 24 * HOUR_MS);
+    let guest_now = host_now_ms() + 24 * HOUR_MS;
+
+    let valid = (guest_now - 1_000, guest_now + HOUR_MS, 0);
+    let begun = expect_op_status(
+        begin_mac(&mut session, binder, "fwd-valid", valid),
+        op_status::OK,
+    );
+    expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            begun.op_id,
+            b"data",
+        ),
+        op_status::OK,
+    );
+    expect_op_status(
+        begin_mac(&mut session, binder, "fwd-expired", (0, guest_now - HOUR_MS, 0)),
+        op_status::KEY_EXPIRED,
+    );
+    expect_op_status(
+        begin_mac(&mut session, binder, "fwd-future", (guest_now + HOUR_MS, 0, 0)),
+        op_status::KEY_NOT_YET_VALID,
+    );
+
+    // A key that expires while an operation is open is refused at its end.
+    let ending = (0, guest_now + HOUR_MS, 0);
+    let open = expect_op_status(
+        begin_mac(&mut session, binder, "fwd-ending", ending),
+        op_status::OK,
+    );
+    session
+        .host()
+        .guest_clock_offset_ms()
+        .store(48 * HOUR_MS, std::sync::atomic::Ordering::Relaxed);
+    expect_op_status(
+        owner_finish(
+            &mut session,
+            binder,
+            OWNER_UID,
+            2001,
+            OWNER_PKG,
+            open.op_id,
+            b"data",
+        ),
+        op_status::KEY_EXPIRED,
+    );
+}
+
+#[test]
+fn key_validity_follows_a_guest_clock_set_backward() {
+    let scratch = Scratch::new("clockback");
+    let (mut session, binder) = shifted_session(&scratch, -24 * HOUR_MS);
+    let guest_now = host_now_ms() - 24 * HOUR_MS;
+
+    let valid = (guest_now - 1_000, guest_now + HOUR_MS, 0);
+    expect_op_status(
+        begin_mac(&mut session, binder, "back-valid", valid),
+        op_status::OK,
+    );
+    expect_op_status(
+        begin_mac(&mut session, binder, "back-expired", (0, guest_now - HOUR_MS, 0)),
+        op_status::KEY_EXPIRED,
+    );
+    expect_op_status(
+        begin_mac(&mut session, binder, "back-future", (guest_now + HOUR_MS, 0, 0)),
+        op_status::KEY_NOT_YET_VALID,
+    );
+}
+
 #[test]
 fn operations_bind_owner_package_pid_and_generation_and_clean_up() {
     let scratch = Scratch::new("oplife");

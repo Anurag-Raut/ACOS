@@ -508,6 +508,51 @@
         assert_eq!(sent, 2);
     }
 
+    /// R7: `set_theme` succeeds only on its own `theme_cmd` acknowledgement; an
+    /// unrelated probe or a guest failure refuses and restores the WMS uiMode.
+    #[test]
+    fn a_theme_command_needs_its_own_acknowledgement() {
+        let theme = |state: &Arc<std::sync::Mutex<ProbeState>>, wait: Duration| {
+            let wms = std::sync::Mutex::new(acos_services::wms::WmsState::default());
+            wms.lock().unwrap().wm.set_ui_mode(0x11);
+            let outcome = with_wms_rollback(
+                &wms,
+                |wms| {
+                    let previous = wms.wm.ui_mode;
+                    wms.wm.set_ui_mode(0x21);
+                    previous
+                },
+                |wms, previous| wms.wm.set_ui_mode(previous),
+                || {
+                    send_config_command(
+                        &mut Vec::new(),
+                        "THEME dark",
+                        &mut 0,
+                        state,
+                        |sample| sample.theme_cmd.as_ref(),
+                        || None,
+                        wait,
+                    )
+                },
+            );
+            let ui_mode = wms.lock().unwrap().wm.ui_mode;
+            (outcome.map(|sample| sample.seq).map_err(|(code, _)| code), ui_mode)
+        };
+        let state = Arc::new(std::sync::Mutex::new(ProbeState::default()));
+        feed(&state, "ACOSPROBE {\"seq\":2,\"locale_cmd\":{\"done\":1,\"failed\":0,\"error\":\"\"},\"theme_cmd\":{\"done\":0,\"failed\":0,\"error\":\"\"},\"tree\":{\"nodes\":[]}}\n");
+        assert_eq!(
+            theme(&state, Duration::from_millis(60)),
+            (Err("NO_FRESH_TREE"), 0x11)
+        );
+        feed(&state, "ACOSPROBE {\"seq\":3,\"theme_cmd\":{\"done\":1,\"failed\":1,\"error\":\"boom\"},\"tree\":{\"nodes\":[]}}\n");
+        assert_eq!(
+            theme(&state, Duration::from_secs(30)),
+            (Err("GUEST_CONFIG_FAILED"), 0x11)
+        );
+        feed(&state, "ACOSPROBE {\"seq\":4,\"theme_cmd\":{\"done\":1,\"failed\":0,\"error\":\"\"},\"tree\":{\"nodes\":[]}}\n");
+        assert_eq!(theme(&state, Duration::from_secs(30)), (Ok(4), 0x21));
+    }
+
     /// A guest-side failure is reported at once (not after the frame wait) and
     /// puts the previous locale and density back in the WMS.
     #[test]
@@ -629,6 +674,7 @@
             time_cmd: None,
             locale_cmd: None,
             density_cmd: None,
+            theme_cmd: None,
             rotation: None,
             rotation_cmd: None,
         }

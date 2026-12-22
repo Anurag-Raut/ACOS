@@ -5006,6 +5006,15 @@ impl ServiceHost {
         }
     }
 
+    /// [`crate::ams::AmsState::protected_broadcast_warning`] of this Session.
+    pub fn protected_broadcast_warning(&mut self) -> Option<serde_json::Value> {
+        self.ams_state()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ams
+            .protected_broadcast_warning()
+    }
+
     pub fn started_services_status(&mut self) -> Option<serde_json::Value> {
         if !self.host_side_services {
             return None;

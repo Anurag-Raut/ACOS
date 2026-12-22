@@ -1228,7 +1228,7 @@ public final class LaunchMain {
         String error = "";
 
         /**
-         * Count one finished LOCALE or DENSITY command (`error` null on success),
+         * Count one finished LOCALE, DENSITY or THEME command (`error` null on success),
          * print its `<name>-done`/`<name>-failed` mark and wake the probe, whose
          * next sample carries the counters to the host as the acknowledgement.
          */
@@ -1257,6 +1257,7 @@ public final class LaunchMain {
 
     static final ConfigCmd sLocaleCmd = new ConfigCmd();
     static final ConfigCmd sDensityCmd = new ConfigCmd();
+    static final ConfigCmd sThemeCmd = new ConfigCmd();
 
     static void timeCmdFinished(boolean failed, String error) {
         if (failed) {
@@ -2536,13 +2537,12 @@ public final class LaunchMain {
                 + " relaunch=" + relaunch + " via=" + rung
                 + " handled=0x" + Integer.toHexString(handled)
                 + " activity=" + (activity == null ? "<none>" : activity.getClass().getName()));
-        System.out.flush();
+        sThemeCmd.finish("theme", "theme=" + theme, null);
     }
 
     static void applyTheme(String want) {
         if (!"dark".equalsIgnoreCase(want) && !"light".equalsIgnoreCase(want)) {
-            System.out.println("ACOSLAUNCH MARK theme-bad-arg theme=" + want);
-            System.out.flush();
+            sThemeCmd.finish("theme", "theme=" + want, "THEME needs dark or light");
             return;
         }
         final int target = "dark".equalsIgnoreCase(want)
@@ -2550,6 +2550,8 @@ public final class LaunchMain {
                 : (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO);
         final int nightMask = Configuration.UI_MODE_NIGHT_MASK;
         final int themeBits = android.content.pm.ActivityInfo.CONFIG_UI_MODE;
+        final int previousUiMode = sUiMode;
+        Configuration previous = null;
         try {
             Object thread = sThread;
             if (thread == null) throw new IllegalStateException("no ActivityThread");
@@ -2564,7 +2566,7 @@ public final class LaunchMain {
             int currentNight = cfg != null
                     ? (cfg.uiMode & nightMask)
                     : (sUiMode & nightMask);
-            if (currentNight == (target & nightMask)) {
+            if (currentNight == (target & nightMask) && sThemeCmd.error.isEmpty()) {
                 sUiMode = target;
                 final String fTheme = "dark".equalsIgnoreCase(want) ? "dark" : "light";
                 new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
@@ -2575,6 +2577,7 @@ public final class LaunchMain {
                 });
                 return;
             }
+            previous = new Configuration(cfg != null ? cfg : displayConfiguration());
             sUiMode = target;
             if (cfg == null) {
                 cfg = displayConfiguration();
@@ -2713,9 +2716,19 @@ public final class LaunchMain {
                 }
             });
         } catch (Throwable t) {
-            System.out.println("ACOSLAUNCH MARK theme-failed theme=" + want + " " + unwrap(t));
             t.printStackTrace(System.out);
-            System.out.flush();
+            sUiMode = previousUiMode;
+            try {
+                if (previous != null) {
+                    setFieldForce(Configuration.class, previous, "seq", 0);
+                    Class.forName("android.app.ActivityThread")
+                            .getMethod("handleConfigurationChanged", Configuration.class, int.class)
+                            .invoke(sThread, previous, 0);
+                }
+            } catch (Throwable restore) {
+                System.out.println("ACOSLAUNCH MARK theme-restore-failed " + unwrap(restore));
+            }
+            sThemeCmd.finish("theme", "theme=" + want, String.valueOf(unwrap(t)));
         }
     }
 
@@ -4791,6 +4804,7 @@ public final class LaunchMain {
         final int rotationAtSample = sRotation;
         final String localeCmd = sLocaleCmd.json();
         final String densityCmd = sDensityCmd.json();
+        final String themeCmd = sThemeCmd.json();
         Object window = activity.getClass().getMethod("getWindow").invoke(activity);
         Object decor = window.getClass().getMethod("getDecorView").invoke(window);
         if (!(decor instanceof View)) return;
@@ -4924,6 +4938,7 @@ public final class LaunchMain {
                 .append(",\"error\":\"").append(jesc(timeCmdError)).append("\"}")
                 .append(",\"locale_cmd\":").append(localeCmd)
                 .append(",\"density_cmd\":").append(densityCmd)
+                .append(",\"theme_cmd\":").append(themeCmd)
                 .append(",\"rotation\":").append(rotationAtSample)
                 .append(",\"rotation_cmd\":{\"done\":").append(rotationCmdDone)
                 .append(",\"failed\":").append(rotationCmdFailed)

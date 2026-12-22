@@ -534,7 +534,8 @@ impl PersistentZygote {
 
     /// Prepare `<plan>/<tag>` for a **fresh** child: empty `run` and `sock`, and
     /// no contract or ack from the previous child (§4.2: "nothing the old child
-    /// wrote survives").
+    /// wrote survives"). The previous launcher's `run-relay` sibling goes too,
+    /// unless its `owner` process is still alive.
     pub fn prepare_session(&mut self, tag: u32) -> ZygoteResult<PathBuf> {
         // The previous session's resolver stops with its socket directory: a
         // responder left on the old inode would leak a thread and serve nobody.
@@ -551,6 +552,10 @@ impl PersistentZygote {
         let peer_primary = dir.join("peer");
         crate::session_data::remove_tree(&peer_primary)?;
         fs::create_dir_all(&peer_primary)?;
+        let relay = dir.join("run-relay");
+        if !crate::run_dir_is_live(&relay) {
+            crate::session_data::remove_tree(&relay)?;
+        }
         // X1Z: the per-session scoped Landlock plan lives under `seccomp/`; a
         // previous child's plan must never survive into a fresh session.
         crate::session_data::remove_tree(&dir.join("seccomp"))?;
@@ -1294,6 +1299,7 @@ mod tests {
 
     #[test]
     fn prepare_session_wipes_the_previous_run_root_and_contract() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("zprod2-prep-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1343,6 +1349,32 @@ mod tests {
         );
         assert!(!tag_dir.join("pid").exists());
         assert!(!tag_dir.join("argv").exists());
+
+        let relay = tag_dir.join("run-relay");
+        fs::create_dir_all(&relay).unwrap();
+        fs::write(relay.join("owner"), b"pid=999999999\nstart=1\ntag=launch\n").unwrap();
+        fs::write(relay.join("net-join.token"), b"stale").unwrap();
+        keeper.prepare_session(7).unwrap();
+        assert!(
+            !relay.exists(),
+            "a dead launcher's relay directory must not survive"
+        );
+        let stat = fs::read_to_string("/proc/self/stat").unwrap();
+        let start = stat[stat.rfind(')').unwrap() + 2..]
+            .split_whitespace()
+            .nth(19)
+            .unwrap();
+        fs::create_dir_all(&relay).unwrap();
+        fs::write(
+            relay.join("owner"),
+            format!("pid={}\nstart={start}\ntag=launch\n", std::process::id()),
+        )
+        .unwrap();
+        keeper.prepare_session(7).unwrap();
+        assert!(
+            relay.join("owner").exists(),
+            "a live launcher's relay directory is kept"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1615,6 +1647,7 @@ done < "$plan/cmd"
 
     #[test]
     fn one_session_bad_tag_is_a_structured_error_not_a_hang() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("timeout");
         let script = mock_keeper(&dir);
         let mut keeper = PersistentZygote::start(
