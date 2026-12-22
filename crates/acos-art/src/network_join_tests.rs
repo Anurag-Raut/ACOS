@@ -143,12 +143,14 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
     assert_eq!(args[0], "join");
     assert_eq!(args[1], "acos-clientapp");
     assert_eq!(args[2], "--token-file");
+    assert_eq!(args[3], run_root.join("session/net-join.token").to_string_lossy());
+    assert_eq!(args[4], "--pid-file");
     assert_eq!(
-        args[3],
-        run_root.join("session/net-join.token").to_string_lossy()
+        args[5],
+        run_root.join("session/net-guest.pid").to_string_lossy()
     );
-    assert_eq!(args[4], "--");
-    assert_eq!(args[5], "bwrap");
+    assert_eq!(args[6], "--");
+    assert_eq!(args[7], "bwrap");
     assert!(!args.iter().any(|a| a.contains("join-token-123")));
     assert!(!args.iter().any(|a| a == "--unshare-net"));
 

@@ -708,7 +708,9 @@ static int inbound_names_wire(uint32_t wire) {
     return 0;
 }
 
-static void node_apply_ref(uint32_t wire, uint32_t op) {
+/// Returns 1 when the release was deferred because a delivery for `wire` is
+/// still queued, 0 when it was applied (or nothing matched).
+static int node_apply_ref(uint32_t wire, uint32_t op) {
     struct nodework work;
     int have_work = 0;
     pthread_mutex_lock(&g.mu);
@@ -724,7 +726,7 @@ static void node_apply_ref(uint32_t wire, uint32_t op) {
             pthread_mutex_unlock(&g_obj_mu);
             TRACE("tid=%d node release wire=%u deferred (delivery queued)",
                   (int)syscall(__NR_gettid), wire);
-            return;
+            return 1;
         }
         pthread_mutex_unlock(&g_obj_mu);
     }
@@ -763,6 +765,7 @@ static void node_apply_ref(uint32_t wire, uint32_t op) {
         pthread_cond_broadcast(&g.cv_txn);
         pthread_mutex_unlock(&g.mu);
     }
+    return 0;
 }
 
 // Retry the releases that were deferred because a delivery was still queued for
@@ -780,7 +783,13 @@ static void drain_deferred_refs(void) {
         }
         pthread_mutex_unlock(&g_obj_mu);
         if (!have) return;
-        node_apply_ref(wire, op);
+        if (node_apply_ref(wire, op)) {
+            // The delivery for this wire is still queued; retrying it here
+            // would spin on the same entry forever (and starve the looper that
+            // has to drain that delivery). Leave it deferred for the next
+            // delivery turn.
+            return;
+        }
     }
 }
 
@@ -1393,7 +1402,7 @@ static void dispatch_frame(uint32_t type, struct fhdr* h, uint8_t* payload, int*
         case F_REF:
             // `target` is the driver wire handle, `code` the operation.
             pthread_mutex_unlock(&g.mu);
-            node_apply_ref((uint32_t)h->target, h->code);
+            (void)node_apply_ref((uint32_t)h->target, h->code);
             pthread_mutex_lock(&g.mu);
             break;
         case F_HELLO:

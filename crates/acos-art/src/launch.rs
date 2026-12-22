@@ -840,6 +840,7 @@ impl SecondaryShared {
             sb.with_image(Some(image.clone()));
         }
         sb.run_root(&spec.run_root);
+        sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(&spec.run_root)));
         sb.app_data(&self.app_data);
         // UID: this process carries **its package's** uid (AOSP allocates one
         // per installed package), not the session's. A spawn whose package has
@@ -1078,6 +1079,11 @@ fn spawn_secondary(
     }
     let mut cmd = shared.command(spec, app_meta, providers, &peer_sock)?;
     let argv = format!("{cmd:?}");
+    let relay_pid_file = crate::spike_net::relay_arm_active()
+        .then(|| crate::spike_net::guest_pid_file(&spec.run_root));
+    if let Some(path) = &relay_pid_file {
+        let _ = fs::remove_file(path);
+    }
     let scope_info = std::fs::canonicalize(&spec.run_root)
         .unwrap_or_else(|_| spec.run_root.clone())
         .join("cgroup");
@@ -1123,13 +1129,25 @@ fn spawn_secondary(
             return Err(error);
         }
     };
+    let listener_pid = if let Some(path) = &relay_pid_file {
+        match wait_guest_pid(&mut child, path) {
+            Ok(pid) => pid,
+            Err(error) => {
+                unsafe { libc::close(listener) };
+                cgroup.kill();
+                return Err(error);
+            }
+        }
+    } else {
+        child.id() as i32
+    };
     let pid = child.id() as i32;
     shared.listeners.register(
         listener,
         spec.tag,
         spec.package.clone(),
         uid as u32,
-        Some(pid),
+        Some(listener_pid),
     );
     // U2: the secondary's stdin is its owned control channel. Keep the writer
     // here; it is closed explicitly when this process exits or is killed.
@@ -3290,6 +3308,7 @@ pub(crate) fn launch_session(
         sb.with_image(Some(image.dir.clone()));
     }
     sb.run_root(run.path());
+    sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(run.path())));
     sb.app_data(&app_data);
     // UID: this guest runs as the launched package's uid (AOSP: one uid per
     // installed package, shared by that package's processes). The secondary
@@ -3742,6 +3761,11 @@ pub(crate) fn launch_session(
         (Some(_), None) => sb.command("/system/bin/sleep", &["1800".to_string()])?,
         _ => sb.command(dalvik, &argv)?,
     };
+    let relay_pid_file = crate::spike_net::relay_arm_active()
+        .then(|| crate::spike_net::guest_pid_file(run.path()));
+    if let Some(path) = &relay_pid_file {
+        let _ = fs::remove_file(path);
+    }
     crate::stage("guest-exec");
     let started = Instant::now();
     // S5: a proven memory/pids cgroup scope, and the guest seccomp filter
@@ -3799,7 +3823,18 @@ pub(crate) fn launch_session(
                 "primary package {package} has no package-manager uid"
             )));
         };
-        authorized_listeners.register(listener, 0, package.clone(), uid, Some(pid));
+        let listener_pid = if let Some(path) = &relay_pid_file {
+            match wait_guest_pid(&mut child, path) {
+                Ok(pid) => pid,
+                Err(error) => {
+                    cgroup.kill();
+                    return Err(error);
+                }
+            }
+        } else {
+            pid
+        };
+        authorized_listeners.register(listener, 0, package.clone(), uid, Some(listener_pid));
     }
     crate::stage("guest-spawned");
     // Bounded capture (R1): a guest that loops on printf costs at most the cap.
@@ -5607,6 +5642,49 @@ fn read_private_pid_file(path: &Path) -> Option<i32> {
         .parse::<i32>()
         .ok()
         .filter(|pid| *pid > 0)
+}
+
+/// Bounded wait for the relay proxy's guest PID file. Fail closed on proxy exit,
+/// timeout, or an invalid published file; kill the proxy and its cgroup on
+/// failure so a session is never left half-started.
+fn wait_guest_pid(child: &mut std::process::Child, path: &Path) -> Result<i32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(pid) = read_private_pid_file(path) {
+            return Ok(pid);
+        }
+        if fs::symlink_metadata(path).is_ok() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Layout(format!(
+                "relay proxy published an invalid guest pid file {}",
+                path.display()
+            )));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(Error::Layout(format!(
+                    "relay proxy exited before publishing guest pid {}: {status}",
+                    path.display()
+                )));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Io(error));
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Layout(format!(
+                "relay proxy did not publish guest pid {} within 10s",
+                path.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Z4 (research seam, off by default): publish this session's contract so the
@@ -8295,6 +8373,7 @@ fn wait_for_event_settled(
     // sample has not moved since the previous request, and at a lower cadence;
     // an idle screen still gets a sample, a drawing one uses its own events.
     let wake_ms = env_u64("ACOS_STRICT_SETTLE_WAKE_MS", 50);
+    let mut last_requested_top = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
     let mut last_requested_seq = latest_probe(probe_state)
         .map(|sample| sample.seq)
         .unwrap_or(0);
@@ -8777,9 +8856,18 @@ fn wait_for_event_settled(
         // guest fallback used to hide that bug; H4's 5 s fallback exposes it
         // (a type/tap leaves the main queue pending and strict settle needs a
         // fresh sample after the queue drains).
+        let current_top = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
+        if current_top != last_requested_top {
+            // A foreground-process switch changes which process's counter a
+            // wake request must pace. The new top's newest sample can be older
+            // than the previous top's sequence, so compare/pace per foreground
+            // process instead of keeping the old last_requested_seq.
+            last_requested_top = current_top;
+            last_requested_seq = 0;
+        }
         let current_probe_seq = latest_probe(probe_state)
             .map(|sample| sample.seq)
-            .unwrap_or(last_requested_seq);
+            .unwrap_or(0);
         if current_probe_seq > last_requested_seq {
             last_requested_seq = current_probe_seq;
             last_wake = Instant::now();

@@ -529,14 +529,45 @@ fn attribution_source_trusted(_source: &crate::parcelable::AttributionSourceData
     false
 }
 
+/// True when the kernel's `/proc/<pid>/status` `NSpid:` line lists `pid` among
+/// this process's PID-namespace translations (the host PID first, then each
+/// nested namespace PID). Only positive integers count.
+#[must_use]
+pub fn proc_status_has_nspid(status: &str, pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    status.lines().any(|line| {
+        line.strip_prefix("NSpid:").is_some_and(|rest| {
+            rest.split_whitespace()
+                .filter_map(|token| token.parse::<i32>().ok())
+                .any(|value| value == pid)
+        })
+    })
+}
+
+/// Whether `source_pid` names the caller process inside one of its nested PID
+/// namespaces (a `bwrap --unshare-pid` / container guest reports its inner PID
+/// to the framework, while the binder peer reports the host PID).
+fn calling_pid_has_inner_namespace_pid(calling_pid: i32, source_pid: i32) -> bool {
+    if calling_pid <= 0 || source_pid <= 0 {
+        return false;
+    }
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{calling_pid}/status")) else {
+        return false;
+    };
+    proc_status_has_nspid(&status, source_pid)
+}
+
 /// Android 14 r75 `AttributionSource(Parcel)` outer PID validation
 /// (`core/java/android/content/AttributionSource.java:193-213,395-401`):
 /// - a one-way binder call reports `getCallingPid() == 0`, so the source PID
 ///   is normalized to `Process.INVALID_PID` and is accepted;
 /// - `Process.INVALID_PID` (`-1`) means the caller supplied no PID and is
 ///   accepted;
-/// - otherwise the source PID must match the calling PID exactly (including
-///   for system/root callers).
+/// - otherwise the source PID must match the calling PID exactly, including
+///   for system/root callers, or be the calling process's PID in a nested PID
+///   namespace (`NSpid:`).
 fn verify_incoming_proxy_pid(
     source: &crate::parcelable::AttributionSourceData,
 ) -> Result<()> {
@@ -547,7 +578,10 @@ fn verify_incoming_proxy_pid(
     } else {
         source.pid
     };
-    if source_pid != INVALID_PID && calling_pid != source_pid {
+    if source_pid != INVALID_PID
+        && calling_pid != source_pid
+        && !calling_pid_has_inner_namespace_pid(calling_pid, source_pid)
+    {
         return Err(ServiceError::android(
             crate::exception::EX_SECURITY,
             format!(

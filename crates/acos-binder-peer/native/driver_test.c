@@ -52,6 +52,8 @@
 //      `BR_DECREFS` for that object, `DEAD_OBJECT` for a later transaction to
 //      the wire, and a new node (rooted again) when the object is exported
 //      again (`F_REF` -> the kernel's `binder_dec_node`).
+//  12. a deferred release for a wire whose delivery is still queued is retried
+//      only after that delivery drains: it must not spin and starve the queue.
 //
 // Every check prints `ok N - name` or `not ok N - name: detail`; the last line
 // is `RESULT failures=<n>`.
@@ -1068,6 +1070,51 @@ int main(void) {
         got = wait_for_txns(1, 3000);
         snprintf(detail, sizeof(detail), "delivered=%d", got);
         check(got == 1, "the re-exported node receives callbacks", detail);
+        free_all_txn_buffers();
+        seen_flush(0);
+    }
+
+    // 12. a deferred node release must not livelock the delivery loop: while
+    //     both looper threads are busy, queue a delivery to `wb` and the host's
+    //     release of `wb`. Draining the queue once the first looper is free
+    //     processes another queued delivery first; retrying the still-queued
+    //     `wb` release on the spot used to spin forever and starve `wb`'s own
+    //     delivery (the geocoder callback and window visibility both stalled).
+    {
+        static int dw_a, db_a, dw_b, db_b;
+        uint32_t wa = 0, wb = 0;
+        guest_transact_with_binder(fd, (uint64_t)(uintptr_t)&dw_a, (uint64_t)(uintptr_t)&db_a,
+                                   &wa);
+        guest_transact_with_binder(fd, (uint64_t)(uintptr_t)&dw_b, (uint64_t)(uintptr_t)&db_b,
+                                   &wb);
+        free_all_txn_buffers();
+        seen_flush(0);
+        enum { CODE_RETRY_A = 920, CODE_RETRY_B = 921 };
+        peer_txn_flags(wa, CODE_STUCK, 600, E3G_TF_ORDERED);
+        msleep(30);
+        peer_txn_flags(wa, CODE_STUCK, 601, E3G_TF_ORDERED);
+        msleep(280); // both loopers are now inside their 900 ms stuck handlers
+        peer_txn_flags(wa, CODE_RETRY_A, 602, E3G_TF_ORDERED);
+        peer_txn_flags(wb, CODE_RETRY_B, 603, E3G_TF_ORDERED);
+        peer_ref(wb, REF_RELEASE);
+        int saw_a = 0, saw_b = 0, released_b = 0;
+        for (int waited = 0; waited < 4000 && !(saw_a && saw_b && released_b); waited += 10) {
+            struct seen tx[32];
+            int ntx = seen_copy(BR_TRANSACTION, tx, 32);
+            for (int i = 0; i < ntx; i++) {
+                if (tx[i].code == CODE_RETRY_A) saw_a = 1;
+                if (tx[i].code == CODE_RETRY_B) saw_b = 1;
+            }
+            struct seen rel[8];
+            int nrel = seen_copy(BR_RELEASE, rel, 8);
+            for (int i = 0; i < nrel; i++)
+                if (rel[i].ptr == (uint64_t)(uintptr_t)&dw_b) released_b = 1;
+            if (!(saw_a && saw_b && released_b)) msleep(10);
+        }
+        snprintf(detail, sizeof(detail), "delivered A=%d B=%d, released B=%d", saw_a, saw_b,
+                 released_b);
+        check(saw_a && saw_b && released_b,
+              "a deferred node release does not livelock while its delivery is queued", detail);
         free_all_txn_buffers();
         seen_flush(0);
     }

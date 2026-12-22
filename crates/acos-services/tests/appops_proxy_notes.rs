@@ -897,6 +897,103 @@ fn source_with_matching_proxied(pid: i32, uid: i32, package: Option<&str>, tag: 
 }
 
 #[test]
+fn proc_status_nspid_parser_accepts_only_listed_positive_pids() {
+    use acos_services::declared::proc_status_has_nspid;
+    let status = "Name:\tdalvikvm64\nPid:\t12345\nNSpid:\t12345\t2\t1\nPPid:\t1\n";
+    assert!(proc_status_has_nspid(status, 12345));
+    assert!(proc_status_has_nspid(status, 2));
+    assert!(proc_status_has_nspid(status, 1));
+    assert!(!proc_status_has_nspid(status, 3));
+    assert!(!proc_status_has_nspid(status, 0));
+    assert!(!proc_status_has_nspid(status, -1));
+    assert!(!proc_status_has_nspid("Pid:\t99\n", 99));
+    assert!(!proc_status_has_nspid("NSpid:\t12345\n", 2345));
+    assert!(!proc_status_has_nspid("nspid:\t12345\t2\n", 2));
+}
+
+#[test]
+fn proxy_operations_accept_inner_namespace_pid_and_reject_forged_pid() {
+    use acos_services::declared::proc_status_has_nspid;
+    use std::io::{BufRead, BufReader};
+
+    let mut cmd = std::process::Command::new("unshare");
+    cmd.args([
+        "--user",
+        "--map-root-user",
+        "--pid",
+        "--fork",
+        "--",
+        "sh",
+        "-c",
+        "while IFS= read -r line; do case \"$line\" in NSpid:*) printf '%s\\n' \"$line\"; break;; esac; done < /proc/self/status; exec sleep 30",
+    ]);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let nspid = {
+        let stdout = child.stdout.take().expect("unshare stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        line.trim_start_matches("NSpid:").to_string()
+    };
+    let mut parts = nspid.split_whitespace();
+    let (Some(host_pid), Some(inner_pid)) = (
+        parts.next().and_then(|v| v.parse::<i32>().ok()),
+        parts.next().and_then(|v| v.parse::<i32>().ok()),
+    ) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    };
+    let status = std::fs::read_to_string(format!("/proc/{host_pid}/status")).unwrap_or_default();
+    assert!(
+        proc_status_has_nspid(&status, inner_pid),
+        "the nested process must expose its inner pid in NSpid"
+    );
+
+    let (state, mut svc, _store) = service(&[WAKE_LOCK], &[WAKE_LOCK]);
+    {
+        let _caller = IdentityGuard::as_identity(PROXY_UID as u32, host_pid);
+        let inner = source_with_matching_proxied(
+            inner_pid,
+            PROXY_UID,
+            Some(PROXY_PKG),
+            Some("proxy-tag"),
+        );
+        let noted = direct_call(
+            &mut svc,
+            "noteProxyOperation",
+            &note_proxy_args(WAKE_LOCK_OP, inner, false),
+        )
+        .expect("inner-namespace pid is the calling process");
+        assert_eq!(parse_noted_op(&noted[0]).1, MODE_ALLOWED);
+        assert_eq!(state.lock().unwrap().notes.len(), 2);
+
+        let forged = source_with_matching_proxied(
+            inner_pid + 1,
+            PROXY_UID,
+            Some(PROXY_PKG),
+            Some("proxy-tag"),
+        );
+        expect_android_error(
+            direct_call(
+                &mut svc,
+                "noteProxyOperation",
+                &note_proxy_args(WAKE_LOCK_OP, forged, false),
+            ),
+            EX_SECURITY,
+            "forged pid is rejected",
+        );
+        assert_eq!(state.lock().unwrap().notes.len(), 2);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
 fn proxy_operations_reject_mismatched_outer_caller_pid_before_state_change() {
     let (state, mut svc, _store) = service(&[WAKE_LOCK], &[WAKE_LOCK]);
     let _caller = IdentityGuard::as_uid(PROXY_UID as u32);
