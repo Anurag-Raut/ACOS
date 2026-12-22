@@ -18,7 +18,7 @@
 #   4. `service_ctl` `multiwindow.exit`:
 #      clears task bounds, restores `WINDOWING_MODE_FULLSCREEN`, delivers
 #      `onMultiWindowModeChanged(false)` (`mw_cb=2`, `isInMW=false`) + 411x914dp
-#      (exactly one `onConfigurationChanged`, `config changes=4`), and restores the
+#      (exactly one `onConfigurationChanged`, `config changes=3`), and restores the
 #      full-screen layout bounds (`mw_state` [42, 612, 1038, 2295]).
 version: 1
 name: multiwindow-split
@@ -63,7 +63,7 @@ steps:
 
   - assert_text:
       selector: {id: main_state}
-      text: {exact: "config changes=1"}
+      text: {exact: "idle"}
 
   - assert_text:
       selector: {id: main_split}
@@ -111,7 +111,7 @@ steps:
 
   - assert_text:
       selector: {id: main_state}
-      text: {exact: "config changes=2"}
+      text: {exact: "config changes=1"}
 
   - assert_text:
       selector: {id: mw_state}
@@ -176,7 +176,7 @@ steps:
 
   - assert_text:
       selector: {id: main_state}
-      text: {exact: "config changes=3"}
+      text: {exact: "config changes=2"}
 
   - assert_text:
       selector: {id: mw_state}
@@ -236,7 +236,7 @@ steps:
 
   - assert_text:
       selector: {id: main_state}
-      text: {exact: "config changes=4"}
+      text: {exact: "config changes=3"}
 
   - assert_text:
       selector: {id: mw_state}

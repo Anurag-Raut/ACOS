@@ -61,7 +61,7 @@ steps:
 
   - assert_text:
       selector: {id: main_state}
-      text: {exact: "config changes=1"}
+      text: {exact: "idle"}
 
   - assert_text:
       selector: {id: main_split}
@@ -166,7 +166,7 @@ steps:
 
   - assert_text:
       selector: {id: main_state}
-      text: {exact: "config changes=2"}
+      text: {exact: "config changes=1"}
 
   - assert_text:
       selector: {id: mw_state}
@@ -230,7 +230,7 @@ steps:
 
   - assert_text:
       selector: {id: main_state}
-      text: {exact: "config changes=3"}
+      text: {exact: "config changes=2"}
 
   - assert_text:
       selector: {id: mw_state}
@@ -294,7 +294,7 @@ steps:
 
   - assert_text:
       selector: {id: main_state}
-      text: {exact: "config changes=4"}
+      text: {exact: "config changes=3"}
 
   - assert_text:
       selector: {id: mw_state}
@@ -347,7 +347,7 @@ steps:
       patterns:
         - "Main\\.onMultiWindowModeChanged inMW=true .* dp=229x305"
         - "Main\\.splitTap taps=1"
-        - "Main\\.onConfigurationChanged count=3 .* dp=274x381 sw=274"
+        - "Main\\.onConfigurationChanged count=2 .* dp=274x381 sw=274"
         - "Main\\.splitTap taps=2"
         - "Main\\.onMultiWindowModeChanged inMW=false"
         - "Main\\.splitTap taps=3"

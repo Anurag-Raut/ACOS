@@ -6996,3 +6996,14 @@ tools/verify/check-layout.sh
 ### Evidence archive
 
 `/home/user/acos-evidence/v0100/R/` contains `release-build.log`, `negative-missing-key.log`, `positive-build.log`, `negative-build.log`, `release-docs.log`, and `explorer-check.log`. No PR was opened for this slice.
+
+## L-fix-initial-config · Reconcile pre-slice-B `two-activity` config-change assertions (`v0100/l-fix-initial-config-assertions`)
+
+| Item | Result |
+|---|---|
+| Base | `4b461416dad37298d37a0739f17d161addc8a053` |
+| Trigger | `L` run 1 (preserved at `/home/user/acos-evidence/v0100/L/`) failed `acos-cli` `cr1fix_window_relayout`: `multiwindow-split` step 3 expected `"config changes=1"` at launch, observed `"idle"` |
+| Root cause | Commit `996b8141e` (slice B) added `applyDisplayBounds()` to `LaunchMain.displayConfiguration()` so `windowConfiguration` bounds are initialized before `Activity.onCreate()`, matching AOSP and eliminating the spurious launch-time `onConfigurationChanged` (`cb=1`). Three legacy `two-activity` scenarios still asserted the pre-slice-B spurious launch callback (`1` / `2` / `3` / `4` instead of `"idle"` / `1` / `2` / `3`) |
+| Changed files | `scenarios/multiwindow-split.yaml`, `scenarios/multiwindow-freeform.yaml`, `scenarios/w15-two-activity.yaml`, `results/handoff/V0100/REPORT.md` (zero runtime or fixture changes) |
+| Verification | `cargo test -p acos-cli --test cr1fix_window_relayout` `2 passed; 0 failed`; `acos verify --engine art` passed 5/5: `multiwindow-split`, `multiwindow-freeform`, `w15-two-activity`, `multiwindow-two-activity`, `initial-display-bounds` |
+| Raw evidence | `/home/user/acos-evidence/v0100/L-fix-initial-config/` (outside Git) |

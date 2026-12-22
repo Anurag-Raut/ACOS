@@ -32,4 +32,4 @@ steps:
       text: {exact: "Go"}
   - assert_text:
       selector: {id: main_state}
-      text: {exact: "config changes=1"}
+      text: {exact: "idle"}
