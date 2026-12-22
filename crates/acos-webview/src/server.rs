@@ -1521,17 +1521,17 @@ impl Conn {
                         match answer {
                             Ok(a) if a["allow"].as_bool().unwrap_or(true) => {}
                             Ok(_) => {
-                                let _ = view.stop();
+                                let _ = view.cancel_overridden_navigation();
                                 self.send_event(
                                     "navigation.failed",
-                                    json!({"view": view.id, "url": url, "code": "ERR_ABORTED",
+                                    json!({"view": view.id, "url": url, "code": crate::view::ERR_ABORTED,
                                            "message": "cancelled by shouldOverrideUrlLoading"}),
                                 );
                             }
                             Err(_) => {
                                 // No provider answer: fail closed (cancel) but do
                                 // not claim a load that never happened.
-                                let _ = view.stop();
+                                let _ = view.cancel_overridden_navigation();
                             }
                         }
                     }
@@ -1562,6 +1562,15 @@ impl Conn {
                             "navigation.failed",
                             json!({"view": view.id, "url": url, "code": code, "message": message}),
                         );
+                    }
+                    crate::view::ViewEvent::RouteChanged { url, title } => {
+                        self.send_event(
+                            "navigation.routeChanged",
+                            json!({"view": view.id, "url": url, "title": title}),
+                        );
+                        // The new route can autofocus a field and paints anew.
+                        self.emit_focus_event(&view);
+                        self.nudge_render(&view, "load");
                     }
                     crate::view::ViewEvent::RenderInvalidated { reason } => {
                         // Coalesce: a scrolling page must not flood the socket.

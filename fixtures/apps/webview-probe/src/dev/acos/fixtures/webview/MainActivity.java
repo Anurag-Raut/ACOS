@@ -871,9 +871,169 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
+    private LinearLayout statusRoot() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        status.setGravity(Gravity.START);
+        status.setText("uid=" + Process.myUid() + " pid=" + Process.myPid() + "\n");
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 760));
+        return root;
+    }
+
+    /** Keeps the engine loading for 1.5 s, so a load is in flight at destroy. */
+    private static final String BUSY_URL = "data:text/html,<script>"
+            + "var e=Date.now()+1500;while(Date.now()<e){}</script>busy";
+
+    /**
+     * Teardown arm: each round loads a page in a new WebView and destroys it
+     * with work queued or in flight on the view worker. No callback may reach
+     * the destroyed view and the process must survive to load a last page.
+     */
+    private void runTeardown() {
+        LinearLayout root = statusRoot();
+        setContentView(root);
+        teardownRound(root, 1, new int[1]);
+    }
+
+    private void teardownRound(LinearLayout root, int round, int[] late) {
+        final ProbeWebView wv = new ProbeWebView(
+                this, "T" + round, "file:///android_asset/test.html");
+        wv.setId(R.id.webview);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            private boolean started;
+            private boolean tornDown;
+
+            private void destroyNow() {
+                root.removeView(wv);
+                tornDown = true;
+                wv.destroy();
+                append("teardown destroyed round=" + round);
+                root.postDelayed(() -> teardownRound(root, round + 1, late), 2000);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                if (tornDown) {
+                    late[0]++;
+                }
+                append("teardown error round=" + round + " url=" + failingUrl + " " + description);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (tornDown) {
+                    late[0]++;
+                    append("teardown late finish round=" + round + " url=" + url);
+                    return;
+                }
+                if (started) {
+                    append("teardown unexpected finish round=" + round + " url=" + url);
+                    return;
+                }
+                started = true;
+                switch (round) {
+                    case 1: // load, clear and destroy back to back
+                        wv.loadUrl(BUSY_URL);
+                        wv.clearCache(true);
+                        destroyNow();
+                        break;
+                    case 2: // a load in flight with a clear queued behind it
+                        wv.loadUrl(BUSY_URL);
+                        wv.clearCache(true);
+                        root.postDelayed(this::destroyNow, 400);
+                        break;
+                    case 3: // a clear on its own, racing the destroy
+                    case 4:
+                    case 5:
+                        wv.clearCache(true);
+                        destroyNow();
+                        break;
+                    default:
+                        append("teardown summary rounds=5 late=" + late[0]
+                                + " survivor=" + view.getTitle());
+                }
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+    }
+
+    /**
+     * Callback counts for loads that never replace the page, against the
+     * devserver: a pushed route, an overridden link, a 204 reply, and fragments
+     * that Chromium normalizes.
+     */
+    private void runNavAbort() {
+        LinearLayout root = statusRoot();
+        final String page = "http://127.0.0.1:18081/cache-page";
+        final ProbeWebView wv = new ProbeWebView(this, "abort", page);
+        wv.setId(R.id.webview);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            private int finished;
+            private int errors;
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                append("abort override url=" + url);
+                return url.startsWith("acos:");
+            }
+
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                errors++;
+                append("abort error url=" + failingUrl + " " + description);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                finished++;
+                append("abort finish#" + finished + " url=" + url);
+                switch (finished) {
+                    case 1:
+                        view.evaluateJavascript("history.pushState(null,'','/route');1", null);
+                        view.postDelayed(() -> {
+                            append("abort route finishes=" + finished + " getUrl=" + view.getUrl());
+                            view.evaluateJavascript("location.href='acos://external';1", null);
+                        }, 1000);
+                        break;
+                    case 2:
+                        view.loadUrl("http://127.0.0.1:18081/favicon.ico");
+                        break;
+                    case 3:
+                        view.loadUrl("http://127.0.0.1:18081/route#my note");
+                        break;
+                    case 4:
+                        view.evaluateJavascript("location.hash='clicked';1", null);
+                        break;
+                    case 5:
+                        view.postDelayed(() -> append("abort summary finishes=" + finished
+                                + " errors=" + errors), 1000);
+                        break;
+                    default:
+                        break;
+                }
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        setContentView(root);
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getIntent() != null && "teardown".equals(getIntent().getStringExtra("arm"))) {
+            runTeardown();
+            return;
+        }
+        if (getIntent() != null && "nav-abort".equals(getIntent().getStringExtra("arm"))) {
+            runNavAbort();
+            return;
+        }
         if (getIntent() != null && "nav".equals(getIntent().getStringExtra("arm"))) {
             runNav();
             return;

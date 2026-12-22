@@ -1,0 +1,44 @@
+version: 1
+name: webview-teardown-wrong
+description: >-
+  Negative twin for webview-teardown: no callback reaches a destroyed view;
+  expecting a late one must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: teardown}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "teardown summary rounds=5"}
+      timeout_ms: 30000
+  - assert_no_crash: {}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "teardown summary rounds=5 late=1"}
+      timeout_ms: 3000

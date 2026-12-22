@@ -516,12 +516,18 @@ struct NavDocument {
     id: u64,
     loader_id: Option<String>,
     url: String,
+    /// The engine's own URL for this document (never a `loadDataWithBaseURL`
+    /// override), so consecutive same-document URLs compare like with like.
+    engine_url: String,
     title: String,
     loaded: bool,
 }
 
 struct NavAttempt {
     loader_id: String,
+    /// `NavInner::context_epoch` when the attempt started: an unchanged epoch at
+    /// commit means the known main context still belongs to the old document.
+    start_epoch: u64,
     frame_id: Option<String>,
     started_url: String,
     state: AttemptState,
@@ -551,7 +557,8 @@ struct ActiveCall {
     ticket_deferred: bool,
     reply_no_id: bool,
     reply_loader: Option<String>,
-    same_doc_start: bool,
+    /// The engine-normalized URL of this call's own `sameDocument` start.
+    same_doc_start: Option<String>,
     same_doc_candidate: Option<String>,
     same_doc_read_token: Option<u64>,
 }
@@ -597,6 +604,9 @@ struct NavInner {
     main_frame: Option<String>,
     document: Option<NavDocument>,
     attempt: Option<NavAttempt>,
+    /// The committed attempt of `document`, set aside while a newer navigation
+    /// is in flight and restored when that navigation never commits.
+    live: Option<NavAttempt>,
     call: Option<ActiveCall>,
     next_call: u64,
     next_doc: u64,
@@ -616,6 +626,7 @@ impl Default for NavInner {
             main_frame: None,
             document: None,
             attempt: None,
+            live: None,
             call: None,
             next_call: 1,
             next_doc: 1,
@@ -644,6 +655,10 @@ fn effective_url(raw: &str, base_override: Option<&str>) -> String {
         }
     }
     raw.to_string()
+}
+
+fn without_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
 }
 
 fn is_error_page_url(url: &str) -> bool {
@@ -712,9 +727,11 @@ fn new_attempt(
     frame_id: Option<String>,
     started_url: String,
     state: AttemptState,
+    start_epoch: u64,
 ) -> NavAttempt {
     NavAttempt {
         loader_id,
+        start_epoch,
         frame_id,
         started_url,
         state,
@@ -744,6 +761,53 @@ fn attempted_url(attempt: &NavAttempt) -> String {
 fn invalidate_context(inner: &mut NavInner) {
     inner.main_context = None;
     inner.context_epoch = inner.context_epoch.wrapping_add(1);
+}
+
+/// Set the committed attempt of the current document aside before a newer
+/// navigation takes `attempt`, leaving a tombstone for its late events. An
+/// uncommitted attempt is not the document's, so the one already set aside stays.
+fn stash_live_attempt(inner: &mut NavInner) {
+    let Some(attempt) = inner.attempt.as_ref() else {
+        return;
+    };
+    if !attempt.committed || matches!(attempt.state, AttemptState::Cancelled) {
+        return;
+    }
+    let is_document = attempt.committed_applied
+        && !attempt.error_page
+        && attempt.failure.is_none()
+        && !attempt.failure_handled;
+    let mut tombstone = new_attempt(
+        attempt.loader_id.clone(),
+        None,
+        String::new(),
+        AttemptState::Cancelled,
+        attempt.start_epoch,
+    );
+    tombstone.failure_handled = true;
+    let previous = inner.attempt.replace(tombstone);
+    inner.live = previous.filter(|_| is_document).map(|mut live| {
+        live.state = AttemptState::Renderer;
+        live.read_requested = false;
+        live
+    });
+}
+
+/// The newer navigation ended without a commit: the old document is still the
+/// page, so its attempt is current again and any load it finished meanwhile is
+/// reported now.
+fn restore_live_attempt(inner: &mut NavInner, effects: &mut NavEffects) {
+    let Some(live) = inner.live.take() else {
+        return;
+    };
+    let is_document = inner
+        .document
+        .as_ref()
+        .and_then(|doc| doc.loader_id.as_deref())
+        .is_some_and(|loader| same_loader(loader, &live.loader_id));
+    if is_document {
+        flush_attempt(inner, live, effects);
+    }
 }
 
 fn record_commit_evidence(
@@ -776,10 +840,15 @@ fn apply_commit_effect(inner: &mut NavInner, attempt: &mut NavAttempt, effects: 
         if let Some(doc) = inner.document.as_mut() {
             if doc.loader_id.as_deref() == Some(attempt.loader_id.as_str()) {
                 doc.url = effective.clone();
+                doc.engine_url = raw;
             }
         }
         effects.doc_url = Some(effective);
         return;
+    }
+    inner.live = None;
+    if inner.context_epoch == attempt.start_epoch {
+        invalidate_context(inner);
     }
     let doc_id = inner.next_doc;
     inner.next_doc += 1;
@@ -793,6 +862,7 @@ fn apply_commit_effect(inner: &mut NavInner, attempt: &mut NavAttempt, effects: 
         id: doc_id,
         loader_id: loader.clone(),
         url: effective.clone(),
+        engine_url: raw,
         title: String::new(),
         loaded: false,
     });
@@ -848,10 +918,11 @@ fn clear_read_for_call(inner: &mut NavInner, call_id: u64) {
     }
 }
 
-fn retire_no_id(inner: &mut NavInner, call_id: u64, reason: &str) {
+fn retire_no_id(inner: &mut NavInner, call_id: u64, reason: &str, effects: &mut NavEffects) {
     clear_read_for_call(inner, call_id);
     cancel_attempt_for_call(inner, call_id);
     settle_active(inner, NavOutcome::Aborted(reason.to_string()));
+    restore_live_attempt(inner, effects);
 }
 
 fn fail_attempt_for_caller(inner: &mut NavInner, attempt: &mut NavAttempt, message: String) {
@@ -937,6 +1008,7 @@ fn flush_attempt(inner: &mut NavInner, mut attempt: NavAttempt, effects: &mut Na
         apply_commit_effect(inner, &mut attempt, effects);
     }
     if attempt.error_page {
+        inner.live = None;
         if attempt.loaded_seen {
             if bound_to_call(inner, &attempt) {
                 fail_attempt_for_caller(inner, &mut attempt, "chrome-error".to_string());
@@ -996,17 +1068,15 @@ fn start_pending_reads(inner: &mut NavInner, effects: &mut NavEffects) {
         let ready = call.fence_seen
             && call.reply_no_id
             && call.reply_loader.is_none()
-            && call.same_doc_start
+            && call.same_doc_start.is_some()
             && call.same_doc_read_token.is_none()
             && !has_live_attempt
             && call.origin_doc_id.is_some()
-            && call.origin_doc_id == doc_id
-            && call.same_doc_candidate.as_deref() == Some(call.requested_url.as_str());
-        if ready {
+            && call.origin_doc_id == doc_id;
+        if let Some(url) = call.same_doc_candidate.clone().filter(|_| ready) {
             let token = inner.next_read;
             inner.next_read += 1;
             let call_id = call.id;
-            let url = call.requested_url.clone();
             let doc = doc_id.expect("same-document document");
             if let Some(call) = inner.call.as_mut() {
                 call.same_doc_read_token = Some(token);
@@ -1113,6 +1183,11 @@ fn settle_timeout(inner: &mut NavInner, call: &NavCall, now: Instant) -> NavOutc
             cancel_attempt(attempt);
         }
     }
+    if matches!(outcome, NavOutcome::Aborted(_)) {
+        if let Some(live) = inner.live.take() {
+            inner.attempt = Some(live);
+        }
+    }
     settle_active(inner, outcome.clone());
     outcome
 }
@@ -1156,10 +1231,35 @@ impl NavState {
                 id,
                 loader_id: loader_id.filter(|s| !s.is_empty()).map(str::to_string),
                 url: url.to_string(),
+                engine_url: url.to_string(),
                 title: String::new(),
                 loaded: false,
             });
         }
+    }
+
+    /// Retire a pending explicit call for `url` that a newer identical call is
+    /// about to replace, so stopping its load is not reported as an engine
+    /// abort. Returns whether there was one.
+    fn supersede_same_url(&self, url: &str) -> bool {
+        let mut g = self.inner.lock().expect("nav");
+        let pending = g
+            .call
+            .as_ref()
+            .is_some_and(|call| call.slot.get().is_none() && call.requested_url == url);
+        if pending {
+            settle_active(&mut g, NavOutcome::Aborted("superseded".to_string()));
+            self.cv.notify_all();
+        }
+        pending
+    }
+
+    /// Whether an explicit load was sent and the engine has not answered it yet.
+    fn explicit_load_unanswered(&self) -> bool {
+        let g = self.inner.lock().expect("nav");
+        g.call
+            .as_ref()
+            .is_some_and(|call| call.slot.get().is_none() && call.reply_loader.is_none())
     }
 
     fn begin_call(
@@ -1177,6 +1277,7 @@ impl NavState {
         if let Some(old) = g.call.take() {
             old.slot.settle(NavOutcome::Aborted("superseded".to_string()));
         }
+        stash_live_attempt(&mut g);
         if let Some(attempt) = g.attempt.as_mut() {
             if !matches!(attempt.state, AttemptState::Cancelled) {
                 cancel_attempt(attempt);
@@ -1202,7 +1303,7 @@ impl NavState {
             ticket_deferred,
             reply_no_id: false,
             reply_loader: None,
-            same_doc_start: false,
+            same_doc_start: None,
             same_doc_candidate: None,
             same_doc_read_token: None,
         };
@@ -1300,6 +1401,7 @@ impl NavState {
         g.closed = true;
         g.read = None;
         g.attempt = None;
+        g.live = None;
         g.document = None;
         g.last_error = None;
         settle_active(&mut g, NavOutcome::Aborted("view closed".to_string()));
@@ -1382,6 +1484,7 @@ impl NavState {
                         cdp_error_outcome(&err, &display_url)
                     };
                     settle_active(&mut g, outcome);
+                    restore_live_attempt(&mut g, &mut effects);
                 }
                 Ok(res) => {
                     if let Some(frame_id) = res
@@ -1411,6 +1514,7 @@ impl NavState {
                     if let Some(err) = error_text {
                         clear_read_for_call(&mut g, call_id);
                         let matched_loader = loader.as_deref();
+                        let mut failed_url = display_url.clone();
                         if let Some(attempt) = g.attempt.as_mut() {
                             let tied = matches!(
                                 attempt.state,
@@ -1423,6 +1527,10 @@ impl NavState {
                                 if let Some(id) = matched_loader {
                                     attempt.loader_id = id.to_string();
                                 }
+                                if !attempt.started_url.is_empty() {
+                                    failed_url =
+                                        effective_url(&attempt.started_url, base.as_deref());
+                                }
                                 cancel_attempt(attempt);
                             }
                         }
@@ -1432,6 +1540,18 @@ impl NavState {
                                 &mut g,
                                 NavOutcome::Aborted(format!("{display_url}: {err}")),
                             );
+                            // Stock finishes a load the engine aborted (204,
+                            // stopLoading) and stays silent for a download. No
+                            // loader means no navigation ever started.
+                            let is_download =
+                                res.get("isDownload").and_then(Value::as_bool) == Some(true);
+                            if loader.is_some() && !is_download {
+                                effects.push_event(ViewEvent::NavigationFailed {
+                                    url: failed_url,
+                                    code: ERR_ABORTED.to_string(),
+                                    message: err.clone(),
+                                });
+                            }
                         } else {
                             settle_active(
                                 &mut g,
@@ -1441,6 +1561,10 @@ impl NavState {
                                 },
                             );
                         }
+                        if !aborted && loader.is_some() {
+                            // The engine commits its error page.
+                            g.live = None;
+                        }
                         if g.attempt.is_none() {
                             if let Some(loader_id) = loader {
                                 let mut tombstone = new_attempt(
@@ -1448,17 +1572,19 @@ impl NavState {
                                     reply_frame,
                                     String::new(),
                                     AttemptState::Cancelled,
+                                    g.context_epoch,
                                 );
                                 tombstone.failure_handled = true;
                                 g.attempt = Some(tombstone);
                             }
                         }
+                        restore_live_attempt(&mut g, &mut effects);
                     } else if let Some(loader_id) = loader {
                         clear_read_for_call(&mut g, call_id);
                         if let Some(call) = g.call.as_mut() {
                             call.reply_no_id = false;
                             call.reply_loader = Some(loader_id.clone());
-                            call.same_doc_start = false;
+                            call.same_doc_start = None;
                             call.same_doc_candidate = None;
                             call.same_doc_read_token = None;
                         }
@@ -1496,7 +1622,6 @@ impl NavState {
                             }
                         }
                         if !bound_existing {
-                            invalidate_context(&mut g);
                             g.read = None;
                             g.last_error = None;
                             let mut fresh = new_attempt(
@@ -1504,6 +1629,7 @@ impl NavState {
                                 reply_frame,
                                 requested_url,
                                 AttemptState::Bound(call_id),
+                                g.context_epoch,
                             );
                             fresh.base_override = base;
                             g.started_count = g.started_count.wrapping_add(1);
@@ -1544,11 +1670,11 @@ impl NavState {
         match navigation_type {
             "historySameDocument" => {
                 let retire = g.call.as_ref().is_some_and(|call| {
-                    call.fence_seen && call.reply_no_id && !call.same_doc_start
+                    call.fence_seen && call.reply_no_id && call.same_doc_start.is_none()
                 });
                 if retire {
                     if let Some(call_id) = g.call.as_ref().map(|call| call.id) {
-                        retire_no_id(&mut g, call_id, "unrelated start");
+                        retire_no_id(&mut g, call_id, "unrelated start", &mut effects);
                     }
                     self.cv.notify_all();
                 }
@@ -1566,22 +1692,26 @@ impl NavState {
                         && !active_attempt
                         && call.origin_doc_id.is_some()
                         && call.origin_doc_id == doc_id
-                        && call.requested_url == url
+                        && (call.same_doc_start.is_none() || !call.reply_no_id)
                 });
                 if eligible {
+                    // Only a browser-initiated fragment load has this typed
+                    // start, so after the fence it is this call's own. Its URL is
+                    // the engine's normalized form of the requested one.
                     if let Some(call) = g.call.as_mut() {
-                        call.same_doc_start = true;
+                        call.same_doc_start = Some(url.to_string());
+                        call.same_doc_candidate = None;
                     }
                     start_pending_reads(&mut g, &mut effects);
                     self.cv.notify_all();
                     return effects;
                 }
                 let retire = g.call.as_ref().is_some_and(|call| {
-                    call.fence_seen && call.reply_no_id && !call.same_doc_start
+                    call.fence_seen && call.reply_no_id && call.same_doc_start.is_none()
                 });
                 if retire {
                     if let Some(call_id) = g.call.as_ref().map(|call| call.id) {
-                        retire_no_id(&mut g, call_id, "unrelated start");
+                        retire_no_id(&mut g, call_id, "unrelated start", &mut effects);
                     }
                     self.cv.notify_all();
                 }
@@ -1628,7 +1758,7 @@ impl NavState {
                 abort_call = Some(call_id);
             } else {
                 if let Some(call) = g.call.as_mut() {
-                    call.same_doc_start = false;
+                    call.same_doc_start = None;
                     call.same_doc_candidate = None;
                     call.same_doc_read_token = None;
                 }
@@ -1638,9 +1768,10 @@ impl NavState {
                 }
             }
         }
+        stash_live_attempt(&mut g);
         if let Some(call_id) = abort_call {
             if let Some(call) = g.call.as_mut() {
-                call.same_doc_start = false;
+                call.same_doc_start = None;
                 call.same_doc_candidate = None;
                 call.same_doc_read_token = None;
             }
@@ -1658,15 +1789,18 @@ impl NavState {
                 NavOutcome::Aborted("navigation replaced".to_string()),
             );
         }
-        invalidate_context(&mut g);
+        // The old document stays the page until this navigation commits, so its
+        // context stays known; `apply_commit_effect` drops it.
         g.read = None;
         g.last_error = None;
         g.started_count = g.started_count.wrapping_add(1);
+        let epoch = g.context_epoch;
         g.attempt = Some(new_attempt(
             loader,
             Some(frame_id.to_string()),
             url.to_string(),
             next_state,
+            epoch,
         ));
         self.cv.notify_all();
         effects
@@ -1840,7 +1974,7 @@ impl NavState {
                 }
             } else {
                 if let Some(call) = g.call.as_mut() {
-                    call.same_doc_start = false;
+                    call.same_doc_start = None;
                     call.same_doc_candidate = None;
                     call.same_doc_read_token = None;
                 }
@@ -1851,7 +1985,7 @@ impl NavState {
         if retire_call {
             if let Some(call_id) = g.call.as_ref().map(|call| call.id) {
                 if let Some(call) = g.call.as_mut() {
-                    call.same_doc_start = false;
+                    call.same_doc_start = None;
                     call.same_doc_candidate = None;
                     call.same_doc_read_token = None;
                 }
@@ -1877,6 +2011,8 @@ impl NavState {
                 Some(frame.clone()),
                 started_url,
                 AttemptState::Held(call_id),
+                // Already dropped above: a context seen from here on is new.
+                g.context_epoch.wrapping_sub(1),
             );
             record_commit_evidence(&mut attempt, &raw, Some(frame.clone()), &loader);
             g.started_count = g.started_count.wrapping_add(1);
@@ -1892,6 +2028,7 @@ impl NavState {
             Some(frame.clone()),
             raw.clone(),
             AttemptState::Renderer,
+            g.context_epoch.wrapping_sub(1),
         );
         record_commit_evidence(&mut attempt, &raw, Some(frame.clone()), &loader);
         g.started_count = g.started_count.wrapping_add(1);
@@ -1919,12 +2056,17 @@ impl NavState {
         if g.main_frame.as_deref() != Some(frame_id) {
             return effects;
         }
+        if let Some(live) = g.live.as_mut() {
+            if same_loader(&live.loader_id, loader_id) {
+                live.loaded_seen = true;
+            }
+        }
         let retire = g.call.as_ref().is_some_and(|call| {
-            call.fence_seen && call.reply_no_id && !call.same_doc_start
+            call.fence_seen && call.reply_no_id && call.same_doc_start.is_none()
         });
         if retire {
             let call_id = g.call.as_ref().map(|call| call.id).expect("call");
-            retire_no_id(&mut g, call_id, "no-loader reply without matching start");
+            retire_no_id(&mut g, call_id, "no-loader reply without matching start", &mut effects);
             self.cv.notify_all();
             return effects;
         }
@@ -1948,6 +2090,46 @@ impl NavState {
         effects
     }
 
+    /// `Page.frameStoppedLoading` of the main frame: nothing is loading any more.
+    ///
+    /// A renderer navigation that has not committed by now (204, download,
+    /// cancelled link) never will, so the document it left in place becomes
+    /// current again. A committed document that stopped without its `load` event
+    /// (`stopLoading()`) is finished as it stands, like stock WebView. Explicit
+    /// uncommitted loads end through their own reply instead.
+    fn on_frame_stopped_loading(&self, frame_id: &str) -> NavEffects {
+        let mut effects = NavEffects::default();
+        let mut g = self.inner.lock().expect("nav");
+        if g.closed || g.main_frame.as_deref() != Some(frame_id) {
+            return effects;
+        }
+        if let Some(live) = g.live.as_mut() {
+            live.loaded_seen = true;
+        }
+        let uncommitted_renderer = g.attempt.as_ref().is_some_and(|attempt| {
+            attempt.state == AttemptState::Renderer
+                && !attempt.committed
+                && attempt.failure.is_none()
+                && !attempt.failure_handled
+        });
+        if uncommitted_renderer {
+            g.attempt = None;
+            restore_live_attempt(&mut g, &mut effects);
+        } else if let Some(mut attempt) = g.attempt.take() {
+            if attempt.committed && !attempt.finished {
+                attempt.loaded_seen = true;
+            }
+            flush_attempt(&mut g, attempt, &mut effects);
+        }
+        self.cv.notify_all();
+        effects
+    }
+
+    /// `Page.navigatedWithinDocument`: always moves the document URL, completes
+    /// an explicit fragment load whose own start named this URL, and reports an
+    /// unprompted change of a loaded page. Only a change of the fragment alone
+    /// finishes, as in Chromium's `isPrimaryMainFrameFragmentNavigation`; any
+    /// other History API route is a `RouteChanged`.
     fn on_navigated_within_document(
         &self,
         frame_id: &str,
@@ -1969,29 +2151,30 @@ impl NavState {
             if call.fence_seen && call.reply_loader.is_none() {
                 let origin_ok =
                     call.origin_doc_id.is_some() && call.origin_doc_id == doc_id;
-                let exact = origin_ok && call.requested_url == url;
-                if call.reply_no_id && !call.same_doc_start && !origin_ok {
+                let exact = origin_ok && call.same_doc_start.as_deref() == Some(url);
+                if call.reply_no_id && call.same_doc_start.is_none() && !origin_ok {
                     retire_call = true;
-                } else if call.same_doc_start && exact && call.same_doc_candidate.is_none() {
+                } else if exact && call.same_doc_candidate.is_none() {
                     call.same_doc_candidate = Some(url.to_string());
                 }
             }
         }
         if retire_call {
             if let Some(call_id) = g.call.as_ref().map(|call| call.id) {
-                retire_no_id(&mut g, call_id, "no-loader reply without matching start");
+                retire_no_id(&mut g, call_id, "no-loader reply without matching start", &mut effects);
             }
         }
         let suppressed_doc = match g.attempt.as_ref() {
-            Some(attempt) => {
-                attempt.error_page
-                    || attempt.failure.is_some()
-                    || g.last_error.is_some()
+            Some(attempt) if attempt.state != AttemptState::Cancelled => {
+                attempt.error_page || attempt.failure.is_some()
             }
-            None => g.last_error.is_some(),
+            _ => g.last_error.is_some(),
         };
+        let mut is_fragment = false;
         if !suppressed_doc {
             if let Some(doc) = g.document.as_mut() {
+                is_fragment = without_fragment(&doc.engine_url) == without_fragment(url);
+                doc.engine_url = url.to_string();
                 doc.url = url.to_string();
                 effects.doc_url = Some(url.to_string());
             }
@@ -2024,12 +2207,17 @@ impl NavState {
                         }
                     }
                 };
-                if attempt_ok {
+                if attempt_ok && is_fragment {
                     effects.push_event(ViewEvent::NavigationFinished {
                         url: doc_url,
                         title,
                         can_go_back: false,
                         can_go_forward: false,
+                    });
+                } else if attempt_ok {
+                    effects.push_event(ViewEvent::RouteChanged {
+                        url: doc_url,
+                        title,
                     });
                 }
             }
@@ -2098,11 +2286,11 @@ impl NavState {
                 && loader_matches_current;
             let retire = main_evidence
                 && g.call.as_ref().is_some_and(|call| {
-                    call.fence_seen && call.reply_no_id && !call.same_doc_start
+                    call.fence_seen && call.reply_no_id && call.same_doc_start.is_none()
                 });
             if retire {
                 if let Some(call_id) = g.call.as_ref().map(|call| call.id) {
-                    retire_no_id(&mut g, call_id, "unrelated failure");
+                    retire_no_id(&mut g, call_id, "unrelated failure", &mut effects);
                 }
             }
         }
@@ -2251,6 +2439,7 @@ impl NavState {
                 let renderer = attempt.state == AttemptState::Renderer;
                 if let Some(doc) = g.document.as_mut() {
                     doc.url = final_url.clone();
+                    doc.engine_url = raw_u;
                     doc.title = title.clone();
                     doc.loaded = true;
                 }
@@ -2291,7 +2480,6 @@ impl NavState {
                             && call.fence_seen
                             && call.reply_no_id
                             && call.reply_loader.is_none()
-                            && call.same_doc_start
                             && call.same_doc_candidate.as_deref() == Some(url.as_str())
                             && call.same_doc_read_token == Some(token)
                             && call.origin_doc_id == Some(doc_id)
@@ -2326,11 +2514,13 @@ impl NavState {
                             message: format!("{url}: document read failed"),
                         },
                     );
+                    restore_live_attempt(&mut g, &mut effects);
                     self.cv.notify_all();
                     return effects;
                 };
                 if let Some(doc) = g.document.as_mut() {
                     doc.url = url.clone();
+                    doc.engine_url = url.clone();
                     doc.title = title.clone();
                     doc.loaded = true;
                 }
@@ -2338,6 +2528,7 @@ impl NavState {
                 g.finished_count = g.finished_count.wrapping_add(1);
                 effects.doc_url = Some(url.clone());
                 inner_loaded_and_finish(&mut g, &mut effects, url, title);
+                restore_live_attempt(&mut g, &mut effects);
             }
         }
         self.cv.notify_all();
@@ -2820,6 +3011,9 @@ impl PopupCorrelator {
     }
 }
 
+/// The `navigation.failed` code of a load the engine or the app aborted.
+pub const ERR_ABORTED: &str = "ERR_ABORTED";
+
 /// One derived event, produced by [`View::pump_once`] and sent to the guest by
 /// the connection that owns the view.
 #[derive(Debug, Clone, PartialEq)]
@@ -2842,10 +3036,18 @@ pub enum ViewEvent {
         can_go_back: bool,
         can_go_forward: bool,
     },
+    /// `code` [`ERR_ABORTED`] is an aborted load, which stock reports as a
+    /// finish without an error.
     NavigationFailed {
         url: String,
         code: String,
         message: String,
+    },
+    /// The History API moved a loaded document to another route. Stock changes
+    /// `getUrl()` for it but does not call `onPageFinished`.
+    RouteChanged {
+        url: String,
+        title: String,
     },
     RenderInvalidated {
         reason: String,
@@ -3807,13 +4009,7 @@ impl View {
             )?;
             *self.page_scale.lock().expect("page scale") = 1.0;
         }
-        let same_url_pending = {
-            let g = self.nav.inner.lock().expect("nav");
-            g.call
-                .as_ref()
-                .is_some_and(|call| call.slot.get().is_none() && call.requested_url == url)
-        };
-        if same_url_pending {
+        if self.nav.supersede_same_url(url) {
             let _ = self.call("Page.stopLoading", json!({}), self.browser.call_timeout);
         }
         let t0 = Instant::now();
@@ -3899,6 +4095,16 @@ impl View {
     pub fn reload(&self) -> Result<()> {
         self.call("Page.reload", json!({}), self.browser.call_timeout)?;
         Ok(())
+    }
+
+    /// Cancel a link the app overrode. An explicit load the engine has not
+    /// answered already replaces that link (`view.loadUrl(url); return true`),
+    /// so stopping then would only abort the app's own load.
+    pub fn cancel_overridden_navigation(&self) -> Result<()> {
+        if self.nav.explicit_load_unanswered() {
+            return Ok(());
+        }
+        self.stop()
     }
 
     pub fn stop(&self) -> Result<()> {
@@ -5690,7 +5896,12 @@ impl View {
                 let effects = self.nav.on_contexts_cleared();
                 self.apply_nav_effects(effects)
             }
-            "Page.frameStoppedLoading" => Vec::new(),
+            "Page.frameStoppedLoading" => {
+                let effects = self
+                    .nav
+                    .on_frame_stopped_loading(p["frameId"].as_str().unwrap_or(""));
+                self.apply_nav_effects(effects)
+            }
             "Page.screencastFrame" => {
                 // See `set_viewport`: the stream exists to keep this target
                 // producing frames, and an unacked frame stops it. The payload
@@ -8775,11 +8986,9 @@ mod tests {
         let update = nav.on_navigated_within_document("F", "https://app.test/#/route", now);
         assert_eq!(
             update.events,
-            vec![ViewEvent::NavigationFinished {
+            vec![ViewEvent::RouteChanged {
                 url: "https://app.test/#/route".to_string(),
                 title: "App Title".to_string(),
-                can_go_back: false,
-                can_go_forward: false,
             }]
         );
         let snapshot_after = nav.snapshot();
@@ -9437,25 +9646,26 @@ mod tests {
         assert_eq!(baseline["title"], "App Title");
         assert_eq!(baseline["started"], 1);
         assert_eq!(baseline["finished"], 1);
-        for route in [
-            "https://app.test/home/pushed",
-            "https://app.test/home/replaced",
-            "https://app.test/home/replaced#section",
-            "https://app.test/home/replaced",
+        // Stock: `ClientOnPageFinishedTest.testNotCalledForHistoryApi` and
+        // `testCalledForHistoryApiFragmentNavigation`.
+        for (route, finishes) in [
+            ("https://app.test/home/pushed", false),
+            ("https://app.test/home/replaced", false),
+            ("https://app.test/home/replaced#section", true),
+            ("https://app.test/home/replaced", true),
         ] {
             let effects = nav.on_navigated_within_document("F", route, now);
             assert!(effects.reads.is_empty(), "{route}");
             assert_eq!(effects.doc_url.as_deref(), Some(route), "{route}");
-            assert_eq!(
-                effects.events,
-                vec![ViewEvent::NavigationFinished {
+            let expected = if finishes {
+                finished_event(route, "App Title")
+            } else {
+                ViewEvent::RouteChanged {
                     url: route.to_string(),
                     title: "App Title".to_string(),
-                    can_go_back: false,
-                    can_go_forward: false,
-                }],
-                "{route}"
-            );
+                }
+            };
+            assert_eq!(effects.events, vec![expected], "{route}");
             let snapshot = nav.snapshot();
             assert_eq!(snapshot["url"], route, "{route}");
             assert_eq!(snapshot["title"], "App Title", "{route}");
@@ -9561,4 +9771,164 @@ mod tests {
         }
     }
 
+    fn finished_event(url: &str, title: &str) -> ViewEvent {
+        ViewEvent::NavigationFinished {
+            url: url.to_string(),
+            title: title.to_string(),
+            can_go_back: false,
+            can_go_forward: false,
+        }
+    }
+
+    /// Run one explicit fragment load the way the engine reports it.
+    fn complete_fragment(nav: &NavState, cdp: u64, requested: &str, url: &str) -> Vec<ViewEvent> {
+        let now = Instant::now();
+        let call = begin_test(nav, cdp, requested, None, now);
+        nav.on_fence(cdp);
+        let mut events = Vec::new();
+        let mut reads = Vec::new();
+        collect(test_start(nav, "F", "LS", url, "sameDocument"), &mut events, &mut reads);
+        collect(test_reply(nav, cdp, "F", None, None), &mut events, &mut reads);
+        collect(nav.on_navigated_within_document("F", url, now), &mut events, &mut reads);
+        collect(nav.on_frame_stopped_loading("F"), &mut events, &mut reads);
+        assert_eq!(reads.len(), 1, "{requested} must read without waiting");
+        events.extend(finish_reads(nav, &reads, url, "Page"));
+        assert!(
+            matches!(call.slot.get(), Some(NavOutcome::Loaded { url: ref u, .. }) if u == url),
+            "{requested}: {:?}",
+            call.slot.get()
+        );
+        events
+    }
+
+    #[test]
+    fn fragment_loads_match_the_engine_url_and_keep_later_fragments_finishing() {
+        let page = "http://a.test/";
+        let (nav, now) = test_nav();
+        complete_load_with_title(&nav, 1, "LA", page, "Page", 5, now);
+        for (cdp, requested, url) in [
+            (2, "http://a.test/#a", "http://a.test/#a"),
+            (3, "http://a.test/#my note", "http://a.test/#my%20note"),
+            (4, "http://a.test#b", "http://a.test/#b"),
+        ] {
+            assert_eq!(
+                complete_fragment(&nav, cdp, requested, url),
+                vec![finished_event(url, "Page")]
+            );
+            let clicked = format!("{page}#clicked{cdp}");
+            assert_eq!(
+                nav.on_navigated_within_document("F", &clicked, now).events,
+                vec![finished_event(&clicked, "Page")]
+            );
+        }
+    }
+
+    #[test]
+    fn uncommitted_navigation_restores_the_live_document() {
+        let page = "https://a.test/page";
+        for case in ["renderer", "explicit", "explicit_download", "invalid"] {
+            let (nav, now) = test_nav();
+            complete_load_with_title(&nav, 1, "LA", page, "Page", 5, now);
+            let mut events = Vec::new();
+            let gone = "https://a.test/gone";
+            if case == "renderer" {
+                events.extend(test_start(&nav, "F", "LB", gone, "differentDocument").events);
+            } else {
+                let call = begin_test(&nav, 2, gone, None, now);
+                nav.on_fence(2);
+                let reply = if case == "invalid" {
+                    Err(CdpError::Remote {
+                        method: "Page.navigate".to_string(),
+                        message: "Cannot navigate to invalid URL".to_string(),
+                    })
+                } else {
+                    events.extend(test_start(&nav, "F", "LB", gone, "differentDocument").events);
+                    Ok(json!({"frameId": "F", "loaderId": "LB", "errorText": "net::ERR_ABORTED",
+                              "isDownload": case == "explicit_download"}))
+                };
+                events.extend(nav.on_reply(2, reply, now).events);
+                assert_eq!(
+                    matches!(call.slot.get(), Some(NavOutcome::Aborted(_))),
+                    case != "invalid",
+                    "{case}"
+                );
+            }
+            events.extend(nav.on_frame_stopped_loading("F").events);
+            let expected = if case == "explicit" {
+                vec![ViewEvent::NavigationFailed {
+                    url: gone.to_string(),
+                    code: ERR_ABORTED.to_string(),
+                    message: "net::ERR_ABORTED".to_string(),
+                }]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(events, expected, "{case}");
+            let clicked = format!("{page}#clicked");
+            assert_eq!(
+                nav.on_navigated_within_document("F", &clicked, now).events,
+                vec![finished_event(&clicked, "Page")],
+                "{case}"
+            );
+            complete_fragment(&nav, 3, "https://a.test/page#x", "https://a.test/page#x");
+        }
+    }
+
+    #[test]
+    fn a_link_that_never_commits_does_not_swallow_the_loading_page_finish() {
+        let (nav, now) = test_nav();
+        let page = "https://a.test/page";
+        let call = begin_test(&nav, 1, page, None, now);
+        nav.on_fence(1);
+        test_start(&nav, "F", "LA", page, "differentDocument");
+        test_reply(&nav, 1, "F", Some("LA"), None);
+        test_commit(&nav, "F", "LA", page);
+        test_context(&nav, 5);
+        test_start(&nav, "F", "LB", "https://a.test/file", "differentDocument");
+        assert!(matches!(call.slot.get(), Some(NavOutcome::Aborted(_))));
+        let stopped = nav.on_frame_stopped_loading("F");
+        assert_eq!(stopped.reads.len(), 1);
+        assert_eq!(
+            finish_reads(&nav, &stopped.reads, page, "Page"),
+            vec![finished_event(page, "Page")]
+        );
+        assert!(nav.on_frame_stopped_loading("F").reads.is_empty());
+    }
+
+    #[test]
+    fn stopping_a_committed_load_finishes_it_once() {
+        let (nav, now) = test_nav();
+        let page = "https://a.test/page";
+        let call = begin_test(&nav, 1, page, None, now);
+        nav.on_fence(1);
+        test_start(&nav, "F", "LA", page, "differentDocument");
+        test_reply(&nav, 1, "F", Some("LA"), None);
+        test_commit(&nav, "F", "LA", page);
+        test_context(&nav, 5);
+        assert!(nav.on_frame_stopped_loading("child").reads.is_empty());
+        let stopped = nav.on_frame_stopped_loading("F");
+        assert_eq!(stopped.reads.len(), 1);
+        assert_eq!(
+            finish_reads(&nav, &stopped.reads, page, "Page"),
+            vec![finished_event(page, "Page")]
+        );
+        assert!(matches!(call.slot.get(), Some(NavOutcome::Loaded { .. })));
+        assert!(test_load(&nav, "F", "LA").reads.is_empty());
+    }
+
+    #[test]
+    fn superseding_the_same_url_reports_no_engine_abort() {
+        let (nav, now) = test_nav();
+        let page = "https://a.test/page";
+        let first = begin_test(&nav, 1, page, None, now);
+        nav.on_fence(1);
+        test_start(&nav, "F", "LA", page, "differentDocument");
+        assert!(nav.explicit_load_unanswered());
+        assert!(!nav.supersede_same_url("https://a.test/other"));
+        assert!(nav.supersede_same_url(page));
+        assert!(matches!(first.slot.get(), Some(NavOutcome::Aborted(_))));
+        let reply = test_reply(&nav, 1, "F", Some("LA"), Some("net::ERR_ABORTED"));
+        assert!(reply.events.is_empty());
+        assert!(!nav.explicit_load_unanswered());
+    }
 }

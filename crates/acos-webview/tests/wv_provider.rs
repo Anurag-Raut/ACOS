@@ -1023,6 +1023,15 @@ fn renderer_history_same_and_cross_document_wire_events() {
             },
         );
     };
+    let wait_route = |from: usize, url: &str| {
+        wait_for(&format!("route {url}"), Duration::from_secs(5), || {
+            guest.events().into_iter().skip(from).any(|ev| {
+                ev["event"] == json!("navigation.routeChanged")
+                    && ev["view"] == json!(1)
+                    && ev["url"] == json!(url)
+            })
+        });
+    };
     let reply = guest
         .call("view.loadUrl", json!({"view": 1, "url": a_url}))
         .expect("load history a");
@@ -1032,47 +1041,32 @@ fn renderer_history_same_and_cross_document_wire_events() {
 
     let before_push = guest.events().len();
     eval(&guest, "history.pushState(null, '', '/history-a/pushed'); 'pushed'");
-    wait_finished(before_push, &pushed_url, "History A");
+    wait_route(before_push, &pushed_url);
     let pushed = nav_events(before_push);
-    let finished: Vec<Value> = pushed
-        .iter()
-        .filter(|ev| ev["event"] == json!("navigation.finished"))
-        .cloned()
-        .collect();
-    assert_eq!(finished.len(), 1, "{pushed:?}");
-    assert_eq!(finished[0]["url"], json!(pushed_url), "{finished:?}");
-    assert_eq!(finished[0]["title"], json!("History A"), "{finished:?}");
-    assert!(
-        pushed.iter().all(|ev| {
-            !matches!(
-                ev["event"].as_str().unwrap_or(""),
-                "navigation.started" | "navigation.committed" | "navigation.failed"
-            )
-        }),
-        "same-document pushState must only finish: {pushed:?}"
-    );
+    assert_eq!(pushed.len(), 1, "a pushed path must not finish: {pushed:?}");
+    assert_eq!(pushed[0]["title"], json!("History A"), "{pushed:?}");
 
     let before_replace = guest.events().len();
     eval(
         &guest,
         "history.replaceState(null, '', '/history-a/replaced'); 'replaced'",
     );
-    wait_finished(before_replace, &replaced_url, "History A");
-    let replaced = nav_events(before_replace);
-    let finished: Vec<Value> = replaced
-        .iter()
-        .filter(|ev| ev["event"] == json!("navigation.finished"))
-        .cloned()
-        .collect();
-    assert_eq!(finished.len(), 1, "{replaced:?}");
-    assert_eq!(finished[0]["url"], json!(replaced_url), "{finished:?}");
-    assert!(replaced
-        .iter()
-        .all(|ev| ev["event"] == json!("navigation.finished")));
+    wait_route(before_replace, &replaced_url);
 
+    // The hash finish below is the ordering barrier for both routes: neither
+    // may have finished before it.
     let before_hash = guest.events().len();
     eval(&guest, "location.hash = 'section'; 'hash'");
     wait_finished(before_hash, &hash_url, "History A");
+    let replaced = nav_events(before_replace);
+    assert_eq!(
+        replaced
+            .iter()
+            .map(|ev| ev["event"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>(),
+        ["navigation.routeChanged", "navigation.finished"],
+        "a replaced path must not finish: {replaced:?}"
+    );
     let hashed = nav_events(before_hash);
     let finished: Vec<Value> = hashed
         .iter()

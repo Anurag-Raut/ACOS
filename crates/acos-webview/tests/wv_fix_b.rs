@@ -2016,6 +2016,8 @@ enum HttpAction {
     Respond { mime: &'static str, body: String },
     HoldThenRespond { mime: &'static str, body: String },
     PartialThenHold { mime: &'static str, prefix: String },
+    /// A literal status line plus headers, with no body.
+    Head(&'static str),
 }
 
 fn html(body: impl Into<String>) -> HttpAction {
@@ -2122,6 +2124,12 @@ impl NavServer {
                                     if wait_gate(&gates, &stop, &path) {
                                         write_response(&mut stream, mime, &body);
                                     }
+                                }
+                                HttpAction::Head(head) => {
+                                    let _ = stream.write_all(
+                                        format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n")
+                                            .as_bytes(),
+                                    );
                                 }
                                 HttpAction::PartialThenHold { mime, prefix } => {
                                     let head = format!(
@@ -3032,5 +3040,300 @@ fn child_frame_failure_does_not_fail_main_navigation() {
         "child frame failure must not fail the main frame: {events:?}"
     );
     assert_eq!(eval_view(&guest, 1, "document.title"), "Parent page");
+    teardown(root, guest, g);
+}
+
+const LINK_PAGE: &str = "<a id=empty href='/empty'>204</a>\
+    <a id=file href='/file'>file</a>\
+    <a id=denied href='/hold/denied'>denied</a>\
+    <a id=frag href='#clicked'>frag</a>";
+
+fn link_server() -> NavServer {
+    NavServer::start(|path, _| match path {
+        "/empty" => HttpAction::Head("204 No Content"),
+        "/file" => HttpAction::Head(
+            "200 OK\r\nContent-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=a.bin\r\nContent-Length: 0",
+        ),
+        // Held, so the app's answer always precedes the commit.
+        "/hold/denied" => hold_html(page("Denied", "<p>denied</p>")),
+        "/hold/slow" => hold_html(page("Slow", "<p>slow</p>")),
+        "/partial/stalled" => html(page(
+            "Stalled",
+            "<h1 id=h>stalled</h1><a id=frag href='#clicked'>frag</a><img src='/hold/img'>",
+        )),
+        "/hold/img" => hold_html(""),
+        "/own" => html(page("Own", "<h1 id=h>own</h1>")),
+        _ => html(page("Links", LINK_PAGE)),
+    })
+}
+
+/// Every `(event, url)` navigation event of view 1 since `from`.
+fn nav_pairs(guest: &WireGuest, from: usize) -> Vec<(String, String)> {
+    nav_events(guest, 1, from)
+        .iter()
+        .map(|ev| {
+            let name = ev["event"].as_str().unwrap_or("");
+            let code = if name == "navigation.failed" {
+                format!(" {}", ev["code"].as_str().unwrap_or(""))
+            } else {
+                String::new()
+            };
+            (
+                format!("{}{code}", name.trim_start_matches("navigation.")),
+                ev["url"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+fn pair(event: &str, url: &str) -> (String, String) {
+    (event.to_string(), url.to_string())
+}
+
+fn load_within(guest: &WireGuest, url: &str, limit: Duration) -> Result<Value, Value> {
+    let started = Instant::now();
+    let result = guest.call("view.loadUrl", json!({"view": 1, "url": url}));
+    assert!(
+        started.elapsed() < limit,
+        "{url} stalled for {:?}",
+        started.elapsed()
+    );
+    result
+}
+
+fn click(guest: &WireGuest, id: &str) {
+    eval_view(guest, 1, &format!("document.getElementById('{id}').click(); 'ok'"));
+}
+
+/// F3/F4/F7: a cross-document start that never commits leaves the old document
+/// usable. The next fragment load completes at once and in-page fragments still
+/// finish.
+#[test]
+fn uncommitted_navigation_keeps_document_for_fragments() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "uncommitted_navigation_keeps_document_for_fragments",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("nocommit");
+    let server = link_server();
+    let fast = Duration::from_secs(5);
+    let base = server.url("/page");
+    let denied = server.url("/hold/denied");
+    let deny_url = denied.clone();
+    guest.set_override_responder(move |url| url != deny_url);
+    load_within(&guest, &base, fast).expect("base load");
+    wait_finished(&guest, 1, &base, "Links", fast);
+    let frag_url = format!("{base}#clicked");
+    for (case, aborted) in [("empty", vec![]), ("file", vec![]), ("denied", vec![pair("failed ERR_ABORTED", &denied)])] {
+        let from = guest.events().len();
+        click(&guest, case);
+        if case == "denied" {
+            wait_until("denied link", fast, || !nav_pairs(&guest, from).is_empty());
+        } else {
+            server.wait_seen(&format!("/{case}"), 1, fast);
+        }
+        if case == "file" {
+            wait_until("download", fast, || {
+                guest.events().iter().skip(from).any(|ev| ev["event"] == json!("download.start"))
+            });
+        }
+        let target = format!("{base}#after-{case}");
+        let reply = load_within(&guest, &target, fast)
+            .unwrap_or_else(|e| panic!("fragment after {case}: {e}"));
+        assert_eq!(reply["url"], json!(target), "{reply}");
+        click(&guest, "frag");
+        wait_until("in-page fragment", fast, || {
+            nav_pairs(&guest, from).contains(&pair("finished", &frag_url))
+        });
+        let mut expected = aborted;
+        expected.push(pair("finished", &target));
+        expected.push(pair("finished", &frag_url));
+        assert_eq!(nav_pairs(&guest, from), expected, "{case}");
+    }
+
+    // The same responses to an explicit load: 204 finishes once, a download is
+    // silent, and both leave the document in place.
+    let empty = server.url("/empty");
+    for (path, mut expected) in [("/empty", vec![pair("failed ERR_ABORTED", &empty)]), ("/file", vec![])] {
+        let from = guest.events().len();
+        let error = load_within(&guest, &server.url(path), fast).expect_err("must not commit");
+        assert_eq!(error["code"], json!("NAVIGATION_ABORTED"), "{error}");
+        click(&guest, "frag");
+        expected.push(pair("finished", &frag_url));
+        wait_until("in-page fragment", fast, || {
+            nav_pairs(&guest, from).contains(&pair("finished", &frag_url))
+        });
+        assert_eq!(nav_pairs(&guest, from), expected, "{path}");
+    }
+    teardown(root, guest, g);
+}
+
+/// F1/F4/F5: fragment loads complete by the engine's own normalized URL, and
+/// in-page fragments keep finishing after them while path routes never do.
+#[test]
+fn fragment_urls_normalize_and_later_fragments_finish() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "fragment_urls_normalize_and_later_fragments_finish",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("fragnorm");
+    let server = link_server();
+    let fast = Duration::from_secs(5);
+    let base = server.url("/");
+    let origin = server.url("");
+    let from = guest.events().len();
+    load_within(&guest, &base, fast).expect("base load");
+    let mut expected = vec![pair("committed", &base), pair("finished", &base)];
+    for (requested, normalized) in [
+        (format!("{base}#a"), format!("{base}#a")),
+        (format!("{base}#my note"), format!("{base}#my%20note")),
+        (format!("{origin}#root"), format!("{base}#root")),
+        (
+            origin.replace("http://", "HTTP://") + "/./#\u{e9}",
+            format!("{base}#%C3%A9"),
+        ),
+    ] {
+        let reply = load_within(&guest, &requested, fast)
+            .unwrap_or_else(|e| panic!("fragment {requested}: {e}"));
+        assert_eq!(reply["url"], json!(normalized), "{reply}");
+        expected.push(pair("finished", &normalized));
+    }
+    let clicked = format!("{base}#clicked");
+    click(&guest, "frag");
+    expected.push(pair("finished", &clicked));
+    let route = server.url("/route");
+    eval_view(&guest, 1, "history.pushState(null, '', '/route'); 'ok'");
+    expected.push(pair("routeChanged", &route));
+    let hash = format!("{route}#h");
+    eval_view(&guest, 1, "history.pushState(null, '', '#h'); 'ok'");
+    expected.push(pair("finished", &hash));
+    wait_until("last fragment", fast, || {
+        nav_pairs(&guest, from).contains(&pair("finished", &hash))
+    });
+    assert_eq!(nav_pairs(&guest, from), expected);
+    teardown(root, guest, g);
+}
+
+/// F7: `stopLoading()` finishes the load once, before or after its commit.
+#[test]
+fn stop_loading_finishes_once_before_and_after_commit() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "stop_loading_finishes_once_before_and_after_commit",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("stopnav");
+    let server = link_server();
+    let fast = Duration::from_secs(5);
+    let base = server.url("/page");
+    load_within(&guest, &base, fast).expect("base load");
+    wait_finished(&guest, 1, &base, "Links", fast);
+    let stop_after = |url: &str, held: &str| {
+        std::thread::scope(|scope| {
+            let load = scope.spawn(|| load_within(&guest, url, Duration::from_secs(10)));
+            server.wait_seen(held, 1, fast);
+            guest.call("view.stop", json!({"view": 1})).expect("stop");
+            load.join().expect("load thread")
+        })
+    };
+
+    let slow = server.url("/hold/slow");
+    let from = guest.events().len();
+    let error = stop_after(&slow, "/hold/slow").expect_err("stopped before commit");
+    assert_eq!(error["code"], json!("NAVIGATION_ABORTED"), "{error}");
+    let frag = format!("{base}#kept");
+    load_within(&guest, &frag, fast).expect("fragment after stop");
+    // The finish event follows the reply on the wire.
+    wait_finished(&guest, 1, &frag, "Links", fast);
+    assert_eq!(
+        nav_pairs(&guest, from),
+        [pair("failed ERR_ABORTED", &slow), pair("finished", &frag)]
+    );
+
+    let stalled = server.url("/partial/stalled");
+    let from = guest.events().len();
+    let reply = stop_after(&stalled, "/hold/img").expect("stopped after commit");
+    assert_eq!(reply["url"], json!(stalled), "{reply}");
+    assert_eq!(reply["title"], json!("Stalled"), "{reply}");
+    let clicked = format!("{stalled}#clicked");
+    click(&guest, "frag");
+    wait_until("fragment after stop", fast, || {
+        nav_pairs(&guest, from).contains(&pair("finished", &clicked))
+    });
+    assert_eq!(
+        nav_pairs(&guest, from),
+        [
+            pair("committed", &stalled),
+            pair("finished", &stalled),
+            pair("finished", &clicked),
+        ]
+    );
+    teardown(root, guest, g);
+}
+
+/// `view.loadUrl(url); return true;`: cancelling the overridden link must not
+/// stop the load the app started in its place.
+#[test]
+fn overridden_link_keeps_the_apps_own_load() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "overridden_link_keeps_the_apps_own_load",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("ownload");
+    let server = link_server();
+    let fast = Duration::from_secs(5);
+    let base = server.url("/page");
+    let denied = server.url("/hold/denied");
+    let slow = server.url("/hold/slow");
+    load_within(&guest, &base, fast).expect("base load");
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+    let (answer_tx, answer_rx) = std::sync::mpsc::channel::<()>();
+    guest.set_override_responder(move |_| {
+        let _ = asked_tx.send(());
+        let _ = answer_rx.recv_timeout(Duration::from_secs(10));
+        false
+    });
+    let from = guest.events().len();
+    // Deferred: the responder blocks the guest's reader thread, so the script's
+    // own reply must be back before the link is followed.
+    eval_view(
+        &guest,
+        1,
+        "setTimeout(() => document.getElementById('denied').click(), 50); 'ok'",
+    );
+    asked_rx.recv_timeout(fast).expect("shouldOverride asked");
+    let reply = std::thread::scope(|scope| {
+        let load = scope.spawn(|| load_within(&guest, &slow, Duration::from_secs(10)));
+        server.wait_seen("/hold/slow", 1, fast);
+        answer_tx.send(()).expect("answer");
+        wait_until("override reported", fast, || {
+            nav_pairs(&guest, from).contains(&pair("failed ERR_ABORTED", &denied))
+        });
+        server.release("/hold/slow");
+        load.join().expect("load thread")
+    })
+    .expect("the app's own load must survive");
+    assert_eq!(reply["url"], json!(slow), "{reply}");
+    assert_eq!(eval_view(&guest, 1, "document.title"), "Slow");
     teardown(root, guest, g);
 }
