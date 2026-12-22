@@ -1338,6 +1338,7 @@ public final class FinishHandoffDriver {
         LaunchMain.sFinishPrevious.clear();
         synchronized (LaunchMain.sForegroundLock) {
             LaunchMain.sCurrentToken = null;
+            LaunchMain.sRetiredTokens.clear();
         }
         for (IBinder token : stack) LaunchMain.launchOverCurrent(token, token);
         stage.items.clear();
@@ -1452,6 +1453,92 @@ public final class FinishHandoffDriver {
                     || items.indexOf("B destroy") < items.indexOf("B stop")) {
                 throw new AssertionError("round " + round + ": foreground "
                         + LaunchMain.currentToken() + " items " + items);
+            }
+        }
+
+        // B4: B finishes while C is pausing, after C selected B as its resume target.
+        // With live A: C skips retired B and resumes A; B is never resumed; one teardown each.
+        stage = start(new Stage() {
+            boolean finishedB;
+
+            @Override
+            public boolean isResumed(IBinder token) {
+                if (token == C && !finishedB && items.contains("C pause-finished")) {
+                    finishedB = true;
+                    try {
+                        finish(this, B);
+                    } catch (Throwable t) {
+                        throw new AssertionError(t);
+                    }
+                }
+                return super.isResumed(token);
+            }
+        }, A, B, C);
+        finish(stage, C);
+        expect(stage, A, "C pause-finished", "B stop", "B destroy",
+                "A resume", "C stop", "C destroy");
+
+        // B4 without a live A: C clears foreground instead of resuming retired B or dead A.
+        stage = start(new Stage() {
+            boolean finishedB;
+
+            @Override
+            public boolean isResumed(IBinder token) {
+                if (token == C && !finishedB && items.contains("C pause-finished")) {
+                    finishedB = true;
+                    try {
+                        finish(this, B);
+                    } catch (Throwable t) {
+                        throw new AssertionError(t);
+                    }
+                }
+                return super.isResumed(token);
+            }
+        }, A, B, C);
+        stage.destroyed.add(A);
+        finish(stage, C);
+        expect(stage, null, "C pause-finished", "B stop", "B destroy", "C stop", "C destroy");
+
+        // B4 concurrent race: finish(B) and finish(C) overlap on two threads, with and without live A.
+        for (int round = 0; round < 400; round++) {
+            final Stage race = start(new Stage(), A, B, C);
+            boolean deadA = round % 2 == 0;
+            if (deadA) race.destroyed.add(A);
+            final CyclicBarrier go = new CyclicBarrier(2);
+            final Throwable[] failed = new Throwable[1];
+            Thread finishB = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        go.await();
+                        finish(race, B);
+                    } catch (Throwable t) {
+                        failed[0] = t;
+                    }
+                }
+            });
+            finishB.start();
+            go.await();
+            finish(race, C);
+            finishB.join();
+            if (failed[0] != null) throw failed[0];
+            List<String> items = race.items;
+            IBinder expectedFg = deadA ? null : A;
+            int bResume = items.indexOf("B resume");
+            int bDestroy = items.indexOf("B destroy");
+            int bStop = items.indexOf("B stop");
+            int cDestroy = items.indexOf("C destroy");
+            int cStop = items.indexOf("C stop");
+            int aResume = items.indexOf("A resume");
+            boolean ok = LaunchMain.currentToken() == expectedFg
+                    && race.resumed == expectedFg
+                    && (deadA ? aResume < 0 : aResume >= 0)
+                    && bStop >= 0 && bDestroy > bStop && bDestroy == items.lastIndexOf("B destroy")
+                    && cStop >= 0 && cDestroy > cStop && cDestroy == items.lastIndexOf("C destroy")
+                    && (bResume < 0 || (bResume < bDestroy && items.indexOf("B pause-finished") > bResume));
+            if (!ok) {
+                throw new AssertionError("B4 race round " + round + " (deadA=" + deadA + "): fg="
+                        + LaunchMain.currentToken() + " items=" + items);
             }
         }
 

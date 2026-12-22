@@ -9347,6 +9347,13 @@ public final class LaunchMain {
      */
     private static final java.util.Set<IBinder> sPendingResumeTokens =
             new java.util.HashSet<IBinder>();
+    /**
+     * Tokens whose finish teardown has begun or completed, so a concurrent
+     * finish handoff never selects or resumes them. Guarded by
+     * {@link #sForegroundLock}.
+     */
+    static final java.util.Set<IBinder> sRetiredTokens =
+            new java.util.HashSet<IBinder>();
     private static final java.util.Set<IBinder> sTopFinishHandled =
             java.util.Collections.synchronizedSet(new java.util.HashSet<IBinder>());
     private static final java.util.concurrent.atomic.AtomicBoolean sTopFinishWatcherStarted =
@@ -9589,13 +9596,17 @@ public final class LaunchMain {
             sStopItemCls = Class.forName("android.app.servertransaction.StopActivityItem");
             sDestroyItemCls = Class.forName("android.app.servertransaction.DestroyActivityItem");
         }
-        // PauseActivityItem.obtain(finished, userLeaving, configChanges, dontReport)
-        scheduleLocal(lifecycleTransaction(tkn,
-                obtainPrimitiveItem(sPauseItemCls, new boolean[]{true, false, false})));
-        scheduleLocal(lifecycleTransaction(tkn,
-                obtainPrimitiveItem(sStopItemCls, new boolean[]{false})));
-        scheduleLocal(lifecycleTransaction(tkn,
-                obtainPrimitiveItem(sDestroyItemCls, new boolean[]{true, false, false})));
+        synchronized (sForegroundLock) {
+            if (!sRetiredTokens.add(tkn)) return;
+            if (sCurrentToken == tkn) sCurrentToken = null;
+            // PauseActivityItem.obtain(finished, userLeaving, configChanges, dontReport)
+            scheduleLocal(lifecycleTransaction(tkn,
+                    obtainPrimitiveItem(sPauseItemCls, new boolean[]{true, false, false})));
+            scheduleLocal(lifecycleTransaction(tkn,
+                    obtainPrimitiveItem(sStopItemCls, new boolean[]{false})));
+            scheduleLocal(lifecycleTransaction(tkn,
+                    obtainPrimitiveItem(sDestroyItemCls, new boolean[]{true, false, false})));
+        }
         android.util.Log.i("AcosRot6",
                 "ACOSLAUNCH MARK activity-destroyed-after-finish token=binder:"
                         + Integer.toHexString(System.identityHashCode(tkn))
@@ -9694,35 +9705,75 @@ public final class LaunchMain {
     }
 
     /**
-     * `{token when it is not destroyed, the nearest Activity below it that can be
-     * resumed}`, null for neither. Read on the main thread: lifecycle items queued
-     * earlier (a task clear's destroy) have run by then, and a relaunch, which
-     * removes the record while it runs, is never seen half done. When the main
-     * thread does not answer, or the read fails, the direct tokens are reported
-     * live, so the full sequence runs.
+     * Ordered list of live, non-finishing Activities below `token`, or `null`
+     * when `token` itself is already destroyed. Read on the main thread so
+     * earlier queued task-clear destroys have run and a relaunch is never seen
+     * half done. On timeout or read error, falls back to the recorded chain of
+     * predecessors so the full sequence still runs.
      */
-    static IBinder[] finishSequenceLiveness(final IBinder token) throws InterruptedException {
+    static java.util.List<IBinder> finishSequenceCandidates(final IBinder token)
+            throws InterruptedException {
         final LifecycleStage stage = sLifecycleStage;
-        final java.util.concurrent.atomic.AtomicReference<IBinder[]> live =
-                new java.util.concurrent.atomic.AtomicReference<IBinder[]>(
-                        new IBinder[]{token, sFinishPrevious.get(token)});
+        final java.util.List<IBinder> fallback = new java.util.ArrayList<IBinder>();
+        java.util.Set<IBinder> seenFallback = new java.util.HashSet<IBinder>();
+        for (IBinder prev = sFinishPrevious.get(token);
+                prev != null && seenFallback.add(prev);
+                prev = sFinishPrevious.get(prev)) {
+            fallback.add(prev);
+        }
+        final java.util.concurrent.atomic.AtomicReference<java.util.List<IBinder>> result =
+                new java.util.concurrent.atomic.AtomicReference<java.util.List<IBinder>>(fallback);
         boolean read = stage.runOnMain(new Runnable() {
             @Override
             public void run() {
                 try {
-                    IBinder below = sFinishPrevious.get(token);
-                    while (below != null
-                            && (stage.isDestroyed(below) || stage.isFinishing(below))) {
-                        below = sFinishPrevious.get(below);
+                    if (stage.isDestroyed(token)) {
+                        result.set(null);
+                        return;
                     }
-                    live.set(new IBinder[]{stage.isDestroyed(token) ? null : token, below});
+                    java.util.List<IBinder> live = new java.util.ArrayList<IBinder>();
+                    java.util.Set<IBinder> seen = new java.util.HashSet<IBinder>();
+                    for (IBinder below = sFinishPrevious.get(token);
+                            below != null && seen.add(below);
+                            below = sFinishPrevious.get(below)) {
+                        if (!stage.isDestroyed(below) && !stage.isFinishing(below)) {
+                            live.add(below);
+                        }
+                    }
+                    result.set(live);
                 } catch (Throwable x) {
                     System.out.println("ACOSLAUNCH MARK finish-liveness-error " + x);
                 }
             }
         });
         if (!read) System.out.println("ACOSLAUNCH MARK finish-liveness-timeout");
-        return live.get();
+        return result.get();
+    }
+
+    /**
+     * Pick the nearest candidate that has not retired or begun finishing.
+     * Caller holds {@link #sForegroundLock}.
+     */
+    static IBinder firstLiveCandidateLocked(java.util.List<IBinder> candidates,
+            LifecycleStage stage) {
+        if (candidates == null) return null;
+        for (IBinder cand : candidates) {
+            if (cand == null || sRetiredTokens.contains(cand)) continue;
+            try {
+                if (stage.isDestroyed(cand) || stage.isFinishing(cand)) continue;
+            } catch (Throwable ignored) {
+                // `mActivities` may be mutated on the main thread; `sRetiredTokens`
+                // still excludes every token whose teardown has begun.
+            }
+            return cand;
+        }
+        return null;
+    }
+
+    static boolean isRetired(IBinder token) {
+        synchronized (sForegroundLock) {
+            return sRetiredTokens.contains(token);
+        }
     }
 
     /**
@@ -9732,73 +9783,105 @@ public final class LaunchMain {
      * <p>`token` owns the foreground and an Activity below it is live:
      * Pause(finished), Resume(below), Stop, Destroy (ROT8, the order stock ATMS
      * uses: the Activity below is redrawn while the finished one is still alive,
-     * so the user never sees an empty task).
+     * so the user never sees an empty task). Target selection and retirement are
+     * serialized under {@link #sForegroundLock} so a predecessor that retires
+     * while `token` pauses is skipped in favor of the next live predecessor (or
+     * cleared ownership when none remains).
      *
-     * <p>Nothing below is live (finished, or destroyed by a task clear):
+     * <p>Nothing below is live (finished, retired, or destroyed by a task clear):
      * Pause(finished), Stop, Destroy, and no Activity owns the foreground.
      *
      * <p>A newer launch owns the foreground, before or during the pause: Stop and
      * Destroy only. That launch has paused `token`, and a second pause would
      * restart an Activity that is already stopped.
      *
-     * <p>`token` is already destroyed: nothing.
+     * <p>`token` is already destroyed or already retired: nothing.
      */
     static void runFinishSequence(IBinder token) throws Throwable {
         LifecycleStage stage = sLifecycleStage;
-        IBinder[] live = finishSequenceLiveness(token);
-        IBinder below = live[1];
-        String names = " token=" + tokenName(token) + " below=" + tokenName(below);
-        if (live[0] == null) {
-            System.out.println("ACOSLAUNCH MARK finish-already-destroyed" + names);
+        java.util.List<IBinder> candidates = finishSequenceCandidates(token);
+        if (candidates == null) {
+            synchronized (sForegroundLock) {
+                sRetiredTokens.add(token);
+            }
+            System.out.println("ACOSLAUNCH MARK finish-already-destroyed token="
+                    + tokenName(token));
             System.out.flush();
             return;
         }
         boolean owner;
+        IBinder initialBelow = null;
         synchronized (sForegroundLock) {
+            if (!sRetiredTokens.add(token)) return;
             owner = sCurrentToken == token;
-            if (owner) {
+            if (!owner) {
+                stage.schedule(token, "stop");
+                stage.schedule(token, "destroy");
+            } else {
                 stage.schedule(token, "pause-finished");
-                if (below == null) {
+                initialBelow = firstLiveCandidateLocked(candidates, stage);
+                if (initialBelow == null) {
                     sCurrentToken = null;
+                    stage.schedule(token, "stop");
+                    stage.schedule(token, "destroy");
                 } else {
-                    sPendingResumeTokens.add(below);
+                    sPendingResumeTokens.add(initialBelow);
                 }
             }
         }
-        String order = owner ? "Pause(finished)->" : "";
-        if (owner && below != null) {
-            try {
-                long pdl = System.currentTimeMillis() + 5000;
-                while (System.currentTimeMillis() < pdl && stage.isResumed(token)) {
-                    Thread.sleep(5);
-                }
-                synchronized (sForegroundLock) {
-                    owner = sCurrentToken == token;
-                    if (owner) {
-                        stage.schedule(below, "resume");
-                        sCurrentToken = below;
+        if (!owner) {
+            System.out.println("ACOSLAUNCH MARK activity-destroyed-after-finish token="
+                    + tokenName(token) + " below=none order=Stop->Destroy (superseded)");
+            System.out.flush();
+            return;
+        }
+        if (initialBelow == null) {
+            System.out.println("ACOSLAUNCH MARK activity-destroyed-after-finish token="
+                    + tokenName(token) + " below=none order=Pause(finished)->Stop->Destroy");
+            System.out.flush();
+            return;
+        }
+        IBinder resumedBelow = null;
+        try {
+            long pdl = System.currentTimeMillis() + 5000;
+            while (System.currentTimeMillis() < pdl && stage.isResumed(token)) {
+                Thread.sleep(5);
+            }
+            synchronized (sForegroundLock) {
+                owner = sCurrentToken == token;
+                if (owner) {
+                    resumedBelow = firstLiveCandidateLocked(candidates, stage);
+                    if (resumedBelow != null) {
+                        stage.schedule(resumedBelow, "resume");
+                        sCurrentToken = resumedBelow;
+                    } else {
+                        sCurrentToken = null;
                     }
                 }
-            } finally {
-                synchronized (sForegroundLock) {
-                    sPendingResumeTokens.remove(below);
-                }
             }
-            if (owner) {
-                order += "Resume(previous)->";
-                System.out.println("ACOSLAUNCH MARK activity-resumed-after-finish token="
-                        + tokenName(below));
-                long rdl = System.currentTimeMillis() + 10000;
-                while (System.currentTimeMillis() < rdl && currentToken() == below
-                        && !stage.isResumed(below)) {
-                    Thread.sleep(5);
-                }
+        } finally {
+            synchronized (sForegroundLock) {
+                sPendingResumeTokens.remove(initialBelow);
             }
         }
-        // The items run in order on the main thread.
-        stage.schedule(token, "stop");
-        stage.schedule(token, "destroy");
-        System.out.println("ACOSLAUNCH MARK activity-destroyed-after-finish" + names
+        String order = "Pause(finished)->";
+        if (owner && resumedBelow != null) {
+            order += "Resume(previous)->";
+            System.out.println("ACOSLAUNCH MARK activity-resumed-after-finish token="
+                    + tokenName(resumedBelow));
+            long rdl = System.currentTimeMillis() + 10000;
+            while (System.currentTimeMillis() < rdl && currentToken() == resumedBelow
+                    && !isRetired(resumedBelow) && !stage.isResumed(resumedBelow)) {
+                Thread.sleep(5);
+            }
+        }
+        synchronized (sForegroundLock) {
+            // The items run in order on the main thread.
+            stage.schedule(token, "stop");
+            stage.schedule(token, "destroy");
+        }
+        System.out.println("ACOSLAUNCH MARK activity-destroyed-after-finish token="
+                + tokenName(token) + " below=" + tokenName(resumedBelow)
                 + " order=" + order + "Stop->Destroy" + (owner ? "" : " (superseded)"));
         System.out.flush();
     }

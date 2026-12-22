@@ -6764,3 +6764,45 @@ e52fb0d946703d96a922b87dac58e50636fe10efe4e57d63d7265f0e0bb9405a  acos-mcp
 b05b179ded89a0c7ddd368046e2b7ed6ed22abe4ebca55d0fd3387c6882f6b6d  acos-netd
 676346633f673c490d94f93e573289cfb50fb24b477c1a8a80f374c8769ec368  acos-webview
 ```
+
+## CW-FIX-B4 · Serialize overlapping finish retirement and resume selection (`v0100/cw-fix-b4`)
+
+| Item | Result |
+|---|---|
+| Base | `93a2ab3d048704b92d51054bbfe45648945ec4ed` |
+| Review closed | Astra 6.3 `CW-WAVE2-RECHECK-ASTRA.md`: **B4** (overlapping finishes resuming a retired predecessor) |
+| Changed files | `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-art/src/service_control_hot_attach_tests.rs`, `results/handoff/V0100/REPORT.md` |
+| Raw evidence | `/home/user/acos-evidence/v0100/CW-FIX-B4/` (outside Git) |
+
+### Fix
+
+- Added `sRetiredTokens` guarded by `sForegroundLock` in `LaunchMain.java`. Both `runFinishSequence` and `deliverTopFinishTransactions` record each retiring token under `sForegroundLock` before queuing its teardown (rejecting duplicate teardown).
+- Replaced single-target `finishSequenceLiveness` with ordered `finishSequenceCandidates` (collecting all live, non-finishing predecessors on the main thread) and `firstLiveCandidateLocked` under `sForegroundLock`.
+- When a non-foreground Activity `B` finishes while foreground `C` is pausing, `B` atomically marks itself in `sRetiredTokens` and queues `stop`/`destroy` under `sForegroundLock`. When `C`'s pause completes, `C` revalidates candidates under `sForegroundLock`, skips retired `B`, and resumes `A` (or clears `sCurrentToken = null` when no live predecessor remains).
+- Added deterministic B4 tests (live `A` and dead `A`) plus a 400-round concurrent `CyclicBarrier` race between `finish(B)` and `finish(C)` in `FinishHandoffDriver` (`crates/acos-art/src/service_control_hot_attach_tests.rs`).
+
+### Verification
+
+| Command | Result |
+|---|---|
+| `cargo test -p acos-art --lib -- --nocapture finish_handoff` | 1 passed, 0 failed (`test-finish-handoff.log`) |
+| `cargo test -p acos-art --lib` | 322 passed, 0 failed, 1 ignored (`test-art-lib.log`) |
+| Direct scenarios: `finish-cleared-previous`, `finish-superseded`, `finish-start`, `multi-activity-finish`, `multi-activity-late-finish`, `rot1-rotate`, `orientation-restore` | 7/7 `pass` |
+| Negative twins: `finish-cleared-previous-wrong`, `finish-superseded-wrong` | 2/2 `fail` as pinned (`ELEMENT_NOT_FOUND`, `ELEMENT_OFFSCREEN`) |
+| Host Zygote (`ACOS_ART_ZYGOTE=on`): `finish-cleared-previous`, `finish-superseded`, `multi-activity-finish` | 3/3 `pass`; `zygote-fork-markers.log` records `ZP1 forked tag=0 child=9` |
+| Replay `K-9 Mail 26.0` (`replay.json`) | `works`, first frame `4246 ms`, wall `4471 ms`, `guest_exit=0`, 2 taps OK |
+| Replay `Money Manager Ex 5.5.15-release` (`replay.json`) | `works`, first frame `372 ms`, wall `558 ms`, `guest_exit=0`, 2 taps OK |
+| `tools/verify/check-layout.sh`, `git diff --check` | `check-layout: ok`, clean (`check-layout.log`) |
+
+Release & Zygote guest binaries (SHA-256, `binaries.sha256` & `zygote-guest.sha256`):
+
+```text
+82674578df93b709981f6cd9809843071896b940113468f33bb9e670850d8495  acos
+9b581862bf34c53f1f48767e4b51102a4ef66b3201d64e7bfb1719324d83c7bf  acos-art
+ffeb23187cce0d78f1f9d0e2942e3fe96d6defce547302acc5accac8c9a55cce  acos-mcp
+b05b179ded89a0c7ddd368046e2b7ed6ed22abe4ebca55d0fd3387c6882f6b6d  acos-netd
+e07cbd8801f94850bf550efc7f803b46017e806cde6306652ee257ba144df7c9  acos-webview
+e00bb74f4fd84e53cfac643b2fa0a78b0d9b3bec3a90713d0ff3e57b164e508e  dex/classes.dex
+3f47c281514cd2f5b967be45471e2930a61bbaafea12fca7c0c204e058464857  lib/libz2fork.so
+11e07ce6026c8cc8ab76806f2f60b9e3973bb5951bc8868e4d1f25a3996273a5  lib/libacos_seccomp_guest.so
+```
