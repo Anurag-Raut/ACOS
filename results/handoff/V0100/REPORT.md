@@ -7233,3 +7233,47 @@ Replace the matching text in `results/release/v0.10.0-NOTES.md`:
 - **Time (EMU-C):** replace "Secondary processes and mixed time/window commands return unsupported." with "RTC alarms and new location fix times follow the shifted clock. Only the primary Guest App Process is shifted; secondary processes keep the Host clock and zone. Mixed time/window commands return unsupported."
 - **Broadcasts (P1a, P1b):** add "Every framework `<protected-broadcast>` action is refused for a non-system sender. A `sendBroadcast` `receiverPermission` is enforced for manifest and dynamic receivers. Excluded permissions and packages, and the `PendingIntent.send` permission, are not enforced."
 - **Emulator controls (EMU-A, EMU-B, EMU-D):** add "`set_locale` and `set_density` succeed only on their own guest acknowledgement, else `GUEST_CONFIG_FAILED` with rollback. `clipboard_set` refuses `html` without `text`. Clearing delay under an active speed cap removes `netem`."
+
+## G-FIX-1 · WebView finish callbacks, uncommitted navigations and destroy races (`v0100/g-fix-webview`)
+
+| Item | Result |
+|---|---|
+| Branch | `v0100/g-fix-webview` from `release/0.10.0` (`d04598b0e83e31283b0a456f7eaadd95745926c2`) |
+| Scope | Findings F1 to F7 of Opus review `G-REV-1`, and one older broker stall that the new teardown scenario exposed |
+| Changed areas | `crates/acos-webview` (`view.rs`, `server.rs`, `cdp.rs`, tests), WebView provider, `webview-probe` fixture, 2 scenarios with negative twins, test opt-out list, WebView notes |
+| Release build | `acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`: exit 0 |
+| WebView release tests | 209 passed, 0 failed, 0 ignored, 0 `SKIP` lines |
+| WebView heavy gate | `ran_ok=38 skip_lines=0 rc=0` |
+| WebView scenarios | 47 total: 24 passed, 23 failed for their pinned reason, 0 failed, 0 skipped, 0 false passes, 0 expectation mismatches |
+| Docs and layout | `acos-mcp` doc tests 19 passed; `modules_doc` 2 passed; `check-layout: ok`; `git diff --check` clean |
+| Metrics | None measured. No performance claim |
+| Raw evidence | `~/acos-evidence/v0100/G-FIX-1/` (outside Git; `final/` holds the runs on the final code) |
+| PR | None |
+
+### Findings
+
+| Finding | Result |
+|---|---|
+| F1, F4 | Closed. `onPageFinished` runs for a same-document navigation only when the fragment alone can differ. A `pushState` or `replaceState` route to another path sends `navigation.routeChanged`, which moves `getUrl()` only. An explicit fragment load or an aborted load does not stop later fragment finishes. Two wrong tests are corrected. |
+| F2 | Closed. Each view worker carries its generation. Catch blocks and posted UI runnables return with a log when the view is destroyed or the worker is retired. Failures on a live view still reach the app. `webview-teardown` runs 5 rounds. |
+| F3 | Closed. The broker keeps the document context until a new document commits. A 204, a download or an overridden link does not stall later loads. |
+| F5 | Closed. The broker matches a fragment load by the URL that the engine normalized. |
+| F6 | Closed. An overridden link gives one `onPageFinished` and no `onReceivedError`. |
+| F7 | Closed for app-started loads: a 204 or `stopLoading()` before commit gives one `onPageFinished`. The page-started case stays silent and is documented. The notes also document the missing `onPageStarted` and the load sequence of one WebView. |
+
+### Extra findings
+
+- **An overridden link could cancel the app's own load.** If the app calls `loadUrl` and returns `true`, the late cancel stopped the new load. The broker now cancels only the overridden navigation. With the guard disabled, the new test fails with `NAVIGATION_ABORTED`.
+- **A destroyed busy view stalled every view on the Host for 10 to 20 seconds.** This bug is older than this branch. The engine never answers a call for a detached session, and the waiting frame held the shared frame gate. The broker now fails those calls when the session detaches. The new test failed 3 of 3 times on the base and passes now. Before this fix, `webview-windows-off` and its negative twin failed in 3 of 3 full suite runs, directly after the teardown scenarios.
+- **One older test had a rare false failure.** `explicit_load_after_create_wins_over_initial_url` failed once in a full run. It asserted the arrival order of two intercepts, but the broker sends each one from its own thread. A 30 ms delay in the first thread gives the same failure on the base. The test no longer asserts that order. It still asserts that both loads occur and that the explicit load wins.
+
+### Red evidence on the base
+
+- Three new wire tests failed with 30 s fragment stalls. The history test failed because no route event exists.
+- With the base provider, `webview-teardown` failed with `APP_CRASHED` and late callbacks.
+
+### Limits
+
+- The WebView navigation limits are in `results/release/v0.10.0-NOTES.md`.
+- The opt-out list has an older name, `file_iframe_img_and_android_res_are_refused_and_continue_fails_closed`, that matches no test. The heavy script therefore lists 39 names and runs 38 tests. This branch does not change that entry.
+- The checks ran on the base above, not on later commits of `release/0.10.0`.

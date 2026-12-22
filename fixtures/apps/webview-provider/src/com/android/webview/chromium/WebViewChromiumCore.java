@@ -894,9 +894,11 @@ public final class WebViewChromiumCore {
      * worker is shut down, or the task belongs to a retired executor generation.
      * Late framework callbacks after destroy() must not crash the guest with
      * RejectedExecutionException, and stale queued work must not run against a
-     * replacement view.
+     * replacement view. The task receives its worker generation: a call already
+     * in flight outlives the retirement, so its result must pass
+     * {@link #isRetired} before it reaches the app.
      */
-    private void runOnViewExecutor(Runnable task) {
+    private void runOnViewExecutor(java.util.function.LongConsumer task) {
         final long generation;
         final java.util.concurrent.ExecutorService executor;
         synchronized (mExecutorLock) {
@@ -913,16 +915,21 @@ public final class WebViewChromiumCore {
         }
         try {
             executor.execute(() -> {
-                synchronized (mExecutorLock) {
-                    if (generation != mViewExecutorGeneration || !mCreated) {
-                        Log.i(TAG, "view executor stale task dropped view=" + mView);
-                        return;
-                    }
+                if (isRetired(generation)) {
+                    Log.i(TAG, "view executor stale task dropped view=" + mView);
+                    return;
                 }
-                task.run();
+                task.accept(generation);
             });
         } catch (java.util.concurrent.RejectedExecutionException e) {
             Log.i(TAG, "view executor rejected task view=" + mView + ": " + e);
+        }
+    }
+
+    /** Whether the view was destroyed or its worker replaced since `generation`. */
+    private boolean isRetired(long generation) {
+        synchronized (mExecutorLock) {
+            return !mCreated || generation != mViewExecutorGeneration;
         }
     }
 
@@ -1088,7 +1095,7 @@ public final class WebViewChromiumCore {
         }
         final int seq = mLoadSeq.incrementAndGet();
         Log.i(TAG, "view.loadUrl view=" + mView + " url=" + url);
-        runOnViewExecutor(() -> {
+        runOnViewExecutor(generation -> {
             if (seq != mLoadSeq.get()) {
                 Log.i(TAG, "view.loadUrl superseded view=" + mView);
                 return;
@@ -1097,7 +1104,9 @@ public final class WebViewChromiumCore {
                 mTransport.call("view.loadUrl", params);
                 Log.i(TAG, "view.loadUrl done view=" + mView);
             } catch (Exception e) {
-                if (isNavigationAborted(e)) {
+                if (isRetired(generation)) {
+                    Log.i(TAG, "view.loadUrl dropped with its view=" + mView + ": " + e);
+                } else if (isNavigationAborted(e)) {
                     Log.i(TAG, "view.loadUrl aborted view=" + mView);
                 } else {
                     Log.w(TAG, "view.loadUrl failed: " + e);
@@ -1106,6 +1115,9 @@ public final class WebViewChromiumCore {
                         final String failedUrl = url;
                         final String message = e.toString();
                         mUi.post(() -> {
+                            if (isRetired(generation)) {
+                                return;
+                            }
                             failedClient.onReceivedError(mWebView, -2, message, failedUrl);
                             failedClient.onPageFinished(mWebView, failedUrl);
                         });
@@ -1138,7 +1150,7 @@ public final class WebViewChromiumCore {
         } catch (org.json.JSONException e) {
             throw failure("view.clearCache", e);
         }
-        runOnViewExecutor(() -> {
+        runOnViewExecutor(generation -> {
             try {
                 long started = System.nanoTime();
                 JSONObject result = mTransport.call("view.clearCache", params).result();
@@ -1158,9 +1170,16 @@ public final class WebViewChromiumCore {
                         + " includeDiskFiles=" + includeDiskFiles
                         + " latency_ms=" + latencyMs);
             } catch (Exception e) {
+                if (isRetired(generation)) {
+                    Log.i(TAG, "view.clearCache dropped with its view=" + mView + ": " + e);
+                    return;
+                }
                 Log.w(TAG, "view.clearCache failed: " + e);
                 final RuntimeException error = failure("view.clearCache", e);
                 mUi.post(() -> {
+                    if (isRetired(generation)) {
+                        return;
+                    }
                     throw error;
                 });
             }
@@ -1184,17 +1203,19 @@ public final class WebViewChromiumCore {
             params.put("encoding", "base64".equalsIgnoreCase(encoding) ? "base64" : "utf8");
             final JSONObject sent = params;
             final int seq = mLoadSeq.incrementAndGet();
-            runOnViewExecutor(() -> {
+            runOnViewExecutor(generation -> {
                 if (seq != mLoadSeq.get()) {
                     return;
                 }
                 try {
                     JSONObject result = mTransport.call("view.loadData", sent).result();
-                    if (result != null) {
+                    if (result != null && !isRetired(generation)) {
                         mUrl = result.optString("url", mUrl);
                     }
                 } catch (Exception e) {
-                    if (isNavigationAborted(e)) {
+                    if (isRetired(generation)) {
+                        Log.i(TAG, "view.loadData dropped with its view=" + mView + ": " + e);
+                    } else if (isNavigationAborted(e)) {
                         Log.i(TAG, "view.loadData aborted view=" + mView);
                     } else {
                         Log.w(TAG, "view.loadData failed: " + e);
@@ -1228,17 +1249,19 @@ public final class WebViewChromiumCore {
             }
             final JSONObject sent = params;
             final int seq = mLoadSeq.incrementAndGet();
-            runOnViewExecutor(() -> {
+            runOnViewExecutor(generation -> {
                 if (seq != mLoadSeq.get()) {
                     return;
                 }
                 try {
                     JSONObject result = mTransport.call("view.loadData", sent).result();
-                    if (result != null) {
+                    if (result != null && !isRetired(generation)) {
                         mUrl = result.optString("url", mUrl);
                     }
                 } catch (Exception e) {
-                    if (isNavigationAborted(e)) {
+                    if (isRetired(generation)) {
+                        Log.i(TAG, "view.loadData dropped with its view=" + mView + ": " + e);
+                    } else if (isNavigationAborted(e)) {
                         Log.i(TAG, "view.loadData aborted view=" + mView);
                     } else {
                         Log.w(TAG, "view.loadData failed: " + e);
@@ -2721,6 +2744,15 @@ public final class WebViewChromiumCore {
     // -- host -> guest ------------------------------------------------------
 
     private final class Events implements AcosWebViewTransport.EventHandler {
+        /** Post a page callback that a destroy() in between must silence. */
+        private void postIfCreated(Runnable callback) {
+            mUi.post(() -> {
+                if (mCreated) {
+                    callback.run();
+                }
+            });
+        }
+
         @Override
         public void onEvent(JSONObject event) {
             String name = event.optString("event", "");
@@ -2742,20 +2774,32 @@ public final class WebViewChromiumCore {
                     mProgress = 100;
                     final WebViewClient client = mClient;
                     if (client != null) {
-                        mUi.post(() -> client.onPageFinished(mWebView, url));
+                        postIfCreated(() -> client.onPageFinished(mWebView, url));
                     }
                     break;
                 }
                 case "navigation.failed": {
                     final String url = event.optString("url", mUrl);
                     final String message = event.optString("message", "navigation failed");
+                    // Stock never reports ERR_ABORTED as an error: a 204,
+                    // stopLoading() and an overridden link only finish
+                    // (AwContentsClientBridge.onReceivedError).
+                    final boolean aborted = "ERR_ABORTED".equals(event.optString("code", ""));
                     final WebViewClient client = mClient;
                     if (client != null) {
-                        mUi.post(() -> {
-                            client.onReceivedError(mWebView, -2, message, url);
+                        postIfCreated(() -> {
+                            if (!aborted) {
+                                client.onReceivedError(mWebView, -2, message, url);
+                            }
                             client.onPageFinished(mWebView, url);
                         });
                     }
+                    break;
+                }
+                case "navigation.routeChanged": {
+                    // A History API route: getUrl() moves, no page callback.
+                    mUrl = event.optString("url", mUrl);
+                    mTitle = event.optString("title", mTitle);
                     break;
                 }
                 case "render.invalidated": {

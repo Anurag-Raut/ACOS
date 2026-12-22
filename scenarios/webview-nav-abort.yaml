@@ -1,0 +1,77 @@
+version: 1
+name: webview-nav-abort
+description: >-
+  Stock callback counts when a navigation does not replace the page. A pushed
+  path moves getUrl() without onPageFinished. An overridden link and a 204 reply
+  each finish once and report no error. A fragment that Chromium normalizes and
+  a later in-page fragment then finish promptly.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+expectation_reason: >-
+  The scenario starts the fixture's host-side counted-resource server through
+  the repo's `dev_server` step, so it requires the node + Metro host capability.
+needs_env: [metro]
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - dev_server:
+      op: start
+      project: fixtures/apps/webview-probe
+      node_modules: fixtures/apps/webview-probe/devserver
+      port: 18081
+      expose_to_guest: false
+      timeout_ms: 30000
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: nav-abort}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "abort finish#1 url=http://127.0.0.1:18081/cache-page"}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "abort route finishes=1 getUrl=http://127.0.0.1:18081/route"}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "abort finish#2 url=acos://external"}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "abort finish#3 url=http://127.0.0.1:18081/favicon.ico"}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "abort finish#4 url=http://127.0.0.1:18081/route#my%20note"}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "abort finish#5 url=http://127.0.0.1:18081/route#clicked"}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "abort summary finishes=5 errors=0"}
+      timeout_ms: 30000
+  - dev_server: {op: stop}
+  - assert_no_crash: {}

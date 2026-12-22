@@ -1,0 +1,52 @@
+version: 1
+name: webview-teardown
+description: >-
+  loadUrl, clearCache(true) and destroy() back to back, with the work queued,
+  in flight and racing. The provider drops the retired worker results: no crash,
+  no callback on a destroyed view, and a later WebView in the process loads.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: teardown}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "teardown destroyed round=1"}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "teardown destroyed round=2"}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "teardown destroyed round=5"}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "teardown summary rounds=5 late=0 survivor=acos asset page"}
+      timeout_ms: 30000
+  - assert_no_crash: {}
