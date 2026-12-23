@@ -14586,18 +14586,30 @@ fn interactive_serve(
                 // input whose session has no capture yet (a `pixels:false`
                 // launch) takes one here, so the claim is always measured. Every
                 // later action compares with the capture before it. `fast` makes
-                // no pixel claim and pays nothing. It runs before the publish time is
-                // taken, so a draw during the capture is never the action's draw.
-                let baseline_fnv = last_capture_fnv.or_else(|| {
-                    (mode == SettleMode::Strict).then(|| {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|capture| capture.fnv1a)
-                    })?
-                });
-                let baseline_probe = latest_probe(probe_state);
-                let publish_epoch_ms = host_ms();
+                // no pixel claim and pays nothing. A store between the capture and
+                // the publish time is not the action's change, so the capture is
+                // repeated; a screen that never holds still leaves no baseline,
+                // and an unmeasured change is refused as evidence.
+                let mut captures_left = 3;
+                let (baseline_fnv, baseline_probe, publish_epoch_ms, g0) = loop {
+                    let first = (mode == SettleMode::Strict && last_capture_fnv.is_none())
+                        .then(|| {
+                            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+                            (state.latest_generation(), state.capture_latest())
+                        });
+                    captures_left -= 1;
+                    let baseline_probe = latest_probe(probe_state);
+                    let publish_epoch_ms = host_ms();
+                    let g0 = latest_generation(live);
+                    let baseline_fnv = match first {
+                        None => last_capture_fnv,
+                        Some((generation, frame)) if generation == g0 => frame.map(|f| f.fnv1a),
+                        Some(_) if captures_left > 0 => continue,
+                        Some(_) => None,
+                    };
+                    break (baseline_fnv, baseline_probe, publish_epoch_ms, g0);
+                };
                 let p0 = baseline_probe.as_ref().map(|p| p.seq).unwrap_or(0);
-                let g0 = latest_generation(live);
                 let prompt_cursor = live
                     .prompts
                     .lock()
