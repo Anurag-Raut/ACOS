@@ -214,6 +214,9 @@ pub struct ArtSession {
     /// ADR-0029 item 4: the `services:` specs this session was launched with,
     /// kept so a `reset`/relaunch attaches the same modules.
     services: Vec<serde_json::Value>,
+    /// W-JDWP: host control socket path for the adbconnection provider; only
+    /// set when `acos serve --adb` launched this session.
+    jdwp_control: Option<PathBuf>,
     /// LAUNCHEXTRAS: the launch `Intent` this session was started with (action,
     /// data URI, typed extras). Kept so a `reset` relaunch carries the same
     /// Intent the scenario declared.
@@ -1986,6 +1989,7 @@ impl ArtSession {
             None,
             None,
             app_files,
+            None,
         )
     }
 
@@ -2010,6 +2014,7 @@ impl ArtSession {
         rn_debug_http_host: Option<&str>,
         reuse_data: Option<&Path>,
         app_files: &[acos_protocol::AppFile],
+        jdwp_control: Option<&Path>,
     ) -> Result<ArtSession, BackendError> {
         let start = zygote.map(|host| ZygoteStart {
             key: zygote_key_of(apk, insets, animations, extra_apks, theme, display_override),
@@ -2032,9 +2037,11 @@ impl ArtSession {
             rn_debug_http_host,
             reuse_data,
             app_files,
+            jdwp_control,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_inner(
         apk: &Path,
         extra_apks: &[PathBuf],
@@ -2051,6 +2058,7 @@ impl ArtSession {
         rn_debug_http_host: Option<&str>,
         reuse_data: Option<&Path>,
         app_files: &[acos_protocol::AppFile],
+        jdwp_control: Option<&Path>,
     ) -> Result<ArtSession, BackendError> {
         // NET4: every session has an id. `acos serve` supplies its own (the id
         // a client addresses); a one-shot run gets one from this process, which
@@ -2334,6 +2342,11 @@ impl ArtSession {
             (data.path().to_path_buf(), Some(data))
         };
         command.env(acos_art::launch::ENV_APP_DATA_DIR, &app_data);
+        if let Some(path) = jdwp_control {
+            command.env("ACOS_JDWP_CONTROL", path);
+        } else {
+            command.env_remove("ACOS_JDWP_CONTROL");
+        }
         if !app_files.is_empty() {
             let package = read_apk_package(apk).ok_or_else(|| BackendError::Protocol {
                 code: ErrorCode::InvalidArgument,
@@ -2650,6 +2663,7 @@ impl ArtSession {
             density: 420,
             services: services.to_vec(),
             intent: intent.clone(),
+            jdwp_control: jdwp_control.map(Path::to_path_buf),
             modules: Vec::new(),
             module_rows: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             boot_image: None,
@@ -7447,6 +7461,7 @@ impl SessionBackend for ArtSession {
                 self.rn_debug_http_host.as_deref(),
                 Some(&data_path),
                 &[],
+                self.jdwp_control.as_deref(),
             ) {
                 Ok(session) => {
                     fresh = Some(session);
@@ -7700,6 +7715,7 @@ impl DeferredArtSession {
                 cfg.rn_debug_http_host.as_deref(),
                 None,
                 &cfg.app_files,
+                None,
             )?;
             if let Ok(mut meta) = self.meta.lock() {
                 meta.session_id = Some(session.session_id().to_string());

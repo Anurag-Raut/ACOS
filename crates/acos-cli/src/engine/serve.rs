@@ -1474,6 +1474,16 @@ impl ServeEngine {
             },
         };
         let parked = self.parked_guests().remove(id);
+        let (jdwp_control, jdwp_prepared) = match self.adb.get() {
+            Some(adb) => match adb.jdwp_control_for(id) {
+                Ok((path, fresh)) => (Some(path), Some(fresh)),
+                Err(error) => {
+                    eprintln!("acos serve: adb: jdwp control socket for {id}: {error}");
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
         match ArtSession::start_with_apks_session_and_rn(
             &apk,
             &extra_apks,
@@ -1492,6 +1502,7 @@ impl ServeEngine {
             None,
             parked.as_ref().map(|parked| parked.data.path()),
             &app_files,
+            jdwp_control.as_deref(),
         ) {
             Ok(mut session) => {
                 let parked_args = parked.map(|parked| {
@@ -1520,6 +1531,9 @@ impl ServeEngine {
                             let failed_log = session.log_batch(0).ok();
                             self.parked_guests()
                                 .insert(id.to_string(), adb_ops::ParkedGuest { data, args, failed_log });
+                        }
+                        if let (Some(adb), Some(fresh)) = (self.adb.get(), jdwp_prepared) {
+                            adb.abort_prepared(id, fresh);
                         }
                         return art_error_with_launch_evidence(
                             request_id,
@@ -1582,6 +1596,9 @@ impl ServeEngine {
             Err(error) => {
                 if let Some(parked) = parked {
                     self.parked_guests().insert(id.to_string(), parked);
+                }
+                if let (Some(adb), Some(fresh)) = (self.adb.get(), jdwp_prepared) {
+                    adb.abort_prepared(id, fresh);
                 }
                 // Structured, and never a silent fallback to the Rust VM.
                 art_error(request_id, Some(id), trust, &error)

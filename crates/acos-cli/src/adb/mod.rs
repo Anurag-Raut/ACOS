@@ -13,6 +13,7 @@
 
 mod am;
 mod files;
+mod jdwp;
 mod logcat;
 mod package;
 mod reverse;
@@ -98,6 +99,7 @@ pub(crate) struct Device {
     next_connection: AtomicU64,
     stop: OwnedFd,
     accept: Mutex<Option<std::thread::JoinHandle<()>>>,
+    jdwp: Arc<jdwp::JdwpHub>,
 }
 
 impl AdbManager {
@@ -137,6 +139,8 @@ impl AdbManager {
         if stop < 0 {
             return Err(format!("eventfd: {}", std::io::Error::last_os_error()));
         }
+        let jdwp = jdwp::JdwpHub::new(&dir.join("j.sock"))
+            .map_err(|e| format!("jdwp control socket: {e}"))?;
         let device = Arc::new(Device {
             engine: self.engine.clone(),
             dir,
@@ -152,6 +156,7 @@ impl AdbManager {
             stop: unsafe { OwnedFd::from_raw_fd(stop) },
             accept: Mutex::new(None),
             slot: claim.info.clone(),
+            jdwp,
         });
         let accepting = Arc::clone(&device);
         let handle = std::thread::Builder::new()
@@ -210,6 +215,38 @@ impl AdbManager {
     /// The `adb` field of a session row.
     pub(crate) fn info(&self, id: &str) -> Value {
         self.find(id).map_or(Value::Null, |device| device.info())
+    }
+
+    /// Return the JDWP control socket path for session `id`, creating or
+    /// adopting its device when needed. The bool is true when this call
+    /// created or adopted the device, so a failed launch can release it.
+    pub(crate) fn jdwp_control_for(&self, id: &str) -> Result<(PathBuf, bool), String> {
+        if let Some(device) = self.find(id) {
+            return Ok((device.jdwp.path().to_path_buf(), false));
+        }
+        let device = self.device_for(id)?;
+        Ok((device.jdwp.path().to_path_buf(), true))
+    }
+
+    /// Release a device created or adopted by a launch that then failed.
+    pub(crate) fn abort_prepared(&self, id: &str, fresh: bool) {
+        if !fresh {
+            return;
+        }
+        let Some(device) = self.find(id) else {
+            return;
+        };
+        if device.permanent {
+            device.blank();
+        } else {
+            self.devices().retain(|other| !Arc::ptr_eq(other, &device));
+            device.close();
+        }
+    }
+
+    /// Whether a debugger bridge is attached to the session's guest.
+    pub(crate) fn jdwp_attached(&self, id: &str) -> bool {
+        self.find(id).is_some_and(|device| device.jdwp.attached())
     }
 
     /// The session `id` is destroyed: blank the permanent device, or close an
@@ -307,6 +344,7 @@ impl Device {
     }
 
     fn close(&self) {
+        self.jdwp.close();
         let one = 1u64.to_ne_bytes();
         unsafe { libc::write(self.stop.as_raw_fd(), one.as_ptr().cast(), one.len()) };
         for (_, stream) in
