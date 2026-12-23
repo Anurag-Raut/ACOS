@@ -312,7 +312,7 @@ fn sample_for(class: &str) -> Option<Parcelable> {
         "android.window.SizeConfigurationBuckets" => Parcelable::ordered(
             class,
             vec![
-                Value::Byte(0),
+                Value::Byte(0x0f),
                 Value::IntArray(Some(vec![1080, 2400])),
                 Value::IntArray(Some(vec![2400, 1080])),
                 Value::IntArray(Some(vec![411])),
@@ -1753,4 +1753,77 @@ fn work_source_wire_layout_matches_aosp() {
     assert_eq!(check.read_string16_array().unwrap(), None);
     assert_eq!(check.read_int32().unwrap(), -1);
     check.enforce_no_data_avail().expect("no trailing bytes");
+}
+
+#[test]
+fn zero_span_char_sequence_and_partial_size_configuration_buckets_decode() {
+    // `TextUtils.writeToParcel` for a `Spanned` with no spans: kind 0,
+    // String8, and the 0 span-list terminator. The saved `TextView` state a
+    // stopped activity reports carries this shape.
+    let mut parcel = acos_parcel::Parcel::new();
+    parcel.write_int32(parcelable::val::CHARSEQUENCE);
+    parcel.write_int32(0);
+    parcel.write_string8("plain").unwrap();
+    parcel.write_int32(0);
+    parcel.set_data_position(0);
+    assert_eq!(
+        parcelable::read_dynamic(&mut parcel).unwrap(),
+        acos_services::value::DynamicValue::String(Some("plain".into()))
+    );
+    parcel.enforce_no_data_avail().expect("no trailing bytes");
+
+    // A styled `CharSequence` (nonzero span id) stays a structured refusal.
+    let mut styled = acos_parcel::Parcel::new();
+    styled.write_int32(parcelable::val::CHARSEQUENCE);
+    styled.write_int32(0);
+    styled.write_string8("styled").unwrap();
+    styled.write_int32(1);
+    styled.set_data_position(0);
+    assert!(matches!(
+        parcelable::read_dynamic(&mut styled),
+        Err(acos_services::error::ServiceError::UnsupportedParcelable { .. })
+    ));
+
+    // `SizeConfigurationBuckets.writeToParcel` writes only the arrays whose
+    // flag bit is set: flags 0 has no array bodies, and a partial mask carries
+    // exactly the set ones in bit order.
+    for (flags, arrays) in [
+        (0u8, [None, None, None, None]),
+        (0x05, [Some(vec![1080i32]), None, Some(vec![411i32]), None]),
+    ] {
+        let value = Parcelable::ordered(
+            "android.window.SizeConfigurationBuckets",
+            vec![
+                Value::Byte(flags as i8),
+                Value::IntArray(arrays[0].clone()),
+                Value::IntArray(arrays[1].clone()),
+                Value::IntArray(arrays[2].clone()),
+                Value::IntArray(arrays[3].clone()),
+            ],
+        );
+        let mut parcel = acos_parcel::Parcel::new();
+        parcelable::write_payload(&mut parcel, &value).expect("write buckets");
+        parcel.set_data_position(0);
+        let decoded =
+            parcelable::read_payload("android.window.SizeConfigurationBuckets", &mut parcel)
+                .expect("read buckets");
+        assert_eq!(decoded, value);
+        parcel.enforce_no_data_avail().expect("no trailing bytes");
+    }
+}
+
+#[test]
+fn parcelable_ibinder_courier_round_trips() {
+    let value = Parcelable::ordered(
+        parcelable::PARCELABLE_IBINDER_CLASS,
+        vec![Value::Binder(Some(acos_parcel::BinderId(7)))],
+    );
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_payload(&mut parcel, &value).expect("write ParcelableIBinder");
+    parcel.set_data_position(0);
+    let decoded =
+        parcelable::read_payload(parcelable::PARCELABLE_IBINDER_CLASS, &mut parcel)
+            .expect("read ParcelableIBinder");
+    assert_eq!(decoded, value);
+    parcel.enforce_no_data_avail().expect("no trailing bytes");
 }
