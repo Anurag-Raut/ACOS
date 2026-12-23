@@ -51,8 +51,7 @@ steps:
       selector: {id: plain_enter}
 
   - wait_for:
-      selector: {id: plain_state}
-      text: {contains: "err=IllegalStateException"}
+      selector: {id: plain_state, text: {contains: "err=IllegalStateException"}}
       timeout_ms: 10000
 
   - assert_log:

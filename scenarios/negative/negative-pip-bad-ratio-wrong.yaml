@@ -48,8 +48,7 @@ steps:
       selector: {id: btn_bad_ratio}
 
   - wait_for:
-      selector: {id: pip_params}
-      text: {contains: "err=IllegalArgumentException"}
+      selector: {id: pip_params, text: {contains: "err=IllegalArgumentException"}}
       timeout_ms: 10000
 
   - assert_log:

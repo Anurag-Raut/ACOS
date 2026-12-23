@@ -59,8 +59,7 @@ steps:
       selector: {id: btn_auto}
 
   - wait_for:
-      selector: {id: pip_params}
-      text: {exact: "ratio=16:9 auto=true seamless=true actions=0 hint=false err=none"}
+      selector: {id: pip_params, text: {exact: "ratio=16:9 auto=true seamless=true actions=0 hint=false err=none"}}
       timeout_ms: 10000
 
   - key:
@@ -150,8 +149,7 @@ steps:
       timeout_ms: 15000
 
   - wait_for:
-      selector: {id: pip_state}
-      text: {exact: "inPip=false pipCb=2 lastPip=false mw=false wmode=1 feature=true fired=0"}
+      selector: {id: pip_state, text: {exact: "inPip=false pipCb=2 lastPip=false mw=false wmode=1 feature=true fired=0"}}
       timeout_ms: 10000
 
   # ---- legacy onUserLeaveHint entry on HOME -------------------------------
@@ -159,8 +157,7 @@ steps:
       selector: {id: btn_leave}
 
   - wait_for:
-      selector: {id: pip_params}
-      text: {exact: "ratio=16:9 auto=false seamless=true actions=0 hint=false err=none"}
+      selector: {id: pip_params, text: {exact: "ratio=16:9 auto=false seamless=true actions=0 hint=false err=none"}}
       timeout_ms: 10000
 
   - key:
@@ -253,5 +250,4 @@ steps:
           active: false
           windowing_mode: 1
 
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}
