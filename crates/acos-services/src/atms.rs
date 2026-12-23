@@ -697,6 +697,10 @@ pub struct AtmsState {
     /// task stack for later `NEW_TASK` / Launcher switches.
     pub primary_activity: Option<(String, String)>,
     pub expected_guest_activities: std::collections::VecDeque<(String, i32)>,
+    /// Host-minted activity tokens (`acos.launch` mint code 4) the guest has
+    /// not reported back yet. Only these (and guest-tagged tokens or recorded
+    /// launches) may be adopted; an arbitrary id still fails.
+    pub host_minted_activity_tokens: std::collections::BTreeSet<u64>,
     pub uimode: Option<std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>>,
 }
 
@@ -741,7 +745,16 @@ impl AtmsState {
             primary_package: None,
             primary_activity: None,
             expected_guest_activities: std::collections::VecDeque::new(),
+            host_minted_activity_tokens: std::collections::BTreeSet::new(),
             uimode: None,
+        }
+    }
+
+    /// Record a host-minted activity token the guest requested for a local
+    /// launch. The first callback for it adopts it like a guest tag.
+    pub fn note_host_minted_activity_token(&mut self, token: u64) {
+        if token != 0 {
+            self.host_minted_activity_tokens.insert(token);
         }
     }
 
@@ -1622,10 +1635,11 @@ impl AtmsState {
         // and the guest is now materialising. Anything else stays an error: an
         // arbitrary number must never become an activity.
         let guest_binder = token & GUEST_JAVA_BINDER_TAG != 0;
+        let host_minted = self.host_minted_activity_tokens.remove(&token);
         let mut adopted_task = None;
         let (name, placeholder) = match self.ams.adopt_launch_token(token) {
             Some((old, class)) => (class, Some(old)),
-            None if guest_binder => {
+            None if guest_binder || host_minted => {
                 let mut adopted_name = "activity".to_string();
                 if process_tag_of(token) == PRIMARY_PROCESS_TAG
                     && !self
@@ -1661,7 +1675,7 @@ impl AtmsState {
             }
             None => {
                 atms_trace(format!(
-                    "adopt-rejected token={token:#x} (not guest-tagged, no recorded launch)"
+                    "adopt-rejected token={token:#x} (not guest-tagged or host-minted, no recorded launch)"
                 ));
                 return false;
             }
@@ -1688,7 +1702,7 @@ impl AtmsState {
         // `no activity for token 0x0`, so a live run must show it directly.
         eprintln!("acos-services: ActivityManagerAdopt token={token:#x} activity={name}");
         atms_trace(format!(
-            "adopted token={token:#x} activity={name} placeholder={placeholder:?} guest_tagged={guest_binder}"
+            "adopted token={token:#x} activity={name} placeholder={placeholder:?} guest_tagged={guest_binder} host_minted={host_minted}"
         ));
         true
     }
@@ -3649,6 +3663,13 @@ impl AtmsService {
         state.process_started(tag, package, uid, pid);
     }
 
+    /// Record a host-minted activity token the peer handed the guest.
+    pub fn note_host_minted_activity_token(&mut self, token: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.note_host_minted_activity_token(token);
+        }
+    }
+
     /// MPROC7: the launch recorded for `package` that the host still owes,
     /// as `(placeholder token, activity class)`.
     #[must_use]
@@ -4615,26 +4636,11 @@ impl AtmsService {
                 state.finish_activity(token, result_code, result_data)?;
                 vec![Value::Bool(true)]
             }
-            (AtmsInterface::ClientController, "activityLocalRelaunch") => {
-                let token = binder_u64(args.first());
-                let saved = state
-                    .activities
-                    .iter()
-                    .find(|a| a.token == token)
-                    .map(|a| a.saved_clicks)
-                    .unwrap_or(0);
-                let mut tx = ClientTransaction::default();
-                tx.push(ClientTransactionItem::RelaunchActivity {
-                    saved_clicks: saved,
-                });
-                tx.push(ClientTransactionItem::LaunchActivity {
-                    activity: "dev.acos.fixtures.helloviews.MainActivity".into(),
-                });
-                tx.push(ClientTransactionItem::ResumeActivity);
-                state.schedule(token, tx)?;
-                Vec::new()
-            }
-            (AtmsInterface::ClientController, "activityRelaunched") => Vec::new(),
+            // `ActivityThread.handleRelaunchActivityLocally` already executes its
+            // own `ActivityRelaunchItem` + lifecycle request; the server only
+            // records that the local relaunch was requested.
+            (AtmsInterface::ClientController, "activityLocalRelaunch")
+            | (AtmsInterface::ClientController, "activityRelaunched") => Vec::new(),
             // K2/R3: read-only activity query.
             (AtmsInterface::ClientController, "getTaskForActivity") => {
                 let token = binder_u64(args.first());
@@ -4690,6 +4696,9 @@ impl AtmsService {
                 )?;
                 vec![Value::Int(requested)]
             }
+            (AtmsInterface::ClientController, "overrideActivityTransition")
+            | (AtmsInterface::ClientController, "clearOverrideActivityTransition")
+            | (AtmsInterface::ClientController, "overridePendingTransition") => Vec::new(),
             (AtmsInterface::ClientController, "willActivityBeVisible") => {
                 vec![Value::Bool(true)]
             }

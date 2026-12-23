@@ -3071,6 +3071,28 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
     if class == crate::modules::location::LOCATION_CLASS {
         return crate::modules::location::read_location_value(parcel).map(Some);
     }
+    if class == PARCELABLE_IBINDER_CLASS {
+        let value = read_field(FieldOp::Binder, parcel)?;
+        return Ok(Some(Parcelable::Ordered {
+            class: class.to_string(),
+            values: vec![value],
+        }));
+    }
+    if class == SIZE_CONFIGURATION_BUCKETS_CLASS {
+        let flags = parcel.read_byte()?;
+        let mut values = vec![Value::Byte(flags)];
+        for bit in 0..4 {
+            if flags & (1 << bit) == 0 {
+                values.push(Value::IntArray(None));
+            } else {
+                values.push(Value::IntArray(parcel.read_int32_array()?));
+            }
+        }
+        return Ok(Some(Parcelable::Ordered {
+            class: class.to_string(),
+            values,
+        }));
+    }
     if class == RECENT_TASK_INFO_CLASS {
         let mut values = Vec::with_capacity(RECENT_TASK_INFO_FIELDS.len());
         for field in RECENT_TASK_INFO_FIELDS {
@@ -3121,6 +3143,61 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     if class == ICON_CLASS {
         return write_icon(parcel, value);
     }
+    if class == PARCELABLE_IBINDER_CLASS {
+        if values.len() != 1 {
+            return Err(ServiceError::BadReply {
+                interface: "parcelable".into(),
+                method: class.clone(),
+                detail: format!("expected 1 fields, got {}", values.len()),
+            });
+        }
+        return write_field(FieldOp::Binder, parcel, &values[0]);
+    }
+    if class == SIZE_CONFIGURATION_BUCKETS_CLASS {
+        let Value::Byte(flags) = values.first().cloned().unwrap_or(Value::Unit) else {
+            return Err(ServiceError::BadReply {
+                interface: "parcelable".into(),
+                method: class.clone(),
+                detail: "expected a flags byte".into(),
+            });
+        };
+        if values.len() != 5 {
+            return Err(ServiceError::BadReply {
+                interface: "parcelable".into(),
+                method: class.clone(),
+                detail: format!("expected 5 fields, got {}", values.len()),
+            });
+        }
+        let arrays: Vec<Option<&[i32]>> = values[1..]
+            .iter()
+            .map(|value| match value {
+                Value::IntArray(array) => Ok(array.as_deref()),
+                _ => Err(ServiceError::BadReply {
+                    interface: "parcelable".into(),
+                    method: class.clone(),
+                    detail: "expected an int array".into(),
+                }),
+            })
+            .collect::<Result<_>>()?;
+        let present = arrays
+            .iter()
+            .enumerate()
+            .fold(0u8, |mask, (bit, array)| {
+                if array.is_some() { mask | (1 << bit) } else { mask }
+            });
+        if (flags as u8) & 0x0f != present {
+            return Err(ServiceError::BadReply {
+                interface: "parcelable".into(),
+                method: class.clone(),
+                detail: "array presence does not match the flags byte".into(),
+            });
+        }
+        parcel.write_byte(flags);
+        for array in arrays.iter().flatten() {
+            parcel.write_int32_array(Some(*array))?;
+        }
+        return Ok(());
+    }
     if class == RECENT_TASK_INFO_CLASS {
         if values.len() != RECENT_TASK_INFO_FIELDS.len() {
             return Err(ServiceError::BadReply {
@@ -3169,6 +3246,26 @@ fn class_of(p: &Parcelable) -> &str {
     p.class().unwrap_or("null")
 }
 
+/// Read `TextUtils.writeToParcel`: an `int` kind (`1` plain, `0` a `Spanned`),
+/// then a `String8`. A `Spanned` ends with a span list whose terminator is
+/// `int 0`; the zero-span shape (the framework's `SpannableString` with no
+/// spans, e.g. a saved `TextView`'s text) is decoded as its text, while any
+/// actual span is a structured refusal.
+fn read_char_sequence(parcel: &mut Parcel) -> Result<Option<String>> {
+    match parcel.read_int32()? {
+        1 => Ok(parcel.read_string8()?),
+        0 => {
+            let text = parcel.read_string8()?;
+            if parcel.read_int32()? == 0 {
+                Ok(text)
+            } else {
+                Err(unsupported("android.text.Spanned"))
+            }
+        }
+        _ => Err(unsupported("android.text.Spanned")),
+    }
+}
+
 fn read_field(field: FieldOp, parcel: &mut Parcel) -> Result<Value> {
     Ok(match field {
         FieldOp::Int => Value::Int(parcel.read_int32()?),
@@ -3179,13 +3276,7 @@ fn read_field(field: FieldOp, parcel: &mut Parcel) -> Result<Value> {
         FieldOp::Byte => Value::Byte(parcel.read_byte()?),
         FieldOp::Char => Value::Char(parcel.read_char()?),
         FieldOp::Str16 => Value::Str(parcel.read_string16()?),
-        FieldOp::CharSequence => {
-            let kind = parcel.read_int32()?;
-            if kind != 1 {
-                return Err(unsupported("android.text.Spanned"));
-            }
-            Value::Str(parcel.read_string8()?)
-        }
+        FieldOp::CharSequence => Value::Str(read_char_sequence(parcel)?),
         FieldOp::Str8 => Value::Str8(parcel.read_string8()?),
         FieldOp::StringArray => Value::StringArray(parcel.read_string16_array()?),
         FieldOp::String8Array => Value::StringArray(parcel.read_string8_array()?),
@@ -4225,7 +4316,8 @@ pub mod val {
     /// `VAL_PARCELABLE`.
     pub const PARCELABLE: i32 = 4;
     /// `VAL_CHARSEQUENCE` (`Bundle.putCharSequence`, `MediaMetadata.Builder.putText`):
-    /// `TextUtils.writeToParcel` — an `int` kind (`1` = plain) and a `String8`.
+    /// `TextUtils.writeToParcel` — an `int` kind (`1` plain, `0` zero-span Spanned),
+    /// a `String8`, and for kind 0 the span-list terminator `0`.
     pub const CHARSEQUENCE: i32 = 10;
 
     /// `VAL_OBJECTARRAY` (`Parcel.writeArray(Object[])`).
@@ -4321,6 +4413,8 @@ pub fn read_bundle(parcel: &mut Parcel) -> Result<Option<Bundle>> {
 
 /// The codec key for `android.content.Intent`.
 pub const INTENT_CLASS: &str = "android.content.Intent";
+pub const PARCELABLE_IBINDER_CLASS: &str = "androidx.test.internal.util.ParcelableIBinder";
+pub const SIZE_CONFIGURATION_BUCKETS_CLASS: &str = "android.window.SizeConfigurationBuckets";
 
 /// `ParceledListSlice<T>` has a variable payload (count, element class name,
 /// then each element's `writeTypedObject` presence marker + payload) that no
@@ -5225,10 +5319,7 @@ fn read_raw_value(parcel: &mut Parcel, tag: i32) -> Result<crate::value::Dynamic
         },
         val::CHARSEQUENCEARRAY => {
             for _ in 0..parcel.read_int32()? {
-                if parcel.read_int32()? != 1 {
-                    return Err(unsupported("android.text.Spanned"));
-                }
-                parcel.read_string8()?;
+                read_char_sequence(parcel)?;
             }
             parcel.data_position() - start
         }
@@ -5354,12 +5445,7 @@ pub fn read_dynamic(parcel: &mut Parcel) -> Result<crate::value::DynamicValue> {
     Ok(match tag {
         val::NULL => D::Null,
         val::STRING => D::String(parcel.read_string16()?),
-        val::CHARSEQUENCE => {
-            if parcel.read_int32()? != 1 {
-                return Err(unsupported("android.text.Spanned"));
-            }
-            D::String(parcel.read_string8()?)
-        }
+        val::CHARSEQUENCE => D::String(read_char_sequence(parcel)?),
         val::INTEGER => D::Int(parcel.read_int32()?),
         val::SHORT => D::Short(
             i16::try_from(parcel.read_int32()?).map_err(|_| bad("VAL_SHORT out of range"))?,

@@ -138,3 +138,27 @@ fn an_unknown_or_zero_token_still_errors() {
     assert!(atms.finish_activity(0, 0, None).is_err());
     assert!(atms.activity_idle(0).is_err());
 }
+
+#[test]
+fn a_host_minted_token_is_adopted_only_after_the_peer_notes_it() {
+    const MAIN: &str = "dev.acos.fixtures.multiactivity.MainActivity";
+    let mut atms = attached();
+    atms.set_primary_activity(PACKAGE, MAIN);
+    // A host-minted id carries the process tag in bits 34..40 and no guest
+    // `JAVA_TAG` bit. A plain number is still refused.
+    let token = 0x40;
+    assert!(atms.activity_resumed(token, true).is_err());
+    atms.note_host_minted_activity_token(token);
+    atms.activity_resumed(token, true).expect("adopt");
+    let record = atms
+        .activities
+        .iter()
+        .find(|a| a.token == token)
+        .expect("adopted record");
+    assert_eq!(record.activity, MAIN);
+    assert!(atms
+        .ams
+        .activities
+        .iter()
+        .any(|a| a.token == token && a.class == MAIN));
+}
