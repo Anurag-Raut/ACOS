@@ -336,6 +336,32 @@ pub fn resolve(root: &ArtRoot) -> Result<Resolution> {
     }
 }
 
+/// Fill the `shared-fixed` cache without a guest (`acos-art warm-boot-image`).
+///
+/// It runs the launch's own preparation steps and [`resolve`], so the entry it
+/// leaves is the one the next launch looks up. Only a cached default image is a
+/// success: the LZ4 fallback or an environment override is an error, because
+/// the next launch would still pay the build.
+pub fn warm(root: &ArtRoot) -> Result<BootImageReport> {
+    root.ensure_data()?;
+    root.ensure_linkerconfig(false)?;
+    root.ensure_classpath_env(false)?;
+    require_cached(resolve(root)?.report)
+}
+
+fn require_cached(report: BootImageReport) -> Result<BootImageReport> {
+    if report.mode == Mode::SharedFixed.as_str()
+        && matches!(report.cache.as_str(), "built" | "hit")
+    {
+        Ok(report)
+    } else {
+        Err(Error::Layout(format!(
+            "no cached shared-fixed image ({})",
+            report.line()
+        )))
+    }
+}
+
 impl Resolution {
     /// Mark an LZ4 report as the default's fallback (the reply distinguishes a
     /// deliberate `ACOS_ART_BOOT_IMAGE=lz4` from a failed default build).
@@ -1320,6 +1346,28 @@ mod tests {
             pointer.contains("00000000000000aa"),
             "pointer names the entry: {pointer}"
         );
+    }
+
+    #[test]
+    fn warming_accepts_only_a_cached_default_image() {
+        let report = |mode: &str, cache: &str| BootImageReport {
+            mode: mode.into(),
+            cache: cache.into(),
+            ..BootImageReport::default()
+        };
+        for cache in ["built", "hit"] {
+            let kept = require_cached(report("shared-fixed", cache)).unwrap();
+            assert!(kept.line().contains(&format!("cache={cache}")));
+        }
+        for (mode, cache) in [
+            ("lz4", "fallback"),
+            ("lz4", "none"),
+            ("shared-fixed", "external"),
+            ("shared-aslr", "built"),
+        ] {
+            let error = require_cached(report(mode, cache)).expect_err(cache);
+            assert!(error.to_string().contains(&format!("cache={cache}")));
+        }
     }
 
     #[test]

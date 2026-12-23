@@ -2,7 +2,8 @@
 # Install ACOS into a self-contained prefix (REL1a).
 #
 #   tools/release/install.sh [--prefix DIR] [--version V] [--from-target DIR] [--force]
-#                             [--register-mcp]
+#                             [--register-mcp] [--strip [--symbols-dir DIR]]
+#                             [--no-boot-image]
 #
 # The install root is a copy of the checkout's *runtime* trees under
 # <prefix>/share/acos/<version>/ with the same relative layout the code already
@@ -31,6 +32,9 @@ FORCE=0
 REGISTER_MCP=0
 PASTA=
 PROFILE=release
+STRIP=0
+SYMBOLS_DIR=
+BOOT_IMAGE=1
 
 die() {
     printf 'install.sh: %s\n' "$*" >&2
@@ -58,6 +62,13 @@ Options:
                      something else
   --register-mcp     register the installed wrappers with Claude Code (user
                      scope) after installing; default off
+  --strip            strip the symbol tables of the installed binaries (default
+                     off). The built binaries stay untouched. Panic messages and
+                     locations survive; RUST_BACKTRACE and perf lose Rust names
+  --symbols-dir DIR  with --strip: keep each unstripped binary as
+                     DIR/<sha256>/<name>; MANIFEST.txt records the SHA-256
+  --no-boot-image    do not build the shared boot image now (saves ~173 MiB and
+                     ~4 s here); the first launch then builds it
   -h, --help         this text
 
 Layout (under <prefix>/share/acos/<version>/):
@@ -94,6 +105,10 @@ while [ $# -gt 0 ]; do
         --pasta=*) PASTA=${1#*=}; shift ;;
         --force) FORCE=1; shift ;;
         --register-mcp) REGISTER_MCP=1; shift ;;
+        --strip) STRIP=1; shift ;;
+        --no-boot-image) BOOT_IMAGE=0; shift ;;
+        --symbols-dir) SYMBOLS_DIR=${2-}; [ -n "$SYMBOLS_DIR" ] || die "--symbols-dir must not be empty"; shift 2 ;;
+        --symbols-dir=*) SYMBOLS_DIR=${1#*=}; [ -n "$SYMBOLS_DIR" ] || die "--symbols-dir must not be empty"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
@@ -105,6 +120,12 @@ case "$PROFILE" in release|debug) ;; *) die "--profile must be release|debug (go
 case "$VERSION" in
     */*|.*) die "--version must be a plain directory name (got '$VERSION')" ;;
 esac
+
+if [ "$STRIP" -eq 1 ]; then
+    command -v strip >/dev/null || die "--strip needs \`strip\` (binutils) on PATH"
+elif [ -n "$SYMBOLS_DIR" ]; then
+    die "--symbols-dir needs --strip"
+fi
 
 SHARE="$PREFIX/share/acos"
 DEST="$SHARE/$VERSION"
@@ -143,6 +164,42 @@ fi
 for bin in "${BINS[@]}"; do
     [ -x "$BIN_DIR/$bin" ] || die "missing $BIN_DIR/$bin"
 done
+
+# --strip writes stripped copies to a staging directory before the version
+# directory changes. A failure here leaves the build and any existing install as
+# they were.
+INSTALL_BIN_DIR="$BIN_DIR"
+UNSTRIPPED=
+if [ "$STRIP" -eq 1 ]; then
+    if [ -n "$SYMBOLS_DIR" ]; then
+        # --force deletes the version directory, and an install must not carry symbols.
+        case "$(realpath -m -- "$SYMBOLS_DIR")/" in
+            "$(realpath -m -- "$SHARE")"/*) die "--symbols-dir must be outside $SHARE" ;;
+        esac
+    fi
+    mkdir -p "$PREFIX"
+    INSTALL_BIN_DIR=$(mktemp -d "$PREFIX/.acos-strip.XXXXXX")
+    trap 'rm -rf -- "$INSTALL_BIN_DIR"' EXIT
+    for bin in "${BINS[@]}"; do
+        # One private copy feeds the hash, the archive and the strip, so a build
+        # that replaces the binary meanwhile cannot mix two versions.
+        copy="$INSTALL_BIN_DIR/$bin.unstripped"
+        cp --reflink=auto -- "$BIN_DIR/$bin" "$copy"
+        sha=$(sha256sum <"$copy" | cut -d' ' -f1)
+        if [ -n "$SYMBOLS_DIR" ]; then
+            archived="$SYMBOLS_DIR/$sha/$bin"
+            mkdir -p "$SYMBOLS_DIR/$sha"
+            cp --reflink=auto -- "$copy" "$archived.tmp.$$"
+            mv -f -- "$archived.tmp.$$" "$archived"
+        fi
+        strip --strip-all -o "$INSTALL_BIN_DIR/$bin" "$copy" ||
+            die "strip failed on $BIN_DIR/$bin"
+        UNSTRIPPED+="unstripped $bin sha256 $sha"$'\n'
+        printf 'strip %s: %s -> %s bytes (unstripped sha256 %s)\n' "$bin" \
+            "$(stat -c '%s' "$copy")" "$(stat -c '%s' "$INSTALL_BIN_DIR/$bin")" "$sha"
+        rm -f -- "$copy"
+    done
+fi
 
 # ------------------------------------------------------------ version dir
 
@@ -452,7 +509,7 @@ done)
 $escaped"
 
 for bin in "${BINS[@]}"; do
-    install -m 0755 "$BIN_DIR/$bin" "$DEST/bin/$bin"
+    install -m 0755 "$INSTALL_BIN_DIR/$bin" "$DEST/bin/$bin"
 done
 
 # --------------------------------------------------- software GL (GLSHIP)
@@ -488,6 +545,7 @@ printf '%s\n' "$VERSION" >"$DEST/VERSION"
     printf 'installed %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'source %s\n' "${FROM_TARGET:-$BIN_DIR}"
     printf 'gles %s\n' "$GLES_LINE"
+    printf '%s' "$UNSTRIPPED"
     printf 'assets:\n'
     ( cd "$DEST" && find "${MANIFEST_ROOTS[@]}" -type f -print | LC_ALL=C sort )
 } >"$DEST/MANIFEST.txt"
@@ -500,6 +558,29 @@ for rel in "$PROVIDER_REL" \
     grep -Fxq "$rel" "$DEST/MANIFEST.txt" ||
         die "installed MANIFEST.txt is missing required system app $rel"
 done
+
+# ------------------------------------------------------------ boot image
+# Built here with this Host's own sysroot, never shipped: the cache key holds
+# file mtimes. The variables that move the image or select another one are
+# cleared, so the entry lands where a launch of this install looks.
+BOOT_LINE="not built (--no-boot-image); the first launch builds it"
+warm_boot_image() {
+    local started out cache
+    started=$(date +%s%3N)
+    if out=$(env -u ACOS_CACHE_DIR -u ACOS_BOOT_IMAGE_CACHE -u ACOS_ART_BOOT_IMAGE \
+        -u ACOS_SHARED_BOOT_IMAGE -u ACOS_ART_SYSROOT -u ACOS_ART_DATA \
+        ACOS_HOME="$DEST" "$DEST/bin/acos-art" warm-boot-image); then
+        cache=$(sed -n 's/^boot_image: mode=shared-fixed cache=\(built\|hit\) .*/\1/p' <<<"$out")
+        if [ -n "$cache" ]; then
+            BOOT_LINE="$cache in $(($(date +%s%3N) - started)) ms"
+            return 0
+        fi
+    fi
+    BOOT_LINE="not built (see the warning above); the first launch builds it"
+    printf 'install.sh: warning: the shared boot image was not built; the first launch builds it\n' >&2
+}
+if [ "$BOOT_IMAGE" -eq 1 ]; then warm_boot_image; fi
+printf 'boot image: %s\n' "$BOOT_LINE"
 
 # -------------------------------------------------------------- wrappers
 # ACOS_HOME names the *versioned* root, not `current`, so an install that
@@ -540,6 +621,7 @@ installed ACOS $VERSION
   current $SHARE/current -> $VERSION
   wrapper $PREFIX/bin/acos, $PREFIX/bin/acos-mcp
   gles    $GLES_LINE
+  boot    $BOOT_LINE
 
 Next steps
   1. preflight:   $PREFIX/bin/acos doctor   (the network line reads "pasta: <version>" or missing)
