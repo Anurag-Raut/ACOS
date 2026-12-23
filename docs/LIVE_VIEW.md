@@ -394,11 +394,20 @@ acos view: http://127.0.0.1:54321/?t=<token>
   `DELETE /api/annotations/<session_id>/<id>` are also accepted on the
   annotator route (`GET`/`POST`/`DELETE`), and every other route is
   `GET`-only. The token is printed once and never logged again.
-* **Browsing.** The page polls `/api/sessions` every 2 s: a grid of live
-  sessions from the registry (title from `device_name` or
-  `<app_label or package> · <session_id>`, agent/client, project dir,
-  APK/package, current activity, age, display, watchers, `watch_only`, `has_home`) with
-  stale entries swept and hidden. Clicking one opens it.
+* **Browsing.** The page polls `/api/sessions` every 2 s: one card per live
+  session from the registry, with a picture of the app in its real shape, the
+  name (`device_name` when a person set one, else `app_label` or `package`),
+  state, age, package, project dir, client and session id. Stale entries are
+  swept and hidden. Clicking a card opens it.
+* **Card pictures (`GET /api/thumb/<session_id>`).** The answer is one PNG/JPEG
+  frame, or `204` when the session has not produced one. A session somebody
+  watches answers with its live frame. Otherwise the hub returns the last frame
+  it kept, and at most once per 10 s per session it first opens the `0.5` PNG
+  subscription until one frame arrives, then closes it. That costs the Session
+  Controller one composite and one encode (17-22 ms per request for 1080×2400
+  on the development Host); the guest does nothing. The page asks only for cards
+  on screen while the list is open and visible, so an idle hub with no page open
+  opens no stream. The hub keeps at most one encoded frame per live session.
 * **Watching one session.** The page opens two streams for the clicked session:
   `/api/frames/<session_id>` (one `multipart/x-mixed-replace` MJPEG response of
   the producer's PNG/JPEG frames, with `X-Frame-Seq`/`X-Frame-Size` and only the
@@ -407,10 +416,16 @@ acos view: http://127.0.0.1:54321/?t=<token>
   message, a `lag` event when the bounded ring dropped history, and a
   keep-alive). Overlays are drawn client-side from those events: a tap ripple at
   the event's `x/y` (display space, scaled to the frame), the current activity,
-  and the recent actions (`agent` / `panel` source pill, tool, masked text,
-  status). The page is ~40 KB of self-contained inline HTML/CSS/JS: no CDN, no
+  and a timeline of recent actions (who: `agent` is shown as Agent and `panel` as
+  Person; what; result; time). Equal rows in sequence become one row with a
+  count. Successful UI tree reads are not listed: the page itself causes most of
+  them, and the feed labels all of them `agent`. The page is ~180 KB of self-contained inline HTML/CSS/JS: no CDN, no
   external request, nothing served from disk, and no path parameter is used as a
   filesystem path (a session id is only matched against the registry).
+* **Look.** The page follows `prefers-color-scheme`; a button switches between
+  system, light and dark, and the browser remembers the choice for that origin.
+  `Back`, `Home` and `Recents` sit under the device, the other controls beside
+  it, and the `?` button lists the gestures.
 * **Interactive input (`/api/input/<session_id>?t=<token>&g=<guest_gen>`, ADR-0033).**
   - Opened **lazily** on the first human pointer, wheel, keyboard, or toolbar
     (`Back`, `Home`, `Recents`, `Rotate`) interaction over an RFC 6455
