@@ -239,7 +239,7 @@ pub fn build_session_guest(root: &ArtRoot) -> Result<super::app::GuestDex> {
         // JVM dumps (fatal error / compiler replay) go to ACOS scratch, never
         // the caller's working directory (`crate::jvm`).
         .args(crate::jvm::dump_args())
-        .args(["-nowarn", "-source", "11", "-target", "11"])
+        .args(["-nowarn", "-source", "11", "-target", "11", "-encoding", "UTF-8"])
         .arg("-cp")
         .arg(&android_jar)
         .arg("-d")

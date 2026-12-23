@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::files::{self, Location, Scope};
+use super::jdwp;
 use super::wire::{parse_service, Framing, Service};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -160,7 +161,37 @@ fn service_router_serves_embedded_services_and_refuses_unknown_ones() {
     assert!(matches!(parse_service("reverse:forward:tcp:1;tcp:1"), Some(Service::Reverse(_))));
     assert!(matches!(parse_service("root:"), Some(Service::Text(text)) if text.contains("root")));
     assert!(matches!(parse_service("remount:"), Some(Service::Text(text)) if text.contains("remount")));
-    for unknown in ["jdwp:1", "track-jdwp", "shell", "mdns:"] {
+    for unknown in ["shell", "mdns:", "jdwp:", "jdwp:x", "track-jdwp:1", "track-app:"] {
         assert!(parse_service(unknown).is_none(), "{unknown}");
     }
+    assert!(matches!(parse_service("jdwp"), Some(Service::JdwpList)));
+    assert!(matches!(parse_service("jdwp:42"), Some(Service::Jdwp(42))));
+    assert!(matches!(parse_service("track-jdwp"), Some(Service::TrackJdwp)));
+    assert!(matches!(parse_service("track-app"), Some(Service::TrackApp)));
+}
+
+#[test]
+fn jdwp_lists_and_track_app_protobuf_carry_host_pids() {
+    let processes = vec![
+        jdwp::ProcessInfo {
+            host_pid: 111,
+            debuggable: true,
+            profileable: false,
+            arch: "x86_64".into(),
+        },
+        jdwp::ProcessInfo {
+            host_pid: 222,
+            debuggable: false,
+            profileable: true,
+            arch: "arm64".into(),
+        },
+    ];
+    assert_eq!(jdwp::jdwp_pid_list(&processes), b"111\n");
+    let proto = jdwp::app_processes_proto(&processes);
+    // Field 1 (AppProcesses.process), length-delimited; entry 1 starts with
+    // pid 111 (field 1 varint 0x6f), debuggable=true (field 2 varint 1), and
+    // architecture "x86_64" (field 4 bytes).
+    assert!(proto.starts_with(&[0x0a, 0x0c, 0x08, 0x6f, 0x10, 0x01]));
+    assert!(proto.windows(6).any(|w| w == b"x86_64"));
+    assert!(proto.windows(5).any(|w| w == b"arm64"));
 }

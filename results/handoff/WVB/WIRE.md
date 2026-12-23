@@ -261,34 +261,121 @@ contract — a page that is slow must not block the guest's UI thread), and a
 post-input `ax` read waits at most 250 ms for the engine before serving the last
 snapshot, so one busy page cannot stall the whole screen tree.
 
+After a `render` that reports `hasDamage:true`, the provider keeps pulling
+frames at 16 ms intervals while the decoded pixels keep changing. It stops after
+8 identical frames, 40 frames or 600 ms, whichever comes first, and a new
+`render.invalidated` event resets that budget. This lets a page-driven CSS or
+WAAPI animation advance without guest input. A static page still pays the
+bounded stable-frame stop on each damaged invalidation burst.
+
 `view.loadUrl` and friends are **async at the protocol level** even though the
 response reports `loadMs`: the response is written after `Page.loadEventFired`
 *or* after `Page.loadEventFired` already happened for that navigation; the guest
 provider does not have to block its UI thread on it. Every navigation also
 produces events (§5.1) in order.
 
+### 4.2.2 Hybrid apps: interception opt-in, listeners, start scripts and message ports
+
+These ops are additive (proto stays 2). The provider sends `view.setInterceptAll`
+once when the app's `WebViewClient` overrides `shouldInterceptRequest`; without
+that override the broker keeps its default `file://` and `content://` patterns
+and pays no per-request pause for `http(s)`.
+
+| op | params | result |
+|---|---|---|
+| `view.setInterceptAll` | `{view, enabled:bool}` | `{view, interceptAll:bool}` — switch the view's `Fetch` patterns to `*` (all requests paused and sent as `req.intercept`) or back to the default patterns. |
+| `view.addWebMessageListener` | `{view, name, allowedOriginRules:[string]}` | `{view, name}` — install `window[name]` for frames whose origin matches, from the next navigation. Rules: `*`, `scheme://host[:port]`, `scheme://*.host[:port]`, or `scheme://` for any host. A duplicate name or invalid rule is `BAD_REQUEST`. |
+| `view.removeWebMessageListener` | `{view, name}` | `{view, name}` |
+| `view.replyToListener` | `{view, name, contextId, data}` | `{view, delivered:bool}` — call `window[name]`'s message handler in the execution context that sent the message; `false` when that context is gone. |
+| `view.addDocumentStartScript` | `{view, script, allowedOriginRules:[string]}` | `{view, identifier:u64}` — run `script` before the page's own scripts in matching frames, from the next navigation. |
+| `view.removeDocumentStartScript` | `{view, identifier:u64}` | `{view, identifier}` |
+| `webmessage.createChannel` | `{view}` | `{view, ports:[portA, portB]}` — allocate one pair of port ids (`e<epoch>c<n>a`, `e<epoch>c<n>b`). A JS `MessageChannel` is materialized when either id is first used in the same document. |
+| `webmessage.postToMainFrame` | `{view, data, targetOrigin, ports:[portId]}` | `{view, delivered:bool}` — deliver a `MessageEvent` to the main frame; if `targetOrigin` is not empty/`*`, it must equal the document origin. A wrong origin or an unknown/gone port returns `false` and moves nothing. |
+| `webmessage.portPost` | `{view, port, data, ports:[portId]}` | `{view, delivered:bool}` — post on a port (string data). A transferred/closed/unknown port, or a transferred port id in `ports`, returns `false`. |
+| `webmessage.portStart` | `{view, port}` | `{view, started:bool}` — start receiving messages on a port. |
+| `webmessage.portClose` | `{view, port}` | `{view, closed:bool}` |
+
+Port ids are opaque strings. `webmessage.createChannel` allocates a pair id
+`e<epoch>c<n>a`/`e<epoch>c<n>b`. The host increments `<epoch>` on every
+main-frame document commit and sets `self.__acosPortEpoch` before it evaluates
+the port hub in the new document. A pair id is materialized lazily only when its
+epoch matches the current document; an id from an earlier document is not
+materialized. A transferred or closed id becomes `gone` and can never be reused.
+Opaque ports received from the page get a per-document id. Payload support is
+strings only: an array-buffer or non-string message is a structured refusal
+(`ACOS UNSUPPORTED` in the page), not a silent conversion. The hub lives in the
+page's main world and is reset with the document.
+
+### 4.2.3 Cookies off and WebSockets
+
+`cookie.setAccept {accept:bool}` → `{accept}` toggles the Session cookie policy
+(`CookieManager.setAcceptCookie`). With `accept:false` the broker stashes and
+clears the Session's cookie store, strips `Cookie` request headers and
+`Set-Cookie` response headers (request and response `Fetch` stages), disables
+`document.cookie` (`Emulation.setDocumentCookieDisabled`) and empties
+`cookieStore`; `true` restores the stashed cookies. Explicit `cookie.get/set/
+has/remove*` ops keep working against the stashed store. WebSockets are
+allowed while cookies are off: the handshake is checked after the fact
+(`Network.webSocketWillSendHandshakeRequest`) and a non-empty `Cookie` header in
+it is reported as the structured warning/event `view.cookieLeaked` (never
+silently accepted). Workers with cookies off are auto-attached and paused
+before their first statement; service workers, shared workers, nested workers
+and speculation rules stay refused.
+
+### 4.2.4 `nav.shouldOverride` and subframes
+
+`Page.frameRequestedNavigation` maps to `nav.shouldOverride` for the main frame
+and for custom schemes in any frame. An `http(s)` subframe navigation does not
+ask `shouldOverrideUrlLoading` (matching Android's main-frame-only contract).
+
+### 4.2.5 Provider-side `ServiceWorkerController`
+
+`ServiceWorkerController.getInstance()` returns one cached controller per
+provider. `getServiceWorkerWebSettings()` returns an object that stores
+`cacheMode`, `allowContentAccess`, `allowFileAccess` and `blockNetworkLoads`
+with Android's defaults (`-1`, `true`, `true`, `false`). `setServiceWorkerClient`
+accepts and stores the client, and logs `ServiceWorkerClient set; service worker
+request interception is unsupported` when the client is non-null. The provider
+does not call the client's `shouldInterceptRequest`: service worker request
+interception is unsupported.
+
 ### 4.3 Request interception (`file:///android_asset`, `content://`, `http(s)`)
 
 The broker pauses matching requests with `Fetch` and asks the guest, so the
 asset/content bytes never leave the guest except through this channel. Patterns
 are `file:///android_asset/*`, `content://*`, `file://*` from `view.loadUrl`,
-and (when the guest asks for it) `*` for `shouldInterceptRequest` fidelity:
+and, when the guest opts in with `view.setInterceptAll`, `*` for
+`shouldInterceptRequest` fidelity (main frame, iframes, subresources, fetch/XHR;
+workers are not attached to the view's Fetch domain and stay unintercepted):
 
 | direction | message |
 |---|---|
-| host → guest request | `{"id":"h7","op":"req.intercept","view":1,"requestId":"…","url":"file:///android_asset/index.html","method":"GET","headers":{…},"resourceType":"Document","isAsset":true}` |
-| guest → host response | `{"id":"h7","ok":true,"result":{"action":"fulfill","status":200,"mime":"text/html","headers":{"access-control-allow-origin":"*"},"bodyB64":"…"}}` |
+| host → guest request | `{"id":"h7","op":"req.intercept","view":1,"requestId":"…","url":"file:///android_asset/index.html","method":"GET","headers":{…},"resourceType":"Document","isAsset":true,"frameId":"<id>","isForMainFrame":true,"hasGesture":false,"isRedirect":false}` |
+| guest → host response | `{"id":"h7","ok":true,"result":{"action":"fulfill","status":200,"reason":"OK","mime":"text/html","encoding":"utf-8","headers":{"access-control-allow-origin":"*"},"bodyB64":"…"}}` |
 | | `{"action":"continue"}` — let Chromium fetch it (http/https) |
 | | `{"action":"fail","reason":"net::ERR_FILE_NOT_FOUND"}` |
 
-`bodyB64` cap: 8 MiB; larger → the guest answers `action:"fail"` with reason
+`req.intercept` fields: `method` is the HTTP method without a POST body (Android
+passes no POST body); `resourceType` is Chromium's resource type (`Document`,
+`Stylesheet`, `Script`, `XHR` for `fetch()`, …); `frameId` is the requesting
+frame; `isForMainFrame` is true only for the main-frame `Document` request;
+`hasGesture` is Chromium's transient user activation (an input in the last
+five seconds); `isRedirect` is true for a redirected request. `fulfill` takes
+optional `reason` (HTTP reason phrase), `mime` and `encoding` (`charset=` is
+appended to `mime` when `encoding` is given and `mime` has no charset);
+`status` defaults to 200 and a missing `mime` leaves no `content-type` header.
+`Set-Cookie` in fulfilled responses is kept unless cookies are off. `bodyB64`
+cap: 8 MiB; larger → the guest answers `action:"fail"` with reason
 `ERR_TOO_LARGE` (assets and content:// are small; a video from content:// is not
 supported in v1 and says so). The host answers the pause within 30 s; on
 timeout it fails the request with `net::ERR_TIMED_OUT` so a hung provider is
-visible instead of a hang.
+visible instead of a hang. A failed `fulfill`/`fail` intercept fails the
+navigation (`view.loadUrl` answers `NAVIGATION_FAILED` for a failed main-frame
+intercept; no `navigation.failed` event is emitted for that case).
 
 Matching never uses `shouldInterceptRequest` for `data:` URLs (Chromium does not
-network-fetch them).
+network-fetch them). `shouldInterceptRequest` runs on the provider's background
+caller thread, not the UI thread.
 
 ### 4.4 Accessibility nodes (`ax` result)
 
@@ -326,6 +413,9 @@ order from the AX tree).
 | `js.call` is a **request**, not an event (below) |
 | `view.titleChanged` | folded into `navigation.finished` |
 | `view.focusChanged` | `{view, focused, editable, type, tag}` — page focus/IME report (v1.1) |
+| `webmessage.received` | `{view, listener, data, origin, isMainFrame, contextId}` — a page called `window[listener].postMessage(string)`; reply with `view.replyToListener` using `contextId`. |
+| `webmessage.portMessage` | `{view, port, type, data, ports}` — a message received on a port the app started with `webmessage.portStart`; `type` is the JS `typeof` of the payload and `data` is the string payload (or `null` for non-string, which is unsupported); `ports` are newly received opaque port ids. |
+| `view.cookieLeaked` | `{view, url}` — structured warning: a WebSocket handshake carried a non-empty `Cookie` header while cookies were off. The broker also logs `acos-webview: WARNING: {"warning":"cookie_leaked_in_websocket_handshake",…}` to stderr. |
 | `engine.restarted` | `{restarts, reason}` — every view is gone; the socket stays open |
 | `session.closing` | `{reason}` — broker is going away (idle shutdown, host exit); the guest must close and reconnect on the next session |
 
@@ -333,14 +423,14 @@ order from the AX tree).
 
 | op | params | guest result |
 |---|---|---|
-| `nav.shouldOverride` | `{view, url, isRedirect, isMainFrame, gesture}` | `{allow:bool, replace?:bool}` — `allow:false` cancels the navigation; the broker then emits `navigation.failed` with `ERR_ABORTED` only if the guest asked (`reportCancel:true`) |
-| `js.call` | `{view, name, method, argsJson, callId}` | `{resultJson:string\|null, error?:string}` — the broker resolves the page-side promise with `resultJson` (or rejects it with `error`) |
+| `nav.shouldOverride` | `{view, url, isRedirect, isMainFrame, gesture}` | `{allow:bool, replace?:bool}` — `allow:false` cancels the navigation; the broker then emits `navigation.failed` with `ERR_ABORTED` only if the guest asked (`reportCancel:true`). |
+| `js.call` | `{view, name, method, argsJson, callId}` | `{resultJson:string\|null, error?:string}` — the `prompt()` that waits for this call resolves with `resultJson` (or the call throws synchronously with `error`). |
 | `req.intercept` | see §4.3 | see §4.3 |
 
 Answer cap: 30 s per host request. A guest that never answers gets a
-`TIMEOUT` on the page side (the JS promise rejects with
-`acos: timeout`), and the broker records the count in `engineStatus` as
-`unanswered`.
+`TIMEOUT` on the page side (the JS call throws
+`TIMEOUT: guest did not answer js.call within 30s`), and the broker records the
+count in `engineStatus` as `unanswered`.
 
 ### 5.3 JS interface, both ways
 
@@ -348,15 +438,21 @@ Answer cap: 30 s per host request. A guest that never answers gets a
 
 1. call `Runtime.addBinding({name:"__acos_jsi"})` once per view, and
 2. install a page shim (an isolated-world-free `Runtime.evaluate` of a script
-   that defines `window.<name>.<method>(...args)` → `__acos_jsi(JSON)` returning
-   a `Promise`) and the pending-call table.
+   that defines `window.<name>.<method>(...args)`).
 
 A page call sends `Runtime.bindingCalled` with payload
 `{"name":"<iface>","method":"<m>","args":[<json args>],"callId":"<n>"}`; the
-broker forwards it as a `js.call` request; the guest's `resultJson` resolves the
-Promise. Guest→page is `view.evaluateJavascript`. There is no other path: the
-shim only exposes the `methods` list, so an unlisted method is a `TypeError` in
-the page (Android's `@JavascriptInterface` rule, enforced host-side).
+broker forwards it as a `js.call` request, and the page's next `window.prompt`
+waits for the provider's answer, which is decoded with `JSON.parse` and returned
+synchronously. A provider error throws an `Error` in the page. The call is
+synchronous as on Android's `@JavascriptInterface`; the shim only exposes the
+`methods` list, so an unlisted method is a `TypeError` in the page (enforced
+host-side). Guest→page is `view.evaluateJavascript`. There is no other path.
+
+Message listener objects are installed per frame by a document-start script
+and post a binding message `{"listener":name,"data":string}`; replies call the
+frame's handler by `contextId`. `allowedOriginRules` are parsed on the host;
+an invalid rule is `BAD_REQUEST`.
 
 ## 6. Lifecycle and failure semantics
 

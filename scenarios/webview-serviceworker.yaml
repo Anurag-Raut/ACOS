@@ -1,0 +1,58 @@
+version: 1
+name: webview-serviceworker
+description: >-
+  ServiceWorkerController.getInstance(), its settings and setServiceWorkerClient
+  work without a crash.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: sw}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "sw getInstance=true singleton=true"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "sw settings=true"}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "sw settings cache=2 content=false file=false block=true"}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "sw client set"}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "sw client cleared"}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "sw done"}
+      timeout_ms: 8000

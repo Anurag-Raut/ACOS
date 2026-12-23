@@ -898,10 +898,15 @@ pub fn install_with_handles_and_insets(
     host.register("thermalservice", "android.os.IThermalService", move |_w| {
         Box::new(crate::extras::ThermalService::new()) as Box<dyn ServiceObject>
     });
+    let widget_pms = Arc::clone(&pms_shared);
     host.register(
         "appwidget",
         "com.android.internal.appwidget.IAppWidgetService",
-        move |_w| Box::new(crate::extras::AppWidgetService) as Box<dyn ServiceObject>,
+        move |_w| {
+            Box::new(crate::extras::AppWidgetService::with_pms(Arc::clone(
+                &widget_pms,
+            ))) as Box<dyn ServiceObject>
+        },
     );
     let alarm_pms = Arc::clone(&pms_shared);
     host.register("alarm", "android.app.IAlarmManager", move |w| {

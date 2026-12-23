@@ -727,6 +727,96 @@ int setpriority(int which, int who, int prio) {
 extern void *dlsym(void *handle, const char *name);
 #define ACOS_RTLD_NEXT ((void *)-1L)
 
+/* ---- JDWP control socket redirect (W-JDWP proof) -------------------------
+ * Stock libadbconnection.so connects to the abstract socket @jdwp-control and
+ * checks SO_PEERCRED against root/shell.  The guest runs in its own network
+ * and user namespace, so redirect only that one connect() to the filesystem
+ * socket the host bound at ACOS_JDWP_SOCKET, and report uid 0 on that fd's
+ * SO_PEERCRED.  Every other connect/getsockopt takes the normal path. */
+extern char *getenv(const char *);
+
+static int jdwp_fd = -1;
+static long jdwp_pid = -1;
+
+static int is_jdwp_control_addr(const void *addr, unsigned int len) {
+  const struct sockaddr_un *un = (const struct sockaddr_un *)addr;
+  static const char name[] = "jdwp-control";
+  if (!addr || len < 15 || un->sun_family != AF_UNIX || un->sun_path[0] != 0) return 0;
+  for (int i = 0; i < 12; i++)
+    if (un->sun_path[1 + i] != name[i]) return 0;
+  return 1;
+}
+
+int connect(int fd, const void *addr, unsigned int len) {
+  if (is_jdwp_control_addr(addr, len)) {
+    const char *path = getenv("ACOS_JDWP_SOCKET");
+    if (path && *path) {
+      struct sockaddr_un red;
+      red.sun_family = AF_UNIX;
+      usize n = 0;
+      while (path[n] && n + 1 < sizeof(red.sun_path)) {
+        red.sun_path[n] = path[n];
+        n++;
+      }
+      red.sun_path[n] = 0;
+      long r = sys3(SYS_connect, fd, (long)&red, (long)(2 + n + 1));
+      if (r < 0) {
+        if (__errno) *__errno() = (int)-r;
+        return -1;
+      }
+      jdwp_fd = fd;
+      jdwp_pid = sys0(SYS_getpid);
+      return 0;
+    }
+  }
+  long r = sys3(SYS_connect, fd, (long)addr, (long)len);
+  if (r < 0) {
+    if (__errno) *__errno() = (int)-r;
+    return -1;
+  }
+  return 0;
+}
+
+typedef int (*acos_getsockopt_fn)(int, int, int, void *, unsigned int *);
+static acos_getsockopt_fn real_getsockopt_fn(void) {
+  static acos_getsockopt_fn fn = 0;
+  if (!fn) fn = (acos_getsockopt_fn)dlsym(ACOS_RTLD_NEXT, "getsockopt");
+  return fn;
+}
+
+int getsockopt(int fd, int level, int optname, void *optval, unsigned int *optlen) {
+  acos_getsockopt_fn fn = real_getsockopt_fn();
+  if (!fn) {
+    if (__errno) *__errno() = 38;
+    return -1;
+  }
+  int rc = fn(fd, level, optname, optval, optlen);
+  if (rc == 0 && fd == jdwp_fd && jdwp_pid == sys0(SYS_getpid) &&
+      level == 1 /* SOL_SOCKET */ && optname == 17 /* SO_PEERCRED */ &&
+      optval && optlen && *optlen >= 12) {
+    struct acos_ucred { int pid; unsigned int uid; unsigned int gid; };
+    struct acos_ucred *cr = (struct acos_ucred *)optval;
+    cr->pid = (int)sys0(SYS_getpid);
+    cr->uid = 0;
+    cr->gid = 0;
+    *optlen = 12;
+  }
+  return rc;
+}
+
+int close(int fd) {
+  if (fd == jdwp_fd) {
+    jdwp_fd = -1;
+    jdwp_pid = -1;
+  }
+  long r = sys1(SYS_close, fd);
+  if (r < 0) {
+    if (__errno) *__errno() = (int)-r;
+    return -1;
+  }
+  return 0;
+}
+
 static volatile long long g_time_offset_ms = 0;
 
 void acosart_set_time_offset(long long offset_ms) {

@@ -14,10 +14,19 @@
 
 use std::io::copy;
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 
 /// Serve `listen` until killed: accept, dial `target`, copy both ways.
 pub fn serve(listen: &str, target: &str) -> std::io::Result<()> {
     serve_ready(listen, target, None)
+}
+
+/// Write the ready file atomically after a listener is bound.
+fn mark_ready(path: &Path) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{}\n", std::process::id()))?;
+    std::fs::rename(&tmp, path)
 }
 
 /// Serve `listen` until killed, writing `ready` atomically right after
@@ -30,9 +39,7 @@ pub fn serve_ready(
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(listen)?;
     if let Some(path) = ready {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, format!("{}\n", std::process::id()))?;
-        std::fs::rename(&tmp, path)?;
+        mark_ready(path)?;
     }
     eprintln!("acos-netd: forward {listen} -> {target}");
     for conn in listener.incoming() {
@@ -45,6 +52,57 @@ pub fn serve_ready(
         });
     }
     Ok(())
+}
+
+/// Serve a Host Unix socket inside a session netns: each accepted connection
+/// dials `127.0.0.1:<port>` in that netns. This is the device side of
+/// `adb forward tcp:N tcp:M`; the socket stays in the supervisor's private
+/// state directory and the forwarder dies with the session.
+pub fn serve_unix_ready(
+    listen: &Path,
+    target: &str,
+    ready: Option<&Path>,
+) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(listen);
+    let listener = UnixListener::bind(listen)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(listen, std::fs::Permissions::from_mode(0o600))?;
+    }
+    if let Some(path) = ready {
+        mark_ready(path)?;
+    }
+    eprintln!("acos-netd: guest-forward {} -> {target}", listen.display());
+    for conn in listener.incoming() {
+        let Ok(client) = conn else { continue };
+        let target = target.to_string();
+        std::thread::spawn(move || {
+            if let Err(e) = proxy_unix(client, &target) {
+                eprintln!("acos-netd: guest-forward {target}: {e}");
+            }
+        });
+    }
+    Ok(())
+}
+
+/// One Unix-socket connection bridged to the guest's TCP port, half-closes
+/// propagated and both threads reaped.
+fn proxy_unix(client: UnixStream, target: &str) -> std::io::Result<()> {
+    let upstream = TcpStream::connect(target)?;
+    let _ = upstream.set_nodelay(true);
+    let mut from_client = client.try_clone()?;
+    let mut to_client = client;
+    let mut from_upstream = upstream.try_clone()?;
+    let mut to_upstream = upstream;
+    let up = std::thread::spawn(move || {
+        let n = copy(&mut from_client, &mut to_upstream);
+        let _ = to_upstream.shutdown(Shutdown::Write);
+        n
+    });
+    let down = copy(&mut from_upstream, &mut to_client);
+    let _ = to_client.shutdown(Shutdown::Write);
+    let _ = up.join();
+    down.map(|_| ())
 }
 
 /// One connection: two directions, half-close propagated, both threads reaped.

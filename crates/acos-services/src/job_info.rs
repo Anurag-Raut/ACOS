@@ -143,9 +143,9 @@ const FIXED_TAIL_BYTES: usize = 5 * 8 + 2 * 4 + 3 * 8 + 6 * 4;
 ///
 /// # Errors
 ///
-/// A structured error for a truncated payload, a trigger-content-URI array
-/// (not modelled), or a payload that carries binders or file descriptors
-/// (the raw replay would be wrong for those).
+/// A structured error for a truncated payload, a malformed trigger-content-URI
+/// array, or a payload that carries binders or file descriptors (the raw replay
+/// would be wrong for those).
 pub fn read_job_info(parcel: &mut Parcel, last_arg: bool) -> Result<ParsedJobInfo> {
     let start = parcel.data_position();
     let mut facts = JobInfoFacts {
@@ -194,10 +194,23 @@ pub fn read_job_info(parcel: &mut Parcel, last_arg: bool) -> Result<ParsedJobInf
     // createTypedArray(TriggerContentUri.CREATOR).
     let trigger_uris = parcel.read_int32()?;
     if trigger_uris > 0 {
-        return Err(ServiceError::UnsupportedParcelable {
-            class: "android.app.job.JobInfo (trigger content URIs; the content-URI constraint is not modelled)"
-                .into(),
-        });
+        let count = usize::try_from(trigger_uris)
+            .map_err(|_| bad("trigger URI count is negative"))?;
+        if count > parcel.remaining() / 4 {
+            return Err(bad("trigger URI count runs past the parcel"));
+        }
+        for _ in 0..count {
+            match parcel.read_int32()? {
+                0 => {}
+                1 => {
+                    let _ = parcelable::read_payload(
+                        "android.app.job.JobInfo$TriggerContentUri",
+                        parcel,
+                    )?;
+                }
+                other => return Err(bad(format!("trigger URI presence {other}"))),
+            }
+        }
     }
     facts.trigger_uri_count = trigger_uris.max(0);
     let _trigger_update_delay = parcel.read_int64()?;
@@ -642,9 +655,87 @@ mod tests {
         with_trigger.write_int32(0);
         with_trigger.write_int32(1);
         with_trigger.set_data_position(0);
+        assert!(
+            read_job_info(&mut with_trigger, true).is_err(),
+            "a trigger array with no element is refused"
+        );
+    }
+
+    fn write_trigger_job(parcel: &mut Parcel, trigger_uris: &[(&str, i32)], presence: i32) {
+        parcel.write_int32(21);
+        parcel.write_int32(-1);
+        parcel.write_int32(-1);
+        parcel.write_int32(0);
+        parcel.write_string16("android.content.ComponentName").unwrap();
+        parcel.write_string16("dev.acos.app").unwrap();
+        parcel.write_string16("dev.acos.app.TriggerJob").unwrap();
+        parcel.write_int32(0);
+        parcel.write_int32(0);
+        parcel.write_int32(i32::try_from(trigger_uris.len()).unwrap());
+        for (uri, flags) in trigger_uris {
+            parcel.write_int32(presence);
+            if presence == 1 {
+                parcel.write_int32(1); // Uri type StringUri
+                parcel.write_string8(uri).unwrap();
+                parcel.write_int32(*flags);
+            }
+        }
+        parcel.write_int64(500); // trigger update delay
+        parcel.write_int64(1_000); // trigger max delay
+        parcel.write_int32(0); // no NetworkRequest
+        parcel.write_int64(-1);
+        parcel.write_int64(-1);
+        parcel.write_int64(-1);
+        parcel.write_int64(0);
+        parcel.write_int64(0);
+        parcel.write_int32(0);
+        parcel.write_int32(0);
+        parcel.write_int64(0);
+        parcel.write_int64(0);
+        parcel.write_int64(30_000);
+        parcel.write_int32(1);
+        parcel.write_int32(0);
+        parcel.write_int32(1);
+        parcel.write_int32(0);
+        parcel.write_int32(0);
+        parcel.write_int32(0);
+    }
+
+    #[test]
+    fn decodes_trigger_content_uris_and_refuses_a_malformed_array() {
+        let mut parcel = Parcel::new();
+        write_trigger_job(
+            &mut parcel,
+            &[
+                ("content://media/external/images/media", 1),
+                ("content://media/external/video/media", 0),
+            ],
+            1,
+        );
+        let bytes = parcel.marshall();
+        let mut read_back = Parcel::new();
+        read_back.unmarshall(&bytes);
+        let parsed = read_job_info(&mut read_back, true).expect("decodes trigger URIs");
+        assert_eq!(parsed.facts.id, 21);
+        assert_eq!(parsed.facts.trigger_uri_count, 2);
+        assert_eq!(parsed.facts.min_latency_ms, 0);
+        assert_eq!(parsed.facts.initial_backoff_ms, 30_000);
+        assert_eq!(parsed.facts.has_late_constraint, true);
+        assert_eq!(parsed.raw, bytes, "the trigger array bytes are kept verbatim");
+        assert_eq!(read_back.data_position(), read_back.data_size());
+
+        let mut malformed = Parcel::new();
+        write_trigger_job(
+            &mut malformed,
+            &[("content://media/external/images/media", 1)],
+            2,
+        );
+        let bad_bytes = malformed.marshall();
+        let mut bad = Parcel::new();
+        bad.unmarshall(&bad_bytes);
         assert!(matches!(
-            read_job_info(&mut with_trigger, true),
-            Err(ServiceError::UnsupportedParcelable { .. })
+            read_job_info(&mut bad, true),
+            Err(ServiceError::BadRequest { .. })
         ));
     }
 

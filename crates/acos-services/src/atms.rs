@@ -26,7 +26,7 @@ use acos_protocol::{Event, LifecycleState};
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, PendingDelivery, ServiceObject, Wiring};
 use crate::parcelable;
-use crate::value::{Parcelable, Value};
+use crate::value::{Bundle, Parcelable, Value};
 
 /// Activity lifecycle state (the mini-ATMS's authoritative model).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -329,6 +329,9 @@ pub const SCREEN_ORIENTATION_FULL_USER: i32 = 13;
 /// Locked to the current rotation.
 pub const SCREEN_ORIENTATION_LOCKED: i32 = 14;
 
+/// `Process.INVALID_UID`.
+pub const INVALID_UID: i32 = -1;
+
 /// Whether `requested_orientation` is a valid API 34 orientation constant.
 ///
 /// `SCREEN_ORIENTATION_UNSET` (-2) is an internal sentinel, not an app request;
@@ -422,6 +425,16 @@ pub struct ActivityRecord {
     pub result_delivered: bool,
     /// `IActivityClientController.onBackPressed` arrived for this token (ROT7).
     pub back_pressed: bool,
+    /// `ActivityRecord.launchedFromUid` (`Process.INVALID_UID` when unknown).
+    pub launched_from_uid: i32,
+    /// `ActivityRecord.mShareIdentity` (`ActivityOptions.setShareIdentityEnabled`).
+    pub share_identity: bool,
+    /// `ActivityRecord.mShowWhenLocked`.
+    pub show_when_locked: bool,
+    /// `ActivityRecord.mTurnScreenOn`.
+    pub turn_screen_on: bool,
+    /// `ActivityRecord.mEnableRecentsScreenshot`.
+    pub recents_screenshot_enabled: bool,
 }
 
 impl ActivityRecord {
@@ -443,8 +456,24 @@ impl ActivityRecord {
             result_data: None,
             result_delivered: false,
             back_pressed: false,
+            launched_from_uid: INVALID_UID,
+            share_identity: false,
+            show_when_locked: false,
+            turn_screen_on: false,
+            recents_screenshot_enabled: true,
         }
     }
+}
+
+/// Saved state an activity reported in `activityStopped`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SavedInstanceState {
+    /// `mIcicle` (`Bundle` saved instance state).
+    pub state: Option<Bundle>,
+    /// `mPersistentState` (`PersistableBundle`).
+    pub persistent_state: Option<Bundle>,
+    /// Task description (`CharSequence` plain text).
+    pub description: Option<String>,
 }
 
 /// One typed lifecycle event.
@@ -580,6 +609,8 @@ pub struct AtmsState {
     pub processes: Vec<ProcessRecord>,
     /// Activity records (V1: one).
     pub activities: Vec<ActivityRecord>,
+    /// Saved state reported by `activityStopped`, keyed by activity token.
+    pub saved_instance_states: std::collections::BTreeMap<u64, SavedInstanceState>,
     /// Typed event stream.
     pub events: Vec<LifecycleEvent>,
     /// Protocol event stream (with seq/timestamp).
@@ -697,6 +728,10 @@ pub struct AtmsState {
     /// task stack for later `NEW_TASK` / Launcher switches.
     pub primary_activity: Option<(String, String)>,
     pub expected_guest_activities: std::collections::VecDeque<(String, i32)>,
+    /// Host-minted activity tokens (`acos.launch` mint code 4) the guest has
+    /// not reported back yet. Only these (and guest-tagged tokens or recorded
+    /// launches) may be adopted; an arbitrary id still fails.
+    pub host_minted_activity_tokens: std::collections::BTreeSet<u64>,
     pub uimode: Option<std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>>,
 }
 
@@ -707,6 +742,7 @@ impl AtmsState {
         Self {
             processes: Vec::new(),
             activities: Vec::new(),
+            saved_instance_states: std::collections::BTreeMap::new(),
             events: Vec::new(),
             protocol_events: Vec::new(),
             transactions: Vec::new(),
@@ -741,7 +777,16 @@ impl AtmsState {
             primary_package: None,
             primary_activity: None,
             expected_guest_activities: std::collections::VecDeque::new(),
+            host_minted_activity_tokens: std::collections::BTreeSet::new(),
             uimode: None,
+        }
+    }
+
+    /// Record a host-minted activity token the guest requested for a local
+    /// launch. The first callback for it adopts it like a guest tag.
+    pub fn note_host_minted_activity_token(&mut self, token: u64) {
+        if token != 0 {
+            self.host_minted_activity_tokens.insert(token);
         }
     }
 
@@ -1465,7 +1510,13 @@ impl AtmsState {
         let index = if let Some(index) = self.activities.iter().position(|a| a.token == token) {
             index
         } else {
-            self.activities.push(ActivityRecord::new(token, activity));
+            let launch = self.ams.launch_facts_for(token);
+            let mut record = ActivityRecord::new(token, activity);
+            if let Some(facts) = launch {
+                record.launched_from_uid = facts.launched_from_uid;
+                record.share_identity = facts.share_identity;
+            }
+            self.activities.push(record);
             self.activities.len() - 1
         };
         self.seed_activity_orientation(token);
@@ -1622,10 +1673,11 @@ impl AtmsState {
         // and the guest is now materialising. Anything else stays an error: an
         // arbitrary number must never become an activity.
         let guest_binder = token & GUEST_JAVA_BINDER_TAG != 0;
+        let host_minted = self.host_minted_activity_tokens.remove(&token);
         let mut adopted_task = None;
         let (name, placeholder) = match self.ams.adopt_launch_token(token) {
             Some((old, class)) => (class, Some(old)),
-            None if guest_binder => {
+            None if guest_binder || host_minted => {
                 let mut adopted_name = "activity".to_string();
                 if process_tag_of(token) == PRIMARY_PROCESS_TAG
                     && !self
@@ -1661,7 +1713,7 @@ impl AtmsState {
             }
             None => {
                 atms_trace(format!(
-                    "adopt-rejected token={token:#x} (not guest-tagged, no recorded launch)"
+                    "adopt-rejected token={token:#x} (not guest-tagged or host-minted, no recorded launch)"
                 ));
                 return false;
             }
@@ -1677,6 +1729,10 @@ impl AtmsState {
         if let Some(task_id) = adopted_task {
             adopted.task_id = task_id;
         }
+        if let Some(facts) = self.ams.launch_facts_for(token) {
+            adopted.launched_from_uid = facts.launched_from_uid;
+            adopted.share_identity = facts.share_identity;
+        }
         self.activities.push(adopted);
         self.seed_activity_orientation(token);
         self.log_event(
@@ -1688,7 +1744,7 @@ impl AtmsState {
         // `no activity for token 0x0`, so a live run must show it directly.
         eprintln!("acos-services: ActivityManagerAdopt token={token:#x} activity={name}");
         atms_trace(format!(
-            "adopted token={token:#x} activity={name} placeholder={placeholder:?} guest_tagged={guest_binder}"
+            "adopted token={token:#x} activity={name} placeholder={placeholder:?} guest_tagged={guest_binder} host_minted={host_minted}"
         ));
         true
     }
@@ -2127,6 +2183,64 @@ impl AtmsState {
         Ok(self.current_requested_orientation(token))
     }
 
+    fn live_activity_index(&mut self, token: u64) -> Option<usize> {
+        if token == 0 {
+            return None;
+        }
+        let index = self
+            .activities
+            .iter()
+            .position(|a| a.token == token)
+            .or_else(|| {
+                if self.adopt_activity(token) {
+                    self.activities.iter().position(|a| a.token == token)
+                } else {
+                    None
+                }
+            })?;
+        let record = &self.activities[index];
+        if record.finished || record.lifecycle == ActivityLifecycle::Destroyed {
+            return None;
+        }
+        Some(index)
+    }
+
+    /// `IActivityClientController.setShowWhenLocked`.
+    pub fn set_show_when_locked(&mut self, token: u64, show_when_locked: bool) {
+        if let Some(index) = self.live_activity_index(token) {
+            self.activities[index].show_when_locked = show_when_locked;
+        }
+    }
+
+    /// `IActivityClientController.setTurnScreenOn`.
+    pub fn set_turn_screen_on(&mut self, token: u64, turn_screen_on: bool) {
+        if let Some(index) = self.live_activity_index(token) {
+            self.activities[index].turn_screen_on = turn_screen_on;
+        }
+    }
+
+    /// `IActivityClientController.setRecentsScreenshotEnabled`.
+    pub fn set_recents_screenshot_enabled(&mut self, token: u64, enabled: bool) {
+        if let Some(index) = self.live_activity_index(token) {
+            self.activities[index].recents_screenshot_enabled = enabled;
+        }
+    }
+
+    /// Resolve `IActivityClientController.getLaunchedFromUid(IBinder token)`.
+    pub fn get_launched_from_uid(&mut self, token: u64, caller_uid: u32) -> i32 {
+        let Some(index) = self.live_activity_index(token) else {
+            return INVALID_UID;
+        };
+        let record = &self.activities[index];
+        let internal = crate::permissions::app_id(caller_uid) == crate::permissions::SYSTEM_UID;
+        let own = u32::try_from(record.launched_from_uid).ok() == Some(caller_uid);
+        if internal || record.share_identity || own {
+            record.launched_from_uid
+        } else {
+            INVALID_UID
+        }
+    }
+
     /// Report `activityResumed`.
     ///
     /// The app reporting a resume is proof that `onCreate`/`onStart`/`onResume`
@@ -2141,6 +2255,7 @@ impl AtmsState {
             self.activities[index].resumed = false;
             return Ok(());
         }
+        self.saved_instance_states.remove(&token);
         match self.activities[index].lifecycle {
             ActivityLifecycle::Uncreated => {
                 self.transition(token, Transition::Create)?;
@@ -2383,6 +2498,7 @@ impl AtmsState {
             .iter()
             .any(|a| a.token == next && !a.finished);
         if !alive {
+            self.relaunch_dead_activity(next);
             return;
         }
         self.withdraw_pending_pause_stop(next_tag, next);
@@ -2394,6 +2510,46 @@ impl AtmsState {
         self.mark_process_active(next_tag);
         self.mark_process_active(finished_tag);
         self.recompute_orientation_for_top();
+    }
+
+    /// Relaunch the previous activity of a task when its process has died.
+    ///
+    /// Stock ATMS keeps the task's `ActivityRecord` after a process death and
+    /// starts its process again with the saved instance state when it returns
+    /// to the top. ACOS drops the ATMS record on process death, so the launch
+    /// facts and saved state kept in `AmsState`/`AtmsState` rebuild the launch.
+    fn relaunch_dead_activity(&mut self, token: u64) {
+        let tag = self.activity_tag(token);
+        let Some(facts) = self.ams.launch_facts_for(token).cloned() else {
+            self.log_event(
+                "ActivityManagerLifecycle",
+                acos_protocol::LogLevel::Debug,
+                format!("tag={tag} token={token:#x} dead activity has no launch facts; not relaunched"),
+            );
+            return;
+        };
+        if tag == PRIMARY_PROCESS_TAG {
+            self.log_event(
+                "ActivityManagerLifecycle",
+                acos_protocol::LogLevel::Warn,
+                format!("tag={tag} token={token:#x} primary activity died; not relaunched"),
+            );
+            return;
+        }
+        let saved = self.saved_instance_states.get(&token).cloned().unwrap_or_default();
+        let mut launch = facts;
+        launch.token = token;
+        launch.state = saved.state;
+        launch.persistent_state = saved.persistent_state;
+        self.ams
+            .request_process(&launch.package, &launch.class, "relaunchActivity");
+        self.ams.pending_launches.push(launch);
+        self.previous_top = None;
+        self.log_event(
+            "ActivityManagerLifecycle",
+            acos_protocol::LogLevel::Info,
+            format!("tag={tag} token={token:#x} relaunching activity after process death"),
+        );
     }
 
     /// U4: when the top process dies, its activities are gone; resume the
@@ -2457,7 +2613,24 @@ impl AtmsState {
     /// Destroyed` on proc-b's finish). AOSP's answer is the honest one; ACOS
     /// must not turn it into a structured error.
     pub fn activity_stopped(&mut self, token: u64, saved_clicks: Option<u32>) -> Result<()> {
-        let index = self.ensure_known(token)?;
+        self.activity_stopped_with_state(token, SavedInstanceState::default(), saved_clicks)
+    }
+
+    /// Report `activityStopped` with the state bundle the app saved.
+    pub fn activity_stopped_with_state(
+        &mut self,
+        token: u64,
+        saved: SavedInstanceState,
+        saved_clicks: Option<u32>,
+    ) -> Result<()> {
+        let Some(index) = self.activities.iter().position(|a| a.token == token) else {
+            self.log_event(
+                "ActivityManagerStopped",
+                acos_protocol::LogLevel::Debug,
+                format!("token={token:#x} unknown record; stop ignored (stock logs and returns)"),
+            );
+            return Ok(());
+        };
         if self.activities[index].lifecycle == ActivityLifecycle::Destroyed {
             self.log_event(
                 "ActivityManagerStopped",
@@ -2466,26 +2639,32 @@ impl AtmsState {
             );
             return Ok(());
         }
-        // SYSUI4: AOSP's `ActivityRecord.activityStopped` only accepts a stop
-        // while the record is stopping (`isStopping`); for anything else it logs
-        // "Activity reported stop, but no longer stopping" and returns. The
-        // guest produces that order itself: `handleStopActivity` defers the
-        // report into a `PendingTransactionActions.StopInfo` runnable, so when
-        // the caller is resumed by its result delivery before that runnable
-        // runs, its stop arrives for a `Resumed` record. With a
-        // start-then-finish-in-`onCreate` dialog this is the normal order, not
-        // an app error (`sysui1-permission-pregranted` measured
-        // `illegal transition Stop from Resumed`).
-        if self.activities[index].lifecycle == ActivityLifecycle::Resumed {
+        if !matches!(
+            self.activities[index].lifecycle,
+            ActivityLifecycle::Started | ActivityLifecycle::Paused
+        ) {
             self.log_event(
                 "ActivityManagerStopped",
                 acos_protocol::LogLevel::Debug,
                 format!(
-                    "token={token:#x} stop for a resumed activity ignored (stock: no longer \
-                     stopping)"
+                    "token={token:#x} stop for {:?} ignored (stock: no longer stopping)",
+                    self.activities[index].lifecycle
                 ),
             );
             return Ok(());
+        }
+        if saved.state.is_some() {
+            let entry = self.saved_instance_states.entry(token).or_default();
+            entry.state = saved.state;
+            if saved.description.is_some() {
+                entry.description = saved.description;
+            }
+        }
+        if saved.persistent_state.is_some() {
+            self.saved_instance_states
+                .entry(token)
+                .or_default()
+                .persistent_state = saved.persistent_state;
         }
         if let Some(clicks) = saved_clicks {
             self.save_instance_state(token, clicks);
@@ -2496,6 +2675,7 @@ impl AtmsState {
     /// Report `activityDestroyed`.
     pub fn activity_destroyed(&mut self, token: u64) -> Result<()> {
         self.ensure_known(token)?;
+        self.saved_instance_states.remove(&token);
         self.transition(token, Transition::Destroy)?;
         self.discard_queued_orientation_for(token);
         // MPROC7: the activity is gone; the result it set (if any) is final and
@@ -2687,6 +2867,7 @@ impl AtmsState {
         }
         self.activities[index].finished = true;
         self.activities[index].result_code = result_code;
+        self.saved_instance_states.remove(&token);
         if result_data.is_some() {
             self.activities[index].result_data = result_data;
         }
@@ -2791,6 +2972,16 @@ impl AtmsState {
                     "result for token={caller:#x} belongs to process {tag}, which is not attached"
                 ),
             );
+            // A result to a caller whose process died is stock's relaunch case:
+            // the activity comes back with its saved instance state instead of
+            // the result being dropped. Mark it delivered so activityDestroyed's
+            // second call cannot queue a duplicate launch.
+            if tag != PRIMARY_PROCESS_TAG && self.ams.launch_facts_for(caller).is_some() {
+                self.relaunch_dead_activity(caller);
+                if let Some(record) = self.activities.get_mut(index) {
+                    record.result_delivered = true;
+                }
+            }
             return;
         }
         let data_intent = match data {
@@ -3647,6 +3838,13 @@ impl AtmsService {
             return;
         };
         state.process_started(tag, package, uid, pid);
+    }
+
+    /// Record a host-minted activity token the peer handed the guest.
+    pub fn note_host_minted_activity_token(&mut self, token: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.note_host_minted_activity_token(token);
+        }
     }
 
     /// MPROC7: the launch recorded for `package` that the host still owes,
@@ -4570,12 +4768,23 @@ impl AtmsService {
             }
             (AtmsInterface::ClientController, "activityStopped") => {
                 let token = binder_u64(args.first());
-                let bundle = args.get(1).and_then(Value::as_bundle);
-                let clicks = bundle
+                let state_bundle = typed_bundle(args.get(1));
+                let persistent_bundle = typed_bundle(args.get(2));
+                let description = crate::declared::char_sequence_arg(args, 3);
+                let clicks = state_bundle
+                    .as_ref()
                     .and_then(|b| b.get("clicks"))
                     .and_then(Value::as_int)
                     .and_then(|v| u32::try_from(v).ok());
-                state.activity_stopped(token, clicks)?;
+                state.activity_stopped_with_state(
+                    token,
+                    SavedInstanceState {
+                        state: state_bundle,
+                        persistent_state: persistent_bundle,
+                        description,
+                    },
+                    clicks,
+                )?;
                 Vec::new()
             }
             (AtmsInterface::ClientController, "activityDestroyed") => {
@@ -4615,26 +4824,11 @@ impl AtmsService {
                 state.finish_activity(token, result_code, result_data)?;
                 vec![Value::Bool(true)]
             }
-            (AtmsInterface::ClientController, "activityLocalRelaunch") => {
-                let token = binder_u64(args.first());
-                let saved = state
-                    .activities
-                    .iter()
-                    .find(|a| a.token == token)
-                    .map(|a| a.saved_clicks)
-                    .unwrap_or(0);
-                let mut tx = ClientTransaction::default();
-                tx.push(ClientTransactionItem::RelaunchActivity {
-                    saved_clicks: saved,
-                });
-                tx.push(ClientTransactionItem::LaunchActivity {
-                    activity: "dev.acos.fixtures.helloviews.MainActivity".into(),
-                });
-                tx.push(ClientTransactionItem::ResumeActivity);
-                state.schedule(token, tx)?;
-                Vec::new()
-            }
-            (AtmsInterface::ClientController, "activityRelaunched") => Vec::new(),
+            // `ActivityThread.handleRelaunchActivityLocally` already executes its
+            // own `ActivityRelaunchItem` + lifecycle request; the server only
+            // records that the local relaunch was requested.
+            (AtmsInterface::ClientController, "activityLocalRelaunch")
+            | (AtmsInterface::ClientController, "activityRelaunched") => Vec::new(),
             // K2/R3: read-only activity query.
             (AtmsInterface::ClientController, "getTaskForActivity") => {
                 let token = binder_u64(args.first());
@@ -4681,6 +4875,32 @@ impl AtmsService {
                 )?;
                 Vec::new()
             }
+            (AtmsInterface::ClientController, "getLaunchedFromUid") => {
+                let token = binder_u64(args.first());
+                vec![Value::Int(
+                    state.get_launched_from_uid(token, acos_parcel::calling_uid()),
+                )]
+            }
+            (AtmsInterface::ClientController, "setShowWhenLocked") => {
+                let token = binder_u64(args.first());
+                let show_when_locked = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                state.set_show_when_locked(token, show_when_locked);
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "setTurnScreenOn") => {
+                let token = binder_u64(args.first());
+                let turn_screen_on = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                state.set_turn_screen_on(token, turn_screen_on);
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "setRecentsScreenshotEnabled") => {
+                let token = binder_u64(args.first());
+                let enabled = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                state.set_recents_screenshot_enabled(token, enabled);
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "reportActivityFullyDrawn")
+            | (AtmsInterface::ClientController, "overridePendingTransition") => Vec::new(),
             (AtmsInterface::ClientController, "getRequestedOrientation") => {
                 let token = binder_u64(args.first());
                 let requested = state.requested_orientation(
@@ -4690,6 +4910,9 @@ impl AtmsService {
                 )?;
                 vec![Value::Int(requested)]
             }
+            (AtmsInterface::ClientController, "overrideActivityTransition")
+            | (AtmsInterface::ClientController, "clearOverrideActivityTransition")
+            | (AtmsInterface::ClientController, "overridePendingTransition") => Vec::new(),
             (AtmsInterface::ClientController, "willActivityBeVisible") => {
                 vec![Value::Bool(true)]
             }
@@ -4870,6 +5093,24 @@ impl ServiceObject for AtmsService {
 
 fn binder_u64(v: Option<&Value>) -> u64 {
     v.and_then(Value::as_binder).map(|b| b.0).unwrap_or(0)
+}
+
+/// The `Bundle` a nullable typed-object argument carries.
+///
+/// AIDL `writeTypedObject` with `Bundle.CREATOR` decodes to
+/// `TypedObject(Ordered { class: "android.os.Bundle", values: [Bundle(..)] })`;
+/// a null typed object decodes to `TypedObject(Null)`.
+fn typed_bundle(value: Option<&Value>) -> Option<Bundle> {
+    if let Some(bundle) = value.and_then(Value::as_bundle) {
+        return Some(bundle.clone());
+    }
+    let Some(Value::TypedObject(Parcelable::Ordered { class, values })) = value else {
+        return None;
+    };
+    if class != "android.os.Bundle" && class != "android.os.PersistableBundle" {
+        return None;
+    }
+    values.first().and_then(Value::as_bundle).cloned()
 }
 
 /// The app process tag a peer binder id names (MPROC4 step 3b).

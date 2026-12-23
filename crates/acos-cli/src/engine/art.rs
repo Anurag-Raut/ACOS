@@ -214,6 +214,9 @@ pub struct ArtSession {
     /// ADR-0029 item 4: the `services:` specs this session was launched with,
     /// kept so a `reset`/relaunch attaches the same modules.
     services: Vec<serde_json::Value>,
+    /// W-JDWP: host control socket path for the adbconnection provider; only
+    /// set when `acos serve --adb` launched this session.
+    jdwp_control: Option<PathBuf>,
     /// LAUNCHEXTRAS: the launch `Intent` this session was started with (action,
     /// data URI, typed extras). Kept so a `reset` relaunch carries the same
     /// Intent the scenario declared.
@@ -1792,6 +1795,24 @@ pub fn insets_mode_from_env() -> &'static str {
     }
 }
 
+fn services_request_webview_real(services: &[serde_json::Value]) -> bool {
+    let mut specs = acos_services::module::ModuleSpec::parse_list(
+        &serde_json::Value::Array(services.to_vec()),
+    )
+    .unwrap_or_default();
+    if specs.is_empty() {
+        if let Ok(raw) = std::env::var("ACOS_ART_SERVICES") {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                specs = acos_services::module::ModuleSpec::parse_list(&value).unwrap_or_default();
+            }
+        }
+    }
+    specs.iter().any(|spec| {
+        spec.id == acos_services::modules::webview::MODULE_ID
+            && spec.profile == acos_services::module::Profile::Real
+    })
+}
+
 fn services_request_network_real(services: &[serde_json::Value]) -> bool {
     let mut specs = acos_services::module::ModuleSpec::parse_list(
         &serde_json::Value::Array(services.to_vec()),
@@ -1808,6 +1829,28 @@ fn services_request_network_real(services: &[serde_json::Value]) -> bool {
         spec.id == acos_services::modules::network::MODULE_ID
             && spec.profile == acos_services::module::Profile::Real
     }) || acos_services::network::spike_override()
+}
+
+/// Read the final log dump of an ended guest (`logd-final.jsonl`) after `since`.
+pub(crate) fn read_log_dump(
+    artifacts: &Path,
+    since: u64,
+) -> (Vec<acos_art::LogEntry>, u64) {
+    let dump = artifacts.join("art-frames").join("logd-final.jsonl");
+    let text = std::fs::read_to_string(dump).unwrap_or_default();
+    let mut total = since;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let seq = row["seq"].as_u64().unwrap_or(0);
+        if seq > since {
+            total = total.max(seq);
+            entries.extend(serde_json::from_value(row).ok());
+        }
+    }
+    (entries, total)
 }
 
 impl ArtSession {
@@ -1986,6 +2029,8 @@ impl ArtSession {
             None,
             None,
             app_files,
+            None,
+            false,
         )
     }
 
@@ -2010,6 +2055,8 @@ impl ArtSession {
         rn_debug_http_host: Option<&str>,
         reuse_data: Option<&Path>,
         app_files: &[acos_protocol::AppFile],
+        jdwp_control: Option<&Path>,
+        wait_for_debugger: bool,
     ) -> Result<ArtSession, BackendError> {
         let start = zygote.map(|host| ZygoteStart {
             key: zygote_key_of(apk, insets, animations, extra_apks, theme, display_override),
@@ -2032,9 +2079,12 @@ impl ArtSession {
             rn_debug_http_host,
             reuse_data,
             app_files,
+            jdwp_control,
+            wait_for_debugger,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_inner(
         apk: &Path,
         extra_apks: &[PathBuf],
@@ -2051,6 +2101,8 @@ impl ArtSession {
         rn_debug_http_host: Option<&str>,
         reuse_data: Option<&Path>,
         app_files: &[acos_protocol::AppFile],
+        jdwp_control: Option<&Path>,
+        wait_for_debugger: bool,
     ) -> Result<ArtSession, BackendError> {
         // NET4: every session has an id. `acos serve` supplies its own (the id
         // a client addresses); a one-shot run gets one from this process, which
@@ -2128,6 +2180,22 @@ impl ArtSession {
                 hint: Some(ErrorCode::HostMemoryLow.hint().to_string()),
                 details: Some(denied.details()),
             });
+        }
+        if services_request_webview_real(services)
+            && acos_art::webview_socket::gate_enabled()
+        {
+            let cache = acos_webview::EngineCache::default_cache();
+            if let Err(error) = cache.ensure() {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::WebViewEngineUnavailable,
+                    detail: error.to_string(),
+                    hint: Some(ErrorCode::WebViewEngineUnavailable.hint().to_string()),
+                    details: Some(serde_json::json!({
+                        "cache": cache.root().display().to_string(),
+                        "fetch_command": "acos doctor --fetch-webview",
+                    })),
+                });
+            }
         }
         let binary = resolve_binary()?;
         let out = artifacts.join("art-frames");
@@ -2334,6 +2402,16 @@ impl ArtSession {
             (data.path().to_path_buf(), Some(data))
         };
         command.env(acos_art::launch::ENV_APP_DATA_DIR, &app_data);
+        if let Some(path) = jdwp_control {
+            command.env("ACOS_JDWP_CONTROL", path);
+        } else {
+            command.env_remove("ACOS_JDWP_CONTROL");
+        }
+        if wait_for_debugger {
+            command.env("ACOSLAUNCH_WAIT_FOR_DEBUGGER", "1");
+        } else {
+            command.env_remove("ACOSLAUNCH_WAIT_FOR_DEBUGGER");
+        }
         if !app_files.is_empty() {
             let package = read_apk_package(apk).ok_or_else(|| BackendError::Protocol {
                 code: ErrorCode::InvalidArgument,
@@ -2502,7 +2580,9 @@ impl ArtSession {
                     match reader.read_line(&mut line) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            if forward_stages && line.contains(": stage ") {
+                            if (forward_stages && line.contains(": stage "))
+                                || line.starts_with("acos-webview: engine download")
+                            {
                                 eprint!("{line}");
                             }
                             if let Some(file) = file.as_mut() {
@@ -2650,6 +2730,7 @@ impl ArtSession {
             density: 420,
             services: services.to_vec(),
             intent: intent.clone(),
+            jdwp_control: jdwp_control.map(Path::to_path_buf),
             modules: Vec::new(),
             module_rows: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             boot_image: None,
@@ -3730,21 +3811,7 @@ impl ArtSession {
         since: u64,
     ) -> Result<(Vec<acos_art::LogEntry>, u64), BackendError> {
         if self.closed || self.liveness().is_some() {
-            let dump = self.artifacts.join("art-frames").join("logd-final.jsonl");
-            let text = std::fs::read_to_string(dump).unwrap_or_default();
-            let mut total = since;
-            let mut entries = Vec::new();
-            for line in text.lines() {
-                let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
-                    continue;
-                };
-                let seq = row["seq"].as_u64().unwrap_or(0);
-                if seq > since {
-                    total = total.max(seq);
-                    entries.extend(serde_json::from_value(row).ok());
-                }
-            }
-            return Ok((entries, total));
+            return Ok(read_log_dump(&self.artifacts, since));
         }
         let mut reply = self.command(serde_json::json!({"cmd": "logs", "since": since}))?;
         let total = reply["total"].as_u64().unwrap_or(since);
@@ -4667,6 +4734,15 @@ impl ArtSession {
     /// daemon holds one bound frame per session, and a 1080x2209 PNG is ~9.5 MiB
     /// (D-M2/D-M6).
     fn absorb(&mut self, reply: &serde_json::Value) -> Result<(), BackendError> {
+        // The guest reports the resumed Activity on probe-bound replies, so a
+        // task switch (Home/Back) updates the session even on a tree-less reply.
+        if let Some(activity) = reply
+            .get("activity")
+            .and_then(|v| v.as_str())
+            .filter(|a| !a.is_empty())
+        {
+            self.activity = Some(activity.to_string());
+        }
         let raw_seq = reply.get("frame_seq").and_then(|v| v.as_u64());
         // A relaunched guest restarts its own sequence at 1; the engine's
         // sequence stays monotonic across the reset (see `seq_offset`).
@@ -7447,6 +7523,8 @@ impl SessionBackend for ArtSession {
                 self.rn_debug_http_host.as_deref(),
                 Some(&data_path),
                 &[],
+                self.jdwp_control.as_deref(),
+                false,
             ) {
                 Ok(session) => {
                     fresh = Some(session);
@@ -7700,6 +7778,8 @@ impl DeferredArtSession {
                 cfg.rn_debug_http_host.as_deref(),
                 None,
                 &cfg.app_files,
+                None,
+                false,
             )?;
             if let Ok(mut meta) = self.meta.lock() {
                 meta.session_id = Some(session.session_id().to_string());

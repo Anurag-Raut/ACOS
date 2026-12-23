@@ -94,8 +94,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public android.webkit.WebMessagePort[] createWebMessageChannel() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.createWebMessageChannel()[Landroid/webkit/WebMessagePort;");
+        return mCore.createWebMessageChannel();
     }
     @Override
     public void destroy() {
@@ -352,8 +351,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void postMessageToMainFrame(android.webkit.WebMessage p0, android.net.Uri p1) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.postMessageToMainFrame(Landroid/webkit/WebMessage;Landroid/net/Uri;)V");
+        mCore.postMessageToMainFrame(p0, p1);
     }
     @Override
     public void postUrl(java.lang.String p0, byte[] p1) {

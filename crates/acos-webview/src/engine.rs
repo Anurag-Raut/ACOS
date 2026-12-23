@@ -10,7 +10,8 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,6 +27,9 @@ pub const ENGINE_URL: &str = "https://storage.googleapis.com/chrome-for-testing-
 /// digest truncated as `f9032972…d153a`).
 pub const ENGINE_ZIP_SHA256: &str =
     "f90329720fb61e5a76da9b6b509b6ad12a484c9c5df0359403e935177c6d153a";
+/// Test/mirror seam: override only the download URL; the pinned SHA-256 still
+/// applies to every byte downloaded.
+pub const ENGINE_URL_ENV: &str = "ACOS_WEBVIEW_ENGINE_URL";
 /// Top-level directory inside the zip.
 pub const ENGINE_ZIP_DIR: &str = "chrome-headless-shell-linux64";
 /// The executable inside that directory.
@@ -73,16 +77,41 @@ pub struct Verified {
 #[derive(Debug, Clone)]
 pub struct EngineCache {
     root: PathBuf,
+    url: String,
+    zip_sha256: String,
 }
 
 impl EngineCache {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            url: ENGINE_URL.to_string(),
+            zip_sha256: ENGINE_ZIP_SHA256.to_string(),
+        }
     }
 
     /// [`cache_root`] in the current environment.
     pub fn default_cache() -> Self {
-        Self::new(cache_root())
+        let mut cache = Self::new(cache_root());
+        if let Ok(url) = std::env::var(ENGINE_URL_ENV) {
+            if !url.trim().is_empty() {
+                cache.url = url;
+            }
+        }
+        cache
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    #[cfg(test)]
+    fn with_pin(root: impl Into<PathBuf>, url: impl Into<String>, sha256: impl Into<String>) -> Self {
+        Self {
+            root: root.into(),
+            url: url.into(),
+            zip_sha256: sha256.into(),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -113,7 +142,7 @@ impl EngineCache {
     pub fn cached(&self) -> Option<Verified> {
         let marker: Verified =
             serde_json::from_slice(&std::fs::read(self.marker_path()).ok()?).ok()?;
-        if marker.version != ENGINE_VERSION || marker.zip_sha256 != ENGINE_ZIP_SHA256 {
+        if marker.version != ENGINE_VERSION || marker.zip_sha256 != self.zip_sha256 {
             return None;
         }
         let bin = self.binary();
@@ -136,16 +165,17 @@ impl EngineCache {
         })?;
         // Archive: reuse a cached copy, but only if it hashes to the pin.
         let zip = self.zip_path();
-        let good_zip = zip.exists() && sha256_file(&zip)? == ENGINE_ZIP_SHA256;
+        let good_zip = zip.exists() && sha256_file(&zip)? == self.zip_sha256;
         if !good_zip {
             let _ = std::fs::remove_file(&zip);
-            download(ENGINE_URL, &zip)?;
+            download(&self.url, &zip)?;
             let got = sha256_file(&zip)?;
-            if got != ENGINE_ZIP_SHA256 {
+            if got != self.zip_sha256 {
                 let _ = std::fs::remove_file(&zip);
                 return Err(Error::engine(format!(
-                    "engine checksum mismatch: {ENGINE_URL} hashed {got}, pinned {ENGINE_ZIP_SHA256}; \
-                     refusing to run an unverified engine"
+                    "engine checksum mismatch: {} hashed {got}, pinned {}; \
+                     refusing to run an unverified engine",
+                    self.url, self.zip_sha256
                 )));
             }
         }
@@ -170,8 +200,9 @@ impl EngineCache {
             .map_err(|e| Error::engine(format!("running unzip: {e}")))?;
         if !status.success() {
             return Err(Error::engine(format!(
-                "unzip failed with {status} for {}",
-                zip.display()
+                "unzip failed with {status} for {} (downloaded from {})",
+                zip.display(),
+                self.url
             )));
         }
         let _ = std::fs::remove_file(&staged_zip);
@@ -179,7 +210,8 @@ impl EngineCache {
         if !probe.contains(ENGINE_VERSION) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(Error::engine(format!(
-                "downloaded engine reports {probe:?}, expected {ENGINE_VERSION}"
+                "downloaded engine from {} reports {probe:?}, expected {ENGINE_VERSION}",
+                self.url
             )));
         }
         // Publish: replace the (untrusted) install dir with the staging dir.
@@ -191,7 +223,7 @@ impl EngineCache {
         let bin = final_dir.join(ENGINE_BIN);
         let marker = Verified {
             version: ENGINE_VERSION.to_string(),
-            zip_sha256: ENGINE_ZIP_SHA256.to_string(),
+            zip_sha256: self.zip_sha256.clone(),
             binary_size: std::fs::metadata(&bin)
                 .map_err(|e| Error::engine(format!("stat {}: {e}", bin.display())))?
                 .len(),
@@ -233,7 +265,8 @@ pub fn version_of(binary: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Download `url` to `dest` with curl (streamed, resumable-free, atomic rename).
+/// Download `url` to `dest` with curl, reporting progress on stderr and naming
+/// the URL and reason on failure.
 fn download(url: &str, dest: &Path) -> Result<()> {
     let tmp = dest.with_extension("zip.part");
     let _ = std::fs::remove_file(&tmp);
@@ -241,21 +274,86 @@ fn download(url: &str, dest: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)
             .map_err(|e| Error::engine(format!("creating {}: {e}", parent.display())))?;
     }
-    let status = Command::new("curl")
-        .args(["-fL", "--retry", "3", "--connect-timeout", "20"])
+    eprintln!(
+        "acos-webview: engine download: fetching {url} -> {}",
+        dest.display()
+    );
+    let mut child = Command::new("curl")
+        .args([
+            "-fL",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "20",
+            "--silent",
+            "--show-error",
+        ])
         .arg("-o")
         .arg(&tmp)
         .arg(url)
-        .status()
-        .map_err(|e| Error::engine(format!("running curl: {e}")))?;
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::engine(format!("downloading {url} failed: cannot run curl: {e}")))?;
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_string(&mut text);
+        }
+        text
+    });
+    let started = Instant::now();
+    let mut last_report = Instant::now();
+    let mut last_bytes = 0u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let bytes = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                if (bytes > 0 && last_bytes == 0) || last_report.elapsed() >= Duration::from_secs(1)
+                {
+                    eprintln!(
+                        "acos-webview: engine download: {:.1} MiB downloaded",
+                        bytes as f64 / (1024.0 * 1024.0)
+                    );
+                    last_report = Instant::now();
+                    last_bytes = bytes;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_reader.join();
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::engine(format!(
+                    "downloading {url} failed: cannot observe curl: {e}"
+                )));
+            }
+        }
+    };
+    let stderr = stderr_reader.join().unwrap_or_default();
+    let reason = stderr.trim();
     if !status.success() {
         let _ = std::fs::remove_file(&tmp);
         return Err(Error::engine(format!(
-            "downloading {url} failed with {status}"
+            "downloading {url} failed: {status}{}",
+            if reason.is_empty() {
+                String::new()
+            } else {
+                format!(": {reason}")
+            }
         )));
     }
+    let bytes = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     std::fs::rename(&tmp, dest)
-        .map_err(|e| Error::engine(format!("installing {}: {e}", dest.display())))?;
+        .map_err(|e| Error::engine(format!("installing {} from {url}: {e}", dest.display())))?;
+    eprintln!(
+        "acos-webview: engine download: complete: {:.1} MiB in {:.1}s from {url}",
+        bytes as f64 / (1024.0 * 1024.0),
+        started.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -290,6 +388,148 @@ fn now_utc() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn stored_zip(name: &str, data: &[u8], mode: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let crc = crc32(data);
+        let size = data.len() as u32;
+        let name_bytes = name.as_bytes();
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(mode << 16).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        let cd_size = out.len() as u32 - cd_offset;
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn serve_once(
+        response: Vec<u8>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local HTTP server");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        (
+            format!("http://{addr}/chrome-headless-shell-linux64.zip"),
+            handle,
+        )
+    }
+
+    fn http_response(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn failed_download_names_the_url_and_reason() {
+        let root = std::env::temp_dir().join(format!(
+            "acos-wv-download-fail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (url, server) = serve_once(http_response("404 Not Found", b"missing"));
+        let cache = EngineCache::with_pin(&root, &url, ENGINE_ZIP_SHA256);
+        let error = cache.ensure().expect_err("404 must fail the download");
+        let text = error.to_string();
+        assert!(text.contains(&url), "error must name the URL: {text}");
+        assert!(
+            text.contains("404") || text.contains("failed"),
+            "error must name the reason: {text}"
+        );
+        server.join().expect("server thread");
+        assert!(!cache.zip_path().exists(), "partial download is removed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_installs_a_verified_local_engine_and_is_idempotent() {
+        let root = std::env::temp_dir().join(format!(
+            "acos-wv-download-ok-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let script = format!(
+            "#!/bin/sh\necho \"Google Chrome for Testing {ENGINE_VERSION}\"\n"
+        );
+        let name = format!("{ENGINE_ZIP_DIR}/{ENGINE_BIN}");
+        let zip = stored_zip(&name, script.as_bytes(), 0o100755);
+        let sha = hex::encode(Sha256::digest(&zip));
+        let (url, server) = serve_once(http_response("200 OK", &zip));
+        let cache = EngineCache::with_pin(&root, &url, &sha);
+        let bin = cache.ensure().expect("local engine install");
+        assert_eq!(bin, cache.binary());
+        assert!(cache.cached().is_some());
+        assert!(cache.installed_version().unwrap().contains(ENGINE_VERSION));
+        assert!(!cache.zip_path().exists(), "archive is removed after install");
+        let again = cache.ensure().expect("second ensure uses the cache");
+        assert_eq!(again, bin);
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn cache_root_follows_the_acos_rule() {

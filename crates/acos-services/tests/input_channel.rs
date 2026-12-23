@@ -85,7 +85,7 @@ fn golden_motion(
     // pointer[0] at 0xa8: properties then PointerCoords (136 bytes)
     wi32(&mut b, 0xa8, 0); // id
     wi32(&mut b, 0xac, 1); // toolType = FINGER
-    wi64(&mut b, 0xb0, 0b111111); // axes X,Y,PRESSURE,SIZE,TOUCH_MAJOR,TOUCH_MINOR
+    wi64(&mut b, 0xb0, 0xfc00_0000_0000_0000u64 as i64); // axes X,Y,PRESSURE,SIZE,TOUCH_MAJOR,TOUCH_MINOR (BitSet64)
     for (i, v) in [x, y, 1.0f32, 0.05, 0.1, 0.1].iter().enumerate() {
         wf32(&mut b, 0xb8 + i * 4, *v);
     }

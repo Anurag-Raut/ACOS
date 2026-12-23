@@ -14,6 +14,7 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     private final android.webkit.WebViewDelegate mDelegate;
     private AcosWebViewTransport.Transport mTransport;
     private AcosCookieManager mCookieManager;
+    private AcosServiceWorkerController mServiceWorkerController;
     private AcosStatics mStatics;
     private final AcosWebViewDatabase mDatabase = new AcosWebViewDatabase();
 
@@ -39,6 +40,13 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
             mCookieManager = new AcosCookieManager(this);
         }
         return mCookieManager;
+    }
+
+    synchronized AcosServiceWorkerController serviceWorkerController() {
+        if (mServiceWorkerController == null) {
+            mServiceWorkerController = new AcosServiceWorkerController();
+        }
+        return mServiceWorkerController;
     }
 
     synchronized AcosStatics statics() {
@@ -75,8 +83,7 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     }
     @Override
     public android.webkit.ServiceWorkerController getServiceWorkerController() {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewFactoryProvider.getServiceWorkerController()Landroid/webkit/ServiceWorkerController;");
+        return serviceWorkerController();
     }
     @Override
     public android.webkit.WebViewFactoryProvider.Statics getStatics() {

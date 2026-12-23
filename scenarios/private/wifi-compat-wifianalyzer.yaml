@@ -34,7 +34,7 @@ steps:
       activity: com.vrem.wifianalyzer.MainActivity
       clear_state: true
   - wait_for:
-      selector: {text: {contains: "WiFiAnalyzer"}}
+      selector: {text: {contains: "Access Points"}}
       timeout_ms: 60000
   - wait_for:
       selector: {text: {contains: "AndroidWifi"}}

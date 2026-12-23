@@ -621,9 +621,13 @@ pub fn write_window_info(
     parcel.write_int32(top);
     parcel.write_int32(right);
     parcel.write_int32(bottom);
-    // `writeCharSequence(null)`: no span marker, then a null string.
-    parcel.write_int32(0);
-    parcel.write_int32(-1);
+    if let Some(title) = &window.title {
+        parcel.write_int32(1);
+        parcel.write_string8_opt(Some(title))?;
+    } else {
+        parcel.write_int32(0);
+        parcel.write_int32(-1);
+    }
     parcel.write_int64(0); // mAnchorId
     parcel.write_int64(0); // mTransitionTime
     parcel.write_int32(0); // child count
@@ -632,8 +636,12 @@ pub fn write_window_info(
     } else {
         -1
     }); // mConnectionId
-        // `writeParcelable(null)`: a null class name.
-    parcel.write_int32(-1);
+    if let Some(locales) = &window.locales {
+        parcel.write_string16("android.os.LocaleList")?;
+        parcel.write_string8_opt(Some(locales))?;
+    } else {
+        parcel.write_int32(-1);
+    }
     Ok(())
 }
 

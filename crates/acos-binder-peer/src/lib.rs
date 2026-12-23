@@ -36,7 +36,8 @@ pub use peer::{
 pub use protocol::{
     accept, close_frame_fds, listen, read_frame, write_frame, Frame, F_DEATH, F_HELLO, F_REF,
     F_REP, F_REQ, F_RSP, F_TXN, F_UNREF, MAX_PROCESSES, MAX_PROCESS_TAG, PING_TRANSACTION,
-    PROTOCOL_VERSION, REF_ACQUIRE, REF_RELEASE, RSP_DEAD, TAG_PRIMARY, TF_ONE_WAY, TF_STATUS_CODE,
+    PROTOCOL_VERSION, REF_ACQUIRE, REF_RELEASE, RSP_DEAD, SUI_BRIDGE_TRANSACTION, TAG_PRIMARY,
+    TF_ONE_WAY, TF_STATUS_CODE,
 };
 pub use serve::{
     refuse_frame, serve, serve_with_authorized_listeners, AuthorizedListeners, ServeOutcome,

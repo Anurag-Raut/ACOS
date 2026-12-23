@@ -740,6 +740,13 @@
           "type": "string"
         },
         {
+          "description": "The guest process is stopped at a breakpoint or suspend in an attached debugger.",
+          "enum": [
+            "STOPPED_BY_DEBUGGER"
+          ],
+          "type": "string"
+        },
+        {
           "description": "An assertion ran and did not hold.",
           "enum": [
             "ASSERTION_FAILED"
@@ -1023,6 +1030,13 @@
           "description": "The network relay (`acos-netd`) is down, so the session has **no** network: reported instead of a silent offline session or a fake success (fail closed, ADR-0030 amendment 3). The supervisor restarts `pasta` itself, so a retry after the relay is back succeeds.",
           "enum": [
             "NETWORK_UNAVAILABLE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The pinned WebView engine (`chrome-headless-shell`) could not be downloaded or verified before a `webview: real` session started. The message names the URL and the reason; `acos doctor --fetch-webview` installs it before the next launch.",
+          "enum": [
+            "WEBVIEW_ENGINE_UNAVAILABLE"
           ],
           "type": "string"
         },

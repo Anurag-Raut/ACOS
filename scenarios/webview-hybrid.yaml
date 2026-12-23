@@ -1,0 +1,84 @@
+version: 1
+name: webview-hybrid
+description: >-
+  A hybrid app page served by its own WebViewClient.shouldInterceptRequest from
+  APK assets on https://localhost: CSS, module script, fetch, 404, iframe and a
+  message channel both ways. Wrong target origin, missing assets and other
+  origins stay refused or bypassed.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: hybrid}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid page finished https://localhost/index.html"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid intercept GET /index.html main=true status=200"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid intercept GET /style.css main=false status=200"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid intercept GET /module.js main=false status=200"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid intercept GET /data.txt main=false status=200"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid intercept GET /missing.txt main=false status=404"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid intercept GET /frame.html main=false status=200"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid bypass GET http://127.0.0.1:1/outside main=false"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid port app<-page page-ready"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid port app<-page page-reply:app-on-port"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid summary css=rgb(7, 8, 9) module=module-ok fetch=hybrid-fetch-body missing=404|Not Found|missing:/missing.txt frame=hybrid-frame-body blocked=false fromApp=hello-from-app portFromApp=app-on-port outside=bypass"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid done"}
+      timeout_ms: 15000

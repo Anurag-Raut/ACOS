@@ -766,6 +766,8 @@
             .arg("11")
             .arg("-target")
             .arg("11")
+            .arg("-encoding")
+            .arg("UTF-8")
             .arg("-Xlint:-options")
             .arg("-cp")
             .arg(&android_jar)

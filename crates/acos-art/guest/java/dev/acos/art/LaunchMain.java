@@ -769,6 +769,17 @@ public final class LaunchMain {
         int runtime = initAndroidRuntime(sPkg);
         if (runtime < 0) throw new IllegalStateException("initAndroidRuntime -> " + runtime);
         System.out.println("ACOSLAUNCH MARK android-runtime ready rc=" + runtime);
+        if ("1".equals(System.getenv("ACOSLAUNCH_WAIT_FOR_DEBUGGER"))) {
+            System.out.println("ACOSLAUNCH MARK wait-for-debugger");
+            System.out.flush();
+            try {
+                android.os.Debug.waitForDebugger();
+            } catch (Throwable t) {
+                System.out.println("ACOSLAUNCH WARN wait-for-debugger failed " + unwrap(t));
+            }
+            System.out.println("ACOSLAUNCH MARK debugger-connected");
+            System.out.flush();
+        }
         // AOSP's process bootstrap: `ActivityThread.main` runs
         // `initializeMainlineModules()` once per app process, before
         // `Looper.prepareMainLooper()`/`attach()` and therefore long before
@@ -5078,6 +5089,13 @@ public final class LaunchMain {
         j.append("ACOSPROBE {\"seq\":").append(seq)
                 .append(",\"time\":").append(System.currentTimeMillis())
                 .append(",\"cause\":\"").append(cause).append('"');
+        String activityName = "";
+        try {
+            Object resumedNow = resumedActivity(sThread);
+            if (resumedNow != null) activityName = resumedNow.getClass().getName();
+        } catch (Throwable ignored) {
+        }
+        j.append(",\"activity\":\"").append(jesc(activityName)).append('"');
         if (sControlSession != null && !sControlSession.isEmpty()) {
             j.append(",\"session\":\"").append(jesc(sControlSession)).append('"');
         }
@@ -7432,8 +7450,8 @@ public final class LaunchMain {
                     + " token=" + tokenName(hostToken));
             System.out.flush();
         } else {
-            IBinder token = new android.os.Binder();
             try {
+                IBinder token = mintHostActivityToken();
                 Object tx = buildLaunchTransaction(sClient, token, app, sActivity);
                 launchOverCurrent(token, tx);
                 // ROT6: the Activity was launched, so it is the top of the task and the
@@ -9286,6 +9304,34 @@ public final class LaunchMain {
     }
 
     /**
+     * Ask the peer for a host-owned activity token (strong binder). The
+     * framework then treats the token as remote, so `recreate()` schedules the
+     * local relaunch instead of ignoring a local `Binder` token.
+     */
+    static IBinder mintHostActivityToken() throws Throwable {
+        Class<?> sm = Class.forName("android.os.ServiceManager");
+        Method get = sm.getDeclaredMethod("getService", String.class);
+        get.setAccessible(true);
+        IBinder launch = (IBinder) get.invoke(null, "acos.launch");
+        if (launch == null) throw new IllegalStateException("acos.launch binder is null");
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken("dev.acos.art.ILaunch");
+            if (!launch.transact(4, data, reply, 0)) {
+                throw new IllegalStateException("acos.launch mint transact returned false");
+            }
+            reply.readException();
+            IBinder token = reply.readStrongBinder();
+            if (token == null) throw new IllegalStateException("acos.launch mint returned null");
+            return token;
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    /**
      * W38: start the Activity the app asked for through the stock path.
      *
      * <p>The request has already been recorded host-side by
@@ -9303,7 +9349,7 @@ public final class LaunchMain {
         String pkg = cn.getPackageName();
         if (!sPkg.equals(pkg)) return false;
 
-        IBinder token = new android.os.Binder();
+        IBinder token = mintHostActivityToken();
         ApplicationInfo appInfo = buildAppInfo();
         Object activityInfo = buildActivityInfoNamed(appInfo, activity);
         Configuration[] cfg = currentAndOverrideConfig(null);
