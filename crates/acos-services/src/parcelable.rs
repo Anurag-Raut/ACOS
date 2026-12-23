@@ -1458,6 +1458,13 @@ pub static SPECS: &[ParcelableSpec] = &[
         verification: Verification::Curated,
     },
     ParcelableSpec {
+        class: "android.app.job.JobInfo$TriggerContentUri",
+        // `TriggerContentUri.writeToParcel` (API 34 framework dex): the Uri's
+        // bare payload (`mUri.writeToParcel`), then `writeInt(mFlags)`.
+        fields: &[FieldOp::Nested("android.net.Uri"), FieldOp::Int],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
         class: "com.android.internal.infra.AndroidFuture",
         fields: &[FieldOp::Int],
         verification: Verification::Curated,
