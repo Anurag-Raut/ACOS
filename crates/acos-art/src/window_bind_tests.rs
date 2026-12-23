@@ -348,6 +348,28 @@ fn a_cached_baseline_is_captured_again_when_c1_moved_on() {
 }
 
 #[test]
+fn a_strict_timeout_without_a_baseline_reports_no_pixel_claim() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let tap = s.act();
+    let b = s.open(app, "B");
+    s.draw(&mut a);
+    s.sample(0, "b", &[&a, &b]);
+    match s.settle_for(SettleMode::Strict, &tap, Duration::from_millis(80)) {
+        SettleEnd::Timeout { timing, .. } => {
+            assert_eq!(timing.reason.as_deref(), Some(WINDOW_UNDRAWN));
+            assert_eq!(timing.pixels_changed, None);
+        }
+        SettleEnd::Settled(settled) => panic!(
+            "bound tree by {} while B was undrawn",
+            settled.timing.bound
+        ),
+        _ => panic!("the guest did not run"),
+    }
+}
+
+#[test]
 fn strict_wait_leaves_pixels_changed_to_the_returned_frame() {
     let mut s = Scene::new();
     let app = s.session(0);

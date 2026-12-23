@@ -493,7 +493,8 @@ optional `settle` argument (`strict` default, `fast` navigation,
   `strict_rule:"event"`. Every strict input reply also states
   `settle.pixels_changed:true|false` against the pre-action capture (a
   no-visual-change tap is reported, not failed; `acos verify` records it in the
-  step's `settle` evidence). Since the owner decision of 2026-11-12 the
+  step's `settle` evidence). A strict timeout without a pre-action capture
+  reports `settle.pixels_changed: null`, never `true`. Since the owner decision of 2026-11-12 the
   pixel-unchanged guard is **off by default**: the four conditions above already
   prove the draw is after the action, and requiring different pixels only
   produced false timeouts. `ACOS_STRICT_SETTLE_PIXEL_GUARD=on` restores the P11

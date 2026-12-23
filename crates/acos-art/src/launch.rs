@@ -9235,24 +9235,20 @@ fn wait_for_event_settled(
                     // pre-action capture exactly like the shipped rule measures
                     // it, so `expect_change: true` still has to earn its pass on
                     // this bind (`false` fails it).
-                    let pixels_changed = match previous_hash {
-                        None => true,
-                        Some(previous) => {
-                            let current = {
-                                let state =
-                                    live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                                state.capture_latest().map(|c| c.pixel_hash)
-                            };
-                            current != Some(previous) && current.is_some()
-                        }
-                    };
+                    let pixels_changed = previous_hash.map(|previous| {
+                        let current = {
+                            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+                            state.capture_latest().map(|c| c.pixel_hash)
+                        };
+                        current != Some(previous) && current.is_some()
+                    });
                     if Instant::now() >= deadline {
                         return strict_event_timeout(
                             generation,
                             sample.seq,
                             first_change_ms,
                             "deadline".to_string(),
-                            Some(pixels_changed),
+                            pixels_changed,
                         );
                     }
                     let timing = SettleTiming {
@@ -9263,7 +9259,7 @@ fn wait_for_event_settled(
                         bound: "window-reshown",
                         rule: Some("event"),
                         reason: None,
-                        pixels_changed: Some(pixels_changed),
+                        pixels_changed,
                         task_finished: false,
                         window_reshown: Some((token, frame)),
                     };
@@ -9318,28 +9314,24 @@ fn wait_for_event_settled(
                         // caller's pre-action one), never assumed: it is what
                         // `expect_change: true` judges, so an unhandled tap must
                         // fail that claim on a measured `false` rather than a
-                        // hard-coded one. No pre-action capture (a tree request)
-                        // keeps the established conservative `true` = no claim.
-                        let pixels_changed = match previous_hash {
-                            None => true,
-                            Some(previous) => {
-                                let current = {
-                                    let state = live
-                                        .compositor
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    state.capture_latest().map(|c| c.pixel_hash)
-                                };
-                                current != Some(previous) && current.is_some()
-                            }
-                        };
+                        // hard-coded one. No pre-action capture reports `null`.
+                        let pixels_changed = previous_hash.map(|previous| {
+                            let current = {
+                                let state = live
+                                    .compositor
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                state.capture_latest().map(|c| c.pixel_hash)
+                            };
+                            current != Some(previous) && current.is_some()
+                        });
                         if Instant::now() >= deadline {
                             return strict_event_timeout(
                                 generation,
                                 sample.seq,
                                 first_change_ms,
                                 "deadline".to_string(),
-                                Some(pixels_changed),
+                                pixels_changed,
                             );
                         }
                         let timing = SettleTiming {
@@ -9350,7 +9342,7 @@ fn wait_for_event_settled(
                             bound: "unhandled-input",
                             rule: Some("event"),
                             reason: Some(SETTLE_UNHANDLED_INPUT.to_string()),
-                            pixels_changed: Some(pixels_changed),
+                            pixels_changed,
                             task_finished: false,
                             window_reshown: None,
                         };
@@ -9555,19 +9547,16 @@ fn wait_for_event_settled(
             );
         }
         if Instant::now() >= deadline {
-            // A timeout must still state the pixel fact (true|false), even when
-            // no candidate sample was valid. Recompute against the pre-action
-            // capture; a tree request has no pre-action capture and reports
-            // `true` (no pixel claim).
-            let pixels_changed = last_pixels_changed.unwrap_or_else(|| match previous_hash {
-                None => true,
-                Some(previous) => {
+            // A timeout states the measured pixel fact when a baseline exists;
+            // without a pre-action capture it reports `null`, never `true`.
+            let pixels_changed = last_pixels_changed.or_else(|| {
+                previous_hash.map(|previous| {
                     let current = {
                         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
                         state.capture_latest().map(|c| c.pixel_hash)
                     };
                     current != Some(previous) && current.is_some()
-                }
+                })
             });
             trace_host(
                 probe_state,
@@ -9584,7 +9573,7 @@ fn wait_for_event_settled(
                     bound: "timeout",
                     rule: Some("event"),
                     reason: Some(last_reason),
-                    pixels_changed: Some(pixels_changed),
+                    pixels_changed,
                     task_finished: false,
                     window_reshown: None,
                 },
