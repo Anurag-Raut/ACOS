@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use acos_parcel::BinderId;
-use acos_services::ams::{IntentFacts, START_SUCCESS};
+use acos_services::ams::{IntentFacts, START_DELIVERED_TO_TOP, START_SUCCESS};
 use acos_services::atms::AtmsState;
 use acos_services::client_transaction::{
     self as ctx, activity_result_item, destroy_item, encode, intent, launch_transaction,
@@ -507,7 +507,7 @@ fn single_top_to_the_top_activity_records_a_new_intent_not_a_launch() {
         atms.ams
             .start_activity(&with_flag, 0, 0, -1)
             .expect("singleTop startActivity"),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     assert!(
         atms.ams.pending_launches.is_empty(),

@@ -18,8 +18,68 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".DetailActivity" android:exported="true" />
+        <activity android:name=".FlagActivity" android:exported="false" />
+        <activity android:name=".ReorderAActivity" android:exported="false" />
+        <activity android:name=".ReorderBActivity" android:exported="false" />
+        <activity android:name=".TaskAActivity" android:exported="false" />
+        <activity android:name=".TaskBActivity" android:exported="false" />
+        <activity android:name=".DocActivity" android:exported="false" />
         <activity
-            android:name=".DetailActivity"
-            android:exported="true" />
+            android:name=".ManifestNoHistoryActivity"
+            android:exported="false"
+            android:noHistory="true" />
+        <activity
+            android:name=".ManifestExcludedActivity"
+            android:exported="false"
+            android:excludeFromRecents="true" />
+        <activity
+            android:name=".ManifestDocActivity"
+            android:exported="false"
+            android:documentLaunchMode="intoExisting"
+            android:maxRecents="2" />
+        <activity android:name=".ForwardProxyActivity" android:exported="false" />
+        <activity android:name=".ForwardTargetActivity" android:exported="false" />
+        <activity android:name=".AppTaskProbeActivity" android:exported="false" />
+        <activity android:name=".PriorityHighActivity" android:exported="true">
+            <intent-filter android:priority="10">
+                <action android:name="dev.acos.fixtures.startflags.ACTION_PRIORITY" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".PriorityLowActivity" android:exported="true">
+            <intent-filter android:priority="0">
+                <action android:name="dev.acos.fixtures.startflags.ACTION_PRIORITY" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".TieAActivity" android:exported="true">
+            <intent-filter android:priority="5">
+                <action android:name="dev.acos.fixtures.startflags.ACTION_TIE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".TieBActivity" android:exported="true">
+            <intent-filter android:priority="5">
+                <action android:name="dev.acos.fixtures.startflags.ACTION_TIE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".BrowserActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".DeepLinkActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="example.com" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>

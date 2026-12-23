@@ -6757,6 +6757,8 @@ public final class LaunchMain {
     /** W38: the app's `IApplicationThread` interface object and its ActivityThread. */
     static Object sClient;
     static Object sThread;
+    /** App base context, used to resolve implicit intents the host accepted. */
+    static android.content.Context sAppBase;
     /**
      * W38: token of the activity on top of the guest stack (a real Binder).
      * Guarded by {@link #sForegroundLock}; read it with {@link #currentToken}.
@@ -7039,7 +7041,7 @@ public final class LaunchMain {
                                     }
                                 }
                                 int code = (result instanceof Integer) ? (Integer) result : 0;
-                                if (code != 0) {
+                                if (code < 0 || code > 3) {
                                     // The host refused the launch (START_*): do
                                     // not launch and do not report success.
                                     System.out.println("ACOSLAUNCH MARK start-activity-refused call="
@@ -7047,7 +7049,36 @@ public final class LaunchMain {
                                     System.out.flush();
                                     return result;
                                 }
+                                if (code != 0) {
+                                    // AOSP non-fatal start results: 1 is
+                                    // START_RETURN_INTENT_TO_CALLER,
+                                    // 2/3 (START_TASK_TO_FRONT /
+                                    // START_DELIVERED_TO_TOP) mean the host
+                                    // reused an existing Activity and schedules
+                                    // its NewIntentItem or resume transaction.
+                                    // Do not create a second local instance.
+                                    System.out.println("ACOSLAUNCH MARK start-activity-reused call="
+                                            + esc(call) + " code=" + code);
+                                    System.out.flush();
+                                    return result;
+                                }
                                 android.content.ComponentName target = intent.getComponent();
+                                if (target == null && captureSeq == 0 && sAppBase != null) {
+                                    // The host accepted an implicit intent that has an
+                                    // installed target but returned no capture code. Resolve
+                                    // it here through the package manager so the local
+                                    // launch below can instantiate the real Activity.
+                                    try {
+                                        android.content.pm.ResolveInfo ri =
+                                                sAppBase.getPackageManager().resolveActivity(intent, 0);
+                                        if (ri != null && ri.activityInfo != null) {
+                                            target = new android.content.ComponentName(
+                                                    ri.activityInfo.packageName, ri.activityInfo.name);
+                                            intent.setComponent(target);
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
                                 if (target != null
                                         && !sPkg.equals(target.getPackageName())) {
                                     // MPROC4 step 3b: the component lives in **another
@@ -7063,6 +7094,8 @@ public final class LaunchMain {
                                     System.out.flush();
                                     return result;
                                 }
+                                applyManifestLaunchFlags(intent, target,
+                                        requester != null && requestCode >= 0);
                                 if (System.getenv("ACOSLAUNCH_HOST_SCHEDULES") != null) {
                                     // MPROC7 (ADR-0029 amendment): this process's
                                     // launches are host-built. The request is
@@ -7082,19 +7115,29 @@ public final class LaunchMain {
                                     return result;
                                 }
                                 if (target == null) {
-                                    // MPROC1: the host accepted the intent without
-                                    // an installed target, i.e. the session's
-                                    // **capture target** recorded it. The app is
-                                    // told exactly what a device's share sheet
-                                    // says ("handled"); the reply/control op says
-                                    // `captured`. A scripted result arrives later
-                                    // as a real ActivityResultItem transaction.
-                                    System.out.println("ACOSLAUNCH MARK start-activity-captured"
+                                    if (captureSeq > 0) {
+                                        // MPROC1: the host accepted the intent without
+                                        // an installed target, i.e. the session's
+                                        // **capture target** recorded it. The app is
+                                        // told exactly what a device's share sheet
+                                        // says ("handled"); the reply/control op says
+                                        // `captured`. A scripted result arrives later
+                                        // as a real ActivityResultItem transaction.
+                                        System.out.println("ACOSLAUNCH MARK start-activity-captured"
+                                                + " action=" + esc(String.valueOf(intent.getAction()))
+                                                + " type=" + esc(String.valueOf(intent.getType()))
+                                                + " data=" + esc(String.valueOf(intent.getDataString())));
+                                        System.out.flush();
+                                        return result;
+                                    }
+                                    // No capture code and no resolvable installed target:
+                                    // report an honest failure instead of a fake success.
+                                    System.out.println("ACOSLAUNCH MARK start-activity-unresolved"
                                             + " action=" + esc(String.valueOf(intent.getAction()))
                                             + " type=" + esc(String.valueOf(intent.getType()))
                                             + " data=" + esc(String.valueOf(intent.getDataString())));
                                     System.out.flush();
-                                    return result;
+                                    return m.getReturnType() == int.class ? 3 : null;
                                 }
                                 try {
                                     if (launchLocalActivity(intent)) return result;
@@ -7317,6 +7360,7 @@ public final class LaunchMain {
         String appBase = "?";
         try {
             android.content.Context base = (android.content.Context) get(app, "mBase");
+            sAppBase = base;
             if (base != null) appBase = base.getPackageName() + "/" + base.getApplicationInfo().sourceDir;
         } catch (Throwable ignored) {
         }
@@ -9273,34 +9317,47 @@ public final class LaunchMain {
      * so a future image's change is a marker, not a silent wrong transition.
      */
     static Object obtainPrimitiveItem(Class<?> cls, boolean[] booleans) throws Throwable {
+        java.lang.reflect.Method chosen = null;
         for (java.lang.reflect.Method m : cls.getDeclaredMethods()) {
             if (!m.getName().equals("obtain")) continue;
             Class<?>[] types = m.getParameterTypes();
-            boolean primitivesOnly = true;
+            boolean primitivesOnly = types.length > 0;
             for (Class<?> t : types) {
                 if (t != boolean.class && t != int.class) primitivesOnly = false;
             }
             if (!primitivesOnly) continue;
-            m.setAccessible(true);
-            Object[] args = new Object[types.length];
-            int bi = 0;
-            StringBuilder shape = new StringBuilder();
-            for (int i = 0; i < types.length; i++) {
-                if (types[i] == boolean.class) {
-                    args[i] = booleans[Math.min(bi++, booleans.length - 1)];
-                } else {
-                    args[i] = 0;
+            if (chosen == null || types.length > chosen.getParameterCount()) chosen = m;
+        }
+        if (chosen == null) {
+            for (java.lang.reflect.Method m : cls.getDeclaredMethods()) {
+                if (m.getName().equals("obtain") && m.getParameterCount() == 0) {
+                    chosen = m;
+                    break;
                 }
-                shape.append(' ').append(i).append(':').append(types[i].getSimpleName());
-            }
-            System.out.println("ACOSLAUNCH MARK obtain-shape " + cls.getSimpleName() + shape);
-            try {
-                return m.invoke(null, args);
-            } catch (java.lang.reflect.InvocationTargetException e) {
-                throw e.getCause() != null ? e.getCause() : e;
             }
         }
-        throw new NoSuchMethodException(cls.getName() + ".obtain(primitives)");
+        if (chosen == null) {
+            throw new NoSuchMethodException(cls.getName() + ".obtain(primitives)");
+        }
+        Class<?>[] types = chosen.getParameterTypes();
+        chosen.setAccessible(true);
+        Object[] args = new Object[types.length];
+        int bi = 0;
+        StringBuilder shape = new StringBuilder();
+        for (int i = 0; i < types.length; i++) {
+            if (types[i] == boolean.class) {
+                args[i] = booleans[Math.min(bi++, booleans.length - 1)];
+            } else if (types[i] == int.class) {
+                args[i] = 0;
+            }
+            shape.append(' ').append(i).append(':').append(types[i].getSimpleName());
+        }
+        System.out.println("ACOSLAUNCH MARK obtain-shape " + cls.getSimpleName() + shape);
+        try {
+            return chosen.invoke(null, args);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw e.getCause() != null ? e.getCause() : e;
+        }
     }
 
     /**
@@ -9332,6 +9389,39 @@ public final class LaunchMain {
     }
 
     /**
+     * Mirror `ActivityRecord` and `ActivityStarter.adjustLaunchFlagsToDocumentMode`
+     * for a locally launched Activity: add the manifest `excludeFromRecents`
+     * flag and the manifest `documentLaunchMode` flags the app's Intent exposes.
+     */
+    static void applyManifestLaunchFlags(android.content.Intent intent,
+            android.content.ComponentName target, boolean hasResultTo) {
+        if (sAppBase == null || target == null || !sPkg.equals(target.getPackageName())) {
+            return;
+        }
+        try {
+            android.content.pm.ActivityInfo ai =
+                    sAppBase.getPackageManager().getActivityInfo(target, 0);
+            int flags = intent.getFlags();
+            if ((ai.flags & 0x0000_0020) != 0) {
+                flags |= 0x0080_0000;
+            }
+            int documentMode = ai.documentLaunchMode;
+            if ((flags & 0x0008_0000) != 0 && (ai.launchMode == 2 || ai.launchMode == 3)) {
+                flags &= ~(0x0008_0000 | 0x0800_0000);
+            } else if (documentMode == 1 || documentMode == 2) {
+                flags |= 0x0008_0000;
+            } else if (documentMode == 3) {
+                flags &= ~(0x0008_0000 | 0x0800_0000);
+            }
+            if ((flags & 0x0008_0000) != 0 && !hasResultTo) {
+                flags |= 0x1000_0000;
+            }
+            intent.setFlags(flags);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
      * W38: start the Activity the app asked for through the stock path.
      *
      * <p>The request has already been recorded host-side by
@@ -9354,7 +9444,10 @@ public final class LaunchMain {
         Object activityInfo = buildActivityInfoNamed(appInfo, activity);
         Configuration[] cfg = currentAndOverrideConfig(null);
         Object tx = buildLaunchTransactionForIntent(sClient, token, null, intent, activityInfo, cfg);
-        IBinder previous = launchOverCurrent(token, tx);
+        // `FLAG_ACTIVITY_NO_USER_ACTION` (0x0004_0000) clears the pause item's
+        // userLeaving flag so the old activity gets no `onUserLeaveHint`.
+        boolean userLeaving = (intent.getFlags() & 0x0004_0000) == 0;
+        IBinder previous = launchOverCurrent(token, tx, userLeaving);
         if (previous != null) {
             startStopWatcher(token, previous);
             startFinishWatcher(token);
@@ -9375,11 +9468,16 @@ public final class LaunchMain {
      * or null.
      */
     static IBinder launchOverCurrent(IBinder token, Object tx) throws Throwable {
+        return launchOverCurrent(token, tx, true);
+    }
+
+    static IBinder launchOverCurrent(IBinder token, Object tx, boolean userLeaving)
+            throws Throwable {
         IBinder previous;
         synchronized (sForegroundLock) {
             previous = sCurrentToken;
             if (previous != null) {
-                sLifecycleStage.schedule(previous, "pause-for-launch");
+                sLifecycleStage.schedulePauseForLaunch(previous, userLeaving);
                 sFinishPrevious.put(token, previous);
                 sLocallyWatchedFinishes.add(token);
             }
@@ -9407,6 +9505,11 @@ public final class LaunchMain {
         /** Queue one item: pause-for-launch, pause-finished, resume, stop, destroy. */
         void schedule(IBinder token, String item) throws Throwable;
 
+        /** Pause the old foreground activity for a launch. */
+        default void schedulePauseForLaunch(IBinder token, boolean userLeaving) throws Throwable {
+            schedule(token, "pause-for-launch");
+        }
+
         /** Queue a launch transaction. */
         void launch(Object tx) throws Throwable;
 
@@ -9422,6 +9525,13 @@ public final class LaunchMain {
     }
 
     static LifecycleStage sLifecycleStage = new LifecycleStage() {
+        @Override
+        public void schedulePauseForLaunch(IBinder token, boolean userLeaving) throws Throwable {
+            Class<?> cls = Class.forName("android.app.servertransaction.PauseActivityItem");
+            scheduleLocal(lifecycleTransaction(token,
+                    obtainPrimitiveItem(cls, new boolean[]{false, userLeaving, false})));
+        }
+
         @Override
         public void schedule(IBinder token, String item) throws Throwable {
             String name;

@@ -4,7 +4,7 @@
 
 use acos_services::ams::{
     AmsState, DeclaredComponent, IntentFacts, LaunchOrigin, PackageRecord, Task, TaskRoot,
-    START_SUCCESS,
+    START_DELIVERED_TO_TOP, START_SUCCESS, START_TASK_TO_FRONT,
 };
 use acos_services::atms::AtmsState;
 use acos_services::value::{Parcelable, Value};
@@ -220,7 +220,7 @@ fn document_launch_mode_flags_create_reuse_and_ignore_as_configured() {
     ams.pending_new_intents.clear();
     assert_eq!(
         start_on(&mut ams, &document_intent(DOC, "doc://one", 0), 0, -1),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     assert_eq!(ams.tasks.len(), 1);
     assert_eq!(ams.tasks[0].id, task_id);
@@ -302,7 +302,7 @@ fn document_launch_mode_flags_create_reuse_and_ignore_as_configured() {
             0,
             -1
         ),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     assert_eq!(ams.tasks.len(), 1);
     assert_eq!(ams.tasks[0].id, task_id);
@@ -350,7 +350,7 @@ fn document_task_reuse_matches_data_and_clears_above_root() {
             0,
             -1
         ),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     assert_eq!(ams.tasks.len(), 1);
     assert_eq!(ams.tasks[0].id, task_id);
@@ -585,7 +585,7 @@ fn task_on_home_moves_home_behind_the_task_and_updates_on_reuse() {
             0,
             -1
         ),
-        START_SUCCESS
+        START_TASK_TO_FRONT
     );
     assert_eq!(
         ams.tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
@@ -606,14 +606,14 @@ fn task_on_home_moves_home_behind_the_task_and_updates_on_reuse() {
 
     // Reusing MAIN without TASK_ON_HOME clears the flag on the base intent and
     // no longer moves home behind it.
-    assert_eq!(start_on(&mut ams, &component_intent(OTHER, NEW_TASK), 0, -1), START_SUCCESS);
+    assert_eq!(start_on(&mut ams, &component_intent(OTHER, NEW_TASK), 0, -1), START_TASK_TO_FRONT);
     assert_eq!(
         ams.tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
         vec![home_id, main_id, other_id]
     );
     assert_eq!(
         start_on(&mut ams, &component_intent(MAIN, NEW_TASK), 0, -1),
-        START_SUCCESS
+        START_TASK_TO_FRONT
     );
     assert_eq!(
         ams.tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
@@ -652,7 +652,7 @@ fn previous_is_top_uses_the_previous_activity_for_single_top() {
             b,
             -1
         ),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     assert_eq!(ams.activities.len(), 2, "no new instance");
     assert!(ams.pending_launches.is_empty());

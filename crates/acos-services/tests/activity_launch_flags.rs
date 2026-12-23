@@ -8,7 +8,7 @@ use acos_parcel::BinderId;
 use acos_services::ams::{
     dispatch_with_caller, AmsState, DataAuthority, DataPattern, DeclaredComponent, Filter,
     IntentFacts, LaunchOrigin, OpenUrlDelivery, PackageRecord, PendingLaunch,
-    START_RETURN_INTENT_TO_CALLER, START_SUCCESS,
+    START_DELIVERED_TO_TOP, START_RETURN_INTENT_TO_CALLER, START_SUCCESS, START_TASK_TO_FRONT,
 };
 use acos_services::atms::{
     ActivityLifecycle, AtmsInterface, AtmsService, AtmsState, ClientTransactionItem, Transition,
@@ -161,7 +161,7 @@ fn guest_single_top_clear_task_reuses_top_without_clearing() {
     let reply = atm_start_activity_wire(&mut ams, &reuse_intent, 0)
         .expect("0x20008000 must succeed")
         .expect("startActivity handled");
-    assert_eq!(reply.reply, vec![Value::Int(START_SUCCESS)]);
+    assert_eq!(reply.reply, vec![Value::Int(START_DELIVERED_TO_TOP)]);
     assert_eq!(ams.activities.len(), 1);
     assert!(!ams.activities[0].finished);
     assert_eq!(ams.tasks.len(), 1);
@@ -302,7 +302,19 @@ fn only_the_matching_task_is_cleared() {
         let _ = ams.take_pending_launches();
 
         // The same component's own (background) task is found by its root.
-        guest_start(&mut ams, MAIN, NEW_TASK);
+        assert_eq!(
+            ams.start_activity_origin_tagged(
+                &component_intent(MAIN, NEW_TASK),
+                0,
+                0,
+                -1,
+                None,
+                LaunchOrigin::Guest,
+                Some(0),
+            )
+            .unwrap(),
+            START_TASK_TO_FRONT
+        );
         ams.pending_resumes.clear();
         let standard = ams.activities[1].token;
         guest_start(&mut ams, STANDARD, NEW_CLEAR);
@@ -675,7 +687,7 @@ fn guest_clear_top_miss_creates_and_unmodelled_hit_refuses_before_mutation() {
         single_top
             .start_activity_origin_tagged(&ct_st, 0, 0, -1, None, LaunchOrigin::Guest, Some(0))
             .unwrap(),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     assert_eq!(single_top.activities.len(), 1);
     assert_eq!(single_top.new_intents.len(), 1);
@@ -752,7 +764,7 @@ fn guest_clear_top_miss_creates_and_unmodelled_hit_refuses_before_mutation() {
                 Some(0),
             )
             .unwrap(),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     assert!(root_reuse.activities[1].finished);
     assert_eq!(root_reuse.new_intents.len(), 1);
@@ -796,7 +808,7 @@ fn guest_clear_top_miss_creates_and_unmodelled_hit_refuses_before_mutation() {
                 Some(0),
             )
             .unwrap(),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     assert!(stask.activities[1].finished);
     assert_eq!(stask.new_intents.len(), 1);

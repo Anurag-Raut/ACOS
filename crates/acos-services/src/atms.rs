@@ -2514,10 +2514,10 @@ impl AtmsState {
     /// activity below the finished one belongs to **another** process, the host
     /// is the only one that can reach it, so it queues one
     /// `ResumeActivityItem` for that process — the item stock ATMS sends.
-    fn resume_below_after_finish(&mut self, finished: u64) {
+    /// The activity that becomes top after `finished` leaves its task.
+    fn next_below_finished(&self, finished: u64) -> Option<u64> {
         let finished_tag = self.activity_tag(finished);
-        let next = self
-            .ams
+        self.ams
             .tasks
             .iter()
             .rev()
@@ -2531,18 +2531,40 @@ impl AtmsState {
                 self.previous_top
                     .filter(|(tag, _)| *tag != finished_tag)
                     .map(|(_, token)| token)
-            });
+            })
+    }
+
+    fn resume_below_after_finish(&mut self, finished: u64) {
+        let finished_tag = self.activity_tag(finished);
+        let next = self.next_below_finished(finished);
         let Some(next) = next else { return };
         let next_tag = self.activity_tag(next);
-        if next_tag == finished_tag {
-            return;
-        }
         let alive = self
             .activities
             .iter()
             .any(|a| a.token == next && !a.finished);
+        if alive {
+            // A result kept for `next` (a forwarded result whose original caller
+            // was not below the finished activity) travels with this resume,
+            // matching `TaskFragment.resumeTopActivity` sending stored results.
+            let pending = self.activities.iter().position(|a| {
+                a.finished
+                    && !a.result_delivered
+                    && a.request_code >= 0
+                    && a.result_to == next
+                    && a.result_to != a.token
+            });
+            if let Some(pending_index) = pending {
+                let pending_token = self.activities[pending_index].token;
+                self.deliver_result(pending_token);
+                return;
+            }
+        }
         if !alive {
             self.relaunch_dead_activity(next);
+            return;
+        }
+        if next_tag == finished_tag {
             return;
         }
         self.withdraw_pending_pause_stop(next_tag, next);
@@ -2640,6 +2662,20 @@ impl AtmsState {
     /// Report `activityPaused`.
     pub fn activity_paused(&mut self, token: u64) -> Result<()> {
         self.ensure_known(token)?;
+        // AOSP `ActivityRecord.activityPaused` ignores a report from an
+        // activity that is no longer the pausing one (an app that starts and
+        // immediately finishes, or a late callback after pause). The state is
+        // already Paused or later, so there is nothing to transition.
+        if let Some(record) = self.activities.iter().find(|a| a.token == token) {
+            if matches!(
+                record.lifecycle,
+                ActivityLifecycle::Paused
+                    | ActivityLifecycle::Stopped
+                    | ActivityLifecycle::Destroyed
+            ) {
+                return Ok(());
+            }
+        }
         self.transition(token, Transition::Pause).map(|_| ())
     }
 
@@ -2947,8 +2983,19 @@ impl AtmsState {
         // that result (`ActivityResultItem` + `ResumeActivityItem`, stock ATMS's
         // shape), not as a second, earlier resume.
         let result_to = self.activities[index].result_to;
-        let owes_result = result_to != 0 && result_to != token;
-        if owes_result {
+        // AOSP `ActivityStarter.executeRequest`: only `startActivityForResult`
+        // (`requestCode >= 0`) sets `resultTo`; a plain `startActivity` passes
+        // the caller token with `requestCode == -1` and never receives a result.
+        let owes_result = result_to != 0
+            && result_to != token
+            && self.activities[index].request_code >= 0;
+        // AOSP `ActivityStarter` transfers the result target with
+        // FORWARD_RESULT. When the result caller is not the activity directly
+        // below, the below activity resumes now and the result stays pending
+        // until that caller is next top (`ActivityRecord.sendResult`).
+        let next_below = self.next_below_finished(token);
+        let deferred_result = owes_result && next_below.is_some_and(|next| next != result_to);
+        if owes_result && !deferred_result {
             self.log_event(
                 "ActivityManagerResult",
                 acos_protocol::LogLevel::Debug,
@@ -2990,10 +3037,26 @@ impl AtmsState {
                 record.result_to, record.request_code, record.result_delivered, record.finished
             );
         }
-        if record.result_delivered || record.result_to == 0 || record.result_to == token {
+        if record.result_delivered
+            || record.result_to == 0
+            || record.result_to == token
+            || record.request_code < 0
+        {
             return;
         }
         let caller = record.result_to;
+        // Keep the result on the caller until the caller is the next top
+        // activity; the activity below resumes first (AOSP forward-result).
+        if let Some(next) = self.next_below_finished(token) {
+            if next != caller {
+                if trace {
+                    eprintln!(
+                        "ACOSATMS result deferred token={token:#x} caller={caller:#x} next={next:#x}"
+                    );
+                }
+                return;
+            }
+        }
         let request_code = record.request_code;
         let result_who = record.result_who.clone();
         let result_code = record.result_code;
@@ -3531,6 +3594,7 @@ impl AtmsState {
                 activity.result_to = 0;
             } else if activity.task_id == task_id
                 && activity.result_to != activity.token
+                && activity.request_code >= 0
                 && live.contains(&activity.token)
             {
                 activity.result_code = 0;

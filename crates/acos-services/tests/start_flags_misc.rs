@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use acos_services::ams::{
     AmsState, DataAuthority, DeclaredComponent, Filter, IntentFacts, LaunchOrigin,
-    PackageRecord, START_NOT_FOUND, START_SUCCESS,
+    PackageRecord, START_DELIVERED_TO_TOP, START_NOT_FOUND, START_SUCCESS, START_TASK_TO_FRONT,
 };
 use acos_services::atms::AtmsState;
 use acos_services::intents::IntentState;
@@ -146,7 +146,7 @@ fn brought_to_front_is_set_only_when_another_task_comes_front() {
     // the intent delivered to it with BROUGHT_TO_FRONT.
     assert_eq!(
         start(&mut ams, MAIN, NEW_TASK | CLEAR_TOP),
-        START_SUCCESS
+        START_TASK_TO_FRONT
     );
     assert_eq!(ams.tasks.last().unwrap().id, main_task);
     assert_eq!(ams.new_intents.len(), 1);
@@ -167,7 +167,7 @@ fn brought_to_front_is_set_only_when_another_task_comes_front() {
     ams.pending_new_intents.clear();
     assert_eq!(
         start(&mut ams, MAIN, NEW_TASK | CLEAR_TOP),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     assert_eq!(ams.new_intents[0].0, main_token);
     assert_eq!(ams.new_intents[0].1.flags & BROUGHT_TO_FRONT, 0);
@@ -181,7 +181,7 @@ fn brought_to_front_is_set_only_when_another_task_comes_front() {
     let _ = ams.take_pending_launches();
     ams.new_intents.clear();
     ams.pending_new_intents.clear();
-    assert_eq!(start(&mut ams, SINGLE_TASK, 0), START_SUCCESS);
+    assert_eq!(start(&mut ams, SINGLE_TASK, 0), START_TASK_TO_FRONT);
     assert_eq!(ams.new_intents.len(), 1);
     assert_eq!(ams.new_intents[0].0, single_token);
     assert_ne!(ams.new_intents[0].1.flags & BROUGHT_TO_FRONT, 0);
@@ -303,7 +303,7 @@ fn launch_adjacent_is_cleared_without_new_task_or_source_activity() {
     assert_eq!(
         start_on(
             &mut ams,
-            &component_intent(STANDARD, NEW_TASK | LAUNCH_ADJACENT),
+            &component_intent(OTHER, NEW_TASK | LAUNCH_ADJACENT),
             0,
             -1
         ),
@@ -522,6 +522,44 @@ fn require_non_browser_refuses_browser_only_web_intents() {
         START_SUCCESS
     );
     assert_eq!(ams.pending_launches.last().unwrap().class, NON_BROWSER);
+
+    // With a browser and a host-specific deep link both installed, the more
+    // specific non-browser match wins instead of falling through to capture.
+    let mut ams = base_ams();
+    let intents = capture_state(&mut ams);
+    ams.manifests.packages.push(PackageRecord {
+        package: "dev.acos.browser".into(),
+        uid: 10_044,
+        activities: vec![component(
+            "dev.acos.browser",
+            BROWSER,
+            0,
+            vec![view_filter(&["http", "https"], None, 0)],
+        )],
+        ..PackageRecord::default()
+    });
+    ams.manifests.packages.push(PackageRecord {
+        package: "dev.acos.deeplink".into(),
+        uid: 10_045,
+        activities: vec![component(
+            "dev.acos.deeplink",
+            NON_BROWSER,
+            0,
+            vec![view_filter(&["https"], Some("example.com"), 0)],
+        )],
+        ..PackageRecord::default()
+    });
+    assert_eq!(
+        start_on(
+            &mut ams,
+            &web_intent("https://example.com/a", REQUIRE_NON_BROWSER),
+            0,
+            -1
+        ),
+        START_SUCCESS
+    );
+    assert_eq!(ams.pending_launches.last().unwrap().class, NON_BROWSER);
+    assert_not_captured(&intents);
 
     // Explicit component resolution does not set handleAllWebDataURI in AOSP,
     // so REQUIRE_NON_BROWSER does not block an explicit browser start.

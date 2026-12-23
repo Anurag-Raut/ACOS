@@ -1600,32 +1600,72 @@ impl ManifestDb {
         {
             return Ok(None);
         }
+        let priority = |component: &DeclaredComponent| {
+            component
+                .filters
+                .iter()
+                .filter(|filter| filter.matches(intent))
+                .map(|filter| filter.priority)
+                .max()
+                .unwrap_or(0)
+        };
+        let specificity = |component: &DeclaredComponent| {
+            component
+                .filters
+                .iter()
+                .filter(|filter| filter.matches(intent))
+                .map(|filter| filter.specificity(intent))
+                .max()
+                .unwrap_or(0)
+        };
         if require_default && matches.len() > 1 {
-            let priority = |component: &DeclaredComponent| {
-                component
-                    .filters
-                    .iter()
-                    .filter(|filter| filter.matches(intent))
-                    .map(|filter| filter.priority)
-                    .max()
-                    .unwrap_or(0)
-            };
             let best = matches
                 .iter()
                 .map(priority)
                 .max()
                 .expect("matching activities are not empty");
             let mut winners = matches
-                .into_iter()
+                .iter()
                 .filter(|component| priority(component) == best);
             let first = winners.next().expect("a priority winner exists");
             if winners.next().is_some() {
                 return Ok(None);
             }
-            return Ok(Some(first));
+            return Ok(Some(first.clone()));
         }
         if matches.len() == 1 {
             return Ok(Some(matches.into_iter().next().expect("one match")));
+        }
+        // Several components match: pick the highest priority, then the most
+        // specific filter (a host-specific deep link beats a scheme-only
+        // browser filter), as `resolve_shell_activity` and `open_url` do.
+        let best_priority = matches
+            .iter()
+            .map(priority)
+            .max()
+            .expect("matching activities are not empty");
+        let mut top = matches
+            .iter()
+            .filter(|component| priority(component) == best_priority);
+        let first = top.next().expect("a priority winner exists");
+        if top.next().is_none() {
+            return Ok(Some(first.clone()));
+        }
+        let best_specificity = matches
+            .iter()
+            .filter(|component| priority(component) == best_priority)
+            .map(specificity)
+            .max()
+            .expect("a specificity winner exists");
+        let mut winners = matches
+            .iter()
+            .filter(|component| {
+                priority(component) == best_priority
+                    && specificity(component) == best_specificity
+            });
+        let first = winners.next().expect("a specificity winner exists");
+        if winners.next().is_none() {
+            return Ok(Some(first.clone()));
         }
         self.resolve_activity(intent).map(Some)
     }
@@ -4109,8 +4149,8 @@ impl AmsState {
                     .map(|tok| (task.id, tok))
             });
             if let Some((existing_task_id, token)) = found {
-                let delivered =
-                    with_brought_to_front(intent, front_task_before != Some(existing_task_id));
+                let moved_to_front = front_task_before != Some(existing_task_id);
+                let delivered = with_brought_to_front(intent, moved_to_front);
                 self.update_task_on_home_flag(existing_task_id, flags);
                 self.bring_task_to_front(existing_task_id);
                 let above = self.clear_above(existing_task_id, token);
@@ -4122,7 +4162,11 @@ impl AmsState {
                 self.new_intents.push((token, delivered.clone()));
                 self.pending_new_intents.push((token, delivered));
                 self.finish_no_history_activities();
-                return Ok(START_SUCCESS);
+                return Ok(if moved_to_front {
+                    START_TASK_TO_FRONT
+                } else {
+                    START_DELIVERED_TO_TOP
+                });
             }
         }
 
@@ -4172,8 +4216,13 @@ impl AmsState {
                 Some((task.id, root, top_live))
             });
             if let Some((existing_task_id, root, top_live)) = found_task {
-                let delivered =
-                    with_brought_to_front(intent, front_task_before != Some(existing_task_id));
+                let moved_to_front = front_task_before != Some(existing_task_id);
+                let delivered = with_brought_to_front(intent, moved_to_front);
+                let reuse_result = if moved_to_front {
+                    START_TASK_TO_FRONT
+                } else {
+                    START_DELIVERED_TO_TOP
+                };
                 if new_is_document {
                     // `complyActivityFlags`: `isDocumentLaunchesIntoExisting`
                     // clears above the root, replaces the task intent and
@@ -4190,7 +4239,7 @@ impl AmsState {
                     self.new_intents.push((root, delivered.clone()));
                     self.pending_new_intents.push((root, delivered));
                     self.finish_no_history_activities();
-                    return Ok(START_SUCCESS);
+                    return Ok(reuse_result);
                 }
                 self.update_task_on_home_flag(existing_task_id, flags);
                 self.bring_task_to_front(existing_task_id);
@@ -4199,7 +4248,7 @@ impl AmsState {
                         self.new_intents.push((token, delivered.clone()));
                         self.pending_new_intents.push((token, delivered));
                         self.finish_no_history_activities();
-                        return Ok(START_SUCCESS);
+                        return Ok(reuse_result);
                     }
                 }
                 if flags & CLEAR_TOP != 0 {
@@ -4215,7 +4264,7 @@ impl AmsState {
                     self.pending_resumes.push(top_live);
                 }
                 self.finish_no_history_activities();
-                return Ok(START_SUCCESS);
+                return Ok(reuse_result);
             }
         }
 
@@ -4232,7 +4281,7 @@ impl AmsState {
                     self.new_intents.push((token, intent.clone()));
                     self.pending_new_intents.push((token, intent.clone()));
                     self.finish_no_history_activities();
-                    return Ok(START_SUCCESS);
+                    return Ok(START_DELIVERED_TO_TOP);
                 }
             }
         }
@@ -4336,7 +4385,7 @@ impl AmsState {
                 self.new_intents.push((token, intent.clone()));
                 self.pending_new_intents.push((token, intent.clone()));
                 self.finish_no_history_activities();
-                return Ok(START_SUCCESS);
+                return Ok(START_DELIVERED_TO_TOP);
             }
             // `singleTask`: finish everything above the existing instance.
             let above = self.clear_above(task_id, token);
@@ -4348,7 +4397,7 @@ impl AmsState {
             self.new_intents.push((token, intent.clone()));
             self.pending_new_intents.push((token, intent.clone()));
             self.finish_no_history_activities();
-            return Ok(START_SUCCESS);
+            return Ok(START_DELIVERED_TO_TOP);
         }
 
         let token = self.next_token;

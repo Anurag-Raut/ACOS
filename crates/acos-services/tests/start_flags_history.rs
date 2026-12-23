@@ -7,10 +7,11 @@ use acos_aidl::lookup_by_name;
 use acos_parcel::BinderId;
 use acos_services::ams::{
     AmsState, DeclaredComponent, IntentFacts, LaunchOrigin, PackageRecord, PendingLaunch,
-    START_FORWARD_AND_REQUEST_CONFLICT, START_SUCCESS,
+    START_DELIVERED_TO_TOP, START_FORWARD_AND_REQUEST_CONFLICT, START_SUCCESS,
 };
 use acos_services::atms::{
-    AtmsInterface, AtmsService, AtmsState, ClientTransactionItem, PendingLifecycleCall, Transition,
+    ActivityLifecycle, AtmsInterface, AtmsService, AtmsState, ClientTransactionItem,
+    PendingLifecycleCall, Transition,
 };
 use acos_services::host::{ServiceObject, Wiring};
 use acos_services::value::Value;
@@ -196,7 +197,10 @@ fn reorder_to_front_moves_existing_instance_to_top_and_delivers_new_intent() {
     ams.pending_new_intents.clear();
 
     // [A, B] + REORDER A -> [B, A], no finish, no second launch.
-    assert_eq!(start(&mut ams, MAIN, REORDER_TO_FRONT), START_SUCCESS);
+    assert_eq!(
+        start(&mut ams, MAIN, REORDER_TO_FRONT),
+        START_DELIVERED_TO_TOP
+    );
     assert_eq!(ams.tasks[0].activities, vec![b, a]);
     assert!(ams.activities.iter().all(|activity| !activity.finished));
     assert!(ams.pending_launches.is_empty());
@@ -207,7 +211,10 @@ fn reorder_to_front_moves_existing_instance_to_top_and_delivers_new_intent() {
 
     // Reordering the activity that is already top still delivers onNewIntent
     // and leaves the task order unchanged.
-    assert_eq!(start(&mut ams, MAIN, REORDER_TO_FRONT), START_SUCCESS);
+    assert_eq!(
+        start(&mut ams, MAIN, REORDER_TO_FRONT),
+        START_DELIVERED_TO_TOP
+    );
     assert_eq!(ams.tasks[0].activities, vec![b, a]);
     assert_eq!(ams.new_intents.len(), 2);
     assert_eq!(ams.new_intents[1].0, a);
@@ -423,7 +430,7 @@ fn reorder_to_front_pauses_and_stops_the_previous_top_in_the_other_process() {
                 Some(0),
             )
             .expect("reorder"),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     let on_top = atms
         .ams
@@ -613,6 +620,11 @@ fn forward_result_returns_the_result_to_the_original_caller() {
     assert_eq!(target_record.result_to, caller);
     assert_eq!(target_record.request_code, 7);
 
+    // The trampoline finishes right after forwarding, as the permission
+    // dialog trampoline does; only then is the caller directly below.
+    state.finish_activity(trampoline, 0, None).expect("finish trampoline");
+    state.activity_destroyed(trampoline).expect("destroy trampoline");
+
     // The target answers and finishes: the result goes to the original caller.
     state
         .finish_activity(target, -1, Some(component_intent(SINGLE_TOP_ACT, 0)))
@@ -639,6 +651,67 @@ fn forward_result_returns_the_result_to_the_original_caller() {
             .iter()
             .all(|launch: &PendingLaunch| launch.token != target)
     );
+}
+
+#[test]
+fn plain_start_activity_in_an_other_task_delivers_no_result_on_finish() {
+    let mut state = Box::new(AtmsState::new());
+    seed_ams_task(&mut state);
+    state.process_started(0, PKG, 10_042, 0);
+    state.attach_application_for(0, token(0, 0x10), 1, PKG);
+    state.finish_attach_application_for(0, 1).expect("attach");
+
+    let caller = token(0, 0xa1);
+    let target = token(0, 0xb1);
+    state.ams.register_adopted_activity(caller, PKG, MAIN);
+    state.ensure_activity(caller, MAIN);
+    state.transition(caller, Transition::Create).expect("create caller");
+    state.transition(caller, Transition::Start).expect("start caller");
+    state.activity_resumed(caller, true).expect("resume caller");
+
+    // A plain startActivity passes the caller token with requestCode -1.
+    start_then_adopt(
+        &mut state,
+        &component_intent(STANDARD, NEW_TASK),
+        caller,
+        -1,
+        None,
+        target,
+    );
+    assert_ne!(
+        state
+            .ams
+            .tasks
+            .iter()
+            .find(|task| task.activities.contains(&target))
+            .unwrap()
+            .id,
+        state
+            .ams
+            .tasks
+            .iter()
+            .find(|task| task.activities.contains(&caller))
+            .unwrap()
+            .id,
+        "the target lives in its own task"
+    );
+    state.pending_lifecycle_calls.clear();
+
+    state.finish_activity(target, 0, None).expect("finish target");
+    state.activity_destroyed(target).expect("destroy target");
+    assert!(
+        state.pending_lifecycle_calls
+            .iter()
+            .all(|call| call.token != caller),
+        "a plain startActivity owes no result and must not resume the caller: {:?}",
+        state.pending_lifecycle_calls
+    );
+    let target_record = state
+        .activities
+        .iter()
+        .find(|activity| activity.token == target)
+        .unwrap();
+    assert!(!target_record.result_delivered);
 }
 
 #[test]
@@ -699,4 +772,23 @@ fn forward_result_conflict_through_dispatch_changes_nothing() {
         "a conflict does not clear the source's result route"
     );
     assert_eq!(state.ams.pending_launches.len(), 0);
+}
+
+#[test]
+fn duplicate_pause_report_is_ignored_like_aosp() {
+    let mut atms = Box::new(AtmsState::new());
+    seed_ams_task(&mut atms);
+    atms.process_started(0, PKG, 10_042, 0);
+    atms.attach_application_for(0, token(0, 0x10), 1, PKG);
+    atms.finish_attach_application_for(0, 1).expect("attach");
+
+    let a = token(0, 0xa1);
+    atms.ams.register_adopted_activity(a, PKG, MAIN);
+    atms.ensure_activity(a, MAIN);
+    atms.transition(a, Transition::Create).expect("create");
+    atms.transition(a, Transition::Start).expect("start");
+    atms.activity_resumed(a, true).expect("resume");
+    atms.activity_paused(a).expect("first pause");
+    atms.activity_paused(a).expect("a duplicate pause report is ignored");
+    assert_eq!(atms.lifecycle_of(a), Some(ActivityLifecycle::Paused));
 }
