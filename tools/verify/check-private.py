@@ -116,8 +116,10 @@ def check_tree():
 
 def check_staged():
     scan_diff(git("diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"))
-    with open("tools/verify/layout-allow.txt") as f:
-        allowed = [g.strip() for g in f if g.strip() and not g.startswith("#")]
+    allowed = []
+    if os.path.isfile("tools/verify/layout-allow.txt"):
+        with open("tools/verify/layout-allow.txt") as f:
+            allowed = [g.strip() for g in f if g.strip() and not g.startswith("#")]
     for row in git("diff", "--cached", "--numstat", "--no-renames", "--diff-filter=AM", "-z").split(b"\0"):
         if row.startswith(b"-\t-\t"):
             path = row[4:].decode("utf8", "replace")

@@ -37,7 +37,12 @@ ACOS_WT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." && pwd)"
 export ACOS_WT
 
 # --- commit hooks: no private data or secrets leave this checkout ----------
-git -C "$ACOS_WT" config core.hooksPath .githooks
+# Installed in the shared git folder, so worktrees on older branches run them too.
+_acos_hooks="$(git -C "$ACOS_WT" rev-parse --path-format=absolute --git-common-dir)/acos-hooks"
+mkdir -p "$_acos_hooks"
+cp "$ACOS_WT"/.githooks/* "$ACOS_WT/tools/verify/check-private.py" "$_acos_hooks/"
+git -C "$ACOS_WT" config core.hooksPath "$_acos_hooks"
+unset _acos_hooks
 
 # --- ART / fixture test env ---------------------------------
 _acos_main="$(bash "$ACOS_WT/tools/dev/main-root.sh")"
