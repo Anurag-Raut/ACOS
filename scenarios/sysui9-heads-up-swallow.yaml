@@ -1,0 +1,134 @@
+# SYSUI9: a heads-up swallows row taps during the 700 ms stock touch
+# acceptance delay, passes touches outside its row to the app, and a swipe up
+# hides it after the delay while keeping the notification posted and the app
+# focused. The accessibility UI timeout lengthens the row lifetime so the
+# swallow, app tap and swipe checks all fit before the row hides.
+version: 1
+name: sysui9-heads-up-swallow
+description: >-
+  Post a high-importance notification and tap its visible row before the stock
+  700 ms touch acceptance delay. Assert the row logs the swallowed tap, stays
+  visible, and does not open TargetActivity. Tap the app below the row and
+  assert the app receives the touch. After the delay, swipe up and assert the
+  heads-up closes with reason swipe_up, the notification stays posted, and the
+  app keeps focus with zero focus losses.
+app: fixtures/build/apps/notif-perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+        - android.permission.WRITE_SECURE_SETTINGS
+  - id: system.notifications
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.notifpermprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: posted}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: set_timeout}
+      settle_timeout_ms: 10000
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: true
+      timeout_ms: 10000
+      patterns:
+        - '^timeout set ms=8000 interactive=true non_interactive=true$'
+
+  - tap:
+      selector: {id: heads_up}
+      settle_timeout_ms: 30000
+  - wait_for:
+      selector: {id: shade_heads_up}
+      timeout_ms: 30000
+  - assert_log:
+      tag: AcosSystemUI
+      since_previous_step: false
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^heads-up created rows=1 keys=8:heads-up$'
+        - '^heads-up timer key=8:heads-up delay=8700$'
+  - tap:
+      selector: {id: shade_row_0}
+      settle: content
+      expect_change: false
+  - assert_log:
+      tag: AcosSystemUI
+      since_previous_step: true
+      timeout_ms: 10000
+      patterns:
+        - '^swallowed key=8:heads-up action=-1$'
+  - assert_text:
+      selector: {text: {exact: "Heads-up title"}}
+      text: {exact: "Heads-up title"}
+
+  - wait: {ms: 200}
+  - tap:
+      x: 540
+      y: 1200
+      settle: content
+      settle_timeout_ms: 8000
+      expect_change: false
+      expect_handled: false
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: true
+      timeout_ms: 20000
+      patterns:
+        - '^app_tap x=540 y=1200$'
+  - swipe:
+      from: {x: 540, y: 280}
+      to: {x: 540, y: 20}
+      duration_ms: 150
+  - assert_log:
+      tag: AcosSystemUI
+      timeout_ms: 20000
+      patterns:
+        - '^closed reason=swipe_up heads_up=8:heads-up$'
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+  - assert_not_visible:
+      selector: {id: shade_heads_up}
+  - assert_text:
+      selector: {id: focus_losses}
+      text: {exact: "focus_losses=0"}
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 7
+              tag: probe-notification
+            - id: 8
+              tag: heads-up
+          heads_up: []
+          top_heads_up: null
+          fired: []

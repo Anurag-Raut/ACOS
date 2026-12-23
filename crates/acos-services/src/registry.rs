@@ -838,6 +838,7 @@ pub fn install_with_handles_and_insets(
     });
     // The runtime plays the system-UI role for toasts, so it needs the state.
     host.set_notification_state(Arc::clone(&notification));
+    host.set_statusbar_state(Arc::clone(&statusbar));
     host.register(
         "notification",
         "android.app.INotificationManager",

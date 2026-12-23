@@ -2310,6 +2310,7 @@ impl AtmsState {
     /// before the record moves, and the app's callbacks are the evidence.
     fn top_of_task(&mut self, token: u64) {
         let tag = self.activity_tag(token);
+        let shade_overlay = self.is_shade_overlay(token);
         let losers: Vec<(u32, u64)> = self
             .tops
             .iter()
@@ -2328,6 +2329,11 @@ impl AtmsState {
             };
             if record.finished {
                 self.tops.remove(&other_tag);
+                continue;
+            }
+            if shade_overlay {
+                self.tops.remove(&other_tag);
+                self.previous_top = Some((other_tag, other_token));
                 continue;
             }
             // `resumed` is the flag the app's own `activityResumed` set; a
@@ -2371,6 +2377,15 @@ impl AtmsState {
             .find(|a| a.token == token)
             .map(|_| process_tag_of(token))
             .unwrap_or_else(|| process_tag_of(token))
+    }
+
+    /// Whether `token` is the notification shade overlay rather than a
+    /// full-screen activity.
+    fn is_shade_overlay(&self, token: u64) -> bool {
+        self.activity_component(token).is_some_and(|(package, class)| {
+            package == crate::modules::notifications::SHADE_PACKAGE
+                && class == crate::modules::notifications::SHADE_ACTIVITY
+        })
     }
 
     /// Queue the lifecycle items a start left behind: the teardown of the
@@ -2501,8 +2516,14 @@ impl AtmsState {
             self.relaunch_dead_activity(next);
             return;
         }
+        let already_resumed = self.is_shade_overlay(finished)
+            && self.activities.iter().any(|a| {
+                a.token == next && (a.resumed || a.lifecycle == ActivityLifecycle::Resumed)
+            });
         self.withdraw_pending_pause_stop(next_tag, next);
-        self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
+        if !already_resumed {
+            self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
+        }
         self.tops.insert(next_tag, next);
         self.publish_top(next_tag);
         // MPROC5c: the finished process just went to the background, so its idle
@@ -2808,19 +2829,24 @@ impl AtmsState {
         let Some(sink) = self.system_ui_result_sink.get() else {
             return;
         };
-        let senders = sink(facts);
-        if senders.is_empty() {
+        let fires = sink(facts);
+        if fires.is_empty() {
             return;
         }
-        for sender in senders {
+        for fire in fires {
+            let fill_in = match fire.fill_in.as_ref() {
+                Some(facts) => crate::pending_intent::FillIn::Intent(facts),
+                None => crate::pending_intent::FillIn::None,
+            };
             let outcome = self
                 .ams
-                .send_pending_intent_with_fill_in(sender, 0, crate::pending_intent::FillIn::None);
+                .send_pending_intent_with_fill_in(fire.sender, 0, fill_in);
             self.log_event(
                 "NotificationShade",
                 acos_protocol::LogLevel::Info,
                 format!(
-                    "shade tap token={token:#x} fired sender={sender}: {}",
+                    "shade result token={token:#x} fired sender={}: {}",
+                    fire.sender,
                     match &outcome {
                         Ok(evidence) => match &evidence.outcome {
                             Ok(status) => format!("start_result={status}"),
@@ -4730,6 +4756,26 @@ impl AtmsService {
             }
             (AtmsInterface::ActivityManager, "registerStrictModeCallback")
             | (AtmsInterface::ActivityManager, "showWaitingForDebugger") => Vec::new(),
+            (AtmsInterface::ActivityTaskManager, "startActivityIntentSender") => {
+                let target = binder_u64(args.get(1));
+                let fill_in = args
+                    .get(3)
+                    .and_then(Value::as_parcelable)
+                    .filter(|p| !matches!(p, crate::value::Parcelable::Null))
+                    .map(crate::ams::IntentFacts::from_parcelable);
+                let fill_in = match fill_in.as_ref() {
+                    Some(facts) => crate::pending_intent::FillIn::Intent(facts),
+                    None => crate::pending_intent::FillIn::None,
+                };
+                let evidence = state
+                    .ams
+                    .send_pending_intent_with_fill_in(target, 0, fill_in)?;
+                let result = match evidence.outcome {
+                    Ok(code) => code,
+                    Err(_) => crate::ams::START_NOT_FOUND,
+                };
+                vec![Value::Int(result)]
+            }
             (AtmsInterface::ActivityTaskManager, "getActivityClientController") => {
                 vec![Value::Binder(Some(acos_parcel::BinderId(
                     state.controller_binder,

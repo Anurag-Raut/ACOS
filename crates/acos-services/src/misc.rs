@@ -187,6 +187,8 @@ pub struct A11yState {
     /// The enabled-service list the clients were last told about (see
     /// `notified_flags`).
     pub notified_services: Vec<String>,
+    /// The packed UI-timeout pair clients were last told about.
+    pub notified_ui_timeout: Option<i64>,
     /// The most recent events (bounded, newest last).
     pub events: Vec<A11yEvent>,
     /// Every interaction connection the app registered.
@@ -397,6 +399,7 @@ impl A11yState {
             observed_secure_generation: None,
             notified_flags: 0,
             notified_services: Vec::new(),
+            notified_ui_timeout: None,
             events: Vec::new(),
             connections: Vec::new(),
             unsupported: Vec::new(),
@@ -428,6 +431,29 @@ impl A11yState {
             delivered_counts: std::collections::BTreeMap::new(),
             dropped_counts: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// `AccessibilityManagerService.getRecommendedTimeoutMillisLocked`:
+    /// `IntPair.of(interactive, nonInteractive)` packed into one long, read
+    /// from the secure settings keys the accessibility settings UI writes.
+    #[must_use]
+    pub fn ui_timeout_packed(&self) -> i64 {
+        let read = |key: &str| -> i64 {
+            self.settings
+                .as_ref()
+                .and_then(|settings| {
+                    settings
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .secure
+                        .get(key)
+                        .and_then(|value| value.trim().parse::<i32>().ok())
+                })
+                .map_or(0, i64::from)
+        };
+        let interactive = read("accessibility_interactive_ui_timeout_ms");
+        let non_interactive = read("accessibility_non_interactive_ui_timeout_ms");
+        (interactive << 32) | (non_interactive & 0xffff_ffff)
     }
 
     /// New disabled state that writes through to `settings`.
@@ -1598,6 +1624,7 @@ impl ServiceObject for A11yService {
                 // client id leaves `isEnabled()` false, which is what the
                 // pre-module service did.
                 let state_flags = state.flags();
+                let ui_timeout = state.ui_timeout_packed();
                 if let Some(client) = args.first().and_then(Value::as_binder) {
                     if !state.clients.contains(&client.0) {
                         if state.clients.is_empty() {
@@ -1605,6 +1632,7 @@ impl ServiceObject for A11yService {
                             // told the current state by this very reply.
                             state.notified_flags = state_flags;
                             state.notified_services = state.enabled_services.clone();
+                            state.notified_ui_timeout = Some(ui_timeout);
                         }
                         state.clients.push(client.0);
                     }
@@ -1757,7 +1785,7 @@ impl ServiceObject for A11yService {
                 })
             }
             "getRecommendedTimeoutMillis" => Ok(CallResult {
-                reply: vec![Value::Long(0)],
+                reply: vec![Value::Long(state.ui_timeout_packed())],
                 deliveries: Vec::new(),
             }),
             "setAccessibilityWindowAttributes" => {

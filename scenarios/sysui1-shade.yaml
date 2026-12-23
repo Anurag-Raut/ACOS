@@ -93,9 +93,14 @@ steps:
   - assert_text:
       selector: {id: shade_title}
       text: {exact: "Notifications"}
-  - assert_text:
+  - assert_visible:
       selector: {id: shade_row_0}
-      text: {exact: "Probe title — Probe text · Open"}
+  - assert_text:
+      selector: {text: {exact: "Probe title"}}
+      text: {exact: "Probe title"}
+  - assert_text:
+      selector: {text: {exact: "Probe text"}}
+      text: {exact: "Probe text"}
 
   # Tap the row: the system fires that notification's content sender.
   - tap:

@@ -660,11 +660,38 @@ impl WmsState {
                 right: task.bounds.right,
                 bottom: task.bounds.bottom,
             });
+        let chrome = Self::window_chrome(record);
         let mut state = compositor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.set_layer_task_crop(binding.handle, task_crop);
-        state.set_layer_placement(binding.handle, placement)
+        let placed = state.set_layer_placement(binding.handle, placement);
+        state.set_layer_chrome(binding.handle, chrome);
+        placed
+    }
+
+    fn window_chrome(
+        record: &acos_wm::WindowRecord,
+    ) -> crate::status_strip::WindowChrome {
+        crate::status_strip::WindowChrome {
+            requested_visible_types: record.requested_visible_types,
+            system_ui_visibility: record.params.system_ui_visibility,
+            insets_appearance: record.params.insets_appearance,
+            is_app: record.kind == acos_wm::WindowKind::Application
+                && record.params.package_name.as_deref()
+                    != Some(crate::modules::notifications::SHADE_PACKAGE),
+        }
+    }
+
+    /// The status bar chrome bits of the topmost visible application window.
+    #[must_use]
+    pub fn status_bar_chrome(&self) -> Option<crate::status_strip::WindowChrome> {
+        self.wm
+            .windows
+            .values()
+            .filter(|record| record.visible && Self::window_chrome(record).is_app)
+            .max_by_key(|record| (record.z, record.seq))
+            .map(Self::window_chrome)
     }
 
     /// `IWindowSession.addToDisplayAsUser` on `session`.
@@ -991,7 +1018,18 @@ impl WmsState {
         if self.wm.window_session(window) != Some(session) {
             return Ok(());
         }
-        self.wm.update_requested_visible_types(window, types)
+        self.wm.update_requested_visible_types(window, types)?;
+        let Some(compositor) = self.compositor.clone() else {
+            return Ok(());
+        };
+        let enabled = compositor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status_strip_enabled();
+        if enabled {
+            self.refresh_bound_layer_placements(&compositor);
+        }
+        Ok(())
     }
 
     /// The in-process IME showed/hid the soft input on the focused window.

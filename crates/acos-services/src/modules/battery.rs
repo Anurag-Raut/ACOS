@@ -853,6 +853,7 @@ impl Module for BatteryModule {
             let mut guard = state_of(&state);
             let _ = publish_state_and_transitions(host, &mut guard, None)?;
         }
+        host.refresh_status_strip();
         self.state = Some(state);
         self.profile = profile;
         Ok(())
@@ -868,6 +869,7 @@ impl Module for BatteryModule {
             let mut guard = state_of(&state);
             *guard = BatteryState::default();
         }
+        host.refresh_status_strip();
         self.profile = Profile::Off;
         Ok(())
     }
@@ -898,6 +900,7 @@ impl Module for BatteryModule {
                         publish_state_and_transitions(host, &mut state, Some(previous))?;
                     (state.to_json(), dispatched, matched_receivers)
                 };
+                host.refresh_status_strip();
                 let mut out = snapshot;
                 if let Value::Object(obj) = &mut out {
                     obj.insert("broadcasts_dispatched".into(), json!(dispatched));
@@ -921,6 +924,7 @@ impl Module for BatteryModule {
                         publish_state_and_transitions(host, &mut state, Some(previous))?;
                     (state.to_json(), dispatched, matched_receivers)
                 };
+                host.refresh_status_strip();
                 let mut out = snapshot;
                 if let Value::Object(obj) = &mut out {
                     obj.insert("broadcasts_dispatched".into(), json!(dispatched));
