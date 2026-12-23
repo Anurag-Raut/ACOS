@@ -2098,9 +2098,10 @@ impl AtmsState {
 
     /// `IActivityClientController.setRequestedOrientation(IBinder token, int)`.
     ///
-    /// Validates the token, the caller identity and the API 34 constant, saves
-    /// the per-token request, and stages a resolved target only when the token
-    /// is the focused live activity.
+    /// Validates the caller identity and the API 34 constant, saves the
+    /// per-token request, and stages a resolved target only when the token is
+    /// the focused live activity. A null, unknown, finished or destroyed token
+    /// is ignored, as in `ActivityClientController.setRequestedOrientation`.
     pub fn set_requested_orientation(
         &mut self,
         token: u64,
@@ -2108,13 +2109,12 @@ impl AtmsState {
         caller_uid: u32,
         caller_pid: i32,
     ) -> Result<()> {
-        let index = self.ensure_known(token)?;
+        let Ok(index) = self.ensure_known(token) else {
+            return Ok(());
+        };
         let record = &self.activities[index];
         if record.finished || record.lifecycle == ActivityLifecycle::Destroyed {
-            return Err(ServiceError::IllegalState {
-                component: "atms",
-                detail: format!("activity token {token:#x} is not live"),
-            });
+            return Ok(());
         }
         if !self.token_accessible(token, caller_uid, caller_pid) {
             return Err(ServiceError::android(
