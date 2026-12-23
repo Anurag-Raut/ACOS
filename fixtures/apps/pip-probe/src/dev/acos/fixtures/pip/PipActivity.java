@@ -165,6 +165,15 @@ public class PipActivity extends Activity {
                 startActivity(new Intent(PipActivity.this, PlainActivity.class));
             }
         });
+        ((Button) findViewById(R.id.btn_plain_task)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Log.i(TAG, "openPlainTask");
+                Intent intent = new Intent(PipActivity.this, PlainActivity.class);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+            }
+        });
     }
 
     private RemoteAction remoteAction(String title, String action, int requestCode,

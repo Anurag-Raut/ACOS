@@ -1,0 +1,32 @@
+# NEGATIVE twin of scenarios/wcalls-start-flags.yaml: the NO_ANIMATION screen
+# must fail when the expected flag value is wrong.
+version: 1
+name: wcalls-start-flags-wrong
+description: "NEGATIVE: wrong NO_ANIMATION flag screen value must fail with ASSERTION_FAILED."
+app: fixtures/build/apps/start-flags-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.startflags/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: flag_no_animation}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: flag_no_animation}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: NO_ANIMATION}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x0 task=[0-9]+ mainHints=0 newIntents=0$'}

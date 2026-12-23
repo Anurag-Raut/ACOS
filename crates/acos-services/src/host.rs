@@ -5596,6 +5596,8 @@ impl ServiceHost {
                 name: class.to_string(),
                 package_name: package.to_string(),
                 launch_mode: 0,
+                document_launch_mode: 0,
+                max_recents: 0,
                 flags: 0,
                 theme: 0,
                 label_res: 0,

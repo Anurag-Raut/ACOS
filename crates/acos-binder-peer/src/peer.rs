@@ -2493,12 +2493,16 @@ impl Peer {
                 return self.error_reply(frame, &err);
             }
             let token = self.host.register_activity_token(tag);
-            if let Some(atms) = self.atms_service_mut() {
+            let auto_pip = if let Some(atms) = self.atms_service_mut() {
                 atms.note_host_minted_activity_token(token.0);
-            }
+                atms.take_local_launch_auto_pip(tag)
+            } else {
+                false
+            };
             let mut reply = Parcel::new();
             exception::write_no_exception(&mut reply);
             reply.write_strong_binder(token);
+            reply.write_bool(auto_pip);
             let exported = self.export_for_process(tag, &reply);
             return frame_from_parcel(F_RSP, frame, &exported);
         }
@@ -2759,6 +2763,8 @@ impl Peer {
                     name: class.clone(),
                     package_name: package.clone(),
                     launch_mode: 0,
+                    document_launch_mode: 0,
+                    max_recents: 0,
                     // ActivityInfo.FLAG_HARDWARE_ACCELERATED, the API default.
                     flags: 0x200,
                     theme: 0,

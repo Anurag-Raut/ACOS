@@ -47,6 +47,11 @@
             enabled: None,
             meta_data: Vec::new(),
             resizeable_activity: None,
+            no_history: None,
+            exclude_from_recents: None,
+            document_launch_mode: None,
+            max_recents: None,
+            auto_remove_from_recents: None,
             supports_picture_in_picture: None,
         };
         let declared = DeclaredComponent::from_apk("pkg", &component);
@@ -80,6 +85,11 @@
             enabled: None,
             meta_data: Vec::new(),
             resizeable_activity: None,
+            no_history: None,
+            exclude_from_recents: None,
+            document_launch_mode: None,
+            max_recents: None,
+            auto_remove_from_recents: None,
             supports_picture_in_picture: None,
         };
         let exported =
@@ -579,14 +589,18 @@
             "dev.acos.fixtures.svcprovider",
             "dev.acos.fixtures.svcprovider.MainActivity",
         );
-        for (start_flags, intent_flags) in [(0x20, 0), (0, 0x20)] {
-            let mut intent = intent.clone();
-            intent.flags = intent_flags;
-            let err = state
-                .start_activity(&intent, start_flags, 0, 0)
-                .expect_err("flags");
-            assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }));
-        }
+        let err = state
+            .start_activity(&intent, 0x20, 0, 0)
+            .expect_err("unknown start flag");
+        assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }));
+        // AOSP stores unknown Intent flags in the Intent word; they are not
+        // Binder start flags and must not be refused.
+        let mut intent = intent;
+        intent.flags = 0x20;
+        assert_eq!(
+            state.start_activity(&intent, 0, 0, 0).expect("plain intent flag"),
+            START_SUCCESS
+        );
     }
 
     fn dynamic_filter(actions: &[&str], categories: &[&str]) -> ReceiverFilter {
@@ -1161,7 +1175,7 @@
         assert_eq!(
             ams.start_activity_with_caller(&launch_app, 0, 0, 0, None, Some(1))
                 .expect("bring app to front"),
-            START_SUCCESS
+            START_TASK_TO_FRONT
         );
         assert_eq!(ams.take_pending_resumes(), vec![primary_token]);
         assert_eq!(
@@ -1625,6 +1639,7 @@
                     authorities: vec![],
                     paths: vec![],
                     mime_types: vec!["text/plain".into()],
+                    priority: 0,
                 }],
                 permission: None,
             }],
@@ -1826,6 +1841,7 @@
                 kind: 0,
             }],
             mime_types: Vec::new(),
+            priority: 0,
         };
         let intent = IntentFacts {
             action: Some("android.intent.action.VIEW".into()),
@@ -1859,6 +1875,7 @@
                 kind: 0,
             }],
             mime_types: Vec::new(),
+            priority: 0,
         };
         let prefix_exact_port = Filter {
             actions: vec!["android.intent.action.VIEW".into()],
@@ -1874,6 +1891,7 @@
                 kind: 1,
             }],
             mime_types: Vec::new(),
+            priority: 0,
         };
         let ranked_intent = IntentFacts {
             action: Some("android.intent.action.VIEW".into()),
@@ -1896,6 +1914,7 @@
                 kind: 0,
             }],
             mime_types: vec!["image/png".into()],
+            priority: 0,
         };
         let scheme_with_prefix = Filter {
             actions: vec!["android.intent.action.VIEW".into()],
@@ -1911,6 +1930,7 @@
                 kind: 1,
             }],
             mime_types: vec!["image/png".into()],
+            priority: 0,
         };
         let content_intent = IntentFacts {
             action: Some("android.intent.action.VIEW".into()),

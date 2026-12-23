@@ -96,7 +96,7 @@ fn a_dialog_that_finishes_in_oncreate_leaves_the_caller_no_stale_pause_or_stop()
     assert_eq!(
         queued,
         vec![
-            "PauseActivity { finished: false }".to_string(),
+            "PauseActivity { finished: false, user_leaving: true, auto_entering_pip: false }".to_string(),
             "StopActivity { show_window: false }".to_string()
         ],
         "the controller becoming top pauses then stops the caller"

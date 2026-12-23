@@ -7,11 +7,11 @@ use acos_aidl::lookup_by_name;
 use acos_parcel::BinderId;
 use acos_services::ams::{
     dispatch_with_caller, AmsState, DataAuthority, DataPattern, DeclaredComponent, Filter,
-    IntentFacts, LaunchOrigin, OpenUrlDelivery, PackageRecord, START_RETURN_INTENT_TO_CALLER,
-    START_SUCCESS,
+    IntentFacts, LaunchOrigin, OpenUrlDelivery, PackageRecord, PendingLaunch,
+    START_DELIVERED_TO_TOP, START_RETURN_INTENT_TO_CALLER, START_SUCCESS, START_TASK_TO_FRONT,
 };
 use acos_services::atms::{
-    ActivityLifecycle, AtmsInterface, AtmsService, AtmsState, ClientTransactionItem,
+    ActivityLifecycle, AtmsInterface, AtmsService, AtmsState, ClientTransactionItem, Transition,
 };
 use acos_services::error::codes;
 use acos_services::host::{ServiceObject, Wiring};
@@ -53,6 +53,7 @@ fn view_filter(host: &str, path: &str) -> Filter {
             kind: 0, // PATTERN_LITERAL
         }],
         mime_types: Vec::new(),
+        priority: 0,
     }
 }
 
@@ -160,7 +161,7 @@ fn guest_single_top_clear_task_reuses_top_without_clearing() {
     let reply = atm_start_activity_wire(&mut ams, &reuse_intent, 0)
         .expect("0x20008000 must succeed")
         .expect("startActivity handled");
-    assert_eq!(reply.reply, vec![Value::Int(START_SUCCESS)]);
+    assert_eq!(reply.reply, vec![Value::Int(START_DELIVERED_TO_TOP)]);
     assert_eq!(ams.activities.len(), 1);
     assert!(!ams.activities[0].finished);
     assert_eq!(ams.tasks.len(), 1);
@@ -301,7 +302,19 @@ fn only_the_matching_task_is_cleared() {
         let _ = ams.take_pending_launches();
 
         // The same component's own (background) task is found by its root.
-        guest_start(&mut ams, MAIN, NEW_TASK);
+        assert_eq!(
+            ams.start_activity_origin_tagged(
+                &component_intent(MAIN, NEW_TASK),
+                0,
+                0,
+                -1,
+                None,
+                LaunchOrigin::Guest,
+                Some(0),
+            )
+            .unwrap(),
+            START_TASK_TO_FRONT
+        );
         ams.pending_resumes.clear();
         let standard = ams.activities[1].token;
         guest_start(&mut ams, STANDARD, NEW_CLEAR);
@@ -674,7 +687,7 @@ fn guest_clear_top_miss_creates_and_unmodelled_hit_refuses_before_mutation() {
         single_top
             .start_activity_origin_tagged(&ct_st, 0, 0, -1, None, LaunchOrigin::Guest, Some(0))
             .unwrap(),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     assert_eq!(single_top.activities.len(), 1);
     assert_eq!(single_top.new_intents.len(), 1);
@@ -751,7 +764,7 @@ fn guest_clear_top_miss_creates_and_unmodelled_hit_refuses_before_mutation() {
                 Some(0),
             )
             .unwrap(),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     assert!(root_reuse.activities[1].finished);
     assert_eq!(root_reuse.new_intents.len(), 1);
@@ -795,7 +808,7 @@ fn guest_clear_top_miss_creates_and_unmodelled_hit_refuses_before_mutation() {
                 Some(0),
             )
             .unwrap(),
-        START_SUCCESS
+        START_DELIVERED_TO_TOP
     );
     assert!(stask.activities[1].finished);
     assert_eq!(stask.new_intents.len(), 1);
@@ -803,16 +816,86 @@ fn guest_clear_top_miss_creates_and_unmodelled_hit_refuses_before_mutation() {
 }
 
 #[test]
-fn guest_unknown_flag_bit_refused_before_mutation() {
-    for flag in [NO_ANIMATION, i32::MIN, NEW_CLEAR | 0x4] {
+fn no_animation_no_user_action_and_plain_intent_flags_are_accepted() {
+    const NO_USER_ACTION: i32 = 0x0004_0000;
+    const PLAIN: [i32; 6] = [0x4, 0x8, 0x10, 0x20, 0x100, i32::MIN];
+    for flag in [NO_ANIMATION, NO_USER_ACTION]
+        .into_iter()
+        .chain(PLAIN)
+        .chain([NO_ANIMATION | NO_USER_ACTION | 0x4, NEW_CLEAR | NO_ANIMATION])
+    {
         let mut ams = flags_ams();
-        let err = atm_start_activity_wire(&mut ams, &component_intent(MAIN, flag), 0)
-            .expect_err("unknown bit must fail");
-        assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API, "{flag:#x}");
-        assert!(err.to_string().contains(&format!("{flag:#x}")), "{err}");
-        assert!(ams.tasks.is_empty());
-        assert!(ams.activities.is_empty());
-        assert!(ams.pending_launches.is_empty());
+        let intent = component_intent(MAIN, flag);
+        let reply = atm_start_activity_wire(&mut ams, &intent, 0)
+            .unwrap_or_else(|e| panic!("{flag:#x} must be accepted: {e}"))
+            .expect("startActivity handled");
+        assert_eq!(reply.reply, vec![Value::Int(START_SUCCESS)], "{flag:#x}");
+        assert_eq!(ams.pending_launches.len(), 1, "{flag:#x}");
+        assert_eq!(ams.pending_launches[0].intent.flags, flag, "{flag:#x}");
+    }
+}
+
+#[test]
+fn no_user_action_clears_user_leaving_and_default_keeps_it() {
+    // The pause belongs to the process that loses the top (MPROC5): the new
+    // top lives in process 1 and its launch facts carry the flag word.
+    let token = |tag: u32, wire: u64| GUEST_TAG | (u64::from(tag) << 34) | wire;
+    for (flags, expected) in [(0, true), (0x0004_0000, false)] {
+        let mut atms = AtmsState::new();
+        atms.process_started(0, PKG, 10_042, 0);
+        atms.process_started(1, PKG, 10_043, 0);
+        atms.attach_application_for(0, token(0, 0x10), 1, PKG);
+        atms.attach_application_for(1, token(1, 0x10), 2, PKG);
+        let previous = token(0, 0xa9);
+        atms.ensure_activity(previous, MAIN);
+        atms.transition(previous, Transition::Create).unwrap();
+        atms.transition(previous, Transition::Start).unwrap();
+        atms.activity_resumed(previous, true).unwrap();
+        atms.pending_lifecycle_calls.clear();
+
+        let next = token(1, 0xb9);
+        atms.ams.launch_facts.insert(
+            next,
+            PendingLaunch {
+                token: next,
+                package: PKG.into(),
+                class: MAIN.into(),
+                intent: component_intent(MAIN, flags),
+                task_id: 1,
+                result_to: 0,
+                request_code: -1,
+                result_who: None,
+                origin: LaunchOrigin::Guest,
+                caller_tag: Some(1),
+                launched_from_uid: 10_043,
+                share_identity: false,
+                state: None,
+                persistent_state: None,
+            },
+        );
+        atms.ensure_activity(next, MAIN);
+        atms.transition(next, Transition::Create).unwrap();
+        atms.transition(next, Transition::Start).unwrap();
+        atms.activity_resumed(next, true).unwrap();
+        let pause = atms
+            .pending_lifecycle_calls
+            .iter()
+            .find(|call| {
+                call.token == previous
+                    && matches!(call.item, ClientTransactionItem::PauseActivity { .. })
+            })
+            .expect("the displaced activity is paused");
+        let ClientTransactionItem::PauseActivity {
+            finished,
+            user_leaving,
+            auto_entering_pip,
+        } = pause.item
+        else {
+            unreachable!()
+        };
+        assert!(!finished, "{flags:#x}");
+        assert_eq!(user_leaving, expected, "{flags:#x}");
+        assert!(!auto_entering_pip, "{flags:#x}");
     }
 }
 
@@ -862,10 +945,10 @@ fn a_refused_start_does_not_adopt_its_caller() {
     let before = snapshot();
     assert_eq!(before.0.len(), 1, "STANDARD waits for its guest token");
     for (flags, start_flags) in [
-        (NEW_CLEAR | 0x4, 0),
-        (NEW_CLEAR | 0x4, ONLY_IF_NEEDED),
         (NEW_CLEAR, 2),
+        (NEW_CLEAR, ONLY_IF_NEEDED | 2),
         (CLEAR_TASK, NEW_TASK | ONLY_IF_NEEDED),
+        (NEW_CLEAR | NO_ANIMATION, 4),
     ] {
         session
             .start_with(SECOND, SINGLE_TOP_ACT, flags, start_flags)
@@ -964,12 +1047,12 @@ fn intent_uri_grant_flags_are_accepted_and_recorded() {
     );
     assert!(ams.pending_launches.is_empty());
 
-    // Negative twin: grant bits do not excuse an unhonoured intent flag.
+    // Negative twin: grant bits do not excuse an unhonoured start flag.
     let mut ams = flags_ams();
-    let err = atm_start_activity_wire(&mut ams, &component_intent(MAIN, NEW_CLEAR | GRANT | 0x4), 0)
-        .expect_err("an unhonoured intent flag");
+    let err = atm_start_activity_wire(&mut ams, &component_intent(MAIN, NEW_CLEAR | GRANT), 2)
+        .expect_err("an unhonoured start flag");
     assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API);
-    assert!(err.to_string().contains("0x100080c7"), "{err}");
+    assert!(err.to_string().contains("startFlags 0x2"), "{err}");
     assert!(ams.activities.is_empty());
     assert!(ams.pending_launches.is_empty());
 }
@@ -1061,4 +1144,115 @@ fn host_open_url_launch_flags_cases() {
         assert_eq!(ct.activities.len(), 2);
         assert!(ct.pending_launches.is_empty());
     }
+}
+
+fn auto_pip_session() -> Session {
+    let session = Session::new();
+    session.resumed(ROOT);
+    let mut state = session.state.lock().unwrap();
+    state.supports_picture_in_picture = true;
+    state
+        .ams
+        .manifests
+        .picture_in_picture_activities
+        .insert((PKG.into(), MAIN.into()));
+    let mut params = acos_services::atms::PipParams::empty();
+    params.auto_enter_enabled = Some(true);
+    state.pip.params.insert(ROOT, params);
+    state.pending_lifecycle_calls.clear();
+    drop(state);
+    session
+}
+
+fn no_user_action() -> i32 {
+    0x0004_0000
+}
+
+#[test]
+fn same_task_start_does_not_auto_enter_pip() {
+    let session = auto_pip_session();
+    let delivered = session.start(ROOT, STANDARD, 0);
+    assert!(delivered.is_empty(), "primary local launch pauses itself: {delivered:?}");
+    let mut state = session.state.lock().unwrap();
+    assert!(state.pip.pinned.is_none(), "same-task start is not a task switch");
+    let placeholder = state.ams.pending_launches.last().unwrap().token;
+    assert!(!state.auto_pip_pending.contains(&placeholder));
+    assert!(!state.take_local_launch_auto_pip(0));
+    assert!(
+        state.pending_lifecycle_calls.is_empty(),
+        "the host queues no pause for a same-process local launch"
+    );
+}
+
+#[test]
+fn task_switch_start_auto_enters_pip_and_primary_guest_schedules_the_pause() {
+    let session = auto_pip_session();
+    let delivered = session.start(ROOT, STANDARD, NEW_TASK);
+    assert!(
+        delivered.is_empty(),
+        "the guest schedules its own autoEnteringPip pause: {delivered:?}"
+    );
+    let mut state = session.state.lock().unwrap();
+    let pinned = state.pip.pinned.as_ref().expect("old task is pinned");
+    assert_eq!(pinned.token, ROOT);
+    assert_eq!(pinned.activity, MAIN);
+    let placeholder = state.ams.pending_launches.last().unwrap().token;
+    assert!(state.auto_pip_pending.contains(&placeholder));
+    assert!(state.pending_lifecycle_calls.is_empty());
+    assert!(state.take_local_launch_auto_pip(0));
+    assert!(!state.take_local_launch_auto_pip(0), "the flag is consumed once");
+}
+
+#[test]
+fn no_user_action_suppresses_task_switch_auto_pip() {
+    let session = auto_pip_session();
+    let delivered = session.start(ROOT, STANDARD, NEW_TASK | no_user_action());
+    assert!(delivered.is_empty());
+    let mut state = session.state.lock().unwrap();
+    assert!(state.pip.pinned.is_none());
+    assert!(state.auto_pip_pending.is_empty());
+    assert!(!state.take_local_launch_auto_pip(0));
+}
+
+#[test]
+fn task_switch_from_another_process_queues_auto_enter_pip_pause() {
+    let session = auto_pip_session();
+    let caller_thread = GUEST_TAG | (1u64 << 34) | 0x20;
+    let delivered = session
+        .try_call(
+            AtmsInterface::ActivityTaskManager,
+            ATM,
+            "startActivity",
+            &[
+                Value::Binder(Some(BinderId(caller_thread))),
+                Value::Str(Some(PKG.into())),
+                Value::Str(None),
+                Value::Parcelable(component_intent(STANDARD, NEW_TASK).to_parcelable()),
+                Value::Str(None),
+                Value::Binder(Some(BinderId(ROOT))),
+                Value::Str(None),
+                Value::Int(-1),
+                Value::Int(0),
+            ],
+        )
+        .expect("start");
+    assert_eq!(delivered, vec!["scheduleTransaction"]);
+    let state = session.state.lock().unwrap();
+    let pinned = state.pip.pinned.as_ref().expect("old task is pinned");
+    assert_eq!(pinned.token, ROOT);
+    assert!(state.auto_pip_pending.is_empty(), "host owns this pause");
+    let messages: Vec<String> = state
+        .protocol_events
+        .iter()
+        .filter_map(|event| match &event.body {
+            acos_protocol::EventBody::Log { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        messages.iter().any(|message| message.contains(
+            "PauseActivity { finished: false, user_leaving: false, auto_entering_pip: true }"
+        )),
+        "host queues the stock autoEnteringPip pause: {messages:?}"
+    );
 }

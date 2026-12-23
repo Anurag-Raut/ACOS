@@ -36,6 +36,8 @@ use crate::value::{Bundle, Parcelable, Value};
 /// infos (`Component.metaData`); `generateApplicationInfo`/
 /// `generateActivityInfo`/`generateServiceInfo`/`generateProviderInfo` copy it
 /// into the reply only when this flag is set (`PackageParser.copyNeeded`).
+/// `PackageManager.GET_ACTIVITIES`: include `PackageInfo.activities`.
+pub const GET_ACTIVITIES: i64 = 0x0000_0001;
 pub const GET_META_DATA: i64 = 0x0000_0080;
 pub const MATCH_DISABLED_COMPONENTS: i64 = 0x0000_0200;
 
@@ -488,6 +490,10 @@ pub struct ActivityInfo {
     pub package_name: String,
     /// Launch mode (`standard`=0, `singleTop`=1, ...).
     pub launch_mode: i32,
+    /// `documentLaunchMode` manifest attribute (`none`=0, `intoExisting`=1, ...).
+    pub document_launch_mode: i32,
+    /// `maxRecents` manifest attribute (0 when unset).
+    pub max_recents: i32,
     /// flags.
     pub flags: i32,
     /// theme resource id.
@@ -542,7 +548,7 @@ impl ActivityInfo {
                 Value::Int(0), // directBootAware
                 Value::Int(self.theme),
                 Value::Int(self.launch_mode),
-                Value::Int(0),     // documentLaunchMode
+                Value::Int(self.document_launch_mode),
                 Value::Str8(None), // permission
                 Value::Str8(None), // taskAffinity
                 Value::Str8(None), // targetActivity
@@ -558,7 +564,7 @@ impl ActivityInfo {
                     self.parent_activity_name.clone(),
                 )),
                 Value::Int(0), // persistableMode
-                Value::Int(0), // maxRecents
+                Value::Int(self.max_recents),
                 Value::Int(0), // lockTaskLaunchMode
                 Value::Cond {
                     present: false,
@@ -1006,8 +1012,21 @@ impl PackageInfo {
                 Value::Long(self.first_install_time),
                 Value::Long(self.last_update_time),
                 Value::IntArray(None), // gids
-                Value::List(None),     // activities
-                Value::List(None),     // receivers
+                Value::List(if flags & GET_ACTIVITIES != 0 {
+                    Some(
+                        self.activities
+                            .iter()
+                            .map(|activity| {
+                                Value::Parcelable(
+                                    activity.to_parcelable_with_flags(&self.application, flags),
+                                )
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                }), // activities
+                Value::List(None), // receivers
                 Value::List(None),     // services
                 Value::List(None),     // providers
                 Value::List(None),     // instrumentation
@@ -1429,16 +1448,27 @@ impl InstalledPackage {
             .iter()
             .map(|c| {
                 let label = LabelSpec::from_parts(c.label.as_ref(), c.label_ref);
+                let mut info_flags = 0x200; // ActivityInfo.FLAG_HARDWARE_ACCELERATED
+                if c.exclude_from_recents == Some(true) {
+                    info_flags |= 0x0020; // ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS
+                }
+                if c.no_history == Some(true) {
+                    info_flags |= 0x0080; // ActivityInfo.FLAG_NO_HISTORY
+                }
                 let supports_pip = c.supports_picture_in_picture == Some(true)
                     || c.target_activity.as_deref().is_some_and(|target| {
                         pip_activities.contains(&acos_apk::manifest::fq_name(&manifest.package, target))
                     });
+                if supports_pip {
+                    info_flags |= 0x0040_0000; // ActivityInfo.FLAG_SUPPORTS_PICTURE_IN_PICTURE
+                }
                 ActivityInfo {
                     name: acos_apk::manifest::fq_name(&manifest.package, &c.name),
                     package_name: manifest.package.clone(),
                     launch_mode: launch_mode_code(c.launch_mode.as_deref()),
-                    flags: 0x200 // ActivityInfo.FLAG_HARDWARE_ACCELERATED (API default, targetSdk >= 14)
-                        | if supports_pip { 0x0040_0000 } else { 0 },
+                    document_launch_mode: c.document_launch_mode.unwrap_or(0),
+                    max_recents: c.max_recents.unwrap_or(0),
+                    flags: info_flags,
                     theme: c.theme.unwrap_or(0) as i32,
                     label_res: label.res,
                     non_localized_label: label.literal,
@@ -1871,6 +1901,8 @@ impl PmsState {
                 name: app.class_name.clone(),
                 package_name: app.package_name.clone(),
                 launch_mode: 0,
+                document_launch_mode: 0,
+                max_recents: 0,
                 flags: 0,
                 theme: 0,
                 label_res: 0,
@@ -3609,6 +3641,8 @@ impl ServiceObject for PmsService {
                         name: declared.class.clone(),
                         package_name: declared.package.clone(),
                         launch_mode: 0,
+                        document_launch_mode: 0,
+                        max_recents: 0,
                         flags: 0,
                         theme: 0,
                         label_res: 0,
@@ -4123,7 +4157,22 @@ impl ServiceObject for PmsService {
                     )
                 };
                 if method.name == "resolveIntent" {
-                    match resolved.first() {
+                    // Pick the same winner ATMS starts: highest filter priority,
+                    // then highest specificity (`a host-specific deep link beats
+                    // a scheme-only browser filter`), preserving manifest order
+                    // on a full tie.
+                    let best = resolved.iter().enumerate().max_by_key(|(index, m)| {
+                        let score = m
+                            .declared
+                            .filters
+                            .iter()
+                            .filter(|f| f.matches(&intent))
+                            .map(|f| (f.priority, f.specificity(&intent)))
+                            .max()
+                            .unwrap_or((0, 0));
+                        (score, std::cmp::Reverse(*index))
+                    });
+                    match best.map(|(_, m)| m) {
                         Some(first) => vec![Value::TypedObject(to_resolve_info(first))],
                         None => vec![Value::TypedObject(Parcelable::Null)],
                     }
@@ -4183,6 +4232,8 @@ impl ServiceObject for PmsService {
                             name: declared.class.clone(),
                             package_name: declared.package.clone(),
                             launch_mode: 0,
+                            document_launch_mode: 0,
+                            max_recents: 0,
                             flags: 0,
                             theme: 0,
                             label_res: 0,
