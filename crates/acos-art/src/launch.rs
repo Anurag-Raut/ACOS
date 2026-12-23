@@ -6795,7 +6795,7 @@ struct Capture {
     height: u32,
     md5: String,
     pixels_fnv1a: u64,
-    pixel_hash: u64,
+    pixel_hash: u128,
     non_zero_pixels: usize,
     path: PathBuf,
     bytes: usize,
@@ -8511,7 +8511,7 @@ fn wait_for_event_settled(
     deadline: Instant,
     min_generation: u64,
     min_probe_seq: u64,
-    previous_hash: Option<u64>,
+    previous_hash: Option<u128>,
     publish_epoch_ms: u64,
     // G3f1: the tree the caller has already bound. When present, a sample may
     // be the settle's candidate only if the guest's tree differs from it, so
@@ -9185,7 +9185,7 @@ fn wait_for_settled_observation(
     deadline: Instant,
     min_generation: u64,
     min_probe_seq: u64,
-    previous_hash: Option<u64>,
+    previous_hash: Option<u128>,
     mode: SettleMode,
     baseline_probe: Option<ProbeSample>,
     publish_epoch_ms: u64,
@@ -12469,7 +12469,7 @@ fn interactive_serve(
         Instant::now() + Duration::from_secs(env_u64("ACOSLAUNCH_SESSION_SECS", 900));
     let ack_wait = Duration::from_millis(env_u64("ACOS_INPUT_ACK_MS", 2500));
     let clean: bool;
-    let mut last_capture_hash: Option<u64> = None;
+    let mut last_capture_hash: Option<u128> = None;
     let mut panel_touch = PanelTouchState::default();
     loop {
         CURRENT_REQUEST_ID.store(0, std::sync::atomic::Ordering::Release);

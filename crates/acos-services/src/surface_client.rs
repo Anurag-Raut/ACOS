@@ -321,7 +321,7 @@ pub struct FrameCapture {
     /// Raw pixels (`row_bytes * height`, RGBA_8888-class layout).
     pub rgba: Vec<u8>,
     /// Fast in-process pixel identity (never serialized).
-    pub pixel_hash: u64,
+    pub pixel_hash: u128,
     /// Pixels with any non-zero byte (0 means a blank buffer).
     pub non_zero_pixels: usize,
     /// How many layers this frame is composed of (1 for a single-layer pass
