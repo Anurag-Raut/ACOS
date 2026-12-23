@@ -1297,6 +1297,20 @@ fn signature_scheme_version(signing: &acos_apk::SigningInfo) -> i32 {
     }
 }
 
+/// One installed app widget provider derived from a receiver declaration and
+/// its `android.appwidget.provider` XML resource.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WidgetProvider {
+    /// Package that declares the provider.
+    pub package: String,
+    /// Fully-qualified receiver class name.
+    pub component: String,
+    /// `AppWidgetProviderInfo.widgetCategory`, used by the profile query filter.
+    pub category: i32,
+    /// The encoded `android.appwidget.AppWidgetProviderInfo`.
+    pub info: Parcelable,
+}
+
 /// One installed package: everything PMS knows about it.
 ///
 /// A session installs the app under test (`primary`) plus any extra APK given
@@ -1335,6 +1349,10 @@ pub struct InstalledPackage {
     /// package declared. `queryIntentActivities`/`resolveIntent` match against
     /// this table, the same one ATMS resolves `startActivity` with.
     pub manifest: crate::ams::PackageRecord,
+    /// App widget providers declared by manifest receivers with
+    /// `android.appwidget.action.APPWIDGET_UPDATE` and the
+    /// `android.appwidget.provider` metadata resource.
+    pub widget_providers: Vec<WidgetProvider>,
 }
 
 impl InstalledPackage {
@@ -1350,6 +1368,8 @@ impl InstalledPackage {
         let file_sha256 = crate::modules::gms::is_microg_package(&manifest.package)
             .then(|| Sha256::digest(apk.raw_bytes()).into());
         let app = AppInfo::from_manifest(&manifest, path, uid);
+        let widget_providers =
+            crate::extras::app_widget_providers_from_apk(&manifest, apk, &app);
         let activities = manifest
             .activities
             .iter()
@@ -1476,6 +1496,7 @@ impl InstalledPackage {
             apk_path: path.to_path_buf(),
             file_sha256,
             manifest: crate::ams::PackageRecord::from_manifest(&manifest, uid),
+            widget_providers,
         })
     }
 
@@ -1545,6 +1566,7 @@ impl InstalledPackage {
             apk_path: PathBuf::new(),
             file_sha256: None,
             manifest: crate::ams::PackageRecord::from_manifest(manifest, uid),
+            widget_providers: Vec::new(),
         })
     }
 
@@ -1827,6 +1849,7 @@ impl PmsState {
                 apk_path: apk,
                 file_sha256: None,
                 manifest,
+                widget_providers: Vec::new(),
             }],
             primary: 0,
             features: FeatureTable::default(),

@@ -232,6 +232,15 @@ fn appwidget_queries_answer_no_placed_widget() {
         &[],
         "notify null ids",
     );
+    assert_ints(
+        ask((18, "getInstalledProvidersForProfile"), &|d| {
+            d.write_int32(1);
+            d.write_int32(0);
+            d.write_string16_opt(None).expect("null package");
+        }),
+        &[1, 0],
+        "installed providers",
+    );
 }
 
 #[test]
@@ -271,12 +280,6 @@ fn appwidget_host_and_mutation_calls_stay_unsupported() {
     refuse((15, "updateAppWidgetProvider"), &|d| {
         component(d);
         d.write_int32(0);
-    });
-    // An empty list would deny a provider the app declares in its manifest.
-    refuse((18, "getInstalledProvidersForProfile"), &|d| {
-        d.write_int32(1);
-        d.write_int32(0);
-        str16(d, APP);
     });
     // Non-empty widget id notifications stay unsupported (no placed widgets exist).
     refuse((17, "notifyAppWidgetViewDataChanged"), &|d| {

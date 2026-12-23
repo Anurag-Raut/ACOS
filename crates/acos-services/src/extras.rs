@@ -1234,12 +1234,302 @@ impl ServiceObject for TrustService {
 /// per-id or per-provider lookup has AOSP's "nothing placed" answer.
 /// `notifyAppWidgetViewDataChanged` with a null or empty id array is AOSP's
 /// early-return no-op; any non-empty id list stays unsupported, as do
-/// allocating, binding, pinning, updating and listening. So do the
-/// `getInstalledProviders*` queries: an app may declare a widget provider in its
-/// manifest, and an empty list would deny it. `AppWidgetManager`'s constructor
-/// makes that query on a background thread and logs the refusal.
+/// allocating, binding, pinning, updating and listening.
+/// `getInstalledProvidersForProfile` answers from the installed packages'
+/// manifest receivers that declare `ACTION_APPWIDGET_UPDATE` and the
+/// `android.appwidget.provider` metadata resource.
 #[derive(Debug, Default)]
-pub struct AppWidgetService;
+pub struct AppWidgetService {
+    pms: Option<Arc<Mutex<PmsState>>>,
+}
+
+impl AppWidgetService {
+    /// Answer widget provider queries from the Session's package table.
+    #[must_use]
+    pub fn with_pms(pms: Arc<Mutex<PmsState>>) -> Self {
+        Self { pms: Some(pms) }
+    }
+}
+
+fn manifest_label(
+    label: Option<&String>,
+    label_ref: Option<u32>,
+    resources: Option<&acos_apk::ResourceTable>,
+) -> Option<String> {
+    if let Some(text) = label {
+        return Some(text.clone());
+    }
+    resources?.resolve_string(label_ref?)
+}
+
+fn widget_dimension(node: &acos_apk::XmlNode, name: &str) -> Option<i32> {
+    let attribute = node.attribute(name)?;
+    Some(match &attribute.value {
+        acos_apk::TypedValue::Dimension { raw, .. } => *raw as i32,
+        acos_apk::TypedValue::IntDec(value) => *value,
+        acos_apk::TypedValue::IntHex(value) => *value as i32,
+        acos_apk::TypedValue::Reference(value) | acos_apk::TypedValue::Attribute(value) => {
+            *value as i32
+        }
+        acos_apk::TypedValue::ColorArgb8(value)
+        | acos_apk::TypedValue::ColorRgb8(value)
+        | acos_apk::TypedValue::ColorArgb4(value)
+        | acos_apk::TypedValue::ColorRgb4(value) => *value as i32,
+        acos_apk::TypedValue::Boolean(value) => i32::from(*value),
+        acos_apk::TypedValue::Unknown { data, .. } => *data as i32,
+        _ => 0,
+    })
+}
+
+fn widget_int(
+    node: &acos_apk::XmlNode,
+    name: &str,
+    default: i32,
+    resources: Option<&acos_apk::ResourceTable>,
+) -> i32 {
+    let Some(attribute) = node.attribute(name) else {
+        return default;
+    };
+    match &attribute.value {
+        acos_apk::TypedValue::IntDec(value) => *value,
+        acos_apk::TypedValue::IntHex(value) => *value as i32,
+        acos_apk::TypedValue::Boolean(value) => {
+            if *value {
+                -1
+            } else {
+                0
+            }
+        }
+        acos_apk::TypedValue::ColorArgb8(value)
+        | acos_apk::TypedValue::ColorRgb8(value)
+        | acos_apk::TypedValue::ColorArgb4(value)
+        | acos_apk::TypedValue::ColorRgb4(value) => *value as i32,
+        acos_apk::TypedValue::Unknown { data, .. } => *data as i32,
+        acos_apk::TypedValue::Reference(id) => match resources
+            .and_then(|table| table.resolve_value(*id))
+        {
+            Some(acos_apk::ResValue::IntDec(value)) => *value,
+            Some(acos_apk::ResValue::IntHex(value)) => *value as i32,
+            Some(acos_apk::ResValue::Color(value)) => *value as i32,
+            Some(acos_apk::ResValue::Boolean(value)) => i32::from(*value),
+            _ => default,
+        },
+        _ => default,
+    }
+}
+
+fn widget_resource(node: &acos_apk::XmlNode, name: &str, default: i32) -> i32 {
+    match node.attribute(name).map(|attribute| &attribute.value) {
+        Some(acos_apk::TypedValue::Reference(id)) => *id as i32,
+        _ => default,
+    }
+}
+
+fn widget_string(
+    node: &acos_apk::XmlNode,
+    name: &str,
+    resources: Option<&acos_apk::ResourceTable>,
+) -> Option<String> {
+    let attribute = node.attribute(name)?;
+    match &attribute.value {
+        acos_apk::TypedValue::String(text) => Some(text.clone()),
+        acos_apk::TypedValue::Reference(id) => {
+            resources.and_then(|table| table.resolve_string(*id))
+        }
+        _ => attribute.raw_value.clone(),
+    }
+}
+
+fn appwidget_provider_info(
+    root: &acos_apk::XmlNode,
+    resources: Option<&acos_apk::ResourceTable>,
+    package: &str,
+    receiver_class: &str,
+    receiver_info: &crate::pms::ActivityInfo,
+    app: &crate::pms::AppInfo,
+    label: &str,
+) -> Option<Parcelable> {
+    if root.name != "appwidget-provider" {
+        return None;
+    }
+    let min_width = widget_dimension(root, "minWidth").unwrap_or(0);
+    let min_height = widget_dimension(root, "minHeight").unwrap_or(0);
+    let min_resize_width = widget_dimension(root, "minResizeWidth").unwrap_or(min_width);
+    let min_resize_height = widget_dimension(root, "minResizeHeight").unwrap_or(min_height);
+    let max_resize_width = widget_dimension(root, "maxResizeWidth").unwrap_or(0);
+    let max_resize_height = widget_dimension(root, "maxResizeHeight").unwrap_or(0);
+    let target_cell_width = widget_int(root, "targetCellWidth", 0, resources);
+    let target_cell_height = widget_int(root, "targetCellHeight", 0, resources);
+    let update_period_millis = widget_int(root, "updatePeriodMillis", 0, resources);
+    let initial_layout = widget_resource(root, "initialLayout", 0);
+    let initial_keyguard_layout = widget_resource(root, "initialKeyguardLayout", 0);
+    let configure = widget_string(root, "configure", resources)
+        .map(|class| {
+            Value::TypedObject(Parcelable::ordered(
+                "android.content.ComponentName",
+                vec![
+                    Value::Str(Some(package.to_string())),
+                    Value::Str(Some(class)),
+                ],
+            ))
+        })
+        .unwrap_or(Value::TypedObject(Parcelable::Null));
+    let preview_image = widget_resource(root, "previewImage", 0);
+    let preview_layout = widget_resource(root, "previewLayout", 0);
+    let auto_advance_view_id = widget_resource(root, "autoAdvanceViewId", -1);
+    let resize_mode = widget_int(root, "resizeMode", 0, resources);
+    let widget_category = widget_int(root, "widgetCategory", 1, resources);
+    let widget_features = widget_int(root, "widgetFeatures", 0, resources);
+    let description_res = widget_resource(root, "description", 0);
+    Some(Parcelable::ordered(
+        "android.appwidget.AppWidgetProviderInfo",
+        vec![
+            Value::TypedObject(Parcelable::ordered(
+                "android.content.ComponentName",
+                vec![
+                    Value::Str(Some(package.to_string())),
+                    Value::Str(Some(receiver_class.to_string())),
+                ],
+            )),
+            Value::Int(min_width),
+            Value::Int(min_height),
+            Value::Int(min_resize_width),
+            Value::Int(min_resize_height),
+            Value::Int(max_resize_width),
+            Value::Int(max_resize_height),
+            Value::Int(target_cell_width),
+            Value::Int(target_cell_height),
+            Value::Int(update_period_millis),
+            Value::Int(initial_layout),
+            Value::Int(initial_keyguard_layout),
+            configure,
+            Value::Str(Some(label.to_string())),
+            Value::Int(0),
+            Value::Int(preview_image),
+            Value::Int(preview_layout),
+            Value::Int(auto_advance_view_id),
+            Value::Int(resize_mode),
+            Value::Int(widget_category),
+            Value::TypedObject(
+                receiver_info.to_parcelable_with_flags(app, crate::pms::GET_META_DATA),
+            ),
+            Value::Int(widget_features),
+            Value::Int(description_res),
+            Value::Bool(false),
+        ],
+    ))
+}
+
+fn partial_appwidget_provider_info(
+    package: &str,
+    receiver_class: &str,
+    receiver_info: &crate::pms::ActivityInfo,
+    app: &crate::pms::AppInfo,
+) -> Parcelable {
+    let mut values = vec![Value::TypedObject(Parcelable::ordered(
+        "android.content.ComponentName",
+        vec![
+            Value::Str(Some(package.to_string())),
+            Value::Str(Some(receiver_class.to_string())),
+        ],
+    ))];
+    values.extend((0..11).map(|_| Value::Int(0)));
+    values.push(Value::TypedObject(Parcelable::Null));
+    values.push(Value::Str(None));
+    values.extend((0..6).map(|_| Value::Int(0)));
+    values.push(Value::TypedObject(
+        receiver_info.to_parcelable_with_flags(app, crate::pms::GET_META_DATA),
+    ));
+    values.extend((0..2).map(|_| Value::Int(0)));
+    values.push(Value::Bool(false));
+    Parcelable::ordered("android.appwidget.AppWidgetProviderInfo", values)
+}
+
+pub(crate) fn app_widget_providers_from_apk(
+    manifest: &acos_apk::manifest::Manifest,
+    apk: &acos_apk::Apk,
+    app: &crate::pms::AppInfo,
+) -> Vec<crate::pms::WidgetProvider> {
+    let resources = apk.resources().ok().flatten();
+    let app_label = manifest_label(
+        manifest.application.label.as_ref(),
+        manifest.application.label_ref,
+        resources.as_ref(),
+    );
+    let mut providers = Vec::new();
+    for receiver in &manifest.receivers {
+        if !receiver
+            .intent_filters
+            .iter()
+            .any(|filter| filter.has_action("android.appwidget.action.APPWIDGET_UPDATE"))
+        {
+            continue;
+        }
+        let Some(resource_id) = receiver.meta_data.iter().find_map(|entry| {
+            if entry.name != "android.appwidget.provider" {
+                return None;
+            }
+            match entry.value {
+                acos_apk::manifest::MetaDataValue::Reference(id) if id != 0 => Some(id),
+                _ => None,
+            }
+        }) else {
+            continue;
+        };
+        let class = acos_apk::manifest::fq_name(&manifest.package, &receiver.name);
+        let label_spec = crate::pms::LabelSpec::from_parts(receiver.label.as_ref(), receiver.label_ref);
+        let receiver_info = crate::pms::ActivityInfo {
+            name: class.clone(),
+            package_name: manifest.package.clone(),
+            launch_mode: 0,
+            flags: 0,
+            theme: receiver.theme.unwrap_or(0) as i32,
+            label_res: label_spec.res,
+            non_localized_label: label_spec.literal,
+            exported: receiver.exported.unwrap_or(!receiver.intent_filters.is_empty()),
+            parent_activity_name: String::new(),
+            meta_data: receiver.meta_data.clone(),
+        };
+        let label = manifest_label(
+            receiver.label.as_ref(),
+            receiver.label_ref,
+            resources.as_ref(),
+        )
+        .or_else(|| app_label.clone())
+        .unwrap_or_else(|| manifest.package.clone());
+        let info = resources
+            .as_ref()
+            .and_then(|table| table.resolve_value(resource_id))
+            .and_then(|value| match value {
+                acos_apk::ResValue::String(path) => Some(path.clone()),
+                _ => None,
+            })
+            .and_then(|path| apk.entry_bytes(&path))
+            .and_then(|bytes| acos_apk::axml::parse(&bytes).ok())
+            .and_then(|document| {
+                appwidget_provider_info(
+                    &document.root,
+                    resources.as_ref(),
+                    &manifest.package,
+                    &class,
+                    &receiver_info,
+                    app,
+                    &label,
+                )
+            })
+            .unwrap_or_else(|| {
+                partial_appwidget_provider_info(&manifest.package, &class, &receiver_info, app)
+            });
+        let category = info.field(19).and_then(Value::as_int).unwrap_or(0);
+        providers.push(crate::pms::WidgetProvider {
+            package: manifest.package.clone(),
+            component: class,
+            category,
+            info,
+        });
+    }
+    providers
+}
 
 impl ServiceObject for AppWidgetService {
     fn call(
@@ -1259,6 +1549,56 @@ impl ServiceObject for AppWidgetService {
             }
             return Ok(CallResult {
                 reply: Vec::new(),
+                deliveries: Vec::new(),
+            });
+        }
+        if method.name == "getInstalledProvidersForProfile" {
+            let [Value::Int(category_filter), Value::Int(profile_id), Value::Str(package)] = args
+            else {
+                return Err(ServiceError::BadRequest {
+                    interface: interface.to_string(),
+                    method: method.name.clone(),
+                    detail:
+                        "getInstalledProvidersForProfile expects (int categoryFilter, int profileId, String packageName)"
+                            .into(),
+                });
+            };
+            if *profile_id != 0 {
+                return Ok(CallResult {
+                    reply: vec![Value::TypedObject(Parcelable::Null)],
+                    deliveries: Vec::new(),
+                });
+            }
+            let items = match self.pms.as_ref() {
+                Some(pms) => {
+                    let state = pms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut items = Vec::new();
+                    for record in &state.packages {
+                        for provider in &record.widget_providers {
+                            if package
+                                .as_deref()
+                                .is_some_and(|name| name != provider.package)
+                            {
+                                continue;
+                            }
+                            if (*category_filter & provider.category) == 0 {
+                                continue;
+                            }
+                            if !state.is_component_enabled(&provider.package, &provider.component)
+                            {
+                                continue;
+                            }
+                            items.push(Value::Parcelable(provider.info.clone()));
+                        }
+                    }
+                    items
+                }
+                None => Vec::new(),
+            };
+            return Ok(CallResult {
+                reply: vec![Value::TypedObject(crate::parcelable::parceled_list_of(items))],
                 deliveries: Vec::new(),
             });
         }
