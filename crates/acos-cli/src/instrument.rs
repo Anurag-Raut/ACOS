@@ -148,6 +148,7 @@ pub fn run_instrumentation(request: &InstrumentationRequest) -> Result<Report, B
             acos_art::spike_net::SESSION_ID_ENV,
             format!("test-{}", std::process::id()),
         )
+        .env_remove("ACOSLAUNCH_INTERACTIVE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log)

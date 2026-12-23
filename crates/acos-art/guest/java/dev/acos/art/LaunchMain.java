@@ -9312,6 +9312,8 @@ public final class LaunchMain {
         if (previous != null) {
             startStopWatcher(token, previous);
             startFinishWatcher(token);
+        } else {
+            startTopFinishWatcher(token);
         }
         System.out.println("ACOSLAUNCH MARK start-activity-launched component=" + pkg + "/" + activity
                 + " token=binder:" + Integer.toHexString(System.identityHashCode(token))
