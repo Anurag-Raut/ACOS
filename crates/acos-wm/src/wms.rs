@@ -1046,10 +1046,33 @@ impl WindowManager {
         self.layer_stack().hit_test_candidates(point)
     }
 
-    /// The window that may take focus: the topmost focusable window.
+    /// The window that may take focus: the topmost focusable fullscreen
+    /// window, never a pinned (PiP) task while a fullscreen window exists.
+    /// When the pinned task is the only window left, it keeps focus so its
+    /// host gestures and input settle still have a target.
     #[must_use]
     pub fn focus_target(&self) -> Option<WindowId> {
-        self.layer_stack().focus_target()
+        let stack = self.layer_stack();
+        let ordered = stack.ordered();
+        ordered
+            .iter()
+            .rev()
+            .find(|entry| entry.focusable() && !self.window_in_pinned_task(entry.window))
+            .or_else(|| ordered.iter().rev().find(|entry| entry.focusable()))
+            .map(|entry| entry.window)
+    }
+
+    fn window_in_pinned_task(&self, window: WindowId) -> bool {
+        self.window_task
+            .get(&window)
+            .and_then(|task_id| self.tasks.get(task_id))
+            .is_some_and(|task| task.windowing_mode == crate::display::WINDOWING_MODE_PINNED)
+    }
+
+    /// Republish focus after a pinned-task change raised or unhid windows
+    /// without an add/remove/relayout transition of their own.
+    pub fn refresh_focus(&mut self) {
+        self.publish_focus_transition();
     }
 
     /// Compute the frame for `params` on this display.
@@ -1112,17 +1135,23 @@ impl WindowManager {
         if record.is_multi_window() {
             self.tasks.insert(task_id, record);
             self.active_task = Some(task_id);
-            let unbound: Vec<WindowId> = self
-                .windows
-                .iter()
-                .filter(|(_, win)| {
-                    win.kind == crate::layers::WindowKind::Application
-                        && self.task_of_title(win.params.title.as_deref()).is_none()
-                })
-                .map(|(win_id, _)| *win_id)
-                .collect();
-            for win_id in unbound {
-                self.window_task.entry(win_id).or_insert(task_id);
+            // A pinned task owns only the windows bound to its activity title
+            // (`bind_task_activity`). Adopting every unbound app window would
+            // capture a later fullscreen window such as Home into the pinned
+            // task, so its focus and bounds would be wrong.
+            if windowing_mode != crate::display::WINDOWING_MODE_PINNED {
+                let unbound: Vec<WindowId> = self
+                    .windows
+                    .iter()
+                    .filter(|(_, win)| {
+                        win.kind == crate::layers::WindowKind::Application
+                            && self.task_of_title(win.params.title.as_deref()).is_none()
+                    })
+                    .map(|(win_id, _)| *win_id)
+                    .collect();
+                for win_id in unbound {
+                    self.window_task.entry(win_id).or_insert(task_id);
+                }
             }
         } else {
             self.clear_task_bounds(task_id);
@@ -2909,6 +2938,62 @@ mod tests {
             full_bytes,
             "clearing task bounds must restore byte-identical fullscreen MergedConfiguration"
         );
+    }
+
+    #[test]
+    fn pinned_task_does_not_adopt_a_fullscreen_window_or_hold_focus() {
+        use crate::display::WINDOWING_MODE_PINNED;
+
+        let display = DisplaySpec::reference_1080x2400();
+        let mut wm = WindowManager::new(display);
+        let (sess, _) = wm.open_session(None);
+        let mut pip_params = app_params();
+        pip_params.title = Some("dev.acos.app/dev.acos.app.PipActivity".to_string());
+        let pip = wm
+            .add_to_display_as_user(sess, BinderId(0x100), pip_params.clone(), 0)
+            .unwrap()
+            .window;
+        wm.bind_task_activity(DEFAULT_TASK_ID, "dev.acos.app.PipActivity");
+        let mut home_params = app_params();
+        home_params.title = Some("com.acos.launcher/com.acos.launcher.LauncherActivity".to_string());
+        let home = wm
+            .add_to_display_as_user(sess, BinderId(0x200), home_params, 0)
+            .unwrap()
+            .window;
+        assert_eq!(wm.focus_target(), Some(home));
+
+        let bounds = RectI::new(440, 1959, 1038, 2295);
+        wm.set_task_bounds(DEFAULT_TASK_ID, bounds, WINDOWING_MODE_PINNED);
+        wm.raise_task(DEFAULT_TASK_ID);
+        assert_eq!(wm.window_task.get(&pip), Some(&DEFAULT_TASK_ID));
+        assert_eq!(wm.window_task.get(&home), None);
+        assert_eq!(wm.focus_target(), Some(home));
+
+        wm.clear_task_bounds(DEFAULT_TASK_ID);
+        wm.raise_task(DEFAULT_TASK_ID);
+        assert_eq!(wm.focus_target(), Some(pip));
+    }
+
+    #[test]
+    fn lone_pinned_task_keeps_focus_until_a_fullscreen_window_exists() {
+        use crate::display::WINDOWING_MODE_PINNED;
+
+        let display = DisplaySpec::reference_1080x2400();
+        let mut wm = WindowManager::new(display);
+        let (sess, _) = wm.open_session(None);
+        let mut pip_params = app_params();
+        pip_params.title = Some("dev.acos.app/dev.acos.app.PipActivity".to_string());
+        let pip = wm
+            .add_to_display_as_user(sess, BinderId(0x100), pip_params, 0)
+            .unwrap()
+            .window;
+        wm.bind_task_activity(DEFAULT_TASK_ID, "dev.acos.app.PipActivity");
+        wm.set_task_bounds(
+            DEFAULT_TASK_ID,
+            RectI::new(440, 1959, 1038, 2295),
+            WINDOWING_MODE_PINNED,
+        );
+        assert_eq!(wm.focus_target(), Some(pip));
     }
 
     #[test]

@@ -4475,9 +4475,13 @@ public final class LaunchMain {
                             // counter. Must run on the main looper.
                             final boolean pipWindow =
                                     word.toUpperCase().startsWith("PIPWINDOW ");
-                            String rest = pipWindow
-                                    ? word.substring(10).trim() : word.substring(7).trim();
-                            String[] parts = (pipWindow ? "2 " + rest : rest).split("\\s+");
+                            String[] parts;
+                            if (pipWindow) {
+                                String rest = word.length() > 10 ? word.substring(10).trim() : "";
+                                parts = ("PIPWINDOW 2 " + rest).split("\\s+");
+                            } else {
+                                parts = word.split("\\s+");
+                            }
                             if (parts.length != 10 && parts.length != 11) {
                                 System.out.println("ACOSLAUNCH MARK window-bad-arg line=" + word);
                                 System.out.flush();

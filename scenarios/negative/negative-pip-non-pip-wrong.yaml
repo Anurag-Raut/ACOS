@@ -1,0 +1,74 @@
+# NEGATIVE: an activity whose manifest does not set supportsPictureInPicture
+# cannot enter PiP. The fixture catches IllegalStateException; the agent
+# `enter_pip` control refuses with the stock SERVICE_ANDROID_EXCEPTION. The
+# final assertion expects err=none and must fail with ASSERTION_FAILED.
+version: 1
+name: negative-pip-non-pip-wrong
+description: >-
+  Open PlainActivity (supportsPictureInPicture=false), prove the framework and
+  agent refusal with IllegalStateException, then assert err=none; must fail
+  with ASSERTION_FAILED because the activity cannot enter PiP.
+app: fixtures/build/apps/pip-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: multiwindow
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pip/.PipActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: pip_state}
+      timeout_ms: 15000
+
+  - tap:
+      selector: {id: btn_plain}
+
+  - wait_for:
+      selector: {id: plain_state}
+      timeout_ms: 15000
+
+  - tap:
+      selector: {id: plain_enter}
+
+  - wait_for:
+      selector: {id: plain_state}
+      text: {contains: "err=IllegalStateException"}
+      timeout_ms: 10000
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "plainEnter error=IllegalStateException"
+      timeout_ms: 10000
+
+  - service_ctl:
+      module: multiwindow
+      op: enter_pip
+      args: {}
+      expect:
+        ok: false
+        code: "SERVICE_ANDROID_EXCEPTION"
+
+  - assert_text:
+      selector: {id: plain_state}
+      text: {exact: "plain supportsPip=false err=none"}

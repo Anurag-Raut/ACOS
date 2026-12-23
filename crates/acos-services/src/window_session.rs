@@ -855,6 +855,13 @@ impl ServiceObject for WindowSessionService {
                     // (`WINDOWS_CHANGE_ADDED`), which is what clears a bound
                     // service's window cache.
                     stack_change = Some(WindowStackChange::Added(window.0));
+                    // Adding a window can reorder the existing stack (a pinned
+                    // PiP task stays above a newly added fullscreen window), so
+                    // bound C1 layers must take their new z before the next
+                    // capture.
+                    if let Some(compositor) = self.compositor.clone() {
+                        state.refresh_bound_layer_placements(&compositor);
+                    }
                 }
                 if trace {
                     eprintln!(

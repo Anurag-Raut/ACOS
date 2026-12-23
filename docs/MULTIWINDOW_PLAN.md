@@ -1,14 +1,13 @@
 # Multi-window plan (v0.4.1, track MULTIWIN1)
 
-Status: **slices 1, 2, 3 and 4 built** (single-task split; two-activity split
+Status: **slices 1, 2, 3, 4 and 5 built** (single-task split; two-activity split
 with multi-resume, focus and tap routing; divider resize of both tasks;
-freeform task bounds with move/resize), see §9. Decision §7 item 5 was taken as
-option A (guest-command outbox). Slice 5 (PiP) is in progress on the
-`multiwindow` module: lifecycle and params, pinned task bounds/layer, agent
-controls (`enter_pip`, `expand_pip`, `close_pip`, `pip_action`, `pip` snapshot
-in `observe`), the host-drawn menu strip with tap/drag handling, and Home
-auto-enter with legacy `onUserLeaveHint` entry; fixture scenarios are added
-later on the same branch. No ADR conflict.
+freeform task bounds with move/resize; PiP lifecycle, pinned task bounds/layer,
+agent controls, host-drawn menu strip with tap/drag handling, and Home
+auto-enter with legacy `onUserLeaveHint` entry), see §9. Decision §7 item 5 was
+taken as option A (guest-command outbox). Slice 5 covers the `multiwindow`
+module: `enter_pip`, `expand_pip`, `close_pip`, `pip_action`, the `pip` snapshot
+in `observe`, and the `pip-probe` fixture scenarios. No ADR conflict.
 
 Inputs: `docs/OWNER_DIRECTION_2026-11-18.md` (near-total compatibility, reuse
 AOSP behaviour, modules are attachable building blocks), ADR-0029 (modules,
@@ -399,7 +398,7 @@ tree.
 | **2** | second task + second activity visible (same process, `two-activity` fixture); multi-resume (`TopResumedActivityChangedItem`); focus split; input in both halves; `enter_split {top, bottom}` | **M** (1.5–2 d) | `mproc3-two-process`-class scenario with two windows, both resumed, tap each; `onTopResumedActivityChanged` asserted from the app log |
 | **3** | divider resize: `resize {ratio}`; both tasks get new config; relaunch-vs-config-change decision from `ActivityInfo.configChanges`; `WindowMetrics` assertion | **S–M** (1 d) | scenario drags the ratio 0.5 → 0.3 → 0.7, asserts both trees' bounds and both apps' new dp size |
 | **4** | freeform: arbitrary rect, `isInFreeform`, move/resize — **built** | **S** (0.5–1 d, after 3) | `scenarios/multiwindow-freeform.yaml` enters a 600×800 freeform rect, asserts bounds, dp size, smallest width and a tap, moves it, exits |
-| **5** | PiP (later slice, separate track): `enterPictureInPictureMode`, `onPictureInPictureModeChanged`, a small window above the full-screen task | **M–L** (2–3 d) | needs a PiP window layer and per-layer scaling in C1 — see §7 |
+| **5** | PiP — **built**: `enterPictureInPictureMode`, `setPictureInPictureParams`, `onPictureInPictureModeChanged`, a pinned layer above the full-screen task, host menu/drag, and Home auto-enter | **M–L** (2–3 d) | `scenarios/pip-lifecycle.yaml`, `scenarios/pip-home-auto.yaml` and the negative twins `negative/negative-pip-non-pip-wrong.yaml` and `negative/negative-pip-bad-ratio-wrong.yaml`; unit tests in `crates/acos-services/tests/pip_lifecycle.rs` and `multiwindow_module.rs` |
 
 Total for 1–4: **~4–5 days**, which matches CONFKIT's L estimate once the
 already-built layer stack is credited.
@@ -428,6 +427,13 @@ framework):
 4. `multiwindow-refusal.yaml`: `resizeableActivity=false` fixture → structured
    `UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`; module `off` → `UNSUPPORTED_ANDROID_API`
    naming the attach call.
+5. PiP (slice 5, built): `pip-lifecycle.yaml` (bad ratio refusal, full params,
+   app- and host-initiated PiP, pinned bounds, menu tap with disabled/enabled
+   actions, `pip_action` refusals, drag/snap, expand, close) and
+   `pip-home-auto.yaml` (Home auto-enter, `onUserLeaveHint` entry, expand,
+   `close_pip`) on `fixtures/apps/pip-probe`; negative twins
+   `negative/negative-pip-non-pip-wrong.yaml` and
+   `negative/negative-pip-bad-ratio-wrong.yaml`.
 
 Regression set that must stay green: `back-layers`, `mproc3-two-process`,
 `sysui1-shade` (the brief's list), plus `rot1-rotate` (the configuration path

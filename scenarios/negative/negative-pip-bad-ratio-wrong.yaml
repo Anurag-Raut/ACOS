@@ -1,0 +1,63 @@
+# NEGATIVE: setPictureInPictureParams with a 20:1 ratio must throw
+# IllegalArgumentException (stock range 0.418410..2.390000). The fixture catches
+# it and logs the error; the final assertion expects err=none and must fail
+# with ASSERTION_FAILED.
+version: 1
+name: negative-pip-bad-ratio-wrong
+description: >-
+  Tap Bad Ratio (20:1) on PipActivity, prove IllegalArgumentException, then
+  assert err=none; must fail with ASSERTION_FAILED because the wrong ratio was
+  refused by the framework.
+app: fixtures/build/apps/pip-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: multiwindow
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pip/.PipActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: pip_state}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: pip_params}
+      text: {exact: "ratio=none auto=false seamless=true actions=0 hint=false err=none"}
+
+  - tap:
+      selector: {id: btn_bad_ratio}
+
+  - wait_for:
+      selector: {id: pip_params}
+      text: {contains: "err=IllegalArgumentException"}
+      timeout_ms: 10000
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "badRatio=IllegalArgumentException"
+      timeout_ms: 10000
+
+  - assert_text:
+      selector: {id: pip_params}
+      text: {exact: "ratio=none auto=false seamless=true actions=0 hint=false err=none"}

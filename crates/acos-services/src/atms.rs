@@ -4310,6 +4310,9 @@ impl AtmsState {
         guard.bind_task_activity(task_id, activity);
         let task = guard.set_task_bounds(task_id, bounds, acos_wm::WINDOWING_MODE_PINNED);
         guard.raise_task(task_id);
+        // A pinned task never holds window focus; move it to a fullscreen
+        // window if one exists, else focus becomes none.
+        guard.refresh_focus();
         let compositor = guard.compositor.clone();
         if let Some(compositor) = compositor {
             guard.refresh_bound_layer_placements(&compositor);
@@ -4668,6 +4671,7 @@ impl AtmsState {
                 guard.clear_task_bounds(pinned.task_id);
                 guard.raise_task(pinned.task_id);
                 guard.set_focused_task(Some(pinned.task_id));
+                guard.refresh_focus();
                 let compositor = guard.compositor.clone();
                 if let Some(compositor) = compositor {
                     guard.refresh_bound_layer_placements(&compositor);

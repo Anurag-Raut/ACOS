@@ -7195,9 +7195,9 @@ impl SessionBackend for ArtSession {
     /// channel, delivered exactly like a tap (same channel, same ack
     /// collection, same settle rule).
     ///
-    /// `from`/`to` are display coordinates; the input channel's transform is
-    /// window-local, so both ends are shifted by the first window's measured
-    /// origin (the single-window rule `tap` uses).
+    /// `from`/`to` are display coordinates, like `tap`: the host routes the
+    /// gesture by the window under its start point (including the host-owned
+    /// PiP window) and converts both ends into that window's space.
     fn swipe(
         &mut self,
         from: (f32, f32),
@@ -7205,14 +7205,13 @@ impl SessionBackend for ArtSession {
         duration_ms: u64,
         _fling: bool,
     ) -> Result<(), BackendError> {
-        let (dx, dy) = self.input_offset;
         self.input_command(
             serde_json::json!({
                 "cmd": "swipe",
-                "x1": from.0.round() as i64 - dx as i64,
-                "y1": from.1.round() as i64 - dy as i64,
-                "x2": to.0.round() as i64 - dx as i64,
-                "y2": to.1.round() as i64 - dy as i64,
+                "x1": from.0.round() as i64,
+                "y1": from.1.round() as i64,
+                "x2": to.0.round() as i64,
+                "y2": to.1.round() as i64,
                 "duration_ms": duration_ms.max(1),
             }),
             "input.swipe",

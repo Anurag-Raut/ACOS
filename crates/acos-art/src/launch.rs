@@ -12282,6 +12282,13 @@ fn handle_host_pip_gesture(
             return Some(reply);
         }
     };
+    let window_removed = gesture_kind == "close"
+        && live
+            .atms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .picture_in_picture_snapshot()
+            .is_none();
     let pixels_changed = capture
         .as_ref()
         .and_then(|capture| baseline_hash.map(|before| before != capture.pixel_hash));
@@ -12289,6 +12296,20 @@ fn handle_host_pip_gesture(
         Some(capture) => {
             *last_capture_hash = Some(capture.pixel_hash);
             capture.fields()
+        }
+        // ROT8: closing the pinned window finishes its task and removes the
+        // last visible layer, so C1 holds no buffer to bind. The host removal
+        // is the evidence; advance the logical frame id without inventing one.
+        None if window_removed => {
+            *captures += 1;
+            serde_json::json!({
+                "frame_seq": *captures,
+                "pixels": false,
+                "capture_source": CAPTURE_SOURCE,
+                "frame_identity": "no frame: the app's task finished and no window layer remains",
+                "window_gone": true,
+                "task_finished": true,
+            })
         }
         None => serde_json::json!({
             "frame_seq": *captures,
@@ -12304,6 +12325,11 @@ fn handle_host_pip_gesture(
         map.insert("probe_seq".into(), serde_json::json!(sample.seq));
         map.insert("probe_at_ms".into(), serde_json::json!(sample.at_ms));
     }
+    let state_changed = if window_removed {
+        true
+    } else {
+        pixels_changed.map_or(false, |changed| changed)
+    };
     let mut gesture = serde_json::json!({
         "x": x,
         "y": y,
@@ -12311,7 +12337,7 @@ fn handle_host_pip_gesture(
         "kind": gesture_kind,
         "seqs": [],
         "acks": [],
-        "window_removed": false,
+        "window_removed": window_removed,
     });
     if let Some((from, to)) = swipe {
         gesture["from"] = serde_json::json!([from.0, from.1]);
@@ -12326,7 +12352,7 @@ fn handle_host_pip_gesture(
             "ack_ms": elapsed_ms,
             "first_change_ms": pixels_changed.filter(|changed| *changed).map(|_| 0u64),
             "frame_ms": elapsed_ms,
-            "state_changed": pixels_changed.map_or(false, |changed| changed),
+            "state_changed": state_changed,
             "pixels_changed": pixels_changed,
             "bound": "host-pip",
             "handled_by": "pip",

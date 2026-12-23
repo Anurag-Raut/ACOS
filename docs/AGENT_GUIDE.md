@@ -1640,8 +1640,10 @@ smaller-than-`220dp` bounds are refused (`SERVICE_BAD_REQUEST`); secondary-proce
 `rotate` (call `exit` first); active split or freeform also blocks `enter_pip`,
 and a pinned task blocks split/freeform controls until `expand_pip` or
 `close_pip`. PiP entry requires the manifest `supportsPictureInPicture` flag
-and keeps the stock `IllegalStateException` messages otherwise. Fixture
-scenarios arrive in a later commit on this branch.
+and keeps the stock `IllegalStateException` messages otherwise.
+`scenarios/pip-lifecycle.yaml`, `scenarios/pip-home-auto.yaml`, and the
+negative twins under `scenarios/negative/negative-pip-*.yaml` drive the
+`pip-probe` fixture on the ART engine.
 
 ### React Native Metro dev loop (`dev_server`, `assert_tree`, `assert_js_error`)
 
