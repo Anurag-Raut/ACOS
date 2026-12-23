@@ -51,13 +51,18 @@ public final class AcosCookieManager extends CookieManager {
         callback.onReceiveValue(Boolean.valueOf(value));
     }
 
+    /**
+     * Applies to every WebView of the Session, now and later. The app's own calls
+     * on this class keep working while cookies are off, as on Android. Throws when
+     * the engine cannot guarantee the new state; the old state then stays active.
+     */
     @Override
-    public void setAcceptCookie(boolean accept) {
-        if (!accept) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: CookieManager.setAcceptCookie(false) cannot be honoured: the session Chromium context has no global cookie-disable control");
+    public synchronized void setAcceptCookie(boolean accept) {
+        if (accept == mAcceptCookie) {
+            return;
         }
-        mAcceptCookie = true;
+        call("cookie.setAccept", params("accept", Boolean.valueOf(accept)));
+        mAcceptCookie = accept;
     }
 
     @Override

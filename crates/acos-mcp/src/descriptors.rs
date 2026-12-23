@@ -48,6 +48,8 @@ pub const HELP_TOOL: &str = "acos_help";
 /// Server-local in-process session tool names (served by
 /// [`crate::session_backend::SessionBackend`], not by the `acos` subprocess).
 ///
+/// `acos_test` runs `acos test --json` and holds no session.
+///
 /// `acos_doctor` is also server-local: it delegates to `acos doctor --json`,
 /// but its report is a JSON object rather than an ACOS envelope, so it is
 /// handled in the same dispatch path.
@@ -65,6 +67,7 @@ pub const SESSION_TOOL_NAMES: &[&str] = &[
     "acos_files",
     "acos_status",
     "acos_doctor",
+    "acos_test",
     "acos_services",
     "acos_service_ctl",
     "acos_annotations",
@@ -1442,6 +1445,34 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              concrete `fix` string. The tool returns `fail` with `ASSERTION_FAILED` when any \
              required check fails, with the full report under `result.checks`.",
             host_only(json!({})),
+        ),
+        "acos_test" => (
+            "Run a project's own instrumented tests (JUnit4 with AndroidJUnitRunner, Espresso) from \
+             the app APK and its androidTest APK, as `am instrument -w -r` does. Both APKs are \
+             installed in a new session; no live session is needed or changed. Returns one record \
+             per test (`class`, `method`, `status`, `stack`), `counts`, and the raw `am` text. \
+             `ok:true` needs a finished run, at least one passed test, no failure, and a result for \
+             each announced test. A failing test is ASSERTION_FAILED, a dead process APP_CRASHED, \
+             the time limit TIMEOUT, a refused start INVALID_ARGUMENT with the platform's text. \
+             `UiAutomation` and UiAutomator are not supported: a test that asks for them fails with \
+             the reason.",
+            {
+                let mut schema = host_only(json!({
+                    "apk": {"type": "string", "description": "Absolute path of the app APK under test. Omit it for a test APK that instruments itself (a library module)."},
+                    "test_apk": {"type": "string", "description": "Absolute path of the test APK (`app-debug-androidTest.apk`)."},
+                    "runner": {"type": "string", "description": "`package/class` or a runner class. Default: the only `<instrumentation>` of the test APK."},
+                    "args": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "Runner arguments, as `am instrument -e KEY VALUE`, for example `{\"class\": \"com.example.FooTest#bar\"}`."
+                    },
+                    "artifacts": {"type": "string", "description": "Absolute output directory for `instrumentation.json`, `am-instrument.txt` and the launcher log. Default: a directory of the server."},
+                    "animations": {"type": "string", "enum": ["on", "off"], "description": "Android's three animation scales. `off` is Gradle's `animationsDisabled`. Default `on`."},
+                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Time limit of the run. Default: the call's own time budget."}
+                }));
+                schema["required"] = json!(["test_apk"]);
+                schema
+            },
         ),
         _ => ("In-process session tool.", with_base(json!({}))),
     }

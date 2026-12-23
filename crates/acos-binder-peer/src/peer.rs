@@ -171,6 +171,9 @@ impl UnsupportedRecord {
 struct LaunchState {
     /// `IApplicationThread.bindApplication` bytes stashed by the guest.
     bind: Option<Vec<u8>>,
+    /// Where `bind` holds the null watcher and the null `UiAutomation` binder
+    /// of an instrumented process.
+    bind_nodes: Option<(usize, usize)>,
     /// The `IDisplayManager.getDisplayInfo` reply, marshalled by the
     /// framework's own `DisplayInfo.writeToParcel` in the guest.
     display_reply: Option<Vec<u8>>,
@@ -441,7 +444,30 @@ pub struct Peer {
     authorized: HashMap<u32, AuthorizedProcess>,
     /// When true, connections must present a launcher-authorized identity.
     enforce_authorized_processes: bool,
+    /// The `am instrument` run of this session, when it has one.
+    instrumentation: Option<InstrumentationSeat>,
 }
+
+/// The peer half of one instrumentation run: its nodes and the injections
+/// whose caller still waits for the window.
+struct InstrumentationSeat {
+    run: acos_services::instrumentation::Instrumentation,
+    injector: acos_services::instrumentation::Injector,
+    watcher: BinderId,
+    ui_automation: BinderId,
+    waiting: Vec<WaitingInjection>,
+}
+
+/// One `WAIT_FOR_FINISHED` injection without an answer.
+struct WaitingInjection {
+    caller_seq: u32,
+    token: BinderId,
+    seq: u32,
+    deadline: Instant,
+}
+
+/// How often the peer reads the acks while a test waits for its input event.
+const INJECTION_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
 impl std::fmt::Debug for Peer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -507,7 +533,33 @@ impl Peer {
             foreign_released: 0,
             authorized: HashMap::new(),
             enforce_authorized_processes: false,
+            instrumentation: None,
         }
+    }
+
+    /// Make the primary process an instrumented one: its `bindApplication`
+    /// carries the run's watcher and `UiAutomation` nodes, and it may inject
+    /// input through `IInputManager`.
+    pub fn set_instrumentation(
+        &mut self,
+        run: acos_services::instrumentation::Instrumentation,
+        input: acos_services::window_session::input_dispatch::InputHost,
+    ) {
+        use acos_services::instrumentation as instr;
+        let watcher = self
+            .host
+            .register_dynamic(instr::WATCHER_DESCRIPTOR, run.watcher());
+        let ui_automation = self.host.register_dynamic(
+            instr::UI_AUTOMATION_DESCRIPTOR,
+            Box::new(instr::RefusedUiAutomation),
+        );
+        self.instrumentation = Some(InstrumentationSeat {
+            run,
+            injector: instr::Injector::new(input),
+            watcher,
+            ui_automation,
+            waiting: Vec::new(),
+        });
     }
 
     /// The host (tests/inspection).
@@ -1408,6 +1460,7 @@ impl Peer {
         out.extend(self.take_ref_frames());
         out.extend(self.take_host_transactions());
         out.extend(self.take_death_frames());
+        out.extend(self.take_finished_injections());
         // BINDERPID: every frame leaving the peer carries its sender. A delivery
         // the peer originated is a `system_server` transaction (uid 1000); a
         // relayed guest -> guest transaction already stamped the real caller in
@@ -1817,6 +1870,9 @@ impl Peer {
             if host_id == LAUNCH_NODE {
                 return Some(self.launch_push(tag, frame));
             }
+            if let Some(answer) = self.instrumentation_call(tag, frame) {
+                return answer;
+            }
             return Some(self.service_transaction(tag, frame, host_id));
         }
         // A transaction for a handle the driver never mapped to a peer node.
@@ -1835,6 +1891,148 @@ impl Peer {
                 handle: frame.target,
             },
         ))
+    }
+
+    /// Serve the calls that only an instrumented process may make: input
+    /// injection, `addInstrumentationResults` and `finishInstrumentation`.
+    ///
+    /// `None` means the call is not one of them. `Some(None)` means the reply
+    /// follows later, from [`Self::take_finished_injections`]: the window that
+    /// handles the event may call the system before it finishes the event, so
+    /// the peer must not block here.
+    fn instrumentation_call(&mut self, tag: u32, frame: &Frame) -> Option<Option<Frame>> {
+        if tag != crate::protocol::TAG_PRIMARY {
+            return None;
+        }
+        self.instrumentation.as_ref()?;
+        let mut data = import_parcel_for(tag, frame);
+        let descriptor = data.peek_interface_token().ok().flatten()?;
+        let method = acos_aidl::lookup(&descriptor, frame.code)?.name.clone();
+        let answer = match (descriptor.as_str(), method.as_str()) {
+            ("android.hardware.input.IInputManager", "injectInputEvent") => {
+                self.inject_input(frame, &mut data, false)
+            }
+            ("android.hardware.input.IInputManager", "injectInputEventToTarget") => {
+                self.inject_input(frame, &mut data, true)
+            }
+            ("android.app.IActivityManager", "addInstrumentationResults") => {
+                self.instrumentation_results(false, &mut data)
+            }
+            ("android.app.IActivityManager", "finishInstrumentation") => {
+                self.instrumentation_results(true, &mut data)
+            }
+            _ => return None,
+        };
+        self.service_calls.push(ServiceCall {
+            descriptor: descriptor.clone(),
+            code: frame.code,
+            method,
+        });
+        self.bound_service_calls();
+        Some(match answer {
+            Ok(reply) => reply.map(|parcel| frame_from_parcel(F_RSP, frame, &parcel)),
+            Err(err) => {
+                self.record_error_at(Some(&descriptor), frame.code, &err);
+                Some(self.error_reply(frame, &err))
+            }
+        })
+    }
+
+    fn instrumentation_results(
+        &mut self,
+        finish: bool,
+        data: &mut Parcel,
+    ) -> Result<Option<Parcel>, ServiceError> {
+        data.enforce_interface("android.app.IActivityManager")?;
+        if let Some(seat) = &self.instrumentation {
+            seat.run.activity_manager_call(finish, data)?;
+        }
+        let mut reply = Parcel::new();
+        exception::write_no_exception(&mut reply);
+        Ok(Some(reply))
+    }
+
+    /// Publish one injected event. `Ok(None)` parks the caller until the
+    /// window finishes the event.
+    fn inject_input(
+        &mut self,
+        frame: &Frame,
+        data: &mut Parcel,
+        to_target: bool,
+    ) -> Result<Option<Parcel>, ServiceError> {
+        use acos_services::instrumentation::{InjectRequest, Injected, INJECTION_TIMEOUT};
+        data.enforce_interface("android.hardware.input.IInputManager")?;
+        let request = InjectRequest::read(data, to_target)?;
+        let target = self
+            .instrumentation
+            .as_mut()
+            .and_then(|seat| seat.injector.target(&request));
+        let mut reply = Parcel::new();
+        if let Some((token, _)) = target.filter(|_| request.target_uid != -1) {
+            let owner = self
+                .host
+                .binder_owner(token)
+                .and_then(|owner| self.process_uid(owner));
+            if owner.is_some_and(|uid| uid != request.target_uid) {
+                exception::write_exception(
+                    &mut reply,
+                    exception::EX_ILLEGAL_ARGUMENT,
+                    &format!(
+                        "Targeted input event injection from pid {} was not directed at a window \
+                         owned by uid {}.",
+                        frame.sender_pid, request.target_uid
+                    ),
+                )?;
+                return Ok(Some(reply));
+            }
+        }
+        let injected = match (self.instrumentation.as_mut(), target) {
+            (Some(seat), Some(target)) => match seat.injector.publish(&request, target) {
+                Injected::Pending { token, seq } => {
+                    seat.waiting.push(WaitingInjection {
+                        caller_seq: frame.seq,
+                        token,
+                        seq,
+                        deadline: Instant::now() + INJECTION_TIMEOUT,
+                    });
+                    return Ok(None);
+                }
+                Injected::Done(result) => result,
+            },
+            _ => false,
+        };
+        exception::write_no_exception(&mut reply);
+        reply.write_int32(i32::from(injected));
+        Ok(Some(reply))
+    }
+
+    /// The replies of the injections that ended since the last turn: `true`
+    /// when the window finished the event, `false` after the AOSP time limit.
+    fn take_finished_injections(&mut self) -> Vec<(u32, Frame)> {
+        let Some(seat) = self.instrumentation.as_mut() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let injector = &seat.injector;
+        seat.waiting.retain(|waiting| {
+            let finished = injector.is_finished(waiting.token, waiting.seq);
+            if !finished && Instant::now() < waiting.deadline {
+                return true;
+            }
+            let mut reply = Parcel::new();
+            exception::write_no_exception(&mut reply);
+            reply.write_int32(i32::from(finished));
+            let request = Frame {
+                seq: waiting.caller_seq,
+                ..Default::default()
+            };
+            out.push((
+                crate::protocol::TAG_PRIMARY,
+                frame_from_parcel(F_RSP, &request, &reply),
+            ));
+            false
+        });
+        out
     }
 
     /// `IBinder::INTERFACE_TRANSACTION`: answer the node's AIDL descriptor.
@@ -2239,6 +2437,7 @@ impl Peer {
     fn launch_push(&mut self, tag: u32, frame: &Frame) -> Frame {
         let mut data = import_parcel_for(tag, frame);
         let mut reply = Parcel::new();
+        let mut bind_nodes = None;
         let parsed = (|| -> Result<(Option<(String, u32)>, Vec<u8>), ServiceError> {
             let mut key = None;
             if frame.code == LAUNCH_PUSH_REPLY {
@@ -2266,6 +2465,17 @@ impl Peer {
                     method: "pushBindApplication".into(),
                     detail: "missing parcel bytes".into(),
                 })?;
+            if self.instrumentation.is_some()
+                && tag == crate::protocol::TAG_PRIMARY
+                && frame.code != LAUNCH_PUSH_REPLY
+                && frame.code != LAUNCH_PUSH_TRANSACTION
+            {
+                let watcher = data.read_int32()?;
+                let ui_automation = data.read_int32()?;
+                bind_nodes = usize::try_from(watcher)
+                    .ok()
+                    .zip(usize::try_from(ui_automation).ok());
+            }
             Ok((key, bytes))
         })();
         match parsed {
@@ -2317,6 +2527,7 @@ impl Peer {
                         state.txn = Some(bytes);
                     } else {
                         state.bind = Some(bytes);
+                        state.bind_nodes = bind_nodes;
                     }
                 }
                 exception::write_no_exception(&mut reply);
@@ -2363,14 +2574,20 @@ impl Peer {
                 bytes.len(),
                 BIND_APPLICATION_CODE
             );
-            out.push(Frame::plain(
+            let mut frame = Frame::plain(
                 F_TXN,
                 seq,
                 BIND_APPLICATION_CODE,
                 0,
                 u64::from(wire),
                 bytes,
-            ));
+            );
+            let offsets = self.launch_state(tag).and_then(|s| s.bind_nodes);
+            if let (Some(seat), Some((watcher, ui_automation))) = (&self.instrumentation, offsets) {
+                put_node(&mut frame, watcher, seat.watcher);
+                put_node(&mut frame, ui_automation, seat.ui_automation);
+            }
+            out.push(frame);
         }
         if !self.launch_state(tag).is_some_and(|s| s.delivered)
             || self.launch_state(tag).is_some_and(|s| s.txn_delivered)
@@ -2722,6 +2939,7 @@ impl Peer {
         // already-running process, so the host transactions are drained here
         // too (they are the same deliveries `handle_tagged` emits after a frame).
         out.extend(self.take_host_transactions());
+        out.extend(self.take_finished_injections());
         // BINDERPID: one stamping step for the whole set, the same place and
         // order as `handle_tagged` (after the last source, so a host
         // transaction is stamped like any other delivery).
@@ -2742,7 +2960,16 @@ impl Peer {
         if !self.local_deliveries.is_empty() {
             return Some(Instant::now());
         }
-        self.host.next_timed_deadline()
+        let waiting = self
+            .instrumentation
+            .as_ref()
+            .is_some_and(|seat| !seat.waiting.is_empty());
+        let host = self.host.next_timed_deadline();
+        if waiting {
+            let poll = Instant::now() + INJECTION_POLL;
+            return Some(host.map_or(poll, |deadline| deadline.min(poll)));
+        }
+        host
     }
 
     fn frames_for_deliveries(
@@ -2889,6 +3116,29 @@ pub fn peer_node(id: BinderId) -> u64 {
     } else {
         NODE_TAG | id.0
     }
+}
+
+/// Replace the null binder at `offset` of a marshalled request with the peer
+/// node `id`. An offset that does not hold a null binder is left alone.
+fn put_node(frame: &mut Frame, offset: usize, id: BinderId) {
+    const OBJECT: usize = 24;
+    let null = frame.data.get(offset..offset + OBJECT).is_some_and(|obj| {
+        let mut bytes = [0u8; OBJECT];
+        bytes.copy_from_slice(obj);
+        let object = FlatObject::from_bytes(&bytes);
+        object.is_binder() && object.id == 0
+    });
+    if !null || frame.data.len() < offset + OBJECT + 4 {
+        eprintln!("acos-binder-peer: bindApplication has no null binder at offset {offset}");
+        return;
+    }
+    let object = &mut frame.data[offset..offset + OBJECT + 4];
+    object[0..4].copy_from_slice(&acos_parcel::binder::BINDER_TYPE_BINDER.to_le_bytes());
+    object[4..8].copy_from_slice(&acos_parcel::binder::STRONG_BINDER_FLAGS.to_le_bytes());
+    object[8..16].copy_from_slice(&peer_node(id).to_le_bytes());
+    object[16..24].copy_from_slice(&0u64.to_le_bytes());
+    object[24..28].copy_from_slice(&12i32.to_le_bytes());
+    frame.offs.extend_from_slice(&(offset as u64).to_le_bytes());
 }
 
 fn peek(frame: &Frame) -> (Option<String>, usize) {

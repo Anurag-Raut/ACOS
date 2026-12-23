@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Test Lab</string>
+    <string name="greet">Greet</string>
+    <string name="finish">Finish</string>
+    <string name="name_hint">Your name</string>
+</resources>

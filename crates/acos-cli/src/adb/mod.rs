@@ -1,0 +1,412 @@
+//! `acos serve --adb`: a Session as an adb device (`docs/ADB.md`).
+//!
+//! The stock `adb` client talks to the Session Controller, not to the guest: there
+//! is no adbd and no shell process in a Session. Every command is translated to
+//! the same engine calls the agent verbs use, and a command without a
+//! translation fails with its own text.
+//!
+//! A device is one emulator port pair, a package store and zero or one live
+//! guest. The first device exists for the whole life of the daemon, so
+//! `adb install` works before any app runs; a Session that an agent launches
+//! takes that device over while it is unused, and gets a device of its own
+//! otherwise.
+
+mod am;
+mod files;
+mod logcat;
+mod package;
+mod reverse;
+mod shell;
+mod slots;
+#[cfg(test)]
+mod tests;
+mod wire;
+
+use std::io::{ErrorKind, Write as _};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::engine::serve::ServeEngine;
+use package::Package;
+
+/// The adb endpoints of one daemon.
+pub(crate) struct AdbManager {
+    engine: Weak<ServeEngine>,
+    /// Holds one private directory per device.
+    root: PathBuf,
+    activity: Arc<Activity>,
+    devices: Mutex<Vec<Arc<Device>>>,
+}
+
+/// When adb was last used, for the daemon's idle exit.
+struct Activity {
+    open_streams: AtomicUsize,
+    last: Mutex<Instant>,
+}
+
+/// Marks one adb stream as open while it lives.
+struct Busy(Arc<Activity>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        *self.0.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        self.0.open_streams.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What a device remembers between commands.
+#[derive(Default)]
+struct DeviceState {
+    session_id: String,
+    /// In install order.
+    packages: Vec<Package>,
+    /// `adb reverse` ports, opened again on every launch.
+    reverse: Vec<u16>,
+    /// `settings put global animator_duration_scale` for the next launch.
+    animations: Option<&'static str>,
+    /// The density of the guest with this token before `wm density <n>`.
+    density: Option<(String, u32)>,
+    log: logcat::History,
+}
+
+impl DeviceState {
+    fn density_before(&self, token: &str) -> Option<u32> {
+        let (guest, density) = self.density.as_ref()?;
+        (guest == token).then_some(*density)
+    }
+}
+
+/// One adb device.
+pub(crate) struct Device {
+    engine: Weak<ServeEngine>,
+    slot: slots::SlotInfo,
+    dir: PathBuf,
+    /// The device that outlives its sessions.
+    permanent: bool,
+    state: Mutex<DeviceState>,
+    /// Serialises commands that install, start or stop an app. Never taken with
+    /// `state` held, and never by the engine's own hooks.
+    ops: Mutex<()>,
+    activity: Arc<Activity>,
+    connections: Mutex<Vec<(u64, TcpStream)>>,
+    next_connection: AtomicU64,
+    stop: OwnedFd,
+    accept: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AdbManager {
+    /// Publish the permanent device. Its serial is in [`Self::permanent`].
+    pub(crate) fn start(engine: &Arc<ServeEngine>, root: PathBuf) -> Result<Arc<Self>, String> {
+        let manager = Arc::new(Self {
+            engine: Arc::downgrade(engine),
+            root,
+            activity: Arc::new(Activity {
+                open_streams: AtomicUsize::new(0),
+                last: Mutex::new(Instant::now()),
+            }),
+            devices: Mutex::default(),
+        });
+        let device = manager.open_device(true)?;
+        manager.devices().push(device);
+        Ok(manager)
+    }
+
+    fn devices(&self) -> MutexGuard<'_, Vec<Arc<Device>>> {
+        self.devices.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn open_device(&self, permanent: bool) -> Result<Arc<Device>, String> {
+        let claim = slots::claim_slot(&slots::lock_dir_from_env())
+            .map_err(|e| format!("adb slot locks: {e}"))?
+            .ok_or("all 16 emulator port pairs (5554-5585) are in use")?;
+        let dir = self
+            .root
+            .join(format!("adb-{}-{}", std::process::id(), claim.info.console_port));
+        let _ = std::fs::remove_dir_all(&dir);
+        for path in [&dir, &dir.join("packages"), &dir.join("tmp")] {
+            crate::serve::prepare_runtime_dir(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        let stop = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if stop < 0 {
+            return Err(format!("eventfd: {}", std::io::Error::last_os_error()));
+        }
+        let device = Arc::new(Device {
+            engine: self.engine.clone(),
+            dir,
+            permanent,
+            state: Mutex::new(DeviceState {
+                session_id: format!("adb-{}", claim.info.console_port),
+                ..DeviceState::default()
+            }),
+            ops: Mutex::new(()),
+            activity: Arc::clone(&self.activity),
+            connections: Mutex::default(),
+            next_connection: AtomicU64::new(0),
+            stop: unsafe { OwnedFd::from_raw_fd(stop) },
+            accept: Mutex::new(None),
+            slot: claim.info.clone(),
+        });
+        let accepting = Arc::clone(&device);
+        let handle = std::thread::Builder::new()
+            .name("acos-adb".into())
+            .spawn(move || accept_loop(&claim, &accepting))
+            .map_err(|e| format!("adb accept thread: {e}"))?;
+        *device.accept.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        notify_adb_server(device.slot.adb_port);
+        Ok(device)
+    }
+
+    /// The permanent device, for the daemon's startup banner.
+    pub(crate) fn permanent(&self) -> Value {
+        self.devices().first().map_or(Value::Null, |device| device.info())
+    }
+
+    /// Give the launched session `id` a device, or find the one it has.
+    pub(crate) fn attach(&self, id: &str, apk: &Path, extra_apks: &[PathBuf]) -> Value {
+        let known = self.find(id);
+        let device = match known {
+            Some(device) => Ok(device),
+            None => self.device_for(id),
+        };
+        match device {
+            Ok(device) => {
+                for apk in std::iter::once(apk).chain(extra_apks.iter().map(PathBuf::as_path)) {
+                    if let Err(error) = device.record_package(apk) {
+                        eprintln!("acos serve: adb: {}: {error}", apk.display());
+                    }
+                }
+                device.info()
+            }
+            Err(reason) => json!({"exposed": false, "reason": reason}),
+        }
+    }
+
+    fn device_for(&self, id: &str) -> Result<Arc<Device>, String> {
+        if let Some(device) = self.devices().first() {
+            if device.adopt(id) {
+                return Ok(Arc::clone(device));
+            }
+        }
+        let device = self.open_device(false)?;
+        device.state().session_id = id.to_string();
+        self.devices().push(Arc::clone(&device));
+        Ok(device)
+    }
+
+    fn find(&self, id: &str) -> Option<Arc<Device>> {
+        self.devices()
+            .iter()
+            .find(|device| device.state().session_id == id)
+            .cloned()
+    }
+
+    /// The `adb` field of a session row.
+    pub(crate) fn info(&self, id: &str) -> Value {
+        self.find(id).map_or(Value::Null, |device| device.info())
+    }
+
+    /// The session `id` is destroyed: blank the permanent device, or close an
+    /// extra one.
+    pub(crate) fn detach(&self, id: &str) {
+        let Some(device) = self.find(id) else {
+            return;
+        };
+        if device.permanent {
+            device.blank();
+            return;
+        }
+        self.devices().retain(|other| !Arc::ptr_eq(other, &device));
+        device.close();
+    }
+
+    /// Close every device.
+    pub(crate) fn shutdown(&self) {
+        let devices = std::mem::take(&mut *self.devices());
+        for device in devices {
+            device.close();
+        }
+    }
+
+    /// How long no adb stream was open.
+    pub(crate) fn idle_for(&self) -> Duration {
+        if self.activity.open_streams.load(Ordering::SeqCst) > 0 {
+            return Duration::ZERO;
+        }
+        self.activity.last.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+    }
+}
+
+impl Device {
+    fn state(&self) -> MutexGuard<'_, DeviceState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn engine(&self) -> Result<Arc<ServeEngine>, String> {
+        self.engine
+            .upgrade()
+            .ok_or_else(|| "the ACOS session daemon is shutting down".to_string())
+    }
+
+    fn session_id(&self) -> String {
+        self.state().session_id.clone()
+    }
+
+    fn own_session_id(&self) -> String {
+        format!("adb-{}", self.slot.console_port)
+    }
+
+    fn info(&self) -> Value {
+        json!({
+            "exposed": true,
+            "serial": self.slot.serial,
+            "adb_port": self.slot.adb_port,
+            "session_id": self.session_id(),
+        })
+    }
+
+    fn busy(&self) -> Busy {
+        self.activity.open_streams.fetch_add(1, Ordering::SeqCst);
+        Busy(Arc::clone(&self.activity))
+    }
+
+    /// Hand an unused permanent device to session `id`.
+    fn adopt(&self, id: &str) -> bool {
+        let Ok(engine) = self.engine() else {
+            return false;
+        };
+        let mut state = self.state();
+        let unused = state.session_id == self.own_session_id()
+            && state.packages.is_empty()
+            && !engine.has_adb_data(&state.session_id);
+        if unused {
+            state.session_id = id.to_string();
+        }
+        unused
+    }
+
+    /// Forget every package, file and setting.
+    fn blank(&self) {
+        *self.state() = DeviceState {
+            session_id: self.own_session_id(),
+            ..DeviceState::default()
+        };
+        for name in ["packages", "tmp"] {
+            let dir = self.dir.join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            if let Err(error) = crate::serve::prepare_runtime_dir(&dir) {
+                eprintln!("acos serve: adb: {}: {error}", dir.display());
+            }
+        }
+    }
+
+    fn close(&self) {
+        let one = 1u64.to_ne_bytes();
+        unsafe { libc::write(self.stop.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+        for (_, stream) in
+            self.connections.lock().unwrap_or_else(|e| e.into_inner()).drain(..)
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        let handle = self.accept.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Accept adb connections until the device closes. The claim, and with it the
+/// port pair, is released when this returns.
+fn accept_loop(claim: &slots::SlotClaim, device: &Arc<Device>) {
+    let mut fds = [
+        claim.listener.as_raw_fd(),
+        claim.console_listener.as_raw_fd(),
+        device.stop.as_raw_fd(),
+    ]
+    .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+    loop {
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if fds[2].revents != 0 {
+            return;
+        }
+        if let Some(stream) = accept_own(&claim.listener) {
+            let id = device.next_connection.fetch_add(1, Ordering::Relaxed);
+            let Ok(handle) = stream.try_clone() else {
+                continue;
+            };
+            device
+                .connections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((id, handle));
+            let device = Arc::clone(device);
+            std::thread::spawn(move || {
+                let _ = wire::serve(stream, &device);
+                device
+                    .connections
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(other, _)| *other != id);
+            });
+        }
+        if let Some(mut stream) = accept_own(&claim.console_listener) {
+            let _ = stream.write_all(b"KO: an ACOS session has no emulator console\r\n");
+        }
+    }
+}
+
+/// The next waiting connection, if it comes from this user. Loopback ports are
+/// open to every user of the Host and adb has no other check here.
+fn accept_own(listener: &TcpListener) -> Option<TcpStream> {
+    let (stream, peer) = listener.accept().ok()?;
+    let own = peer_uid(peer, stream.local_addr().ok()?) == Some(unsafe { libc::getuid() });
+    if !own {
+        eprintln!("acos serve: adb: rejected a connection from another user");
+        return None;
+    }
+    stream.set_nonblocking(false).ok()?;
+    Some(stream)
+}
+
+/// The uid that owns the client end of a loopback connection, from
+/// `/proc/net/tcp`.
+fn peer_uid(peer: SocketAddr, local: SocketAddr) -> Option<u32> {
+    let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    table.lines().skip(1).find_map(|line| {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        let port = |column: &str| {
+            u16::from_str_radix(column.rsplit_once(':')?.1, 16).ok()
+        };
+        let matches = port(columns.get(1)?)? == peer.port() && port(columns.get(2)?)? == local.port();
+        matches.then(|| columns.get(7)?.parse().ok()).flatten()
+    })
+}
+
+/// Tell a running adb server about a new device. A server that starts later finds
+/// it by itself; none is ever started here.
+fn notify_adb_server(adb_port: u16) {
+    let port = std::env::var("ANDROID_ADB_SERVER_PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(5037);
+    let timeout = Duration::from_millis(100);
+    let server = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    if let Ok(mut stream) = TcpStream::connect_timeout(&server, timeout) {
+        let request = format!("host:emulator:{adb_port}");
+        let _ = stream.set_write_timeout(Some(timeout));
+        let _ = write!(stream, "{:04x}{request}", request.len());
+    }
+}

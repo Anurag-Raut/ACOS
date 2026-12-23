@@ -273,6 +273,7 @@ pub fn run_template(root: &ArtRoot, plan_dir: &Path, shims: SessionShims) -> Res
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(30),
+                instrumentation: None,
             };
             let host = prebuilt.take();
             let code = match crate::launch::launch_session(root, &child_opts, host, &shims) {

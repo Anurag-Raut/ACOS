@@ -22,6 +22,7 @@ Start here to understand how ACOS works, what is shared on the Host vs private p
 - **[Error Codes](ERROR_CODES.md)** — Canonical `ErrorCode` taxonomy and exit statuses.
 - **[Installation](INSTALL.md)** — Installing ACOS, `ACOS_HOME`, boot image extraction, `pasta`, and `chrome-headless-shell`.
 - **[Live View](LIVE_VIEW.md)** — Protocol v1 stream and interactive `acos view` browser hub (ADR-0027 + ADR-0033).
+- **[adb endpoint](ADB.md)** — Opt-in `acos serve --adb`: stock `adb` client commands, serial discovery, file paths, limits and extension points.
 - **[Interactive live view (HUMANVIEW1)](HUMAN_VIEW_SPEC.md)** — Spec and acceptance criteria for interactive `acos view`.
 - **[UI-Tree Parity](PARITY.md)** — Running ACOS vs physical phone scenario parity checks.
 

@@ -3881,6 +3881,55 @@ impl AtmsService {
         Ok(outcome)
     }
 
+    /// `am start` into the running session ([`crate::ams::AmsState::start_activity_from_shell`]).
+    pub fn start_activity_from_shell(
+        &mut self,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<std::result::Result<crate::ams::ShellStartOutcome, crate::ams::ShellStartError>>
+    {
+        let mut state = self.state.lock().unwrap();
+        let outcome = state.ams.start_activity_from_shell(intent)?;
+        state.enqueue_pending_resumes();
+        if let Ok(started) = &outcome {
+            if started.start_result != crate::ams::START_SUCCESS {
+                if let Some(top) = state.top_process.as_ref() {
+                    top.store(
+                        process_tag_of(started.token),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// See [`crate::ams::AmsState::activity_stack`].
+    pub fn activity_stack(&mut self) -> Vec<(i32, Vec<(String, String)>)> {
+        self.state.lock().unwrap().ams.activity_stack()
+    }
+
+    /// The broadcast candidates skipped since `from`, as `reason` lines.
+    pub(crate) fn broadcast_skips_since(&mut self, from: usize) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .ams
+            .broadcast_skips
+            .iter()
+            .skip(from)
+            .map(|skip| {
+                format!(
+                    "{}{}: {}",
+                    skip.receiver_package,
+                    skip.receiver_class
+                        .as_ref()
+                        .map(|class| format!("/{class}"))
+                        .unwrap_or_default(),
+                    skip.reason
+                )
+            })
+            .collect()
+    }
+
     /// The dynamic receiver registrations recorded so far, oldest first, with
     /// the decoded `IntentFilter` facts (W28).
     #[must_use]

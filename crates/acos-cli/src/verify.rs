@@ -1870,6 +1870,7 @@ pub fn resolve_launch_intent(
             action: launch.intent_action.clone(),
             data: launch.data.clone(),
             extras: launch.extras.clone(),
+            ..Default::default()
         };
         if declared.is_empty() {
             continue;

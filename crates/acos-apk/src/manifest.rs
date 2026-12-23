@@ -293,7 +293,7 @@ pub struct Component {
 }
 
 /// The typed `AndroidManifest.xml` model.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Manifest {
     pub package: String,
     pub version_code: Option<i64>,
@@ -314,6 +314,22 @@ pub struct Manifest {
     pub services: Vec<Component>,
     pub receivers: Vec<Component>,
     pub providers: Vec<Component>,
+    /// Every `<instrumentation>` of the package, in manifest order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instrumentations: Vec<Instrumentation>,
+}
+
+/// One `<instrumentation>` declaration (`ParsedInstrumentationUtils`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Instrumentation {
+    /// Fully qualified runner class.
+    pub name: String,
+    /// `android:targetPackage`.
+    pub target_package: String,
+    /// `android:targetProcesses`, when declared.
+    pub target_processes: Option<String>,
+    pub handle_profiling: bool,
+    pub functional_test: bool,
 }
 
 impl Manifest {
@@ -450,6 +466,7 @@ impl Manifest {
         let mut uses_features = Vec::new();
         let mut permissions = Vec::new();
         let mut protected_broadcasts = Vec::new();
+        let mut instrumentations = Vec::new();
         let mut application = ApplicationInfo::default();
         let mut supports_screens = SupportsScreens::default();
 
@@ -497,6 +514,22 @@ impl Manifest {
                         protected_broadcasts.push(name);
                     }
                 }
+                "instrumentation" => {
+                    if let (Some(name), Some(target_package)) = (
+                        attr_string(child, "name"),
+                        attr_string(child, "targetPackage"),
+                    ) {
+                        instrumentations.push(Instrumentation {
+                            name: fq_name(&package, &name),
+                            target_package,
+                            target_processes: attr_string(child, "targetProcesses"),
+                            handle_profiling: bool_attr_resolved(child, "handleProfiling", res)
+                                .unwrap_or(false),
+                            functional_test: bool_attr_resolved(child, "functionalTest", res)
+                                .unwrap_or(false),
+                        });
+                    }
+                }
                 "supports-screens" => parse_supports_screens(child, &mut supports_screens),
                 "application" => {
                     application = parse_application(child, &package, res);
@@ -539,6 +572,7 @@ impl Manifest {
             services,
             receivers,
             providers,
+            instrumentations,
         })
     }
 
@@ -1248,6 +1282,31 @@ mod tests {
 
     fn document_with(target_sdk: Option<i32>, manifest_children: Vec<XmlNode>) -> XmlDocument {
         document_with_sdk(None, target_sdk, manifest_children)
+    }
+
+    #[test]
+    fn an_instrumentation_is_part_of_the_model_with_a_full_class_name() {
+        let declared = node(
+            "instrumentation",
+            vec![
+                attr("name", TypedValue::String(".Runner".into())),
+                attr("targetPackage", TypedValue::String("pkg.app".into())),
+            ],
+            Vec::new(),
+        );
+        let manifest = Manifest::parse(&document_with(Some(34), vec![declared])).expect("parse");
+        assert_eq!(
+            manifest.instrumentations,
+            [Instrumentation {
+                name: "pkg.Runner".into(),
+                target_package: "pkg.app".into(),
+                target_processes: None,
+                handle_profiling: false,
+                functional_test: false,
+            }]
+        );
+        let plain = Manifest::parse(&document_with(Some(34), Vec::new())).expect("parse");
+        assert!(plain.instrumentations.is_empty());
     }
 
     /// SYSUI3B: `<permission>` declarations are part of the typed model, with

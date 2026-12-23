@@ -1245,6 +1245,15 @@ impl ServiceObject for WmsService {
                 state.set_in_touch_mode(on, display);
                 vec![]
             }
+            "setInTouchModeOnAllDisplays" => {
+                let on = args.first().and_then(Value::as_bool).unwrap_or(false);
+                let display = state.wm.display.id;
+                state.set_in_touch_mode(on, display);
+                vec![]
+            }
+            // Input targets come from the live window state at publish time, so
+            // no window transaction can still be on its way to the dispatcher.
+            "syncInputTransactions" => vec![],
             // AOSP's keyguard queries: this device has no lock screen, so the
             // honest answer is "not locked, not secure" (see the `WmsState`
             // methods' AOSP evidence). RefApp's accessibility service asks this

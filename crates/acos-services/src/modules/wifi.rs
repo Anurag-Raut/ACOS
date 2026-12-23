@@ -20,8 +20,8 @@
 //! | code | method | answer |
 //! |---|---|---|
 //! | 1 | `getSupportedFeatures()` | `WIFI_FEATURE_INFRA` only (2.4 GHz station) |
-//! | 35 | `startScan()` | `true` when Wi-Fi is on; ends in `SCAN_RESULTS_AVAILABLE` (broadcast + every `IScanResultsCallback`) |
-//! | 36 | `getScanResults()` | the scripted list; `SecurityException` without scan access |
+//! | 35 | `startScan()` | `true` when Wi-Fi is on and scan access is granted (ends in `SCAN_RESULTS_AVAILABLE` broadcast + every `IScanResultsCallback`); `false` without access |
+//! | 36 | `getScanResults()` | the scripted list with scan access; an empty list without it |
 //! | 38/39/40 | `disconnect()`/`reconnect()`/`reassociate()` | `false`: a third-party app may not change the connection (AOSP returns `false` for non-privileged callers) |
 //! | 41 | `getConnectionInfo()` | the associated `WifiInfo`, or the disconnected one (`<unknown ssid>`, RSSI −127) |
 //! | 42 | `setWifiEnabled(boolean)` | `false`, state unchanged: an app targeting API 29+ may not toggle Wi-Fi (AOSP `WifiServiceImpl.setWifiEnabled`) |
@@ -35,10 +35,28 @@
 //! | 101 | `getCurrentNetwork()` | the default network while connected and up, `null` otherwise |
 //! | 131/132 | `register/unregisterScanResultsCallback` | stored (host-held reference) |
 //! | 137 | `calculateSignalLevel(int)` | the platform thresholds (−88, −77, −66, −55) |
+//! | 145 | `setScanThrottleEnabled(boolean)` | stored; `SecurityException` without `NETWORK_SETTINGS` |
+//! | 146 | `isScanThrottleEnabled()` | the stored value (default `true`); `SecurityException` without `ACCESS_WIFI_STATE` |
+//!
+//! Scan access follows `config.scan_access` when set, otherwise
+//! `ACCESS_FINE_LOCATION` (`root`/`system` are granted). Without access
+//! `WifiInfo` redacts SSID/BSSID, `getScanResults` returns an empty list and
+//! `startScan` returns `false` without a broadcast or callback.
 //!
 //! Everything else answers a structured `UNSUPPORTED_ANDROID_API` naming the
 //! method — never a canned success (`getConfiguredNetworks`, `connect`, hotspot,
 //! P2P, suggestions…).
+//!
+//! # `servicediscovery` (in-session NSD)
+//!
+//! `INsdManager` (`connect`) hands the app a per-connection
+//! `INsdServiceConnector` (image dex codes 1–9: register, unregister, discover,
+//! stop discovery, resolve, start daemon, stop resolution, and two unsupported
+//! service-info callback calls). Registration, discovery, resolution and
+//! callbacks stay inside the Session: no multicast reaches the Host network.
+//! A discovery with no matching registration reports started, then nothing.
+//! Resolve answers `127.0.0.1` / `localhost` for a service registered in the
+//! same Session; unmatched resolves fail with `FAILURE_INTERNAL_ERROR`.
 //!
 //! # Connectivity (no fake connectivity)
 //!
@@ -78,12 +96,13 @@ use serde_json::{json, Value};
 use crate::ams::{Extra, IntentFacts};
 use crate::error::{Result, ServiceError};
 use crate::exception::{write_no_exception, EX_SECURITY};
-use crate::host::{CallResult, PendingDelivery, ServiceHost, ServiceObject};
+use crate::host::{CallResult, NodeRegistrar, PendingDelivery, ServiceHost, ServiceObject};
 use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
     SecurityClass, ServiceProvide,
 };
 use crate::parcelable;
+use crate::permissions::{PermissionStore, PERMISSION_GRANTED};
 use crate::refs::GuestRefs;
 use crate::value::{Parcelable, Value as PV};
 
@@ -95,6 +114,27 @@ pub const SERVICE_NAME: &str = "wifi";
 pub const DESCRIPTOR: &str = "android.net.wifi.IWifiManager";
 /// `IScanResultsCallback` (the app's `registerScanResultsCallback` binder).
 pub const SCAN_CALLBACK_DESCRIPTOR: &str = "android.net.wifi.IScanResultsCallback";
+/// The `ServiceManager` name NSD owns (inside `net.wifi`).
+pub const NSD_SERVICE_NAME: &str = "servicediscovery";
+/// The AIDL descriptor of `INsdManager`.
+pub const NSD_MANAGER_DESCRIPTOR: &str = "android.net.nsd.INsdManager";
+/// The image's connector descriptor (`framework-connectivity` dex).
+pub const NSD_CONNECTOR_DESCRIPTOR: &str =
+    "android.net.connectivity.android.net.nsd.INsdServiceConnector";
+/// The image's callback descriptor (`framework-connectivity` dex).
+pub const NSD_CALLBACK_DESCRIPTOR: &str =
+    "android.net.connectivity.android.net.nsd.INsdManagerCallback";
+/// The verdict / report label for first-use `net.wifi`.
+pub const FIRST_USE_FIDELITY_LABEL: &str = "net.wifi:simulated(first-use)";
+const ACCESS_FINE_LOCATION: &str = "android.permission.ACCESS_FINE_LOCATION";
+/// Public spelling for tests and docs of the scan-access permission.
+pub const ACCESS_FINE_LOCATION_KEY: &str = "android.permission.ACCESS_FINE_LOCATION";
+const ACCESS_WIFI_STATE: &str = "android.permission.ACCESS_WIFI_STATE";
+const NETWORK_SETTINGS: &str = "android.permission.NETWORK_SETTINGS";
+const NSD_FAILURE_INTERNAL: i32 = 0;
+const NSD_FAILURE_ALREADY_ACTIVE: i32 = 3;
+const NSD_FAILURE_OPERATION_NOT_RUNNING: i32 = 5;
+const NSD_FAILURE_BAD_PARAMETERS: i32 = 6;
 
 /// `WifiManager.WIFI_STATE_CHANGED_ACTION`.
 pub const ACTION_WIFI_STATE_CHANGED: &str = "android.net.wifi.WIFI_STATE_CHANGED";
@@ -189,8 +229,10 @@ pub struct WifiState {
     pub capabilities: String,
     /// The last scan results.
     pub scan: Vec<AccessPoint>,
-    /// Whether callers may read scan results / the SSID (location access).
-    pub scan_access: bool,
+    /// Explicit scan-access config (`None` follows the Android location permission).
+    pub scan_access: Option<bool>,
+    /// `WifiManager.isScanThrottleEnabled()`.
+    pub scan_throttle_enabled: bool,
     /// Regulatory country code.
     pub country: String,
     /// The default network is up (connected, and the `network` module has not
@@ -210,6 +252,10 @@ pub struct WifiState {
     pub set_enabled_calls: u32,
     /// Wi-Fi/multicast lock acquisitions.
     pub lock_calls: u32,
+    /// `isScanThrottleEnabled()` calls.
+    pub throttle_get_calls: u32,
+    /// `setScanThrottleEnabled()` calls.
+    pub throttle_set_calls: u32,
     /// Calls answered with a structured unsupported error.
     pub unsupported: Vec<String>,
     started: std::time::Instant,
@@ -235,7 +281,8 @@ impl WifiState {
             frequency: 2437,
             link_speed: 72,
             capabilities: "[WPA2-PSK-CCMP][ESS]".to_string(),
-            scan_access: true,
+            scan_access: None,
+            scan_throttle_enabled: true,
             country: "US".to_string(),
             network_up: !crate::network::offline(),
             callbacks: Vec::new(),
@@ -245,6 +292,8 @@ impl WifiState {
             start_scan_calls: 0,
             set_enabled_calls: 0,
             lock_calls: 0,
+            throttle_get_calls: 0,
+            throttle_set_calls: 0,
             unsupported: Vec::new(),
             started: std::time::Instant::now(),
         }
@@ -279,6 +328,7 @@ impl WifiState {
             "capabilities": self.capabilities,
             "country": self.country,
             "scan_access": self.scan_access,
+            "scan_throttle_enabled": self.scan_throttle_enabled,
             "default_network_up": self.network_up,
             "scan_results": self.scan.iter().map(AccessPoint::to_json).collect::<Vec<_>>(),
             "callbacks": self.callbacks.len(),
@@ -288,6 +338,8 @@ impl WifiState {
                 "start_scan": self.start_scan_calls,
                 "set_wifi_enabled": self.set_enabled_calls,
                 "locks": self.lock_calls,
+                "get_scan_throttle": self.throttle_get_calls,
+                "set_scan_throttle": self.throttle_set_calls,
             },
             "unsupported": self.unsupported,
         })
@@ -326,9 +378,9 @@ fn ssid_parcelable(ssid: &str) -> Parcelable {
 /// access the SSID/BSSID are redacted exactly as `WifiInfo.makeCopy` does
 /// (`shouldRedactLocationSensitiveFields`).
 #[must_use]
-pub fn wifi_info_parcelable(state: &WifiState) -> Parcelable {
+pub fn wifi_info_parcelable(state: &WifiState, scan_access: bool) -> Parcelable {
     let associated = state.is_associated();
-    let visible = associated && state.scan_access;
+    let visible = associated && scan_access;
     let ip = if associated && crate::network::session_has_network() {
         PV::Cond {
             present: true,
@@ -366,7 +418,7 @@ pub fn wifi_info_parcelable(state: &WifiState) -> Parcelable {
         (INVALID_RSSI, -1, -1, 0, -1)
     };
     let bssid = if associated {
-        if state.scan_access {
+        if scan_access {
             Some(state.bssid.clone())
         } else {
             Some(DEFAULT_MAC.to_string())
@@ -571,11 +623,17 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "Wi-Fi client radio: stub (one SSID from config) / scripted (connect, disconnect, rssi, scan -> WIFI_STATE_CHANGED, NETWORK_STATE_CHANGED, RSSI_CHANGED, SCAN_RESULTS, NetworkCallback loss/availability); no real radio, no hotspot/P2P/configured networks",
-        services: &[ServiceProvide {
-            name: SERVICE_NAME,
-            descriptor: DESCRIPTOR,
-        }],
+        summary: "Wi-Fi client radio and in-session NSD: stub (one SSID from config) / scripted (connect, disconnect, rssi, scan -> WIFI_STATE_CHANGED, NETWORK_STATE_CHANGED, RSSI_CHANGED, SCAN_RESULTS, NetworkCallback loss/availability; servicediscovery register/discover/resolve inside the Session, no Host multicast); no real radio, no hotspot/P2P/configured networks",
+        services: &[
+            ServiceProvide {
+                name: SERVICE_NAME,
+                descriptor: DESCRIPTOR,
+            },
+            ServiceProvide {
+                name: NSD_SERVICE_NAME,
+                descriptor: NSD_MANAGER_DESCRIPTOR,
+            },
+        ],
         replaces: &[],
         process_initializers: &[],
         features: &["android.hardware.wifi"],
@@ -606,6 +664,7 @@ fn manifest_ref() -> &'static ModuleManifest {
 pub struct WifiModule {
     profile: Profile,
     state: Option<Arc<Mutex<WifiState>>>,
+    nsd: Option<Arc<Mutex<NsdState>>>,
 }
 
 impl WifiModule {
@@ -615,6 +674,7 @@ impl WifiModule {
         Self {
             profile: Profile::Off,
             state: None,
+            nsd: None,
         }
     }
 
@@ -637,8 +697,31 @@ impl Default for WifiModule {
 
 struct WifiService {
     state: Arc<Mutex<WifiState>>,
+    permissions: Option<Arc<Mutex<PermissionStore>>>,
     queued: Vec<PendingDelivery>,
     broadcasts: Vec<IntentFacts>,
+}
+
+fn permission_granted(
+    store: &Option<Arc<Mutex<PermissionStore>>>,
+    permission: &str,
+) -> bool {
+    let uid = acos_parcel::calling_uid();
+    match store {
+        Some(store) => store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .check_uid_permission(uid, permission)
+            == PERMISSION_GRANTED,
+        None => matches!(uid % 100_000, 0 | 1000),
+    }
+}
+
+fn scan_access_for(
+    configured: Option<bool>,
+    permissions: &Option<Arc<Mutex<PermissionStore>>>,
+) -> bool {
+    configured.unwrap_or_else(|| permission_granted(permissions, ACCESS_FINE_LOCATION))
 }
 
 impl WifiService {
@@ -738,7 +821,8 @@ impl ServiceObject for WifiService {
                 let (accepted, deliveries) = {
                     let mut state = lock(&self.state);
                     state.start_scan_calls += 1;
-                    let accepted = state.enabled;
+                    let access = scan_access_for(state.scan_access, &self.permissions);
+                    let accepted = state.enabled && access;
                     let deliveries = if accepted {
                         Self::scan_completed_deliveries(&state)
                     } else {
@@ -756,15 +840,9 @@ impl ServiceObject for WifiService {
             36 => {
                 let mut state = lock(&self.state);
                 state.scan_result_calls += 1;
-                if !state.scan_access {
-                    return Err(ServiceError::android(
-                        EX_SECURITY,
-                        "getScanResults: ACCESS_FINE_LOCATION was not granted to this session \
-                         (net.wifi config {\"scan_access\": true} grants it)",
-                    ));
-                }
+                let access = scan_access_for(state.scan_access, &self.permissions);
                 let since = Self::since_start_us(&state);
-                let results: Vec<Parcelable> = if state.enabled {
+                let results: Vec<Parcelable> = if state.enabled && access {
                     state
                         .scan
                         .iter()
@@ -791,7 +869,8 @@ impl ServiceObject for WifiService {
                 let info = {
                     let mut state = lock(&self.state);
                     state.info_calls += 1;
-                    wifi_info_parcelable(&state)
+                    let access = scan_access_for(state.scan_access, &self.permissions);
+                    wifi_info_parcelable(&state, access)
                 };
                 write_no_exception(reply);
                 reply.write_int32(1);
@@ -886,6 +965,34 @@ impl ServiceObject for WifiService {
                 }
                 write_no_exception(reply);
             }
+            145 => {
+                let enable = data.read_bool().unwrap_or(false);
+                if !permission_granted(&self.permissions, NETWORK_SETTINGS) {
+                    return Err(ServiceError::android(
+                        EX_SECURITY,
+                        "setScanThrottleEnabled: caller lacks android.permission.NETWORK_SETTINGS",
+                    ));
+                }
+                let mut state = lock(&self.state);
+                state.throttle_set_calls += 1;
+                state.scan_throttle_enabled = enable;
+                drop(state);
+                write_no_exception(reply);
+            }
+            146 => {
+                if !permission_granted(&self.permissions, ACCESS_WIFI_STATE) {
+                    return Err(ServiceError::android(
+                        EX_SECURITY,
+                        "isScanThrottleEnabled: caller lacks android.permission.ACCESS_WIFI_STATE",
+                    ));
+                }
+                let value = {
+                    let mut state = lock(&self.state);
+                    state.throttle_get_calls += 1;
+                    state.scan_throttle_enabled
+                };
+                Self::write_bool(reply, value);
+            }
             // int calculateSignalLevel(int rssi)
             137 => {
                 let rssi = data.read_int32().unwrap_or(INVALID_RSSI);
@@ -903,6 +1010,762 @@ impl ServiceObject for WifiService {
         }
         Ok(true)
     }
+}
+
+/// One `NsdServiceInfo` as the image's `writeToParcel` encodes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NsdServiceInfo {
+    pub name: Option<String>,
+    pub service_type: Option<String>,
+    pub subtypes: Vec<String>,
+    pub port: i32,
+    pub txt: Vec<(String, Option<Vec<u8>>)>,
+    pub network_id: Option<i32>,
+    pub interface_index: i32,
+    pub host_addresses: Vec<Vec<u8>>,
+    pub hostname: Option<String>,
+    pub expiration: i64,
+}
+
+impl Default for NsdServiceInfo {
+    fn default() -> Self {
+        Self {
+            name: None,
+            service_type: None,
+            subtypes: Vec::new(),
+            port: 0,
+            txt: Vec::new(),
+            network_id: None,
+            interface_index: 0,
+            host_addresses: Vec::new(),
+            hostname: None,
+            expiration: -1,
+        }
+    }
+}
+
+impl NsdServiceInfo {
+    fn summary(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            service_type: self.service_type.clone(),
+            subtypes: self.subtypes.clone(),
+            ..Self::default()
+        }
+    }
+
+    fn resolved(&self) -> Self {
+        let mut out = self.clone();
+        out.host_addresses = vec![vec![127, 0, 0, 1]];
+        out.hostname = Some("localhost".to_string());
+        out.interface_index = 0;
+        out.expiration = -1;
+        out
+    }
+
+    fn normalized_type(&self) -> Option<String> {
+        self.service_type
+            .as_deref()
+            .map(|text| text.trim_end_matches('.').to_string())
+    }
+}
+
+fn read_nsd_info(data: &mut acos_parcel::Parcel) -> Result<Option<NsdServiceInfo>> {
+    let present = data.read_int32()?;
+    if present == 0 {
+        return Ok(None);
+    }
+    let name = data.read_string16()?;
+    let service_type = data.read_string16()?;
+    let subtypes = data
+        .read_string16_array()?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|item| item.unwrap_or_default())
+        .collect();
+    let port = data.read_int32()?;
+    let txt_count = data.read_int32()?;
+    let mut txt = Vec::new();
+    for _ in 0..txt_count.max(0) {
+        let has_value = data.read_int32()?;
+        let value = if has_value == 1 {
+            let _declared_length = data.read_int32()?;
+            data.read_byte_array()?
+        } else {
+            None
+        };
+        let key = data.read_string16()?.unwrap_or_default();
+        txt.push((key, value));
+    }
+    let network_class = data.read_string16()?;
+    let network_id = if network_class.is_some() {
+        Some(data.read_int32()?)
+    } else {
+        None
+    };
+    let interface_index = data.read_int32()?;
+    let address_count = data.read_int32()?;
+    let mut host_addresses = Vec::new();
+    for _ in 0..address_count.max(0) {
+        let bytes = data.read_byte_array()?.unwrap_or_default();
+        if bytes.len() == 16 && data.read_bool()? {
+            let _scope_id = data.read_int32()?;
+        }
+        host_addresses.push(bytes);
+    }
+    let hostname = data.read_string16()?;
+    let expiration = data.read_int64()?;
+    Ok(Some(NsdServiceInfo {
+        name,
+        service_type,
+        subtypes,
+        port,
+        txt,
+        network_id,
+        interface_index,
+        host_addresses,
+        hostname,
+        expiration,
+    }))
+}
+
+fn write_nsd_info(data: &mut acos_parcel::Parcel, info: &NsdServiceInfo) -> Result<()> {
+    data.write_int32(1);
+    data.write_string16_opt(info.name.as_deref())?;
+    data.write_string16_opt(info.service_type.as_deref())?;
+    let subtypes: Vec<&str> = info.subtypes.iter().map(String::as_str).collect();
+    data.write_string16_array(Some(&subtypes))?;
+    data.write_int32(info.port);
+    data.write_int32(i32::try_from(info.txt.len()).unwrap_or(i32::MAX));
+    for (key, value) in &info.txt {
+        match value {
+            Some(bytes) => {
+                data.write_int32(1);
+                data.write_int32(i32::try_from(bytes.len()).unwrap_or(i32::MAX));
+                data.write_byte_array(Some(bytes))?;
+            }
+            None => data.write_int32(0),
+        }
+        data.write_string16(key)?;
+    }
+    match info.network_id {
+        Some(id) => {
+            data.write_string16("android.net.Network")?;
+            data.write_int32(id);
+        }
+        None => data.write_string16_opt(None)?,
+    }
+    data.write_int32(info.interface_index);
+    data.write_int32(i32::try_from(info.host_addresses.len()).unwrap_or(i32::MAX));
+    for address in &info.host_addresses {
+        data.write_byte_array(Some(address))?;
+        if address.len() == 16 {
+            data.write_bool(false);
+        }
+    }
+    data.write_string16_opt(info.hostname.as_deref())?;
+    data.write_int64(info.expiration);
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct NsdRegistration {
+    owner: u32,
+    key: i32,
+    info: NsdServiceInfo,
+}
+
+#[derive(Debug, Clone)]
+struct NsdDiscovery {
+    owner: u32,
+    key: i32,
+    callback: acos_parcel::BinderId,
+    request: NsdServiceInfo,
+}
+
+/// Shared in-session NSD table and callback queue.
+pub struct NsdState {
+    next_connector: u32,
+    registered: Vec<NsdRegistration>,
+    discoveries: Vec<NsdDiscovery>,
+    pending: Vec<PendingDelivery>,
+    refs: GuestRefs,
+    connects: u32,
+    registers: u32,
+    discoveries_started: u32,
+    resolves: u32,
+    unsupported: Vec<String>,
+}
+
+impl NsdState {
+    fn new() -> Self {
+        Self {
+            next_connector: 1,
+            registered: Vec::new(),
+            discoveries: Vec::new(),
+            pending: Vec::new(),
+            refs: GuestRefs::new(),
+            connects: 0,
+            registers: 0,
+            discoveries_started: 0,
+            resolves: 0,
+            unsupported: Vec::new(),
+        }
+    }
+}
+
+fn nsd_info_delivery(
+    target: acos_parcel::BinderId,
+    code: u32,
+    method: &str,
+    key: i32,
+    info: &NsdServiceInfo,
+) -> Result<PendingDelivery> {
+    let mut data = acos_parcel::Parcel::new();
+    data.write_interface_token(NSD_CALLBACK_DESCRIPTOR)?;
+    data.write_int32(key);
+    write_nsd_info(&mut data, info)?;
+    Ok(PendingDelivery {
+        target,
+        interface: NSD_CALLBACK_DESCRIPTOR.to_string(),
+        code,
+        method: method.to_string(),
+        data,
+    })
+}
+
+fn nsd_error_delivery(
+    target: acos_parcel::BinderId,
+    code: u32,
+    method: &str,
+    key: i32,
+    error: i32,
+) -> Result<PendingDelivery> {
+    let mut data = acos_parcel::Parcel::new();
+    data.write_interface_token(NSD_CALLBACK_DESCRIPTOR)?;
+    data.write_int32(key);
+    data.write_int32(error);
+    Ok(PendingDelivery {
+        target,
+        interface: NSD_CALLBACK_DESCRIPTOR.to_string(),
+        code,
+        method: method.to_string(),
+        data,
+    })
+}
+
+fn nsd_key_delivery(
+    target: acos_parcel::BinderId,
+    code: u32,
+    method: &str,
+    key: i32,
+) -> Result<PendingDelivery> {
+    let mut data = acos_parcel::Parcel::new();
+    data.write_interface_token(NSD_CALLBACK_DESCRIPTOR)?;
+    data.write_int32(key);
+    Ok(PendingDelivery {
+        target,
+        interface: NSD_CALLBACK_DESCRIPTOR.to_string(),
+        code,
+        method: method.to_string(),
+        data,
+    })
+}
+
+fn nsd_queue_failure(
+    state: &mut NsdState,
+    callback: acos_parcel::BinderId,
+    code: u32,
+    method: &str,
+    key: i32,
+    error: i32,
+) -> Result<()> {
+    let delivery = nsd_error_delivery(callback, code, method, key, error)?;
+    state.pending.push(delivery);
+    Ok(())
+}
+
+fn nsd_queue_success_key(
+    state: &mut NsdState,
+    callback: acos_parcel::BinderId,
+    code: u32,
+    method: &str,
+    key: i32,
+) -> Result<()> {
+    let delivery = nsd_key_delivery(callback, code, method, key)?;
+    state.pending.push(delivery);
+    Ok(())
+}
+
+fn nsd_queue_info(
+    state: &mut NsdState,
+    callback: acos_parcel::BinderId,
+    code: u32,
+    method: &str,
+    key: i32,
+    info: &NsdServiceInfo,
+) -> Result<()> {
+    let delivery = nsd_info_delivery(callback, code, method, key, info)?;
+    state.pending.push(delivery);
+    Ok(())
+}
+
+struct NsdManagerService {
+    state: Arc<Mutex<NsdState>>,
+    nodes: NodeRegistrar,
+}
+
+impl ServiceObject for NsdManagerService {
+    fn drain_retained(&mut self) -> Vec<acos_parcel::BinderId> {
+        lock_nsd(&self.state).refs.drain_retained()
+    }
+
+    fn drain_released(&mut self) -> Vec<acos_parcel::BinderId> {
+        lock_nsd(&self.state).refs.drain_released()
+    }
+
+    fn release_all_refs(&mut self) -> Vec<acos_parcel::BinderId> {
+        lock_nsd(&self.state).refs.release_all()
+    }
+
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &acos_aidl::MethodInfo,
+        _args: &[crate::value::Value],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: format!("{MODULE_ID}: INsdManager::{} has no stub answer", method.name),
+        })
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        std::mem::take(&mut lock_nsd(&self.state).pending)
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if interface != NSD_MANAGER_DESCRIPTOR {
+            return Ok(false);
+        }
+        match code {
+            1 => {
+                let callback = data.read_strong_binder()?.ok_or_else(|| {
+                    ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: "connect".to_string(),
+                        detail: "the INsdManagerCallback binder is null".to_string(),
+                    }
+                })?;
+                let _use_java_backend = data.read_bool()?;
+                let connector = {
+                    let mut state = lock_nsd(&self.state);
+                    let connector_id = state.next_connector;
+                    state.next_connector = state.next_connector.saturating_add(1);
+                    state.connects += 1;
+                    state.refs.hold(callback);
+                    self.nodes.register(
+                        NSD_CONNECTOR_DESCRIPTOR,
+                        Box::new(NsdConnectorService {
+                            state: Arc::clone(&self.state),
+                            connector_id,
+                            callback,
+                        }),
+                    )
+                };
+                write_no_exception(reply);
+                reply.write_strong_binder(connector);
+                Ok(true)
+            }
+            _ => {
+                let name = format!("android.net.nsd.INsdManager code {code}");
+                lock_nsd(&self.state).unsupported.push(name);
+                Ok(false)
+            }
+        }
+    }
+}
+
+struct NsdConnectorService {
+    state: Arc<Mutex<NsdState>>,
+    connector_id: u32,
+    callback: acos_parcel::BinderId,
+}
+
+impl ServiceObject for NsdConnectorService {
+    fn drain_retained(&mut self) -> Vec<acos_parcel::BinderId> {
+        lock_nsd(&self.state).refs.drain_retained()
+    }
+
+    fn drain_released(&mut self) -> Vec<acos_parcel::BinderId> {
+        lock_nsd(&self.state).refs.drain_released()
+    }
+
+    fn release_all_refs(&mut self) -> Vec<acos_parcel::BinderId> {
+        lock_nsd(&self.state).refs.release_all()
+    }
+
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &acos_aidl::MethodInfo,
+        _args: &[crate::value::Value],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: format!(
+                "{MODULE_ID}: INsdServiceConnector::{} has no stub answer",
+                method.name
+            ),
+        })
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        std::mem::take(&mut lock_nsd(&self.state).pending)
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if interface != NSD_CONNECTOR_DESCRIPTOR {
+            return Ok(false);
+        }
+        match code {
+            1 => {
+                let key = data.read_int32()?;
+                let info = read_nsd_info(data)?;
+                let mut state = lock_nsd(&self.state);
+                let Some(info) = info else {
+                    nsd_queue_failure(
+                        &mut state,
+                        self.callback,
+                        7,
+                        "onRegisterServiceFailed",
+                        key,
+                        NSD_FAILURE_BAD_PARAMETERS,
+                    )?;
+                    write_no_exception(reply);
+                    return Ok(true);
+                };
+                if info.name.as_deref().map_or(true, str::is_empty)
+                    || info.service_type.as_deref().map_or(true, str::is_empty)
+                    || !(0..=65535).contains(&info.port)
+                {
+                    nsd_queue_failure(
+                        &mut state,
+                        self.callback,
+                        7,
+                        "onRegisterServiceFailed",
+                        key,
+                        NSD_FAILURE_BAD_PARAMETERS,
+                    )?;
+                    write_no_exception(reply);
+                    return Ok(true);
+                }
+                if state
+                    .registered
+                    .iter()
+                    .any(|entry| entry.owner == self.connector_id && entry.key == key)
+                {
+                    nsd_queue_failure(
+                        &mut state,
+                        self.callback,
+                        7,
+                        "onRegisterServiceFailed",
+                        key,
+                        NSD_FAILURE_ALREADY_ACTIVE,
+                    )?;
+                    write_no_exception(reply);
+                    return Ok(true);
+                }
+                state.registers += 1;
+                state.registered.push(NsdRegistration {
+                    owner: self.connector_id,
+                    key,
+                    info: info.clone(),
+                });
+                nsd_queue_info(
+                    &mut state,
+                    self.callback,
+                    8,
+                    "onRegisterServiceSucceeded",
+                    key,
+                    &info,
+                )?;
+                let summary = info.summary();
+                let type_key = info.normalized_type();
+                let matches: Vec<(acos_parcel::BinderId, i32)> = state
+                    .discoveries
+                    .iter()
+                    .filter(|discovery| discovery.request.normalized_type() == type_key)
+                    .map(|discovery| (discovery.callback, discovery.key))
+                    .collect();
+                for (callback, discovery_key) in matches {
+                    nsd_queue_info(
+                        &mut state,
+                        callback,
+                        3,
+                        "onServiceFound",
+                        discovery_key,
+                        &summary,
+                    )?;
+                }
+                write_no_exception(reply);
+                Ok(true)
+            }
+            2 => {
+                let key = data.read_int32()?;
+                let mut state = lock_nsd(&self.state);
+                let Some(index) = state
+                    .registered
+                    .iter()
+                    .position(|entry| entry.owner == self.connector_id && entry.key == key)
+                else {
+                    nsd_queue_failure(
+                        &mut state,
+                        self.callback,
+                        9,
+                        "onUnregisterServiceFailed",
+                        key,
+                        NSD_FAILURE_OPERATION_NOT_RUNNING,
+                    )?;
+                    write_no_exception(reply);
+                    return Ok(true);
+                };
+                let removed = state.registered.remove(index);
+                nsd_queue_success_key(
+                    &mut state,
+                    self.callback,
+                    10,
+                    "onUnregisterServiceSucceeded",
+                    key,
+                )?;
+                let summary = removed.info.summary();
+                let type_key = removed.info.normalized_type();
+                let matches: Vec<(acos_parcel::BinderId, i32)> = state
+                    .discoveries
+                    .iter()
+                    .filter(|discovery| discovery.request.normalized_type() == type_key)
+                    .map(|discovery| (discovery.callback, discovery.key))
+                    .collect();
+                for (callback, discovery_key) in matches {
+                    nsd_queue_info(
+                        &mut state,
+                        callback,
+                        4,
+                        "onServiceLost",
+                        discovery_key,
+                        &summary,
+                    )?;
+                }
+                write_no_exception(reply);
+                Ok(true)
+            }
+            3 => {
+                let key = data.read_int32()?;
+                let request = read_nsd_info(data)?;
+                let mut state = lock_nsd(&self.state);
+                let Some(request) = request.filter(|info| {
+                    info.service_type.as_deref().is_some_and(|text| !text.is_empty())
+                }) else {
+                    nsd_queue_failure(
+                        &mut state,
+                        self.callback,
+                        2,
+                        "onDiscoverServicesFailed",
+                        key,
+                        NSD_FAILURE_BAD_PARAMETERS,
+                    )?;
+                    write_no_exception(reply);
+                    return Ok(true);
+                };
+                if state
+                    .discoveries
+                    .iter()
+                    .any(|entry| entry.owner == self.connector_id && entry.key == key)
+                {
+                    nsd_queue_failure(
+                        &mut state,
+                        self.callback,
+                        2,
+                        "onDiscoverServicesFailed",
+                        key,
+                        NSD_FAILURE_ALREADY_ACTIVE,
+                    )?;
+                    write_no_exception(reply);
+                    return Ok(true);
+                }
+                state.discoveries_started += 1;
+                state.discoveries.push(NsdDiscovery {
+                    owner: self.connector_id,
+                    key,
+                    callback: self.callback,
+                    request: request.clone(),
+                });
+                nsd_queue_info(
+                    &mut state,
+                    self.callback,
+                    1,
+                    "onDiscoverServicesStarted",
+                    key,
+                    &request,
+                )?;
+                let type_key = request.normalized_type();
+                let found: Vec<NsdServiceInfo> = state
+                    .registered
+                    .iter()
+                    .filter(|entry| entry.info.normalized_type() == type_key)
+                    .map(|entry| entry.info.summary())
+                    .collect();
+                for info in found {
+                    nsd_queue_info(
+                        &mut state,
+                        self.callback,
+                        3,
+                        "onServiceFound",
+                        key,
+                        &info,
+                    )?;
+                }
+                write_no_exception(reply);
+                Ok(true)
+            }
+            4 => {
+                let key = data.read_int32()?;
+                let mut state = lock_nsd(&self.state);
+                let Some(index) = state
+                    .discoveries
+                    .iter()
+                    .position(|entry| entry.owner == self.connector_id && entry.key == key)
+                else {
+                    nsd_queue_failure(
+                        &mut state,
+                        self.callback,
+                        5,
+                        "onStopDiscoveryFailed",
+                        key,
+                        NSD_FAILURE_OPERATION_NOT_RUNNING,
+                    )?;
+                    write_no_exception(reply);
+                    return Ok(true);
+                };
+                state.discoveries.remove(index);
+                nsd_queue_success_key(
+                    &mut state,
+                    self.callback,
+                    6,
+                    "onStopDiscoverySucceeded",
+                    key,
+                )?;
+                write_no_exception(reply);
+                Ok(true)
+            }
+            5 => {
+                let key = data.read_int32()?;
+                let query = read_nsd_info(data)?;
+                let mut state = lock_nsd(&self.state);
+                let Some(query) = query.filter(|info| {
+                    info.name.as_deref().is_some_and(|text| !text.is_empty())
+                        && info
+                            .service_type
+                            .as_deref()
+                            .is_some_and(|text| !text.is_empty())
+                }) else {
+                    nsd_queue_failure(
+                        &mut state,
+                        self.callback,
+                        11,
+                        "onResolveServiceFailed",
+                        key,
+                        NSD_FAILURE_BAD_PARAMETERS,
+                    )?;
+                    write_no_exception(reply);
+                    return Ok(true);
+                };
+                let found = state
+                    .registered
+                    .iter()
+                    .find(|entry| {
+                        entry.info.name == query.name
+                            && entry.info.normalized_type() == query.normalized_type()
+                    })
+                    .map(|entry| entry.info.resolved());
+                if let Some(info) = found {
+                    state.resolves += 1;
+                    nsd_queue_info(
+                        &mut state,
+                        self.callback,
+                        12,
+                        "onResolveServiceSucceeded",
+                        key,
+                        &info,
+                    )?;
+                } else {
+                    nsd_queue_failure(
+                        &mut state,
+                        self.callback,
+                        11,
+                        "onResolveServiceFailed",
+                        key,
+                        NSD_FAILURE_INTERNAL,
+                    )?;
+                }
+                write_no_exception(reply);
+                Ok(true)
+            }
+            6 => {
+                write_no_exception(reply);
+                Ok(true)
+            }
+            7 => {
+                let key = data.read_int32()?;
+                let mut state = lock_nsd(&self.state);
+                nsd_queue_failure(
+                    &mut state,
+                    self.callback,
+                    13,
+                    "onStopResolutionFailed",
+                    key,
+                    NSD_FAILURE_OPERATION_NOT_RUNNING,
+                )?;
+                write_no_exception(reply);
+                Ok(true)
+            }
+            8 | 9 => {
+                let name = if code == 8 {
+                    "registerServiceInfoCallback"
+                } else {
+                    "unregisterServiceInfoCallback"
+                };
+                lock_nsd(&self.state).unsupported.push(name.to_string());
+                Ok(false)
+            }
+            _ => {
+                lock_nsd(&self.state)
+                    .unsupported
+                    .push(format!("INsdServiceConnector code {code}"));
+                Ok(false)
+            }
+        }
+    }
+}
+
+fn lock_nsd(state: &Arc<Mutex<NsdState>>) -> MutexGuard<'_, NsdState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,7 +1882,7 @@ fn apply_config(state: &mut WifiState, config: &ModuleConfig) -> Result<()> {
     }
     match map.get("scan_access") {
         None => {}
-        Some(Value::Bool(flag)) => state.scan_access = *flag,
+        Some(Value::Bool(flag)) => state.scan_access = Some(*flag),
         Some(other) => {
             return Err(rejected(format!(
                 "`scan_access` must be a boolean, got {other}"
@@ -1069,22 +1932,36 @@ impl Module for WifiModule {
         let mut state = WifiState::new();
         apply_config(&mut state, config)?;
         let state = Arc::new(Mutex::new(state));
+        let permissions = host.permission_store();
+        let nsd = Arc::new(Mutex::new(NsdState::new()));
+        let nodes = host.node_registrar();
         host.register_dynamic_named(
             SERVICE_NAME,
             DESCRIPTOR,
             Box::new(WifiService {
                 state: Arc::clone(&state),
+                permissions,
                 queued: Vec::new(),
                 broadcasts: Vec::new(),
             }),
         );
+        host.register_dynamic_named(
+            NSD_SERVICE_NAME,
+            NSD_MANAGER_DESCRIPTOR,
+            Box::new(NsdManagerService {
+                state: Arc::clone(&nsd),
+                nodes,
+            }),
+        );
         self.state = Some(state);
+        self.nsd = Some(nsd);
         self.profile = profile;
         Ok(())
     }
 
     fn detach(&mut self, _host: &mut ServiceHost) -> Result<()> {
         self.state = None;
+        self.nsd = None;
         self.profile = Profile::Off;
         Ok(())
     }
@@ -1104,6 +1981,8 @@ impl Module for WifiModule {
                 state.start_scan_calls = 0;
                 state.set_enabled_calls = 0;
                 state.lock_calls = 0;
+                state.throttle_get_calls = 0;
+                state.throttle_set_calls = 0;
                 state.unsupported.clear();
                 return Ok(json!({"reset": true}));
             }
@@ -1125,10 +2004,11 @@ impl Module for WifiModule {
                  attach `scripted` ({{\"id\": \"{MODULE_ID}\", \"profile\": \"scripted\"}}) to drive it"
             )));
         }
+        let permissions = host.permission_store();
         match op {
-            "enable" => control_enable(host, &shared, args),
-            "connect" => control_connect(host, &shared, args),
-            "disconnect" => control_disconnect(host, &shared),
+            "enable" => control_enable(host, &shared, &permissions, args),
+            "connect" => control_connect(host, &shared, &permissions, args),
+            "disconnect" => control_disconnect(host, &shared, &permissions),
             "rssi" => control_rssi(host, &shared, args),
             _ => control_scan(host, &shared, args),
         }
@@ -1146,7 +2026,7 @@ impl Module for WifiModule {
                 })
                 .unwrap_or_default();
             report.reason = Some(format!(
-                "{} profile: scripted client radio (Wi-Fi {}, {}), no real radio — scan results, RSSI and association are values the script set, not measurements; no hotspot, P2P, configured networks or suggestions (UNSUPPORTED_ANDROID_API); DhcpInfo/WifiInfo address are zero/absent unless the `network` module is attached",
+                "{} profile: scripted client radio (Wi-Fi {}, {}), no real radio — scan results, RSSI and association are values the script set, not measurements; no hotspot, P2P, configured networks or suggestions (UNSUPPORTED_ANDROID_API); DhcpInfo/WifiInfo address are zero/absent unless the `network` module is attached; servicediscovery answers only services registered in this Session, never Host multicast",
                 self.profile,
                 if enabled { "on" } else { "off" },
                 if connected {
@@ -1204,11 +2084,13 @@ fn wifi_state_broadcast(host: &mut ServiceHost, now: i32, previous: i32) -> Resu
 fn network_state_broadcast(
     host: &mut ServiceHost,
     shared: &Arc<Mutex<WifiState>>,
+    permissions: &Option<Arc<Mutex<PermissionStore>>>,
     connected: bool,
 ) -> Result<i32> {
     let (info, bssid) = {
         let state = lock(shared);
-        (wifi_info_parcelable(&state), state.bssid.clone())
+        let access = scan_access_for(state.scan_access, permissions);
+        (wifi_info_parcelable(&state, access), state.bssid.clone())
     };
     let mut intent = IntentFacts::action(ACTION_NETWORK_STATE_CHANGED);
     intent.extras.insert(
@@ -1229,6 +2111,7 @@ fn network_state_broadcast(
 fn control_enable(
     host: &mut ServiceHost,
     shared: &Arc<Mutex<WifiState>>,
+    permissions: &Option<Arc<Mutex<PermissionStore>>>,
     args: &Value,
 ) -> Result<Value> {
     let on = match args.get("on") {
@@ -1269,7 +2152,7 @@ fn control_enable(
             let up = !crate::network::offline();
             lock(shared).network_up = up;
             callbacks += move_default_network(host, up);
-            matched += network_state_broadcast(host, shared, true)?;
+            matched += network_state_broadcast(host, shared, permissions, true)?;
         }
     } else {
         matched += wifi_state_broadcast(host, WIFI_STATE_DISABLING, WIFI_STATE_ENABLED)?;
@@ -1280,7 +2163,7 @@ fn control_enable(
         }
         if was_connected {
             callbacks += move_default_network(host, false);
-            matched += network_state_broadcast(host, shared, false)?;
+            matched += network_state_broadcast(host, shared, permissions, false)?;
         }
         matched += wifi_state_broadcast(host, WIFI_STATE_DISABLED, WIFI_STATE_DISABLING)?;
     }
@@ -1296,6 +2179,7 @@ fn control_enable(
 fn control_connect(
     host: &mut ServiceHost,
     shared: &Arc<Mutex<WifiState>>,
+    permissions: &Option<Arc<Mutex<PermissionStore>>>,
     args: &Value,
 ) -> Result<Value> {
     if !lock(shared).enabled {
@@ -1352,7 +2236,7 @@ fn control_connect(
     let up = !crate::network::offline();
     lock(shared).network_up = up;
     let callbacks = move_default_network(host, up);
-    let matched = network_state_broadcast(host, shared, true)?;
+    let matched = network_state_broadcast(host, shared, permissions, true)?;
     let state = lock(shared);
     Ok(json!({
         "connected": true,
@@ -1364,7 +2248,11 @@ fn control_connect(
     }))
 }
 
-fn control_disconnect(host: &mut ServiceHost, shared: &Arc<Mutex<WifiState>>) -> Result<Value> {
+fn control_disconnect(
+    host: &mut ServiceHost,
+    shared: &Arc<Mutex<WifiState>>,
+    permissions: &Option<Arc<Mutex<PermissionStore>>>,
+) -> Result<Value> {
     let was_connected = lock(shared).is_associated();
     if !was_connected {
         return Ok(json!({
@@ -1381,7 +2269,7 @@ fn control_disconnect(host: &mut ServiceHost, shared: &Arc<Mutex<WifiState>>) ->
         state.network_up = false;
     }
     let callbacks = move_default_network(host, false);
-    let matched = network_state_broadcast(host, shared, false)?;
+    let matched = network_state_broadcast(host, shared, permissions, false)?;
     Ok(json!({
         "connected": false,
         "changed": true,

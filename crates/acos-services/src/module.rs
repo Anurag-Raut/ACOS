@@ -1335,6 +1335,14 @@ pub const TOMBSTONES: &[Tombstone] = &[
         evidence: "packages/modules/Wifi framework/java/android/net/wifi/WifiFrameworkInitializer.java:75-85 registers a context-aware factory that returns null when PMS reports no FEATURE_WIFI, and WifiManager.java:2202-2209 only stores the proxy/looper; ACOS publishes `android.hardware.wifi` only while `net.wifi` is attached (the `network` module publishes no Wi-Fi feature, MERGE040H), so with `net.wifi` off PMS reports no Wi-Fi feature and Android's real missing path answers `null` (re-decided from source, 2026-11-16)",
     },
     Tombstone {
+        name: "servicediscovery",
+        descriptor: "android.net.nsd.INsdManager",
+        module: "net.wifi",
+        reason: "no network service discovery without the Wi-Fi module",
+        reaction: AospReaction::Null,
+        evidence: "packages/modules/Connectivity framework-t/src/android/net/nsd/INsdManager.aidl defines `connect(INsdManagerCallback, boolean)`; NsdManager acquires the INsdManager binder and connects before any operation; ACOS serves it only while net.wifi is attached, so with net.wifi off the service name resolves to null",
+    },
+    Tombstone {
         name: "phone",
         descriptor: "com.android.internal.telephony.ITelephony",
         module: "net.telephony",
@@ -2134,7 +2142,7 @@ impl RegistryState {
     pub fn reports(&self) -> Vec<ModuleReport> {
         self.entries
             .iter()
-            .map(|entry| entry.module.report())
+            .map(|entry| first_use_report(entry, entry.module.report()))
             .collect()
     }
 
@@ -2214,7 +2222,7 @@ impl RegistryState {
             .iter()
             .map(|entry| {
                 let manifest = entry.module.manifest();
-                let report = entry.module.report();
+                let report = first_use_report(entry, entry.module.report());
                 let profile = report.profile;
                 let profile_str = profile.unwrap_or(Profile::Off).as_str();
                 let mut row = json!({
@@ -2375,12 +2383,79 @@ impl RegistryState {
         for (_, binder) in self.first_use_hooks.drain() {
             host.clear_first_use_hook(binder);
         }
+        host.clear_service_lookup_hook(crate::modules::wifi::SERVICE_NAME);
+        host.clear_service_lookup_hook(crate::modules::wifi::NSD_SERVICE_NAME);
     }
 
     /// Reconcile both module first-use hooks and the keystore lightweight node.
     fn sync_first_use_hooks(&mut self, host: &mut ServiceHost) {
         self.sync_media_first_use_hook(host);
         self.sync_keystore_first_use_hook(host);
+        self.sync_wifi_first_use_hook(host);
+    }
+
+    fn sync_wifi_first_use_hook(&mut self, host: &mut ServiceHost) {
+        use crate::modules::wifi::{MODULE_ID, NSD_SERVICE_NAME, SERVICE_NAME};
+        let eligible = self
+            .entries
+            .iter()
+            .find(|entry| entry.module.manifest().id == MODULE_ID)
+            .is_some_and(|entry| {
+                let manifest = entry.module.manifest();
+                !entry.profile.is_attached()
+                    && manifest.supports(Profile::Scripted)
+                    && !self.explicit.contains(MODULE_ID)
+                    && !self.first_use_attempted.contains(MODULE_ID)
+            });
+        if !eligible {
+            host.clear_service_lookup_hook(SERVICE_NAME);
+            host.clear_service_lookup_hook(NSD_SERVICE_NAME);
+            return;
+        }
+        for name in [SERVICE_NAME, NSD_SERVICE_NAME] {
+            if host.has_service_lookup_hook(name) {
+                continue;
+            }
+            let state = self.self_weak.clone();
+            host.set_service_lookup_hook(name, move |host| {
+                let Some(state) = state.upgrade() else {
+                    return Ok(());
+                };
+                let mut state = lock_state(&state);
+                state.handle_wifi_first_use(host)
+            });
+        }
+    }
+
+    fn handle_wifi_first_use(&mut self, host: &mut ServiceHost) -> Result<()> {
+        use crate::modules::wifi::{MODULE_ID, NSD_SERVICE_NAME, SERVICE_NAME};
+        host.clear_service_lookup_hook(SERVICE_NAME);
+        host.clear_service_lookup_hook(NSD_SERVICE_NAME);
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.module.manifest().id == MODULE_ID)
+        else {
+            return Ok(());
+        };
+        let manifest = self.entries[index].module.manifest();
+        if self.entries[index].profile.is_attached()
+            || !manifest.supports(Profile::Scripted)
+            || self.explicit.contains(MODULE_ID)
+            || self.first_use_attempted.contains(MODULE_ID)
+        {
+            return Ok(());
+        }
+        self.first_use_attempted.insert(MODULE_ID);
+        let reason = crate::modules::auto_attach::WIFI_FIRST_USE_AUTO.to_string();
+        self.entries[index].auto = Some(reason.clone());
+        self.attach_inner(
+            host,
+            index,
+            Profile::Scripted,
+            &ModuleConfig::default(),
+            Some(reason),
+        )
     }
 
     /// Keep the media.session first-use hook installed exactly when the module
@@ -2693,8 +2768,24 @@ impl RegistryState {
                     if let Some(auto) = &entry.auto {
                         map.insert("auto".into(), json!(auto));
                     }
-                    if let Some(details) = entry.module.report().details {
+                    let report = first_use_report(entry, entry.module.report());
+                    if let Some(details) = report.details {
+                        if entry.auto.as_deref()
+                            == Some(crate::modules::auto_attach::WIFI_FIRST_USE_AUTO)
+                        {
+                            map.insert(
+                                "fidelity_label".into(),
+                                json!(crate::modules::wifi::FIRST_USE_FIDELITY_LABEL),
+                            );
+                        }
                         map.insert("details".into(), details);
+                    }
+                    if entry.auto.as_deref()
+                        == Some(crate::modules::auto_attach::WIFI_FIRST_USE_AUTO)
+                    {
+                        if let Some(reason) = report.reason {
+                            map.insert("reason".into(), json!(reason));
+                        }
                     }
                 }
                 value
@@ -2745,6 +2836,7 @@ impl RegistryState {
                 "webview": "auto-attached at launch as real when the APK manifest declares feature android.software.webview or its DEX references android.webkit.WebView/WebViewClient/WebChromeClient/WebSettings and no services spec names webview; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto (an explicit real spec still refuses with SYSTEM_APK_MISSING)",
                 "accessibility": "auto-attached at launch as real with config introspection:true when the APK bundles lib/x86_64/libflutter.so (Flutter semantics) and no services spec names accessibility; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto",
                 "media.session": "auto-attached as scripted on the first valid ISessionManager.createSession transaction when the module is off and no explicit services spec or manual attach/detach names it; malformed or unrelated calls leave it off; the one-shot attach reports auto: first media.session transaction on success and never claims playback",
+                "net.wifi": "auto-attached as scripted on the first wifi or servicediscovery service lookup when the module is off and no explicit services spec or manual attach/detach names it; the attach publishes android.hardware.wifi before the binder is returned and reports auto: first wifi service lookup with fidelity_label net.wifi:simulated(first-use); an explicit off always wins",
                 "security.keystore": "omitted default keeps the module off with a lightweight acos.keystore first-use hook and zero vault/files/crypto/owner work; the first authenticated acos.keystore transaction atomically attaches real with auto: first security.keystore transaction and reports SECURITY_LEVEL_SOFTWARE (never a Host vault path); malformed/unauthenticated calls leave it off; explicit real or inherited enabling attaches real eagerly; explicit off or inherited disabling installs no host node and keeps the honest AndroidKeyStore not found diagnostic",
             },
         })
@@ -2803,7 +2895,11 @@ impl RegistryState {
              `SECURITY_LEVEL_SOFTWARE` (never a Host vault path). An explicit \
              `services` spec (`real` or `off`) or inherited `ACOS_ART_KEYSTORE` \
              always wins; explicit `off` installs no host node and keeps the honest \
-             `AndroidKeyStore not found` diagnostic.\n\n",
+             `AndroidKeyStore not found` diagnostic. The first lookup of `wifi` or \
+             `servicediscovery` auto-attaches a default detached `net.wifi` once as \
+             `scripted` with `auto: first wifi service lookup` and \
+             `fidelity_label: net.wifi:simulated(first-use)`; an explicit `services` \
+             spec (including `off`) always wins.\n\n",
         );
         out.push_str("## Modules\n\n");
         out.push_str(
@@ -2956,7 +3052,10 @@ impl RegistryState {
              `auto: first security.keystore transaction` and reports \
              `SECURITY_LEVEL_SOFTWARE` (never a Host vault path); explicit `off` \
              installs no host node and keeps the honest `AndroidKeyStore not found` \
-             diagnostic.\n\n",
+             diagnostic. The first lookup of `wifi` or `servicediscovery` \
+             auto-attaches a default detached `net.wifi` once as `scripted` with \
+             `auto: first wifi service lookup`; an explicit `services` spec \
+             (including `off`) always wins.\n\n",
         );
         out.push_str("| module | profiles | attach | RAM | what it provides |\n");
         out.push_str("|---|---|---|---|---|\n");
@@ -3266,6 +3365,26 @@ impl Default for ModuleRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn first_use_report(entry: &Entry, mut report: ModuleReport) -> ModuleReport {
+    if entry.auto.as_deref() != Some(crate::modules::auto_attach::WIFI_FIRST_USE_AUTO) {
+        return report;
+    }
+    let label = crate::modules::wifi::FIRST_USE_FIDELITY_LABEL;
+    report.details = Some(json!({
+        "simulated": true,
+        "first_use": true,
+        "fidelity": label,
+        "label": label,
+    }));
+    let base = report.reason.unwrap_or_default();
+    report.reason = Some(if base.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}: {base}")
+    });
+    report
 }
 
 fn id_static(module: &dyn Module) -> &'static str {
@@ -3664,7 +3783,14 @@ pub mod conformance {
         let before = baseline(&host);
         let before_answers: Vec<(&'static str, String)> = provides
             .iter()
-            .map(|name| (*name, answer_tag(&mut host, name)))
+            .map(|name| {
+                let answer = if host.has_service_lookup_hook(name) {
+                    "null".to_string()
+                } else {
+                    answer_tag(&mut host, name)
+                };
+                (*name, answer)
+            })
             .collect();
         let mut attach_ok = true;
         let mut attach_detail = String::new();

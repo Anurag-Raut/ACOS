@@ -12,324 +12,475 @@ pub const PAGE: &str = r####"<!doctype html>
 <link rel="icon" href="data:,">
 <style>
   :root {
+    color-scheme: light;
+    --bg: #f4f5f6; --surface: #ffffff; --tray: #e7e9eb; --line: #d3d7db; --line-strong: #a9b0b7;
+    --text: #1a1d21; --muted: #59616a; --hover: #eceef0; --press: #dfe2e5;
+    --agent: #1c5cab; --person: #17683a; --ok: #17683a; --bad: #b0261d; --warn: #7c4d00;
+    --mark: #ff6b4a; --mark-hover: #ff8267; --mark-ink: #1f0a04; --mark-text: #ad3415;
+    --focus: #1c5cab; --bezel: #23272b; --bezel-edge: #23272b;
+    --shadow: 0 1px 2px rgba(20, 24, 28, .10), 0 6px 18px rgba(20, 24, 28, .12);
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #17191b; --surface: #1e2124; --tray: #121315; --line: #32363a; --line-strong: #5b6269;
+      --text: #e7e9eb; --muted: #9ca3aa; --hover: #292d31; --press: #33383d;
+      --agent: #8ab8f0; --person: #6cc793; --ok: #6cc793; --bad: #ff8f84; --warn: #e3b35a;
+      --mark-text: #ff9279; --focus: #8ab8f0; --bezel: #2a2e32; --bezel-edge: #464c52;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 8px 22px rgba(0, 0, 0, .45);
+    }
+  }
+  :root[data-theme="dark"] {
     color-scheme: dark;
-    --bg: #0d1117; --panel: #161b22; --line: #30363d; --text: #e6edf3;
-    --muted: #8b949e; --accent: #4f9cf9; --ok: #3fb950; --bad: #f85149;
-    --warn: #d29922; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --bg: #17191b; --surface: #1e2124; --tray: #121315; --line: #32363a; --line-strong: #5b6269;
+    --text: #e7e9eb; --muted: #9ca3aa; --hover: #292d31; --press: #33383d;
+    --agent: #8ab8f0; --person: #6cc793; --ok: #6cc793; --bad: #ff8f84; --warn: #e3b35a;
+    --mark-text: #ff9279; --focus: #8ab8f0; --bezel: #2a2e32; --bezel-edge: #464c52;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 8px 22px rgba(0, 0, 0, .45);
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text);
-    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-  header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
-    padding: 14px 18px; border-bottom: 1px solid var(--line); }
-  header h1 { font-size: 16px; margin: 0; letter-spacing: .02em; }
-  header .spacer { flex: 1; }
-  .pill { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px;
-    color: var(--muted); font-size: 12px; white-space: nowrap; }
-  .pill.ok { color: var(--ok); border-color: #1f6f36; }
-  .pill.bad { color: var(--bad); border-color: #6e2a26; }
-  .pill.warn { color: var(--warn); border-color: #7d5913; }
-  .banner { border: 1px solid #7d5913; background: rgba(210, 153, 34, .14);
-    color: var(--warn); border-radius: 8px; padding: 3px 10px; font-size: 12px;
-    font-weight: 600; white-space: nowrap; }
-  main { padding: 18px; }
-  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
-  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-    padding: 12px 14px; cursor: pointer; transition: border-color .12s, transform .12s; }
-  .card:hover { border-color: var(--accent); transform: translateY(-1px); }
-  .card.off { cursor: default; opacity: .6; }
-  .card.off:hover { border-color: var(--line); transform: none; }
-  .card .top { display: flex; gap: 8px; align-items: baseline; }
-  .card .id { font: 12px/1.4 var(--mono); color: var(--muted); overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap; }
-  .card .pkg { font-weight: 600; margin: 4px 0 2px; overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap; }
-  .card .line { color: var(--muted); font-size: 12px; overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap; }
+  [hidden] { display: none !important; }
+  body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 14px/1.45 var(--sans); }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .icon { width: 22px; height: 22px; flex: none; fill: none; stroke: currentColor;
+    stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px;
+    padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface);
+    font-size: 13px; font-weight: 500; white-space: nowrap; }
+  .btn:hover:not(:disabled) { background: var(--hover); }
+  .btn:active:not(:disabled) { background: var(--press); }
+  .btn:disabled { color: var(--muted); border-color: var(--line); }
+  .btn.primary { background: var(--text); border-color: var(--text); color: var(--surface); }
+  .btn.primary:hover:not(:disabled) { opacity: .88; }
+  .btn.primary:disabled { background: var(--hover); border-color: var(--line); color: var(--muted); }
+  .btn.small { min-height: 28px; padding: 0 9px; font-size: 12px; }
+  .btn.danger:hover:not(:disabled) { border-color: var(--bad); color: var(--bad); }
+  .tool { position: relative; display: inline-grid; place-items: center; width: 40px; height: 40px; padding: 0;
+    border: 0; border-radius: 6px; background: transparent; color: var(--text); }
+  .tool:hover:not(:disabled) { background: var(--press); }
+  .tool:disabled { color: var(--muted); opacity: .5; }
+  .tool.active { background: var(--text); color: var(--surface); }
+  .tool:focus-visible::after { content: attr(aria-label); position: absolute; z-index: 8; right: calc(100% + 8px);
+    padding: 3px 8px; border-radius: 4px; background: var(--text); color: var(--surface);
+    font-size: 12px; white-space: nowrap; pointer-events: none; }
+
+  .pill { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: none; }
+  .pill.ok { color: var(--ok); }
+  .pill.bad { color: var(--bad); }
+  .pill.warn { color: var(--warn); }
+
+  header { display: flex; align-items: center; gap: 16px; min-height: 56px; padding: 8px 24px; }
+  header h1 { font-size: 16px; font-weight: 650; margin: 0; }
+  .spacer { flex: 1; }
+  #grid { display: flex; flex-wrap: wrap; gap: 32px 24px; padding: 12px 24px 48px;
+    --card-w: 340px; --shot-h: clamp(300px, calc(100vh - 230px), 660px); }
+  #grid[data-density="mid"] { --card-w: 264px; --shot-h: 400px; }
+  #grid[data-density="many"] { --card-w: 204px; --shot-h: 290px; gap: 28px 20px; }
+  .card { display: flex; flex-direction: column; width: var(--card-w); max-width: 100%; padding: 0; border: 0;
+    border-radius: 8px; background: transparent; text-align: left; }
+  .card.wide { width: calc(var(--card-w) * 2 + 24px); }
+  .card .tray { display: block; height: var(--shot-h); padding: 24px; border-radius: 8px;
+    background: var(--tray); border: 1px solid transparent; }
+  .card:hover:not(.off) .tray { border-color: var(--line-strong); }
+  .card .fit { display: grid; place-items: center; height: 100%; container-type: size; }
+  .card .shot { display: grid; place-items: center; overflow: hidden; border-radius: 6px;
+    width: min(100cqw, calc(100cqh * var(--ar))); aspect-ratio: var(--ar);
+    background: var(--surface); box-shadow: 0 0 0 5px var(--bezel), 0 0 0 6px var(--bezel-edge);
+    color: var(--muted); font-size: 12px; text-align: center; }
+  .card .shot img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  .card .pkg, .card .line { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card .pkg { margin-top: 12px; font-size: 15px; font-weight: 600; }
+  .card .line { color: var(--muted); font-size: 12px; line-height: 1.55; }
   .card .mono { font-family: var(--mono); }
-  .card .foot { display: flex; gap: 10px; margin-top: 8px; font-size: 11px; color: var(--muted); }
-  .empty { color: var(--muted); padding: 32px 4px; }
-  #detail { display: flex; flex-direction: column; height: 100vh; padding: 10px 14px; gap: 10px; overflow: hidden; }
-  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; flex-shrink: 0; }
-  .bar button { background: var(--panel); color: var(--text); border: 1px solid var(--line);
-    border-radius: 8px; padding: 5px 11px; cursor: pointer; font-size: 12px; }
-  .bar button:hover:not(:disabled) { border-color: var(--accent); }
-  .bar button.active { border-color: var(--accent); background: rgba(79, 156, 249, .18); color: var(--accent); }
-  .bar button:disabled { opacity: .45; cursor: not-allowed; }
-  .bar .actions { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
-  .bar .sep { width: 1px; height: 18px; background: var(--line); margin: 0 2px; }
-  .bar .spacer { flex: 1; }
-  .bar .titles { min-width: 0; max-width: 320px; }
-  .bar .titles .big { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .bar .titles .small { color: var(--muted); font-size: 11px; font-family: var(--mono);
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .stage { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 310px;
-    gap: 14px; align-items: stretch; }
-  .screenwrap { position: relative; background: #000; border: 1px solid var(--line);
-    border-radius: 12px; overflow: hidden; width: 100%; height: 100%; min-width: 0; min-height: 0;
-    display: flex; align-items: center; justify-content: center;
-    touch-action: none; user-select: none; outline: none; cursor: crosshair; }
-  .screenwrap:focus-visible { border-color: var(--accent); }
+  .card .foot { display: flex; align-items: center; gap: 10px; margin-top: 4px; color: var(--muted); font-size: 13px; }
+  .card.off { cursor: default; }
+  .card.off .shot { background: transparent; box-shadow: 0 0 0 1px var(--line-strong); }
+  @media (min-width: 821px) {
+    #grid[data-density="one"] { justify-content: center; padding-top: 2vh; }
+    #grid[data-density="one"] .card { display: grid; grid-template: 1fr repeat(4, auto) 1fr / var(--card-w) auto;
+      column-gap: 48px; width: auto; }
+    #grid[data-density="one"] .card.wide { grid-template-columns: calc(var(--card-w) * 1.8) auto; }
+    #grid[data-density="one"] .tray { grid-area: 1 / 1 / -1 / 2; }
+    #grid[data-density="one"] .card > :not(.tray) { grid-column: 2; max-width: 42ch; }
+    #grid[data-density="one"] .foot { grid-row: 3; }
+    #grid[data-density="one"] .mono { grid-row: 4; }
+    #grid[data-density="one"] .mono + .line { grid-row: 5; }
+    #grid[data-density="one"] .pkg { grid-row: 2; margin: 0; font-size: 26px; line-height: 1.25; }
+    #grid[data-density="one"] .foot { margin: 6px 0 14px; font-size: 14px; }
+    #grid[data-density="one"] .line { font-size: 13px; line-height: 1.8; }
+  }
+  .empty { display: flex; align-items: center; gap: 56px; width: 100%; max-width: 900px; margin: 10vh auto 0; }
+  .empty .outline { width: 170px; aspect-ratio: 9 / 20; flex: none; border: 2px dashed var(--line-strong); border-radius: 14px; }
+  .empty h2 { margin: 0 0 8px; font-size: 22px; font-weight: 600; }
+  .empty p { margin: 0 0 16px; max-width: 56ch; color: var(--muted); font-size: 15px; }
+  .empty .cmdline { display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 14px; border: 1px solid var(--line);
+    border-radius: 6px; background: var(--surface); }
+  .empty code { flex: 1; min-width: 0; font: 13px/1.5 var(--mono); overflow-wrap: anywhere; user-select: all; }
+
+  #detail { position: relative; display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden; }
+  .bar { display: flex; align-items: center; gap: 16px; min-height: 56px; padding: 8px 16px; flex: none;
+    background: var(--surface); border-bottom: 1px solid var(--line); }
+  #back { padding: 0 12px 0 6px; border-color: transparent; background: transparent; }
+  #back:hover { background: var(--hover); }
+  .titles { min-width: 0; }
+  .titles .big { font-size: 15px; font-weight: 600; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #dactivity { color: var(--muted); font: 12px/1.4 var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .banner { padding: 3px 10px; border: 1px solid var(--warn); border-radius: 4px; color: var(--warn);
+    font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .actions { display: flex; align-items: center; gap: 8px; flex: none; }
+  #btn-annotate { min-height: 36px; padding: 0 14px 0 10px; background: var(--mark); border-color: var(--mark);
+    color: var(--mark-ink); font-weight: 600; }
+  #btn-annotate:hover:not(:disabled) { background: var(--mark-hover); }
+  #btn-annotate.active:not(:disabled) { background: transparent; color: var(--mark-text); border-color: var(--mark-text); }
+  #btn-annotate.active:hover:not(:disabled) { background: var(--hover); }
+  #btn-annotate:disabled { background: var(--hover); border-color: var(--line); color: var(--muted); }
+  #annot-tools { display: flex; align-items: center; gap: 8px; }
+  .segment { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 6px; }
+  .segment button { display: inline-flex; align-items: center; gap: 5px; min-height: 34px; padding: 0 11px 0 8px;
+    border: 0; border-radius: 5px; background: transparent; font-size: 13px; font-weight: 500; }
+  .segment button:hover { background: var(--hover); }
+  .segment button.active { background: var(--text); color: var(--surface); }
+
+  .stage { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 344px; }
+  .viewport { container-type: size; min-width: 0; min-height: 0; padding: 20px 16px 14px; background: var(--tray);
+    display: grid; grid-template-columns: 44px auto 44px; grid-template-rows: auto auto;
+    place-content: center; align-items: center; gap: 10px 14px; }
+  .device { grid-area: 1 / 2; padding: 9px; border-radius: 16px; background: var(--bezel);
+    box-shadow: 0 0 0 1px var(--bezel-edge), var(--shadow); }
+  .screenwrap { position: relative; aspect-ratio: var(--ar, 1080 / 2400);
+    width: min(calc(100cqw - 134px), calc((100cqh - 72px) * var(--ar, 1080 / 2400)), 1200px, calc(1200px * var(--ar, 1080 / 2400)));
+    background: #000; touch-action: none; user-select: none; outline: none; cursor: crosshair; }
+  .device:has(.screenwrap:focus-visible) { box-shadow: 0 0 0 2px var(--tray), 0 0 0 4px var(--focus); }
   .screenwrap.watchonly { cursor: default; }
-  #frame { display: block; width: 100%; height: 100%; object-fit: contain;
+  #frame { display: block; width: 100%; height: 100%; object-fit: contain; border-radius: 7px;
     pointer-events: none; -webkit-user-drag: none; user-select: none; }
-  #gesture-svg { position: absolute; inset: 0; width: 100%; height: 100%;
-    pointer-events: none; z-index: 2; overflow: hidden; }
-  #offline { position: absolute; inset: auto 0 0 0; background: rgba(13,17,23,.82);
-    color: var(--warn); font-size: 12px; padding: 6px 10px; z-index: 4; }
-  #annot-screen-msg { position: absolute; inset: 0 0 auto 0; background: rgba(13,17,23,.92);
-    color: var(--warn); font-size: 12px; line-height: 1.4; padding: 6px 10px; z-index: 6; pointer-events: none; }
+  .nav { grid-area: 2 / 2; display: flex; justify-content: center; gap: 20px; }
+  .nav .tool { width: 56px; }
+  .nav .tool:focus-visible::after { right: auto; bottom: calc(100% + 6px); }
+  .rail { grid-area: 1 / 3; display: flex; flex-direction: column; gap: 2px; }
+  .rail .sep { width: 24px; height: 1px; margin: 8px auto; background: var(--line-strong); }
+  #gesture-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; overflow: hidden; }
+  #offline, #annot-screen-msg { position: absolute; padding: 8px 12px; background: #1a1d21; color: #ffd27d; font-size: 13px; line-height: 1.4; }
+  #offline { inset: auto 0 0 0; z-index: 4; }
+  #annot-screen-msg { inset: 0 0 auto 0; z-index: 6; pointer-events: none; }
   #overlay { position: absolute; inset: 0; pointer-events: none; z-index: 3; overflow: hidden; }
   .touch-dot { position: absolute; width: 26px; height: 26px; margin: -13px 0 0 -13px;
-    border: 2px solid var(--ok); background: rgba(63, 185, 80, .18); border-radius: 50%;
-    pointer-events: none; }
-  .touch-dot.mirror { border-color: var(--accent); background: rgba(79, 156, 249, .18); }
+    border: 2px solid #3fb950; background: rgba(63, 185, 80, .18); border-radius: 50%; pointer-events: none; }
+  .touch-dot.mirror { border-color: #4f9cf9; background: rgba(79, 156, 249, .18); }
   .pinch-pivot { position: absolute; width: 8px; height: 8px; margin: -4px 0 0 -4px;
-    border-radius: 50%; background: var(--accent); opacity: .8; pointer-events: none; }
+    border-radius: 50%; background: #4f9cf9; opacity: .8; pointer-events: none; }
   .trail-fade { transition: opacity .45s ease-out; opacity: 0; }
   .ripple { position: absolute; width: 44px; height: 44px; margin: -22px 0 0 -22px;
-    border: 2px solid var(--accent); border-radius: 50%; opacity: .95;
-    animation: ripple .9s ease-out forwards; }
-  .ripple.panel { border-color: var(--ok); }
-  .ripple.bad { border-color: var(--bad); }
+    border: 2px solid #4f9cf9; border-radius: 50%; opacity: .95; animation: ripple .9s ease-out forwards; }
+  .ripple.panel { border-color: #3fb950; }
+  .ripple.bad { border-color: #f85149; }
   @keyframes ripple {
     from { transform: scale(.25); opacity: .95; }
     to { transform: scale(1.6); opacity: 0; }
   }
-  .rip-tag { position: absolute; transform: translate(-50%, 26px); font: 11px/1 var(--mono);
-    background: rgba(13,17,23,.85); border: 1px solid var(--line); border-radius: 6px;
-    padding: 3px 6px; color: var(--text); animation: fade 1.4s ease-out forwards; white-space: nowrap; }
+  .rip-tag { position: absolute; transform: translate(-50%, 26px); padding: 4px 7px; border-radius: 4px;
+    background: #1a1d21; color: #e7e9eb; font: 11px/1 var(--mono); white-space: nowrap; animation: fade 1.4s ease-out forwards; }
   @keyframes fade { from { opacity: 1; } to { opacity: 0; } }
-  aside { background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
-    padding: 12px 14px; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-  aside h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
-    color: var(--muted); margin: 0 0 6px; }
-  #events { list-style: none; margin: 0; padding: 0; flex: 1; min-height: 0; overflow-y: auto; }
-  #events li { border-top: 1px solid var(--line); padding: 6px 0; font-size: 12px;
-    display: grid; grid-template-columns: 54px minmax(0, 1fr); gap: 8px; }
-  #events li:first-child { border-top: 0; }
-  #events .t { color: var(--muted); font-family: var(--mono); font-size: 11px; }
-  #events .what { min-width: 0; overflow-wrap: anywhere; }
-  #events .src { display: inline-block; font: 10px/1.3 var(--mono); border-radius: 4px;
-    padding: 1px 5px; margin-right: 5px; border: 1px solid var(--line); color: var(--muted); }
-  #events .src.panel { color: var(--accent); border-color: #264f78; background: rgba(79,156,249,.12); }
-  #events .src.agent { color: var(--ok); border-color: #1f6f36; background: rgba(63,185,80,.10); }
-  #events .cmd { font-weight: 600; }
-  #events .st { font-family: var(--mono); font-size: 11px; }
-  #events .st.ok { color: var(--ok); }
-  #events .st.bad { color: var(--bad); }
-  #events .txt { color: var(--muted); font-family: var(--mono); }
-  .note { color: var(--muted); font-size: 11px; margin-top: 8px; flex-shrink: 0; }
-  #cap-tray { position: fixed; left: 22px; bottom: 22px; z-index: 30;
-    display: flex; flex-direction: column; gap: 10px; max-width: min(420px, calc(100vw - 44px));
-    pointer-events: none; }
-  .cap-card { pointer-events: auto; background: rgba(22, 27, 34, .97);
-    border: 1px solid #7d5913; border-left: 3px solid var(--warn); border-radius: 10px;
-    padding: 12px 14px; box-shadow: 0 12px 32px rgba(0, 0, 0, .55);
-    backdrop-filter: blur(8px); animation: cap-in .18s ease-out; }
-  .cap-card.info { border-color: #264f78; border-left-color: var(--accent); }
-  @keyframes cap-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
-  .cap-head { display: flex; align-items: flex-start; gap: 8px; }
-  .cap-badge { font: 10px/1.3 var(--mono); text-transform: uppercase; letter-spacing: .04em;
-    border-radius: 4px; padding: 1px 6px; color: var(--warn); border: 1px solid #7d5913;
-    background: rgba(210, 153, 34, .12); white-space: nowrap; flex-shrink: 0; }
-  .cap-card.info .cap-badge { color: var(--accent); border-color: #264f78; background: rgba(79, 156, 249, .12); }
-  .cap-title { font-weight: 600; font-size: 13px; flex: 1; min-width: 0; }
-  .cap-x { background: transparent; border: 0; color: var(--muted); cursor: pointer;
-    font-size: 16px; line-height: 1; padding: 0 2px; }
-  .cap-x:hover { color: var(--text); }
-  .cap-msg { color: var(--text); font-size: 12px; margin: 6px 0 6px; line-height: 1.45; }
-  .cap-req { font: 11px/1.35 var(--mono); color: var(--muted); background: rgba(13, 17, 23, .7);
-    border: 1px solid var(--line); border-radius: 6px; padding: 4px 7px;
-    overflow-wrap: anywhere; margin-bottom: 10px; }
-  .cap-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-  .cap-btn { background: var(--bg); color: var(--text); border: 1px solid var(--line);
-    border-radius: 7px; padding: 5px 10px; cursor: pointer; font-size: 12px; font-weight: 500; }
-  .cap-btn:hover:not(:disabled) { border-color: var(--accent); }
-  .cap-btn.primary { background: rgba(79, 156, 249, .18); border-color: var(--accent); color: #cde3ff; }
-  .cap-btn.primary:hover:not(:disabled) { background: rgba(79, 156, 249, .28); }
-  .cap-btn:disabled { opacity: .5; cursor: not-allowed; }
-  .cap-status { font: 11px/1.3 var(--mono); margin-top: 7px; color: var(--muted); }
-  .cap-status.ok { color: var(--ok); }
-  .cap-status.bad { color: var(--bad); }
   #mirror-dom { position: absolute; z-index: 1; pointer-events: none; overflow: hidden; }
   .acos-mirror-node { position: absolute; background: transparent; border: 0; margin: 0; padding: 0;
     box-sizing: border-box; pointer-events: auto; cursor: inherit; }
+
   .screenwrap.annotating { cursor: crosshair; }
   .screenwrap.annotating.tool-pick { cursor: pointer; }
   #annot-layer { position: absolute; inset: 0; pointer-events: none; z-index: 5; overflow: hidden; }
   #annot-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: hidden; }
-  .annot-hover-box { position: absolute; border: 2px solid var(--accent); background: rgba(79, 156, 249, .15);
-    border-radius: 3px; pointer-events: none; }
-  .annot-hover-label { position: absolute; font: 11px/1.25 var(--mono); background: rgba(13, 17, 23, .94);
-    color: var(--text); border: 1px solid var(--accent); border-radius: 5px; padding: 2px 6px;
-    white-space: nowrap; max-width: min(360px, 90%); overflow: hidden; text-overflow: ellipsis;
-    pointer-events: none; box-shadow: 0 4px 12px rgba(0, 0, 0, .5); }
-  .annot-draft-box { position: absolute; border: 2px dashed #ff6b4a; background: rgba(255, 107, 74, .16);
-    border-radius: 3px; pointer-events: none; }
-  .annot-pin-box { position: absolute; border: 2px solid #ff6b4a; background: rgba(255, 107, 74, .10);
-    border-radius: 3px; pointer-events: none; }
-  .annot-pin-badge { position: absolute; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 999px;
-    background: #ff6b4a; color: #0d1117; font: 700 11px/20px var(--mono); text-align: center;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, .6); pointer-events: none; transform: translate(-35%, -35%); }
-  #annot-popover { position: absolute; z-index: 6; width: min(295px, calc(100% - 16px));
-    background: rgba(22, 27, 34, .98); border: 1px solid var(--accent); border-radius: 10px;
-    padding: 10px 12px; box-shadow: 0 12px 32px rgba(0, 0, 0, .65); pointer-events: auto; }
-  .annot-pop-target { font: 11px/1.35 var(--mono); color: var(--accent); margin-bottom: 6px;
+  .annot-hover-box { position: absolute; border: 2px solid #2f7fe0; background: rgba(47, 127, 224, .14); pointer-events: none; }
+  .annot-hover-label { position: absolute; max-width: min(360px, 90%); padding: 3px 7px; border-radius: 4px;
+    background: #1a1d21; color: #e7e9eb; font: 11px/1.35 var(--mono); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+  .annot-draft-box { position: absolute; border: 2px dashed #ff6b4a; background: rgba(255, 107, 74, .16); pointer-events: none; }
+  .annot-pin-box { position: absolute; border: 2px solid #ff6b4a; background: rgba(255, 107, 74, .08); pointer-events: none; }
+  .annot-pin-badge { position: absolute; min-width: 24px; height: 22px; padding: 0 6px; border-radius: 4px;
+    background: #ff6b4a; color: #1f0a04; font: 700 12px/22px var(--sans); text-align: center;
+    pointer-events: none; transform: translate(-6px, -8px); }
+  #annot-popover { position: absolute; z-index: 9; width: min(300px, calc(100vw - 16px)); padding: 12px;
+    border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); box-shadow: var(--shadow);
+    cursor: default; user-select: text; }
+  .annot-pop-target { margin-bottom: 8px; color: var(--muted); font: 12px/1.4 var(--mono);
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #annot-comment { width: 100%; min-height: 62px; resize: vertical; background: var(--bg);
-    color: var(--text); border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px;
-    font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; outline: none; }
-  #annot-comment:focus { border-color: var(--accent); }
-  .annot-pop-err { color: var(--bad); font: 11px/1.3 var(--mono); margin-top: 5px; }
-  .annot-pop-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 8px; }
-  .annot-pop-actions button { background: var(--bg); color: var(--text); border: 1px solid var(--line);
-    border-radius: 7px; padding: 4px 10px; cursor: pointer; font-size: 12px; }
-  .annot-pop-actions button:hover:not(:disabled) { border-color: var(--accent); }
-  .annot-pop-actions button.primary { background: rgba(79, 156, 249, .22); border-color: var(--accent); color: #d6e8ff; font-weight: 600; }
-  #annot-tools { display: inline-flex; gap: 4px; align-items: center; flex-wrap: wrap; }
-  .aside-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); padding-bottom: 8px; margin-bottom: 8px; flex-shrink: 0; }
-  .aside-tab { flex: 1; background: transparent; color: var(--muted); border: 1px solid transparent;
-    border-radius: 7px; padding: 4px 8px; cursor: pointer; font-size: 11px; font-weight: 600;
-    text-transform: uppercase; letter-spacing: .04em; text-align: center; }
-  .aside-tab:hover { color: var(--text); border-color: var(--line); }
-  .aside-tab.active { color: var(--text); background: rgba(79, 156, 249, .14); border-color: #264f78; }
-  #pane-activity { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-  #pane-annotations { display: flex; flex-direction: column; flex: 1; min-height: 0; gap: 8px; }
-  #annot-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; flex-shrink: 0; }
-  #annot-bar button { background: var(--bg); color: var(--text); border: 1px solid var(--line);
-    border-radius: 7px; padding: 4px 8px; cursor: pointer; font-size: 11px; }
-  #annot-bar button:hover:not(:disabled) { border-color: var(--accent); }
-  #annot-bar button.primary { background: rgba(79, 156, 249, .18); border-color: var(--accent); color: #cde3ff; font-weight: 600; }
-  #annot-bar button:disabled { opacity: .45; cursor: not-allowed; }
-  .annot-filter { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); cursor: pointer; user-select: none; }
-  .annot-empty { color: var(--muted); font-size: 12px; padding: 14px 2px; line-height: 1.45; }
-  #annot-list { list-style: none; margin: 0; padding: 0; flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
-  .annot-item { background: rgba(13, 17, 23, .65); border: 1px solid var(--line); border-radius: 8px; padding: 8px 9px; font-size: 12px; }
-  .annot-item.resolved { opacity: .65; }
-  .annot-item-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
-  .annot-num { display: inline-block; min-width: 22px; padding: 0 5px; border-radius: 999px;
-    background: #ff6b4a; color: #0d1117; font: 700 11px/18px var(--mono); text-align: center; }
-  .annot-item.resolved .annot-num { background: var(--muted); }
-  .annot-tag { font: 10px/1.3 var(--mono); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; color: var(--muted); }
-  .annot-tag.ok { color: var(--ok); border-color: #1f6f36; }
-  .annot-act { font: 11px/1.3 var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
-  .annot-view { font: 11px/1.35 var(--mono); color: var(--accent); overflow-wrap: anywhere; margin-bottom: 4px; }
-  .annot-comment { color: var(--text); line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: 6px; }
-  .annot-shot { font: 10px/1.3 var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 6px; }
-  .annot-item-actions { display: flex; gap: 5px; flex-wrap: wrap; }
-  .annot-item-actions button { background: var(--panel); color: var(--text); border: 1px solid var(--line);
-    border-radius: 6px; padding: 2px 7px; cursor: pointer; font-size: 11px; }
-  .annot-item-actions button:hover:not(:disabled) { border-color: var(--accent); }
-  .annot-item-actions button.danger:hover:not(:disabled) { border-color: var(--bad); color: var(--bad); }
-  body.watching { height: 100vh; overflow: hidden; }
-  body.watching header { display: none; }
-  @media (max-width: 820px) {
-    .stage { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 150px; }
-    .bar .titles { max-width: 180px; }
-    aside .note { display: none; }
-  }
-  .url-pop { display: flex; align-items: center; gap: 8px; padding: 8px 18px; border-bottom: 1px solid var(--border); background: #13161d; }
-  .url-pop form { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
-  .url-pop input[type="text"] { flex: 1; min-width: 180px; max-width: 560px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 7px; padding: 5px 10px; font: 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .url-pop input[type="text"]:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
-  .url-status { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #annot-comment { display: block; width: 100%; min-height: 76px; resize: vertical; padding: 8px 10px;
+    border: 1px solid var(--line-strong); border-radius: 6px; background: var(--bg); font-size: 14px; line-height: 1.4; }
+  .annot-pop-err { margin-top: 8px; color: var(--bad); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+  .annot-pop-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+
+  aside { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); border-left: 1px solid var(--line); }
+  .aside-tabs { display: flex; gap: 20px; padding: 0 16px; border-bottom: 1px solid var(--line); flex: none; }
+  .aside-tab { min-height: 44px; padding: 2px 0 0; border: 0; border-bottom: 2px solid transparent; background: transparent;
+    color: var(--muted); font-size: 14px; font-weight: 600; }
+  .aside-tab:hover { color: var(--text); }
+  .aside-tab.active { color: var(--text); border-bottom-color: var(--text); }
+  #pane-activity, #pane-annotations { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  #events { flex: 1; min-height: 0; margin: 0; padding: 0 16px 16px; list-style: none; overflow-y: auto; }
+  #events:empty::before { content: "Nothing has happened yet. What the agent does, and what you do, appears here.";
+    display: block; padding: 16px 0; color: var(--muted); }
+  #events li { display: grid; grid-template-columns: 50px minmax(0, 1fr) auto; gap: 0 8px; align-items: baseline;
+    padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+  #events .src { color: var(--muted); font-weight: 600; }
+  #events .src.agent { color: var(--agent); }
+  #events .src.panel { color: var(--person); }
+  #events .what { min-width: 0; overflow-wrap: anywhere; }
+  #events .cmd { font-weight: 600; }
+  #events .st { margin-left: 8px; font-size: 12px; }
+  #events .st.ok { color: var(--ok); }
+  #events .st.bad { color: var(--bad); font-weight: 600; }
+  #events .t { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  #events .txt { display: block; color: var(--muted); font-size: 12px; line-height: 1.5; }
+  .facts { display: flex; align-items: center; gap: 12px; flex: none; min-height: 36px; padding: 6px 16px;
+    border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+  #dsub { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .facts .pill { font-size: 12px; }
+  #annot-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex: none; padding: 12px 16px; }
+  .annot-filter { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; color: var(--muted); font-size: 13px; cursor: pointer; }
+  #annot-panel-msg { margin: 0; padding: 0 16px 12px; }
+  .annot-empty { padding: 4px 16px; color: var(--muted); }
+  #annot-list { flex: 1; min-height: 0; margin: 0; padding: 0 16px 16px; list-style: none; overflow-y: auto; }
+  .annot-item { padding: 12px 0; border-top: 1px solid var(--line); font-size: 13px; }
+  .annot-item-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .annot-num { min-width: 24px; padding: 0 6px; border-radius: 4px; background: var(--mark); color: var(--mark-ink);
+    font: 700 12px/20px var(--sans); text-align: center; }
+  .annot-item.resolved .annot-num { background: var(--press); color: var(--text); }
+  .annot-tag { color: var(--muted); font-size: 12px; }
+  .annot-tag.ok { color: var(--ok); }
+  .annot-act { flex: 1; min-width: 0; color: var(--muted); font-size: 12px; text-align: right;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .annot-comment { margin-bottom: 6px; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .annot-view, .annot-shot { margin-bottom: 6px; color: var(--muted); font: 11px/1.5 var(--mono); overflow-wrap: anywhere; }
+  .annot-shot { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .annot-item-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+
+  .url-pop, #help-pop { position: absolute; z-index: 20; border: 1px solid var(--line-strong); border-radius: 8px;
+    background: var(--surface); box-shadow: var(--shadow); }
+  .url-pop { top: 68px; left: calc((100% - 344px) / 2); transform: translateX(-50%); width: min(580px, calc(100% - 360px)); padding: 10px; }
+  .url-pop form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .url-pop input { flex: 1; min-width: 160px; min-height: 32px; padding: 0 10px; border: 1px solid var(--line-strong);
+    border-radius: 6px; background: var(--bg); font: 13px var(--mono); }
+  .url-status { flex-basis: 100%; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
   .url-status.ok { color: var(--ok); }
   .url-status.bad { color: var(--bad); }
-  [hidden] { display: none !important; }
+  #help-pop { top: 62px; right: 12px; width: min(360px, calc(100% - 24px)); padding: 16px; }
+  #help-pop h2 { margin: 0 0 10px; font-size: 14px; }
+  #help-pop dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0; font-size: 13px; }
+  #help-pop dt { font-weight: 600; }
+  #help-pop dd { margin: 0; color: var(--muted); }
+  #help-pop p { margin: 12px 0 0; color: var(--muted); font-size: 13px; }
+
+  #cap-tray { position: fixed; left: 16px; bottom: 16px; z-index: 30; display: flex; flex-direction: column; gap: 10px;
+    width: min(340px, calc(100vw - 32px)); pointer-events: none; }
+  .cap-card { pointer-events: auto; padding: 14px; border: 1px solid var(--line-strong); border-radius: 8px;
+    background: var(--surface); box-shadow: var(--shadow); animation: cap-in .18s ease-out; }
+  @keyframes cap-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  .cap-head { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; }
+  .cap-badge { color: var(--warn); font-size: 12px; font-weight: 600; }
+  .cap-badge::first-letter { text-transform: uppercase; }
+  .cap-card.info .cap-badge { color: var(--agent); }
+  .cap-title { grid-column: 1; font-size: 15px; font-weight: 600; }
+  .cap-x { grid-area: 1 / 2 / span 2; align-self: start; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px;
+    background: transparent; color: var(--muted); font-size: 18px; line-height: 1; }
+  .cap-x:hover { background: var(--hover); color: var(--text); }
+  .cap-msg { margin: 8px 0; font-size: 13px; }
+  .cap-req { margin-bottom: 12px; padding: 6px 8px; border-radius: 4px; background: var(--bg); color: var(--muted);
+    font: 12px/1.4 var(--mono); overflow-wrap: anywhere; }
+  .cap-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .cap-status { margin-top: 8px; color: var(--muted); font-size: 13px; }
+  .cap-status.ok { color: var(--ok); }
+  .cap-status.bad { color: var(--bad); }
+
+  body.watching > header { display: none; }
+  @media (max-width: 1080px) {
+    .stage { grid-template-columns: minmax(0, 1fr) 300px; }
+    .url-pop { left: calc((100% - 300px) / 2); width: calc(100% - 320px); }
+    .actions .label-wide { display: none; }
+  }
+  @media (max-width: 820px) {
+    #detail { overflow-y: auto; }
+    .bar { position: sticky; top: 0; z-index: 12; flex-wrap: wrap; gap: 6px 10px; padding: 8px 12px; }
+    .titles { flex: 1; min-width: 150px; }
+    #back .label-wide { display: none; }
+    #back { padding: 0 6px; }
+    .bar .spacer { display: none; }
+    .stage { flex: none; grid-template-columns: minmax(0, 1fr); }
+    .viewport { height: calc(100dvh - 116px); min-height: 340px; padding: 14px 12px 8px;
+      grid-template-columns: auto; gap: 6px; justify-items: center; }
+    .device { grid-area: 1 / 1; }
+    .nav { grid-area: 2 / 1; }
+    .rail { grid-area: 3 / 1; flex-direction: row; align-items: center; }
+    .rail .sep { width: 1px; height: 20px; margin: 0 5px; }
+    .rail .tool:focus-visible::after { right: auto; bottom: calc(100% + 6px); }
+    .screenwrap { width: min(calc(100cqw - 18px), calc((100cqh - 110px) * var(--ar, 1080 / 2400))); }
+    aside { height: 420px; border-left: 0; border-top: 1px solid var(--line); }
+    .url-pop { left: 12px; right: 12px; width: auto; transform: none; }
+    header, #grid { padding-left: 16px; padding-right: 16px; }
+  }
+  @media (max-width: 560px) {
+    #grid { --card-w: 100% !important; }
+    #grid[data-density] { --card-w: 100%; }
+    .card.wide { width: 100%; --shot-h: 230px; }
+    .empty .outline { display: none; }
+    .rail .tool { width: 36px; }
+    .bar .actions { display: contents; }
+    .titles { min-width: 90px; }
+    #btn-help, #theme-detail { width: 32px; }
+    #annot-tools { order: 1; }
+    #btn-annotate { order: 2; flex: 1; }
+    .bar::after { content: ""; order: 0; flex-basis: 100%; }
+    #annot-tools .icon { display: none; }
+    .segment button { padding: 0 10px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+    .ripple { transform: none; animation: none; }
+    .rip-tag { animation: none; }
+  }
 </style>
 </head>
 <body>
+<svg hidden aria-hidden="true">
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="M14.5 6 8.5 12l6 6"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M16.5 5.5v13L6 12z"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.5"/></symbol>
+  <symbol id="i-recents" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
+  <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5M19.5 3.5v4h-4"/></symbol>
+  <symbol id="i-vol-up" viewBox="0 0 24 24"><path d="M4 9.7v4.6h3l4.5 3.7V6L7 9.7zM18 9v6M15 12h6"/></symbol>
+  <symbol id="i-vol-down" viewBox="0 0 24 24"><path d="M4 9.7v4.6h3l4.5 3.7V6L7 9.7zM15 12h6"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 4v8M7.8 6.8a7 7 0 1 0 8.4 0"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
+  <symbol id="i-pinch" viewBox="0 0 24 24"><path d="M13.5 10.5 19 5M19 9.5V5h-4.5M10.5 13.5 5 19M5 14.5V19h4.5"/></symbol>
+  <symbol id="i-shot" viewBox="0 0 24 24"><path d="M4.5 8.5h3L9 6h6l1.5 2.5h3v10h-15z"/><circle cx="12" cy="13" r="3"/></symbol>
+  <symbol id="i-mark" viewBox="0 0 24 24"><path d="M5 19l1-4L16 5l3 3L9 18zM13.5 7.5l3 3"/></symbol>
+  <symbol id="i-pick" viewBox="0 0 24 24"><path d="M6 4.5l12.5 7-5.5 1.5-2.5 5.5z"/></symbol>
+  <symbol id="i-box" viewBox="0 0 24 24"><rect x="5" y="6.5" width="14" height="11" stroke-dasharray="3 2.6"/></symbol>
+  <symbol id="i-draw" viewBox="0 0 24 24"><path d="M4 15c3-8 6-8 6-3s3 5 5 1 3-5 5-4"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><path d="M9 9.2a3 3 0 1 1 4.3 2.7c-.9.5-1.3 1-1.3 2.1M12 17.5v.1"/><circle cx="12" cy="12" r="8.5"/></symbol>
+  <symbol id="i-system" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5"/><path d="M12 4.5a7.5 7.5 0 0 1 0 15z" fill="currentColor"/></symbol>
+  <symbol id="i-light" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.7"/><path d="M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2M6 6l1.4 1.4M16.6 16.6 18 18M18 6l-1.4 1.4M7.4 16.6 6 18"/></symbol>
+  <symbol id="i-dark" viewBox="0 0 24 24"><path d="M19 14.5A7.5 7.5 0 0 1 9.5 5a7.5 7.5 0 1 0 9.5 9.5z"/></symbol>
+</svg>
 <header>
   <h1>ACOS live view</h1>
-  <span class="pill" id="status">connecting…</span>
+  <span class="pill" id="status" role="status">connecting…</span>
   <span class="spacer"></span>
-  <span class="pill">127.0.0.1 · token-gated · verify stays watch-only</span>
+  <button class="tool" id="theme-list" type="button"><svg class="icon"><use href="#i-system"/></svg></button>
 </header>
 <main id="grid"></main>
 <section id="detail" hidden>
   <div class="bar">
-    <button id="back" type="button">← sessions</button>
+    <button id="back" class="btn" type="button" aria-label="All sessions" title="All sessions"><svg class="icon"><use href="#i-left"/></svg><span class="label-wide">Sessions</span></button>
     <div class="titles">
       <div class="big" id="dtitle">session</div>
-      <div class="small" id="dsub"></div>
+      <div id="dactivity" title="Android activity on screen">-</div>
     </div>
+    <span class="pill" id="dstate" role="status">stream</span>
     <span class="banner" id="verify-banner" hidden>watch-only: verify run</span>
-    <div class="actions">
-      <button id="btn-back" type="button" title="Back (Escape)">Back</button>
-      <button id="btn-home" type="button" title="Home">Home</button>
-      <button id="btn-recents" type="button" title="Recents">Recents</button>
-      <button id="btn-rotate" type="button" title="Rotate 90°">Rotate</button>
-      <span class="sep" aria-hidden="true"></span>
-      <button id="btn-vol-down" type="button" title="Volume down">Vol−</button>
-      <button id="btn-vol-up" type="button" title="Volume up">Vol+</button>
-      <button id="btn-power" type="button" title="Send KEYCODE_POWER key event">Power key</button>
-      <span class="sep" aria-hidden="true"></span>
-      <button id="btn-open-url" type="button" aria-expanded="false" title="Open deep link URL">Open URL</button>
-      <button id="btn-pinch" type="button" aria-pressed="false" title="Two-finger pinch mode (or Alt + drag, or Ctrl + wheel)">Pinch</button>
-      <button id="btn-shot" type="button" title="Save PNG screenshot" disabled>Shot</button>
-      <span class="sep" aria-hidden="true"></span>
-      <button id="btn-annotate" type="button" aria-pressed="false" title="Inspect Android views and draw visual annotations">Annotate</button>
-      <span id="annot-tools" hidden>
-        <button id="btn-annot-pick" type="button" class="active" aria-pressed="true" title="Click an Android view to annotate">Pick</button>
-        <button id="btn-annot-box" type="button" aria-pressed="false" title="Drag a bounding box to annotate">Box</button>
-        <button id="btn-annot-draw" type="button" aria-pressed="false" title="Draw a freehand highlight to annotate">Draw</button>
-        <button id="btn-annot-copy" type="button" title="Copy all open annotations for your coding agent">Copy for Agent</button>
-      </span>
-    </div>
     <span class="spacer"></span>
-    <span class="pill" id="dinput">idle</span>
-    <span class="pill" id="dstate">stream</span>
+    <div class="actions">
+      <span id="annot-tools" hidden>
+        <span class="segment" role="group" aria-label="Annotation tool">
+          <button id="btn-annot-pick" type="button" class="active" aria-pressed="true" title="Click an Android view to annotate"><svg class="icon"><use href="#i-pick"/></svg>Pick</button>
+          <button id="btn-annot-box" type="button" aria-pressed="false" title="Drag a bounding box to annotate"><svg class="icon"><use href="#i-box"/></svg>Box</button>
+          <button id="btn-annot-draw" type="button" aria-pressed="false" title="Draw a freehand highlight to annotate"><svg class="icon"><use href="#i-draw"/></svg>Draw</button>
+        </span>
+        <button id="btn-annot-copy" class="btn label-wide" type="button" title="Copy all open annotations for your coding agent">Copy for Agent</button>
+      </span>
+      <button id="btn-annotate" class="btn" type="button" aria-pressed="false" title="Inspect Android views and draw visual annotations"><svg class="icon"><use href="#i-mark"/></svg><span id="annotate-label">Annotate</span></button>
+      <button id="btn-help" class="tool" type="button" aria-expanded="false" aria-controls="help-pop" aria-label="Gestures and keys" title="Gestures and keys"><svg class="icon"><use href="#i-help"/></svg></button>
+      <button class="tool" id="theme-detail" type="button"><svg class="icon"><use href="#i-system"/></svg></button>
+    </div>
+  </div>
+  <div id="help-pop" role="region" aria-label="Gestures and keys" hidden>
+    <h2>Gestures and keys</h2>
+    <dl>
+      <dt>Click</dt><dd>Tap</dd>
+      <dt>Drag</dt><dd>Swipe or fling</dd>
+      <dt>Hold</dt><dd>Long-press</dd>
+      <dt>Wheel</dt><dd>Scroll</dd>
+      <dt>Alt + drag</dt><dd>Pinch around the centre</dd>
+      <dt>Ctrl + wheel</dt><dd>Pinch at the pointer</dd>
+      <dt>Type, Ctrl + V</dt><dd>Enter text in the app</dd>
+      <dt>Escape</dt><dd>Android Back</dd>
+    </dl>
+    <p>Verify runs are watch-only: they accept no input.</p>
   </div>
   <div id="open-url-pop" class="url-pop" hidden>
     <form id="open-url-form">
       <input id="open-url-input" type="text" placeholder="myapp://path or https://example.com/..." autocomplete="off" spellcheck="false" aria-label="Deep link URL">
-      <button id="open-url-go" type="submit">Open</button>
-      <button id="open-url-close" type="button" title="Close">×</button>
-      <span id="open-url-status" class="url-status"></span>
+      <button id="open-url-go" class="btn primary" type="submit">Open</button>
+      <button id="open-url-close" class="btn" type="button">Close</button>
+      <span id="open-url-status" class="url-status" role="status" hidden></span>
     </form>
   </div>
   <div class="stage">
-    <div class="screenwrap" id="screenwrap" tabindex="0">
-      <canvas id="frame" width="0" height="0" aria-label="live screen"></canvas>
-      <div id="mirror-dom" aria-label="Android UI hierarchy mirror"></div>
-      <svg id="gesture-svg" aria-hidden="true"></svg>
-      <div id="overlay"></div>
-      <div id="annot-layer" aria-hidden="true"><svg id="annot-svg" aria-hidden="true"></svg></div>
-      <div id="annot-popover" hidden>
-        <div class="annot-pop-target" id="annot-pop-target"></div>
-        <textarea id="annot-comment" rows="3" placeholder="Describe the issue or change… (Enter to add, Esc to cancel)"></textarea>
-        <div class="annot-pop-err" id="annot-pop-err" hidden></div>
-        <div class="annot-pop-actions">
-          <button id="annot-cancel" type="button">Cancel</button>
-          <button id="annot-submit-no-shot" type="button" hidden>Save without screenshot</button>
-          <button id="annot-submit" type="button" class="primary">Add</button>
+    <div class="viewport">
+      <div class="device">
+        <div class="screenwrap" id="screenwrap" tabindex="0">
+          <canvas id="frame" width="0" height="0" aria-label="live screen"></canvas>
+          <div id="mirror-dom" aria-label="Android UI hierarchy mirror"></div>
+          <svg id="gesture-svg" aria-hidden="true"></svg>
+          <div id="overlay"></div>
+          <div id="annot-layer" aria-hidden="true"><svg id="annot-svg" aria-hidden="true"></svg></div>
+          <div id="annot-popover" hidden>
+            <div class="annot-pop-target" id="annot-pop-target"></div>
+            <textarea id="annot-comment" rows="3" aria-label="Annotation comment" placeholder="What should change? Enter adds, Esc cancels."></textarea>
+            <div class="annot-pop-err" id="annot-pop-err" role="alert" hidden></div>
+            <div class="annot-pop-actions">
+              <button id="annot-cancel" class="btn" type="button">Cancel</button>
+              <button id="annot-submit-no-shot" class="btn" type="button" hidden>Save without screenshot</button>
+              <button id="annot-submit" class="btn primary" type="button">Add</button>
+            </div>
+          </div>
+          <div id="annot-screen-msg" role="status" hidden></div>
+          <div id="offline" hidden>stream offline · reconnecting…</div>
         </div>
       </div>
-      <div id="annot-screen-msg" role="status" hidden></div>
-      <div id="offline" hidden>stream offline · reconnecting…</div>
+      <div class="nav" role="group" aria-label="Android navigation">
+        <button id="btn-back" class="tool" type="button" aria-label="Back" title="Back (Escape)"><svg class="icon"><use href="#i-back"/></svg></button>
+        <button id="btn-home" class="tool" type="button" aria-label="Home" title="Home"><svg class="icon"><use href="#i-home"/></svg></button>
+        <button id="btn-recents" class="tool" type="button" aria-label="Recents" title="Recents"><svg class="icon"><use href="#i-recents"/></svg></button>
+      </div>
+      <div class="rail" role="group" aria-label="Device controls">
+        <button id="btn-vol-up" class="tool" type="button" aria-label="Volume up" title="Volume up"><svg class="icon"><use href="#i-vol-up"/></svg></button>
+        <button id="btn-vol-down" class="tool" type="button" aria-label="Volume down" title="Volume down"><svg class="icon"><use href="#i-vol-down"/></svg></button>
+        <button id="btn-power" class="tool" type="button" aria-label="Power key" title="Send KEYCODE_POWER key event"><svg class="icon"><use href="#i-power"/></svg></button>
+        <span class="sep" aria-hidden="true"></span>
+        <button id="btn-rotate" class="tool" type="button" aria-label="Rotate" title="Rotate 90°"><svg class="icon"><use href="#i-rotate"/></svg></button>
+        <button id="btn-pinch" class="tool" type="button" aria-label="Pinch mode" aria-pressed="false" title="Two-finger pinch mode (or Alt + drag, or Ctrl + wheel)"><svg class="icon"><use href="#i-pinch"/></svg></button>
+        <button id="btn-open-url" class="tool" type="button" aria-label="Open URL" aria-expanded="false" title="Open deep link URL"><svg class="icon"><use href="#i-link"/></svg></button>
+        <span class="sep" aria-hidden="true"></span>
+        <button id="btn-shot" class="tool" type="button" aria-label="Save screenshot" title="Save PNG screenshot" disabled><svg class="icon"><use href="#i-shot"/></svg></button>
+      </div>
     </div>
     <aside>
-      <h2>activity</h2>
-      <div class="mono" id="dactivity" style="font-size:12px;color:var(--muted);margin-bottom:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">-</div>
       <div class="aside-tabs" role="tablist">
-        <button id="tab-activity" class="aside-tab active" type="button" role="tab" aria-selected="true">Activity</button>
-        <button id="tab-annotations" class="aside-tab" type="button" role="tab" aria-selected="false">Annotations (0)</button>
+        <button id="tab-activity" class="aside-tab active" type="button" role="tab" aria-selected="true" aria-controls="pane-activity">Activity</button>
+        <button id="tab-annotations" class="aside-tab" type="button" role="tab" aria-selected="false" aria-controls="pane-annotations">Annotations (0)</button>
       </div>
-      <div id="pane-activity">
-        <h2>agent &amp; human activity</h2>
-        <ol id="events" reversed></ol>
-        <div class="note">Click: tap · Drag: swipe/fling · Hold: long-press · Wheel: scroll · Alt+drag / Ctrl+wheel: pinch · Type / Ctrl+V: text. Verify sessions stay read-only.</div>
+      <div id="pane-activity" role="tabpanel" aria-labelledby="tab-activity">
+        <ol id="events" reversed aria-label="agent &amp; human activity"></ol>
       </div>
-      <div id="pane-annotations" hidden>
+      <div id="pane-annotations" role="tabpanel" aria-labelledby="tab-annotations" hidden>
         <div id="annot-bar">
-          <button id="btn-annot-copy-all" type="button" class="primary">Copy All for Agent</button>
+          <button id="btn-annot-copy-all" type="button" class="btn small primary">Copy All for Agent</button>
+          <button id="btn-annot-clear" type="button" class="btn small danger">Clear</button>
           <label class="annot-filter"><input id="annot-show-resolved" type="checkbox"> Resolved</label>
-          <button id="btn-annot-clear" type="button">Clear</button>
         </div>
-        <div id="annot-panel-msg" class="annot-pop-err" hidden></div>
+        <div id="annot-panel-msg" class="annot-pop-err" role="status" hidden></div>
         <div id="annot-empty" class="annot-empty">No open annotations yet. Click Annotate to pick a view, draw a box, or sketch on the screen.</div>
         <ol id="annot-list"></ol>
+      </div>
+      <div class="facts">
+        <span id="dsub"></span>
+        <span class="pill" id="dinput" title="Input to the app">idle</span>
       </div>
     </aside>
   </div>
@@ -348,7 +499,17 @@ const openUrlPop = $("open-url-pop"), openUrlForm = $("open-url-form"), openUrlI
 const btnAnnotate = $("btn-annotate"), annotTools = $("annot-tools"), btnAnnotPick = $("btn-annot-pick"), btnAnnotBox = $("btn-annot-box"), btnAnnotDraw = $("btn-annot-draw"), btnAnnotCopy = $("btn-annot-copy");
 const tabActivity = $("tab-activity"), tabAnnotations = $("tab-annotations"), paneActivity = $("pane-activity"), paneAnnotations = $("pane-annotations");
 const btnAnnotCopyAll = $("btn-annot-copy-all"), btnAnnotClear = $("btn-annot-clear"), annotShowResolved = $("annot-show-resolved"), annotEmpty = $("annot-empty"), annotList = $("annot-list");
-const verifyBanner = $("verify-banner"), dinput = $("dinput");
+const verifyBanner = $("verify-banner"), dinput = $("dinput"), annotateLabel = $("annotate-label");
+const btnHelp = $("btn-help"), helpPop = $("help-pop"), themeButtons = [$("theme-list"), $("theme-detail")];
+const THUMB_REFRESH_MS = 10000;
+const START_COMMAND = "acos launch --engine art --keep path/to/app.apk";
+const EVENT_LABELS = {
+  tap: "Tap", drag: "Drag", scroll: "Scroll", swipe: "Swipe", pinch: "Pinch", "long-press": "Long-press",
+  key: "Key", text: "Type text", tree: "Read UI tree", screenshot: "Screenshot", rotate: "Rotate",
+  open_url: "Open URL", pick_file: "Pick file", capability: "Capability", activity: "Screen changed",
+  session: "Session", launch: "Launch", reset: "Reset", close: "Close", paste: "Paste", "touch cancel": "Touch cancelled",
+};
+const EVENT_SOURCES = { agent: "Agent", panel: "Person", acos: "ACOS", app: "App" };
 const MAX_PICKER_BYTES = 25 * 1024 * 1024;
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MAX_ANNOTATION_PNG_BYTES = 4 * 1024 * 1024;
@@ -466,10 +627,36 @@ function el(tag, cls, text) {
   return node;
 }
 
+/// The name a person gave the session, else the app's name. The daemon's default
+/// name repeats the app name and the session id, which the page shows elsewhere.
 function sessionTitle(s) {
-  if (s.device_name) return s.device_name;
   const label = s.app_label || s.package || "session";
-  return label + " · " + s.session_id;
+  if (!s.device_name || s.device_name.endsWith(" · " + s.session_id)) return label;
+  return s.device_name;
+}
+
+function icon(name) {
+  const node = svgEl("svg", { class: "icon", "aria-hidden": "true" });
+  node.appendChild(svgEl("use", { href: "#i-" + name }));
+  return node;
+}
+
+function readTheme() {
+  try {
+    const saved = localStorage.getItem("acos-view-theme");
+    if (saved === "light" || saved === "dark") return saved;
+  } catch (_) {}
+  return "system";
+}
+
+function applyTheme(theme) {
+  if (document.documentElement) document.documentElement.setAttribute("data-theme", theme);
+  for (const btn of themeButtons) {
+    btn.textContent = "";
+    btn.appendChild(icon(theme));
+    btn.title = "Theme: " + theme;
+    btn.setAttribute("aria-label", "Theme: " + theme);
+  }
 }
 
 function age(ms) {
@@ -567,7 +754,8 @@ function applyToolbarUi() {
   btnAnnotate.title = !canAnnot
     ? "Annotations require an interactive acos serve session"
     : "Inspect Android views and draw visual annotations";
-  btnAnnotate.textContent = annotOpenCount > 0 ? "Annotate (" + annotOpenCount + ")" : "Annotate";
+  annotateLabel.textContent = (annotMode ? "Stop annotating" : "Annotate")
+    + (annotOpenCount > 0 ? " (" + annotOpenCount + ")" : "");
   annotTools.hidden = !annotMode;
   btnAnnotPick.classList.toggle("active", annotTool === "pick");
   btnAnnotPick.setAttribute("aria-pressed", String(annotTool === "pick"));
@@ -612,6 +800,64 @@ function gridSignature(list) {
   ]));
 }
 
+function renderEmptyGrid() {
+  const empty = el("div", "empty");
+  empty.appendChild(el("div", "outline"));
+  const body = el("div");
+  body.appendChild(el("h2", null, "No live sessions"));
+  body.appendChild(el("p", null, "Start an app from a terminal, or let your agent call acos_launch. It appears here by itself."));
+  const row = el("div", "cmdline");
+  row.appendChild(el("code", null, START_COMMAND));
+  const copy = el("button", "btn small", "Copy");
+  copy.type = "button";
+  copy.addEventListener("click", () => copyTextToClipboard(START_COMMAND, copy, "Copy"));
+  row.appendChild(copy);
+  body.appendChild(row);
+  empty.appendChild(body);
+  grid.appendChild(empty);
+}
+
+function sessionCard(s) {
+  const { w, h } = (s.display && s.display.w > 0 && s.display.h > 0) ? s.display : { w: 1080, h: 2400 };
+  const card = el("button", "card" + (w > h ? " wide" : "") + (s.stream ? "" : " off"));
+  card.type = "button";
+  card.disabled = !s.stream;
+  card._session = s;
+  const tray = el("span", "tray");
+  const fit = el("span", "fit");
+  const shot = el("span", "shot", s.stream ? "Waiting for a picture" : "No live picture");
+  shot.style.setProperty("--ar", w + " / " + h);
+  card._shot = shot;
+  fit.appendChild(shot);
+  tray.appendChild(fit);
+  card.appendChild(tray);
+  const title = sessionTitle(s);
+  const name = el("span", "pkg", title);
+  name.title = title;
+  card.appendChild(name);
+  const foot = el("span", "foot");
+  if (s.watch_only) {
+    foot.appendChild(el("span", "pill warn", "verify, watch-only"));
+  } else {
+    foot.appendChild(el("span", "pill" + (s.stream ? " ok" : ""),
+      s.stream ? (s.watchers > 0 ? "watching" : "live") : "no stream"));
+  }
+  foot.appendChild(el("span", "age", age(s.age_ms)));
+  card.appendChild(foot);
+  const pkg = el("span", "line mono", s.package || "package unknown");
+  pkg.title = (s.package || "") + (s.activity ? "\n" + s.activity : "") + "\n" + w + "×" + h;
+  card.appendChild(pkg);
+  const where = [projectName(s.project_dir), clientLabel(s), s.session_id].filter((part) => part !== "-");
+  const origin = el("span", "line", where.join(" · "));
+  origin.title = s.project_dir || "";
+  card.appendChild(origin);
+  card.addEventListener("click", () => {
+    if (card._session.stream) openSession(card._session);
+  });
+  showThumb(card);
+  return card;
+}
+
 function renderGrid() {
   const sig = gridSignature(sessions);
   if (sig === lastGridSig && grid.children.length === (sessions.length || 1)) {
@@ -620,47 +866,75 @@ function renderGrid() {
       if (!card) continue;
       card._session = sessions[i];
       const ageEl = card.querySelector(".age");
-      if (ageEl) ageEl.textContent = age(sessions[i].age_ms) + " old";
+      if (ageEl) ageEl.textContent = age(sessions[i].age_ms);
     }
     return;
   }
   lastGridSig = sig;
+  const focused = document.activeElement && document.activeElement._session;
   grid.textContent = "";
+  grid.setAttribute("data-density", sessions.length > 8 ? "many" : (sessions.length > 3 ? "mid" : (sessions.length > 1 ? "few" : "one")));
   if (!sessions.length) {
-    const empty = el("div", "empty", "No live sessions. Start one with acos_launch — this page refreshes by itself.");
-    grid.appendChild(empty);
+    renderEmptyGrid();
     return;
   }
   for (const s of sessions) {
-    const card = el("div", "card" + (s.stream ? "" : " off"));
-    card._session = s;
-    const top = el("div", "top");
-    top.appendChild(el("div", "id", s.session_id));
-    const spacer = el("span"); spacer.style.flex = "1"; top.appendChild(spacer);
-    if (s.watch_only) {
-      top.appendChild(el("span", "pill warn", "watch-only"));
-    }
-    if (s.stream) {
-      top.appendChild(el("span", "pill" + (s.connected ? " ok" : ""), s.watchers > 0 ? "watching" : "live"));
-    } else {
-      top.appendChild(el("span", "pill", "no stream"));
-    }
-    card.appendChild(top);
-    card.appendChild(el("div", "pkg", sessionTitle(s)));
-    const pkgLine = (s.package ? s.package + " · " : "") + (s.activity || "activity unknown");
-    card.appendChild(el("div", "line mono", pkgLine));
-    const proj = el("div", "line", "project: " + projectName(s.project_dir));
-    proj.title = s.project_dir || "";
-    card.appendChild(proj);
-    const foot = el("div", "foot");
-    foot.appendChild(el("span", null, clientLabel(s)));
-    foot.appendChild(el("span", "age", age(s.age_ms) + " old"));
-    foot.appendChild(el("span", null, (s.display ? s.display.w + "×" + s.display.h : "-")));
-    card.appendChild(foot);
-    if (s.stream) {
-      card.addEventListener("click", () => openSession(card._session));
-    }
+    const card = sessionCard(s);
     grid.appendChild(card);
+    if (focused && focused.session_id === s.session_id) card.focus({ preventScroll: true });
+  }
+}
+
+const thumbs = new Map();
+
+function showThumb(card) {
+  const s = card._session;
+  const rec = thumbs.get(s.session_id);
+  if (!rec || !rec.url || rec.gen !== s.guest_gen) return;
+  const img = el("img");
+  img.alt = "";
+  img.src = rec.url;
+  card._shot.textContent = "";
+  card._shot.appendChild(img);
+}
+
+/// Refreshes card pictures while the list is on screen. The hub decides whether
+/// a request costs a new capture.
+async function refreshThumbs() {
+  for (const [sid, rec] of thumbs) {
+    if (sessions.some((s) => s.session_id === sid)) continue;
+    if (rec.url) URL.revokeObjectURL(rec.url);
+    thumbs.delete(sid);
+  }
+  if (current || document.hidden) return;
+  for (const card of Array.from(grid.children)) {
+    const s = card._session;
+    if (!s || !s.stream) continue;
+    const box = card.getBoundingClientRect();
+    if (box.bottom < 0 || box.top > window.innerHeight) continue;
+    let rec = thumbs.get(s.session_id);
+    if (rec && rec.gen !== s.guest_gen) {
+      if (rec.url) URL.revokeObjectURL(rec.url);
+      rec = null;
+    }
+    if (!rec) {
+      rec = { gen: s.guest_gen, url: "", at: 0 };
+      thumbs.set(s.session_id, rec);
+    }
+    if (rec.at && Date.now() - rec.at < THUMB_REFRESH_MS) continue;
+    rec.at = Date.now();
+    try {
+      const resp = await fetch(auth("/api/thumb/" + encodeURIComponent(s.session_id)), { cache: "no-store" });
+      if (resp.status !== 200) continue;
+      const blob = await resp.blob();
+      if (thumbs.get(s.session_id) !== rec) continue;
+      const old = rec.url;
+      rec.url = URL.createObjectURL(blob);
+      const live = Array.from(grid.children).find((c) => c._session && c._session.session_id === s.session_id);
+      if (live) showThumb(live);
+      if (old) URL.revokeObjectURL(old);
+    } catch (_) {}
+    if (current) return;
   }
 }
 
@@ -672,8 +946,11 @@ async function refresh() {
     hasPolledSessions = true;
     sessions = data.sessions || [];
     statusPill.textContent = sessions.length + (sessions.length === 1 ? " live session" : " live sessions");
-    statusPill.className = "pill ok";
-    if (!current) renderGrid();
+    statusPill.className = sessions.length ? "pill ok" : "pill";
+    if (!current) {
+      renderGrid();
+      refreshThumbs();
+    }
     if (current) {
       const updated = sessions.find((s) => s.session_id === current.session_id);
       if (!updated) {
@@ -1247,6 +1524,11 @@ function hideOpenUrlPop() {
   }
 }
 
+function toggleHelp(open) {
+  helpPop.hidden = !open;
+  btnHelp.setAttribute("aria-expanded", String(open));
+}
+
 // A late reply must not write into whichever detail view is open by then.
 function beginDetailView() {
   detailView += 1;
@@ -1262,6 +1544,7 @@ function openSession(s) {
   resetPanelTouchState();
   pinchMode = false;
   hideOpenUrlPop();
+  toggleHelp(false);
   overlay.textContent = "";
   gestureSvg.textContent = "";
   clearCapabilityPrompts();
@@ -1282,7 +1565,8 @@ function openSession(s) {
   detail.hidden = false;
   document.body.classList.add("watching");
   $("dtitle").textContent = sessionTitle(s);
-  $("dsub").textContent = s.session_id + " · " + clientLabel(s) + " · " + projectName(s.project_dir);
+  $("dsub").textContent = [s.session_id, clientLabel(s), projectName(s.project_dir)].filter((part) => part !== "-").join(" · ");
+  $("dsub").title = [s.package, s.project_dir].filter(Boolean).join("\n");
   $("dactivity").textContent = liveActivity || "-";
   eventsList.textContent = "";
   $("dstate").textContent = s.stream ? "connecting" : "no stream";
@@ -1600,6 +1884,7 @@ function showCapabilityPrompt(prompt) {
   const closeBtn = el("button", "cap-x", "×");
   closeBtn.type = "button";
   closeBtn.title = "Dismiss";
+  closeBtn.setAttribute("aria-label", "Dismiss");
   closeBtn.addEventListener("click", () => dismissCapabilityPrompt(prompt.seq));
   head.appendChild(closeBtn);
   card.appendChild(head);
@@ -1633,7 +1918,7 @@ function showCapabilityPrompt(prompt) {
   for (const opt of opts) {
     if (!opt || typeof opt !== "object") continue;
     if (opt.kind === "hot_attach") {
-      const btn = el("button", "cap-btn" + (!primaryUsed ? " primary" : ""), opt.label || "Enable");
+      const btn = el("button", "btn small" + (!primaryUsed ? " primary" : ""), opt.label || "Enable");
       primaryUsed = true;
       btn.type = "button";
       if (current && current.watch_only) {
@@ -1665,7 +1950,7 @@ function showCapabilityPrompt(prompt) {
       buttons.push(btn);
       actions.appendChild(btn);
     } else if (opt.kind === "file_picker") {
-      const btn = el("button", "cap-btn" + (!primaryUsed ? " primary" : ""), opt.label || "Choose file…");
+      const btn = el("button", "btn small" + (!primaryUsed ? " primary" : ""), opt.label || "Choose file…");
       primaryUsed = true;
       btn.type = "button";
       const fileInput = document.createElement("input");
@@ -1737,7 +2022,7 @@ function showCapabilityPrompt(prompt) {
       actions.appendChild(btn);
       card.appendChild(fileInput);
     } else if (opt.kind === "cancel_picker") {
-      const btn = el("button", "cap-btn", opt.label || "Cancel picker");
+      const btn = el("button", "btn small", opt.label || "Cancel picker");
       btn.type = "button";
       if (current && (current.watch_only || sessionEnded)) {
         btn.disabled = true;
@@ -1791,7 +2076,7 @@ function showCapabilityPrompt(prompt) {
         ? opt.modules.map((m) => (m.id || "") + ":" + (m.profile || "real")).filter(Boolean).join(",")
         : "";
       const flag = specs ? "--services " + specs : "";
-      const btn = el("button", "cap-btn", opt.label || "Copy launch flag");
+      const btn = el("button", "btn small", opt.label || "Copy launch flag");
       btn.type = "button";
       btn.title = flag || "Requires relaunching with this module enabled";
       btn.addEventListener("click", () => {
@@ -1799,7 +2084,7 @@ function showCapabilityPrompt(prompt) {
       });
       actions.appendChild(btn);
     } else if (opt.kind === "info_only" && opt.url) {
-      const btn = el("button", "cap-btn primary", opt.label || "Copy URL");
+      const btn = el("button", "btn small primary", opt.label || "Copy URL");
       btn.type = "button";
       btn.title = opt.url;
       btn.addEventListener("click", () => {
@@ -1809,7 +2094,7 @@ function showCapabilityPrompt(prompt) {
     }
   }
 
-  const dismissBtn = el("button", "cap-btn", "Dismiss");
+  const dismissBtn = el("button", "btn small", "Dismiss");
   dismissBtn.type = "button";
   dismissBtn.addEventListener("click", () => dismissCapabilityPrompt(prompt.seq));
   actions.appendChild(dismissBtn);
@@ -1870,6 +2155,13 @@ function handleCapabilityReply(msg) {
       rec.statusEl.textContent = msg.error || msg.code || "Failed to enable capability.";
     }
   }
+}
+
+/// A UI tree read changes nothing on screen. This page causes most of them and
+/// the feed labels every one `agent`, so they are not listed, and they must not
+/// ask for another read: that would repeat for as long as the page is open.
+function isTreeRead(event) {
+  return event.kind === "action" && event.cmd === "tree" && (!event.status || event.status === "ok");
 }
 
 function onEvent(event, kind) {
@@ -1996,6 +2288,7 @@ function onEvent(event, kind) {
       return;
     }
   }
+  if (isTreeRead(event)) return;
   if (event.kind === "action" && typeof event.x === "number" && typeof event.y === "number") {
     ripple(event);
   }
@@ -2048,33 +2341,44 @@ function ripple(event) {
   setTimeout(() => { dot.remove(); tag.remove(); }, 1200);
 }
 
+/// Prepends one timeline row: who, what and its result, when, then the details.
+/// A repeat of the newest row raises that row's count instead.
 function addEvent(event, kind) {
   const item = el("li");
   const stamp = new Date(event.ts_ms || Date.now());
-  item.appendChild(el("span", "t", stamp.toLocaleTimeString([], { hour12: false })));
+  const source = event.source || (kind === "activity" ? "app" : (event.kind === "lifecycle" ? "acos" : ""));
+  item.appendChild(el("span", "src" + (source ? " " + source : ""), EVENT_SOURCES[source] || source));
   const what = el("div", "what");
-  if (event.source) {
-    const srcCls = event.source === "panel" ? "src panel" : (event.source === "agent" ? "src agent" : "src");
-    what.appendChild(el("span", srcCls, event.source));
-  }
   const label = event.cmd || event.kind || kind;
-  what.appendChild(el("span", "cmd", label));
+  what.appendChild(el("span", "cmd", EVENT_LABELS[label] || String(label).replace(/_/g, " ")));
   if (event.status) {
-    const status = el("span", "st " + (event.status === "ok" ? "ok" : "bad"), " " + event.status);
-    what.appendChild(status);
+    const tone = kind === "capability_prompt" ? "" : (event.status === "ok" ? "ok" : "bad");
+    what.appendChild(el("span", "st " + tone, event.status));
   }
+  const details = [];
   if (typeof event.x === "number" && typeof event.y === "number") {
-    what.appendChild(el("span", "txt", " @ " + event.x + "," + event.y
-      + (typeof event.x2 === "number" ? " → " + event.x2 + "," + event.y2 : "")));
+    details.push(event.x + ", " + event.y
+      + (typeof event.x2 === "number" ? " → " + event.x2 + ", " + event.y2 : ""));
   }
   if (event.key !== undefined && event.key !== null) {
     const kname = KEY_NAMES[event.key];
-    what.appendChild(el("span", "txt", " key " + (kname ? kname + " (" + event.key + ")" : event.key)));
+    details.push(kname ? kname + " (" + event.key + ")" : String(event.key));
   }
-  if (event.text) what.appendChild(el("span", "txt", " “" + event.text + "”"));
-  if (event.note) what.appendChild(el("span", "txt", " · " + event.note));
-  if (event.activity && event.kind === "activity") what.appendChild(el("span", "txt", " " + event.activity));
+  if (event.text) details.push("“" + event.text + "”");
+  if (event.note) details.push(event.note);
+  if (event.activity && event.kind === "activity") details.push(event.activity);
+  if (details.length) what.appendChild(el("span", "txt", details.join(" · ")));
   item.appendChild(what);
+  const time = stamp.toLocaleTimeString([], { hour12: false });
+  item.appendChild(el("span", "t", time));
+  item._sig = JSON.stringify([source, label, event.status, details]);
+  const newest = eventsList.children[0];
+  if (newest && newest._sig === item._sig) {
+    newest._count = (newest._count || 1) + 1;
+    newest.children[1].children[0].textContent = what.children[0].textContent + " ×" + newest._count;
+    newest.children[2].textContent = time;
+    return;
+  }
   eventsList.prepend(item);
   while (eventsList.children.length > 40) eventsList.lastChild.remove();
 }
@@ -2808,12 +3112,12 @@ function openAnnotPopover(selection) {
 
   const box = displayRectToOverlay(annotPending.bounds);
   const wrapRect = screenWrap.getBoundingClientRect();
-  const popW = Math.min(295, Math.max(200, (wrapRect.width || 320) - 16));
-  const popH = 155;
+  const popW = Math.min(300, Math.max(200, (window.innerWidth || 320) - 16));
+  const popH = 178;
   let left = 8;
   let top = 8;
   if (box) {
-    left = Math.max(8, Math.min((wrapRect.width || popW + 16) - popW - 8, box.left));
+    left = Math.max(8 - wrapRect.left, Math.min((window.innerWidth || popW + 16) - wrapRect.left - popW - 8, box.left));
     if (box.top + box.height + popH + 12 <= (wrapRect.height || 400)) {
       top = box.top + box.height + 8;
     } else if (box.top - popH - 8 >= 8) {
@@ -2821,6 +3125,10 @@ function openAnnotPopover(selection) {
     } else {
       top = Math.max(8, Math.min((wrapRect.height || popH + 16) - popH - 8, box.top + 8));
     }
+  }
+  if (box && wrapRect.left >= popW + 34) {
+    left = -popW - 22;
+    top = Math.max(0, Math.min(wrapRect.height - popH, box.top));
   }
   annotPopover.style.left = left.toFixed(0) + "px";
   annotPopover.style.top = top.toFixed(0) + "px";
@@ -3485,7 +3793,7 @@ function renderAnnotationsPanel() {
     }
 
     const actions = el("div", "annot-item-actions");
-    const copyBtn = el("button", null, "Copy");
+    const copyBtn = el("button", "btn small", "Copy");
     copyBtn.type = "button";
     copyBtn.disabled = unverified;
     copyBtn.addEventListener("click", () => {
@@ -3495,13 +3803,13 @@ function renderAnnotationsPanel() {
     actions.appendChild(copyBtn);
 
     if (item.status === "open") {
-      const resBtn = el("button", null, "Resolve");
+      const resBtn = el("button", "btn small", "Resolve");
       resBtn.type = "button";
       resBtn.addEventListener("click", () => resolveAnnotation(item.id));
       actions.appendChild(resBtn);
     }
 
-    const delBtn = el("button", "danger", "Delete");
+    const delBtn = el("button", "btn small danger", "Delete");
     delBtn.type = "button";
     delBtn.addEventListener("click", () => deleteAnnotation(item.id));
     actions.appendChild(delBtn);
@@ -3864,6 +4172,12 @@ function isTextInputFocused() {
 
 document.addEventListener("keydown", (e) => {
   if (!current || detail.hidden || sessionEnded) return;
+  if (!helpPop.hidden && e.key === "Escape") {
+    e.preventDefault();
+    toggleHelp(false);
+    btnHelp.focus();
+    return;
+  }
   if (!annotPopover.hidden) {
     if (e.key === "Escape") {
       e.preventDefault();
@@ -4151,6 +4465,20 @@ annotShowResolved.addEventListener("change", () => {
   annotShowResolvedFlag = !!annotShowResolved.checked;
   renderAnnotationsPanel();
 });
+
+btnHelp.addEventListener("click", () => toggleHelp(helpPop.hidden));
+document.addEventListener("pointerdown", (e) => {
+  if (!helpPop.hidden && !isInsideElement(e.target, helpPop) && !isInsideElement(e.target, btnHelp)) toggleHelp(false);
+});
+let theme = readTheme();
+applyTheme(theme);
+for (const btn of themeButtons) {
+  btn.addEventListener("click", () => {
+    theme = { system: "light", light: "dark", dark: "system" }[theme];
+    try { localStorage.setItem("acos-view-theme", theme); } catch (_) {}
+    applyTheme(theme);
+  });
+}
 
 window.addEventListener("resize", () => {
   if (current && !detail.hidden) positionMirrorDom();
@@ -4921,6 +5249,62 @@ setImmediate(() => {
     assert.match(h.eval(`openUrlStatus.textContent`), /Opened/);
   });
 });
+"#,
+        );
+    }
+
+    #[test]
+    fn a_tree_read_is_not_listed_and_does_not_ask_for_another_one() {
+        run_page_js_scenario(
+            r#"
+const h = createHarness();
+h.eval(`openSession({ session_id: "s_loop", guest_gen: 1, stream: false, can_annotate: true });
+  cancelMirrorFetch();
+  onEvent({ kind: "action", cmd: "tree", source: "agent", status: "ok" }, "action");`);
+assert.equal(h.eval(`eventsList.children.length`), 0);
+assert.equal(h.eval(`mirrorFetchTimer`), null);
+
+h.eval(`onEvent({ kind: "action", cmd: "tree", source: "agent", status: "NO_FRESH_TREE" }, "action")`);
+assert.equal(h.eval(`eventsList.children.length`), 1, "a failed read stays visible");
+h.eval(`onEvent({ kind: "action", cmd: "tap", source: "agent", status: "ok" }, "action")`);
+assert.equal(h.eval(`eventsList.children.length`), 2);
+assert.notEqual(h.eval(`mirrorFetchTimer`), null);
+"#,
+        );
+    }
+
+    #[test]
+    fn list_cards_fetch_pictures_only_while_the_list_is_open() {
+        run_page_js_scenario(
+            r#"
+const wanted = [];
+const row = (id, extra) => Object.assign({ session_id: id, guest_gen: 1, stream: true, app_label: "Shop",
+  display: { w: 1080, h: 2400 }, device_name: "Shop · " + id }, extra);
+const list = [row("s_a"), row("s_b", { stream: false }), row("s_c", { device_name: "checkout run" })];
+const h = createHarness({ fetch: async (url) => {
+  if (url.startsWith("/api/thumb/")) {
+    wanted.push(url.split("?")[0]);
+    return { ok: true, status: 200, blob: async () => new Blob(["png"]) };
+  }
+  return { ok: true, status: 200, json: async () => ({ sessions: list }) };
+} });
+await flushMicrotasks(64);
+assert.deepEqual(wanted, ["/api/thumb/s_a", "/api/thumb/s_c"]);
+assert.equal(h.eval(`grid.children[0]._shot.children[0].tagName`), "IMG");
+assert.equal(h.eval(`grid.children[1].disabled`), true);
+assert.equal(h.eval(`sessionTitle(sessions[0])`), "Shop");
+assert.equal(h.eval(`sessionTitle(sessions[2])`), "checkout run");
+
+h.advanceTimers(2000);
+await flushMicrotasks(64);
+assert.equal(wanted.length, 2, "a picture is not asked for again on every poll");
+
+h.eval(`openSession(Object.assign({}, sessions[0], { stream: false }))`);
+for (let i = 0; i < 10; i++) {
+  h.advanceTimers(2000);
+  await flushMicrotasks(64);
+}
+assert.equal(wanted.length, 2, "an open session stops the card pictures");
 "#,
         );
     }
