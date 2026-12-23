@@ -426,17 +426,21 @@ def run_attempt(entry, apk, out_dir, timeout, settle, package, launch_activity):
             (out_dir / "logcat.txt").write_text(log)
         return finish("crash", "START_FAILED",
                       COMPAT.one_line(out + " " + err or "am start failed"))
-    displayed_re = re.compile(r"Displayed " + re.escape(pkg) + r"/")
+    displayed_re = re.compile(r"Displayed ")
     deadline = time.perf_counter() + 15.0
     first_frame = None
+    seen_displayed = False
     while time.perf_counter() < deadline:
         log = logcat_text()
         for line in log.splitlines():
             if displayed_re.search(line):
-                shown = re.search(r"\+(\d+)ms", line)
-                first_frame = int(shown.group(1)) if shown else None
+                shown = re.search(r"\+((?:(\d+)s)?(\d+)ms)", line)
+                if shown:
+                    first_frame = (int(shown.group(2) or 0) * 1000
+                                   + int(shown.group(3)))
+                seen_displayed = True
                 break
-        if first_frame is not None or displayed_re.search(log):
+        if seen_displayed:
             break
         if crash_reason(log, pkg) is not None:
             break
@@ -528,8 +532,7 @@ def run_attempt(entry, apk, out_dir, timeout, settle, package, launch_activity):
     log = logcat_text()
     if out_dir is not None:
         (out_dir / "logcat.txt").write_text(log)
-    if not evidence["foreground"]:
-        evidence["foreground"] = foreground_activity()
+    evidence["foreground"] = foreground_activity()
     return finish(result, code, cause)
 
 
