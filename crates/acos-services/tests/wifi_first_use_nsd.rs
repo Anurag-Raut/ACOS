@@ -194,7 +194,6 @@ fn write_info(
     data.write_int32(1);
     data.write_string16_opt(name).unwrap();
     data.write_string16_opt(service_type).unwrap();
-    data.write_string16_array(Some(&[])).unwrap();
     data.write_int32(port);
     data.write_int32(txt.len() as i32);
     for (key, value) in txt {
@@ -211,8 +210,6 @@ fn write_info(
     data.write_string16_opt(None).unwrap();
     data.write_int32(0);
     data.write_int32(0);
-    data.write_string16_opt(None).unwrap();
-    data.write_int64(-1);
 }
 
 struct ParsedInfo {
@@ -221,14 +218,12 @@ struct ParsedInfo {
     port: i32,
     txt: Vec<(String, Option<Vec<u8>>)>,
     addresses: Vec<Vec<u8>>,
-    hostname: Option<String>,
 }
 
 fn read_info(data: &mut Parcel) -> ParsedInfo {
     assert_eq!(data.read_int32().unwrap(), 1, "typed object present");
     let name = data.read_string16().unwrap();
     let service_type = data.read_string16().unwrap();
-    let _subtypes = data.read_string16_array().unwrap();
     let port = data.read_int32().unwrap();
     let count = data.read_int32().unwrap();
     let mut txt = Vec::new();
@@ -256,15 +251,17 @@ fn read_info(data: &mut Parcel) -> ParsedInfo {
         }
         addresses.push(bytes);
     }
-    let hostname = data.read_string16().unwrap();
-    data.read_int64().unwrap();
+    assert_eq!(
+        data.data_position(),
+        data.data_size(),
+        "no trailing NsdServiceInfo fields"
+    );
     ParsedInfo {
         name,
         service_type,
         port,
         txt,
         addresses,
-        hostname,
     }
 }
 
@@ -368,7 +365,6 @@ fn nsd_register_discover_resolve_and_empty_discovery_in_session() {
     assert_eq!(info.service_type.as_deref(), Some("_acos._tcp"));
     assert_eq!(info.port, 12345);
     assert_eq!(info.addresses, vec![vec![127, 0, 0, 1]]);
-    assert_eq!(info.hostname.as_deref(), Some("localhost"));
     assert_eq!(info.txt, vec![("path".to_string(), Some(b"/x".to_vec()))]);
 
     let mut data = token(NSD_CONNECTOR);

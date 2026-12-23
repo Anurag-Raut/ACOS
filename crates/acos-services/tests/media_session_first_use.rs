@@ -732,6 +732,12 @@ fn unused_session_has_no_media_session_state_or_work() {
         token(MANAGER_DESCRIPTOR),
     );
     assert!(matches!(error, ServiceError::ModuleUnavailable { .. }));
+    // Volume-key dispatch through the off tombstone is a void success so the
+    // framework key event does not throw; it does not auto-attach.
+    for code in [7u32, 8, 9] {
+        let reply = transact(session.host_mut(), manager, code, token(MANAGER_DESCRIPTOR));
+        assert_eq!(reply.data_position(), reply.data_size(), "code {code}");
+    }
     assert_eq!(session.host().dynamic_objects(), dynamic_before);
     assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
     assert!(session.host().has_first_use_hook(manager));

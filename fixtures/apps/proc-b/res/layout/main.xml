@@ -51,4 +51,14 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="@string/exit" />
+    <Button
+        android:id="@+id/state_inc_b"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/state_inc_b" />
+    <Button
+        android:id="@+id/start_a2"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/start_a2" />
 </LinearLayout>

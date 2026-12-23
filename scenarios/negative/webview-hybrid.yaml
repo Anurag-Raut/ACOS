@@ -1,0 +1,43 @@
+version: 1
+name: webview-hybrid
+description: >-
+  Negative twin for webview-hybrid: the page never receives the message sent to
+  the wrong target origin, so expecting blocked=true fails.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: hybrid}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "hybrid done"}
+      timeout_ms: 25000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "blocked=true"}
+      timeout_ms: 4000

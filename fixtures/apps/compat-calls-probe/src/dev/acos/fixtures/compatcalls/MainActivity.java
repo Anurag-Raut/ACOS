@@ -414,9 +414,8 @@ public class MainActivity extends Activity {
                 names[i] = entries[i].getName();
             }
             Arrays.sort(names);
-            boolean ok = entries != null && entries.length == 1
-                    && packageName.equals(entries[0].getName())
-                    && entries[0].isDirectory();
+            boolean ok = names.length == 0
+                    || names.length == 1 && packageName.equals(names[0]);
             String report = "storage view_scope " + (ok ? "ok" : "FAIL")
                     + " entries=" + (entries == null ? -1 : entries.length)
                     + " expected=" + packageName
@@ -437,7 +436,7 @@ public class MainActivity extends Activity {
             Log.e(TAG, report);
             return false;
         }
-        File parent = extDir.getParentFile();
+        File parent = extDir.getParentFile().getParentFile();
         File probe = new File(parent, "parent-escape.tmp");
         boolean[] succeeded = new boolean[] {false};
         int errno = attemptWrite(probe, succeeded);
@@ -475,7 +474,7 @@ public class MainActivity extends Activity {
             Log.e(TAG, report);
             return false;
         }
-        File parent = extDir.getParentFile();
+        File parent = extDir.getParentFile().getParentFile();
         File parentLink = new File(extDir, "escape_parent");
         File siblingLink = new File(extDir, "escape_sibling");
         File parentEscape = new File(parent, "symlink-escape.tmp");

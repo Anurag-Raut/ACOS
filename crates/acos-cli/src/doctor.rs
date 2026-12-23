@@ -31,6 +31,11 @@ pub struct DoctorArgs {
     /// `35.0.0`).
     #[arg(long, default_value = "35.0.0")]
     pub build_tools: String,
+
+    /// Download and verify the pinned `chrome-headless-shell` now instead of on
+    /// the first `webview: real` launch.
+    #[arg(long)]
+    pub fetch_webview: bool,
 }
 
 /// One preflight check.
@@ -516,6 +521,32 @@ fn check_install(home: &Path) -> Vec<Check> {
     out
 }
 
+fn check_webview_engine() -> Check {
+    let cache = acos_webview::EngineCache::default_cache();
+    if let Some(verified) = cache.cached() {
+        Check::ok(
+            "webview_engine",
+            format!(
+                "{} ({}, sha256 {})",
+                cache.binary().display(),
+                verified.version,
+                verified.binary_sha256
+            ),
+        )
+    } else {
+        Check::warn(
+            "webview_engine",
+            format!(
+                "missing (cache {}, source {})",
+                cache.root().display(),
+                cache.url()
+            ),
+            "Run `acos doctor --fetch-webview` to download and verify the pinned WebView engine, \
+             or let the first `webview: real` launch download it with progress.",
+        )
+    }
+}
+
 fn check_install_webview(home: &Path) -> Check {
     let broker = home.join("bin/acos-webview");
     let provider = home.join(acos_services::modules::webview::PROVIDER_APK_IMAGE_REL);
@@ -846,6 +877,7 @@ pub fn diagnose(args: &DoctorArgs) -> DoctorReport {
     checks.push(check_ndk(args));
     checks.extend(check_sandbox_helpers());
     checks.push(check_pasta());
+    checks.push(check_webview_engine());
     checks.push(check_metro());
     checks.extend(check_workspace(installed));
     checks.push(check_gles());
@@ -870,6 +902,16 @@ pub fn diagnose(args: &DoctorArgs) -> DoctorReport {
 
 /// Run `acos doctor`.
 pub fn run(args: DoctorArgs) -> ExitCode {
+    if args.fetch_webview {
+        let cache = acos_webview::EngineCache::default_cache();
+        match cache.ensure() {
+            Ok(bin) => eprintln!("acos doctor: webview engine ready: {}", bin.display()),
+            Err(error) => {
+                eprintln!("acos doctor: webview engine: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let report = diagnose(&args);
     if args.json {
         crate::print_json(&report);

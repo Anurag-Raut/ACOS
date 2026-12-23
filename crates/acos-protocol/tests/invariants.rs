@@ -38,6 +38,7 @@ fn failure_constructors_map_codes_to_honest_statuses() {
         (ErrorCode::ElementNotFound, Status::Fail),
         (ErrorCode::AppCrashed, Status::Crash),
         (ErrorCode::AppNotResponding, Status::Timeout),
+        (ErrorCode::StoppedByDebugger, Status::Blocked),
         (ErrorCode::Timeout, Status::Timeout),
         (ErrorCode::SessionBusy, Status::Blocked),
         (ErrorCode::ResourceLimit, Status::Blocked),

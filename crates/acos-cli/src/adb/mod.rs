@@ -13,6 +13,8 @@
 
 mod am;
 mod files;
+mod forward;
+mod jdwp;
 mod logcat;
 mod package;
 mod reverse;
@@ -72,6 +74,11 @@ struct DeviceState {
     animations: Option<&'static str>,
     /// The density of the guest with this token before `wm density <n>`.
     density: Option<(String, u32)>,
+    /// Generation of the launch currently in flight in the background.
+    pending_launch: Option<u64>,
+    next_launch_generation: u64,
+    /// The error of the last failed `am start`, shown to the next guest command.
+    launch_error: Option<String>,
     log: logcat::History,
 }
 
@@ -98,6 +105,7 @@ pub(crate) struct Device {
     next_connection: AtomicU64,
     stop: OwnedFd,
     accept: Mutex<Option<std::thread::JoinHandle<()>>>,
+    jdwp: Arc<jdwp::JdwpHub>,
 }
 
 impl AdbManager {
@@ -137,6 +145,8 @@ impl AdbManager {
         if stop < 0 {
             return Err(format!("eventfd: {}", std::io::Error::last_os_error()));
         }
+        let jdwp = jdwp::JdwpHub::new(&dir.join("j.sock"))
+            .map_err(|e| format!("jdwp control socket: {e}"))?;
         let device = Arc::new(Device {
             engine: self.engine.clone(),
             dir,
@@ -152,6 +162,7 @@ impl AdbManager {
             stop: unsafe { OwnedFd::from_raw_fd(stop) },
             accept: Mutex::new(None),
             slot: claim.info.clone(),
+            jdwp,
         });
         let accepting = Arc::clone(&device);
         let handle = std::thread::Builder::new()
@@ -212,6 +223,38 @@ impl AdbManager {
         self.find(id).map_or(Value::Null, |device| device.info())
     }
 
+    /// Return the JDWP control socket path for session `id`, creating or
+    /// adopting its device when needed. The bool is true when this call
+    /// created or adopted the device, so a failed launch can release it.
+    pub(crate) fn jdwp_control_for(&self, id: &str) -> Result<(PathBuf, bool), String> {
+        if let Some(device) = self.find(id) {
+            return Ok((device.jdwp.path().to_path_buf(), false));
+        }
+        let device = self.device_for(id)?;
+        Ok((device.jdwp.path().to_path_buf(), true))
+    }
+
+    /// Release a device created or adopted by a launch that then failed.
+    pub(crate) fn abort_prepared(&self, id: &str, fresh: bool) {
+        if !fresh {
+            return;
+        }
+        let Some(device) = self.find(id) else {
+            return;
+        };
+        if device.permanent {
+            device.blank();
+        } else {
+            self.devices().retain(|other| !Arc::ptr_eq(other, &device));
+            device.close();
+        }
+    }
+
+    /// Whether a debugger bridge is attached to the session's guest.
+    pub(crate) fn jdwp_attached(&self, id: &str) -> bool {
+        self.find(id).is_some_and(|device| device.jdwp.attached())
+    }
+
     /// The session `id` is destroyed: blank the permanent device, or close an
     /// extra one.
     pub(crate) fn detach(&self, id: &str) {
@@ -246,6 +289,36 @@ impl AdbManager {
 impl Device {
     fn state(&self) -> MutexGuard<'_, DeviceState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mark a new launch in flight and clear the previous launch error.
+    pub(super) fn begin_launch(&self) -> Result<u64, String> {
+        let mut state = self.state();
+        if state.pending_launch.is_some() {
+            return Err("a launch is already in progress for this session".to_string());
+        }
+        state.next_launch_generation = state.next_launch_generation.wrapping_add(1);
+        let generation = state.next_launch_generation;
+        state.pending_launch = Some(generation);
+        state.launch_error = None;
+        Ok(generation)
+    }
+
+    /// Record the end of a launch generation. A superseded generation is ignored.
+    pub(super) fn finish_launch(&self, generation: u64, error: Option<String>) {
+        let mut state = self.state();
+        if state.pending_launch == Some(generation) {
+            state.pending_launch = None;
+            state.launch_error = error;
+        }
+    }
+
+    pub(super) fn clear_launch_error(&self) {
+        self.state().launch_error = None;
+    }
+
+    pub(super) fn launch_error(&self) -> Option<String> {
+        self.state().launch_error.clone()
     }
 
     fn engine(&self) -> Result<Arc<ServeEngine>, String> {
@@ -307,6 +380,7 @@ impl Device {
     }
 
     fn close(&self) {
+        self.jdwp.close();
         let one = 1u64.to_ne_bytes();
         unsafe { libc::write(self.stop.as_raw_fd(), one.as_ptr().cast(), one.len()) };
         for (_, stream) in

@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <TextView
+        android:id="@+id/manager_state"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="18sp"
+        android:text="manager=false" />
+
+    <TextView
+        android:id="@+id/status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingTop="8dp"
+        android:textSize="16sp"
+        android:text="idle" />
+
+    <Button
+        android:id="@+id/btn_roundtrip"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Download roundtrip" />
+
+    <Button
+        android:id="@+id/btn_second"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Start second app" />
+
+    <Button
+        android:id="@+id/btn_probe_other"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Probe other media" />
+
+    <Button
+        android:id="@+id/btn_request_all_files"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Request all files" />
+
+    <Button
+        android:id="@+id/btn_audio"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Query audio" />
+
+    <Button
+        android:id="@+id/btn_paths_own"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Own paths" />
+
+    <Button
+        android:id="@+id/btn_paths_other"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Paths of the second app" />
+</LinearLayout>

@@ -1162,7 +1162,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         ),
         "acos_files" => (
             "Seed and inspect the held app's private data directory (the Android \
-             `/data/data/<package>` equivalent) without an emulator or `adb run-as`. `op` is \
+             `/data/data/<package>` equivalent) or the Session's shared storage volume \
+             (`/storage/emulated/0`) without an emulator or `adb run-as`. `op` is \
              `push` (copy `host_path` to data-relative `path`), `pull` (copy `path` to \
              `host_path`), `ls` (list one directory), `rm` (remove one file or empty directory) \
              or `read` (return a file's bytes and sha256, with UTF-8 text inline only when it is \
@@ -1174,23 +1175,30 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `shared_prefs/` or `databases/` of a running app returns `live_cache_warning`: the \
              live SharedPreferencesImpl/SQLite cache will not see it; repeat with \
              `restart_task: true` (restart the task, keep app data) or call \
-             `acos_reset {scope: \"task\"}`. Common errors: SESSION_NOT_FOUND, UNSAFE_PATH (path \
-             or host_path outside the roots), ELEMENT_NOT_FOUND (missing path), INVALID_ARGUMENT \
-             (an existing file without `overwrite: true`).",
+             `acos_reset {scope: \"task\"}`. The shared-storage ops act as the shell \
+             (`com.android.shell`) on the same Session volume: `shared_put` copies `host_path` \
+             to `path` relative to the shared root (creating parent directories; existing files \
+             need `overwrite: true`), `shared_ls` lists one shared directory (`path` empty or \
+             `.` for the root), `shared_read` returns a shared file's bytes/sha256 and inline \
+             text, and `shared_rm` removes a shared file or empty directory. `..`, absolute \
+             paths and `host_path` for any op except push/pull/shared_put are refused. Common \
+             errors: SESSION_NOT_FOUND, UNSAFE_PATH (path or host_path outside the roots), \
+             ELEMENT_NOT_FOUND (missing path), INVALID_ARGUMENT (an existing file without \
+             `overwrite: true`).",
             {
                 let mut schema = with_base(json!({
                 "op": {
                     "type": "string",
-                    "enum": ["push", "pull", "ls", "rm", "read"],
-                    "description": "`push`/`pull` copy between `host_path` and `path`; `ls` lists one data directory; `rm` removes one file or empty directory; `read` returns bytes+sha256 with small text inline."
+                    "enum": ["push", "pull", "ls", "rm", "read", "shared_put", "shared_ls", "shared_read", "shared_rm"],
+                    "description": "`push`/`pull` copy between `host_path` and private `path`; `ls` lists one private data directory; `rm` removes one private file or empty directory; `read` returns private bytes+sha256 with small text inline. `shared_put` copies `host_path` into shared storage, `shared_ls` lists one shared directory, `shared_read` reads one shared file, and `shared_rm` removes one shared file or empty directory."
                 },
                 "path": {
                     "type": "string",
-                    "description": "Path relative to the app's private data directory, rooted at `files/`, `shared_prefs/`, `databases/`, `cache/` or `no_backup/`. `..`, absolute paths and symlinks are refused."
+                    "description": "For private ops, path relative to the app's private data directory, rooted at `files/`, `shared_prefs/`, `databases/`, `cache/` or `no_backup/`. For shared ops, path relative to the shared storage root (`/storage/emulated/0`), such as `Download/report.txt` (empty or `.` lists the root). `..`, absolute paths and symlinks are refused."
                 },
                 "host_path": {
                     "type": "string",
-                    "description": "Absolute host path under ACOS_ALLOWED_ROOTS (required by push/pull, refused by ls/rm/read)."
+                    "description": "Absolute host path under ACOS_ALLOWED_ROOTS (required by push/pull/shared_put, refused by ls/rm/read/shared_ls/shared_read/shared_rm)."
                 },
                 "overwrite": {
                     "type": "boolean",

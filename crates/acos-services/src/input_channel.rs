@@ -476,7 +476,7 @@ impl PointerCoords {
     }
 
     fn encode(&self, out: &mut [u8], off: usize) {
-        out[off..off + 8].copy_from_slice(&self.bits.to_le_bytes());
+        out[off..off + 8].copy_from_slice(&self.bits.reverse_bits().to_le_bytes());
         for (i, value) in self.values.iter().enumerate() {
             put_f32(out, off + 8 + i * 4, *value);
         }
@@ -484,7 +484,7 @@ impl PointerCoords {
     }
 
     fn decode(buf: &[u8], off: usize) -> Result<Self> {
-        let bits = get_i64(buf, off)? as u64;
+        let bits = (get_i64(buf, off)? as u64).reverse_bits();
         let mut values = [0.0f32; MAX_AXES];
         for (i, slot) in values.iter_mut().enumerate() {
             *slot = get_f32(buf, off + 8 + i * 4)?;

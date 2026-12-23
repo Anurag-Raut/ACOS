@@ -275,6 +275,7 @@
     fn only_a_settled_post_change_sample_binds_the_re_shown_window() {
         fn probe(settled: bool, at_ms: u64, nodes: serde_json::Value) -> ProbeSample {
             ProbeSample {
+                activity: None,
                 seq: 9,
                 tree: serde_json::json!({"nodes": nodes}),
                 at_ms,

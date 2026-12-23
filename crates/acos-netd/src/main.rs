@@ -67,6 +67,21 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             .map(|()| 0)
             .map_err(io)
         }
+        // The device side of `adb forward tcp:N tcp:M`: a Unix socket in the
+        // supervisor's state directory that dials the guest's `127.0.0.1:<port>`
+        // from inside the session netns.
+        "guest-forward" => {
+            let listen = flag_value(rest, "--listen").ok_or_else(|| invalid("--listen"))?;
+            let target = flag_value(rest, "--target").ok_or_else(|| invalid("--target"))?;
+            let ready = flag_value(rest, "--ready");
+            acos_netd::forward::serve_unix_ready(
+                std::path::Path::new(&listen),
+                &target,
+                ready.as_deref().map(std::path::Path::new),
+            )
+            .map(|()| 0)
+            .map_err(io)
+        }
         "up" => {
             let pasta = flag_value(rest, "--pasta");
             let mut c = Client::ensure_up()?;
@@ -486,7 +501,7 @@ fn invalid(msg: &str) -> ProtoError {
 
 fn usage() {
     eprintln!(
-        "usage: acos-netd <up|status|identity|spawn|run|join|detach|offline|online|delay|clear|speed|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward> [args]"
+        "usage: acos-netd <up|status|identity|spawn|run|join|detach|offline|online|delay|clear|speed|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward|guest-forward> [args]"
     );
 }
 

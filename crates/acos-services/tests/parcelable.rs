@@ -312,7 +312,7 @@ fn sample_for(class: &str) -> Option<Parcelable> {
         "android.window.SizeConfigurationBuckets" => Parcelable::ordered(
             class,
             vec![
-                Value::Byte(0),
+                Value::Byte(0x0f),
                 Value::IntArray(Some(vec![1080, 2400])),
                 Value::IntArray(Some(vec![2400, 1080])),
                 Value::IntArray(Some(vec![411])),
@@ -1942,4 +1942,154 @@ fn clip_data_intent_round_trips_and_remote_input_results_clip_merges() {
     let mut target = acos_services::ams::IntentFacts::default();
     target.fill_in(&rebuilt, 0);
     assert_eq!(target.clip_data, facts.clip_data);
+}
+
+#[test]
+fn zero_span_char_sequence_and_partial_size_configuration_buckets_decode() {
+    // `TextUtils.writeToParcel` for a `Spanned` with no spans: kind 0,
+    // String8, and the 0 span-list terminator. The saved `TextView` state a
+    // stopped activity reports carries this shape.
+    let mut parcel = acos_parcel::Parcel::new();
+    parcel.write_int32(parcelable::val::CHARSEQUENCE);
+    parcel.write_int32(0);
+    parcel.write_string8("plain").unwrap();
+    parcel.write_int32(0);
+    parcel.set_data_position(0);
+    assert_eq!(
+        parcelable::read_dynamic(&mut parcel).unwrap(),
+        acos_services::value::DynamicValue::String(Some("plain".into()))
+    );
+    parcel.enforce_no_data_avail().expect("no trailing bytes");
+
+    // A styled `CharSequence` (nonzero span id) stays a structured refusal.
+    let mut styled = acos_parcel::Parcel::new();
+    styled.write_int32(parcelable::val::CHARSEQUENCE);
+    styled.write_int32(0);
+    styled.write_string8("styled").unwrap();
+    styled.write_int32(1);
+    styled.set_data_position(0);
+    assert!(matches!(
+        parcelable::read_dynamic(&mut styled),
+        Err(acos_services::error::ServiceError::UnsupportedParcelable { .. })
+    ));
+
+    // `SizeConfigurationBuckets.writeToParcel` writes only the arrays whose
+    // flag bit is set: flags 0 has no array bodies, and a partial mask carries
+    // exactly the set ones in bit order.
+    for (flags, arrays) in [
+        (0u8, [None, None, None, None]),
+        (0x05, [Some(vec![1080i32]), None, Some(vec![411i32]), None]),
+    ] {
+        let value = Parcelable::ordered(
+            "android.window.SizeConfigurationBuckets",
+            vec![
+                Value::Byte(flags as i8),
+                Value::IntArray(arrays[0].clone()),
+                Value::IntArray(arrays[1].clone()),
+                Value::IntArray(arrays[2].clone()),
+                Value::IntArray(arrays[3].clone()),
+            ],
+        );
+        let mut parcel = acos_parcel::Parcel::new();
+        parcelable::write_payload(&mut parcel, &value).expect("write buckets");
+        parcel.set_data_position(0);
+        let decoded =
+            parcelable::read_payload("android.window.SizeConfigurationBuckets", &mut parcel)
+                .expect("read buckets");
+        assert_eq!(decoded, value);
+        parcel.enforce_no_data_avail().expect("no trailing bytes");
+    }
+}
+
+#[test]
+fn parcelable_ibinder_courier_round_trips() {
+    let value = Parcelable::ordered(
+        parcelable::PARCELABLE_IBINDER_CLASS,
+        vec![Value::Binder(Some(acos_parcel::BinderId(7)))],
+    );
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_payload(&mut parcel, &value).expect("write ParcelableIBinder");
+    parcel.set_data_position(0);
+    let decoded =
+        parcelable::read_payload(parcelable::PARCELABLE_IBINDER_CLASS, &mut parcel)
+            .expect("read ParcelableIBinder");
+    assert_eq!(decoded, value);
+    parcel.enforce_no_data_avail().expect("no trailing bytes");
+}
+
+#[test]
+fn size_configuration_buckets_flags_guard_the_arrays() {
+    let mut wire = acos_parcel::Parcel::new();
+    wire.write_byte(0);
+    let bytes = wire.marshall();
+    let mut parcel = acos_parcel::Parcel::new();
+    parcel.unmarshall(&bytes);
+    let decoded = parcelable::read_payload("android.window.SizeConfigurationBuckets", &mut parcel)
+        .expect("flags 0 writes no arrays");
+    assert_eq!(
+        decoded,
+        Parcelable::ordered(
+            "android.window.SizeConfigurationBuckets",
+            vec![
+                Value::Byte(0),
+                Value::IntArray(None),
+                Value::IntArray(None),
+                Value::IntArray(None),
+                Value::IntArray(None),
+            ],
+        )
+    );
+    assert_eq!(parcel.data_position(), bytes.len());
+
+    let mut wire = acos_parcel::Parcel::new();
+    wire.write_byte(0x0F);
+    wire.write_int32_array(Some(&[1080, 2400])).unwrap();
+    wire.write_int32_array(Some(&[800])).unwrap();
+    wire.write_int32_array(Some(&[411])).unwrap();
+    wire.write_int32_array(Some(&[3])).unwrap();
+    let bytes = wire.marshall();
+    let mut parcel = acos_parcel::Parcel::new();
+    parcel.unmarshall(&bytes);
+    let decoded = parcelable::read_payload("android.window.SizeConfigurationBuckets", &mut parcel)
+        .expect("all four flag bits read four arrays");
+    assert_eq!(
+        decoded,
+        Parcelable::ordered(
+            "android.window.SizeConfigurationBuckets",
+            vec![
+                Value::Byte(0x0F),
+                Value::IntArray(Some(vec![1080, 2400])),
+                Value::IntArray(Some(vec![800])),
+                Value::IntArray(Some(vec![411])),
+                Value::IntArray(Some(vec![3])),
+            ],
+        )
+    );
+    assert_eq!(parcel.data_position(), bytes.len());
+
+    let mut malformed = acos_parcel::Parcel::new();
+    malformed.write_byte(0x01);
+    let bytes = malformed.marshall();
+    let mut parcel = acos_parcel::Parcel::new();
+    parcel.unmarshall(&bytes);
+    assert!(
+        parcelable::read_payload("android.window.SizeConfigurationBuckets", &mut parcel).is_err(),
+        "a set array flag without its array must fail"
+    );
+
+    let inconsistent = Parcelable::ordered(
+        "android.window.SizeConfigurationBuckets",
+        vec![
+            Value::Byte(0),
+            Value::IntArray(Some(vec![1])),
+            Value::IntArray(None),
+            Value::IntArray(None),
+            Value::IntArray(None),
+        ],
+    );
+    let mut parcel = acos_parcel::Parcel::new();
+    assert!(
+        parcelable::write_payload(&mut parcel, &inconsistent).is_err(),
+        "a clear array flag with an array must fail"
+    );
 }

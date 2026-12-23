@@ -253,6 +253,7 @@ fn handle_with_fds(
                 identity: None,
                 join_token: Some(join_token),
                 joined_target: None,
+                socket: None,
             },
             Err(e) => Reply::fail(e.code, e.message),
         },
@@ -268,6 +269,7 @@ fn handle_with_fds(
                     identity: None,
                     join_token: None,
                     joined_target,
+                    socket: None,
                 }
             }
             Err(e) => Reply::fail(e.code, e.message),
@@ -336,6 +338,13 @@ fn handle_with_fds(
                 Err(e) => Reply::fail(e.code, e.message),
             }
         }
+        Request::GuestPort { session, port } => match r.guest_port(session, *port) {
+            Ok(socket) => Reply {
+                socket: Some(socket),
+                ..Reply::ok()
+            },
+            Err(e) => Reply::fail(e.code, e.message),
+        },
         Request::KillPasta { hold } => match r.kill_pasta(*hold) {
             Ok(()) => Reply::ok(),
             Err(e) => Reply::fail(e.code, e.message),

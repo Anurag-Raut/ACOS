@@ -163,6 +163,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
     },
+    /// A Host Unix socket that dials `127.0.0.1:<port>` inside the session
+    /// netns (`adb forward tcp:N tcp:M`). Idempotent per session and port; the
+    /// forwarder dies with the session. The reply carries its socket path.
+    GuestPort { session: String, port: u16 },
     /// Kill `pasta`. Without `hold` the supervisor restarts it on the next tick
     /// (the sessions recover). With `hold` the relay stays down until
     /// [`Request::Up`], which is how the fail-closed branch is proved without a
@@ -271,6 +275,8 @@ pub struct Reply {
     pub join_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joined_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
 }
 
 /// The failure payload.
@@ -292,6 +298,7 @@ impl Reply {
             identity: None,
             join_token: None,
             joined_target: None,
+            socket: None,
         }
     }
 
@@ -309,6 +316,7 @@ impl Reply {
             identity: None,
             join_token: None,
             joined_target: None,
+            socket: None,
         }
     }
 

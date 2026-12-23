@@ -222,6 +222,7 @@ pub struct LiveHandles {
         std::sync::Arc<std::sync::Mutex<crate::capability_prompts::CapabilityPromptState>>,
     /// Host-backed File & Photo Picker registry (`content://com.acos.picker/...`).
     pub picker: std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>,
+    pub shared: std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>,
     pub uimode: std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>,
 }
 
@@ -386,6 +387,7 @@ pub fn install_with_handles_and_insets(
     // Tier 1 Slice B: host-backed File & Photo Picker (`content://com.acos.picker/...`).
     // Zero guest processes and zero allocations until a file is actually picked.
     let picker = Arc::new(Mutex::new(crate::picker_provider::PickerRegistry::new()));
+    let shared = Arc::new(Mutex::new(crate::shared_storage::SharedStorage::default()));
     let atms = Arc::new(Mutex::new(atms_state));
     // The handles a live session drives: the same input producer the window
     // sessions use, the compositor state, the window state, the intent capture
@@ -399,10 +401,12 @@ pub fn install_with_handles_and_insets(
         atms: Arc::clone(&atms),
         prompts: Arc::clone(&prompts),
         picker: Arc::clone(&picker),
+        shared: Arc::clone(&shared),
         uimode: Arc::clone(&uimode),
     };
     host.set_capability_prompts(Arc::clone(&prompts));
     host.set_picker_registry(Arc::clone(&picker));
+    host.set_shared_storage(Arc::clone(&shared));
     // MODNOTIF4: the `IIntentSender` node pool. A `PendingIntent` is only a
     // strong binder to one of these (`PendingIntent.writeToParcel`), so the
     // binders exist before any app asks for one; `getIntentSender` fills a slot
@@ -585,6 +589,7 @@ pub fn install_with_handles_and_insets(
                     &state.primary().declared_permissions.clone(),
                 );
                 store.set_uid_grants(state.uid_grants());
+                store.set_storage_targets(state.storage_targets());
             }
             let pms = Arc::clone(&pms_state);
             Box::new(crate::pms::PmsService::new(pms, w)) as Box<dyn ServiceObject>
@@ -735,10 +740,12 @@ pub fn install_with_handles_and_insets(
         Box::new(crate::extras::RestrictionsService::new()),
     );
     let contentservice = Arc::clone(&settings);
+    let content_shared = Arc::clone(&shared);
     host.register("content", "android.content.IContentService", move |_w| {
-        Box::new(crate::provider::ContentServiceService::new(Arc::clone(
-            &contentservice,
-        ))) as Box<dyn ServiceObject>
+        Box::new(
+            crate::provider::ContentServiceService::new(Arc::clone(&contentservice))
+                .with_shared_storage(Arc::clone(&content_shared)),
+        ) as Box<dyn ServiceObject>
     });
     host.register("input", "android.hardware.input.IInputManager", move |_w| {
         Box::new(crate::misc::InputService::new(Arc::clone(&input))) as Box<dyn ServiceObject>
@@ -892,10 +899,15 @@ pub fn install_with_handles_and_insets(
     host.register("thermalservice", "android.os.IThermalService", move |_w| {
         Box::new(crate::extras::ThermalService::new()) as Box<dyn ServiceObject>
     });
+    let widget_pms = Arc::clone(&pms_shared);
     host.register(
         "appwidget",
         "com.android.internal.appwidget.IAppWidgetService",
-        move |_w| Box::new(crate::extras::AppWidgetService) as Box<dyn ServiceObject>,
+        move |_w| {
+            Box::new(crate::extras::AppWidgetService::with_pms(Arc::clone(
+                &widget_pms,
+            ))) as Box<dyn ServiceObject>
+        },
     );
     let alarm_pms = Arc::clone(&pms_shared);
     host.register("alarm", "android.app.IAlarmManager", move |w| {
@@ -956,6 +968,17 @@ pub fn install_with_handles_and_insets(
         "com.android.server.am.ContentProviderConnection",
         Box::new(crate::provider::ProviderConnectionService),
     );
+    let media_binder = host.register_dynamic(
+        crate::picker_provider::CONTENT_PROVIDER_DESCRIPTOR,
+        Box::new(crate::media_provider::MediaProviderService::new(
+            Arc::clone(&shared),
+            Arc::clone(&permissions),
+        )),
+    );
+    let media_connection = host.register_dynamic(
+        "com.android.server.am.ContentProviderConnection",
+        Box::new(crate::provider::ProviderConnectionService),
+    );
     // Serve `settings` and `com.acos.picker` from the provider registry:
     // `IActivityManager.getContentProvider` answers with these binders.
     if let Ok(mut state) = atms.lock() {
@@ -992,6 +1015,22 @@ pub fn install_with_handles_and_insets(
                 init_order: 0,
                 binder: picker_binder.0,
                 connection: picker_connection.0,
+                no_release_needed: false,
+            });
+        state
+            .provider_registry
+            .register(crate::provider::ProviderEntry {
+                authority: crate::media_provider::MEDIA_AUTHORITY.into(),
+                package: crate::media_provider::MEDIA_PACKAGE.into(),
+                class: crate::media_provider::MEDIA_CLASS.into(),
+                process_name: crate::media_provider::MEDIA_PROCESS.into(),
+                read_permission: String::new(),
+                write_permission: String::new(),
+                exported: true,
+                grant_uri_permissions: true,
+                init_order: 0,
+                binder: media_binder.0,
+                connection: media_connection.0,
                 no_release_needed: false,
             });
     }

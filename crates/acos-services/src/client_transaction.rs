@@ -497,6 +497,10 @@ pub struct LaunchActivity {
     pub launched_from_bubble: bool,
     /// `mTaskFragmentToken`.
     pub task_fragment_token: Option<BinderId>,
+    /// `mState` (saved instance state restored by a relaunch).
+    pub state: Option<Bundle>,
+    /// `mPersistentState` (persistent saved state restored by a relaunch).
+    pub persistent_state: Option<Bundle>,
 }
 
 impl LaunchActivity {
@@ -526,6 +530,8 @@ impl LaunchActivity {
             shareable_activity_token: None,
             launched_from_bubble: false,
             task_fragment_token: None,
+            state: None,
+            persistent_state: None,
         }
     }
 
@@ -560,8 +566,8 @@ impl LaunchActivity {
                 Value::Str(self.referrer.clone()),                // mReferrer
                 Value::Binder(None),                              // mVoiceInteractor
                 Value::Int(self.proc_state),                      // mProcState
-                Value::Bundle(None),                              // mState
-                Value::Bundle(None),                              // mPersistentState
+                Value::Bundle(self.state.clone()),                // mState
+                Value::Bundle(self.persistent_state.clone()),     // mPersistentState
                 list(&self.pending_results),                      // mPendingResults
                 list(&self.pending_new_intents),                  // mPendingNewIntents
                 Value::Bundle(None),                              // mActivityOptions
@@ -888,6 +894,10 @@ impl AtmsState {
         // not work the runtime still owes.
         self.ams.take_launch(launch.token);
         self.ams.bind_launch_token(launch.token, token.0);
+        if let Some(saved) = self.saved_instance_states.remove(&launch.token) {
+            self.saved_instance_states.insert(token.0, saved);
+        }
+        self.ams.remember_materialised_launch(&launch, token.0);
         self.ensure_activity(token.0, &launch.class);
         if launch.result_to != 0 && launch.result_to != token.0 {
             self.note_result_route(
@@ -1032,13 +1042,15 @@ impl AtmsState {
             },
         );
         let config = process_configuration_with_ui_mode(ui_mode);
-        let item = LaunchActivity::plain(
+        let mut item = LaunchActivity::plain(
             intent(&launch.intent)?,
             launched_activity_info(app, activity),
             config.clone(),
             config,
             Some(launch.intent_package()),
         );
+        item.state = launch.state.clone();
+        item.persistent_state = launch.persistent_state.clone();
         // `ResumeActivityItem.obtain(PROCESS_STATE_TOP, false, false)`: the
         // image's factory re-evaluates the process state.
         let resume = resume_item(PROCESS_STATE_TOP, true, false, false);

@@ -220,6 +220,18 @@ overlay on top. **`Open second`** starts a green Activity whose first draw takes
 pixels; `scenarios/negative/slow-first-frame-stale-pixels.yaml` claims the red
 ones and must fail.
 
+## storage-probe and storage-second
+
+`dev.acos.fixtures.storageprobe` uses shared storage through MediaStore and by
+path (`PathProbe.java`: `java.io.File`, `android.system.Os`, `mmap` and a child
+process). `dev.acos.fixtures.storagesecond` owns one MediaStore image and two
+files that it writes by path. `scenarios/storage-paths-own.yaml` checks what an
+app without a permission does with its own files, and the errno of each refusal.
+`scenarios/storage-paths-other.yaml` checks the files of the second app without a
+permission, with `READ_MEDIA_IMAGES`, with all-files access and after each
+revoke. The other `scenarios/storage-*.yaml` files check MediaStore, the Settings
+switch and the pickers. Each one has a twin in `scenarios/negative/`.
+
 ## Device verification status
 
 `tools/build/build-apps.sh` runs `apksigner verify` and `aapt2 dump badging`

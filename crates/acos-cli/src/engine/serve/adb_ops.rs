@@ -249,8 +249,16 @@ fn dalvik_pid(root: u32) -> Option<u32> {
     while let Some(pid) = queue.pop_front() {
         let is_sandbox = std::fs::read_link(format!("/proc/{pid}/exe"))
             .is_ok_and(|exe| exe.file_name().is_some_and(|name| name == "bwrap"));
+        // Match the executable, not the whole command line: a relay proxy's
+        // argv contains the bwrap command and `dalvikvm64`, but is not the guest.
         let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        if !is_sandbox && String::from_utf8_lossy(&command).contains("dalvikvm") {
+        let first = command.split(|b| *b == 0).next().unwrap_or_default();
+        let first = String::from_utf8_lossy(first);
+        let exe_name = std::path::Path::new(first.as_ref())
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if !is_sandbox && matches!(exe_name, "dalvikvm64" | "dalvikvm" | "app_process64" | "app_process") {
             return Some(pid);
         }
         queue.extend(children.remove(&pid).unwrap_or_default());

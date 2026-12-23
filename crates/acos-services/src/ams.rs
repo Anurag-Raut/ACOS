@@ -1732,6 +1732,8 @@ pub const START_SUCCESS: i32 = 0;
 pub const START_TASK_TO_FRONT: i32 = 2;
 /// `ActivityManager.START_DELIVERED_TO_TOP`.
 pub const START_DELIVERED_TO_TOP: i32 = 3;
+/// `ActivityManager.START_RETURN_INTENT_TO_CALLER`.
+pub const START_RETURN_INTENT_TO_CALLER: i32 = 1;
 /// `ActivityManager.START_CANCELED`.
 pub const START_CANCELED: i32 = 2;
 /// `ActivityManager.START_INTENT_NOT_RESOLVED` (`FIRST_START_FATAL_ERROR_CODE + 9 = -91`),
@@ -2287,6 +2289,14 @@ pub struct PendingLaunch {
     /// Cross-process launches targeting tag 0 (`caller_tag != Some(0)`) still
     /// need host delivery because tag 0's guest never marshalled them locally.
     pub caller_tag: Option<u32>,
+    /// `ActivityRecord.launchedFromUid`: the uid of the process that asked.
+    pub launched_from_uid: i32,
+    /// `ActivityRecord.mShareIdentity`: `ActivityOptions.setShareIdentityEnabled`.
+    pub share_identity: bool,
+    /// Saved instance state the relaunched activity restores.
+    pub state: Option<Bundle>,
+    /// Persistent saved state the relaunched activity restores.
+    pub persistent_state: Option<Bundle>,
 }
 
 /// A `bindService` the runtime must deliver to the real `IServiceConnection`.
@@ -2495,6 +2505,9 @@ pub struct AmsState {
     pub providers: BTreeMap<String, ProviderRecord>,
     /// Pending launches for the runtime to materialise.
     pub pending_launches: Vec<PendingLaunch>,
+    /// Launch facts of each activity token in the task stack, kept so a
+    /// process that dies while its task records survive can be restarted.
+    pub launch_facts: BTreeMap<u64, PendingLaunch>,
     /// Pending `IServiceConnection.connected` deliveries.
     pub pending_binds: Vec<PendingBind>,
     /// Pending `IIntentReceiver.performReceive` deliveries.
@@ -2563,7 +2576,13 @@ pub struct AmsState {
     /// ([`crate::host::ServiceHost::set_host_side_services`]).
     pub host_services: crate::service_bind::HostServices,
     pub alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
+    /// Active process state summaries (`AppExitInfoTracker.mActiveAppStateSummary`),
+    /// keyed by calling uid and pid.
+    pub process_state_summaries: BTreeMap<(u32, i32), Option<Vec<u8>>>,
 }
+
+/// `ActivityManagerService.MAX_STATE_DATA_SIZE`.
+const MAX_STATE_DATA_SIZE: usize = 128;
 
 /// Ceiling on queued spawn requests (a bounded queue, never unbounded growth).
 pub const MAX_SPAWN_REQUESTS: usize = 64;
@@ -3041,8 +3060,13 @@ impl AmsState {
     ///
     /// `start_flags` is the separate Binder `startFlags` word. Only `0` and
     /// `ActivityManager.START_FLAG_ONLY_IF_NEEDED` (`0x1`) are accepted
-    /// ([`check_start_flags`]). In the `Intent` the bit `0x1` is
-    /// `FLAG_GRANT_READ_URI_PERMISSION`, which stays refused.
+    /// ([`check_start_flags`]). When the caller is the started component, the
+    /// start returns `START_RETURN_INTENT_TO_CALLER` without a launch. In the
+    /// `Intent`, `FLAG_GRANT_READ_URI_PERMISSION` (`0x1`),
+    /// `FLAG_GRANT_WRITE_URI_PERMISSION` (`0x2`),
+    /// `FLAG_GRANT_PERSISTABLE_URI_PERMISSION` (`0x40`), and
+    /// `FLAG_GRANT_PREFIX_URI_PERMISSION` (`0x80`) are accepted and recorded
+    /// on the launched intent.
     pub fn start_activity(
         &mut self,
         intent: &IntentFacts,
@@ -3207,7 +3231,30 @@ impl AmsState {
         result_who: Option<String>,
         caller_tag: Option<u32>,
     ) -> Result<i32> {
-        self.start_activity_origin_tagged(
+        self.start_activity_with_caller_options(
+            intent,
+            start_flags,
+            result_to,
+            request_code,
+            result_who,
+            caller_tag,
+            false,
+        )
+    }
+
+    /// [`Self::start_activity_with_caller`] with the launch's share-identity option.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_activity_with_caller_options(
+        &mut self,
+        intent: &IntentFacts,
+        start_flags: i32,
+        result_to: u64,
+        request_code: i32,
+        result_who: Option<String>,
+        caller_tag: Option<u32>,
+        share_identity: bool,
+    ) -> Result<i32> {
+        self.start_activity_origin_tagged_options(
             intent,
             start_flags,
             result_to,
@@ -3215,6 +3262,7 @@ impl AmsState {
             result_who,
             LaunchOrigin::Guest,
             caller_tag,
+            share_identity,
         )
     }
 
@@ -3241,6 +3289,30 @@ impl AmsState {
             result_who,
             origin,
             caller_tag,
+        )
+    }
+
+    /// Full activity-start implementation with explicit `origin` and `caller_tag`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_activity_origin_tagged(
+        &mut self,
+        intent: &IntentFacts,
+        start_flags: i32,
+        result_to: u64,
+        request_code: i32,
+        result_who: Option<String>,
+        origin: LaunchOrigin,
+        caller_tag: Option<u32>,
+    ) -> Result<i32> {
+        self.start_activity_origin_tagged_options(
+            intent,
+            start_flags,
+            result_to,
+            request_code,
+            result_who,
+            origin,
+            caller_tag,
+            false,
         )
     }
 
@@ -3497,6 +3569,10 @@ impl AmsState {
             result_who: None,
             origin: LaunchOrigin::Host,
             caller_tag: None,
+            launched_from_uid: crate::permissions::SYSTEM_UID as i32,
+            share_identity: false,
+            state: None,
+            persistent_state: None,
         });
         Ok(OpenUrlOutcome {
             delivery: OpenUrlDelivery::Launch,
@@ -3510,7 +3586,7 @@ impl AmsState {
 
     /// Full activity-start implementation with explicit `origin` and `caller_tag`.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_activity_origin_tagged(
+    pub fn start_activity_origin_tagged_options(
         &mut self,
         intent: &IntentFacts,
         start_flags: i32,
@@ -3519,6 +3595,7 @@ impl AmsState {
         result_who: Option<String>,
         origin: LaunchOrigin,
         caller_tag: Option<u32>,
+        share_identity: bool,
     ) -> Result<i32> {
         check_start_flags(start_flags, intent.flags)?;
         let only_if_needed = start_flags & START_FLAG_ONLY_IF_NEEDED != 0;
@@ -3575,6 +3652,25 @@ impl AmsState {
                         // S3: a launch aimed at Google Play services / the Play
                         // Store that nothing handles is a probe answered absent.
                         self.note_gms_probe_intent(intent);
+                        if crate::intents::is_unsupported_picker_action(action) {
+                            if let Some(prompts) = self.prompts.as_ref() {
+                                if let Ok(mut prompts) = prompts.lock() {
+                                    prompts.record_unsupported_picker(
+                                        action,
+                                        crate::intents::now_ms(),
+                                    );
+                                }
+                            }
+                            return Err(ServiceError::IllegalState {
+                                component: "atms",
+                                detail: format!(
+                                    "{action} (directory tree picker) is unsupported: ACOS \
+                                     serves single files through ACTION_OPEN_DOCUMENT, \
+                                     ACTION_CREATE_DOCUMENT or PICK_IMAGES; no DocumentsUI tree \
+                                     provider is installed"
+                                ),
+                            });
+                        }
                         if crate::capability_prompts::settings_action_supported(action)
                             && self
                                 .manifests
@@ -3612,8 +3708,9 @@ impl AmsState {
         };
         // `ActivityStarter.setInitialState`: the flag matters only when the
         // caller (or the front task's top, for an unknown caller) is the
-        // component being started; otherwise the start is always needed. The
-        // "not needed" answer (`START_RETURN_INTENT_TO_CALLER`) is not modelled.
+        // component being started; otherwise the start is always needed. When
+        // the component matches, the activity is already there, so AOSP
+        // returns `START_RETURN_INTENT_TO_CALLER` without a launch.
         if only_if_needed {
             let live = |token: &u64| {
                 self.activities
@@ -3632,12 +3729,7 @@ impl AmsState {
                             .manifests
                             .resolve_activity_alias(&component.package, &component.class)
             }) {
-                return Err(ServiceError::UnsupportedAndroidApi {
-                    interface: "android.app.IActivityManager".into(),
-                    code: 14,
-                    method: "startActivity START_FLAG_ONLY_IF_NEEDED for the caller's own component"
-                        .into(),
-                });
+                return Ok(START_RETURN_INTENT_TO_CALLER);
             }
         }
         // AOSP's `ActivityStarter` resolves an implicit intent and hands the
@@ -3855,6 +3947,15 @@ impl AmsState {
             result_who,
             origin,
             caller_tag,
+            launched_from_uid: match origin {
+                LaunchOrigin::Guest => {
+                    i32::try_from(acos_parcel::calling_uid()).unwrap_or(crate::atms::INVALID_UID)
+                }
+                LaunchOrigin::Host => crate::permissions::SYSTEM_UID as i32,
+            },
+            share_identity,
+            state: None,
+            persistent_state: None,
         });
         Ok(START_SUCCESS)
     }
@@ -4037,8 +4138,30 @@ impl AmsState {
                     == crate::atms::PRIMARY_PROCESS_TAG
         })?;
         let pending = self.pending_launches.remove(index);
-        self.rebind_activity_token(pending.token, real);
-        Some((pending.token, pending.class))
+        let old = pending.token;
+        self.rebind_activity_token(old, real);
+        let mut facts = pending;
+        facts.token = real;
+        self.launch_facts.insert(real, facts);
+        Some((old, self.launch_facts[&real].class.clone()))
+    }
+
+    /// Record the facts of a launch the host materialised for `token`.
+    pub fn remember_materialised_launch(&mut self, launch: &PendingLaunch, token: u64) {
+        let mut facts = launch.clone();
+        facts.token = token;
+        self.launch_facts.insert(token, facts);
+    }
+
+    /// The facts of the launch that created `token`.
+    #[must_use]
+    pub fn launch_facts_for(&self, token: u64) -> Option<&PendingLaunch> {
+        self.launch_facts.get(&token)
+    }
+
+    /// Drop the remembered launch facts of an activity token.
+    pub fn forget_launch_facts(&mut self, token: u64) {
+        self.launch_facts.remove(&token);
     }
 
     /// MPROC7: the launch recorded for `package` that the host has not
@@ -4261,6 +4384,10 @@ impl AmsState {
                 *token = new;
             }
         }
+        if let Some(mut facts) = self.launch_facts.remove(&old) {
+            facts.token = new;
+            self.launch_facts.insert(new, facts);
+        }
     }
 
     /// MPROC7: mark the launch of `token` as delivered (it leaves the queue; the
@@ -4309,6 +4436,7 @@ impl AmsState {
                 self.tasks.retain(|t| t.id != task_id);
             }
         }
+        self.launch_facts.remove(&token);
         true
     }
 
@@ -5131,12 +5259,26 @@ const CLEAR_TASK: i32 = 0x0000_8000;
 /// the only Binder `startFlags` bit ACOS honours.
 pub(crate) const START_FLAG_ONLY_IF_NEEDED: i32 = 1;
 
+/// Four `Intent.FLAG_GRANT_*_URI_PERMISSION` bits (`Intent.java:7100-7166`):
+/// the intent carries them to the launched activity unchanged. ACOS has no
+/// cross-process content-URI permission check, so the grant needs no extra
+/// state.
+const INTENT_URI_GRANT_FLAGS: i32 = crate::intents::FLAG_GRANT_READ_URI_PERMISSION
+    | crate::intents::FLAG_GRANT_WRITE_URI_PERMISSION
+    | crate::intents::FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+    | crate::intents::FLAG_GRANT_PREFIX_URI_PERMISSION;
+
 /// Refuse a start whose Binder `startFlags` or `Intent` flags hold a bit ACOS does
 /// not honour. Each word has its own set: the same bit means different things in
 /// them, and neither can supply a flag for the other.
 pub(crate) fn check_start_flags(start_flags: i32, intent_flags: i32) -> Result<()> {
-    const HONOURED: i32 =
-        NEW_TASK | CLEAR_TOP | SINGLE_TOP | RESET_TASK_IF_NEEDED | MULTIPLE_TASK | CLEAR_TASK;
+    const HONOURED: i32 = NEW_TASK
+        | CLEAR_TOP
+        | SINGLE_TOP
+        | RESET_TASK_IF_NEEDED
+        | MULTIPLE_TASK
+        | CLEAR_TASK
+        | INTENT_URI_GRANT_FLAGS;
     let method = if start_flags & !START_FLAG_ONLY_IF_NEEDED != 0 {
         format!("startActivity startFlags {start_flags:#x}")
     } else if intent_flags & !HONOURED != 0 {
@@ -5179,6 +5321,8 @@ pub struct StartActivityArgs {
     pub request_code: usize,
     /// `startFlags` (`int`).
     pub flags: usize,
+    /// `bOptions` (`Bundle`, a typed object).
+    pub options: usize,
 }
 
 /// Argument positions for `startActivity`/`startActivityWithFeature`/
@@ -5203,6 +5347,7 @@ pub fn start_activity_args(interface: &str, method: &str) -> Option<StartActivit
         result_who: 5 + base,
         request_code: 6 + base,
         flags: 7 + base,
+        options: 9 + base,
     })
 }
 
@@ -5313,6 +5458,19 @@ fn ordered_broadcast_unsupported() -> ServiceError {
     }
 }
 
+/// The `Bundle` a nullable typed-object argument carries.
+fn typed_bundle_at(args: &[Value], index: usize) -> Option<Bundle> {
+    match args.get(index) {
+        Some(Value::Bundle(bundle)) => bundle.clone(),
+        Some(Value::TypedObject(Parcelable::Ordered { class, values }))
+            if class == "android.os.Bundle" =>
+        {
+            values.first().and_then(Value::as_bundle).cloned()
+        }
+        _ => None,
+    }
+}
+
 /// Decode an `Intent` argument, or `None` when `value` does not hold one.
 pub(crate) fn intent_from_value(value: &Value) -> Option<IntentFacts> {
     value
@@ -5379,13 +5537,21 @@ pub fn dispatch_with_caller(
             let result_who = value(positions.result_who)
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let code = match state.start_activity_with_caller(
+            let share_identity = typed_bundle_at(args, positions.options)
+                .and_then(|bundle| {
+                    bundle
+                        .get("android:activity.shareIdentity")
+                        .and_then(Value::as_bool)
+                })
+                .unwrap_or(false);
+            let code = match state.start_activity_with_caller_options(
                 &intent,
                 start_flags,
                 result_to,
                 request_code,
                 result_who,
                 caller_tag,
+                share_identity,
             ) {
                 Ok(code) => code,
                 Err(ServiceError::IllegalState { .. }) => START_NOT_FOUND,
@@ -5787,6 +5953,27 @@ pub fn dispatch_with_caller(
                     Value::Int(record.map(|r| r.kind).unwrap_or(0)),
                 ],
             ))]
+        }
+        "finishReceiver" => Vec::new(),
+        "setProcessStateSummary" => {
+            let state_data = match value(0) {
+                Some(Value::ByteArray(bytes)) => bytes.clone(),
+                _ => None,
+            };
+            if state_data
+                .as_ref()
+                .is_some_and(|bytes| bytes.len() > MAX_STATE_DATA_SIZE)
+            {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    "Data size is too large",
+                ));
+            }
+            state.process_state_summaries.insert(
+                (acos_parcel::calling_uid(), acos_parcel::calling_pid()),
+                state_data,
+            );
+            Vec::new()
         }
         _ => return Ok(None),
     };

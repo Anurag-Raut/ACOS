@@ -2560,6 +2560,118 @@
         .expect_err("not a directory");
         assert_eq!(error.code(), ErrorCode::InvalidArgument);
 
+        let shared_host = allowed_dir.join("shared.txt");
+        std::fs::write(&shared_host, b"shared-bytes").unwrap();
+        let put = files_verb(
+            &session,
+            &json!({
+                "op": "shared_put",
+                "path": "Download/notes.txt",
+                "host_path": shared_host,
+            }),
+            &allowed,
+        )
+        .expect("shared_put");
+        assert_eq!(put["scope"], "shared");
+        assert_eq!(put["guest_path"], "/storage/emulated/0/Download/notes.txt");
+        assert_eq!(put["bytes"], 12);
+        assert_eq!(put["overwritten"], false);
+        let duplicate = files_verb(
+            &session,
+            &json!({
+                "op": "shared_put",
+                "path": "Download/notes.txt",
+                "host_path": shared_host,
+            }),
+            &allowed,
+        )
+        .expect_err("existing shared file without overwrite");
+        assert_eq!(duplicate.code(), ErrorCode::InvalidArgument);
+        let replaced = files_verb(
+            &session,
+            &json!({
+                "op": "shared_put",
+                "path": "Download/notes.txt",
+                "host_path": shared_host,
+                "overwrite": true,
+            }),
+            &allowed,
+        )
+        .expect("shared_put overwrite");
+        assert_eq!(replaced["overwritten"], true);
+        let nested = files_verb(
+            &session,
+            &json!({
+                "op": "shared_put",
+                "path": "Pictures/album/pic.bin",
+                "host_path": shared_host,
+            }),
+            &allowed,
+        )
+        .expect("shared_put nested");
+        assert_eq!(nested["guest_path"], "/storage/emulated/0/Pictures/album/pic.bin");
+        let listed = files_verb(
+            &session,
+            &json!({"op": "shared_ls", "path": "Download"}),
+            &allowed,
+        )
+        .expect("shared_ls");
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["entries"][0]["name"], "notes.txt");
+        let root = files_verb(&session, &json!({"op": "shared_ls", "path": "."}), &allowed)
+            .expect("shared_ls root");
+        assert!(root["count"].as_u64().unwrap_or(0) >= 12);
+        let read_back = files_verb(
+            &session,
+            &json!({"op": "shared_read", "path": "Download/notes.txt"}),
+            &allowed,
+        )
+        .expect("shared_read");
+        assert_eq!(read_back["content"], "shared-bytes");
+        let removed = files_verb(
+            &session,
+            &json!({"op": "shared_rm", "path": "Download/notes.txt"}),
+            &allowed,
+        )
+        .expect("shared_rm");
+        assert_eq!(removed["removed"], true);
+        assert_eq!(removed["kind"], "file");
+        let missing = files_verb(
+            &session,
+            &json!({"op": "shared_read", "path": "Download/notes.txt"}),
+            &allowed,
+        )
+        .expect_err("removed shared file");
+        assert_eq!(missing.code(), ErrorCode::ElementNotFound);
+
+        for bad in ["../escape", "/storage/emulated/0/Download/x", "Download//x", "Download/./x"] {
+            let error = files_verb(
+                &session,
+                &json!({"op": "shared_ls", "path": bad}),
+                &allowed,
+            )
+            .expect_err("bad shared path");
+            assert_eq!(error.code(), ErrorCode::UnsafePath, "path {bad}: {error}");
+        }
+        let error = files_verb(
+            &session,
+            &json!({
+                "op": "shared_put",
+                "path": "Download/x",
+                "host_path": outside,
+            }),
+            &allowed,
+        )
+        .expect_err("shared host path outside roots");
+        assert_eq!(error.code(), ErrorCode::UnsafePath);
+        let error = files_verb(
+            &session,
+            &json!({"op": "shared_ls", "path": ".", "host_path": shared_host}),
+            &allowed,
+        )
+        .expect_err("host_path on shared_ls");
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+
         drop(session);
         let _ = held.session.lock().unwrap().close();
         std::env::remove_var("ACOS_ART_BIN");

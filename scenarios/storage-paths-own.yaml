@@ -1,0 +1,49 @@
+# W-STORAGE part B: direct file paths on shared storage, without a permission.
+#
+# The app uses only `java.io.File`, `android.system.Os` and a child process. The
+# errno of each refusal is the one of `FuseDaemon.cpp` and `MediaProvider.java`.
+version: 1
+name: storage-paths-own
+description: >-
+  Without a storage permission an app creates, reads, appends, maps, renames,
+  lists and deletes its own files by path, the files appear in MediaStore with
+  the right owner, and the volume refuses the rest with Android's errno.
+app: fixtures/build/apps/storage-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_paths_own}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "own root="}}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: status}
+      text:
+        exact: "own root=/storage/emulated/0 mkdir=ok create=ok append=ok read=one+two size=8 case=7 row=8/dev.acos.fixtures.storageprobe rename=b.txt moved_row=8/dev.acos.fixtures.storageprobe mmap=z child=0:b.txt,m.bin picture=ok wrong_type=EPERM in_root=EPERM mkdir_root=EACCES bad_name=EPERM android_data=null other_data=false symlink=ENOSYS rmdir_full=ENOTEMPTY delete=true gone_row=none"
+
+  - assert_no_crash: {}

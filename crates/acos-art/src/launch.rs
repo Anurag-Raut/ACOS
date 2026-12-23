@@ -770,12 +770,14 @@ struct SecondaryShared {
     /// U3: current display rotation a late-spawned process boots at.
     rotation: Arc<AtomicU8>,
     media_shim: Option<PathBuf>,
-    media_session_props: Option<PathBuf>,
+    session_props: Option<PathBuf>,
     app_data: PathBuf,
     net_session: Option<String>,
     net_join_token_file: Option<PathBuf>,
     net_join_token_cache: Arc<Mutex<Option<String>>>,
     relay_root: PathBuf,
+    /// The `storage-exec` helper and the FUSE mounts of this Session.
+    shared_mounts: Option<(&'static Path, Arc<acos_services::shared_storage::SharedMounts>)>,
 }
 
 impl SecondaryShared {
@@ -882,6 +884,12 @@ impl SecondaryShared {
             )));
         };
         sb.app_uid(uid as u32);
+        if let (Some((helper, mounts)), Some(dir)) = (&self.shared_mounts, peer_sock.parent()) {
+            mounts
+                .expect(&dir.join(crate::shared_mount::SOCKET), &spec.package, uid as u32)
+                .map_err(Error::Io)?;
+            sb.shared_mount(helper, dir);
+        }
         sb.seccomp_guest(true);
         sb.inet_allowed(spec.internet);
         sb.with_shim(false);
@@ -904,7 +912,7 @@ impl SecondaryShared {
         if let Some(ref media_shim) = self.media_shim {
             sb.ro_bind(media_shim, "/data/shim/libacos_media.so");
         }
-        if let Some(ref media_props) = self.media_session_props {
+        if let Some(ref media_props) = self.session_props {
             sb.ro_bind(media_props, "/data/acos.properties");
         }
         // The **same** sockets directory as the primary (both guests write to
@@ -938,6 +946,9 @@ impl SecondaryShared {
             sb.env("ACOS_TEST_FINISH_DELAY_MS", &v);
         }
         sb.env("ACOSLAUNCH_RESUME_MS", &self.resume_ms.to_string());
+        if std::env::var_os("ACOSLAUNCH_WAIT_FOR_DEBUGGER").is_some() {
+            sb.env("ACOSLAUNCH_WAIT_FOR_DEBUGGER", "1");
+        }
         // MPROC7 (ADR-0029 amendment): this process's first launch is a
         // host-built `ClientTransaction` (system_server owns the activity
         // token); the guest waits for it instead of marshalling its own.
@@ -2479,25 +2490,78 @@ pub(crate) fn launch_session(
             return Ok(result);
         }
     }
+    if webview_gate.is_some() {
+        if let Err(error) = acos_webview::EngineCache::default_cache().ensure() {
+            let message = error.to_string();
+            let result = webview_engine_unavailable_result(opts, &package, &message);
+            write_session_exit(&out, &result, None, None, None, None);
+            if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
+                protocol_write(&serde_json::json!({
+                    "ok": false,
+                    "cmd": "ready",
+                    "code": "WEBVIEW_ENGINE_UNAVAILABLE",
+                    "retryable": true,
+                    "error": message,
+                }));
+            }
+            return Ok(result);
+        }
+    }
     install_session_panic_hook(&out);
 
     crate::Props::for_launch()?.write(&root.data.join(crate::props::PROPS_FILE))?;
-    let (media_shim, media_session_props) = if media_playback_real {
-        if session_dir.is_some() || std::env::var_os("ACOS_ZYGOTE_APP").is_some() {
+    // W-JDWP: opt-in only. A host caller sets ACOS_JDWP_CONTROL to the JDWP
+    // control socket; only a debuggable package may enable the stock ART
+    // adbconnection provider. Without the variable, no JDWP flag, thread or
+    // socket is created.
+    const FLAG_DEBUGGABLE: i32 = 1 << 1;
+    let package_debuggable = installed
+        .as_ref()
+        .is_some_and(|state| (state.app().flags & FLAG_DEBUGGABLE) != 0);
+    let jdwp_control = std::env::var("ACOS_JDWP_CONTROL")
+        .ok()
+        .filter(|path| !path.is_empty());
+    let jdwp_enabled = match &jdwp_control {
+        Some(path) if package_debuggable => {
+            eprintln!("acos-art: launch: JDWP enabled (adbconnection, control socket {path})");
+            true
+        }
+        Some(path) => {
+            eprintln!(
+                "acos-art: launch: JDWP refused: package {package} is not debuggable \
+                 (control socket {path} ignored)"
+            );
+            false
+        }
+        None => false,
+    };
+    let (media_shim, session_props) = if media_playback_real || jdwp_enabled {
+        if media_playback_real
+            && (session_dir.is_some() || std::env::var_os("ACOS_ZYGOTE_APP").is_some())
+        {
             return Err(Error::Layout(
                 "media.playback:real needs the exec launch path: the zygote seams \
                  (ACOS_ZYGOTE_SESSION, ACOS_ZYGOTE_APP) do not carry the codec bridge"
                     .into(),
             ));
         }
-        let shim = crate::app::build_media_shim(root)?;
+        let shim = if media_playback_real {
+            Some(crate::app::build_media_shim(root)?)
+        } else {
+            None
+        };
         let mut props = crate::Props::for_launch()?;
-        props.set("acos.media.codecs", "1");
-        props.set("debug.stagefright.c2-poolmask", "655360");
-        props.set("media.stagefright.extractremote", "false");
+        if media_playback_real {
+            props.set("acos.media.codecs", "1");
+            props.set("debug.stagefright.c2-poolmask", "655360");
+            props.set("media.stagefright.extractremote", "false");
+        }
+        if jdwp_enabled {
+            props.set("init.svc.adbd", "running");
+        }
         let props_path = run.path().join(crate::props::PROPS_FILE);
         props.write(&props_path)?;
-        (Some(shim), Some(props_path))
+        (shim, Some(props_path))
     } else {
         (None, None)
     };
@@ -2630,6 +2694,10 @@ pub(crate) fn launch_session(
         let handles = session_modules
             .take_session_handles()
             .expect("core publishes the session handles at attach");
+        acos_services::shared_storage::SharedStorage::bind(
+            &handles.shared,
+            &crate::session_data::storage_root_for(&app_data),
+        );
         let (host, registry) = session_modules.into_parts();
         let mut host = host;
         // MPROC8: this session runs real app processes, so the host performs
@@ -2750,6 +2818,20 @@ pub(crate) fn launch_session(
     };
     let (peer_host, live, peer_registry, primary_uid, primary_internet, session_has_home) =
         live_handles;
+    let shared_mounts = match (crate::shared_mount::helper(), peer_host.permission_store()) {
+        (Some(helper), Some(permissions)) => Some((
+            helper,
+            Arc::new(
+                acos_services::shared_storage::SharedMounts::new(
+                    Arc::clone(&live.shared),
+                    permissions,
+                    Arc::clone(&delivery_wake),
+                )
+                .map_err(Error::Io)?,
+            ),
+        )),
+        _ => None,
+    };
     {
         let wms = Arc::clone(&live.wms);
         let input = live.input.clone();
@@ -2803,6 +2885,7 @@ pub(crate) fn launch_session(
     };
     let (orientation_tx, orientation_rx) = mpsc::sync_channel::<()>(1);
     let listeners_for_peer = authorized_listeners.clone();
+    let mounts_for_peer = shared_mounts.as_ref().map(|(_, mounts)| Arc::clone(mounts));
     let instrumentation_for_peer = opts
         .instrumentation
         .as_ref()
@@ -2815,6 +2898,9 @@ pub(crate) fn launch_session(
             // hello-views fixture (and never a fabricated null).
             let mut peer = Peer::with_host(peer_host, Some(peer_log));
             peer.set_enforce_authorized_processes(true);
+            if let Some(mounts) = mounts_for_peer {
+                peer.set_shared_mounts(mounts);
+            }
             if let Some((run, input)) = instrumentation_for_peer {
                 peer.set_instrumentation(run, input);
             }
@@ -3174,6 +3260,11 @@ pub(crate) fn launch_session(
         argv.extend(heap_argv.iter().cloned());
     }
     // Options before the `-cp <dex> <class>` triple (the Z3 seam keeps them).
+    if jdwp_enabled {
+        argv.push("-XjdwpProvider:adbconnection".into());
+        argv.push("-Xcompiler-option".into());
+        argv.push("--debuggable".into());
+    }
     let image_prefix = argv.len();
     argv.extend(vec![
         "-cp".into(),
@@ -3324,12 +3415,13 @@ pub(crate) fn launch_session(
         control_session: control_session.clone(),
         rotation: Arc::clone(&shared_rotation),
         media_shim: media_shim.clone(),
-        media_session_props: media_session_props.clone(),
+        session_props: session_props.clone(),
         app_data: app_data.clone(),
         net_session: net_session_id.clone(),
         net_join_token_file: net_join_token_file.clone(),
         net_join_token_cache: Arc::new(Mutex::new(None)),
         relay_root: run.relay_dir().to_path_buf(),
+        shared_mounts: shared_mounts.clone(),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -3391,6 +3483,14 @@ pub(crate) fn launch_session(
     // its own contract directory (`/sessions/<tag>`, measured: EACCES). With
     // the zygote seam unset this expression is exactly `session_dir.is_none()`.
     sb.seccomp_guest(session_dir.is_none() && zygote_app.is_none());
+    if let (Some((helper, mounts)), Some(dir), Some(uid)) =
+        (&shared_mounts, &direct_peer_sock_dir, primary_uid)
+    {
+        mounts
+            .expect(&dir.0.join(crate::shared_mount::SOCKET), &package, uid)
+            .map_err(Error::Io)?;
+        sb.shared_mount(helper, &dir.0);
+    }
     sb.inet_allowed(primary_internet);
     sb.with_shim(false);
     sb.ro_bind(&shims.art_shim, "/data/shim/libartshim.so");
@@ -3456,8 +3556,14 @@ pub(crate) fn launch_session(
     if let Some(ref media_shim) = media_shim {
         sb.ro_bind(media_shim, "/data/shim/libacos_media.so");
     }
-    if let Some(ref media_props) = media_session_props {
+    if let Some(ref media_props) = session_props {
         sb.ro_bind(media_props, "/data/acos.properties");
+    }
+    if jdwp_enabled {
+        if let Some(path) = &jdwp_control {
+            sb.rw_bind(path, "/data/jdwp-control.sock");
+            sb.env("ACOS_JDWP_SOCKET", "/data/jdwp-control.sock");
+        }
     }
     if media_shim.is_some() {
         sb.env(
@@ -3482,6 +3588,9 @@ pub(crate) fn launch_session(
     sb.env("ACOS_CONTROL_SESSION", &control_session);
     sb.env("ACOS_CONTROL_GENERATION", "0");
     sb.env("ACOSLAUNCH_RESUME_MS", &resume_ms.to_string());
+    if std::env::var_os("ACOSLAUNCH_WAIT_FOR_DEBUGGER").is_some() {
+        sb.env("ACOSLAUNCH_WAIT_FOR_DEBUGGER", "1");
+    }
     // LAUNCHEXTRAS: the host-built Intent bytes, unmarshalled by the guest's
     // first `LaunchActivityItem` (never rebuilt there from loose fields).
     if let Some(hex) = &launch_intent_hex {
@@ -3872,7 +3981,10 @@ pub(crate) fn launch_session(
         },
     )?;
     let pid = child.id() as i32;
-    if session_dir.is_none() {
+    // On the relay arm the launcher's child is the `acos-netd run` proxy; the
+    // guest session (bwrap + dalvikvm) is the supervisor's child. Report and
+    // monitor the real guest group so `pidof`/JDWP and teardown see the guest.
+    let guest_pid = if session_dir.is_none() {
         let Some(uid) = primary_uid else {
             return Err(Error::Layout(format!(
                 "primary package {package} has no package-manager uid"
@@ -3890,7 +4002,10 @@ pub(crate) fn launch_session(
             pid
         };
         authorized_listeners.register(listener, 0, package.clone(), uid, Some(listener_pid));
-    }
+        listener_pid
+    } else {
+        pid
+    };
     crate::stage("guest-spawned");
     // Bounded capture (R1): a guest that loops on printf costs at most the cap.
     let cap = stream_cap_from_env();
@@ -3994,7 +4109,7 @@ pub(crate) fn launch_session(
     // The launcher's own ceiling (ACOS_ART_RSS_MAX, default 2 GiB).
     let dog = MemoryWatchdog::from_env();
     if let Some(d) = &dog {
-        d.arm_process_group(pid);
+        d.arm_process_group(guest_pid);
     }
 
     let mut timed_out = false;
@@ -4010,7 +4125,7 @@ pub(crate) fn launch_session(
             opts.density_dpi,
             &boot_image_report,
             &mut child,
-            pid,
+            guest_pid,
             &mut cgroup,
             &live,
             &probe_state,
@@ -4753,6 +4868,8 @@ struct ClearTextOutcome {
 struct ProbeSample {
     seq: u64,
     tree: serde_json::Value,
+    /// The resumed Activity class name reported by the guest process, when non-empty.
+    activity: Option<String>,
     /// Host wall clock when the line was parsed.
     at_ms: u64,
     /// C1 store counter observed when the line was parsed. A probe is usable
@@ -4950,6 +5067,17 @@ fn config_refusal(cmd: &str, code: &str, error: &str) -> serde_json::Value {
         "ok": false, "cmd": cmd, "code": code, "error": error,
         "rollback": {"session_controller": "restored", "guest": "unknown"},
     })
+}
+
+/// Carry the sampled process's resumed Activity on a reply so the CLI session
+/// and the live-view event feed follow task changes (Home/Back).
+fn attach_probe_activity(reply: &mut serde_json::Value, activity: Option<&str>) {
+    let Some(activity) = activity.filter(|a| !a.is_empty()) else {
+        return;
+    };
+    if let Some(map) = reply.as_object_mut() {
+        map.insert("activity".into(), serde_json::json!(activity));
+    }
 }
 
 /// Apply a live display change to the WMS, run `send`, and restore the previous
@@ -5465,13 +5593,16 @@ fn write_session_exit(
     native_crash_path: Option<&Path>,
     kept_run_dir: Option<&Path>,
 ) {
-    let disk_full = result.code.as_deref() == Some("HOST_DISK_FULL");
+    let retryable = matches!(
+        result.code.as_deref(),
+        Some("HOST_DISK_FULL" | "WEBVIEW_ENGINE_UNAVAILABLE")
+    );
     let doc = serde_json::json!({
         "utc_ms": host_ms(),
         "route": "launch",
         "outcome": result.outcome,
         "code": result.code,
-        "retryable": disk_full,
+        "retryable": retryable,
         "guest_exit": result.guest_exit,
         "guest_signal": result.guest_signal,
         "wall_ms": result.wall_ms,
@@ -6084,6 +6215,50 @@ fn disk_full_result(opts: &LaunchOpts, package: &str, free: u64, min: u64) -> La
     }
 }
 
+fn webview_engine_unavailable_result(
+    opts: &LaunchOpts,
+    package: &str,
+    message: &str,
+) -> LaunchResult {
+    LaunchResult {
+        outcome: Outcome::Unsupported,
+        code: Some("WEBVIEW_ENGINE_UNAVAILABLE".to_string()),
+        boot_image: None,
+        apk: opts.apk.display().to_string(),
+        package: package.to_string(),
+        until: opts.until.clone(),
+        application_created: false,
+        activity_launched: false,
+        guest_exit: None,
+        guest_signal: None,
+        wall_ms: 0,
+        activity: None,
+        activity_target: None,
+        timeout_ms: None,
+        application_marker: None,
+        activity_marker: None,
+        looper_trace: Vec::new(),
+        bind_application: BindDelivery {
+            request_bytes: None,
+            delivered: false,
+            app_thread_wire: None,
+            code: acos_binder_peer::peer::BIND_APPLICATION_CODE,
+        },
+        service_calls: Vec::new(),
+        unsupported: Vec::new(),
+        stdout: String::new(),
+        stderr: String::new(),
+        logs: Vec::new(),
+        heap: Some(crate::props::effective_heap_json()),
+        extra_packages: None,
+        processes: None,
+        notes: vec![format!("WEBVIEW_ENGINE_UNAVAILABLE: {message}")],
+        abi: None,
+        system_apk: None,
+        marker: None,
+    }
+}
+
 fn system_apk_missing_result(
     opts: &LaunchOpts,
     package: &str,
@@ -6541,6 +6716,11 @@ fn drain_tee_lines<R: std::io::Read>(
                         .map(|v| v as u32);
                     let process_generation =
                         value.get("generation").and_then(|v| v.as_u64());
+                    let activity = value
+                        .get("activity")
+                        .and_then(|v| v.as_str())
+                        .filter(|a| !a.is_empty())
+                        .map(str::to_string);
                     // The root list (`windows`) belongs to the sample; carry it
                     // inside the tree so evidence and step replies can show the
                     // z-order without a second protocol field.
@@ -6745,6 +6925,7 @@ fn drain_tee_lines<R: std::io::Read>(
                         let sample = ProbeSample {
                             seq,
                             tree,
+                            activity,
                             at_ms,
                             generation,
                             session,
@@ -13065,6 +13246,7 @@ fn interactive_serve(
                         // buffer this probe is bound to.
                         "frame_seq": captures,
                     });
+                    attach_probe_activity(&mut reply, probe.activity.as_deref());
                     let map = reply.as_object_mut().expect("tree reply is an object");
                     if let Some(meta) = bound_meta.filter(|_| block.is_none()) {
                         map.insert(
@@ -13126,6 +13308,7 @@ fn interactive_serve(
                             map.insert("probe_seq".into(), serde_json::json!(probe.seq));
                             map.insert("probe_at_ms".into(), serde_json::json!(probe.at_ms));
                             map.insert("settle".into(), settle_json);
+                            attach_probe_activity(&mut reply, probe.activity.as_deref());
                             let p3_t_built = p3_now_us();
                             protocol_write(&reply);
                             let p3_t_reply = p3_now_us();
@@ -13662,6 +13845,7 @@ fn interactive_serve(
                     Ok(sample) => {
                         current_theme = next_theme;
                         secondary.shared.theme = next_theme;
+                        let activity = sample.activity.clone();
                         let mut reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
                             "theme": next_theme,
@@ -13670,6 +13854,7 @@ fn interactive_serve(
                             "frame_seq": latest_generation(live),
                             "tree": sample.tree,
                         });
+                        attach_probe_activity(&mut reply, activity.as_deref());
                         if webview_attached {
                             reply["webview_css_color_scheme"] = serde_json::json!("unchanged");
                             reply["fidelity_note"] = serde_json::json!(
@@ -13756,6 +13941,7 @@ fn interactive_serve(
                 );
                 match outcome {
                     Ok(sample) => {
+                        let activity = sample.activity.clone();
                         let broadcast =
                             control.submit(serde_json::json!({"op": "locale_changed"}), Duration::from_secs(10));
                         let broadcast_ok = match &broadcast {
@@ -13774,6 +13960,7 @@ fn interactive_serve(
                                 "frame_seq": latest_generation(live),
                                 "tree": sample.tree,
                             });
+                            attach_probe_activity(&mut reply, activity.as_deref());
                             if let Some(action) = b.get("action") {
                                 reply["broadcast_action"] = action.clone();
                             }
@@ -13800,7 +13987,7 @@ fn interactive_serve(
                                         .to_string(),
                                 ),
                             };
-                            let reply = serde_json::json!({
+                            let mut reply = serde_json::json!({
                                 "ok": false, "cmd": cmd, "code": code, "error": error,
                                 "locale": tag,
                                 "layout_direction": if rtl { 1 } else { 0 },
@@ -13809,6 +13996,7 @@ fn interactive_serve(
                                 "tree": sample.tree,
                                 "rollback": {"session_controller": "kept", "guest": "applied"},
                             });
+                            attach_probe_activity(&mut reply, activity.as_deref());
                             protocol_write(&reply);
                             evidence.push(reply);
                         }
@@ -13884,13 +14072,15 @@ fn interactive_serve(
                 );
                 match outcome {
                     Ok(sample) => {
-                        let reply = serde_json::json!({
+                        let activity = sample.activity.clone();
+                        let mut reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
                             "density_dpi": dpi,
                             "probe_seq": sample.seq,
                             "frame_seq": latest_generation(live),
                             "tree": sample.tree,
                         });
+                        attach_probe_activity(&mut reply, activity.as_deref());
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
@@ -13998,7 +14188,8 @@ fn interactive_serve(
                 };
                 match result {
                     Ok(applied) => {
-                        let reply = serde_json::json!({
+                        let activity = applied.sample.activity.clone();
+                        let mut reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
                             "session": applied.identity.session,
                             "process_tag": foreground,
@@ -14011,6 +14202,7 @@ fn interactive_serve(
                             "frame_seq": applied.frame_seq,
                             "tree": applied.sample.tree,
                         });
+                        attach_probe_activity(&mut reply, activity.as_deref());
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
@@ -15330,6 +15522,9 @@ fn interactive_serve(
                     map.insert("tree".into(), latest.tree.clone());
                     map.insert("probe_seq".into(), serde_json::json!(latest.seq));
                     map.insert("probe_at_ms".into(), serde_json::json!(latest.at_ms));
+                    if let Some(activity) = latest.activity.as_deref().filter(|a| !a.is_empty()) {
+                        map.insert("activity".into(), serde_json::json!(activity));
+                    }
                     map.insert(
                         "gesture".into(),
                         serde_json::json!({
@@ -15416,6 +15611,7 @@ fn interactive_serve(
                             },
                             "settle": settle_timing.to_json(true, ack_ms),
                         });
+                        attach_probe_activity(&mut reply, probe.activity.as_deref());
                         let new_prompts: Vec<serde_json::Value> = live
                             .prompts
                             .lock()
@@ -15478,6 +15674,9 @@ fn interactive_serve(
                 map.insert("tree".into(), probe.tree.clone());
                 map.insert("probe_seq".into(), serde_json::json!(probe.seq));
                 map.insert("probe_at_ms".into(), serde_json::json!(probe.at_ms));
+                if let Some(activity) = probe.activity.as_deref().filter(|a| !a.is_empty()) {
+                    map.insert("activity".into(), serde_json::json!(activity));
+                }
                 map.insert(
                     "gesture".into(),
                     serde_json::json!({
@@ -17095,7 +17294,7 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
     let out = Command::new(&javac)
         // JVM dumps go to ACOS scratch, never the caller's cwd (`crate::jvm`).
         .args(crate::jvm::dump_args())
-        .args(["-nowarn", "-source", "11", "-target", "11"])
+        .args(["-nowarn", "-source", "11", "-target", "11", "-encoding", "UTF-8"])
         .arg("-cp")
         .arg(&android_jar)
         .arg("-d")

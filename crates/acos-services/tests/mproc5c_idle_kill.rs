@@ -38,6 +38,11 @@ fn activity(tag: u32, token: u64, lifecycle: ActivityLifecycle) -> ActivityRecor
         result_data: None,
         result_delivered: false,
         back_pressed: false,
+        launched_from_uid: -1,
+        share_identity: false,
+        show_when_locked: false,
+        turn_screen_on: false,
+        recents_screenshot_enabled: true,
     }
 }
 
