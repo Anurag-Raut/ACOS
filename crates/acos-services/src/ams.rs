@@ -1114,6 +1114,14 @@ pub struct ManifestDb {
     pub activity_affinities: std::collections::BTreeMap<(String, String), String>,
     /// Activities declared `android:noHistory="true"`.
     pub activity_no_history: std::collections::BTreeSet<(String, String)>,
+    /// Activities declared `android:excludeFromRecents="true"`.
+    pub activity_exclude_from_recents: std::collections::BTreeSet<(String, String)>,
+    /// Declared `android:documentLaunchMode` (`DOCUMENT_LAUNCH_*`).
+    pub activity_document_launch_modes: std::collections::BTreeMap<(String, String), i32>,
+    /// Declared `android:maxRecents`.
+    pub activity_max_recents: std::collections::BTreeMap<(String, String), i32>,
+    /// Activities declared `android:autoRemoveFromRecents="true"`.
+    pub activity_auto_remove_from_recents: std::collections::BTreeSet<(String, String)>,
     /// Packages installed from a synthetic host manifest (not an APK).
     pub synthetic_packages: std::collections::BTreeSet<String>,
 }
@@ -1189,21 +1197,32 @@ impl ManifestDb {
         }
     }
 
+    /// Forget a package's manifest-derived activity attributes.
+    fn clear_activity_attributes(&mut self, package: &str) {
+        self.non_resizeable_activities
+            .retain(|(name, _)| name != package);
+        self.activity_aliases.retain(|(name, _), _| name != package);
+        self.activity_orientations
+            .retain(|(name, _), _| name != package);
+        self.activity_affinities.retain(|(name, _), _| name != package);
+        self.activity_no_history.retain(|(name, _)| name != package);
+        self.activity_exclude_from_recents
+            .retain(|(name, _)| name != package);
+        self.activity_document_launch_modes
+            .retain(|(name, _), _| name != package);
+        self.activity_max_recents
+            .retain(|(name, _), _| name != package);
+        self.activity_auto_remove_from_recents
+            .retain(|(name, _)| name != package);
+    }
+
     /// Add a parsed manifest.
     pub fn add_manifest(&mut self, manifest: &acos_apk::manifest::Manifest, uid: i32) {
         if self.synthetic_packages.contains(&manifest.package) {
             return;
         }
-        self.non_resizeable_activities
-            .retain(|(package, _)| *package != manifest.package);
-        self.activity_aliases
-            .retain(|(package, _), _| *package != manifest.package);
-        self.activity_orientations
-            .retain(|(package, _), _| *package != manifest.package);
-        self.activity_affinities
-            .retain(|(package, _), _| *package != manifest.package);
-        self.activity_no_history
-            .retain(|(package, _)| *package != manifest.package);
+        self.clear_activity_attributes(&manifest.package);
+        self.record_manifest_activity_attributes(manifest);
         let app_default = manifest.application.resizeable_activity;
         for activity in &manifest.activities {
             if let Some(target) = activity.target_activity.as_deref() {
@@ -1231,6 +1250,30 @@ impl ManifestDb {
         } else {
             self.packages
                 .push(PackageRecord::from_manifest(manifest, uid));
+        }
+    }
+
+    fn record_manifest_activity_attributes(&mut self, manifest: &acos_apk::manifest::Manifest) {
+        for activity in &manifest.activities {
+            let key = (
+                manifest.package.clone(),
+                acos_apk::manifest::fq_name(&manifest.package, &activity.name),
+            );
+            if activity.no_history == Some(true) {
+                self.activity_no_history.insert(key.clone());
+            }
+            if activity.exclude_from_recents == Some(true) {
+                self.activity_exclude_from_recents.insert(key.clone());
+            }
+            if let Some(mode) = activity.document_launch_mode {
+                self.activity_document_launch_modes.insert(key.clone(), mode);
+            }
+            if let Some(max) = activity.max_recents {
+                self.activity_max_recents.insert(key.clone(), max);
+            }
+            if activity.auto_remove_from_recents == Some(true) {
+                self.activity_auto_remove_from_recents.insert(key);
+            }
         }
     }
 
@@ -1274,6 +1317,59 @@ impl ManifestDb {
     pub fn activity_orientation(&self, package: &str, class: &str) -> i32 {
         self.activity_orientation_opt(package, class)
             .unwrap_or(crate::atms::SCREEN_ORIENTATION_UNSPECIFIED)
+    }
+
+    /// `android:excludeFromRecents` of an activity or alias.
+    #[must_use]
+    pub fn activity_exclude_from_recents(&self, package: &str, class: &str) -> bool {
+        let target = self.resolve_activity_alias(package, class);
+        self.activity_exclude_from_recents
+            .contains(&(package.to_string(), class.to_string()))
+            || self
+                .activity_exclude_from_recents
+                .contains(&(package.to_string(), target))
+    }
+
+    /// `android:documentLaunchMode` of an activity or alias (`DOCUMENT_LAUNCH_*`).
+    #[must_use]
+    pub fn activity_document_launch_mode(&self, package: &str, class: &str) -> i32 {
+        let target = self.resolve_activity_alias(package, class);
+        self.activity_document_launch_modes
+            .get(&(package.to_string(), class.to_string()))
+            .or_else(|| {
+                self.activity_document_launch_modes
+                    .get(&(package.to_string(), target))
+            })
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// `android:maxRecents` of an activity or alias, clamped the way
+    /// `Task` clamps `ActivityInfo.maxRecents` (`[1, 24]`, default 8).
+    #[must_use]
+    pub fn activity_max_recents(&self, package: &str, class: &str) -> i32 {
+        let target = self.resolve_activity_alias(package, class);
+        let value = self
+            .activity_max_recents
+            .get(&(package.to_string(), class.to_string()))
+            .or_else(|| {
+                self.activity_max_recents
+                    .get(&(package.to_string(), target))
+            })
+            .copied()
+            .unwrap_or(DEFAULT_APP_RECENTS_LIMIT);
+        value.clamp(1, MAX_APP_RECENTS_LIMIT)
+    }
+
+    /// `android:autoRemoveFromRecents` of an activity or alias.
+    #[must_use]
+    pub fn activity_auto_remove_from_recents(&self, package: &str, class: &str) -> bool {
+        let target = self.resolve_activity_alias(package, class);
+        self.activity_auto_remove_from_recents
+            .contains(&(package.to_string(), class.to_string()))
+            || self
+                .activity_auto_remove_from_recents
+                .contains(&(package.to_string(), target))
     }
 
     /// `ActivityInfo.taskAffinity` of an activity or alias; `None` when the
@@ -1337,16 +1433,8 @@ impl ManifestDb {
         uid: i32,
     ) -> Result<()> {
         self.check_synthetic_manifest(manifest, uid)?;
-        self.non_resizeable_activities
-            .retain(|(package, _)| *package != manifest.package);
-        self.activity_aliases
-            .retain(|(package, _), _| *package != manifest.package);
-        self.activity_orientations
-            .retain(|(package, _), _| *package != manifest.package);
-        self.activity_affinities
-            .retain(|(package, _), _| *package != manifest.package);
-        self.activity_no_history
-            .retain(|(package, _)| *package != manifest.package);
+        self.clear_activity_attributes(&manifest.package);
+        self.record_manifest_activity_attributes(manifest);
         self.packages
             .push(PackageRecord::from_manifest(manifest, uid));
         self.synthetic_packages.insert(manifest.package.clone());
@@ -1367,28 +1455,14 @@ impl ManifestDb {
         };
         self.packages.remove(index);
         self.synthetic_packages.remove(package);
-        self.non_resizeable_activities
-            .retain(|(name, _)| name != package);
-        self.activity_aliases
-            .retain(|(name, _), _| name != package);
-        self.activity_orientations
-            .retain(|(name, _), _| name != package);
-        self.activity_affinities
-            .retain(|(name, _), _| name != package);
+        self.clear_activity_attributes(package);
         true
     }
 
     /// Remove a package record by name (used on hot-detach of system apps).
     pub fn remove_package(&mut self, name: &str) -> bool {
         self.synthetic_packages.remove(name);
-        self.non_resizeable_activities
-            .retain(|(package, _)| package != name);
-        self.activity_aliases
-            .retain(|(package, _), _| package != name);
-        self.activity_orientations
-            .retain(|(package, _), _| package != name);
-        self.activity_affinities
-            .retain(|(package, _), _| package != name);
+        self.clear_activity_attributes(name);
         let before = self.packages.len();
         self.packages.retain(|p| p.package != name);
         self.packages.len() != before
@@ -1820,6 +1894,24 @@ pub struct Task {
     /// including flags mutated by `IAppTask.setExcludeFromRecents` and the
     /// manifest attributes applied to it.
     pub base_intent: Option<IntentFacts>,
+    /// `Task.autoRemoveRecents`: drop this task from recents when its last
+    /// activity finishes.
+    pub auto_remove_from_recents: bool,
+    /// `Task.maxRecents`: document limit for this task (`[1, 24]`, 0 means
+    /// the default 8 for tasks built directly in tests).
+    pub max_recents: i32,
+}
+
+impl Task {
+    /// `Task.maxRecents`, with the platform default for hand-built tasks.
+    #[must_use]
+    pub fn recents_limit(&self) -> i32 {
+        if self.max_recents <= 0 {
+            DEFAULT_APP_RECENTS_LIMIT
+        } else {
+            self.max_recents
+        }
+    }
 }
 
 /// The identity AOSP `FindTaskHelper` compares when it looks for a task.
@@ -2520,6 +2612,14 @@ pub struct AmsState {
     pub manifests: ManifestDb,
     /// Tasks (back stacks).
     pub tasks: Vec<Task>,
+    /// Finished document tasks retained in recents (`autoRemoveRecents=false`).
+    pub retained_tasks: Vec<Task>,
+    /// Active tasks trimmed from recents by a task's `maxRecents` budget.
+    pub hidden_recents: BTreeSet<i32>,
+    /// Last activity/fronting sequence for each task, used to order recents.
+    task_recency: BTreeMap<i32, u64>,
+    /// Next recency sequence.
+    next_recency: u64,
     /// Activity records.
     pub activities: Vec<ActivityEntry>,
     /// Started/bound services, keyed by `package/class`.
@@ -3643,7 +3743,6 @@ impl AmsState {
         // `Intent` alone (MPROC7: `Instrumentation.execStartActivity` passes 0 in
         // `startFlags`).
         let flags = intent.flags;
-        let clear_task = flags & (NEW_TASK | CLEAR_TASK) == NEW_TASK | CLEAR_TASK;
         let component = match self.manifests.resolve_activity(intent) {
             Ok(component) => component,
             Err(ServiceError::IllegalState { .. }) => {
@@ -3727,6 +3826,11 @@ impl AmsState {
             }
             Err(other) => return Err(other),
         };
+        let source_token = self
+            .activities
+            .iter()
+            .find(|a| a.token == result_to && !a.finished)
+            .map(|a| a.token);
         // `ActivityStarter.executeRequest`: `FLAG_ACTIVITY_FORWARD_RESULT`
         // transfers the source activity's result target to the activity being
         // started. A request code on the forwarding start is a conflict.
@@ -3781,20 +3885,58 @@ impl AmsState {
                 return Ok(START_RETURN_INTENT_TO_CALLER);
             }
         }
+        // `ActivityRecord` adds the manifest `excludeFromRecents` flag, then
+        // `ActivityStarter.adjustLaunchFlagsToDocumentMode` adjusts the
+        // document flags before `mIntent.setFlags(mLaunchFlags)`.
+        let has_result_to = result_to != 0 && request_code >= 0;
+        let mut effective_flags = intent.flags;
+        if self
+            .manifests
+            .activity_exclude_from_recents(&component.package, &component.class)
+        {
+            effective_flags |= EXCLUDE_FROM_RECENTS;
+        }
+        let document_mode = self
+            .manifests
+            .activity_document_launch_mode(&component.package, &component.class);
+        if effective_flags & NEW_DOCUMENT != 0 && matches!(component.launch_mode, 2 | 3) {
+            effective_flags &= !(NEW_DOCUMENT | MULTIPLE_TASK);
+        } else {
+            match document_mode {
+                1 | 2 => effective_flags |= NEW_DOCUMENT,
+                3 => effective_flags &= !(NEW_DOCUMENT | MULTIPLE_TASK),
+                _ => {}
+            }
+        }
+        if effective_flags & NEW_DOCUMENT != 0 && !has_result_to {
+            effective_flags |= NEW_TASK;
+        }
+        if effective_flags & NEW_TASK != 0 && document_mode == 2 {
+            effective_flags |= MULTIPLE_TASK;
+        }
         // AOSP's `ActivityStarter` resolves an implicit intent and hands the
         // launch on with the component set (`intent.setComponent(aInfo
         // .getComponentName())`); `ActivityThread.performLaunchActivity` reads
         // `r.intent.getComponent()` and crashes on null. SYSUI1: the permission
         // request is an implicit action+package intent, so the resolution has to
         // land on the recorded launch exactly as it does on a device.
-        let intent = if intent.component.is_none() {
-            let mut resolved = intent.clone();
-            resolved.component = Some((component.package.clone(), component.class.clone()));
-            resolved
-        } else {
-            intent.clone()
+        let resolved_intent = IntentFacts {
+            component: if intent.component.is_some() {
+                intent.component.clone()
+            } else {
+                Some((component.package.clone(), component.class.clone()))
+            },
+            flags: effective_flags,
+            ..intent.clone()
         };
-        let intent = &intent;
+        let intent = &resolved_intent;
+        let flags = effective_flags;
+        let clear_task = flags & (NEW_TASK | CLEAR_TASK) == NEW_TASK | CLEAR_TASK;
+        let previous_is_top_skip = if flags & PREVIOUS_IS_TOP != 0 {
+            source_token
+        } else {
+            None
+        };
         // 1. `singleTask` (2) / `singleInstance` (3): search ALL live tasks
         //    first (even when `NEW_TASK` is set, as for Launcher / Settings /
         //    HOME) for an existing non-finished instance of this component.
@@ -3816,6 +3958,7 @@ impl AmsState {
                     .map(|tok| (task.id, tok))
             });
             if let Some((existing_task_id, token)) = found {
+                self.update_task_on_home_flag(existing_task_id, flags);
                 self.bring_task_to_front(existing_task_id);
                 let above = self.clear_above(existing_task_id, token);
                 for finished in above {
@@ -3836,8 +3979,10 @@ impl AmsState {
         if !clear_task
             && flags & NEW_TASK != 0
             && flags & MULTIPLE_TASK == 0
-            && component.launch_mode == 0
+            && (component.launch_mode == 0 || flags & NEW_DOCUMENT != 0)
         {
+            let new_is_document = flags & NEW_DOCUMENT != 0;
+            let new_document_data = intent.data.clone();
             let found_task = self.tasks.iter().rev().find_map(|task| {
                 let root = task.activities.first().copied()?;
                 let root_matches = self.activities.iter().any(|a| {
@@ -3849,15 +3994,50 @@ impl AmsState {
                 if !root_matches {
                     return None;
                 }
-                let top_live = task
-                    .activities
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|tok| self.activities.iter().any(|a| a.token == *tok && !a.finished))?;
+                let task_is_document = task
+                    .base_intent
+                    .as_ref()
+                    .is_some_and(|task_intent| task_intent.flags & NEW_DOCUMENT != 0);
+                let task_document_data = task_is_document
+                    .then(|| {
+                        task.base_intent
+                            .as_ref()
+                            .and_then(|task_intent| task_intent.data.clone())
+                    })
+                    .flatten();
+                let intent_document_data = new_is_document.then(|| new_document_data.clone()).flatten();
+                if intent_document_data != task_document_data {
+                    return None;
+                }
+                let top_live = task.activities.iter().rev().copied().find(|tok| {
+                    Some(*tok) != previous_is_top_skip
+                        && self
+                            .activities
+                            .iter()
+                            .any(|a| a.token == *tok && !a.finished)
+                })?;
                 Some((task.id, root, top_live))
             });
             if let Some((existing_task_id, root, top_live)) = found_task {
+                if new_is_document {
+                    // `complyActivityFlags`: `isDocumentLaunchesIntoExisting`
+                    // clears above the root, replaces the task intent and
+                    // delivers `onNewIntent` to the root.
+                    self.apply_task_intent(existing_task_id, &component, intent, false);
+                    self.bring_task_to_front(existing_task_id);
+                    let above = self.clear_above(existing_task_id, root);
+                    for finished in above {
+                        if let Some(a) = self.activities.iter_mut().find(|a| a.token == finished) {
+                            a.finished = true;
+                        }
+                        self.pending_finishes.push(finished);
+                    }
+                    self.new_intents.push((root, intent.clone()));
+                    self.pending_new_intents.push((root, intent.clone()));
+                    self.finish_no_history_activities();
+                    return Ok(START_SUCCESS);
+                }
+                self.update_task_on_home_flag(existing_task_id, flags);
                 self.bring_task_to_front(existing_task_id);
                 if flags & REORDER_TO_FRONT != 0 && flags & CLEAR_TOP == 0 {
                     if let Some(token) = self.reorder_to_front_in_task(existing_task_id, &component) {
@@ -3932,11 +4112,17 @@ impl AmsState {
                     })
                 })
             });
+        let selected_top_delivery = selected_task_live.and_then(|task| {
+            task.activities
+                .iter()
+                .rev()
+                .copied()
+                .find(|tok| Some(*tok) != previous_is_top_skip)
+        });
         let reuse_top_hit = matches!(
             behaviour,
             LaunchBehaviour::ReuseTop | LaunchBehaviour::FinishAboveAndReuse
-        ) && selected_task_live
-            .and_then(|task| task.activities.last().copied())
+        ) && selected_top_delivery
             .and_then(|tok| self.activities.iter().find(|a| a.token == tok))
             .is_some_and(|a| {
                 !a.finished && a.package == component.package && a.class == component.class
@@ -3961,8 +4147,9 @@ impl AmsState {
         };
         let task_id = cleared_task.unwrap_or_else(|| self.task_for(&component, behaviour, intent));
         if cleared_task.is_some() {
-            self.task_mut(task_id).base_intent = Some(intent.clone());
+            self.apply_task_intent(task_id, &component, intent, true);
         }
+        self.bring_task_to_front(task_id);
         // A caller this start just cleared cannot receive a result.
         let result_to = if self.pending_finishes.contains(&result_to) {
             0
@@ -3973,7 +4160,13 @@ impl AmsState {
             .tasks
             .iter()
             .find(|t| t.id == task_id)
-            .and_then(|t| t.activities.last().copied());
+            .and_then(|t| {
+                t.activities
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|token| Some(*token) != previous_is_top_skip)
+            });
         let top_same = top
             .and_then(|token| self.activities.iter().find(|a| a.token == token))
             .is_some_and(|a| !a.finished && a.package == component.package && a.class == component.class);
@@ -4628,6 +4821,12 @@ impl AmsState {
         // The primary root gets its own task, below any task that already exists.
         let task_id = self.next_task_id;
         self.next_task_id += 1;
+        let max_recents = self.manifests.activity_max_recents(package, class);
+        let auto_remove = self.auto_remove_for_flags(
+            package,
+            class,
+            IntentFacts::explicit(package, class).flags,
+        );
         self.tasks.insert(
             0,
             Task {
@@ -4635,8 +4834,11 @@ impl AmsState {
                 activities: vec![token],
                 root: Some(self.manifests.task_root(package, class)),
                 base_intent: Some(IntentFacts::explicit(package, class)),
+                auto_remove_from_recents: auto_remove,
+                max_recents,
             },
         );
+        self.touch_recency(task_id);
         self.activities.push(ActivityEntry {
             token,
             package: package.to_string(),
@@ -4738,10 +4940,24 @@ impl AmsState {
     }
 
     pub(crate) fn bring_task_to_front(&mut self, task_id: i32) {
+        let returns_to_home = self.tasks.iter().find(|t| t.id == task_id).is_some_and(
+            |task| !Self::is_home_task(task) && Self::task_returns_to_home(task),
+        );
+        if returns_to_home {
+            if let Some(home_pos) = self
+                .tasks
+                .iter()
+                .position(|task| task.id != task_id && Self::is_home_task(task))
+            {
+                let home = self.tasks.remove(home_pos);
+                self.tasks.push(home);
+            }
+        }
         if let Some(pos) = self.tasks.iter().position(|t| t.id == task_id) {
             let task = self.tasks.remove(pos);
             self.tasks.push(task);
         }
+        self.touch_recency(task_id);
     }
 
     /// `Task.moveActivityToFront`: move an existing live instance of
@@ -4900,10 +5116,28 @@ impl AmsState {
         }
         activity.finished = true;
         let task_id = activity.task_id;
+        let mut empty_task = false;
         if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
             task.activities.retain(|t| *t != token);
-            if task.activities.is_empty() {
-                self.tasks.retain(|t| t.id != task_id);
+            empty_task = task.activities.is_empty();
+        }
+        if empty_task {
+            if let Some(index) = self.tasks.iter().position(|t| t.id == task_id) {
+                let retained = !self.tasks[index].auto_remove_from_recents
+                    && self.tasks[index]
+                        .base_intent
+                        .as_ref()
+                        .is_some_and(|intent| intent.flags & NEW_DOCUMENT != 0)
+                    && !self.hidden_recents.contains(&task_id);
+                if retained {
+                    let task = self.tasks.remove(index);
+                    self.retained_tasks.push(task);
+                    self.touch_recency(task_id);
+                } else {
+                    self.tasks.remove(index);
+                    self.hidden_recents.remove(&task_id);
+                    self.task_recency.remove(&task_id);
+                }
             }
         }
         self.launch_facts.remove(&token);
@@ -5664,6 +5898,14 @@ impl AmsState {
         std::mem::take(&mut self.pending_manifest_receivers)
     }
 
+    fn auto_remove_for_flags(&self, package: &str, class: &str, flags: i32) -> bool {
+        if self.manifests.activity_auto_remove_from_recents(package, class) {
+            return true;
+        }
+        let document_mode = self.manifests.activity_document_launch_mode(package, class);
+        flags & (NEW_DOCUMENT | RETAIN_IN_RECENTS) == NEW_DOCUMENT && document_mode == 0
+    }
+
     fn task_for(
         &mut self,
         component: &DeclaredComponent,
@@ -5671,6 +5913,14 @@ impl AmsState {
         intent: &IntentFacts,
     ) -> i32 {
         if behaviour == LaunchBehaviour::NewTask || self.tasks.is_empty() {
+            let max_recents = self
+                .manifests
+                .activity_max_recents(&component.package, &component.class);
+            let auto_remove = self.auto_remove_for_flags(
+                &component.package,
+                &component.class,
+                intent.flags,
+            );
             let id = self.next_task_id;
             self.next_task_id += 1;
             self.tasks.push(Task {
@@ -5681,10 +5931,211 @@ impl AmsState {
                         .task_root(&component.package, &component.class),
                 ),
                 base_intent: Some(intent.clone()),
+                auto_remove_from_recents: auto_remove,
+                max_recents,
             });
+            self.touch_recency(id);
+            self.trim_document_recents_for(id);
             return id;
         }
-        self.tasks.last().map(|t| t.id).unwrap_or(1)
+        let id = self.tasks.last().map(|t| t.id).unwrap_or(1);
+        self.touch_recency(id);
+        id
+    }
+
+    fn touch_recency(&mut self, task_id: i32) {
+        self.hidden_recents.remove(&task_id);
+        self.next_recency += 1;
+        self.task_recency.insert(task_id, self.next_recency);
+    }
+
+    pub(crate) fn forget_task_recency(&mut self, task_id: i32) {
+        self.hidden_recents.remove(&task_id);
+        self.task_recency.remove(&task_id);
+    }
+
+    pub(crate) fn task_by_id(&self, task_id: i32) -> Option<&Task> {
+        self.tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .or_else(|| self.retained_tasks.iter().find(|t| t.id == task_id))
+    }
+
+    /// Front-to-back recent task ids: active and retained tasks in recency
+    /// order, skipping tasks trimmed from recents.
+    pub(crate) fn ordered_recent_task_ids(&self) -> Vec<i32> {
+        // Active tasks already have their front-to-back order in `tasks`.
+        let mut ordered: Vec<(i32, u64)> = self
+            .tasks
+            .iter()
+            .rev()
+            .filter(|task| !self.hidden_recents.contains(&task.id))
+            .map(|task| {
+                (
+                    task.id,
+                    self.task_recency.get(&task.id).copied().unwrap_or(0),
+                )
+            })
+            .collect();
+        let mut retained: Vec<(i32, u64)> = self
+            .retained_tasks
+            .iter()
+            .map(|task| {
+                (
+                    task.id,
+                    self.task_recency.get(&task.id).copied().unwrap_or(0),
+                )
+            })
+            .collect();
+        retained.sort_by(|a, b| b.1.cmp(&a.1));
+        for entry in retained {
+            let position = ordered
+                .iter()
+                .position(|(_, recency)| *recency < entry.1)
+                .unwrap_or(ordered.len());
+            ordered.insert(position, entry);
+        }
+        ordered.into_iter().map(|(id, _)| id).collect()
+    }
+
+    fn is_home_task(task: &Task) -> bool {
+        task.base_intent.as_ref().is_some_and(|intent| {
+            intent.action.as_deref() == Some("android.intent.action.MAIN")
+                && intent
+                    .categories
+                    .iter()
+                    .any(|category| category == "android.intent.category.HOME")
+        })
+    }
+
+    fn task_returns_to_home(task: &Task) -> bool {
+        task.base_intent.as_ref().is_some_and(|intent| {
+            intent.flags & (NEW_TASK | TASK_ON_HOME) == NEW_TASK | TASK_ON_HOME
+        })
+    }
+
+    fn apply_task_intent(
+        &mut self,
+        task_id: i32,
+        component: &DeclaredComponent,
+        intent: &IntentFacts,
+        update_max_recents: bool,
+    ) {
+        let auto_remove = self.auto_remove_for_flags(
+            &component.package,
+            &component.class,
+            intent.flags,
+        );
+        let max_recents = update_max_recents.then(|| {
+            self.manifests
+                .activity_max_recents(&component.package, &component.class)
+        });
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+            task.base_intent = Some(intent.clone());
+            task.auto_remove_from_recents = auto_remove;
+            if let Some(max) = max_recents {
+                task.max_recents = max;
+            }
+        }
+    }
+
+    fn update_task_on_home_flag(&mut self, task_id: i32, launch_flags: i32) {
+        if let Some(intent) = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == task_id)
+            .and_then(|task| task.base_intent.as_mut())
+        {
+            if launch_flags & TASK_ON_HOME != 0 {
+                intent.flags |= TASK_ON_HOME;
+            } else {
+                intent.flags &= !TASK_ON_HOME;
+            }
+        }
+    }
+
+    /// `RecentTasks.findRemoveIndexForTask` / `removeForAddTask`: trim the
+    /// oldest matching document recents entry beyond `maxRecents`.
+    fn trim_document_recents_for(&mut self, new_task_id: i32) {
+        let Some(new_task) = self.task_by_id(new_task_id).cloned() else {
+            return;
+        };
+        let Some(intent) = new_task.base_intent.clone() else {
+            return;
+        };
+        if intent.flags & NEW_DOCUMENT == 0 {
+            return;
+        }
+        let multi_tasks_allowed = intent.flags & (NEW_TASK | NEW_DOCUMENT) != 0
+            && intent.flags & MULTIPLE_TASK != 0;
+        let mut max_recents = new_task.recents_limit() - 1;
+        let new_affinity = new_task
+            .root
+            .as_ref()
+            .and_then(|root| root.affinity.clone())
+            .filter(|affinity| !affinity.is_empty());
+        let mut candidate = None;
+        for task_id in self.ordered_recent_task_ids() {
+            if task_id == new_task_id {
+                continue;
+            }
+            let Some(other) = self.task_by_id(task_id).cloned() else {
+                continue;
+            };
+            let other_intent = other.base_intent.clone();
+            let other_is_document = other_intent
+                .as_ref()
+                .is_some_and(|other_intent| other_intent.flags & NEW_DOCUMENT != 0);
+            let same_affinity = new_affinity.is_some()
+                && other
+                    .root
+                    .as_ref()
+                    .and_then(|root| root.affinity.as_ref())
+                    .is_some_and(|affinity| Some(affinity) == new_affinity.as_ref());
+            let same_intent = other_intent
+                .as_ref()
+                .is_some_and(|other_intent| intent_filter_equals(&intent, other_intent));
+            let both_documents = other_is_document;
+            if !same_affinity && !same_intent && !both_documents {
+                continue;
+            }
+            if both_documents {
+                let same_activity = new_task.root.as_ref().zip(other.root.as_ref()).is_some_and(
+                    |(left, right)| {
+                        left.package == right.package && left.class == right.class
+                    },
+                );
+                if !same_activity {
+                    continue;
+                }
+                if max_recents > 0 {
+                    max_recents -= 1;
+                    if !same_intent || multi_tasks_allowed {
+                        continue;
+                    }
+                }
+            } else {
+                // Document entries only trim other document entries.
+                continue;
+            }
+            candidate = Some(task_id);
+            break;
+        }
+        let Some(candidate) = candidate else {
+            return;
+        };
+        if let Some(index) = self.tasks.iter().position(|t| t.id == candidate) {
+            let has_live = !self.tasks[index].activities.is_empty();
+            if has_live {
+                self.hidden_recents.insert(candidate);
+            } else {
+                self.tasks.remove(index);
+                self.task_recency.remove(&candidate);
+            }
+        } else {
+            self.retained_tasks.retain(|task| task.id != candidate);
+            self.task_recency.remove(&candidate);
+        }
     }
 
     fn task_mut(&mut self, id: i32) -> &mut Task {
@@ -5752,6 +6203,19 @@ pub(crate) const FORWARD_RESULT: i32 = 0x0200_0000;
 pub(crate) const REORDER_TO_FRONT: i32 = 0x0002_0000;
 /// `Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS` (`Intent.java`).
 pub(crate) const EXCLUDE_FROM_RECENTS: i32 = 0x0080_0000;
+/// `Intent.FLAG_ACTIVITY_NEW_DOCUMENT` (also the deprecated
+/// `FLAG_ACTIVITY_CLEAR_WHEN_TASK_RESET` bit).
+pub(crate) const NEW_DOCUMENT: i32 = 0x0008_0000;
+/// `Intent.FLAG_ACTIVITY_RETAIN_IN_RECENTS`.
+pub(crate) const RETAIN_IN_RECENTS: i32 = 0x0000_2000;
+/// `Intent.FLAG_ACTIVITY_TASK_ON_HOME`.
+pub(crate) const TASK_ON_HOME: i32 = 0x0000_4000;
+/// `Intent.FLAG_ACTIVITY_PREVIOUS_IS_TOP`.
+pub(crate) const PREVIOUS_IS_TOP: i32 = 0x0100_0000;
+/// `ActivityTaskManager.getDefaultAppRecentsLimitStatic` (48 / 6).
+const DEFAULT_APP_RECENTS_LIMIT: i32 = 8;
+/// `ActivityTaskManager.getMaxAppRecentsLimitStatic` (48 / 2).
+const MAX_APP_RECENTS_LIMIT: i32 = 24;
 /// Plain `Intent` flags API 34 defines for activity starts: they stay on the
 /// intent. ACOS has no background-start gate (`FROM_BACKGROUND`), no package
 /// stopped state (`EXCLUDE_STOPPED_PACKAGES`/`INCLUDE_STOPPED_PACKAGES`), no
@@ -5788,6 +6252,10 @@ const HONOURED_INTENT_FLAGS: i32 = NEW_TASK
     | FORWARD_RESULT
     | REORDER_TO_FRONT
     | EXCLUDE_FROM_RECENTS
+    | NEW_DOCUMENT
+    | RETAIN_IN_RECENTS
+    | TASK_ON_HOME
+    | PREVIOUS_IS_TOP
     | NO_USER_ACTION
     | NO_ANIMATION
     | INTENT_URI_GRANT_FLAGS;

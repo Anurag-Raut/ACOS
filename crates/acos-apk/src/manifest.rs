@@ -290,6 +290,19 @@ pub struct Component {
     /// copy into the parcelable `metaData` field only under `GET_META_DATA`).
     pub meta_data: Vec<MetaDataEntry>,
     pub resizeable_activity: Option<bool>,
+    /// `android:noHistory` on an `<activity>` (`ActivityInfo.FLAG_NO_HISTORY`).
+    pub no_history: Option<bool>,
+    /// `android:excludeFromRecents` on an `<activity>`
+    /// (`ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS`).
+    pub exclude_from_recents: Option<bool>,
+    /// `android:documentLaunchMode` on an `<activity>` as the `ActivityInfo`
+    /// constant (`DOCUMENT_LAUNCH_*`, 0 when absent or invalid).
+    pub document_launch_mode: Option<i32>,
+    /// `android:maxRecents` on an `<activity>`.
+    pub max_recents: Option<i32>,
+    /// `android:autoRemoveFromRecents` on an `<activity>`
+    /// (`ActivityInfo.FLAG_AUTO_REMOVE_FROM_RECENTS`).
+    pub auto_remove_from_recents: Option<bool>,
 }
 
 /// The typed `AndroidManifest.xml` model.
@@ -984,6 +997,11 @@ fn parse_component(
         enabled: bool_attr_resolved(node, "enabled", res),
         meta_data: parse_meta_data(node, res),
         resizeable_activity: bool_attr_resolved(node, "resizeableActivity", res),
+        no_history: bool_attr_resolved(node, "noHistory", res),
+        exclude_from_recents: bool_attr_resolved(node, "excludeFromRecents", res),
+        document_launch_mode: document_launch_mode_attr(node, res),
+        max_recents: int_attr_resolved(node, "maxRecents", res),
+        auto_remove_from_recents: bool_attr_resolved(node, "autoRemoveFromRecents", res),
     })
 }
 
@@ -1141,6 +1159,58 @@ fn init_order_of(node: &XmlNode, res: Option<&ResourceTable>) -> Option<i32> {
             _ => None,
         },
         _ => attr_i32(node, "initOrder"),
+    }
+}
+
+/// `android:documentLaunchMode`: a literal enum value or a resource reference
+/// resolved through `res` as `TypedArray.getInt` resolves it. Values follow
+/// `ActivityInfo.DOCUMENT_LAUNCH_*` (`none` 0, `intoExisting` 1, `always` 2,
+/// `never` 3); an unknown value is `None`.
+fn document_launch_mode_attr(node: &XmlNode, res: Option<&ResourceTable>) -> Option<i32> {
+    let from_string = |value: &str| -> Option<i32> {
+        match value.trim() {
+            "none" => Some(0),
+            "intoExisting" => Some(1),
+            "always" => Some(2),
+            "never" => Some(3),
+            _ => value.parse::<i32>().ok().filter(|v| (0..=3).contains(v)),
+        }
+    };
+    match &attribute(node, "documentLaunchMode")?.value {
+        TypedValue::IntDec(value) => (0..=3).contains(value).then_some(*value),
+        TypedValue::IntHex(value) => i32::try_from(*value).ok().filter(|v| (0..=3).contains(v)),
+        TypedValue::String(value) => from_string(value),
+        TypedValue::Reference(id) => match res?.resolve_value(*id)? {
+            ResValue::IntDec(value) => (0..=3).contains(value).then_some(*value),
+            ResValue::IntHex(value) => {
+                i32::try_from(*value).ok().filter(|v| (0..=3).contains(v))
+            }
+            ResValue::String(value) => from_string(value),
+            _ => None,
+        },
+        _ => attribute(node, "documentLaunchMode")?
+            .raw_value
+            .as_deref()
+            .and_then(from_string),
+    }
+}
+
+/// An integer attribute, with an `@integer/...` reference resolved through
+/// `res` the way `TypedArray.getInt` resolves it.
+fn int_attr_resolved(node: &XmlNode, name: &str, res: Option<&ResourceTable>) -> Option<i32> {
+    match &attribute(node, name)?.value {
+        TypedValue::IntDec(value) => Some(*value),
+        TypedValue::IntHex(value) => i32::try_from(*value).ok(),
+        TypedValue::Reference(id) => match res?.resolve_value(*id)? {
+            ResValue::IntDec(value) => Some(*value),
+            ResValue::IntHex(value) => i32::try_from(*value).ok(),
+            ResValue::String(value) => value.trim().parse::<i32>().ok(),
+            _ => None,
+        },
+        _ => attribute(node, name)?
+            .raw_value
+            .as_deref()
+            .and_then(|value| value.trim().parse::<i32>().ok()),
     }
 }
 
@@ -1844,6 +1914,69 @@ mod tests {
             .expect("alias");
         assert_eq!(alias.kind, ComponentKind::ActivityAlias);
         assert_eq!(alias.target_activity.as_deref(), Some("pkg.First"));
+    }
+
+    #[test]
+    fn recents_and_document_attributes_parse_on_activities_and_aliases() {
+        let dom = document(vec![
+            node(
+                "activity",
+                vec![
+                    attr("name", TypedValue::String(".Doc".into())),
+                    attr("noHistory", TypedValue::IntDec(1)),
+                    attr("excludeFromRecents", TypedValue::IntDec(1)),
+                    attr("documentLaunchMode", TypedValue::IntDec(2)),
+                    attr("maxRecents", TypedValue::IntDec(5)),
+                    attr("autoRemoveFromRecents", TypedValue::IntDec(1)),
+                ],
+                Vec::new(),
+            ),
+            node(
+                "activity",
+                vec![
+                    attr("name", TypedValue::String(".Strings".into())),
+                    attr(
+                        "documentLaunchMode",
+                        TypedValue::String("intoExisting".into()),
+                    ),
+                ],
+                Vec::new(),
+            ),
+            node(
+                "activity-alias",
+                vec![
+                    attr("name", TypedValue::String(".Alias".into())),
+                    attr(
+                        "targetActivity",
+                        TypedValue::String(".Doc".into()),
+                    ),
+                    attr("maxRecents", TypedValue::IntDec(9)),
+                ],
+                Vec::new(),
+            ),
+        ]);
+        let manifest = Manifest::parse(&dom).expect("manifest");
+        let activity = |name: &str| {
+            manifest
+                .activities
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let doc = activity("pkg.Doc");
+        assert_eq!(doc.no_history, Some(true));
+        assert_eq!(doc.exclude_from_recents, Some(true));
+        assert_eq!(doc.document_launch_mode, Some(2));
+        assert_eq!(doc.max_recents, Some(5));
+        assert_eq!(doc.auto_remove_from_recents, Some(true));
+        assert_eq!(activity("pkg.Strings").document_launch_mode, Some(1));
+        let alias = activity("pkg.Alias");
+        assert_eq!(alias.max_recents, Some(9));
+        assert_eq!(alias.no_history, None);
+        match alias.kind {
+            ComponentKind::ActivityAlias => {}
+            other => panic!("unexpected kind {other:?}"),
+        }
     }
 }
 

@@ -3329,11 +3329,20 @@ impl AtmsState {
             return Vec::new();
         }
         let mut ids = Vec::new();
-        for task in self.ams.tasks.iter().rev() {
-            let matches = task
-                .activities
-                .iter()
-                .any(|token| self.activity_package(*token).as_deref() == Some(package));
+        for task_id in self.ams.ordered_recent_task_ids() {
+            let Some(task) = self.ams.task_by_id(task_id) else {
+                continue;
+            };
+            let base_package = task
+                .base_intent
+                .as_ref()
+                .and_then(|intent| intent.component.as_ref().map(|(package, _)| package.as_str()))
+                .or_else(|| task.root.as_ref().map(|root| root.package.as_str()));
+            let matches = base_package == Some(package)
+                || task
+                    .activities
+                    .iter()
+                    .any(|token| self.activity_package(*token).as_deref() == Some(package));
             if matches && !ids.contains(&task.id) {
                 ids.push(task.id);
             }
@@ -3455,6 +3464,7 @@ impl AtmsState {
     /// Removing a background task does not pause or resume anything.
     pub fn remove_task(&mut self, task_id: i32) -> bool {
         let exists = self.ams.tasks.iter().any(|t| t.id == task_id)
+            || self.ams.retained_tasks.iter().any(|t| t.id == task_id)
             || self
                 .activities
                 .iter()
@@ -3494,6 +3504,8 @@ impl AtmsState {
             .copied()
             .find(|token| removed_tokens.contains(token) && live.contains(token));
         self.ams.tasks.retain(|t| t.id != task_id);
+        self.ams.retained_tasks.retain(|t| t.id != task_id);
+        self.ams.forget_task_recency(task_id);
         self.ams.activities.retain(|a| a.task_id != task_id);
         for activity in self
             .activities
@@ -3638,7 +3650,7 @@ impl AtmsState {
     /// The 45 `TaskInfo` fields shared by `RecentTaskInfo` (after its 6 own
     /// fields) and `RunningTaskInfo` (after its deprecated `id`).
     fn task_info_values(&self, task_id: i32) -> Option<Vec<Value>> {
-        let task = self.ams.tasks.iter().find(|t| t.id == task_id);
+        let task = self.ams.task_by_id(task_id);
         let tokens = self.task_tokens(task_id);
         let has_task = !tokens.is_empty()
             || task.is_some()
@@ -3659,11 +3671,17 @@ impl AtmsState {
             ),
             None => Parcelable::Null,
         };
-        let root = tokens.first().and_then(|token| self.activity_component(*token));
+        let task_root = task
+            .and_then(|t| t.root.as_ref())
+            .map(|root| (root.package.clone(), root.class.clone()));
+        let root = tokens
+            .first()
+            .and_then(|token| self.activity_component(*token))
+            .or(task_root);
         let top = tokens
             .last()
             .and_then(|token| self.activity_component(*token))
-            .or_else(|| root.clone());
+            .or_else(|| (!tokens.is_empty()).then(|| root.clone()).flatten());
         let base_component = component_value(&root);
         let top_component = component_value(&top);
         let base_intent = task
@@ -3780,9 +3798,12 @@ impl AtmsState {
     pub fn recent_task_ids(&self, max_num: i32, flags: i32) -> Vec<i32> {
         const RECENT_WITH_EXCLUDED: i32 = 0x0001;
         let with_excluded = flags & RECENT_WITH_EXCLUDED != 0;
-        let mut ordered_ids: Vec<i32> = self.ams.tasks.iter().rev().map(|t| t.id).collect();
+        let mut ordered_ids: Vec<i32> = self.ams.ordered_recent_task_ids();
         for activity in self.activities.iter().rev() {
-            if !activity.finished && !ordered_ids.contains(&activity.task_id) {
+            if !activity.finished
+                && !self.ams.hidden_recents.contains(&activity.task_id)
+                && !ordered_ids.contains(&activity.task_id)
+            {
                 ordered_ids.push(activity.task_id);
             }
         }
@@ -3793,9 +3814,7 @@ impl AtmsState {
             }
             let excluded = self
                 .ams
-                .tasks
-                .iter()
-                .find(|t| t.id == task_id)
+                .task_by_id(task_id)
                 .and_then(|t| t.base_intent.as_ref())
                 .is_some_and(|intent| intent.flags & crate::ams::EXCLUDE_FROM_RECENTS != 0);
             if excluded && !with_excluded && index != 0 {

@@ -47,6 +47,11 @@
             enabled: None,
             meta_data: Vec::new(),
             resizeable_activity: None,
+            no_history: None,
+            exclude_from_recents: None,
+            document_launch_mode: None,
+            max_recents: None,
+            auto_remove_from_recents: None,
         };
         let declared = DeclaredComponent::from_apk("pkg", &component);
         let suffix = &declared.filters[0].paths;
@@ -79,6 +84,11 @@
             enabled: None,
             meta_data: Vec::new(),
             resizeable_activity: None,
+            no_history: None,
+            exclude_from_recents: None,
+            document_launch_mode: None,
+            max_recents: None,
+            auto_remove_from_recents: None,
         };
         let exported =
             |e, n| DeclaredComponent::from_apk("pkg", &component(e, n)).exported;
