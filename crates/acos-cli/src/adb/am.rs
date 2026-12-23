@@ -3,24 +3,33 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use acos_protocol::{ExtraValue, LaunchIntent};
 use acos_services::ams::{
     IntentFacts, ShellStartError, START_DELIVERED_TO_TOP, START_TASK_TO_FRONT,
 };
+use acos_services::instrumentation::{Plan, Report, RunOutcome, StartError};
+use acos_services::pms::{compare_signatures, SIGNATURE_FIRST_NOT_SIGNED};
 use serde_json::{json, Value};
 
+use super::package::Package;
 use super::shell::{Output, Shell};
 use super::Device;
 use crate::engine::serve::NO_APP;
+use crate::instrument::{run_instrumentation, InstrumentationRequest};
 
 const ACTION_MAIN: &str = "android.intent.action.MAIN";
 const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
 const FLAG_RECEIVER_FROM_SHELL: i32 = 0x0040_0000;
+const INSTRUMENT_TIMEOUT_SECS: u64 = 600;
+
+static INSTRUMENT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn am(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     match args {
+        ["instrument", rest @ ..] => instrument(shell, rest),
         ["start" | "start-activity", rest @ ..] => start(shell, rest),
         ["force-stop", rest @ ..] => force_stop(shell, rest),
         ["broadcast", rest @ ..] => broadcast(shell, rest),
@@ -482,6 +491,260 @@ fn on_path(tool: &str) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct InstrumentCommand {
+    wait: bool,
+    raw: bool,
+    animations: String,
+    args: Vec<(String, String)>,
+    component: String,
+}
+
+struct InstrumentTarget {
+    app: Option<PathBuf>,
+    test: PathBuf,
+    runner: String,
+}
+
+/// Parse the options `am instrument` takes and map them to one instrumentation
+/// request. Options that change only the output or cannot be honoured are
+/// refused with their own text.
+fn parse_instrument(args: &[&str]) -> Result<InstrumentCommand, String> {
+    let mut wait = false;
+    let mut raw = false;
+    let mut no_window_animation = false;
+    let mut extras = Vec::new();
+    let mut component = None;
+    let mut args = args.iter().copied();
+    while let Some(option) = args.next() {
+        let mut next = || {
+            args.next()
+                .ok_or_else(|| format!("Error: Argument expected after \"{option}\""))
+        };
+        match option {
+            "-w" => wait = true,
+            "-r" => raw = true,
+            "-e" => {
+                let key = next()?;
+                let value = next()?;
+                extras.push((key.to_string(), value.to_string()));
+            }
+            "--no-window-animation" | "--no_window_animation" => no_window_animation = true,
+            "--no-hidden-api-checks"
+            | "--no-test-api-access"
+            | "--no-isolated-storage"
+            | "--no-restart"
+            | "--always-check-signature" => {}
+            "--user" => match next()? {
+                "0" | "current" | "cur" => {}
+                "all" => return Err("Error: Can't start instrumentation with user 'all'".into()),
+                user => return Err(format!("Error: user {user} does not exist")),
+            },
+            "--abi" => {
+                let abi = next()?;
+                if abi != "x86_64" {
+                    return Err(format!(
+                        "INSTRUMENTATION_FAILED: Unsupported instruction set {abi}"
+                    ));
+                }
+            }
+            "-m" | "-f" => {
+                return Err(format!(
+                    "acos: `am instrument {option}` (protobuf output) is not supported by an \
+                     ACOS session"
+                ))
+            }
+            "-p" => {
+                return Err(
+                    "acos: `am instrument -p` (profiling output) is not supported by an ACOS \
+                     session"
+                        .into(),
+                )
+            }
+            "--instrument-sdk-sandbox" => {
+                return Err(
+                    "acos: `am instrument --instrument-sdk-sandbox` is not supported by an ACOS \
+                     session"
+                        .into(),
+                )
+            }
+            option if option.starts_with('-') => {
+                return Err(format!("Error: Unknown option: {option}"))
+            }
+            other => {
+                if component.is_some() {
+                    return Err(format!("Error: unexpected argument {other}"));
+                }
+                component = Some(other.to_string());
+            }
+        }
+    }
+    let component = component.ok_or_else(|| "Error: Argument expected".to_string())?;
+    Ok(InstrumentCommand {
+        wait,
+        raw,
+        animations: if no_window_animation { "off" } else { "on" }.to_string(),
+        args: extras,
+        component,
+    })
+}
+
+/// Match a component against the installed packages and resolve it as
+/// `ActivityManagerService.startInstrumentation` would. A refusal is a
+/// `NotStarted` report so its text matches the platform.
+fn resolve_target(packages: &[Package], requested: &str) -> Result<InstrumentTarget, Report> {
+    let (component, test_name) = match requested.split_once('/') {
+        Some((package, class)) if !package.is_empty() && !class.is_empty() => {
+            let class = if class.starts_with('.') {
+                format!("{package}{class}")
+            } else {
+                class.to_string()
+            };
+            (format!("{package}/{class}"), package.to_string())
+        }
+        Some(_) => {
+            let error = StartError::command(format!("Bad component name: {requested}"));
+            return Err(Report::not_started(requested, "", &error));
+        }
+        None => {
+            let found: Vec<String> = packages
+                .iter()
+                .filter(|package| package.name == requested)
+                .flat_map(|package| {
+                    package
+                        .manifest
+                        .instrumentations
+                        .iter()
+                        .map(move |i| format!("{}/{}", package.name, i.name))
+                })
+                .collect();
+            match found.as_slice() {
+                [] => {
+                    let error =
+                        StartError::command(format!("No instrumentation found for: {requested}"));
+                    return Err(Report::not_started(requested, "", &error));
+                }
+                [only] => (only.clone(), requested.to_string()),
+                many => {
+                    let error = StartError::command(format!(
+                        "Found multiple instrumentations: {}",
+                        many.join(", ")
+                    ));
+                    return Err(Report::not_started(requested, "", &error));
+                }
+            }
+        }
+    };
+    let Some(test) = packages.iter().find(|package| package.name == test_name) else {
+        let error = StartError::start(
+            component.clone(),
+            format!("Unable to find instrumentation info for: ComponentInfo{{{component}}}"),
+        );
+        return Err(Report::not_started(&component, "", &error));
+    };
+    let class = component
+        .split_once('/')
+        .map(|(_, class)| class)
+        .unwrap_or_default();
+    let target_name = test
+        .manifest
+        .instrumentations
+        .iter()
+        .find(|declared| declared.name == class)
+        .map(|declared| declared.target_package.as_str())
+        .unwrap_or_default();
+    let app = packages.iter().find(|package| package.name == target_name);
+    let fallback = acos_apk::Manifest::default();
+    let app_manifest = app.map(|package| &package.manifest).unwrap_or(&fallback);
+    let signatures = compare_signatures(
+        app.unwrap_or(test).signatures(),
+        test.signatures(),
+    );
+    let same_signer = signatures >= 0 || signatures == SIGNATURE_FIRST_NOT_SIGNED;
+    let plan = match Plan::resolve(app_manifest, &test.manifest, Some(&component), same_signer) {
+        Ok(plan) => plan,
+        Err(error) => return Err(Report::not_started(&component, target_name, &error)),
+    };
+    Ok(InstrumentTarget {
+        app: app.map(|package| package.apk.clone()),
+        test: test.apk.clone(),
+        runner: plan.component(),
+    })
+}
+
+/// Format one report as `am instrument -w [-r]`: `raw` text under `-r`, the
+/// pretty stream otherwise. A refused start exits 1 with its platform message;
+/// a completed run, including failed tests, keeps the command's stock exit 0.
+fn report_output(report: &Report, raw: bool) -> Output {
+    let text = if raw { &report.raw } else { &report.pretty };
+    let mut out = Output {
+        stdout: text.as_bytes().to_vec(),
+        ..Output::default()
+    };
+    match report.outcome {
+        RunOutcome::NotStarted => {
+            out.code = 1;
+            let line = report
+                .raw
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("onError: commandError=true message="))
+                .or(report.reason.as_deref())
+                .unwrap_or("instrumentation did not start");
+            out.stderr = format!("Error: {line}\n").into_bytes();
+        }
+        RunOutcome::TimedOut => out.code = 1,
+        RunOutcome::Finished | RunOutcome::Crashed => {}
+    }
+    out
+}
+
+/// `am instrument`: use the one `acos test` seam, resolving the test and target
+/// APKs from the device's package store.
+fn instrument(shell: &mut Shell<'_>, args: &[&str]) -> Output {
+    let command = match parse_instrument(args) {
+        Ok(command) => command,
+        Err(error) => return Output::fail(error),
+    };
+    if !command.wait {
+        return Output::fail(
+            "acos: `am instrument` needs -w; an ACOS session cannot run a detached instrumentation",
+        );
+    }
+    let device = shell.device;
+    let _ops = device.ops.lock().unwrap_or_else(|e| e.into_inner());
+    let resolved = {
+        let state = device.state();
+        resolve_target(&state.packages, &command.component)
+    };
+    let target = match resolved {
+        Ok(target) => target,
+        Err(report) => return report_output(&report, command.raw),
+    };
+    if let Err(error) = device.stop_guest() {
+        return Output::fail(error);
+    }
+    let seq = INSTRUMENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let artifacts = device
+        .dir
+        .join("tmp")
+        .join(format!("instrument-{}-{seq}", std::process::id()));
+    let request = InstrumentationRequest {
+        app: target.app,
+        test: target.test,
+        runner: Some(target.runner),
+        args: command.args,
+        timeout_secs: INSTRUMENT_TIMEOUT_SECS,
+        artifacts,
+        animations: command.animations,
+        extra_apks: Vec::new(),
+        services: Vec::new(),
+    };
+    match run_instrumentation(&request) {
+        Ok(report) => report_output(&report, command.raw),
+        Err(error) => Output::fail(format!("Error: {error}")),
+    }
+}
 
 fn force_stop(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     let package = match args {
@@ -599,6 +862,7 @@ pub(super) fn resolve_activity(shell: &mut Shell<'_>, args: &[&str]) -> Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use acos_services::instrumentation::{TextBundle, WatcherEvent};
 
     #[test]
     fn intent_options_reach_the_launch_intent_with_their_types() {
@@ -637,5 +901,249 @@ mod tests {
             assert!(parse_intent(args).is_err(), "{args:?}");
         }
         assert!(parse_intent(&["-n", "a/b", "--ez", "k", "maybe"]).is_err());
+    }
+
+    #[test]
+    fn instrument_options_map_to_one_request() {
+        let parsed = parse_instrument(&[
+            "-w",
+            "-r",
+            "-e",
+            "class",
+            "p.A#b",
+            "-e",
+            "stacktrace",
+            "true",
+            "--no_window_animation",
+            "--user",
+            "current",
+            "--abi",
+            "x86_64",
+            "p.test/p.test.Runner",
+        ])
+        .expect("parses");
+        assert_eq!(
+            parsed,
+            InstrumentCommand {
+                wait: true,
+                raw: true,
+                animations: "off".into(),
+                args: vec![
+                    ("class".into(), "p.A#b".into()),
+                    ("stacktrace".into(), "true".into()),
+                ],
+                component: "p.test/p.test.Runner".into(),
+            }
+        );
+        let dashed = parse_instrument(&["-w", "--no-window-animation", "p.test"]).expect("parses");
+        assert_eq!(dashed.animations, "off");
+        let plain = parse_instrument(&["-w", "p.test"]).expect("parses");
+        assert_eq!((plain.animations.as_str(), plain.raw), ("on", false));
+    }
+
+    #[test]
+    fn instrument_refuses_options_it_cannot_honour() {
+        let refused = |args: &[&str]| parse_instrument(args).expect_err("refused");
+        assert_eq!(refused(&["-w", "-m", "p.test"]).contains("protobuf"), true);
+        assert_eq!(refused(&["-w", "-f", "p.test"]).contains("protobuf"), true);
+        assert_eq!(refused(&["-w", "-p", "x", "p.test"]).contains("profiling"), true);
+        assert_eq!(
+            refused(&["-w", "--instrument-sdk-sandbox", "p.test"]).contains("sandbox"),
+            true
+        );
+        assert_eq!(refused(&["-w", "--bogus", "p.test"]), "Error: Unknown option: --bogus");
+        assert_eq!(
+            refused(&["-w", "--user", "all", "p.test"]),
+            "Error: Can't start instrumentation with user 'all'"
+        );
+        assert!(refused(&["-w", "--abi", "arm64-v8a", "p.test"]).contains("Unsupported instruction set"));
+        assert_eq!(refused(&["-w", "-e", "k"]), "Error: Argument expected after \"-e\"");
+        assert!(refused(&["-w"]).contains("Argument expected"));
+    }
+
+    fn text_report(outcome: RunOutcome, events: &[WatcherEvent]) -> Report {
+        Report::new(
+            &Plan {
+                package: "p.test".into(),
+                class: "p.test.Runner".into(),
+                target_package: "p.app".into(),
+            },
+            outcome,
+            events,
+        )
+    }
+
+    fn text_status(code: i32, test: &str, numtests: &str) -> WatcherEvent {
+        WatcherEvent::Status {
+            code,
+            results: TextBundle::from([
+                ("class".to_string(), "p.ATest".to_string()),
+                ("numtests".to_string(), numtests.to_string()),
+                ("test".to_string(), test.to_string()),
+            ]),
+        }
+    }
+
+    fn finished(stream: &str) -> WatcherEvent {
+        WatcherEvent::Finished {
+            code: -1,
+            results: TextBundle::from([(
+                "stream".to_string(),
+                stream.to_string(),
+            )]),
+        }
+    }
+
+    #[test]
+    fn instrument_output_is_the_exact_am_protocol_in_raw_and_pretty_modes() {
+        let ok = "\nOK (1 test)\n";
+        let pass = text_report(
+            RunOutcome::Finished,
+            &[
+                text_status(1, "a", "1"),
+                text_status(0, "a", "1"),
+                finished(ok),
+            ],
+        );
+        let prefix = "INSTRUMENTATION_STATUS: class=p.ATest\n\
+                      INSTRUMENTATION_STATUS: numtests=1\n\
+                      INSTRUMENTATION_STATUS: test=a\n";
+        let raw = format!(
+            "{prefix}INSTRUMENTATION_STATUS_CODE: 1\n\
+             {prefix}INSTRUMENTATION_STATUS_CODE: 0\n\
+             INSTRUMENTATION_RESULT: stream=\nOK (1 test)\n\n\
+             INSTRUMENTATION_CODE: -1\n"
+        );
+        let pretty = format!(
+            "{prefix}INSTRUMENTATION_STATUS_CODE: 1\n\
+             {prefix}INSTRUMENTATION_STATUS_CODE: 0\n\
+             \nOK (1 test)\n\n"
+        );
+        let out = report_output(&pass, true);
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), raw);
+        assert_eq!(out.code, 0);
+        assert!(out.stderr.is_empty());
+        let out = report_output(&pass, false);
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), pretty);
+
+        let fail = text_report(
+            RunOutcome::Finished,
+            &[
+                text_status(1, "a", "1"),
+                text_status(-2, "a", "1"),
+                WatcherEvent::Finished {
+                    code: -1,
+                    results: TextBundle::from([(
+                        "stream".to_string(),
+                        "\nTests run: 1,  Failures: 1\n".to_string(),
+                    )]),
+                },
+            ],
+        );
+        let out = report_output(&fail, true);
+        assert!(String::from_utf8(out.stdout).unwrap().contains(
+            "INSTRUMENTATION_STATUS_CODE: -2\n\
+             INSTRUMENTATION_RESULT: stream=\nTests run: 1,  Failures: 1\n\n\
+             INSTRUMENTATION_CODE: -1\n"
+        ));
+        assert_eq!((out.code, out.stderr.len()), (0, 0));
+
+        for (start, end) in [(1, -3), (1, -4)] {
+            let report = text_report(
+                RunOutcome::Finished,
+                &[
+                    text_status(start, "a", "1"),
+                    text_status(end, "a", "1"),
+                    finished(ok),
+                ],
+            );
+            let out = report_output(&report, true);
+            let raw = String::from_utf8(out.stdout).unwrap();
+            assert!(raw.contains(&format!("INSTRUMENTATION_STATUS_CODE: {end}\n")));
+            assert!(raw.ends_with(
+                "INSTRUMENTATION_RESULT: stream=\nOK (1 test)\n\nINSTRUMENTATION_CODE: -1\n"
+            ));
+            assert_eq!(out.code, 0);
+        }
+
+        let crash = text_report(
+            RunOutcome::Crashed,
+            &[
+                text_status(1, "a", "1"),
+                WatcherEvent::Finished {
+                    code: 0,
+                    results: TextBundle::from([(
+                        "shortMsg".to_string(),
+                        "Process crashed.".to_string(),
+                    )]),
+                },
+            ],
+        );
+        let out = report_output(&crash, true);
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!(
+                "{prefix}INSTRUMENTATION_STATUS_CODE: 1\n\
+                 INSTRUMENTATION_RESULT: shortMsg=Process crashed.\n\
+                 INSTRUMENTATION_CODE: 0\n"
+            )
+        );
+        assert_eq!(out.code, 0);
+
+        let empty = text_report(
+            RunOutcome::Finished,
+            &[WatcherEvent::Finished {
+                code: -1,
+                results: TextBundle::from([(
+                    "stream".to_string(),
+                    "\nNo tests found.\n".to_string(),
+                )]),
+            }],
+        );
+        let out = report_output(&empty, false);
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "\nNo tests found.\n\n"
+        );
+        assert_eq!(out.code, 0);
+    }
+
+    #[test]
+    fn a_refused_start_keeps_the_platform_text_and_exits_nonzero() {
+        let command = StartError::command("No instrumentation found for: p.test".into());
+        let report = Report::not_started("p.test", "", &command);
+        let out = report_output(&report, true);
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "onError: commandError=true message=No instrumentation found for: p.test\n"
+        );
+        assert_eq!(out.code, 1);
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            "Error: No instrumentation found for: p.test\n"
+        );
+        let out = report_output(&report, false);
+        assert!(out.stdout.is_empty());
+
+        let start = StartError::start(
+            "p.test/p.test.Runner".into(),
+            "Unable to find instrumentation info for: ComponentInfo{p.test/p.test.Runner}"
+                .into(),
+        );
+        let report = Report::not_started("p.test/p.test.Runner", "", &start);
+        let out = report_output(&report, true);
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "INSTRUMENTATION_STATUS: Error=Unable to find instrumentation info for: \
+             ComponentInfo{p.test/p.test.Runner}\n\
+             INSTRUMENTATION_STATUS: id=ActivityManagerService\n\
+             INSTRUMENTATION_STATUS_CODE: -1\n\
+             onError: commandError=true message=INSTRUMENTATION_FAILED: p.test/p.test.Runner\n"
+        );
+        assert_eq!(out.code, 1);
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            "Error: INSTRUMENTATION_FAILED: p.test/p.test.Runner\n"
+        );
     }
 }

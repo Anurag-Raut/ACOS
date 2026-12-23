@@ -321,6 +321,15 @@ impl StartError {
         }
     }
 
+    /// A refusal from the activity manager for one component.
+    #[must_use]
+    pub fn start(component: String, message: String) -> Self {
+        Self {
+            message,
+            component: Some(component),
+        }
+    }
+
     fn text(&self, raw: bool) -> String {
         let error_line = |message: &str| {
             if raw {

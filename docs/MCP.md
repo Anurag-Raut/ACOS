@@ -547,7 +547,7 @@ subscription so an unwatched session still costs nothing. `acos view --once
 The protocol defines 13 commands (`acos_<command>` in
 `acos_protocol::mcp_tools()`); the server adds two meta tools
 (`acos_capabilities`, `acos_help`) and the server-local tools (the in-process
-session tools plus `acos_doctor`). The number *advertised* in `tools/list`
+session tools plus `acos_doctor` and `acos_test`). The number *advertised* in `tools/list`
 depends on what the installed `acos` binary implements — see above; the table
 below is the full structural list.
 
@@ -588,6 +588,7 @@ server.
 | `acos_files` | server | - | `native-runtime` | `op`, `path` |
 | `acos_status` | server | - | `native-runtime` | - |
 | `acos_doctor` | server | - | `n/a` | - |
+| `acos_test` | server | - | `native-runtime` | `test_apk` |
 | `acos_services` | server | - | `native-runtime` | `op` |
 | `acos_service_ctl` | server | - | `native-runtime` | `module`, `op` |
 | `acos_annotations` | server | - | `native-runtime` | - |
@@ -674,6 +675,10 @@ drive it; `acos_record` records the live screen (`action: start|stop|status`,
 `format: frames|apng|mp4`, `max_fps`, `scale`, resource limits; see below); and `acos_doctor` runs the `acos doctor --json` host preflight (Android
 SDK/build-tools, `android.jar`, JDK, workspace helper, debug keystore,
 boot-classpath cache, host memory) and returns each failing check's `fix`.
+`acos_test` runs `acos test --json` on an app APK and its androidTest APK and
+returns one record per test, the counts, the outcome, and the raw
+`am instrument -w -r` text; a crash, a time limit, zero tests or a missing
+result is never `ok: true`.
 
 `acos_logs` returns an **agent-relevant default view**: records at priority `W`
 and above plus anything that names the app's own package, with `filter` naming

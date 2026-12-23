@@ -63,7 +63,174 @@ fn a_complete_run_passes_and_keeps_the_am_text() {
          INSTRUMENTATION_RESULT: stream=\nOK (1 test)\n\n\
          INSTRUMENTATION_CODE: -1\n"
     );
-    assert!(report.pretty.ends_with("\nOK (1 test)\n\n"));
+    assert_eq!(
+        report.pretty,
+        "INSTRUMENTATION_STATUS: class=dev.acos.ATest\n\
+         INSTRUMENTATION_STATUS: numtests=1\n\
+         INSTRUMENTATION_STATUS: test=a\n\
+         INSTRUMENTATION_STATUS_CODE: 1\n\
+         INSTRUMENTATION_STATUS: class=dev.acos.ATest\n\
+         INSTRUMENTATION_STATUS: numtests=1\n\
+         INSTRUMENTATION_STATUS: test=a\n\
+         INSTRUMENTATION_STATUS_CODE: 0\n\
+         \nOK (1 test)\n\n"
+    );
+}
+
+#[test]
+fn the_am_instrument_text_is_exact_for_each_outcome() {
+    let status_text = |code: i32, lines: &str| {
+        format!("{lines}INSTRUMENTATION_STATUS_CODE: {code}\n")
+    };
+    let pass_status = "INSTRUMENTATION_STATUS: class=dev.acos.ATest\n\
+                       INSTRUMENTATION_STATUS: numtests=1\n\
+                       INSTRUMENTATION_STATUS: test=a\n";
+
+    let fail = report(
+        RunOutcome::Finished,
+        &[
+            status(1, "a", "1"),
+            WatcherEvent::Status {
+                code: -2,
+                results: bundle(&[
+                    ("class", "dev.acos.ATest"),
+                    ("test", "a"),
+                    ("numtests", "1"),
+                    (
+                        "stack",
+                        "java.lang.AssertionError: boom\n\tat dev.acos.ATest.a(ATest.java:1)",
+                    ),
+                ]),
+            },
+            WatcherEvent::Finished {
+                code: -1,
+                results: bundle(&[("stream", "\nFAILURES!!!\nTests run: 1,  Failures: 1\n")]),
+            },
+        ],
+    );
+    assert!(!fail.passed);
+    assert_eq!(fail.count(TestStatus::Failed), 1);
+    assert_eq!(fail.tests[0].stack.as_deref(), Some("java.lang.AssertionError: boom\n\tat dev.acos.ATest.a(ATest.java:1)"));
+    let fail_status = status_text(
+        -2,
+        "INSTRUMENTATION_STATUS: class=dev.acos.ATest\n\
+         INSTRUMENTATION_STATUS: numtests=1\n\
+         INSTRUMENTATION_STATUS: stack=java.lang.AssertionError: boom\n\
+         \tat dev.acos.ATest.a(ATest.java:1)\n\
+         INSTRUMENTATION_STATUS: test=a\n",
+    );
+    assert_eq!(
+        fail.raw,
+        format!(
+            "{}{fail_status}INSTRUMENTATION_RESULT: stream=\nFAILURES!!!\n\
+             Tests run: 1,  Failures: 1\n\nINSTRUMENTATION_CODE: -1\n",
+            status_text(1, pass_status)
+        )
+    );
+    assert_eq!(
+        fail.pretty,
+        format!(
+            "{}{fail_status}\nFAILURES!!!\nTests run: 1,  Failures: 1\n\n",
+            status_text(1, pass_status)
+        )
+    );
+
+    let ignored_a = status_text(
+        1,
+        "INSTRUMENTATION_STATUS: class=dev.acos.ATest\n\
+         INSTRUMENTATION_STATUS: numtests=2\n\
+         INSTRUMENTATION_STATUS: test=a\n",
+    );
+    let ignored_a_end = status_text(
+        -3,
+        "INSTRUMENTATION_STATUS: class=dev.acos.ATest\n\
+         INSTRUMENTATION_STATUS: numtests=2\n\
+         INSTRUMENTATION_STATUS: test=a\n",
+    );
+    let assumption_a_end = status_text(
+        -4,
+        "INSTRUMENTATION_STATUS: class=dev.acos.ATest\n\
+         INSTRUMENTATION_STATUS: numtests=2\n\
+         INSTRUMENTATION_STATUS: test=a\n",
+    );
+    let passed_b = format!(
+        "{}{}",
+        status_text(
+            1,
+            "INSTRUMENTATION_STATUS: class=dev.acos.ATest\n\
+             INSTRUMENTATION_STATUS: numtests=2\n\
+             INSTRUMENTATION_STATUS: test=b\n",
+        ),
+        status_text(
+            0,
+            "INSTRUMENTATION_STATUS: class=dev.acos.ATest\n\
+             INSTRUMENTATION_STATUS: numtests=2\n\
+             INSTRUMENTATION_STATUS: test=b\n",
+        )
+    );
+    for (code, expected, end_text) in [
+        (-3, TestStatus::Ignored, ignored_a_end),
+        (-4, TestStatus::AssumptionFailed, assumption_a_end),
+    ] {
+        let plain = |code, test| WatcherEvent::Status {
+            code,
+            results: bundle(&[("class", "dev.acos.ATest"), ("numtests", "2"), ("test", test)]),
+        };
+        let events = [
+            plain(1, "a"),
+            plain(code, "a"),
+            plain(1, "b"),
+            plain(0, "b"),
+            finished(-1),
+        ];
+        let report = report(RunOutcome::Finished, &events);
+        assert!(report.passed, "{expected:?}: {:?}", report.reason);
+        let prefix = format!("{ignored_a}{end_text}{passed_b}");
+        assert_eq!(
+            report.raw,
+            format!(
+                "{prefix}INSTRUMENTATION_RESULT: stream=\nOK (1 test)\n\n\
+                 INSTRUMENTATION_CODE: -1\n"
+            )
+        );
+        assert_eq!(report.pretty, format!("{prefix}\nOK (1 test)\n\n"));
+        assert_eq!(
+            report.tests.iter().map(|t| t.status).collect::<Vec<_>>(),
+            [expected, TestStatus::Passed]
+        );
+    }
+
+    let crash = report(
+        RunOutcome::Crashed,
+        &[
+            status(1, "a", "1"),
+            WatcherEvent::Finished {
+                code: 0,
+                results: bundle(&[("shortMsg", "Process crashed.")]),
+            },
+        ],
+    );
+    assert!(!crash.passed);
+    let crash_text = format!(
+        "{}INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n",
+        status_text(1, pass_status)
+    );
+    assert_eq!(crash.raw, crash_text);
+    assert_eq!(crash.pretty, crash_text);
+
+    let empty = report(
+        RunOutcome::Finished,
+        &[WatcherEvent::Finished {
+            code: -1,
+            results: bundle(&[("stream", "\nNo tests found.\n")]),
+        }],
+    );
+    assert!(!empty.passed, "zero tests must not pass");
+    assert_eq!(
+        empty.raw,
+        "INSTRUMENTATION_RESULT: stream=\nNo tests found.\n\nINSTRUMENTATION_CODE: -1\n"
+    );
+    assert_eq!(empty.pretty, "\nNo tests found.\n\n");
 }
 
 #[test]

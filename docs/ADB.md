@@ -133,10 +133,16 @@ Commands:
 
 - `am start` / `am start-activity` (`-n`, `-a`, `-d`, `-t`, `-c`, `-p`, `-W`,
   `-S`, `-f`, extras `-e`, `--es`, `--ei`, `--el`, `--ef`, `--ed`,
-  `--ez`, `--esa`), `am force-stop`, `am broadcast`, `am monitor` refusal, and
-  `monkey`. `am start` prints the same `Starting: Intent { ... }` text as
-  Android and reports `Status: ok`, `LaunchState`, `Activity`, `TotalTime`
-  and `Complete` with `-W`.
+  `--ez`, `--esa`), `am instrument` (`-w`, `-r`, `-e key value`,
+  `--no-window-animation` / `--no_window_animation`, `--user`, `--abi`), `am
+  force-stop`, `am broadcast`, `am monitor` refusal, and `monkey`. `am start`
+  prints the same `Starting: Intent { ... }` text as Android and reports
+  `Status: ok`, `LaunchState`, `Activity`, `TotalTime` and `Complete` with
+  `-W`. `am instrument` resolves the test package from the device package store
+  and routes to the one `acos test` seam (`crates/acos-cli/src/instrument.rs`);
+  it prints the `am instrument -w -r` text with `-r`, the pretty stream without
+  it, and exits 1 for a refused start. `-w` is required: an ACOS session cannot
+  run a detached instrumentation.
 - `pm install`, `pm uninstall`, `pm list packages` (`-f`,
   `--show-versioncode`, name filter), `pm path`, `pm clear`, `pm grant`,
   `pm revoke`, `pm resolve-activity`, `pm dump`.
@@ -180,6 +186,51 @@ temporary file in the target directory and rename it into place.
 to that package's private directory. `run-as` also accepts `--user 0` and
 supports `cat`, `ls`, `cp`, `mkdir`, `rm` and `pwd`; other commands fail with
 a clear refusal. `cat` refuses files larger than 64 MiB.
+
+## Instrumented tests (connectedAndroidTest)
+
+`adb shell am instrument -w -r ...` runs an installed androidTest APK through
+the same seam as `acos test`. The fixture APKs come from
+`tools/build/build-instrumented-tests.sh`:
+
+```bash
+export ANDROID_ADB_SERVER_PORT=5152
+acos serve --adb --json &
+adb install -r -t fixtures/build/apps/testlab.apk
+adb install -r -t fixtures/build/apps/testlab-android-test.apk
+adb shell am instrument -w -r \
+  -e class dev.acos.fixtures.testlab.GreeterTest \
+  dev.acos.fixtures.testlab.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Gradle and Android Studio use this command shape (`-w -r`, `-e` per runner
+argument, optional `--no-window-animation`). The stdout is the stock
+`IInstrumentationWatcher` text: `INSTRUMENTATION_STATUS: key=value` with
+`INSTRUMENTATION_STATUS_CODE`, then `INSTRUMENTATION_RESULT:` with
+`INSTRUMENTATION_CODE`. Without `-r`, a result `stream` replaces the key lines
+as `am instrument -w` does. A failed test keeps exit code 0, as on a device;
+Gradle reads the code and stream. A refused start prints the platform error and
+exits 1.
+
+Negative twins are separate runs so one crash cannot hide a failure:
+
+```bash
+adb shell am instrument -w -r \
+  -e class dev.acos.fixtures.testlab.NegativeTest#wrongLogicFails \
+  dev.acos.fixtures.testlab.test/androidx.test.runner.AndroidJUnitRunner
+adb shell am instrument -w -r \
+  -e class dev.acos.fixtures.testlab.NegativeTest#crashOnTheMainThread \
+  dev.acos.fixtures.testlab.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Status: **NOT RUN**. Host live runs were blocked by the live-run gate.
+`am instrument` needs `-w`, does not implement protobuf output (`-m`, `-f`) or
+runtime profiling (`-p`), and refuses those options by name. UiAutomation and
+UiAutomator are
+refused by the Session Controller with `UNSUPPORTED_ANDROID_API`; ActivityScenario,
+Espresso, and Instrumentation input work without them. The Compose test rule
+was not built because the local dependency cache has no `ui-test-junit4` or
+`ui-test-manifest`.
 
 ## Extension points
 

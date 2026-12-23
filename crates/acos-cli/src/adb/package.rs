@@ -53,6 +53,10 @@ impl Package {
     pub(super) fn requests(&self, permission: &str) -> bool {
         self.manifest.uses_permissions.iter().any(|used| used.name == permission)
     }
+
+    pub(super) fn signatures(&self) -> &[Vec<u8>] {
+        &self.signers
+    }
 }
 
 impl Device {
