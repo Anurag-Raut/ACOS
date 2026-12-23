@@ -90,5 +90,4 @@ steps:
         - '^ACOSPROBE b transact code=1 in=ping -> out=echo:ping pid=[1-9][0-9]* caller-uid=10192 caller-pid=[1-9][0-9]*$'
         - '^ACOSPROBE a transact ok=true out=echo:ping pid=[1-9][0-9]*$'
 
-  - assert_no_crash:
-      timeout_ms: 5000
+  - assert_no_crash: {}

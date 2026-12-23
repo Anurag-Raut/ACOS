@@ -1,5 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
   "definitions": {
     "DataPolicy": {
       "description": "Data lifetime policy for a new session.",
@@ -31,6 +32,7 @@
       "description": "The display a session renders to.\n\n`none` is headless: capture/observe must return `NO_DISPLAY` instead of silently allocating a surface.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "No display at all (headless logic/storage tests).",
           "properties": {
             "mode": {
@@ -46,6 +48,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Offscreen software surface with an explicit size and density.",
           "properties": {
             "density_dpi": {
@@ -110,6 +113,7 @@
           "type": "array"
         },
         {
+          "additionalProperties": false,
           "description": "explicit form: {type: <java type>, value: <value>}; pins long vs int, float vs double, and names a refused parcelable extra",
           "properties": {
             "type": {
@@ -168,6 +172,7 @@
       ]
     },
     "RequestBase": {
+      "additionalProperties": false,
       "description": "Identity fields present on every request.",
       "properties": {
         "budget": {
@@ -244,6 +249,7 @@
       "type": "object"
     },
     "ResourceBudget": {
+      "additionalProperties": false,
       "description": "Hard resource budgets for one request or one scenario.\n\nEvery field is opt-in; `None` means \"use the engine default\". The engine must return `RESOURCE_LIMIT`/`TIMEOUT` when a budget is exhausted instead of silently exceeding it.",
       "properties": {
         "cpu_ms": {

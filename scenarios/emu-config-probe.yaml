@@ -16,14 +16,12 @@ budgets: {memory_mib: 1024, wall_ms: 180000}
 steps:
   - launch: {activity: dev.acos.fixtures.emuconfigprobe/.MainActivity, clear_state: true}
   - wait_for:
-      selector: {id: label}
-      text: {contains: "loc=en-US res=Hello dir=ltr/ltr layout=0x62 dpi=420/420 density=2.63 dim=263 ori=port w=411 h=914 sw=411 cb=1 bc=0"}
+      selector: {id: label, text: {contains: "loc=en-US res=Hello dir=ltr/ltr layout=0x62 dpi=420/420 density=2.63 dim=263 ori=port w=411 h=914 sw=411 cb=1 bc=0"}}
       timeout_ms: 10000
   - set_locale:
       locale: fr-FR
   - wait_for:
-      selector: {id: label}
-      text: {contains: "loc=fr-FR res=Bonjour dir=ltr/ltr layout=0x62 dpi=420/420 density=2.63 dim=263 ori=port w=411 h=914 sw=411 cb=2 bc=1"}
+      selector: {id: label, text: {contains: "loc=fr-FR res=Bonjour dir=ltr/ltr layout=0x62 dpi=420/420 density=2.63 dim=263 ori=port w=411 h=914 sw=411 cb=2 bc=1"}}
       timeout_ms: 10000
   - service_ctl:
       module: ui
@@ -38,14 +36,12 @@ steps:
         broadcast_action: android.intent.action.LOCALE_CHANGED
         receivers: 1
   - wait_for:
-      selector: {id: label}
-      text: {contains: "loc=ar-EG res=مرحبا dir=rtl/rtl layout=0xa2 dpi=420/420 density=2.63 dim=263 ori=port w=411 h=914 sw=411 cb=3 bc=2"}
+      selector: {id: label, text: {contains: "loc=ar-EG res=مرحبا dir=rtl/rtl layout=0xa2 dpi=420/420 density=2.63 dim=263 ori=port w=411 h=914 sw=411 cb=3 bc=2"}}
       timeout_ms: 10000
   - set_locale:
       locale: en-US
   - wait_for:
-      selector: {id: label}
-      text: {contains: "loc=en-US res=Hello dir=ltr/ltr layout=0x62 dpi=420/420 density=2.63 dim=263 ori=port w=411 h=914 sw=411 cb=4 bc=3"}
+      selector: {id: label, text: {contains: "loc=en-US res=Hello dir=ltr/ltr layout=0x62 dpi=420/420 density=2.63 dim=263 ori=port w=411 h=914 sw=411 cb=4 bc=3"}}
       timeout_ms: 10000
   - service_ctl:
       module: ui
@@ -57,20 +53,17 @@ steps:
         op: set_density
         density_dpi: 320
   - wait_for:
-      selector: {id: label}
-      text: {contains: "loc=en-US res=Hello dir=ltr/ltr layout=0x63 dpi=320/320 density=2.00 dim=200 ori=port w=540 h=1200 sw=540 cb=5 bc=3"}
+      selector: {id: label, text: {contains: "loc=en-US res=Hello dir=ltr/ltr layout=0x63 dpi=320/320 density=2.00 dim=200 ori=port w=540 h=1200 sw=540 cb=5 bc=3"}}
       timeout_ms: 10000
   - set_density:
       density_dpi: 420
   - wait_for:
-      selector: {id: label}
-      text: {contains: "loc=en-US res=Hello dir=ltr/ltr layout=0x62 dpi=420/420 density=2.63 dim=263 ori=port w=411 h=914 sw=411 cb=6 bc=3"}
+      selector: {id: label, text: {contains: "loc=en-US res=Hello dir=ltr/ltr layout=0x62 dpi=420/420 density=2.63 dim=263 ori=port w=411 h=914 sw=411 cb=6 bc=3"}}
       timeout_ms: 10000
   - rotate:
       orientation: landscape
   - wait_for:
-      selector: {id: label}
-      text: {contains: "ori=land w=914 h=411 sw=411 cb=7 bc=3"}
+      selector: {id: label, text: {contains: "ori=land w=914 h=411 sw=411 cb=7 bc=3"}}
       timeout_ms: 10000
   - service_ctl:
       module: ui
@@ -84,8 +77,7 @@ steps:
         width: 1080
         height: 2400
   - wait_for:
-      selector: {id: label}
-      text: {contains: "ori=port w=411 h=914 sw=411"}
+      selector: {id: label, text: {contains: "ori=port w=411 h=914 sw=411"}}
       timeout_ms: 10000
   - assert_log:
       tag: AcosEmuConfig
@@ -94,5 +86,4 @@ steps:
         - "config loc=ar-EG res=مرحبا dir=rtl/ltr layout=0xa2"
         - "locale_broadcast count=2 action=android.intent.action.LOCALE_CHANGED"
         - "config loc=en-US res=Hello dir=ltr/ltr layout=0x63 dpi=320/320"
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

@@ -38,8 +38,7 @@ steps:
       timestamp: "2035-06-15T12:34:56Z"
       timezone: Asia/Tokyo
   - wait_for:
-      selector: {id: label}
-      text: {regex: '^tz=Asia/Tokyo date=2035-06-15 21:34 auto_tz=0 auto_t=0 tz_rx=1 time_rx=1 order=TZ,TIME jumps=1 java_ok=true native_ok=true mono_ok=true$'}
+      selector: {id: label, text: {regex: '^tz=Asia/Tokyo date=2035-06-15 21:34 auto_tz=0 auto_t=0 tz_rx=1 time_rx=1 order=TZ,TIME jumps=1 java_ok=true native_ok=true mono_ok=true$'}}
       timeout_ms: 10000
   - assert_text:
       selector: {id: label}
@@ -57,8 +56,7 @@ steps:
           auto_time: 0
           broadcasts_dispatched: [android.intent.action.TIME_SET]
   - wait_for:
-      selector: {id: label}
-      text: {regex: '^tz=Asia/Tokyo date=2040-01-02 12:04 auto_tz=0 auto_t=0 tz_rx=1 time_rx=2 order=TZ,TIME,TIME jumps=2 java_ok=true native_ok=true mono_ok=true$'}
+      selector: {id: label, text: {regex: '^tz=Asia/Tokyo date=2040-01-02 12:04 auto_tz=0 auto_t=0 tz_rx=1 time_rx=2 order=TZ,TIME,TIME jumps=2 java_ok=true native_ok=true mono_ok=true$'}}
       timeout_ms: 10000
   - assert_text:
       selector: {id: label}
@@ -76,5 +74,4 @@ steps:
         - '^label tz=Asia/Tokyo date=2035-06-15 21:34 auto_tz=0 auto_t=0 tz_rx=1 time_rx=1 order=TZ,TIME jumps=1 java_ok=true native_ok=true mono_ok=true$'
         - '^time_rx count=2$'
         - '^label tz=Asia/Tokyo date=2040-01-02 12:04 auto_tz=0 auto_t=0 tz_rx=1 time_rx=2 order=TZ,TIME,TIME jumps=2 java_ok=true native_ok=true mono_ok=true$'
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

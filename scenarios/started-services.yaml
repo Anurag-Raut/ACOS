@@ -150,5 +150,4 @@ steps:
         - '^started onStartCommand id=1 flags=0 cmd=first$'
         - '^started onStartCommand id=2 flags=0 cmd=second$'
         - '^started onDestroy$'
-  - assert_no_crash:
-      timeout_ms: 5000
+  - assert_no_crash: {}

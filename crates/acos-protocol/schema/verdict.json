@@ -196,6 +196,7 @@
       "description": "The display a session renders to.\n\n`none` is headless: capture/observe must return `NO_DISPLAY` instead of silently allocating a surface.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "No display at all (headless logic/storage tests).",
           "properties": {
             "mode": {
@@ -211,6 +212,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Offscreen software surface with an explicit size and density.",
           "properties": {
             "density_dpi": {

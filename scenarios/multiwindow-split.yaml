@@ -272,5 +272,4 @@ steps:
       selector: {id: main_split, text: {exact: "top=false topcb=0 focus=true taps=3"}}
       timeout_ms: 10000
 
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

@@ -86,5 +86,4 @@ steps:
       expect:
         value:
           components: []
-  - assert_no_crash:
-      timeout_ms: 5000
+  - assert_no_crash: {}

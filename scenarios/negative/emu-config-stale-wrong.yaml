@@ -14,14 +14,12 @@ expect_error: {code: ASSERTION_FAILED}
 steps:
   - launch: {activity: dev.acos.fixtures.emuconfigprobe/.MainActivity, clear_state: true}
   - wait_for:
-      selector: {id: label}
-      text: {contains: "loc=en-US res=Hello dir=ltr/ltr"}
+      selector: {id: label, text: {contains: "loc=en-US res=Hello dir=ltr/ltr"}}
       timeout_ms: 10000
   - set_locale:
       locale: fr-FR
   - wait_for:
-      selector: {id: label}
-      text: {contains: "loc=fr-FR res=Bonjour"}
+      selector: {id: label, text: {contains: "loc=fr-FR res=Bonjour"}}
       timeout_ms: 10000
   - assert_text:
       selector: {id: label}

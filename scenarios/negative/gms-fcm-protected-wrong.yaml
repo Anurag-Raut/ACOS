@@ -65,5 +65,4 @@ steps:
   - assert_text:
       selector: {id: report}
       text: {contains: "push-private id=push-msg-1 from=test-sender data=alpha=one,beta=two receiver=private private=1"}
-  - assert_no_crash:
-      timeout_ms: 5000
+  - assert_no_crash: {}
