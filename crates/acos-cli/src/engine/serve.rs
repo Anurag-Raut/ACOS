@@ -697,11 +697,15 @@ impl ServeEngine {
         }
 
         match tool {
-            "acos_launch" => self.call_launch(&request_id, &id, args, ctx, explicit),
+            "acos_launch" => {
+                let envelope = self.call_launch(&request_id, &id, args, ctx, explicit);
+                self.classify_debugger_stop(&id, envelope)
+            }
             "acos_destroy" => self.call_destroy(&request_id, &id, args, ctx),
             "panel_touch" | "panel_key" | "panel_text" | "panel_rotate" | "panel_capability" => {
                 if let Some(held) = held {
-                    return self.call_panel(&request_id, &id, &held, tool, args);
+                    let envelope = self.call_panel(&request_id, &id, &held, tool, args);
+                    return self.classify_debugger_stop(&id, envelope);
                 }
                 art_failure(
                     &request_id,
@@ -714,7 +718,9 @@ impl ServeEngine {
             }
             _ => {
                 if let Some(held) = art_target {
-                    return self.call_art(&request_id, &id, &held, tool, args, &ctx.allowed_roots);
+                    let envelope =
+                        self.call_art(&request_id, &id, &held, tool, args, &ctx.allowed_roots);
+                    return self.classify_debugger_stop(&id, envelope);
                 }
                 // Decide which engine owns this id without guessing: an
                 // explicit engine wins, otherwise only a session this daemon
@@ -743,9 +749,85 @@ impl ServeEngine {
                          frozen Rust VM.",
                     );
                 }
-                self.call_legacy(&request_id, &id, tool, args, ctx)
+                let envelope = self.call_legacy(&request_id, &id, tool, args, ctx);
+                self.classify_debugger_stop(&id, envelope)
             }
         }
+    }
+
+    /// While a JDWP debugger is attached, a request that times out is reported
+    /// as `STOPPED_BY_DEBUGGER` instead of a false app timeout/ANR. A settled
+    /// observation that timed out also carries the marker so callers know why.
+    fn classify_debugger_stop(&self, id: &str, mut envelope: Envelope) -> Envelope {
+        let attached = self.adb.get().is_some_and(|adb| adb.jdwp_attached(id));
+        if !attached {
+            return envelope;
+        }
+        if let Some(error) = envelope.error() {
+            if !matches!(error.code, ErrorCode::Timeout | ErrorCode::AppNotResponding) {
+                return envelope;
+            }
+            let mut details = error.details.clone().unwrap_or_else(|| json!({}));
+            if !details.is_object() {
+                details = json!({"detail": details});
+            }
+            if let Some(object) = details.as_object_mut() {
+                object.insert("reason".into(), json!("stopped_by_debugger"));
+                object.insert("stopped_by_debugger".into(), json!(true));
+                object.insert("original_code".into(), json!(error.code.as_str()));
+                object.insert("original_message".into(), json!(error.message));
+            }
+            let new_error = ProtocolError::new(
+                ErrorCode::StoppedByDebugger,
+                "a debugger is attached; the app did not answer; it may be stopped at a breakpoint",
+            )
+            .with_details(details);
+            let mut rebuilt = Envelope::failure(
+                envelope.request_id().to_string(),
+                envelope.backend(),
+                envelope.fidelity(),
+                new_error,
+                envelope.metrics(),
+            );
+            if let Some(session_id) = envelope.session_id() {
+                rebuilt = rebuilt.with_session_id(session_id.to_string());
+            }
+            if let Some(isolation) = envelope.isolation() {
+                rebuilt = rebuilt.with_isolation(isolation);
+            }
+            if let Some(frame) = envelope.frame() {
+                rebuilt = rebuilt.with_frame(frame.clone());
+            }
+            if let Some(evidence) = envelope.evidence() {
+                rebuilt = rebuilt.with_evidence(evidence.clone());
+            }
+            if !envelope.capabilities_used().is_empty() {
+                rebuilt =
+                    rebuilt.with_capabilities(envelope.capabilities_used().iter().cloned());
+            }
+            if let Some(result) = envelope.result() {
+                rebuilt = rebuilt.with_value_result(result.clone());
+            }
+            envelope = rebuilt;
+        } else if let Some(result) = envelope.result_mut() {
+            let unsettled = result.pointer("/settle/settled").and_then(Value::as_bool)
+                == Some(false);
+            if unsettled {
+                if let Some(object) = result.as_object_mut() {
+                    object.insert("stopped_by_debugger".into(), json!(true));
+                }
+                if let Some(settle) = result.get_mut("settle").and_then(Value::as_object_mut) {
+                    settle.insert(
+                        "warning".into(),
+                        json!(
+                            "a debugger is attached; the app did not answer; it may be stopped at \
+                             a breakpoint"
+                        ),
+                    );
+                }
+            }
+        }
+        envelope
     }
 
     // -- launch ------------------------------------------------------------ //
@@ -1474,6 +1556,20 @@ impl ServeEngine {
             },
         };
         let parked = self.parked_guests().remove(id);
+        let wait_for_debugger = args
+            .get("wait_for_debugger")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (jdwp_control, jdwp_prepared) = match self.adb.get() {
+            Some(adb) => match adb.jdwp_control_for(id) {
+                Ok((path, fresh)) => (Some(path), Some(fresh)),
+                Err(error) => {
+                    eprintln!("acos serve: adb: jdwp control socket for {id}: {error}");
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
         match ArtSession::start_with_apks_session_and_rn(
             &apk,
             &extra_apks,
@@ -1492,6 +1588,8 @@ impl ServeEngine {
             None,
             parked.as_ref().map(|parked| parked.data.path()),
             &app_files,
+            jdwp_control.as_deref(),
+            wait_for_debugger,
         ) {
             Ok(mut session) => {
                 let parked_args = parked.map(|parked| {
@@ -1514,12 +1612,21 @@ impl ServeEngine {
                         // native-crash record) as it tears down, i.e. after the
                         // reply the engine already classified; closing first and
                         // re-reading is what makes the record complete.
-                        let data = parked_args.is_some().then(|| session.take_app_data()).flatten();
+                        let data = session.take_app_data();
                         let evidence = session.keep_launch_failure_evidence(&error);
-                        if let (Some(args), Some(data)) = (parked_args, data) {
+                        if let Some(data) = data {
                             let failed_log = session.log_batch(0).ok();
-                            self.parked_guests()
-                                .insert(id.to_string(), adb_ops::ParkedGuest { data, args, failed_log });
+                            self.parked_guests().insert(
+                                id.to_string(),
+                                adb_ops::ParkedGuest {
+                                    data,
+                                    args: parked_args.unwrap_or_else(|| json!({})),
+                                    failed_log,
+                                },
+                            );
+                        }
+                        if let (Some(adb), Some(fresh)) = (self.adb.get(), jdwp_prepared) {
+                            adb.abort_prepared(id, fresh);
                         }
                         return art_error_with_launch_evidence(
                             request_id,
@@ -1580,8 +1687,12 @@ impl ServeEngine {
                 reply
             }
             Err(error) => {
-                if let Some(parked) = parked {
+                if let Some(mut parked) = parked {
+                    parked.failed_log = Some(super::art::read_log_dump(&artifacts, 0));
                     self.parked_guests().insert(id.to_string(), parked);
+                }
+                if let (Some(adb), Some(fresh)) = (self.adb.get(), jdwp_prepared) {
+                    adb.abort_prepared(id, fresh);
                 }
                 // Structured, and never a silent fallback to the Rust VM.
                 art_error(request_id, Some(id), trust, &error)

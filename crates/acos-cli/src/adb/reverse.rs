@@ -1,8 +1,8 @@
 //! `adb reverse tcp:P tcp:P`: the guest's `localhost:P` reaches the Host's.
 //!
 //! The Session network's `hostport` control opens a Host loopback port under its
-//! own number, so both ports must be equal. `adb forward` has no counterpart: no
-//! path leads from the Host into a Session's network.
+//! own number, so both ports must be equal. `adb forward tcp:N tcp:M` is the
+//! other direction and lives in `forward.rs`.
 
 use std::io;
 use std::sync::Arc;

@@ -493,6 +493,13 @@
           "type": "string"
         },
         {
+          "description": "The guest process is stopped at a breakpoint or suspend in an attached debugger.",
+          "enum": [
+            "STOPPED_BY_DEBUGGER"
+          ],
+          "type": "string"
+        },
+        {
           "description": "An assertion ran and did not hold.",
           "enum": [
             "ASSERTION_FAILED"

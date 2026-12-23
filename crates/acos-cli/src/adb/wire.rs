@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::os::fd::AsRawFd;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ const ID_CLOSE_STDIN: u8 = 3;
 /// The features this endpoint serves. The client falls back to the protocol 1
 /// forms of file sync for every feature that is not named.
 const BANNER: &str = "device::ro.product.name=acos_art;ro.product.model=ACOS ART;\
-                      ro.product.device=acos;features=shell_v2,cmd";
+                      ro.product.device=acos;features=shell_v2,cmd,track_app";
 
 struct Packet {
     command: u32,
@@ -203,6 +204,16 @@ pub(super) enum Service {
     Shell { command: String, framing: Framing },
     Sync,
     Reverse(String),
+    /// `jdwp`: the PID list of debuggable guest processes.
+    JdwpList,
+    /// `jdwp:<pid>`: attach a debugger stream to that guest process.
+    Jdwp(u32),
+    /// `tcp:<port>`: a connection to the guest's `127.0.0.1:<port>`.
+    Tcp(u16),
+    /// `track-jdwp`: length-prefixed PID list updates.
+    TrackJdwp,
+    /// `track-app`: length-prefixed `AppProcesses` protobuf updates.
+    TrackApp,
     /// A service whose whole answer is this text.
     Text(&'static str),
 }
@@ -212,22 +223,37 @@ pub(super) enum Service {
 /// [`super::shell::COMMANDS`]. A service without an arm is refused with `CLSE`,
 /// which the client reports as `error: closed`.
 pub(super) fn parse_service(name: &str) -> Option<Service> {
-    let (head, rest) = name.split_once(':')?;
+    let (head, rest) = match name.split_once(':') {
+        Some((head, rest)) => (head, Some(rest)),
+        None => (name, None),
+    };
     let mut options = head.split(',');
     match options.next()? {
         "shell" => Some(Service::Shell {
-            command: rest.to_string(),
+            command: rest?.to_string(),
             framing: if options.any(|option| option == "v2") {
                 Framing::ShellV2
             } else {
                 Framing::Raw
             },
         }),
-        "exec" => Some(Service::Shell { command: rest.to_string(), framing: Framing::Raw }),
-        "sync" => Some(Service::Sync),
-        "reverse" => Some(Service::Reverse(rest.to_string())),
-        "root" => Some(Service::Text("adbd cannot run as root in an ACOS session\n")),
-        "remount" => Some(Service::Text("remount failed: ACOS system files are read-only\n")),
+        "exec" => Some(Service::Shell { command: rest?.to_string(), framing: Framing::Raw }),
+        "sync" if rest.is_some_and(str::is_empty) => Some(Service::Sync),
+        "reverse" => Some(Service::Reverse(rest?.to_string())),
+        "root" => rest.map(|_| Service::Text("adbd cannot run as root in an ACOS session\n")),
+        "remount" => {
+            rest.map(|_| Service::Text("remount failed: ACOS system files are read-only\n"))
+        }
+        "jdwp" => match rest {
+            None => Some(Service::JdwpList),
+            Some(pid) => pid.parse::<u32>().ok().map(Service::Jdwp),
+        },
+        "tcp" => rest
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port > 0)
+            .map(Service::Tcp),
+        "track-jdwp" if rest.is_none() => Some(Service::TrackJdwp),
+        "track-app" if rest.is_none() => Some(Service::TrackApp),
         _ => None,
     }
 }
@@ -322,6 +348,124 @@ fn run_service(service: Service, stream: &mut Stream, device: &Arc<Device>) -> i
         }
         Service::Sync => super::files::sync(device, stream),
         Service::Reverse(request) => super::reverse::handle(&request, device, stream),
+        Service::JdwpList => {
+            let list = super::jdwp::jdwp_pid_list(&device.jdwp.list());
+            stream.write_raw(&list)
+        }
+        Service::Jdwp(pid) => {
+            let Some((fd, guard)) = device.jdwp.connect(pid) else {
+                return Ok(());
+            };
+            let _attached = guard;
+            bridge_fd(stream, fd)
+        }
+        Service::Tcp(port) => super::forward::tcp(port, device, stream),
+        Service::TrackJdwp => track_processes(device, stream, false),
+        Service::TrackApp => track_processes(device, stream, true),
         Service::Text(text) => stream.write_raw(text.as_bytes()),
+    }
+}
+
+/// Serve `track-jdwp` / `track-app`: a length-prefixed message on connect and
+/// on every process-list change, while the client keeps the stream open.
+fn track_processes(device: &Arc<Device>, stream: &mut Stream, app: bool) -> io::Result<()> {
+    let mut last = Vec::new();
+    loop {
+        let processes = device.jdwp.list();
+        let payload = if app {
+            super::jdwp::app_processes_proto(&processes)
+        } else {
+            super::jdwp::jdwp_pid_list(&processes)
+        };
+        let mut message = format!("{:04x}", payload.len()).into_bytes();
+        message.extend_from_slice(&payload);
+        if message != last {
+            stream.write_raw(&message)?;
+            last = message;
+        }
+        match stream.input.try_recv() {
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) | Ok(_) => return Ok(()),
+        }
+        device.jdwp.wait_change(Duration::from_millis(100));
+    }
+}
+
+/// Bridge a guest fd (a JDWP socketpair or a forwarded guest port) to one adb
+/// stream in both directions.
+pub(super) fn bridge_fd(stream: &mut Stream, guest: std::os::fd::OwnedFd) -> io::Result<()> {
+    let fd = guest.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 {
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+    let mut to_guest: Vec<u8> = Vec::new();
+    let mut guest_open = true;
+    loop {
+        let mut client_closed = false;
+        loop {
+            match stream.input.try_recv() {
+                Ok(chunk) => {
+                    write_packet(&stream.writer, A_OKAY, stream.local, stream.remote, &[])?;
+                    to_guest.extend_from_slice(&chunk);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    client_closed = true;
+                    break;
+                }
+            }
+        }
+        while !to_guest.is_empty() {
+            let n = unsafe { libc::write(fd, to_guest.as_ptr().cast(), to_guest.len()) };
+            if n > 0 {
+                to_guest.drain(..n as usize);
+            } else if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                guest_open = false;
+                break;
+            } else {
+                break;
+            }
+        }
+        if client_closed || !guest_open {
+            return Ok(());
+        }
+        let mut events = libc::POLLIN as i16;
+        if !to_guest.is_empty() {
+            events |= libc::POLLOUT as i16;
+        }
+        let mut pfd = libc::pollfd { fd, events, revents: 0 };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
+        if ready > 0 {
+            if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                let mut buf = [0u8; 16384];
+                loop {
+                    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n > 0 {
+                        stream.write_raw(&buf[..n as usize])?;
+                    } else if n == 0 {
+                        guest_open = false;
+                        break;
+                    } else {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if err.kind() == io::ErrorKind::WouldBlock {
+                            break;
+                        }
+                        guest_open = false;
+                        break;
+                    }
+                }
+            }
+        }
     }
 }

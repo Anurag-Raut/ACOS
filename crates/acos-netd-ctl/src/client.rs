@@ -666,6 +666,16 @@ impl Client {
         r.status.take().ok_or_else(|| no_payload(&r))
     }
 
+    /// Start (or reuse) the session's Host Unix socket that dials
+    /// `127.0.0.1:<port>` inside the session netns.
+    pub fn guest_port(&mut self, session: &str, port: u16) -> Result<String, ProtoError> {
+        let mut r = self.request(&Request::GuestPort {
+            session: session.to_string(),
+            port,
+        })?;
+        r.socket.take().ok_or_else(|| no_payload(&r))
+    }
+
     /// Kill `pasta` on purpose (fail-closed proof). `hold` keeps the relay down
     /// until the next `ensure_up`.
     pub fn kill_pasta(&mut self, hold: bool) -> Result<(), ProtoError> {

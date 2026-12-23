@@ -770,7 +770,7 @@ struct SecondaryShared {
     /// U3: current display rotation a late-spawned process boots at.
     rotation: Arc<AtomicU8>,
     media_shim: Option<PathBuf>,
-    media_session_props: Option<PathBuf>,
+    session_props: Option<PathBuf>,
     app_data: PathBuf,
     net_session: Option<String>,
     net_join_token_file: Option<PathBuf>,
@@ -904,7 +904,7 @@ impl SecondaryShared {
         if let Some(ref media_shim) = self.media_shim {
             sb.ro_bind(media_shim, "/data/shim/libacos_media.so");
         }
-        if let Some(ref media_props) = self.media_session_props {
+        if let Some(ref media_props) = self.session_props {
             sb.ro_bind(media_props, "/data/acos.properties");
         }
         // The **same** sockets directory as the primary (both guests write to
@@ -938,6 +938,9 @@ impl SecondaryShared {
             sb.env("ACOS_TEST_FINISH_DELAY_MS", &v);
         }
         sb.env("ACOSLAUNCH_RESUME_MS", &self.resume_ms.to_string());
+        if std::env::var_os("ACOSLAUNCH_WAIT_FOR_DEBUGGER").is_some() {
+            sb.env("ACOSLAUNCH_WAIT_FOR_DEBUGGER", "1");
+        }
         // MPROC7 (ADR-0029 amendment): this process's first launch is a
         // host-built `ClientTransaction` (system_server owns the activity
         // token); the guest waits for it instead of marshalling its own.
@@ -2482,22 +2485,58 @@ pub(crate) fn launch_session(
     install_session_panic_hook(&out);
 
     crate::Props::for_launch()?.write(&root.data.join(crate::props::PROPS_FILE))?;
-    let (media_shim, media_session_props) = if media_playback_real {
-        if session_dir.is_some() || std::env::var_os("ACOS_ZYGOTE_APP").is_some() {
+    // W-JDWP: opt-in only. A host caller sets ACOS_JDWP_CONTROL to the JDWP
+    // control socket; only a debuggable package may enable the stock ART
+    // adbconnection provider. Without the variable, no JDWP flag, thread or
+    // socket is created.
+    const FLAG_DEBUGGABLE: i32 = 1 << 1;
+    let package_debuggable = installed
+        .as_ref()
+        .is_some_and(|state| (state.app().flags & FLAG_DEBUGGABLE) != 0);
+    let jdwp_control = std::env::var("ACOS_JDWP_CONTROL")
+        .ok()
+        .filter(|path| !path.is_empty());
+    let jdwp_enabled = match &jdwp_control {
+        Some(path) if package_debuggable => {
+            eprintln!("acos-art: launch: JDWP enabled (adbconnection, control socket {path})");
+            true
+        }
+        Some(path) => {
+            eprintln!(
+                "acos-art: launch: JDWP refused: package {package} is not debuggable \
+                 (control socket {path} ignored)"
+            );
+            false
+        }
+        None => false,
+    };
+    let (media_shim, session_props) = if media_playback_real || jdwp_enabled {
+        if media_playback_real
+            && (session_dir.is_some() || std::env::var_os("ACOS_ZYGOTE_APP").is_some())
+        {
             return Err(Error::Layout(
                 "media.playback:real needs the exec launch path: the zygote seams \
                  (ACOS_ZYGOTE_SESSION, ACOS_ZYGOTE_APP) do not carry the codec bridge"
                     .into(),
             ));
         }
-        let shim = crate::app::build_media_shim(root)?;
+        let shim = if media_playback_real {
+            Some(crate::app::build_media_shim(root)?)
+        } else {
+            None
+        };
         let mut props = crate::Props::for_launch()?;
-        props.set("acos.media.codecs", "1");
-        props.set("debug.stagefright.c2-poolmask", "655360");
-        props.set("media.stagefright.extractremote", "false");
+        if media_playback_real {
+            props.set("acos.media.codecs", "1");
+            props.set("debug.stagefright.c2-poolmask", "655360");
+            props.set("media.stagefright.extractremote", "false");
+        }
+        if jdwp_enabled {
+            props.set("init.svc.adbd", "running");
+        }
         let props_path = run.path().join(crate::props::PROPS_FILE);
         props.write(&props_path)?;
-        (Some(shim), Some(props_path))
+        (shim, Some(props_path))
     } else {
         (None, None)
     };
@@ -3174,6 +3213,11 @@ pub(crate) fn launch_session(
         argv.extend(heap_argv.iter().cloned());
     }
     // Options before the `-cp <dex> <class>` triple (the Z3 seam keeps them).
+    if jdwp_enabled {
+        argv.push("-XjdwpProvider:adbconnection".into());
+        argv.push("-Xcompiler-option".into());
+        argv.push("--debuggable".into());
+    }
     let image_prefix = argv.len();
     argv.extend(vec![
         "-cp".into(),
@@ -3324,7 +3368,7 @@ pub(crate) fn launch_session(
         control_session: control_session.clone(),
         rotation: Arc::clone(&shared_rotation),
         media_shim: media_shim.clone(),
-        media_session_props: media_session_props.clone(),
+        session_props: session_props.clone(),
         app_data: app_data.clone(),
         net_session: net_session_id.clone(),
         net_join_token_file: net_join_token_file.clone(),
@@ -3456,8 +3500,14 @@ pub(crate) fn launch_session(
     if let Some(ref media_shim) = media_shim {
         sb.ro_bind(media_shim, "/data/shim/libacos_media.so");
     }
-    if let Some(ref media_props) = media_session_props {
+    if let Some(ref media_props) = session_props {
         sb.ro_bind(media_props, "/data/acos.properties");
+    }
+    if jdwp_enabled {
+        if let Some(path) = &jdwp_control {
+            sb.rw_bind(path, "/data/jdwp-control.sock");
+            sb.env("ACOS_JDWP_SOCKET", "/data/jdwp-control.sock");
+        }
     }
     if media_shim.is_some() {
         sb.env(
@@ -3482,6 +3532,9 @@ pub(crate) fn launch_session(
     sb.env("ACOS_CONTROL_SESSION", &control_session);
     sb.env("ACOS_CONTROL_GENERATION", "0");
     sb.env("ACOSLAUNCH_RESUME_MS", &resume_ms.to_string());
+    if std::env::var_os("ACOSLAUNCH_WAIT_FOR_DEBUGGER").is_some() {
+        sb.env("ACOSLAUNCH_WAIT_FOR_DEBUGGER", "1");
+    }
     // LAUNCHEXTRAS: the host-built Intent bytes, unmarshalled by the guest's
     // first `LaunchActivityItem` (never rebuilt there from loose fields).
     if let Some(hex) = &launch_intent_hex {
@@ -3872,7 +3925,10 @@ pub(crate) fn launch_session(
         },
     )?;
     let pid = child.id() as i32;
-    if session_dir.is_none() {
+    // On the relay arm the launcher's child is the `acos-netd run` proxy; the
+    // guest session (bwrap + dalvikvm) is the supervisor's child. Report and
+    // monitor the real guest group so `pidof`/JDWP and teardown see the guest.
+    let guest_pid = if session_dir.is_none() {
         let Some(uid) = primary_uid else {
             return Err(Error::Layout(format!(
                 "primary package {package} has no package-manager uid"
@@ -3890,7 +3946,10 @@ pub(crate) fn launch_session(
             pid
         };
         authorized_listeners.register(listener, 0, package.clone(), uid, Some(listener_pid));
-    }
+        listener_pid
+    } else {
+        pid
+    };
     crate::stage("guest-spawned");
     // Bounded capture (R1): a guest that loops on printf costs at most the cap.
     let cap = stream_cap_from_env();
@@ -3994,7 +4053,7 @@ pub(crate) fn launch_session(
     // The launcher's own ceiling (ACOS_ART_RSS_MAX, default 2 GiB).
     let dog = MemoryWatchdog::from_env();
     if let Some(d) = &dog {
-        d.arm_process_group(pid);
+        d.arm_process_group(guest_pid);
     }
 
     let mut timed_out = false;
@@ -4010,7 +4069,7 @@ pub(crate) fn launch_session(
             opts.density_dpi,
             &boot_image_report,
             &mut child,
-            pid,
+            guest_pid,
             &mut cgroup,
             &live,
             &probe_state,

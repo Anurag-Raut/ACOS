@@ -769,6 +769,17 @@ public final class LaunchMain {
         int runtime = initAndroidRuntime(sPkg);
         if (runtime < 0) throw new IllegalStateException("initAndroidRuntime -> " + runtime);
         System.out.println("ACOSLAUNCH MARK android-runtime ready rc=" + runtime);
+        if ("1".equals(System.getenv("ACOSLAUNCH_WAIT_FOR_DEBUGGER"))) {
+            System.out.println("ACOSLAUNCH MARK wait-for-debugger");
+            System.out.flush();
+            try {
+                android.os.Debug.waitForDebugger();
+            } catch (Throwable t) {
+                System.out.println("ACOSLAUNCH WARN wait-for-debugger failed " + unwrap(t));
+            }
+            System.out.println("ACOSLAUNCH MARK debugger-connected");
+            System.out.flush();
+        }
         // AOSP's process bootstrap: `ActivityThread.main` runs
         // `initializeMainlineModules()` once per app process, before
         // `Looper.prepareMainLooper()`/`attach()` and therefore long before

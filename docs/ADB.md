@@ -108,13 +108,72 @@ saved launch options.
 | `reverse:` | `reverse:forward:<remote>;<local>`, `list-forward`, `killforward:<spec>`, `killforward-all` |
 | `root:` | text refusal: `adbd cannot run as root in an ACOS session` |
 | `remount:` | text refusal: ACOS system files are read-only |
+| `jdwp` | newline-separated Host PIDs of debuggable guest processes |
+| `jdwp:<pid>` | bidirectional JDWP stream to the debuggable guest with Host PID `<pid>` |
+| `tcp:<port>` | connection to `127.0.0.1:<port>` inside the guest's Session network |
+| `track-jdwp` | 4-hex length-prefixed PID list stream |
+| `track-app` | 4-hex length-prefixed `adb.proto.AppProcesses` protobuf stream |
 
-`adb forward` (Host to guest) is not supported: no Host path reaches a
-Session network. `adb reverse tcp:P tcp:P` works for a live guest when both
-ports are equal; it opens a Host loopback port through the network module and
-reopens it on the next launch. `reverse:forward:tcp:A;tcp:B` with `A != B`
-fails with a clear `FAIL` message. Unknown service names, including `jdwp:`
-and `track-jdwp`, close the stream.
+`adb forward tcp:N jdwp:<pid>` works: the adb server accepts the forward and
+opens the device service `jdwp:<pid>` when a debugger connects.
+`adb forward tcp:N tcp:M` reaches a `ServerSocket` listening on `127.0.0.1:M`
+in the running guest when the guest has the network module. The network relay
+supervisor runs a forwarder inside the Session network namespace; the device
+service bridges to it over a private Unix socket, so the guest port stays
+inside the Session and nothing else on the Host is reachable. The forwarder
+dies with the Session. `adb forward --list`, `--remove` and `--remove-all`
+manage the Host listener. Other forward targets are not supported: the device
+closes unknown services. `adb reverse tcp:P tcp:P` works for a live
+guest when both ports are equal; it opens a Host loopback port through the
+network module and reopens it on the next launch.
+`reverse:forward:tcp:A;tcp:B` with `A != B` fails with a clear `FAIL`
+message. Unknown service names close the stream.
+
+## JDWP debugging
+
+JDWP is opt-in with `--adb`. `acos-art` adds `-XjdwpProvider:adbconnection`
+and `-Xcompiler-option --debuggable` only when the installed package has
+`FLAG_DEBUGGABLE`. Without `--adb`, no control socket, no JDWP flag, and no
+`ADB-JDWP Connection Control Thread` exists. A non-debuggable package starts
+normally, but `adb jdwp` omits it, `libadbconnection.so` and `libjdwp.so` are
+not loaded, and `jdb` attach fails.
+
+`acos serve --adb` plays adbd: the guest's stock `libadbconnection.so`
+connects to the abstract `@jdwp-control` socket, redirected by `artshim.so` to
+the device control socket, sends `ProcessInfo`, and accepts a socketpair fd
+over `SCM_RIGHTS`. The Session Controller reports the Host PID everywhere
+(`jdwp`, `track-jdwp`, `track-app`, `jdwp:<pid>`), matching
+`adb shell pidof`.
+
+```bash
+export ANDROID_ADB_SERVER_PORT=5153
+acos serve --adb --json &
+adb install -r fixtures/build/apps/hello-views.apk
+adb shell am start -n dev.acos.fixtures.helloviews/.MainActivity
+adb jdwp
+adb track-jdwp
+adb track-app
+PID=$(adb jdwp | head -1)
+adb forward tcp:8700 jdwp:$PID
+jdb -attach localhost:8700
+```
+
+`am start -D` force-stops an already-running app and starts a fresh guest that
+waits for a debugger before the activity's `onCreate` (as ActivityManager does
+through `setDebugApp`). Without `-W` the command returns after the start
+request like stock `am start`; `-W` waits and prints the stock launch lines.
+`Debug.waitForDebugger()` in app code also waits until a debugger attaches.
+While a debugger is attached and a request times out, `acos serve` reports
+`STOPPED_BY_DEBUGGER` (status `blocked`, class `harness`,
+`details.stopped_by_debugger: true`) with the message `a debugger is attached;
+the app did not answer; it may be stopped at a breakpoint`, instead of
+`TIMEOUT` or `APP_NOT_RESPONDING`; a settled observation that timed out carries
+`result.stopped_by_debugger: true`. Resume or detach the debugger and retry. An
+attached debugger with a responsive app gives the normal result.
+
+Limits: only the stock JDWP provider is supported. `--suspend` is not parsed.
+`track-app` carries `pid`, `debuggable`, `profileable`, and `architecture`.
+Native debugging and method tracing are not implemented.
 
 The sync service advertises no feature flags, so the client uses v1 `STAT`.
 `STAT` returns the v1 16-byte record; `LSTAT_V2` and `STAT_V2` fail with
@@ -132,13 +191,16 @@ other redirects) are refused with exit 127 rather than treated as literals.
 Commands:
 
 - `am start` / `am start-activity` (`-n`, `-a`, `-d`, `-t`, `-c`, `-p`, `-W`,
-  `-S`, `-f`, extras `-e`, `--es`, `--ei`, `--el`, `--ef`, `--ed`,
+  `-S`, `-D`, `-f`, extras `-e`, `--es`, `--ei`, `--el`, `--ef`, `--ed`,
   `--ez`, `--esa`), `am instrument` (`-w`, `-r`, `-e key value`,
   `--no-window-animation` / `--no_window_animation`, `--user`, `--abi`), `am
   force-stop`, `am broadcast`, `am monitor` refusal, and `monkey`. `am start`
   prints the same `Starting: Intent { ... }` text as Android and reports
   `Status: ok`, `LaunchState`, `Activity`, `TotalTime` and `Complete` with
-  `-W`. `am instrument` resolves the test package from the device package store
+  `-W`. Without `-W` it returns after the start request like stock Android and
+  the launch continues in the background. If that background launch fails, the
+  failed guest's log stays readable in `logcat` and the next guest command
+  returns `Error: Activity not started: ...`. `am instrument` resolves the test package from the device package store
   and routes to the one `acos test` seam (`crates/acos-cli/src/instrument.rs`);
   it prints the `am instrument -w -r` text with `-r`, the pretty stream without
   it, and exits 1 for a refused start. `-w` is required: an ACOS session cannot
@@ -237,11 +299,12 @@ was not built because the local dependency cache has no `ui-test-junit4` or
 There is one place to add an adb service and one place to add a shell
 command:
 
-- **New adb service** (for example JDWP `jdwp:<pid>` and `track-jdwp`): add
-  the name to `parse_service` in `crates/acos-cli/src/adb/wire.rs`, add a
-  `Service` variant, and handle it in `run_service`. A service that
-  `parse_service` does not return currently ends with `A_CLSE`; the transport
-  has no other service table.
+- **New adb service**: add the name to `parse_service` in
+  `crates/acos-cli/src/adb/wire.rs`, add a `Service` variant, and handle it in
+  `run_service`. JDWP services (`jdwp`, `jdwp:<pid>`, `track-jdwp`,
+  `track-app`) live in `crates/acos-cli/src/adb/jdwp.rs` and `wire.rs`. A
+  service that `parse_service` does not return currently ends with `A_CLSE`;
+  the transport has no other service table.
 - **New shell command** (for example `am instrument` in `am`): add the
   top-level name and handler to `COMMANDS` in `crates/acos-cli/src/adb/shell.rs`.
   Add subcommands in the matching `match` of the existing handler (for
@@ -261,6 +324,8 @@ No agent tool or protocol field changes are needed for either extension.
   globbing, background jobs, and arbitrary redirects are refused.
 - `adb logcat` reads the Session log only; buffers other than `main`,
   `system`, `crash`, `default` and `all` are refused.
-- `adb root` and `adb remount` always refuse. `adb forward` always fails.
+- `adb root` and `adb remount` always refuse. `adb forward` supports
+  `jdwp:<pid>` and `tcp:<port>` targets; `tcp:<port>` needs a running guest
+  with the network module. Other forward targets are not supported.
 - adb streams count as daemon activity; the idle timeout does not exit
   `acos serve --adb` while an adb stream is open.
