@@ -2447,7 +2447,13 @@ pub struct AmsState {
     /// ([`crate::host::ServiceHost::set_host_side_services`]).
     pub host_services: crate::service_bind::HostServices,
     pub alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
+    /// Active process state summaries (`AppExitInfoTracker.mActiveAppStateSummary`),
+    /// keyed by calling uid and pid.
+    pub process_state_summaries: BTreeMap<(u32, i32), Option<Vec<u8>>>,
 }
+
+/// `ActivityManagerService.MAX_STATE_DATA_SIZE`.
+const MAX_STATE_DATA_SIZE: usize = 128;
 
 /// Ceiling on queued spawn requests (a bounded queue, never unbounded growth).
 pub const MAX_SPAWN_REQUESTS: usize = 64;
@@ -5631,6 +5637,27 @@ pub fn dispatch_with_caller(
                     Value::Int(record.map(|r| r.kind).unwrap_or(0)),
                 ],
             ))]
+        }
+        "finishReceiver" => Vec::new(),
+        "setProcessStateSummary" => {
+            let state_data = match value(0) {
+                Some(Value::ByteArray(bytes)) => bytes.clone(),
+                _ => None,
+            };
+            if state_data
+                .as_ref()
+                .is_some_and(|bytes| bytes.len() > MAX_STATE_DATA_SIZE)
+            {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    "Data size is too large",
+                ));
+            }
+            state.process_state_summaries.insert(
+                (acos_parcel::calling_uid(), acos_parcel::calling_pid()),
+                state_data,
+            );
+            Vec::new()
         }
         _ => return Ok(None),
     };

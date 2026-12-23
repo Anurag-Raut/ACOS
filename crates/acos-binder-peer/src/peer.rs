@@ -42,7 +42,8 @@ use acos_services::{codes, exception, registry, ServiceError, ServiceHost};
 
 use crate::protocol::{
     Frame, F_DEATH, F_HELLO, F_REF, F_REP, F_REQ, F_RSP, F_TXN, F_UNREF, INTERFACE_TRANSACTION,
-    PING_TRANSACTION, PROTOCOL_VERSION, REF_RELEASE, RSP_DEAD, TF_ONE_WAY, TF_STATUS_CODE,
+    PING_TRANSACTION, PROTOCOL_VERSION, REF_RELEASE, RSP_DEAD, SUI_BRIDGE_TRANSACTION, TF_ONE_WAY,
+    TF_STATUS_CODE,
 };
 
 /// Bit 32 marks a driver wire handle (a Java local binder).
@@ -1797,6 +1798,22 @@ impl Peer {
         if frame.code == PING_TRANSACTION {
             // `IBinder::PING_TRANSACTION` is answered with an empty parcel; a
             // reply header here would make libbinder read garbage (E3G §0).
+            return Some(Frame::plain(
+                F_RSP,
+                frame.seq,
+                0,
+                frame.flags,
+                frame.target,
+                Vec::new(),
+            ));
+        }
+        if frame.code == SUI_BRIDGE_TRANSACTION
+            && frame.target & NODE_TAG != 0
+            && self
+                .host
+                .descriptor_of(BinderId(frame.target & !NODE_TAG))
+                == Some("android.app.IActivityManager")
+        {
             return Some(Frame::plain(
                 F_RSP,
                 frame.seq,
