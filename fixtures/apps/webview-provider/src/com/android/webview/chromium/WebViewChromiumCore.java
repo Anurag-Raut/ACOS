@@ -228,7 +228,7 @@ public final class WebViewChromiumCore {
     private int mPumpFrames;
     private int mPumpStable;
     private static final int PUMP_MAX_FRAMES = 40;
-    private static final int PUMP_MAX_STABLE = 8;
+    private static final int PUMP_MAX_STABLE = 2;
     private static final long PUMP_MAX_MS = 600;
     private final AtomicInteger mDraws = new AtomicInteger();
 
