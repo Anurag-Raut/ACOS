@@ -1,0 +1,103 @@
+version: 1
+name: widgets-lifecycle
+description: >-
+  The fixture widget provider is discovered, bound, rendered through the guest
+  launcher AppWidgetHost, resized, updated, tapped and removed.
+app: fixtures/build/apps/widget-probe.apk
+engine: art
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text]
+services:
+  - id: system.widgets
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 240000}
+steps:
+  - launch: {activity: dev.acos.fixtures.widgets/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: widget_status}, timeout_ms: 20000}
+  - assert_text: {selector: {id: widget_status}, text: {exact: "Widget fixture ready"}}
+  - service_ctl:
+      module: system.widgets
+      op: providers
+  - service_ctl:
+      module: system.widgets
+      op: add
+      args: {provider: dev.acos.fixtures.widgets.FixtureWidgetProvider, width: 320, height: 160}
+      expect:
+        value:
+          id: 1
+          widget:
+            bound: true
+            configured: true
+            update_period_ms: 1800000
+  - wait_for: {selector: {text: {exact: "Fixture Widget 1"}}, timeout_ms: 30000}
+  - assert_text: {selector: {id: widget_host_title}, text: {exact: "ACOS Widgets"}}
+  - assert_log:
+      tag: AcosWidgetFixture
+      patterns:
+        - "widget enabled"
+        - "widget update id=1 text=Fixture Widget 1"
+      timeout_ms: 10000
+  - service_ctl:
+      module: system.widgets
+      op: resize
+      args: {id: 1, width: 400, height: 200}
+      expect:
+        value:
+          id: 1
+          width: 400
+          height: 200
+  - wait_for: {selector: {text: {exact: "Fixture 1 400x200"}}, timeout_ms: 30000}
+  - assert_log:
+      tag: AcosWidgetFixture
+      patterns:
+        - "widget options id=1 size=400x200"
+      timeout_ms: 10000
+  - service_ctl:
+      module: system.widgets
+      op: update
+      args: {id: 1}
+      expect:
+        value:
+          updated:
+            - provider: "dev.acos.fixtures.widgets/dev.acos.fixtures.widgets.FixtureWidgetProvider"
+              ids: [1]
+  - wait_for: {selector: {text: {exact: "Fixture Widget 1"}}, timeout_ms: 30000}
+  - service_ctl:
+      module: system.widgets
+      op: tap
+      args: {id: 1, text: "Fixture Widget 1"}
+      expect:
+        value:
+          tapped:
+            widget_id: 1
+            text: "Fixture Widget 1"
+  - wait_for: {selector: {id: widget_status}, timeout_ms: 20000}
+  - assert_text: {selector: {id: widget_status}, text: {exact: "Widget tapped: 1"}}
+  - assert_log:
+      tag: AcosWidgetFixture
+      patterns:
+        - "widget tap activity id=1"
+      timeout_ms: 10000
+  - service_ctl:
+      module: system.widgets
+      op: remove
+      args: {id: 1}
+      expect:
+        value:
+          removed:
+            id: 1
+  - assert_log:
+      tag: AcosWidgetFixture
+      patterns:
+        - "widget deleted id=1"
+        - "widget disabled"
+      timeout_ms: 10000
+  - service_ctl:
+      module: system.widgets
+      op: state
+      expect:
+        value:
+          widgets: []

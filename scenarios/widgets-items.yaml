@@ -1,0 +1,52 @@
+version: 1
+name: widgets-items
+description: >-
+  A RemoteCollectionItems adapter renders its entries through the launcher
+  AppWidgetHost and is observed in the widget tree.
+app: fixtures/build/apps/widget-probe.apk
+engine: art
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text]
+services:
+  - id: system.widgets
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 240000}
+steps:
+  - launch: {activity: dev.acos.fixtures.widgets/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: widget_status}, timeout_ms: 20000}
+  - service_ctl:
+      module: system.widgets
+      op: add
+      args: {provider: dev.acos.fixtures.widgets.FixtureCollectionItemsWidgetProvider, width: 320, height: 160}
+      expect:
+        value:
+          id: 1
+  - wait_for: {selector: {text: {exact: "Items Widget 1"}}, timeout_ms: 30000}
+  - wait_for: {selector: {text: {exact: "Items Entry 0"}}, timeout_ms: 30000}
+  - wait_for: {selector: {text: {exact: "Items Entry 1"}}, timeout_ms: 30000}
+  - assert_log:
+      tag: AcosWidgetFixture
+      patterns:
+        - "items widget update id=1"
+      timeout_ms: 10000
+  - service_ctl:
+      module: system.widgets
+      op: state
+      expect:
+        value:
+          widgets:
+            - id: 1
+              bound: true
+              configured: true
+              views:
+                collections:
+                  - kind: collection_items
+                    view_id: 2130771972
+                    child_count: 2
+                texts:
+                  - text: "Items Widget 1"
+                  - text: "Items Entry 0"
+                  - text: "Items Entry 1"

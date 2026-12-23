@@ -1,0 +1,28 @@
+version: 1
+name: widgets-markor-wrong-provider
+description: "NEGATIVE: a wrong expected Markor widget provider must fail with ASSERTION_FAILED."
+app: .cache/compat-apks/net.gsantner.markor_164.apk
+engine: art
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text]
+services:
+  - id: system.widgets
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1536, wall_ms: 240000}
+steps:
+  - launch:
+      activity: net.gsantner.markor.activity.MainActivity
+      clear_state: true
+  - service_ctl:
+      module: system.widgets
+      op: add
+      args: {provider: net.gsantner.markor.widget.TodoWidgetProvider, width: 320, height: 240}
+      expect:
+        value:
+          id: 1
+          widget:
+            provider: "net.gsantner.markor/other.writeily.widget.WrMarkorWidgetProvider"

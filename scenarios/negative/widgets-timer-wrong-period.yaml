@@ -1,0 +1,30 @@
+version: 1
+name: widgets-timer-wrong-period
+description: "NEGATIVE: a wrong expected updatePeriodMillis must fail with ASSERTION_FAILED."
+app: fixtures/build/apps/widget-probe.apk
+engine: art
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text]
+services:
+  - id: system.widgets
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 240000}
+steps:
+  - launch: {activity: dev.acos.fixtures.widgets/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: widget_status}, timeout_ms: 20000}
+  - service_ctl:
+      module: system.widgets
+      op: add
+      args: {provider: dev.acos.fixtures.widgets.FixtureCollectionWidgetProvider, width: 320, height: 160, update_period_ms: 0}
+  - wait_for: {selector: {text: {exact: "Collection Widget 1"}}, timeout_ms: 30000}
+  - service_ctl:
+      module: system.widgets
+      op: period
+      args: {id: 1, update_period_ms: 300}
+      expect:
+        value:
+          update_period_ms: 299
