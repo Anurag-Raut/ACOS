@@ -529,6 +529,24 @@ empty directory; `read` returns `bytes` + `sha256` with UTF-8 text inline only
 when it is at most 16 KiB (`content_omitted` says `too_large` or `not_utf8`
 otherwise).
 
+The Session's shared storage volume (`/storage/emulated/0`) has four shell-side
+operations on the same tool. `path` is relative to the shared root, such as
+`Download/report.txt`; `..`, absolute paths and symlinks are refused:
+
+```
+acos_files {"op": "shared_put", "path": "Download/report.txt", "host_path": "/abs/report.txt"}
+acos_files {"op": "shared_ls", "path": "Download"}
+acos_files {"op": "shared_read", "path": "Download/report.txt"}
+acos_files {"op": "shared_rm", "path": "Download/report.txt"}
+```
+
+`shared_put` creates missing parent directories and needs `overwrite: true` to
+replace an existing file. `shared_ls` accepts `.` or an empty path for the root.
+`shared_read` returns `bytes`, `sha256` and inline UTF-8 text within the same
+16 KiB cap. Shared replies carry `scope: "shared"` and `guest_path` under
+`/storage/emulated/0`; an existing file without `overwrite: true` is
+`INVALID_ARGUMENT`, and a missing path is `ELEMENT_NOT_FOUND`.
+
 <!-- /topic:workflow -->
 
 <!-- topic:cli -->
@@ -579,6 +597,10 @@ acos session files push shared_prefs/refapp_lookup_tally.xml --host-path fixture
 acos session files pull shared_prefs/refapp_lookup_tally.xml --host-path /abs/out/refapp.xml --json
 acos session files ls shared_prefs --json
 acos session files rm files/seed.bin --json
+acos session files shared-put Download/report.txt --host-path /abs/report.txt --json
+acos session files shared-ls Download --json
+acos session files shared-read Download/report.txt --json
+acos session files shared-rm Download/report.txt --json
 acos session reset --json
 acos session destroy --json
 acos verify scenarios/counter.yaml --artifacts out/counter --json
@@ -1990,7 +2012,9 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `..`, absolute paths and symlinks. A push to prefs/databases of a running app
   warns that the live in-memory cache will not see it; `restart_task: true` (or
   `acos_reset {"scope": "task"}`) restarts the guest with app data preserved.
-  A scenario seeds before boot with `launch.app_files[]`.
+  A scenario seeds before boot with `launch.app_files[]`. The `shared_put`,
+  `shared_ls`, `shared_read` and `shared_rm` ops act as the shell on the
+  Session's private shared storage volume (`/storage/emulated/0`).
 * **External app files are Session-private.** Each Session provisions its own
   `/storage/emulated/0/Android/data/<package>/{files,cache}` tree for
   `getExternalFilesDir()` and `getExternalCacheDir()`. `/storage/emulated/0` is a

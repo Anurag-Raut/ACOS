@@ -511,6 +511,13 @@ impl SharedStorage {
         Ok(())
     }
 
+    /// Refresh the size and modification time of a row after a write, and notify
+    /// the observers of the change.
+    pub fn refresh_row(&mut self, rel: &str) {
+        self.refresh(rel);
+        self.notify_row(rel, NOTIFY_UPDATE);
+    }
+
     /// Refresh the size and modification time of a row from the file.
     pub(super) fn refresh(&mut self, rel: &str) {
         let volume = match self.volume_dir() {

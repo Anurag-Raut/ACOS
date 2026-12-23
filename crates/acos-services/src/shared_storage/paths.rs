@@ -45,6 +45,8 @@ pub struct PathStat {
     pub is_dir: bool,
     /// Inode number.
     pub ino: u64,
+    /// Permission bits.
+    pub mode: u32,
     /// Size in bytes.
     pub size: i64,
     /// Allocated 512-byte blocks.
@@ -431,6 +433,7 @@ impl SharedStorage {
         Ok(PathStat {
             is_dir: FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
             ino: stat.st_ino,
+            mode: stat.st_mode & 0o777,
             size: stat.st_size,
             blocks: stat.st_blocks,
             atime: (stat.st_atime, stat.st_atime_nsec as i64),
