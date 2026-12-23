@@ -308,7 +308,7 @@ impl SharedStorage {
 
     /// `insertFileIfNecessaryForFuse`: may the caller create this file? Adds the
     /// row that makes the caller its owner.
-    fn create_row(&mut self, rel: &str, caller: &StorageCaller) -> Result<(), i32> {
+    fn create_row(&mut self, rel: &str, caller: &StorageCaller) -> Result<bool, i32> {
         let parts = parts(rel);
         if is_foreign_private(&parts, caller) {
             return Err(ENOENT);
@@ -317,27 +317,32 @@ impl SharedStorage {
             return Err(EPERM);
         }
         if is_package_private(&parts) && parts.len() >= 3 {
-            return Ok(());
+            return Ok(false);
         }
         let mime = index::mime_of_name(rel).unwrap_or(index::MIME_UNKNOWN);
         let existing = self.row_at(rel)?;
         if caller.bypass(true) {
             if let Some(row) = existing {
-                return self.set_owner(row.id, &caller.package);
+                self.set_owner(row.id, &caller.package)?;
+                return Ok(false);
             }
         } else {
             if caller.legacy {
                 return Err(EPERM);
             }
-            if existing.is_some() {
-                return Err(EEXIST);
+            if let Some(row) = existing {
+                return if caller.owns(row.owner.as_deref()) {
+                    Ok(false)
+                } else {
+                    Err(EEXIST)
+                };
             }
             if !mime_fits(rel, mime) && !is_own_media(rel, caller) {
                 return Err(EPERM);
             }
         }
         self.add_file_row(rel, mime, Some(&caller.package))
-            .map(|_| ())
+            .map(|_| true)
             .map_err(|_| EPERM)
     }
 
@@ -365,6 +370,7 @@ impl SharedStorage {
                 | OFlags::SYNC
                 | OFlags::DSYNC);
         let mut created = false;
+        let mut added_row = false;
         match self.is_dir(rel) {
             Ok(true) => {
                 Self::check_dir(rel, caller, DirAccess::Read)?;
@@ -383,7 +389,7 @@ impl SharedStorage {
             }
             Err(error) if error == ENOENT && requested.contains(OFlags::CREATE) => {
                 self.parent_exists(rel)?;
-                self.create_row(rel, caller)?;
+                added_row = self.create_row(rel, caller)?;
                 created = true;
             }
             Err(error) => return Err(error),
@@ -398,7 +404,7 @@ impl SharedStorage {
         let fd = match opened {
             Ok(fd) => fd,
             Err(error) => {
-                if created {
+                if added_row {
                     let _ = self.drop_row_at(rel);
                 }
                 return Err(errno(error));
@@ -409,7 +415,14 @@ impl SharedStorage {
         }
         if created {
             self.refresh(rel);
-            self.notify_row(rel, NOTIFY_INSERT);
+            self.notify_row(
+                rel,
+                if added_row {
+                    NOTIFY_INSERT
+                } else {
+                    NOTIFY_UPDATE
+                },
+            );
         }
         Ok(OpenedFile { fd })
     }
@@ -692,27 +705,6 @@ impl SharedStorage {
         self.refresh(rel);
         self.notify_row(rel, NOTIFY_UPDATE);
         Ok(())
-    }
-
-    /// Open the file of a row that the provider already checked.
-    pub(crate) fn open_checked(&mut self, rel: &str, flags: OFlags) -> Result<OwnedFd, i32> {
-        if flags.contains(OFlags::CREATE) {
-            if let Some((parent, _)) = rel.rsplit_once('/') {
-                self.make_directories(parent)?;
-            }
-        }
-        let (parent, name) = self.parent_of(rel)?;
-        let fd = rustix::fs::openat(
-            &parent,
-            name.as_str(),
-            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(errno)?;
-        if flags & OFlags::ACCMODE != OFlags::RDONLY {
-            self.written.insert(rel.to_string());
-        }
-        Ok(fd)
     }
 
     /// `File.mkdirs` for the provider itself.

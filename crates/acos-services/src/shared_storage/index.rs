@@ -603,6 +603,12 @@ impl SharedStorage {
         id: Option<i64>,
         options: &QueryOptions,
     ) -> StorageResult<Vec<Row>> {
+        if !self.written.is_empty() {
+            let written: Vec<String> = self.written.iter().cloned().collect();
+            for rel in written {
+                self.refresh(&rel);
+            }
+        }
         let mut rows = self.all_rows()?;
         rows.retain(|row| {
             let in_collection = match collection {

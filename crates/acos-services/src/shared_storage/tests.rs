@@ -115,6 +115,42 @@ fn owner_reads_and_writes_but_a_second_app_is_refused_without_permission() {
 }
 
 #[test]
+fn media_store_insert_then_open_creates_the_file_and_refreshes_the_row() {
+    let scratch = Scratch::new();
+    let root = scratch.storage_root();
+    let volume = SharedStorage::for_session(&root);
+    let owner = app("com.example.a");
+    let mut viewer = app("com.example.b");
+    {
+        let mut state = volume.lock().unwrap();
+        let mut values = BTreeMap::new();
+        values.insert("_display_name".into(), "report.txt".into());
+        values.insert("relative_path".into(), "Download/".into());
+        state
+            .insert_row(&owner, Collection::Downloads, &values)
+            .unwrap();
+    }
+    assert_eq!(open(&volume, &owner, "Download/report.txt").unwrap(), 5);
+    {
+        let mut state = volume.lock().unwrap();
+        let rows = state
+            .query_rows(&owner, Collection::Downloads, None, &QueryOptions::default())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].size, 5);
+    }
+    assert_eq!(
+        open(&volume, &viewer, "Download/report.txt").map(|_| ()),
+        Err(13)
+    );
+    viewer.images = true;
+    assert_eq!(read(&volume, &viewer, "Download/report.txt"), Err(13));
+    viewer.all_files = true;
+    assert_eq!(read(&volume, &viewer, "Download/report.txt").unwrap(), b"hello");
+    assert_eq!(open(&volume, &viewer, "Download/report.txt").unwrap(), 5);
+}
+
+#[test]
 fn media_permission_is_checked_by_media_type() {
     let scratch = Scratch::new();
     let root = scratch.storage_root();

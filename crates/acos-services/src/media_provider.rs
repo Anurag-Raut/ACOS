@@ -268,9 +268,17 @@ impl MediaProviderService {
                 .shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if flags.contains(OFlags::CREATE) {
+                if let Some((parent, _)) = row.rel.rsplit_once('/') {
+                    shared
+                        .make_directories(parent)
+                        .map_err(errno_error("openFile"))?;
+                }
+            }
             shared
-                .open_checked(&row.rel, flags)
+                .open(&caller, &row.rel, flags.bits() as i32)
                 .map_err(errno_error("openFile"))?
+                .fd
         };
         Ok(ParcelFd::from_owned(fd))
     }
