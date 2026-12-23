@@ -318,6 +318,7 @@ dependencies = [
  "acos-protocol",
  "acos-sfgeom",
  "acos-shm",
+ "acos-sqlite",
  "acos-test-support",
  "acos-wm",
  "aes",

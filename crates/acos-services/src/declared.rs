@@ -825,6 +825,18 @@ impl AppOpsService {
         uid: i32,
         store: Option<&crate::permissions::PermissionStore>,
     ) -> i32 {
+        if code == 92 {
+            let permission = "android.permission.MANAGE_EXTERNAL_STORAGE";
+            let granted = match store {
+                Some(store) => store.entry(permission).is_some_and(|entry| entry.granted),
+                None => self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .legacy_granted(permission),
+            };
+            return if granted { MODE_ALLOWED } else { MODE_ERRORED };
+        }
         let meta = &APP_OPS[Self::effective_switch(code) as usize];
         if let Some(permission) = meta.permission {
             let granted = match store {
@@ -1398,19 +1410,71 @@ impl ServiceObject for AppOpsService {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .mode_changes
-                    .push((code, uid, mode, package));
-                return Err(unsupported(interface, method));
+                    .push((code, uid, mode, package.clone()));
+                if code != 92 {
+                    return Err(unsupported(interface, method));
+                }
+                if let Some(store) = &self.store {
+                    let mut store = store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let permission = "android.permission.MANAGE_EXTERNAL_STORAGE";
+                    let same_package = package.is_empty()
+                        || package == store.package
+                        || store
+                            .uid_for_package(&package)
+                            .is_some_and(|owner| owner as i32 == uid);
+                    if same_package {
+                        if mode == MODE_ALLOWED {
+                            store.grant(permission);
+                        } else {
+                            store.deny(permission, false);
+                        }
+                    }
+                }
+                Vec::new()
             }
             "setUidMode" => {
                 let code = int_arg(args, 0);
                 let uid = int_arg(args, 1);
                 let mode = int_arg(args, 2);
+                let package = self
+                    .store
+                    .as_ref()
+                    .and_then(|store| {
+                        store
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .package_for_uid(uid as u32)
+                    })
+                    .unwrap_or_default();
                 self.state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .mode_changes
-                    .push((code, uid, mode, String::new()));
-                return Err(unsupported(interface, method));
+                    .push((code, uid, mode, package.clone()));
+                if code != 92 {
+                    return Err(unsupported(interface, method));
+                }
+                if let Some(store) = &self.store {
+                    let mut store = store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let permission = "android.permission.MANAGE_EXTERNAL_STORAGE";
+                    let current = store.uid_for_package(&store.package.clone());
+                    let applies = match current {
+                        Some(owner) => owner as i32 == uid,
+                        None => store.uid_grants.is_empty(),
+                    };
+                    if applies {
+                        if mode == MODE_ALLOWED {
+                            store.grant(permission);
+                        } else {
+                            store.deny(permission, false);
+                        }
+                    }
+                }
+                Vec::new()
             }
             _ => return Err(unsupported(interface, method)),
         };

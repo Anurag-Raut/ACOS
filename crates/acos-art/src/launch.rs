@@ -2607,6 +2607,10 @@ pub(crate) fn launch_session(
         let handles = session_modules
             .take_session_handles()
             .expect("core publishes the session handles at attach");
+        acos_services::shared_storage::SharedStorage::bind(
+            &handles.shared,
+            &crate::session_data::storage_root_for(&app_data),
+        );
         let (host, registry) = session_modules.into_parts();
         let mut host = host;
         // MPROC8: this session runs real app processes, so the host performs

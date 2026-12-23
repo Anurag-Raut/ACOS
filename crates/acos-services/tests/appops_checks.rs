@@ -280,6 +280,72 @@ fn unmodelled_sensitive_operations_do_not_fall_back_to_allowed() {
 }
 
 #[test]
+fn all_files_access_is_controlled_by_op_92() {
+    const ALL_FILES: &str = "android.permission.MANAGE_EXTERNAL_STORAGE";
+    let mut host = session();
+    let _caller = IdentityGuard::app();
+
+    assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ERRORED);
+    call(
+        &mut host,
+        "setMode",
+        &[
+            Value::Int(92),
+            Value::Int(APP_UID),
+            Value::Str(Some(PKG.to_string())),
+            Value::Int(MODE_ALLOWED),
+        ],
+    )
+    .expect("setMode op 92 replies");
+    assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ALLOWED);
+    {
+        let store = store_of(&host);
+        let store = store.lock().unwrap();
+        assert!(store.entry(ALL_FILES).is_some_and(|entry| entry.granted));
+    }
+
+    call(
+        &mut host,
+        "setUidMode",
+        &[Value::Int(92), Value::Int(APP_UID), Value::Int(MODE_IGNORED)],
+    )
+    .expect("setUidMode op 92 replies");
+    assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ERRORED);
+    {
+        let store = store_of(&host);
+        let store = store.lock().unwrap();
+        assert!(!store.entry(ALL_FILES).is_some_and(|entry| entry.granted));
+    }
+
+    let mut legacy = AppOpsService::new(Arc::new(Mutex::new(AppOpsState::new())));
+    let denied = legacy
+        .call(
+            IFACE,
+            method("checkOperation"),
+            &[
+                Value::Int(92),
+                Value::Int(APP_UID),
+                Value::Str(Some(PKG.to_string())),
+            ],
+        )
+        .expect("legacy op 92 replies");
+    assert_eq!(denied.reply, vec![Value::Int(MODE_ERRORED)]);
+    legacy.grant_permission(ALL_FILES);
+    let granted = legacy
+        .call(
+            IFACE,
+            method("checkOperation"),
+            &[
+                Value::Int(92),
+                Value::Int(APP_UID),
+                Value::Str(Some(PKG.to_string())),
+            ],
+        )
+        .expect("legacy op 92 replies after grant");
+    assert_eq!(granted.reply, vec![Value::Int(MODE_ALLOWED)]);
+}
+
+#[test]
 fn should_collect_notes_follows_android_14_r75_policy() {
     let mut host = session();
     let _caller = IdentityGuard::app();

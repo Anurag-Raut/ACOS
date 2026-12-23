@@ -74,6 +74,7 @@ pub mod job_info; // J1a: JobInfo wire codec (image order, raw bytes kept)
 pub mod job_scheduler; // J1a/J1b: IJobScheduler pending list + schedule validation
 pub mod keychars; // W16: stock KeyCharacterMap (KCM) -> native parcel
 pub mod manifest_resolve; // W27: MAIN/LAUNCHER resolution incl. <activity-alias>
+pub mod media_provider;
 pub mod misc;
 pub mod module;
 pub mod modules; // ADR-0029: the shipped non-core modules

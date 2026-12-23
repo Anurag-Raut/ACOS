@@ -2,8 +2,13 @@ package com.android.settings;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
+import android.app.AppOpsManager;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -89,6 +94,13 @@ public class SettingsActivity extends Activity {
             title = "App notifications";
             String pkg = intent != null ? intent.getStringExtra(Settings.EXTRA_APP_PACKAGE) : null;
             detail = "Package: " + (pkg != null && !pkg.isEmpty() ? pkg : "(none)");
+        } else if (Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION.equals(action)) {
+            title = "All files access";
+            String pkg = data != null ? data.getSchemeSpecificPart() : null;
+            detail = renderAllFilesAccess(pkg, false);
+        } else if (Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION.equals(action)) {
+            title = "All files access";
+            detail = renderAllFilesAccess(null, true);
         } else {
             title = "Settings";
             detail = "System settings";
@@ -153,6 +165,83 @@ public class SettingsActivity extends Activity {
             return "No accessibility services available";
         }
         return "Toggle an accessibility service to bind or unbind it live";
+    }
+
+
+    private String renderAllFilesAccess(String packageName, boolean allApps) {
+        final AppOpsManager appOps = (AppOpsManager) getSystemService(Context.APP_OPS_SERVICE);
+        final PackageManager pm = getPackageManager();
+        if (appOps == null || pm == null) {
+            return "AppOpsManager or PackageManager unavailable";
+        }
+        if (allApps) {
+            List<PackageInfo> packages = null;
+            try {
+                packages = pm.getInstalledPackages(0);
+            } catch (Throwable t) {
+                Log.w(TAG, "getInstalledPackages failed: " + t);
+            }
+            if (packages == null || packages.isEmpty()) {
+                return "No installed packages";
+            }
+            int count = 0;
+            for (PackageInfo info : packages) {
+                if (info == null || info.packageName == null || info.applicationInfo == null) {
+                    continue;
+                }
+                addAllFilesSwitch(appOps, info.packageName, info.applicationInfo.uid);
+                count++;
+            }
+            return count == 0 ? "No installed packages" : "Toggle all files access per package";
+        }
+        if (packageName == null || packageName.isEmpty()) {
+            return "Package: (none)";
+        }
+        int uid;
+        try {
+            ApplicationInfo info = pm.getApplicationInfo(packageName, 0);
+            uid = info.uid;
+        } catch (Throwable t) {
+            Log.w(TAG, "getApplicationInfo failed: " + t);
+            return "Package: " + packageName + " (not found)";
+        }
+        addAllFilesSwitch(appOps, packageName, uid);
+        return "Package: " + packageName + " uid=" + uid;
+    }
+
+    private void addAllFilesSwitch(final AppOpsManager appOps, final String packageName, final int uid) {
+        final Switch toggle = new Switch(this);
+        boolean enabled = false;
+        try {
+            enabled = appOps.checkOpNoThrow(
+                    AppOpsManager.OPSTR_MANAGE_EXTERNAL_STORAGE, uid, packageName)
+                    == AppOpsManager.MODE_ALLOWED;
+        } catch (Throwable t) {
+            Log.w(TAG, "checkOpNoThrow failed: " + t);
+        }
+        toggle.setText(packageName + " (uid " + uid + ")");
+        toggle.setTextSize(16f);
+        toggle.setPadding(0, 16, 0, 16);
+        toggle.setChecked(enabled);
+        toggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                try {
+                    appOps.setMode(
+                            AppOpsManager.OPSTR_MANAGE_EXTERNAL_STORAGE,
+                            uid,
+                            packageName,
+                            isChecked ? AppOpsManager.MODE_ALLOWED : AppOpsManager.MODE_IGNORED);
+                    int now = appOps.checkOpNoThrow(
+                            AppOpsManager.OPSTR_MANAGE_EXTERNAL_STORAGE, uid, packageName);
+                    Log.i(TAG, "ACOSPROBE settings_all_files package=" + packageName
+                            + " uid=" + uid + " enabled=" + isChecked + " mode=" + now);
+                } catch (Throwable t) {
+                    Log.w(TAG, "setMode all files failed: " + t);
+                }
+            }
+        });
+        dynamicContainer.addView(toggle);
     }
 
     private Set<String> readEnabledAccessibilityServices() {

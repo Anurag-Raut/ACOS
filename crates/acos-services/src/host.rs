@@ -822,6 +822,7 @@ pub struct ServiceHost {
     job_history: Option<std::sync::Weak<std::sync::Mutex<crate::modules::jobs::JobHistory>>>,
     alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
+    shared_storage: Option<std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
     pending_alarm_completion: Option<std::sync::Arc<crate::alarm_manager::AlarmCompletion>>,
     alarm_delivery_watch: Vec<(BinderId, std::sync::Arc<crate::alarm_manager::AlarmCompletion>)>,
@@ -1131,6 +1132,7 @@ impl ServiceHost {
             job_history: None,
             alarm: None,
             picker: None,
+            shared_storage: None,
             battery: None,
             pending_alarm_completion: None,
             alarm_delivery_watch: Vec::new(),
@@ -3971,6 +3973,22 @@ impl ServiceHost {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>> {
         self.picker.clone()
+    }
+
+    /// Attach the session's shared storage state.
+    pub fn set_shared_storage(
+        &mut self,
+        shared: std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>,
+    ) {
+        self.shared_storage = Some(shared);
+    }
+
+    /// Shared handle to the session's shared storage state, if wired.
+    #[must_use]
+    pub fn shared_storage(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>> {
+        self.shared_storage.clone()
     }
 
     /// Deliver a host-initiated deep link (`ACTION_VIEW`) through ATMS to a

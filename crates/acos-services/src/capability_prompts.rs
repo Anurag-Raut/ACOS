@@ -256,6 +256,8 @@ pub fn settings_action_supported(action: &str) -> bool {
             | "android.settings.ACCESSIBILITY_SETTINGS"
             | "android.settings.action.MANAGE_OVERLAY_PERMISSION"
             | "android.settings.APP_NOTIFICATION_SETTINGS"
+            | "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION"
+            | "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION"
     )
 }
 
@@ -268,6 +270,8 @@ pub fn settings_action_title(action: &str) -> &'static str {
         "android.settings.APPLICATION_DETAILS_SETTINGS" => "App Info Settings",
         "android.settings.action.MANAGE_OVERLAY_PERMISSION" => "Display Over Other Apps",
         "android.settings.APP_NOTIFICATION_SETTINGS" => "App Notification Settings",
+        "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION" => "All Files Access",
+        "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION" => "All Files Access",
         _ => "System Settings",
     }
 }

@@ -692,7 +692,7 @@ impl SharedStorage {
     }
 
     /// Open the file of a row that the provider already checked.
-    pub(super) fn open_checked(&mut self, rel: &str, flags: OFlags) -> Result<OwnedFd, i32> {
+    pub(crate) fn open_checked(&mut self, rel: &str, flags: OFlags) -> Result<OwnedFd, i32> {
         if flags.contains(OFlags::CREATE) {
             if let Some((parent, _)) = rel.rsplit_once('/') {
                 self.make_directories(parent)?;
@@ -713,7 +713,7 @@ impl SharedStorage {
     }
 
     /// `File.mkdirs` for the provider itself.
-    pub(super) fn make_directories(&mut self, rel: &str) -> Result<(), i32> {
+    pub(crate) fn make_directories(&mut self, rel: &str) -> Result<(), i32> {
         let mut path = String::new();
         for part in parts(rel) {
             if !path.is_empty() {
@@ -730,7 +730,7 @@ impl SharedStorage {
     }
 
     /// Rename a file for the provider, after its own checks.
-    pub(super) fn move_file(&mut self, from: &str, to: &str) -> Result<(), i32> {
+    pub(crate) fn move_file(&mut self, from: &str, to: &str) -> Result<(), i32> {
         if let Some((parent, _)) = to.rsplit_once('/') {
             self.make_directories(parent)?;
         }
@@ -747,7 +747,7 @@ impl SharedStorage {
     }
 
     /// Size and modification time in seconds of a file, when it exists.
-    pub(super) fn file_facts(&mut self, rel: &str) -> Option<(i64, i64)> {
+    pub(crate) fn file_facts(&mut self, rel: &str) -> Option<(i64, i64)> {
         let stat = self.lookup(rel).ok()?;
         (FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile)
             .then_some((stat.st_size, stat.st_mtime))

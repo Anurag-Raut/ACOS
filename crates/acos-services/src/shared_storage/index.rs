@@ -410,7 +410,7 @@ impl SharedStorage {
     }
 
     /// Add a row for a new file. The caller is its owner.
-    pub(super) fn add_file_row(
+    pub(crate) fn add_file_row(
         &mut self,
         rel: &str,
         mime: &str,
@@ -543,7 +543,7 @@ impl SharedStorage {
     }
 
     /// Queue the notifications for one row.
-    pub(super) fn notify_row(&mut self, rel: &str, flags: i32) {
+    pub(crate) fn notify_row(&mut self, rel: &str, flags: i32) {
         if self.observers.is_empty() {
             return;
         }
@@ -930,7 +930,6 @@ fn selection_expression(selection: &str, args: &[String]) -> StorageResult<Strin
 
 enum SelectionTest {
     True,
-    False,
     Compare {
         column: String,
         operator: CompareOp,
@@ -971,7 +970,6 @@ impl SelectionTest {
     fn matches(&self, row: &Row) -> bool {
         match self {
             Self::True => true,
-            Self::False => false,
             Self::And(left, right) => left.matches(row) && right.matches(row),
             Self::Or(left, right) => left.matches(row) || right.matches(row),
             Self::Not(inner) => !inner.matches(row),

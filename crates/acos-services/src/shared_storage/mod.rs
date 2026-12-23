@@ -18,8 +18,11 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
-pub use index::{Collection, Order, QueryOptions, StorageError, StorageResult, Values};
-pub use paths::{OpenedFile, PathStat};
+pub use index::{
+    media_type_of, mime_of_name, Collection, Order, QueryOptions, Row, StorageError, StorageResult,
+    Values, MIME_UNKNOWN, TYPE_AUDIO, TYPE_IMAGE, TYPE_VIDEO,
+};
+pub use paths::{relative, OpenedFile, PathStat};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -170,6 +173,16 @@ pub struct SharedStorage {
     written: HashSet<String>,
     observers: Vec<MediaObserver>,
     changes: Vec<MediaChange>,
+}
+
+impl std::fmt::Debug for SharedStorage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedStorage")
+            .field("open", &self.db.is_some())
+            .field("observers", &self.observers.len())
+            .finish()
+    }
 }
 
 type Volumes = Mutex<HashMap<PathBuf, Weak<Mutex<SharedStorage>>>>;
