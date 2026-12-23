@@ -13,6 +13,9 @@ display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
 expectation: fail
 expect_error: {code: ASSERTION_FAILED}
 budgets: {memory_mib: 512, wall_ms: 120000}
+services:
+  - id: net.wifi
+    profile: off
 steps:
   - launch:
       activity: dev.acos.fixtures.wifiprobe/.MainActivity

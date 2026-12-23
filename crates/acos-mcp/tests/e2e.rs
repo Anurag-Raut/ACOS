@@ -95,7 +95,7 @@ fn end_to_end_mcp_session_over_stdio() {
     let list = client.request(2, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools");
     assert!(
-        tools.len() >= 15 && tools.len() < 26,
+        tools.len() >= 15 && tools.len() < 27,
         "tools/list advertised {} tools",
         tools.len()
     );

@@ -82,6 +82,8 @@ pub enum LauncherError {
     Manifest(String),
     /// No `<activity>`/`<activity-alias>` declares MAIN + LAUNCHER.
     NoLauncher,
+    /// The caller named an activity the manifest does not declare.
+    NoSuchActivity { component: String },
     /// Launchers exist, but every one is `android:enabled="false"` (or the
     /// application is disabled).
     AllDisabled { components: Vec<String> },
@@ -97,6 +99,9 @@ impl std::fmt::Display for LauncherError {
             Self::Manifest(e) => write!(f, "cannot read AndroidManifest.xml: {e}"),
             Self::NoLauncher => {
                 write!(f, "no <activity>/<activity-alias> declares MAIN + LAUNCHER")
+            }
+            Self::NoSuchActivity { component } => {
+                write!(f, "the manifest declares no activity {component}")
             }
             Self::AllDisabled { components } => write!(
                 f,
@@ -124,6 +129,7 @@ impl LauncherError {
         match self {
             Self::Manifest(_) => "LAUNCHER_MANIFEST_UNREADABLE",
             Self::NoLauncher => "LAUNCHER_NONE",
+            Self::NoSuchActivity { .. } => "LAUNCHER_NO_SUCH_ACTIVITY",
             Self::AllDisabled { .. } => "LAUNCHER_DISABLED",
             Self::AliasWithoutTarget { .. } => "LAUNCHER_ALIAS_NO_TARGET",
             Self::AliasTargetMissing { .. } => "LAUNCHER_ALIAS_TARGET_MISSING",
@@ -140,6 +146,23 @@ pub fn launcher_activity(apk: impl AsRef<Path>) -> Result<LauncherActivity, Laun
     let facts = crate::apk_facts::launch_facts(path)
         .map_err(|e| LauncherError::Manifest(format!("{}: {e}", path.display())))?;
     facts.launcher.clone()
+}
+
+/// The activity a session launch starts: the one `intent` names, else the
+/// manifest launcher ([`launcher_activity`]).
+pub fn launch_activity(
+    apk: impl AsRef<Path>,
+    intent: &acos_protocol::LaunchIntent,
+) -> Result<LauncherActivity, LauncherError> {
+    let path = apk.as_ref();
+    let Some((_, class)) = intent.component_parts() else {
+        return launcher_activity(path);
+    };
+    let unreadable = |e: String| LauncherError::Manifest(format!("{}: {e}", path.display()));
+    let apk = crate::apk_facts::open_shared(path).map_err(&unreadable)?;
+    let doc = apk.manifest_dom().map_err(|e| unreadable(e.to_string()))?;
+    let resources = apk.resources().ok().flatten();
+    resolve_activity(&doc, resources.as_ref(), Some(class))
 }
 
 // ---------------------------------------------------------------- the model
@@ -181,6 +204,17 @@ pub fn resolve_from_dom_with_resources(
     doc: &XmlDocument,
     res: Option<&ResourceTable>,
 ) -> Result<LauncherActivity, LauncherError> {
+    resolve_activity(doc, res, None)
+}
+
+/// [`resolve_from_dom_with_resources`] for the activity or alias `wanted`
+/// (fully qualified), or for the launcher entry when it is `None`.
+pub fn resolve_activity(
+    doc: &XmlDocument,
+    res: Option<&ResourceTable>,
+    wanted: Option<&str>,
+) -> Result<LauncherActivity, LauncherError> {
+    let selected = |d: &Decl| wanted.map_or(d.launcher, |class| d.name == class);
     let root = &doc.root;
     let package = attr_string(root, "package").unwrap_or_default();
     let Some(application) = root.children_named("application").next() else {
@@ -213,7 +247,7 @@ pub fn resolve_from_dom_with_resources(
         .filter(|d| !d.alias)
         .map(|d| d.name.as_str())
         .collect();
-    for decl in decls.iter().filter(|d| d.alias && d.launcher) {
+    for decl in decls.iter().filter(|d| d.alias && selected(d)) {
         let Some(target) = decl.target.as_deref() else {
             return Err(LauncherError::AliasWithoutTarget {
                 alias: decl.name.clone(),
@@ -227,9 +261,14 @@ pub fn resolve_from_dom_with_resources(
         }
     }
 
-    let launchers: Vec<&Decl> = decls.iter().filter(|d| d.launcher).collect();
+    let launchers: Vec<&Decl> = decls.iter().filter(|d| selected(d)).collect();
     if launchers.is_empty() {
-        return Err(LauncherError::NoLauncher);
+        return Err(match wanted {
+            Some(component) => LauncherError::NoSuchActivity {
+                component: component.to_string(),
+            },
+            None => LauncherError::NoLauncher,
+        });
     }
 
     let enabled = |d: &&Decl| app_enabled && d.enabled.unwrap_or(true);

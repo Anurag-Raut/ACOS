@@ -1,0 +1,37 @@
+version: 1
+name: wifi-compat-kde-connect
+description: >-
+  KDE Connect 1.37.6 main screen with no services spec: first Wi-Fi and NSD
+  lookup attach simulated net.wifi, POST_NOTIFICATIONS is pre-granted, and the
+  pairing screen text is visible without a crash. Cached F-Droid APK; live run
+  allowed only when the host lock and LIVE-OK are present.
+app: .cache/compat-apks/org.kde.kdeconnect_tp_13706.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 240000}
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+steps:
+  - launch:
+      activity: org.kde.kdeconnect.ui.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "KDE Connect"}}
+      timeout_ms: 60000
+  - capture:
+      name: kde-connect-main
+      format: png
+      fresh: true
+  - assert_no_crash: {}

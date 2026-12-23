@@ -52,6 +52,9 @@ use super::art::{m5_now_us, m5_trace, p3_enabled, p3_trace, ArtSession, GuestExi
 use super::zygote_host::ZygoteHost;
 use super::{Engine, SessionBackend};
 
+mod adb_ops;
+pub(crate) use adb_ops::{GuestView, LogBatch, NO_APP};
+
 /// The engine label every ART reply carries.
 pub const ENGINE_ART: &str = "art";
 /// The engine label every Rust VM reply carries. It is frozen by policy.
@@ -278,6 +281,10 @@ pub struct ServeEngine {
     /// Daemon Unix socket path published in `LiveEntry` so `acos view` can route
     /// interactive panel input back through this daemon's existing input path.
     serve_socket: Option<PathBuf>,
+    /// The adb endpoints of this daemon (`acos serve --adb`); empty without it.
+    adb: std::sync::OnceLock<Arc<crate::adb::AdbManager>>,
+    /// Stopped adb sessions, by session id: what the next launch starts on.
+    parked: Mutex<HashMap<String, adb_ops::ParkedGuest>>,
 }
 
 impl ServeEngine {
@@ -320,6 +327,8 @@ impl ServeEngine {
             routes: Mutex::new(HashMap::new()),
             zygote,
             serve_socket: None,
+            adb: std::sync::OnceLock::new(),
+            parked: Mutex::new(HashMap::new()),
         }
     }
 
@@ -345,6 +354,9 @@ impl ServeEngine {
     /// Close every held ART guest (daemon shutdown). Returns how many were
     /// closed. The legacy backend's sessions die with the process as before.
     pub fn shutdown(&self) -> usize {
+        if let Some(adb) = self.adb.get() {
+            adb.shutdown();
+        }
         let held: Vec<(String, Arc<HeldArtSession>)> = {
             let mut map = self.art.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().collect()
@@ -359,6 +371,7 @@ impl ServeEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.parked_guests().clear();
         // ZPROD3 (design §3/§6): the keeper outlives sessions, never a serve.
         // Closing every keeper ends the zygote and every child it forked, so no
         // keeper or app child pid survives serve exit.
@@ -562,6 +575,9 @@ impl ServeEngine {
                 // guest *it* launched.
                 "session_token": held.launch_token(),
             }));
+            if let (Some(adb), Some(row)) = (self.adb.get(), sessions.last_mut()) {
+                row["adb"] = adb.info(id);
+            }
         }
         let count = sessions.len();
         merged["sessions"] = Value::Array(sessions);
@@ -1457,7 +1473,8 @@ impl ServeEngine {
                 }
             },
         };
-        match ArtSession::start_with_apks_and_session(
+        let parked = self.parked_guests().remove(id);
+        match ArtSession::start_with_apks_session_and_rn(
             &apk,
             &extra_apks,
             &artifacts,
@@ -1472,9 +1489,15 @@ impl ServeEngine {
             Some(id),
             &services,
             &launch_intent,
+            None,
+            parked.as_ref().map(|parked| parked.data.path()),
             &app_files,
         ) {
             Ok(mut session) => {
+                let parked_args = parked.map(|parked| {
+                    session.set_app_data(parked.data);
+                    parked.args
+                });
                 let default_settle = if settle == "content" {
                     "content"
                 } else {
@@ -1491,7 +1514,13 @@ impl ServeEngine {
                         // native-crash record) as it tears down, i.e. after the
                         // reply the engine already classified; closing first and
                         // re-reading is what makes the record complete.
+                        let data = parked_args.is_some().then(|| session.take_app_data()).flatten();
                         let evidence = session.keep_launch_failure_evidence(&error);
+                        if let (Some(args), Some(data)) = (parked_args, data) {
+                            let failed_log = session.log_batch(0).ok();
+                            self.parked_guests()
+                                .insert(id.to_string(), adb_ops::ParkedGuest { data, args, failed_log });
+                        }
                         return art_error_with_launch_evidence(
                             request_id,
                             Some(id),
@@ -1529,8 +1558,9 @@ impl ServeEngine {
                     let session = held.session.lock().unwrap_or_else(|e| e.into_inner());
                     self.publish_live(id, &held, &session);
                 }
+                let adb = self.adb.get().map(|adb| adb.attach(id, &apk, &extra_apks));
                 let mut guard = held.session.lock().unwrap_or_else(|e| e.into_inner());
-                launch_reply(
+                let mut reply = launch_reply(
                     request_id,
                     id,
                     &held,
@@ -1543,9 +1573,16 @@ impl ServeEngine {
                     replaced_guest,
                     verb_started,
                     args,
-                )
+                );
+                if let (Some(adb), Some(Value::Object(result))) = (adb, reply.result_mut()) {
+                    result.insert("adb".into(), adb);
+                }
+                reply
             }
             Err(error) => {
+                if let Some(parked) = parked {
+                    self.parked_guests().insert(id.to_string(), parked);
+                }
                 // Structured, and never a silent fallback to the Rust VM.
                 art_error(request_id, Some(id), trust, &error)
             }
@@ -1561,6 +1598,10 @@ impl ServeEngine {
         args: &Value,
         ctx: &CallContext,
     ) -> Envelope {
+        if let Some(adb) = self.adb.get() {
+            adb.detach(id);
+            self.parked_guests().remove(id);
+        }
         let held = self
             .art
             .lock()
@@ -5622,7 +5663,18 @@ pub fn parse_extra_argument(raw: &str) -> Result<(String, acos_protocol::ExtraVa
 /// session cannot replace an Intent it already delivered). An argument of the
 /// wrong JSON type is `INVALID_ARGUMENT` naming the field and the type that
 /// arrived; a malformed extra is the same error, never a silently dropped key.
+///
+/// `_launch_intent` is the whole [`acos_protocol::LaunchIntent`] an adb `am start`
+/// parsed; no agent surface advertises it.
 fn launch_intent_arg(args: &Value) -> Result<(acos_protocol::LaunchIntent, bool), BackendError> {
+    if let Some(intent) = args.get("_launch_intent") {
+        return serde_json::from_value(intent.clone())
+            .map(|intent| (intent, true))
+            .map_err(|error| BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!("`_launch_intent` is not a launch intent: {error}"),
+            });
+    }
     let field = |name: &str| -> Result<Option<&str>, BackendError> {
         match args.get(name) {
             None | Some(Value::Null) => Ok(None),
@@ -5656,6 +5708,7 @@ fn launch_intent_arg(args: &Value) -> Result<(acos_protocol::LaunchIntent, bool)
             action: action.map(str::to_string),
             data: data.map(str::to_string),
             extras,
+            ..Default::default()
         },
         requested,
     ))

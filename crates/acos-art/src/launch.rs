@@ -96,7 +96,8 @@ impl Animations {
 pub struct LaunchOpts {
     /// Host path of the APK.
     pub apk: PathBuf,
-    /// Stop point: `application-created` or `activity-resumed`.
+    /// Stop point: `application-created`, `activity-resumed`, or
+    /// `instrumentation` (with [`Self::instrumentation`]).
     pub until: String,
     /// Output directory for the result + marker.
     pub out: Option<PathBuf>,
@@ -142,6 +143,20 @@ pub struct LaunchOpts {
     /// its `ProcessRecord` and window sessions go, and the next intent spawns it
     /// again. `0` disables it. `--idle-kill-seconds`, default 30.
     pub idle_kill_secs: u64,
+    /// The `am instrument` run this launch serves (`until` is
+    /// `instrumentation`). `None` creates no node and no guest class.
+    pub instrumentation: Option<InstrumentationLaunch>,
+}
+
+/// What [`crate::instrument`] gives to the launch of an instrumented process.
+#[derive(Debug, Clone)]
+pub struct InstrumentationLaunch {
+    /// `package/class` of the runner.
+    pub component: String,
+    /// The `-e KEY VALUE` pairs.
+    pub args: Vec<(String, String)>,
+    /// The shared run state: the watcher writes it, the launch loop reads it.
+    pub run: acos_services::instrumentation::Instrumentation,
 }
 
 impl Default for LaunchOpts {
@@ -163,6 +178,7 @@ impl Default for LaunchOpts {
             extra_apks: Vec::new(),
             intent: acos_protocol::LaunchIntent::default(),
             idle_kill_secs: 30,
+            instrumentation: None,
         }
     }
 }
@@ -525,7 +541,14 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     if !opts.apk.is_file() {
         return Err(Error::Layout(format!("no APK at {}", opts.apk.display())));
     }
-    if opts.until != "application-created" && opts.until != "activity-resumed" {
+    let instrumented = opts.until == "instrumentation";
+    if instrumented != opts.instrumentation.is_some() {
+        return Err(Error::Layout(
+            "launch --until instrumentation needs an instrumentation run: use `acos-art instrument`"
+                .into(),
+        ));
+    }
+    if !instrumented && opts.until != "application-created" && opts.until != "activity-resumed" {
         return Err(Error::Layout(format!(
             "launch --until {} is not implemented (application-created, activity-resumed)",
             opts.until
@@ -540,7 +563,7 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     crate::stage("linkerconfig");
     root.ensure_classpath_env(false)?;
     crate::stage("classpath");
-    // Guest dex (contains AppMain, LaunchMain and LaunchMain$Instr), the
+    // Guest dex (contains AppMain and LaunchMain), the
     // substrate JNI shim and the mini-root shim.
     let _guest = build_launch_guest(root)?;
     crate::stage("guest-dex");
@@ -1261,7 +1284,7 @@ fn build_secondary_spec(
         Some(uid) => acos_services::pms::PmsState::from_apk_with_uid(&extra.staged, uid).ok(),
         None => acos_services::pms::PmsState::from_apk(&extra.staged).ok(),
     };
-    let launcher = apk_launcher_activity(&extra.staged).ok();
+    let launcher = apk_launcher_activity(&extra.staged, &acos_protocol::LaunchIntent::default()).ok();
     let labels = acos_services::pms::manifest_labels(&extra.staged).ok();
     let run_root = run_root_base.join("secondary").join(format!("tag-{tag}"));
     let out_dir = out_base.join(format!("process-{tag}"));
@@ -2640,9 +2663,12 @@ pub(crate) fn launch_session(
                 "acos-art: launch: the activity service did not take the primary package {package}"
             );
         }
-        if let Ok(l) = acos_services::manifest_resolve::launcher_activity(&opts.apk) {
-            let cls = l.target.unwrap_or(l.component);
-            let _ = host.seed_primary_activity(&package, &cls);
+        // An instrumented process starts with no activity: the test launches it.
+        if opts.instrumentation.is_none() {
+            if let Ok(l) = acos_services::manifest_resolve::launch_activity(&opts.apk, &opts.intent) {
+                let cls = l.target.unwrap_or(l.component);
+                let _ = host.seed_primary_activity(&package, &cls);
+            }
         }
         // K3d: the PMS publishes the APK path the **guest** can open
         // (`/data/app/<name>.apk`, read-only bound by the sandbox), not the host
@@ -2777,6 +2803,10 @@ pub(crate) fn launch_session(
     };
     let (orientation_tx, orientation_rx) = mpsc::sync_channel::<()>(1);
     let listeners_for_peer = authorized_listeners.clone();
+    let instrumentation_for_peer = opts
+        .instrumentation
+        .as_ref()
+        .map(|launch| (launch.run.clone(), live.input.clone()));
     let peer_thread = std::thread::spawn(move || {
         let summary = (|| -> std::io::Result<PeerSummary> {
             // The real ServiceHost, with its package manager pointed at the APK
@@ -2785,6 +2815,9 @@ pub(crate) fn launch_session(
             // hello-views fixture (and never a fabricated null).
             let mut peer = Peer::with_host(peer_host, Some(peer_log));
             peer.set_enforce_authorized_processes(true);
+            if let Some((run, input)) = instrumentation_for_peer {
+                peer.set_instrumentation(run, input);
+            }
             let mut peer_registry = peer_registry;
             // MPROC2 step 3a + ADR-0029 item 4 in one loop: the session serves N
             // tagged driver connections (one per app process) and the launcher's
@@ -2979,7 +3012,7 @@ pub(crate) fn launch_session(
 
     // --- guest -------------------------------------------------------------
     let launcher = if opts.until == "activity-resumed" {
-        Some(apk_launcher_activity(&opts.apk)?)
+        Some(apk_launcher_activity(&opts.apk, &opts.intent)?)
     } else {
         None
     };
@@ -3283,7 +3316,7 @@ pub(crate) fn launch_session(
         screen_layout: acos_services::wms::REFERENCE_SCREEN_LAYOUT.max(0) as u32,
         animations: opts.animations.as_str(),
         theme,
-        live_probe: interactive,
+        live_probe: interactive || opts.instrumentation.is_some(),
         session_apks: std::iter::once((apk.clone(), guest_apk.clone()))
             .chain(extras.iter().map(|e| (e.staged.clone(), e.guest_path.clone())))
             .collect(),
@@ -3307,7 +3340,7 @@ pub(crate) fn launch_session(
         run.path().to_path_buf(),
         out.clone(),
     );
-    if !interactive && !secondary_pool.specs.is_empty() {
+    if !interactive && opts.instrumentation.is_none() && !secondary_pool.specs.is_empty() {
         eprintln!(
             "acos-art: launch: {} secondary package(s) installed; a non-interactive session has \
              no spawn loop, so no secondary process can be started in it",
@@ -3523,7 +3556,8 @@ pub(crate) fn launch_session(
     // above. The staged file is a byte copy of it made earlier in this launch, so
     // the facts are the same, and the cached facts answer without another open of
     // a fresh per-run path (a cache miss that opened the APK on every launch).
-    let launcher = acos_services::manifest_resolve::launcher_activity(&opts.apk).ok();
+    let launcher =
+        acos_services::manifest_resolve::launch_activity(&opts.apk, &opts.intent).ok();
     let config_changes = launcher.as_ref().map_or(0, |l| l.config_changes);
     sb.env("ACOSLAUNCH_CONFIG_CHANGES", &config_changes.to_string());
     let activity_config_changes = launcher
@@ -3715,6 +3749,15 @@ pub(crate) fn launch_session(
     // device; ACOS's WMS runs no transition animations, so there is nothing to
     // scale beyond the app-side animator scale.
     sb.env("ACOS_ANIMATIONS", opts.animations.as_str());
+    if let Some(launch) = &opts.instrumentation {
+        let args: Vec<String> = launch
+            .args
+            .iter()
+            .map(|(key, value)| format!("{}=s{}", meta_spec_escape(key), meta_spec_escape(value)))
+            .collect();
+        sb.env("ACOSLAUNCH_INSTRUMENTATION", &launch.component);
+        sb.env("ACOSLAUNCH_INSTRUMENTATION_ARGS", &args.join(";"));
+    }
     sb.env("ACOSLAUNCH_THEME", theme);
     // K5 / K4 / ADR-0029 `security.keystore`: `real` enables the software
     // AndroidKeyStore JCA provider eagerly (`ACOS_ART_KEYSTORE=on`); explicit
@@ -4028,6 +4071,26 @@ pub(crate) fn launch_session(
                     return Err(Error::Io(e));
                 }
             }
+            if let Some(launch) = &opts.instrumentation {
+                // The test APK's own activities (ActivityScenario's
+                // `EmptyActivity`) run in that package's process.
+                while let Ok(request) = spawn_rx.try_recv() {
+                    secondary_pool.spawn(&request, &probe_state, Arc::clone(&live.compositor));
+                }
+                for record in secondary_pool.reap(&probe_state) {
+                    eprintln!("acos-art: launch: secondary process ended: {record}");
+                }
+                // AOSP: `finishInstrumentationLocked` force-stops the target.
+                if launch.run.finished() {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    cgroup.kill();
+                    interactive_clean = true;
+                    break child.wait().ok();
+                }
+            }
             if let Some(d) = &dog {
                 if d.trip().is_some() {
                     let _ = child.wait();
@@ -4208,7 +4271,7 @@ pub(crate) fn launch_session(
         };
     // A session that reached `ready` and was closed by its caller has done what
     // it was asked: the process ending there is the session's own teardown.
-    if interactive_clean && activity_resumed {
+    if interactive_clean && (activity_resumed || opts.instrumentation.is_some()) {
         outcome = Outcome::Ok;
         code = None;
     }
@@ -5502,6 +5565,7 @@ fn write_final_logd(out: &Path, logs: &[crate::LogEntry], dropped: u64) {
             "tag": entry.tag,
             "message": entry.message,
             "ts_ms": entry.ts_ms,
+            "pid": entry.pid,
         });
         let _ = writeln!(writer, "{line}");
     }
@@ -6158,15 +6222,32 @@ fn sample_bind_block(
     live: &acos_services::registry::LiveHandles,
     sample: &ProbeSample,
 ) -> Option<&'static str> {
-    let Some(windows) = &sample.windows else {
-        return Some("window-draws-unreported");
-    };
+    read_bound(live, sample, |_| ()).0
+}
+
+/// Check `sample` with [`sample_bind_block`]'s rule and read C1 under the same
+/// compositor lock. A window that closes after the check can therefore not
+/// change the pixels or the metadata a reply pairs with the tree. The
+/// foreground tag is read under that lock too: a process that took the
+/// foreground and drew while this waited must be seen.
+fn read_bound<T>(
+    live: &acos_services::registry::LiveHandles,
+    sample: &ProbeSample,
+    read: impl FnOnce(&acos_services::surface_client::SurfaceState) -> T,
+) -> (Option<&'static str>, T) {
+    let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
     let foreground = live
         .top_process
         .load(std::sync::atomic::Ordering::Relaxed);
-    let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
-    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-    acos_services::window_bind::tree_bind_block(windows, foreground, &wms, &state)
+    let block = match &sample.windows {
+        Some(windows) => {
+            acos_services::window_bind::tree_bind_block(windows, foreground, &wms, &state)
+        }
+        None => Some("window-draws-unreported"),
+    };
+    drop(wms);
+    (block, read(&state))
 }
 
 fn latest_probe(state: &Arc<std::sync::Mutex<ProbeState>>) -> Option<ProbeSample> {
@@ -6778,7 +6859,8 @@ struct Capture {
     width: u32,
     height: u32,
     md5: String,
-    fnv1a: u64,
+    pixels_fnv1a: u64,
+    pixel_hash: u128,
     non_zero_pixels: usize,
     path: PathBuf,
     bytes: usize,
@@ -6801,7 +6883,7 @@ impl Capture {
             "width": self.width,
             "height": self.height,
             "png_bytes": self.bytes,
-            "pixels_fnv1a": format!("{:016x}", self.fnv1a),
+            "pixels_fnv1a": format!("{:016x}", self.pixels_fnv1a),
             "non_zero_pixels": self.non_zero_pixels,
         })
     }
@@ -6818,11 +6900,20 @@ fn capture_c1(
         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
         state.capture_latest()
     };
+    m5_trace("art.capture_composite", t_capture, m5_now_us(), "");
+    write_capture(frame, dir, seq)
+}
+
+/// Write an already captured C1 frame as a PNG and return it with its evidence.
+fn write_capture(
+    frame: Option<acos_services::surface_client::FrameCapture>,
+    dir: &Path,
+    seq: &mut u64,
+) -> std::io::Result<Option<Capture>> {
     let Some(frame) = frame else {
         return Ok(None);
     };
     let t_encode = m5_now_us();
-    m5_trace("art.capture_composite", t_capture, t_encode, "");
     fs::create_dir_all(dir)?;
     *seq += 1;
     let path = dir.join(format!(
@@ -6835,8 +6926,13 @@ fn capture_c1(
     // the write+MD5 that used to cost ~11 ms over 9.5 MB is now ~0.1 ms over
     // ~80 KB and the encode is the only part left to overlap. `content_hash`
     // is still the MD5 of exactly the bytes in this file.
-    let (bytes, md5, encode_us, write_us, hash_us) =
-        encode_write_and_hash(frame.width, frame.height, frame.stride, &frame.rgba, &path)?;
+    let (pixels_fnv1a, encoded) = std::thread::scope(|scope| {
+        let fnv = scope.spawn(|| acos_services::frame_hash::fnv1a_pixels(&frame.rgba).0);
+        let encoded =
+            encode_write_and_hash(frame.width, frame.height, frame.stride, &frame.rgba, &path);
+        (fnv.join().expect("fnv1a thread"), encoded)
+    });
+    let (bytes, md5, encode_us, write_us, hash_us) = encoded?;
     let t_end = m5_now_us();
     m5_trace(
         "art.png_encode",
@@ -6851,7 +6947,7 @@ fn capture_c1(
         t_encode + hash_us as u128,
         "in_process=1",
     );
-    m5_trace("art.capture_total", t_capture, t_end, "");
+    m5_trace("art.capture_total", t_encode, t_end, "");
     if p3_enabled() {
         p3_trace(
             "art",
@@ -6860,7 +6956,7 @@ fn capture_c1(
             t_encode + hash_us as u128,
             "in_process=1",
         );
-        p3_trace("art", "art.capture_total", t_capture, t_end, "");
+        p3_trace("art", "art.capture_total", t_encode, t_end, "");
     }
     // ZM2 quick-win knob (off by default): trim after a capture. W1's default
     // mmap threshold already returns the frame buffers on free, so this is now
@@ -6882,7 +6978,8 @@ fn capture_c1(
         width: frame.width,
         height: frame.height,
         md5,
-        fnv1a: frame.fnv1a,
+        pixels_fnv1a,
+        pixel_hash: frame.pixel_hash,
         non_zero_pixels: frame.non_zero_pixels,
         path,
         bytes,
@@ -7479,32 +7576,37 @@ fn session_ctl(
         .get("args")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
-    if op == "open_url" {
-        let Some(url) = args
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-        else {
-            return serde_json::json!({
-                "ok": false, "cmd": "ctl", "module": module, "op": op,
-                "code": "BAD_REQUEST",
-                "error": "intents.open_url requires a non-empty string `url`",
+    if matches!(op, "open_url" | "start_activity" | "broadcast") {
+        let forward = if op == "open_url" {
+            let Some(url) = args
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "ctl", "module": module, "op": op,
+                    "code": "BAD_REQUEST",
+                    "error": "intents.open_url requires a non-empty string `url`",
+                });
+            };
+            let mut forward = serde_json::json!({
+                "op": "open_url",
+                "url": url,
             });
+            if let Some(pkg) = args.get("package").and_then(serde_json::Value::as_str) {
+                forward["package"] = serde_json::json!(pkg);
+            }
+            if let Some(mime) = args.get("mime_type").and_then(serde_json::Value::as_str) {
+                forward["mime_type"] = serde_json::json!(mime);
+            }
+            if let Some(flags) = args.get("flags") {
+                forward["flags"] = flags.clone();
+            }
+            forward
+        } else {
+            serde_json::json!({"op": op, "intent": args.get("intent")})
         };
-        let mut forward = serde_json::json!({
-            "op": "open_url",
-            "url": url,
-        });
-        if let Some(pkg) = args.get("package").and_then(serde_json::Value::as_str) {
-            forward["package"] = serde_json::json!(pkg);
-        }
-        if let Some(mime) = args.get("mime_type").and_then(serde_json::Value::as_str) {
-            forward["mime_type"] = serde_json::json!(mime);
-        }
-        if let Some(flags) = args.get("flags") {
-            forward["flags"] = flags.clone();
-        }
         let g0 = latest_generation(live);
         return match control.submit(forward, Duration::from_secs(10)) {
             Some(ServiceControlReply { mut reply, .. }) => {
@@ -7520,7 +7622,7 @@ fn session_ctl(
                     );
                     let deadline = Instant::now() + frame_wait.min(Duration::from_secs(3));
                     let mut frame_advanced = false;
-                    while Instant::now() < deadline {
+                    while op != "broadcast" && Instant::now() < deadline {
                         drain_pending_spawns(
                             Some((pending_spawns, secondary)),
                             probe_state,
@@ -7551,7 +7653,7 @@ fn session_ctl(
             None => serde_json::json!({
                 "ok": false, "cmd": "ctl", "module": module, "op": op,
                 "code": "TIMEOUT",
-                "error": "timed out waiting for the binder peer to resolve open_url",
+                "error": format!("timed out waiting for the binder peer to run {op}"),
             }),
         };
     }
@@ -8479,7 +8581,7 @@ fn wait_for_event_settled(
     deadline: Instant,
     min_generation: u64,
     min_probe_seq: u64,
-    previous_fnv: Option<u64>,
+    previous_hash: Option<u128>,
     publish_epoch_ms: u64,
     // G3f1: the tree the caller has already bound. When present, a sample may
     // be the settle's candidate only if the guest's tree differs from it, so
@@ -8496,11 +8598,6 @@ fn wait_for_event_settled(
     // shortcut (see [`UnhandledSettleGate`]), so a sample taken before the UI
     // thread ran the handler can never bind. `None` = not an unhandled input.
     unhandled_ack_floor: Option<u64>,
-    // REL3H: the newest C1 capture's pixel hash **at publish**, used only when
-    // the caller has no pre-action capture of its own (`previous_fnv: None`,
-    // e.g. after a `pixels:false` launch). The unhandled-input branch measures
-    // `pixels_changed` against it instead of inventing a value.
-    entry_fnv: Option<u64>,
     // REL3I3: `(delivered token, removal mark)`. A dialog's Back destroys the
     // window it was delivered to: the app never traverses (its views are
     // unchanged), so no guest draw follows the press, while the composite still
@@ -8814,13 +8911,13 @@ fn wait_for_event_settled(
                     // pre-action capture exactly like the shipped rule measures
                     // it, so `expect_change: true` still has to earn its pass on
                     // this bind (`false` fails it).
-                    let pixels_changed = match previous_fnv {
+                    let pixels_changed = match previous_hash {
                         None => true,
                         Some(previous) => {
                             let current = {
                                 let state =
                                     live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                                state.capture_latest().map(|c| c.fnv1a)
+                                state.capture_latest().map(|c| c.pixel_hash)
                             };
                             current != Some(previous) && current.is_some()
                         }
@@ -8890,7 +8987,7 @@ fn wait_for_event_settled(
                         // fail that claim on a measured `false` rather than a
                         // hard-coded one. No pre-action capture (a tree request)
                         // keeps the established conservative `true` = no claim.
-                        let pixels_changed = match previous_fnv.or(entry_fnv) {
+                        let pixels_changed = match previous_hash {
                             None => true,
                             Some(previous) => {
                                 let current = {
@@ -8898,7 +8995,7 @@ fn wait_for_event_settled(
                                         .compositor
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    state.capture_latest().map(|c| c.fnv1a)
+                                    state.capture_latest().map(|c| c.pixel_hash)
                                 };
                                 current != Some(previous) && current.is_some()
                             }
@@ -8943,7 +9040,7 @@ fn wait_for_event_settled(
             }
         }
         if let Some(sample) = valid {
-            let pixels_changed = match previous_fnv {
+            let pixels_changed = match previous_hash {
                 // No pre-action capture to compare with (e.g. tree request or
                 // the first action): report the conservative `true`; no pixel
                 // claim is made.
@@ -8951,7 +9048,7 @@ fn wait_for_event_settled(
                 Some(previous) => {
                     let current = {
                         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|c| c.fnv1a)
+                        state.capture_latest().map(|c| c.pixel_hash)
                     };
                     current != Some(previous) && current.is_some()
                 }
@@ -9100,12 +9197,12 @@ fn wait_for_event_settled(
             // no candidate sample was valid. Recompute against the pre-action
             // capture; a tree request has no pre-action capture and reports
             // `true` (no pixel claim).
-            let pixels_changed = last_pixels_changed.unwrap_or_else(|| match previous_fnv {
+            let pixels_changed = last_pixels_changed.unwrap_or_else(|| match previous_hash {
                 None => true,
                 Some(previous) => {
                     let current = {
                         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|c| c.fnv1a)
+                        state.capture_latest().map(|c| c.pixel_hash)
                     };
                     current != Some(previous) && current.is_some()
                 }
@@ -9158,7 +9255,7 @@ fn wait_for_settled_observation(
     deadline: Instant,
     min_generation: u64,
     min_probe_seq: u64,
-    previous_fnv: Option<u64>,
+    previous_hash: Option<u128>,
     mode: SettleMode,
     baseline_probe: Option<ProbeSample>,
     publish_epoch_ms: u64,
@@ -9168,10 +9265,8 @@ fn wait_for_settled_observation(
     await_tree: Option<&serde_json::Value>,
     // REL3H/REL3H2: the gesture's own acks said nothing consumed it (input
     // verbs only; every tree/launch caller passes `None`), with the probe
-    // sequence that was current when the last ack arrived, and the pixel hash the
-    // unhandled branch measures against when the caller has no capture of its own.
+    // sequence that was current when the last ack arrived.
     unhandled_ack_floor: Option<u64>,
-    entry_fnv: Option<u64>,
     // REL3I3: `(delivered token, removal mark)` for an input action. When the
     // window this input went to is removed during the wait, the removal is the
     // draw (the composite changes with no guest traversal), so the step may bind
@@ -9191,11 +9286,10 @@ fn wait_for_settled_observation(
             deadline,
             min_generation,
             min_probe_seq,
-            previous_fnv,
+            previous_hash,
             publish_epoch_ms,
             await_tree,
             unhandled_ack_floor,
-            entry_fnv,
             window_removal,
             window_reshown,
         );
@@ -9362,12 +9456,12 @@ fn wait_for_settled_observation(
                 && last_change.elapsed() >= quiet
                 && probe_after
             {
-                let pixels_changed = match previous_fnv {
+                let pixels_changed = match previous_hash {
                     None => true,
                     Some(previous) => {
                         let current = {
                             let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                            state.capture_latest().map(|c| c.fnv1a)
+                            state.capture_latest().map(|c| c.pixel_hash)
                         };
                         current != Some(previous) && current.is_some()
                     }
@@ -12445,7 +12539,7 @@ fn interactive_serve(
         Instant::now() + Duration::from_secs(env_u64("ACOSLAUNCH_SESSION_SECS", 900));
     let ack_wait = Duration::from_millis(env_u64("ACOS_INPUT_ACK_MS", 2500));
     let clean: bool;
-    let mut last_capture_fnv: Option<u64> = None;
+    let mut last_capture_hash: Option<u128> = None;
     let mut panel_touch = PanelTouchState::default();
     loop {
         CURRENT_REQUEST_ID.store(0, std::sync::atomic::Ordering::Release);
@@ -12753,7 +12847,6 @@ fn interactive_serve(
                         None,
                         None,
                         None,
-                        None,
                     );
                     match settled {
                         SettleEnd::Settled(settled) => {
@@ -12908,7 +13001,13 @@ fn interactive_serve(
                         );
                     }
                 }
-                let block = sample_bind_block(live, &probe);
+                let (block, (bound_frame, bound_meta)) = read_bound(live, &probe, |state| {
+                    if want_pixels {
+                        (state.capture_latest(), None)
+                    } else {
+                        (None, state.latest_frame_metadata())
+                    }
+                });
                 if let Some(reason) = block {
                     if let Some(map) = settle_json.as_object_mut() {
                         map.insert("frame_bound".into(), serde_json::json!(false));
@@ -12932,10 +13031,6 @@ fn interactive_serve(
                     // host-side logical frame id; the bound C1 buffer is named by
                     // `buffer_generation`/`frame_number` below.
                     captures += 1;
-                    let meta = {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.latest_frame_metadata()
-                    };
                     let mut reply = serde_json::json!({
                         "ok": true,
                         "cmd": "tree",
@@ -12951,7 +13046,7 @@ fn interactive_serve(
                         "frame_seq": captures,
                     });
                     let map = reply.as_object_mut().expect("tree reply is an object");
-                    if let Some(meta) = meta.filter(|_| block.is_none()) {
+                    if let Some(meta) = bound_meta.filter(|_| block.is_none()) {
                         map.insert(
                             "buffer_generation".into(),
                             serde_json::json!(meta.generation),
@@ -12999,9 +13094,9 @@ fn interactive_serve(
                         "probe_seq": probe.seq,
                     }));
                 } else {
-                    match capture_c1(live, frames_dir, &mut captures) {
+                    match write_capture(bound_frame, frames_dir, &mut captures) {
                         Ok(Some(capture)) => {
-                            last_capture_fnv = Some(capture.fnv1a);
+                            last_capture_hash = Some(capture.pixel_hash);
                             let mut reply = capture.fields();
                             let map = reply.as_object_mut().expect("capture fields are an object");
                             map.insert("ok".into(), serde_json::json!(true));
@@ -13064,7 +13159,7 @@ fn interactive_serve(
             }
             "screenshot" => match capture_c1(live, frames_dir, &mut captures) {
                 Ok(Some(capture)) => {
-                    last_capture_fnv = Some(capture.fnv1a);
+                    last_capture_hash = Some(capture.pixel_hash);
                     let mut reply = capture.fields();
                     let map = reply.as_object_mut().expect("capture fields are an object");
                     map.insert("ok".into(), serde_json::json!(true));
@@ -14564,10 +14659,34 @@ fn interactive_serve(
                         continue;
                     }
                 }
-                let baseline_probe = latest_probe(probe_state);
-                let publish_epoch_ms = host_ms();
+                // The pixels `settle.pixels_changed` is measured against. A strict
+                // input whose session has no capture yet (a `pixels:false`
+                // launch) takes one here, so the claim is always measured. Every
+                // later action compares with the capture before it. `fast` makes
+                // no pixel claim and pays nothing. A store between the capture and
+                // the publish time is not the action's change, so the capture is
+                // repeated; a screen that never holds still leaves no baseline,
+                // and an unmeasured change is refused as evidence.
+                let mut captures_left = 3;
+                let (baseline_hash, baseline_probe, publish_epoch_ms, g0) = loop {
+                    let first = (mode == SettleMode::Strict && last_capture_hash.is_none())
+                        .then(|| {
+                            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+                            (state.latest_generation(), state.capture_latest())
+                        });
+                    captures_left -= 1;
+                    let baseline_probe = latest_probe(probe_state);
+                    let publish_epoch_ms = host_ms();
+                    let g0 = latest_generation(live);
+                    let baseline_hash = match first {
+                        None => last_capture_hash,
+                        Some((generation, frame)) if generation == g0 => frame.map(|f| f.pixel_hash),
+                        Some(_) if captures_left > 0 => continue,
+                        Some(_) => None,
+                    };
+                    break (baseline_hash, baseline_probe, publish_epoch_ms, g0);
+                };
                 let p0 = baseline_probe.as_ref().map(|p| p.seq).unwrap_or(0);
-                let g0 = latest_generation(live);
                 let prompt_cursor = live
                     .prompts
                     .lock()
@@ -14604,16 +14723,6 @@ fn interactive_serve(
                         ack_wait.as_millis()
                     ),
                 );
-                // PERF4: the fallback pre-action pixels are NOT captured here.
-                // They used to be, and the cost was a full composite of the
-                // display (`capture_latest`: every visible layer's buffer copied
-                // and hashed, 1080x2400) on every action whose caller had no
-                // capture of its own — i.e. every tap after a `pixels:false`
-                // reply, which is the whole M8 form loop and any agent that does
-                // not ask for pixels. Measured on the bench's form-fast loop:
-                // 8.7-9.2 ms per tap (`diagnosis/tap-split-*.txt`), the entire
-                // v0.3.0 M8 regression. See `unhandled_entry_fnv` below for where
-                // the value is taken now and why moving it changes nothing.
                 if cmd == "key" {
                     if let Some(reply) = key_code.and_then(|code| recents_key_reply(cmd, code)) {
                         protocol_write(&reply);
@@ -14907,33 +15016,6 @@ fn interactive_serve(
                         .map(|sample| sample.seq)
                         .unwrap_or(p0)
                 });
-                // REL3H's fallback pre-action pixels, taken here instead of at
-                // publish (PERF4; see the publish site for the measured 9 ms).
-                //
-                // What the value is for: the unhandled-input branch reports
-                // `pixels_changed` against it instead of inventing one, so an
-                // `expect_change: true` claim on a tap nothing consumed fails on
-                // a *measured* false. The branch can only bind a sample whose
-                // draw predates the publish (that is what makes the gesture
-                // unhandled: no draw followed it), so when no C1 store has
-                // landed since `g0` the composite in C1 is still the pre-action
-                // screen, byte for byte — the same value the old code captured
-                // before publishing, just read later. If a store *did* land, the
-                // pre-action screen is gone; the old comparison would then have
-                // reported a change by construction (current != entry, unless a
-                // redraw reproduced the same pixels), and `None` makes the branch
-                // report exactly that: the conservative `true`, no claim.
-                // The capture is skipped entirely when the branch cannot be
-                // reached (fast mode never sets `unhandled_ack_floor`; a handled
-                // gesture never does) and when the caller supplied its own
-                // pre-action capture.
-                let entry_fnv = match (unhandled_ack_floor, last_capture_fnv) {
-                    (Some(_), None) if latest_generation(live) == g0 => {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|capture| capture.fnv1a)
-                    }
-                    _ => None,
-                };
                 // BACKSETTLE: the window forest as it is **now** - every ack of
                 // this gesture has arrived (the collect above returned), so a
                 // top-window change observed later is this gesture's, and one
@@ -14945,26 +15027,54 @@ fn interactive_serve(
                     secondary,
                     pending_spawns: Some(&pending_spawns),
                 };
-                let settled = wait_for_settled_observation(
-                    child,
-                    cgroup,
-                    live,
-                    probe_state,
-                    &mut ctx,
-                    Instant::now() + settle_timeout,
-                    g0,
-                    p0,
-                    last_capture_fnv,
-                    mode,
-                    baseline_probe,
-                    publish_epoch_ms,
-                    None,
-                    unhandled_ack_floor,
-                    entry_fnv,
-                    (!is_home_key && injected.token.0 != 0)
-                        .then_some((injected.token, removal_mark)),
-                    window_reshown,
-                );
+                let settle_deadline = Instant::now() + settle_timeout;
+                let (settled, bound_frame) = loop {
+                    let settled = wait_for_settled_observation(
+                        child,
+                        cgroup,
+                        live,
+                        probe_state,
+                        &mut ctx,
+                        settle_deadline,
+                        g0,
+                        p0,
+                        baseline_hash,
+                        mode,
+                        baseline_probe.clone(),
+                        publish_epoch_ms,
+                        None,
+                        unhandled_ack_floor,
+                        (!is_home_key && injected.token.0 != 0)
+                            .then_some((injected.token, removal_mark)),
+                        window_reshown.clone(),
+                    );
+                    let mut bound = match settled {
+                        SettleEnd::Settled(bound) if !bound.timing.task_finished => bound,
+                        other => break (other, None),
+                    };
+                    let (block, frame) =
+                        read_bound(live, &bound.probe, |state| state.capture_latest());
+                    let Some(reason) = block else {
+                        if mode == SettleMode::Strict {
+                            bound.timing.pixels_changed = baseline_hash
+                                .zip(frame.as_ref())
+                                .map(|(before, frame)| frame.pixel_hash != before);
+                        }
+                        break (SettleEnd::Settled(bound), frame);
+                    };
+                    if Instant::now() >= settle_deadline {
+                        let end = SettleEnd::Timeout {
+                            generation: bound.generation,
+                            probe_seq: bound.probe.seq,
+                            timing: SettleTiming {
+                                bound: "timeout",
+                                reason: Some(reason.to_string()),
+                                ..bound.timing
+                            },
+                        };
+                        break (end, None);
+                    }
+                };
                 let (settled_probe, g1, p1, settle_timing) = match settled {
                     SettleEnd::Settled(settled) => (
                         Some(settled.probe.clone()),
@@ -15121,7 +15231,7 @@ fn interactive_serve(
                     };
                     let mut reply = match &capture {
                         Some(capture) => {
-                            last_capture_fnv = Some(capture.fnv1a);
+                            last_capture_hash = Some(capture.pixel_hash);
                             capture.fields()
                         }
                         None => serde_json::json!({
@@ -15183,7 +15293,7 @@ fn interactive_serve(
                     evidence.push(reply);
                     continue;
                 }
-                let capture = match capture_c1(live, frames_dir, &mut captures) {
+                let capture = match write_capture(bound_frame, frames_dir, &mut captures) {
                     // ROT8b: a finished task never publishes a capture, even if
                     // the compositor still holds a stale buffer of the
                     // destroyed window (it would be the dead window's pixels
@@ -15277,7 +15387,7 @@ fn interactive_serve(
                         continue;
                     }
                 };
-                last_capture_fnv = Some(capture.fnv1a);
+                last_capture_hash = Some(capture.pixel_hash);
                 let probe = settled_probe.expect("settled probe checked above");
                 let mut reply = capture.fields();
                 let map = reply.as_object_mut().expect("capture fields are an object");
@@ -15322,6 +15432,16 @@ fn interactive_serve(
                     "x": x, "y": y,
                     "handled": injected.acks.iter().map(|a| a.handled).collect::<Vec<_>>(),
                     "png": capture.path.display().to_string(),
+                }));
+            }
+            "logs" if request.get("since").is_some() => {
+                let since = request["since"].as_u64().unwrap_or(0);
+                let (entries, stats) = logd.since(since);
+                protocol_write(&serde_json::json!({
+                    "ok": true, "cmd": "logs",
+                    "total": stats.total,
+                    "dropped": stats.dropped,
+                    "entries": entries,
                 }));
             }
             "logs" => {
@@ -16381,6 +16501,53 @@ fn service_request(
                 Err(error) => Err(error),
             }
         }
+        "activity_stack" => peer.host_mut().activity_stack().map(|tasks| {
+            serde_json::json!({"tasks": tasks.iter().map(|(id, activities)| {
+                serde_json::json!({"id": id, "activities": activities})
+            }).collect::<Vec<_>>()})
+        }),
+        "shell_settings" => {
+            let text = |key: &str| request.get(key).and_then(|v| v.as_str());
+            peer.host_mut()
+                .shell_settings(
+                    text("verb").unwrap_or(""),
+                    text("namespace").unwrap_or(""),
+                    text("key").unwrap_or(""),
+                    text("value"),
+                )
+                .map(|value| serde_json::json!({"value": value}))
+        }
+        "start_activity" | "broadcast" => {
+            let intent = match shell_intent(request.get("intent")) {
+                Ok(intent) => intent,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                        "error": error,
+                    });
+                }
+            };
+            if op == "broadcast" {
+                peer.host_mut().broadcast_from_shell(&intent).map(|(matched, queued, skipped)| {
+                    serde_json::json!({"matched": matched, "queued": queued, "skipped": skipped})
+                })
+            } else {
+                match peer.host_mut().start_activity_from_shell(&intent) {
+                    Ok(Ok(started)) => Ok(serde_json::json!({
+                        "package": started.package,
+                        "class": started.class,
+                        "start_result": started.start_result,
+                    })),
+                    Ok(Err(refused)) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "services", "op": op, "code": "START_NOT_FOUND",
+                            "error": format!("the running session cannot start this intent: {refused:?}"),
+                        });
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
         // METRO5: React Native's reload receiver (`DevSupportManagerBase`
         // registers `<package>.RELOAD_APP_ACTION`), delivered as a broadcast
         // the session's own activity manager originates — what `adb shell am
@@ -16603,6 +16770,19 @@ fn open_url_flags(value: Option<&serde_json::Value>) -> std::result::Result<i32,
             .as_i64()
             .and_then(|v| i32::try_from(v).ok())
             .ok_or_else(|| format!("open_url `flags` must be a 32-bit integer, got {value}")),
+    }
+}
+
+/// The `LaunchIntent` of an `am` control op, as the activity manager's facts.
+fn shell_intent(
+    value: Option<&serde_json::Value>,
+) -> std::result::Result<acos_services::ams::IntentFacts, String> {
+    let intent: acos_protocol::LaunchIntent =
+        serde_json::from_value(value.cloned().unwrap_or(serde_json::Value::Null))
+            .map_err(|e| format!("`intent` is not a launch intent: {e}"))?;
+    match intent.unsupported_detail() {
+        Some(detail) => Err(detail),
+        None => Ok((&intent).into()),
     }
 }
 
@@ -16957,8 +17137,11 @@ fn ndk_clang() -> Result<PathBuf> {
 
 /// The APK's launcher component, from the parsed manifest (`PackageParser`
 /// rules: `<activity>` or `<activity-alias>` with MAIN/LAUNCHER).
-fn apk_launcher_activity(apk: &Path) -> Result<acos_services::manifest_resolve::LauncherActivity> {
-    acos_services::manifest_resolve::launcher_activity(apk).map_err(|e| {
+fn apk_launcher_activity(
+    apk: &Path,
+    intent: &acos_protocol::LaunchIntent,
+) -> Result<acos_services::manifest_resolve::LauncherActivity> {
+    acos_services::manifest_resolve::launch_activity(apk, intent).map_err(|e| {
         Error::Tool(format!(
             "{}: {} ({}; resolved from AndroidManifest.xml, not aapt2 badging)",
             apk.display(),

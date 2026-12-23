@@ -317,6 +317,7 @@ fn example_call(tool: &ToolInfo) -> String {
 fn sample_value(name: &str, schema: &Value) -> Value {
     match name {
         "apk" => json!("fixtures/build/apps/counter.apk"),
+        "test_apk" => json!("/abs/app-debug-androidTest.apk"),
         "scenario" => json!("scenarios/counter.yaml"),
         "artifacts" => json!("out/counter"),
         "path" => json!("fixtures/build/dexprogs/01_hello/classes.dex"),
@@ -373,6 +374,7 @@ fn tool_returns(tool: &ToolInfo) -> &'static str {
         "acos_record" => "`recording_id`, `frames`, `dropped`, `duration_ms`, `fps` (actual), `variable_frame_rate: true`, `stop_reason`, `paths` (`dir`, `frames_dir`, `manifest`, `apng`, `mp4`) and `manifest_path`/`apng_path`/`mp4_path`; `start` returns the active recording id and stream info, `stop` finalises, `status` reports the active or last recording",
         "acos_capabilities" => "the implemented command list, the resolved `acos` binary/version, the server limits and — with `session_id` — that session's attached modules",
         "acos_net" => "`action`, the relay state (`up`, `pasta_version`, `host_ports`) and this \n                       session's own row (`networked`, `offline`, `delay_ms`, `delay_jitter_ms`, \n                       `loss_pct`, `down_kbps`, `up_kbps`); `hostport` also returns the relay's \n                       `host_ports` list",        "acos_doctor" => "`checks[]` with pass/fail and a concrete `fix` per failing check",
+        "acos_test" => "`tests[]` (`class`, `method`, `status`, `stack`), `counts`, `outcome` (`finished`, `crashed`, `timed_out`, `not_started`), `raw` (the `am instrument -w -r` text), `raw_path` and `report_path`",
         "acos_help" => "`guide` (the requested section), `guide_topics`, `fidelity_rules`, `supported`/`unsupported`",
         "acos_inspect" => "package, version, min/target SDK, launcher, permissions, components, DEX/native/asset inventory, signature schemes",
         "acos_observe" => "the reference session's tree and/or text, plus frame metadata (frame_seq, cause_id, content_hash, meaningful)",

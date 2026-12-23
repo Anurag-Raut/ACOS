@@ -231,12 +231,72 @@ fn redaction_without_scan_access_matches_wifi_info_make_copy() {
     assert_eq!(info.network_id, -1);
     assert_eq!(info.rssi, -55, "RSSI is not location-sensitive");
 
-    // getScanResults is a SecurityException, not an empty list.
-    let error = expect_error(&mut host, "wifi", 36, strings(&["dev.acos.test", ""]));
+    let mut reply = call(&mut host, "wifi", 36, strings(&["dev.acos.test", ""]));
+    assert_eq!(reply.read_int32().unwrap(), 0, "no scan results without access");
+    assert_eq!(reply.data_position(), reply.data_size());
+}
+
+#[test]
+fn scan_access_follows_the_location_permission_and_throttle_needs_network_settings() {
+    use acos_parcel::registry::set_process_identity;
+    let (mut host, _registry) = state_with(|_| {});
+    let store = host.permission_store().expect("standard host has one");
+    {
+        let mut guard = store.lock().unwrap();
+        guard.set_install_time(
+            "dev.acos.test",
+            &[
+                "android.permission.ACCESS_WIFI_STATE".to_string(),
+                "android.permission.ACCESS_FINE_LOCATION".to_string(),
+            ],
+        );
+        guard.uid_grants = vec![(
+            10_401,
+            "dev.acos.test".to_string(),
+            vec!["android.permission.ACCESS_WIFI_STATE".to_string()],
+        )];
+    }
+    assert_eq!(
+        store.lock().unwrap().check_uid_permission(10_401, wifi::ACCESS_FINE_LOCATION_KEY),
+        acos_services::permissions::PERMISSION_DENIED
+    );
+    set_process_identity(10_401, 4_100);
+    let mut reply = call(&mut host, "wifi", 36, strings(&["dev.acos.test", ""]));
+    assert_eq!(reply.read_int32().unwrap(), 0, "denied before grant");
+    let mut reply = call(&mut host, "wifi", 35, strings(&["dev.acos.test", ""]));
+    assert_eq!(reply.read_int32().unwrap(), 0, "startScan refused before grant");
+    assert!(host.take_deliveries().is_empty(), "no SCAN_RESULTS broadcast");
+
+    let mut reply = call(&mut host, "wifi", 41, strings(&["dev.acos.test", ""]));
+    assert_eq!(reply.read_int32().unwrap(), 1);
+    let info = read_wifi_info(&mut reply);
+    assert!(info.ssid.is_none(), "WifiInfo redacts SSID without location");
+    assert_eq!(info.bssid.as_deref(), Some(wifi::DEFAULT_MAC));
+
+    store.lock().unwrap().grant(wifi::ACCESS_FINE_LOCATION_KEY);
+    let mut reply = call(&mut host, "wifi", 36, strings(&["dev.acos.test", ""]));
+    assert_eq!(reply.read_int32().unwrap(), 1, "one visible scan result after grant");
+    let mut reply = call(&mut host, "wifi", 35, strings(&["dev.acos.test", ""]));
+    assert_eq!(reply.read_int32().unwrap(), 1, "startScan accepted after grant");
+
+    let mut reply = call(&mut host, "wifi", 146, bare());
+    assert_eq!(reply.read_int32().unwrap(), 1, "default throttle enabled");
+    let mut data = bare();
+    data.write_int32(0);
+    let error = expect_error(&mut host, "wifi", 145, data);
     assert!(
         matches!(error, ServiceError::Android { code, .. } if code == acos_services::exception::EX_SECURITY),
         "{error:?}"
     );
+    let mut reply = call(&mut host, "wifi", 146, bare());
+    assert_eq!(reply.read_int32().unwrap(), 1, "app could not change it");
+
+    set_process_identity(0, 0);
+    let mut data = bare();
+    data.write_int32(0);
+    call(&mut host, "wifi", 145, data);
+    let mut reply = call(&mut host, "wifi", 146, bare());
+    assert_eq!(reply.read_int32().unwrap(), 0, "root with NETWORK_SETTINGS changed it");
 }
 
 #[test]

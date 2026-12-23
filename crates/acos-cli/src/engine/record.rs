@@ -905,10 +905,6 @@ impl RecordingJob {
             let message = match reader.read_until(Instant::now() + read_wait) {
                 Ok(Some(message)) => message,
                 Ok(None) => {
-                    if stopping {
-                        stop_reason = "stopped";
-                        break;
-                    }
                     continue;
                 }
                 Err(error) => {
@@ -2012,6 +2008,34 @@ exec sleep 30"#,
         assert!(start["frames"].as_u64().unwrap_or(0) >= 1, "{start}");
         let stop = recorder.stop().expect("stop");
         assert_eq!(stop["frames"], 1, "{stop}");
+        producer.join().expect("producer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_waits_the_full_drain_deadline_for_a_late_frame() {
+        let dir = test_dir("stop-late-drain");
+        let socket = dir.join("view.sock");
+        let producer = fake_producer(
+            &socket,
+            vec![(1, vec![b'a'; 4], 0), (2, vec![b'b'; 4], 160)],
+        );
+        let artifacts = dir.join("artifacts");
+        let mut recorder = SessionRecorder::default();
+        recorder
+            .start(
+                &json!({"action": "start", "format": "frames"}),
+                Some(&socket),
+                &artifacts,
+                "sess",
+            )
+            .expect("start");
+        let stop = recorder.stop().expect("stop");
+        assert_eq!(
+            stop["frames"], 2,
+            "stop must drain until the 300 ms deadline: {stop}"
+        );
+        assert_eq!(stop["stop_reason"], "stopped", "{stop}");
         producer.join().expect("producer");
         let _ = std::fs::remove_dir_all(&dir);
     }

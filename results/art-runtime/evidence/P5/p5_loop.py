@@ -408,6 +408,12 @@ def main(argv=None):
         for th in threads:
             th.join()
         t_end = time.time()
+        for i in range(args.n):
+            if i not in results:
+                results[i] = [{"agent": i, "warmup": False, "verdict": "fail",
+                               "checks": {"agent_finished": False},
+                               "error_codes": {"agent": "AGENT_DIED"},
+                               "loop_ms": None, "loop_wall_ms": None}]
     finally:
         if sampler is not None:
             sampler.stop()

@@ -240,7 +240,8 @@ pub fn intent_payload_with_data(
 /// so a caller's `intent_action`, `data` and typed `extras` reach the activity's
 /// real `getIntent()` unchanged. The shape is the launcher's stock one:
 ///
-/// * action: the caller's, else `android.intent.action.MAIN`;
+/// * action: the caller's, else `android.intent.action.MAIN` (an Intent that
+///   names a component and no action keeps a null action, as `am start -n` does);
 /// * category `android.intent.category.LAUNCHER` only for the stock launch
 ///   (an explicit action is the caller's own Intent, so ACOS adds no category);
 /// * component = the launched package + the manifest launcher class;
@@ -278,22 +279,23 @@ pub fn launch_intent(
         };
         bundle.put(key.clone(), value);
     }
-    let stock = intent.action.is_none();
-    let action = intent
-        .action
-        .as_deref()
-        .unwrap_or("android.intent.action.MAIN");
-    let categories = if stock {
+    let stock = intent.action.is_none() && intent.component.is_none();
+    let action = if stock {
+        Some("android.intent.action.MAIN")
+    } else {
+        intent.action.as_deref()
+    };
+    let categories = if stock && intent.categories.is_empty() {
         vec!["android.intent.category.LAUNCHER".to_string()]
     } else {
-        Vec::new()
+        intent.categories.clone()
     };
     Ok(intent_payload_with_data(
-        Some(action),
+        action,
         intent.data.as_deref(),
-        None,
-        FLAG_ACTIVITY_NEW_TASK,
-        None,
+        intent.mime_type.as_deref(),
+        FLAG_ACTIVITY_NEW_TASK | intent.flags,
+        intent.package.as_deref(),
         Some((package, activity)),
         &categories,
         if bundle.is_empty() {
