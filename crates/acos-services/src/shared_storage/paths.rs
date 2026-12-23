@@ -180,7 +180,7 @@ fn errno(error: Errno) -> i32 {
 
 impl SharedStorage {
     /// The volume directory, with the standard directories, made on the first use.
-    pub(super) fn volume(&mut self) -> Result<PathBuf, i32> {
+    pub fn volume(&mut self) -> Result<PathBuf, i32> {
         let dir = self.dir.clone().ok_or(EIO)?;
         let volume = dir.join("volume");
         if self.db.is_none() {
@@ -249,7 +249,7 @@ impl SharedStorage {
 
     /// Shared storage compares names without case. Return the stored spelling of
     /// every component that exists.
-    pub(super) fn stored_name(&mut self, rel: &str) -> Result<String, i32> {
+    pub fn stored_name(&mut self, rel: &str) -> Result<String, i32> {
         let volume = self.volume()?;
         let mut out = String::new();
         for part in parts(rel) {

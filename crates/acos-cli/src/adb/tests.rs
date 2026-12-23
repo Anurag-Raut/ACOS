@@ -143,6 +143,35 @@ fn storage_is_writable_only_in_the_running_packages_files_and_cache() {
 }
 
 #[test]
+fn a_change_of_shared_storage_reaches_media_store() {
+    use acos_services::shared_storage::{SharedStorage, StorageCaller};
+    let base = scratch("shared");
+    let state = SharedStorage::for_session(&base);
+    let volume = state.lock().unwrap().volume().unwrap();
+    let location = |parts: &[&str]| {
+        let scope = Scope::Shared { root: base.clone() };
+        Location::new(volume.clone(), path(parts), scope, "/storage/emulated/0".into())
+    };
+    let rows = || {
+        let rows = state.lock().unwrap().all_rows().unwrap();
+        rows.into_iter().map(|row| (row.rel, row.size)).collect::<Vec<_>>()
+    };
+    location(&["Download", "a.txt"]).write_bytes(b"hello", 0o644, None, false).unwrap();
+    location(&["Download", "a.txt"])
+        .copy_to(&location(&["Documents", "b.txt"]))
+        .unwrap();
+    assert_eq!(rows(), [("Download/a.txt".into(), 5), ("Documents/b.txt".into(), 5)]);
+    assert!(state.lock().unwrap().stat(&StorageCaller::shell(), "Download/a.txt").is_ok());
+    location(&["Download", "a.txt"]).remove(false, false).unwrap();
+    location(&["Documents"]).remove(true, false).unwrap();
+    assert_eq!(rows(), []);
+    let other = location(&["Android", "data", "com.example.b", "x.txt"]);
+    let error = other.write_bytes(b"x", 0o644, None, true).unwrap_err();
+    assert!(error.contains("Read-only file system"), "{error}");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn service_router_serves_embedded_services_and_refuses_unknown_ones() {
     assert!(matches!(
         parse_service("shell,v2,raw:echo hi"),

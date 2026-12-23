@@ -179,7 +179,8 @@ temporary file in the target directory and rename it into place.
 | Path | Host location | Access |
 |---|---|---|
 | `/data/local/tmp/...` | daemon-private `tmp` directory for the device | read/write; **not** visible inside the guest |
-| `/sdcard/...`, `/storage/emulated/0/...` | `<app-data>.storage/<live package>/` view | read-only, except writable `Android/data/<package>/files/...` and `.../cache/...` |
+| `/sdcard/...`, `/storage/emulated/0/...` | `<app-data>.storage/@shared/volume/`, the shared storage volume of the Session | read/write with shell rights, except `Android/data/...`; MediaStore lists a pushed file |
+| `/sdcard/Android/data/<live package>/...` | `<app-data>.storage/<live package>/` view | read-only, except writable `.../files/...` and `.../cache/...` |
 | `/data/app-data/<pkg>/...`, `/data/data/<pkg>/...`, `/data/user/0/<pkg>/...` | `<app-data>/<pkg>/` | only through `run-as <pkg>` for an installed debuggable package |
 
 `/sdcard` requires a live guest. Relative paths under `run-as <pkg>` resolve

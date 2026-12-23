@@ -568,6 +568,13 @@ impl SharedStorage {
             .ok_or_else(|| StorageError::new(INVALID, "index path is not UTF-8"))?;
         let database = Database::open(path, false, true)
             .map_err(|error| StorageError::new(error.code, error.message))?;
+        // The Session Controller and the agent file commands use one index from two
+        // processes. It dies with the Session, so it needs no `fsync`.
+        for pragma in ["PRAGMA busy_timeout = 2000", "PRAGMA synchronous = OFF"] {
+            database
+                .query_all(pragma, &[], None)
+                .map_err(|error| StorageError::new(error.code, error.message))?;
+        }
         for statement in SCHEMA {
             database
                 .execute(statement, &[], false)
@@ -965,6 +972,20 @@ impl SharedStorage {
         Ok(self.row_at(rel).map_err(fail)?.filter(|row| {
             caller.can_read(row.owner.as_deref(), row.media_type)
         }))
+    }
+
+    /// Bring the index in step after the agent changed `rel` in the volume: scan
+    /// a file that is there, and drop the rows of one that is gone.
+    pub fn note_change(&mut self, rel: &str) -> StorageResult<()> {
+        if self.scan_file(&StorageCaller::shell(), rel)?.is_some() {
+            return Ok(());
+        }
+        let fail = |code| StorageError::new(code, "cannot update the index");
+        for row in self.rows_below(rel).map_err(fail)? {
+            self.notify_row(&row.rel, NOTIFY_DELETE);
+            self.drop_row_at(&row.rel).map_err(fail)?;
+        }
+        self.drop_row_at(rel).map_err(fail)
     }
 
     fn set_pending(&mut self, id: i64, pending: bool) -> StorageResult<()> {
