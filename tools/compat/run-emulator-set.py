@@ -67,7 +67,7 @@ def apk_identity(apk):
     for line in (proc.stdout or "").splitlines():
         if line.startswith("package: name='"):
             package = line.split("'", 2)[1]
-        elif line.startswith("launchable-activity: name='"):
+        elif activity is None and line.startswith("launchable-activity: name='"):
             activity = line.split("'", 2)[1]
     return package, activity
 
@@ -86,14 +86,21 @@ def parse_ui_xml(xml_text):
                 continue
             a = child.attrib
             index = len(nodes)
+            bounds = a.get("bounds", "")
+            rect = COMPAT.parse_bounds(bounds)
+            clickable = a.get("clickable") == "true"
+            text = a.get("text", "")
+            sliver = (bool(text) and not clickable and rect is not None
+                      and rect[3] - rect[1] < COMPAT.MIN_GLYPH_LINE_PX)
             nodes.append({
                 "class": a.get("class", ""),
-                "bounds": a.get("bounds", ""),
-                "text": a.get("text", ""),
+                "bounds": bounds,
+                "text": text,
                 "content_desc": a.get("content-desc", ""),
                 "resource_id": a.get("resource-id", ""),
-                "clickable": a.get("clickable") == "true",
-                "visible": a.get("visible-to-user", "true") != "false",
+                "clickable": clickable,
+                "visible": (a.get("visible-to-user", "true") != "false"
+                            and rect is not None and not sliver),
                 "package": a.get("package", ""),
                 "_parent": parent,
             })
@@ -216,6 +223,11 @@ def crash_reason(log_text, pkg):
                 "has died", "Process " + pkg + " killed", "am_proc_died")):
             return "degraded", "APP_EXITED", COMPAT.one_line(line), i
     return None
+
+
+def secure_window_active():
+    rc, out, _ = adb_run(["shell", "dumpsys", "window", "windows"], timeout=20)
+    return rc == 0 and bool(re.search(r"\bfl=[^\n]*\bSECURE\b", out))
 
 
 def app_pid(pkg):
@@ -389,32 +401,50 @@ def run_attempt(entry, apk, out_dir, timeout, settle, package, launch_activity):
 
     if not pkg:
         return finish("degraded", "BAD_APK", "cannot read package name")
-    activity = launch_activity
+    activity = None
+    rc, out, _ = adb_run(
+        ["shell", "cmd", "package", "resolve-activity", "--brief",
+         "-c", "android.intent.category.LAUNCHER", pkg], timeout=20)
+    if rc == 0:
+        for line in out.splitlines():
+            match = re.match(r"([\w.]+)/(\S+)\s*$", line.strip())
+            if match and match.group(1) == pkg:
+                activity = match.group(2)
+                break
     if not activity:
-        rc, out, _ = adb_run(
-            ["shell", "cmd", "package", "resolve-activity", "--brief",
-             "-c", "android.intent.category.LAUNCHER", pkg], timeout=20)
-        match = re.search(r"([\w.]+)/(\S+)", out) if rc == 0 else None
-        if match:
-            activity = match.group(2)
+        activity = launch_activity
     evidence["activity"] = activity
     if not activity:
         return finish("degraded", "BAD_APK", "cannot resolve launchable activity")
     component = pkg + "/" + activity
     t0 = time.perf_counter()
     rc, out, err = adb_run(
-        ["shell", "am", "start", "-W", "-S", "-n", component], timeout=90)
-    evidence["launch_wall_ms"] = int(round((time.perf_counter() - t0) * 1000))
-    total = re.search(r"TotalTime:\s+(\d+)", out)
-    wait = re.search(r"WaitTime:\s+(\d+)", out)
-    evidence["first_frame_ms"] = int(total.group(1)) if total else None
-    evidence["wait_ms"] = int(wait.group(1)) if wait else None
-    if rc != 0 or "Status: ok" not in out and not total:
+        ["shell", "am", "start", "-S", "-n", component], timeout=30)
+    if rc != 0 or "Error" in out:
         log = logcat_text()
         if out_dir is not None:
             (out_dir / "logcat.txt").write_text(log)
         return finish("crash", "START_FAILED",
                       COMPAT.one_line(out + " " + err or "am start failed"))
+    displayed_re = re.compile(r"Displayed " + re.escape(pkg) + r"/")
+    deadline = time.perf_counter() + 15.0
+    first_frame = None
+    while time.perf_counter() < deadline:
+        log = logcat_text()
+        for line in log.splitlines():
+            if displayed_re.search(line):
+                shown = re.search(r"\+(\d+)ms", line)
+                first_frame = int(shown.group(1)) if shown else None
+                break
+        if first_frame is not None or displayed_re.search(log):
+            break
+        if crash_reason(log, pkg) is not None:
+            break
+        if app_pid(pkg) is None and time.perf_counter() - t0 > 2.0:
+            break
+        time.sleep(0.25)
+    evidence["launch_wall_ms"] = int(round((time.perf_counter() - t0) * 1000))
+    evidence["first_frame_ms"] = first_frame
     time.sleep(settle)
     evidence["foreground"] = foreground_activity()
 
@@ -475,6 +505,8 @@ def run_attempt(entry, apk, out_dir, timeout, settle, package, launch_activity):
         return finish("degraded", "TREE_FAILED", problem)
     shot_path, problem = take_screenshot(out_dir, "shot")
     if shot_path is None:
+        if secure_window_active():
+            problem = "screencap failed: FLAG_SECURE window blocks screenshots"
         log = logcat_text()
         return finish("degraded", "SCREENSHOT_FAILED", problem)
     evidence["screenshot"] = shot_path.name if out_dir is not None else None
@@ -561,6 +593,9 @@ def main(argv=None):
     out_root = Path(args.out) if args.out else None
     if out_root is not None:
         out_root.mkdir(parents=True, exist_ok=True)
+    for key in ("window_animation_scale", "transition_animation_scale",
+                "animator_duration_scale"):
+        adb_run(["shell", "settings", "put", "global", key, "0"], timeout=15)
 
     records = []
     print("| App | Framework | Result | First failure code | Cause |")
