@@ -2759,21 +2759,29 @@ def prune_screens(root, keep=20):
     Per-task harnesses used to write one PNG per task and never remove them;
     S3ab filled 28 GB that way. This is a hard cap, not an evidence policy:
     the retained files are the newest ``keep`` files matching ``*.png`` (the
-    failure evidence for a run is the JSON record, not 10 000 frames).
+    failure evidence for a run is the JSON record, not 10 000 frames). Parallel
+    agents share one folder, so a file that another agent removed is skipped.
     """
     root = Path(root)
     out = {"dir": str(root), "keep": max(0, int(keep)), "kept": [], "deleted": [],
            "freed_bytes": 0}
     if not root.exists():
         return out
-    files = [p for p in root.rglob("*.png") if p.is_file()]
-    files.sort(key=lambda p: (p.stat().st_mtime, str(p)), reverse=True)
+    dated = []
+    for p in root.rglob("*.png"):
+        try:
+            dated.append((p.stat().st_mtime, str(p), p))
+        except FileNotFoundError:
+            continue
+    files = [row[2] for row in sorted(dated, reverse=True)]
     for p in files[:out["keep"]]:
         out["kept"].append(str(p.relative_to(root)))
     for p in files[out["keep"]:]:
         try:
             size = p.stat().st_size
             p.unlink()
+        except FileNotFoundError:
+            continue
         except OSError:
             out["kept"].append(str(p.relative_to(root)))
             continue

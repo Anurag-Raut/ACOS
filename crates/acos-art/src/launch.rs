@@ -6158,15 +6158,32 @@ fn sample_bind_block(
     live: &acos_services::registry::LiveHandles,
     sample: &ProbeSample,
 ) -> Option<&'static str> {
-    let Some(windows) = &sample.windows else {
-        return Some("window-draws-unreported");
-    };
+    read_bound(live, sample, |_| ()).0
+}
+
+/// Check `sample` with [`sample_bind_block`]'s rule and read C1 under the same
+/// compositor lock. A window that closes after the check can therefore not
+/// change the pixels or the metadata a reply pairs with the tree. The
+/// foreground tag is read under that lock too: a process that took the
+/// foreground and drew while this waited must be seen.
+fn read_bound<T>(
+    live: &acos_services::registry::LiveHandles,
+    sample: &ProbeSample,
+    read: impl FnOnce(&acos_services::surface_client::SurfaceState) -> T,
+) -> (Option<&'static str>, T) {
+    let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
     let foreground = live
         .top_process
         .load(std::sync::atomic::Ordering::Relaxed);
-    let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
-    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-    acos_services::window_bind::tree_bind_block(windows, foreground, &wms, &state)
+    let block = match &sample.windows {
+        Some(windows) => {
+            acos_services::window_bind::tree_bind_block(windows, foreground, &wms, &state)
+        }
+        None => Some("window-draws-unreported"),
+    };
+    drop(wms);
+    (block, read(&state))
 }
 
 fn latest_probe(state: &Arc<std::sync::Mutex<ProbeState>>) -> Option<ProbeSample> {
@@ -6778,7 +6795,8 @@ struct Capture {
     width: u32,
     height: u32,
     md5: String,
-    fnv1a: u64,
+    pixels_fnv1a: u64,
+    pixel_hash: u128,
     non_zero_pixels: usize,
     path: PathBuf,
     bytes: usize,
@@ -6801,7 +6819,7 @@ impl Capture {
             "width": self.width,
             "height": self.height,
             "png_bytes": self.bytes,
-            "pixels_fnv1a": format!("{:016x}", self.fnv1a),
+            "pixels_fnv1a": format!("{:016x}", self.pixels_fnv1a),
             "non_zero_pixels": self.non_zero_pixels,
         })
     }
@@ -6818,11 +6836,20 @@ fn capture_c1(
         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
         state.capture_latest()
     };
+    m5_trace("art.capture_composite", t_capture, m5_now_us(), "");
+    write_capture(frame, dir, seq)
+}
+
+/// Write an already captured C1 frame as a PNG and return it with its evidence.
+fn write_capture(
+    frame: Option<acos_services::surface_client::FrameCapture>,
+    dir: &Path,
+    seq: &mut u64,
+) -> std::io::Result<Option<Capture>> {
     let Some(frame) = frame else {
         return Ok(None);
     };
     let t_encode = m5_now_us();
-    m5_trace("art.capture_composite", t_capture, t_encode, "");
     fs::create_dir_all(dir)?;
     *seq += 1;
     let path = dir.join(format!(
@@ -6835,8 +6862,13 @@ fn capture_c1(
     // the write+MD5 that used to cost ~11 ms over 9.5 MB is now ~0.1 ms over
     // ~80 KB and the encode is the only part left to overlap. `content_hash`
     // is still the MD5 of exactly the bytes in this file.
-    let (bytes, md5, encode_us, write_us, hash_us) =
-        encode_write_and_hash(frame.width, frame.height, frame.stride, &frame.rgba, &path)?;
+    let (pixels_fnv1a, encoded) = std::thread::scope(|scope| {
+        let fnv = scope.spawn(|| acos_services::frame_hash::fnv1a_pixels(&frame.rgba).0);
+        let encoded =
+            encode_write_and_hash(frame.width, frame.height, frame.stride, &frame.rgba, &path);
+        (fnv.join().expect("fnv1a thread"), encoded)
+    });
+    let (bytes, md5, encode_us, write_us, hash_us) = encoded?;
     let t_end = m5_now_us();
     m5_trace(
         "art.png_encode",
@@ -6851,7 +6883,7 @@ fn capture_c1(
         t_encode + hash_us as u128,
         "in_process=1",
     );
-    m5_trace("art.capture_total", t_capture, t_end, "");
+    m5_trace("art.capture_total", t_encode, t_end, "");
     if p3_enabled() {
         p3_trace(
             "art",
@@ -6860,7 +6892,7 @@ fn capture_c1(
             t_encode + hash_us as u128,
             "in_process=1",
         );
-        p3_trace("art", "art.capture_total", t_capture, t_end, "");
+        p3_trace("art", "art.capture_total", t_encode, t_end, "");
     }
     // ZM2 quick-win knob (off by default): trim after a capture. W1's default
     // mmap threshold already returns the frame buffers on free, so this is now
@@ -6882,7 +6914,8 @@ fn capture_c1(
         width: frame.width,
         height: frame.height,
         md5,
-        fnv1a: frame.fnv1a,
+        pixels_fnv1a,
+        pixel_hash: frame.pixel_hash,
         non_zero_pixels: frame.non_zero_pixels,
         path,
         bytes,
@@ -8479,7 +8512,7 @@ fn wait_for_event_settled(
     deadline: Instant,
     min_generation: u64,
     min_probe_seq: u64,
-    previous_fnv: Option<u64>,
+    previous_hash: Option<u128>,
     publish_epoch_ms: u64,
     // G3f1: the tree the caller has already bound. When present, a sample may
     // be the settle's candidate only if the guest's tree differs from it, so
@@ -8496,11 +8529,6 @@ fn wait_for_event_settled(
     // shortcut (see [`UnhandledSettleGate`]), so a sample taken before the UI
     // thread ran the handler can never bind. `None` = not an unhandled input.
     unhandled_ack_floor: Option<u64>,
-    // REL3H: the newest C1 capture's pixel hash **at publish**, used only when
-    // the caller has no pre-action capture of its own (`previous_fnv: None`,
-    // e.g. after a `pixels:false` launch). The unhandled-input branch measures
-    // `pixels_changed` against it instead of inventing a value.
-    entry_fnv: Option<u64>,
     // REL3I3: `(delivered token, removal mark)`. A dialog's Back destroys the
     // window it was delivered to: the app never traverses (its views are
     // unchanged), so no guest draw follows the press, while the composite still
@@ -8814,13 +8842,13 @@ fn wait_for_event_settled(
                     // pre-action capture exactly like the shipped rule measures
                     // it, so `expect_change: true` still has to earn its pass on
                     // this bind (`false` fails it).
-                    let pixels_changed = match previous_fnv {
+                    let pixels_changed = match previous_hash {
                         None => true,
                         Some(previous) => {
                             let current = {
                                 let state =
                                     live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                                state.capture_latest().map(|c| c.fnv1a)
+                                state.capture_latest().map(|c| c.pixel_hash)
                             };
                             current != Some(previous) && current.is_some()
                         }
@@ -8890,7 +8918,7 @@ fn wait_for_event_settled(
                         // fail that claim on a measured `false` rather than a
                         // hard-coded one. No pre-action capture (a tree request)
                         // keeps the established conservative `true` = no claim.
-                        let pixels_changed = match previous_fnv.or(entry_fnv) {
+                        let pixels_changed = match previous_hash {
                             None => true,
                             Some(previous) => {
                                 let current = {
@@ -8898,7 +8926,7 @@ fn wait_for_event_settled(
                                         .compositor
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    state.capture_latest().map(|c| c.fnv1a)
+                                    state.capture_latest().map(|c| c.pixel_hash)
                                 };
                                 current != Some(previous) && current.is_some()
                             }
@@ -8943,7 +8971,7 @@ fn wait_for_event_settled(
             }
         }
         if let Some(sample) = valid {
-            let pixels_changed = match previous_fnv {
+            let pixels_changed = match previous_hash {
                 // No pre-action capture to compare with (e.g. tree request or
                 // the first action): report the conservative `true`; no pixel
                 // claim is made.
@@ -8951,7 +8979,7 @@ fn wait_for_event_settled(
                 Some(previous) => {
                     let current = {
                         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|c| c.fnv1a)
+                        state.capture_latest().map(|c| c.pixel_hash)
                     };
                     current != Some(previous) && current.is_some()
                 }
@@ -9100,12 +9128,12 @@ fn wait_for_event_settled(
             // no candidate sample was valid. Recompute against the pre-action
             // capture; a tree request has no pre-action capture and reports
             // `true` (no pixel claim).
-            let pixels_changed = last_pixels_changed.unwrap_or_else(|| match previous_fnv {
+            let pixels_changed = last_pixels_changed.unwrap_or_else(|| match previous_hash {
                 None => true,
                 Some(previous) => {
                     let current = {
                         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|c| c.fnv1a)
+                        state.capture_latest().map(|c| c.pixel_hash)
                     };
                     current != Some(previous) && current.is_some()
                 }
@@ -9158,7 +9186,7 @@ fn wait_for_settled_observation(
     deadline: Instant,
     min_generation: u64,
     min_probe_seq: u64,
-    previous_fnv: Option<u64>,
+    previous_hash: Option<u128>,
     mode: SettleMode,
     baseline_probe: Option<ProbeSample>,
     publish_epoch_ms: u64,
@@ -9168,10 +9196,8 @@ fn wait_for_settled_observation(
     await_tree: Option<&serde_json::Value>,
     // REL3H/REL3H2: the gesture's own acks said nothing consumed it (input
     // verbs only; every tree/launch caller passes `None`), with the probe
-    // sequence that was current when the last ack arrived, and the pixel hash the
-    // unhandled branch measures against when the caller has no capture of its own.
+    // sequence that was current when the last ack arrived.
     unhandled_ack_floor: Option<u64>,
-    entry_fnv: Option<u64>,
     // REL3I3: `(delivered token, removal mark)` for an input action. When the
     // window this input went to is removed during the wait, the removal is the
     // draw (the composite changes with no guest traversal), so the step may bind
@@ -9191,11 +9217,10 @@ fn wait_for_settled_observation(
             deadline,
             min_generation,
             min_probe_seq,
-            previous_fnv,
+            previous_hash,
             publish_epoch_ms,
             await_tree,
             unhandled_ack_floor,
-            entry_fnv,
             window_removal,
             window_reshown,
         );
@@ -9362,12 +9387,12 @@ fn wait_for_settled_observation(
                 && last_change.elapsed() >= quiet
                 && probe_after
             {
-                let pixels_changed = match previous_fnv {
+                let pixels_changed = match previous_hash {
                     None => true,
                     Some(previous) => {
                         let current = {
                             let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                            state.capture_latest().map(|c| c.fnv1a)
+                            state.capture_latest().map(|c| c.pixel_hash)
                         };
                         current != Some(previous) && current.is_some()
                     }
@@ -12445,7 +12470,7 @@ fn interactive_serve(
         Instant::now() + Duration::from_secs(env_u64("ACOSLAUNCH_SESSION_SECS", 900));
     let ack_wait = Duration::from_millis(env_u64("ACOS_INPUT_ACK_MS", 2500));
     let clean: bool;
-    let mut last_capture_fnv: Option<u64> = None;
+    let mut last_capture_hash: Option<u128> = None;
     let mut panel_touch = PanelTouchState::default();
     loop {
         CURRENT_REQUEST_ID.store(0, std::sync::atomic::Ordering::Release);
@@ -12753,7 +12778,6 @@ fn interactive_serve(
                         None,
                         None,
                         None,
-                        None,
                     );
                     match settled {
                         SettleEnd::Settled(settled) => {
@@ -12908,7 +12932,13 @@ fn interactive_serve(
                         );
                     }
                 }
-                let block = sample_bind_block(live, &probe);
+                let (block, (bound_frame, bound_meta)) = read_bound(live, &probe, |state| {
+                    if want_pixels {
+                        (state.capture_latest(), None)
+                    } else {
+                        (None, state.latest_frame_metadata())
+                    }
+                });
                 if let Some(reason) = block {
                     if let Some(map) = settle_json.as_object_mut() {
                         map.insert("frame_bound".into(), serde_json::json!(false));
@@ -12932,10 +12962,6 @@ fn interactive_serve(
                     // host-side logical frame id; the bound C1 buffer is named by
                     // `buffer_generation`/`frame_number` below.
                     captures += 1;
-                    let meta = {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.latest_frame_metadata()
-                    };
                     let mut reply = serde_json::json!({
                         "ok": true,
                         "cmd": "tree",
@@ -12951,7 +12977,7 @@ fn interactive_serve(
                         "frame_seq": captures,
                     });
                     let map = reply.as_object_mut().expect("tree reply is an object");
-                    if let Some(meta) = meta.filter(|_| block.is_none()) {
+                    if let Some(meta) = bound_meta.filter(|_| block.is_none()) {
                         map.insert(
                             "buffer_generation".into(),
                             serde_json::json!(meta.generation),
@@ -12999,9 +13025,9 @@ fn interactive_serve(
                         "probe_seq": probe.seq,
                     }));
                 } else {
-                    match capture_c1(live, frames_dir, &mut captures) {
+                    match write_capture(bound_frame, frames_dir, &mut captures) {
                         Ok(Some(capture)) => {
-                            last_capture_fnv = Some(capture.fnv1a);
+                            last_capture_hash = Some(capture.pixel_hash);
                             let mut reply = capture.fields();
                             let map = reply.as_object_mut().expect("capture fields are an object");
                             map.insert("ok".into(), serde_json::json!(true));
@@ -13064,7 +13090,7 @@ fn interactive_serve(
             }
             "screenshot" => match capture_c1(live, frames_dir, &mut captures) {
                 Ok(Some(capture)) => {
-                    last_capture_fnv = Some(capture.fnv1a);
+                    last_capture_hash = Some(capture.pixel_hash);
                     let mut reply = capture.fields();
                     let map = reply.as_object_mut().expect("capture fields are an object");
                     map.insert("ok".into(), serde_json::json!(true));
@@ -14564,10 +14590,34 @@ fn interactive_serve(
                         continue;
                     }
                 }
-                let baseline_probe = latest_probe(probe_state);
-                let publish_epoch_ms = host_ms();
+                // The pixels `settle.pixels_changed` is measured against. A strict
+                // input whose session has no capture yet (a `pixels:false`
+                // launch) takes one here, so the claim is always measured. Every
+                // later action compares with the capture before it. `fast` makes
+                // no pixel claim and pays nothing. A store between the capture and
+                // the publish time is not the action's change, so the capture is
+                // repeated; a screen that never holds still leaves no baseline,
+                // and an unmeasured change is refused as evidence.
+                let mut captures_left = 3;
+                let (baseline_hash, baseline_probe, publish_epoch_ms, g0) = loop {
+                    let first = (mode == SettleMode::Strict && last_capture_hash.is_none())
+                        .then(|| {
+                            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+                            (state.latest_generation(), state.capture_latest())
+                        });
+                    captures_left -= 1;
+                    let baseline_probe = latest_probe(probe_state);
+                    let publish_epoch_ms = host_ms();
+                    let g0 = latest_generation(live);
+                    let baseline_hash = match first {
+                        None => last_capture_hash,
+                        Some((generation, frame)) if generation == g0 => frame.map(|f| f.pixel_hash),
+                        Some(_) if captures_left > 0 => continue,
+                        Some(_) => None,
+                    };
+                    break (baseline_hash, baseline_probe, publish_epoch_ms, g0);
+                };
                 let p0 = baseline_probe.as_ref().map(|p| p.seq).unwrap_or(0);
-                let g0 = latest_generation(live);
                 let prompt_cursor = live
                     .prompts
                     .lock()
@@ -14604,16 +14654,6 @@ fn interactive_serve(
                         ack_wait.as_millis()
                     ),
                 );
-                // PERF4: the fallback pre-action pixels are NOT captured here.
-                // They used to be, and the cost was a full composite of the
-                // display (`capture_latest`: every visible layer's buffer copied
-                // and hashed, 1080x2400) on every action whose caller had no
-                // capture of its own — i.e. every tap after a `pixels:false`
-                // reply, which is the whole M8 form loop and any agent that does
-                // not ask for pixels. Measured on the bench's form-fast loop:
-                // 8.7-9.2 ms per tap (`diagnosis/tap-split-*.txt`), the entire
-                // v0.3.0 M8 regression. See `unhandled_entry_fnv` below for where
-                // the value is taken now and why moving it changes nothing.
                 if cmd == "key" {
                     if let Some(reply) = key_code.and_then(|code| recents_key_reply(cmd, code)) {
                         protocol_write(&reply);
@@ -14907,33 +14947,6 @@ fn interactive_serve(
                         .map(|sample| sample.seq)
                         .unwrap_or(p0)
                 });
-                // REL3H's fallback pre-action pixels, taken here instead of at
-                // publish (PERF4; see the publish site for the measured 9 ms).
-                //
-                // What the value is for: the unhandled-input branch reports
-                // `pixels_changed` against it instead of inventing one, so an
-                // `expect_change: true` claim on a tap nothing consumed fails on
-                // a *measured* false. The branch can only bind a sample whose
-                // draw predates the publish (that is what makes the gesture
-                // unhandled: no draw followed it), so when no C1 store has
-                // landed since `g0` the composite in C1 is still the pre-action
-                // screen, byte for byte — the same value the old code captured
-                // before publishing, just read later. If a store *did* land, the
-                // pre-action screen is gone; the old comparison would then have
-                // reported a change by construction (current != entry, unless a
-                // redraw reproduced the same pixels), and `None` makes the branch
-                // report exactly that: the conservative `true`, no claim.
-                // The capture is skipped entirely when the branch cannot be
-                // reached (fast mode never sets `unhandled_ack_floor`; a handled
-                // gesture never does) and when the caller supplied its own
-                // pre-action capture.
-                let entry_fnv = match (unhandled_ack_floor, last_capture_fnv) {
-                    (Some(_), None) if latest_generation(live) == g0 => {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|capture| capture.fnv1a)
-                    }
-                    _ => None,
-                };
                 // BACKSETTLE: the window forest as it is **now** - every ack of
                 // this gesture has arrived (the collect above returned), so a
                 // top-window change observed later is this gesture's, and one
@@ -14945,26 +14958,54 @@ fn interactive_serve(
                     secondary,
                     pending_spawns: Some(&pending_spawns),
                 };
-                let settled = wait_for_settled_observation(
-                    child,
-                    cgroup,
-                    live,
-                    probe_state,
-                    &mut ctx,
-                    Instant::now() + settle_timeout,
-                    g0,
-                    p0,
-                    last_capture_fnv,
-                    mode,
-                    baseline_probe,
-                    publish_epoch_ms,
-                    None,
-                    unhandled_ack_floor,
-                    entry_fnv,
-                    (!is_home_key && injected.token.0 != 0)
-                        .then_some((injected.token, removal_mark)),
-                    window_reshown,
-                );
+                let settle_deadline = Instant::now() + settle_timeout;
+                let (settled, bound_frame) = loop {
+                    let settled = wait_for_settled_observation(
+                        child,
+                        cgroup,
+                        live,
+                        probe_state,
+                        &mut ctx,
+                        settle_deadline,
+                        g0,
+                        p0,
+                        baseline_hash,
+                        mode,
+                        baseline_probe.clone(),
+                        publish_epoch_ms,
+                        None,
+                        unhandled_ack_floor,
+                        (!is_home_key && injected.token.0 != 0)
+                            .then_some((injected.token, removal_mark)),
+                        window_reshown.clone(),
+                    );
+                    let mut bound = match settled {
+                        SettleEnd::Settled(bound) if !bound.timing.task_finished => bound,
+                        other => break (other, None),
+                    };
+                    let (block, frame) =
+                        read_bound(live, &bound.probe, |state| state.capture_latest());
+                    let Some(reason) = block else {
+                        if mode == SettleMode::Strict {
+                            bound.timing.pixels_changed = baseline_hash
+                                .zip(frame.as_ref())
+                                .map(|(before, frame)| frame.pixel_hash != before);
+                        }
+                        break (SettleEnd::Settled(bound), frame);
+                    };
+                    if Instant::now() >= settle_deadline {
+                        let end = SettleEnd::Timeout {
+                            generation: bound.generation,
+                            probe_seq: bound.probe.seq,
+                            timing: SettleTiming {
+                                bound: "timeout",
+                                reason: Some(reason.to_string()),
+                                ..bound.timing
+                            },
+                        };
+                        break (end, None);
+                    }
+                };
                 let (settled_probe, g1, p1, settle_timing) = match settled {
                     SettleEnd::Settled(settled) => (
                         Some(settled.probe.clone()),
@@ -15121,7 +15162,7 @@ fn interactive_serve(
                     };
                     let mut reply = match &capture {
                         Some(capture) => {
-                            last_capture_fnv = Some(capture.fnv1a);
+                            last_capture_hash = Some(capture.pixel_hash);
                             capture.fields()
                         }
                         None => serde_json::json!({
@@ -15183,7 +15224,7 @@ fn interactive_serve(
                     evidence.push(reply);
                     continue;
                 }
-                let capture = match capture_c1(live, frames_dir, &mut captures) {
+                let capture = match write_capture(bound_frame, frames_dir, &mut captures) {
                     // ROT8b: a finished task never publishes a capture, even if
                     // the compositor still holds a stale buffer of the
                     // destroyed window (it would be the dead window's pixels
@@ -15277,7 +15318,7 @@ fn interactive_serve(
                         continue;
                     }
                 };
-                last_capture_fnv = Some(capture.fnv1a);
+                last_capture_hash = Some(capture.pixel_hash);
                 let probe = settled_probe.expect("settled probe checked above");
                 let mut reply = capture.fields();
                 let map = reply.as_object_mut().expect("capture fields are an object");

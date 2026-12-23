@@ -63,6 +63,7 @@ pub mod error;
 pub mod exception;
 pub mod extras;
 pub mod fill_in; // PIFILLIN: `Intent.fillIn`, the one implementation (AOSP rules)
+pub mod frame_hash;
 pub mod host;
 pub mod ime;
 pub mod ime_wire;
