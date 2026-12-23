@@ -308,6 +308,10 @@ fn all_files_access_is_controlled_by_op_92() {
         let store = store_of(&host);
         let store = store.lock().unwrap();
         assert!(store.entry(ALL_FILES).is_some_and(|entry| entry.granted));
+        assert!(
+            store.pending_kills().is_empty(),
+            "allowing op 92 must not request a process kill"
+        );
     }
 
     {
@@ -322,8 +326,15 @@ fn all_files_access_is_controlled_by_op_92() {
     assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ERRORED);
     {
         let store = store_of(&host);
-        let store = store.lock().unwrap();
+        let mut store = store.lock().unwrap();
         assert!(!store.entry(ALL_FILES).is_some_and(|entry| entry.granted));
+        let kills = store.take_pending_kills();
+        assert_eq!(kills.len(), 1, "revoking op 92 requests one process kill");
+        assert_eq!(kills[0].package, PKG);
+        assert_eq!(
+            kills[0].reason,
+            acos_services::permissions::KILL_REASON_MANAGE_EXTERNAL_STORAGE
+        );
     }
 
     let mut legacy = AppOpsService::new(Arc::new(Mutex::new(AppOpsState::new())));

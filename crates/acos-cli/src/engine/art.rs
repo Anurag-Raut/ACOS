@@ -4260,6 +4260,11 @@ impl ArtSession {
                 }
             }
         };
+        // A `cmd: "session"` notice is terminal; do not write further commands
+        // into a launcher that is already shutting down.
+        if reply.get("cmd").and_then(|v| v.as_str()) == Some("session") {
+            self.stdin = None;
+        }
         let t_reply = m5_now_us();
         m5_trace(
             "cli.art_cmd_wait",

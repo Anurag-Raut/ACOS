@@ -51,6 +51,16 @@ use crate::value::{Parcelable, Value as WireValue};
 /// The permission of op 92, all-files access.
 pub const MANAGE_EXTERNAL_STORAGE: &str = "android.permission.MANAGE_EXTERNAL_STORAGE";
 
+/// `PermissionManager.KILL_APP_REASON_PERMISSIONS_REVOKED`
+/// (`PermissionManagerServiceImpl.onPermissionRevoked` passes it to
+/// `ActivityManager.killUidForPermissionChange`).
+pub const KILL_REASON_PERMISSIONS_REVOKED: &str = "permissions revoked";
+
+/// The reason `StorageManagerService.onAppOpsChanged` passes when op 92 leaves
+/// `MODE_ALLOWED` (`AppOpsManager.opToName(OP_MANAGE_EXTERNAL_STORAGE) +
+/// " changed."`).
+pub const KILL_REASON_MANAGE_EXTERNAL_STORAGE: &str = "MANAGE_EXTERNAL_STORAGE changed.";
+
 /// `Process.SYSTEM_UID`: `system_server`, the uid every host-originated binder
 /// transaction runs as (BINDERPID).
 pub const SYSTEM_UID: u32 = 1000;
@@ -360,6 +370,17 @@ pub struct PermissionRequest {
     pub package: String,
 }
 
+/// One process stop requested by a permission or app-op revocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingProcessKill {
+    /// The package whose process must stop.
+    pub package: String,
+    /// The package UID, when the published UID table names one.
+    pub uid: Option<u32>,
+    /// The stock kill reason.
+    pub reason: String,
+}
+
 /// The runtime-permission table.
 ///
 /// ACOS installs one package per session, so the table is keyed by permission
@@ -404,6 +425,8 @@ pub struct PermissionStore {
     storage_targets: Vec<(String, i32, bool)>,
     /// Packages other than [`Self::package`] that hold op 92.
     all_files: std::collections::BTreeSet<String>,
+    /// Process stops the launcher must carry out, in request order.
+    pending_kills: Vec<PendingProcessKill>,
 }
 
 impl PermissionStore {
@@ -429,6 +452,7 @@ impl PermissionStore {
             microg_verified: Vec::new(),
             storage_targets: Vec::new(),
             all_files: std::collections::BTreeSet::new(),
+            pending_kills: Vec::new(),
         }
     }
 
@@ -656,6 +680,7 @@ impl PermissionStore {
     /// The user answered "Don't allow" (`never_ask_again` = "Don't allow" plus
     /// the system's `USER_FIXED` flag).
     pub fn deny(&mut self, permission: &str, never_ask_again: bool) {
+        let before = self.check(permission);
         let entry = self.entries.entry(permission.to_string()).or_default();
         entry.granted = false;
         entry.user_set = true;
@@ -665,12 +690,76 @@ impl PermissionStore {
             "deny:{permission}{}",
             if never_ask_again { ":fixed" } else { "" }
         ));
+        if before == PERMISSION_GRANTED && self.check(permission) != PERMISSION_GRANTED {
+            let package = self.package.clone();
+            self.request_kill(&package, KILL_REASON_PERMISSIONS_REVOKED);
+        }
     }
 
     /// `revokeRuntimePermission`: forget the runtime state, back to install.
     pub fn revoke(&mut self, permission: &str) {
+        let before = self.check(permission);
         self.entries.remove(permission);
         self.mutations.push(format!("revoke:{permission}"));
+        if before == PERMISSION_GRANTED && self.check(permission) != PERMISSION_GRANTED {
+            let package = self.package.clone();
+            self.request_kill(&package, KILL_REASON_PERMISSIONS_REVOKED);
+        }
+    }
+
+    /// `revokeRuntimePermission(packageName, permissionName, userId, reason)`:
+    /// the package form the framework proxy calls. The runtime table describes
+    /// the session's primary package; a caller naming it (or no package) takes
+    /// the same path as [`Self::revoke`]. A named other package is still a
+    /// permission revocation of that package, so it requests its process stop
+    /// with the caller's reason.
+    pub fn revoke_runtime(&mut self, package: &str, permission: &str, reason: Option<&str>) {
+        if package.is_empty() || package == self.package {
+            let before = self.check(permission);
+            self.entries.remove(permission);
+            self.mutations.push(format!("revoke:{permission}"));
+            if before == PERMISSION_GRANTED && self.check(permission) != PERMISSION_GRANTED {
+                let package = self.package.clone();
+                self.request_kill(
+                    &package,
+                    reason.unwrap_or(KILL_REASON_PERMISSIONS_REVOKED),
+                );
+            }
+            return;
+        }
+        self.mutations
+            .push(format!("revoke:{package}:{permission}"));
+        self.request_kill(package, reason.unwrap_or(KILL_REASON_PERMISSIONS_REVOKED));
+    }
+
+    /// Queue a stop of `package`'s process. Empty packages without a UID
+    /// target nothing and are skipped.
+    fn request_kill(&mut self, package: &str, reason: &str) {
+        let package = if package.is_empty() {
+            self.package.clone()
+        } else {
+            package.to_string()
+        };
+        let uid = self.uid_for_package(&package);
+        if package.is_empty() && uid.is_none() {
+            return;
+        }
+        self.pending_kills.push(PendingProcessKill {
+            package,
+            uid,
+            reason: reason.to_string(),
+        });
+    }
+
+    /// Drain the queued process stops, in order.
+    pub fn take_pending_kills(&mut self) -> Vec<PendingProcessKill> {
+        std::mem::take(&mut self.pending_kills)
+    }
+
+    /// Queued process stops not yet drained by the launcher.
+    #[must_use]
+    pub fn pending_kills(&self) -> &[PendingProcessKill] {
+        &self.pending_kills
     }
 
     /// `updatePermissionFlags` with `FLAG_PERMISSION_USER_SET` in the mask.
@@ -797,12 +886,27 @@ impl PermissionStore {
             if allowed {
                 self.grant(MANAGE_EXTERNAL_STORAGE);
             } else {
-                self.deny(MANAGE_EXTERNAL_STORAGE, false);
+                let entry = self
+                    .entries
+                    .entry(MANAGE_EXTERNAL_STORAGE.to_string())
+                    .or_default();
+                entry.granted = false;
+                entry.user_set = true;
+                entry.user_fixed = false;
+                entry.requested = true;
+                self.mutations
+                    .push(format!("deny:{MANAGE_EXTERNAL_STORAGE}"));
             }
         } else if allowed {
             self.all_files.insert(package.to_string());
         } else {
             self.all_files.remove(package);
+        }
+        if !allowed {
+            // `StorageManagerService.onAppOpsChanged`:
+            // `OP_MANAGE_EXTERNAL_STORAGE` kills whenever the mode is not
+            // `MODE_ALLOWED`; granting never kills.
+            self.request_kill(package, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
         }
     }
 
@@ -1439,5 +1543,58 @@ mod tests {
             PERMISSION_DENIED,
             "unknown uid without a grant is denied"
         );
+    }
+
+    #[test]
+    fn revoking_a_granted_permission_queues_a_process_kill_and_granting_does_not() {
+        let mut store = store();
+        let camera = "android.permission.CAMERA";
+        store.grant(camera);
+        assert!(
+            store.pending_kills().is_empty(),
+            "granting runtime permission never kills the app"
+        );
+        assert_eq!(
+            store.check(camera),
+            PERMISSION_GRANTED,
+            "the test granted a real permission"
+        );
+        store.revoke(camera);
+        let kills = store.take_pending_kills();
+        assert_eq!(kills.len(), 1, "revoke queues one process stop");
+        assert_eq!(kills[0].package, "com.acos.probe");
+        assert_eq!(kills[0].reason, KILL_REASON_PERMISSIONS_REVOKED);
+        assert!(store.take_pending_kills().is_empty(), "drained once");
+
+        // Revoking an already-denied permission changes nothing and kills nothing.
+        store.revoke(camera);
+        assert!(store.pending_kills().is_empty());
+        // Denying the previously granted permission is also a revocation.
+        store.grant(camera);
+        let _ = store.take_pending_kills();
+        store.deny(camera, false);
+        assert_eq!(store.pending_kills().len(), 1);
+    }
+
+    #[test]
+    fn revoking_all_files_access_queues_a_kill_with_the_storage_reason() {
+        let mut store = store();
+        let package = "com.acos.probe";
+        store.set_all_files_access(package, true);
+        assert!(store.all_files_access(package));
+        assert!(store.pending_kills().is_empty(), "granting all files does not kill");
+        store.set_all_files_access(package, false);
+        assert!(!store.all_files_access(package));
+        let kills = store.take_pending_kills();
+        assert_eq!(kills.len(), 1, "revoking all files queues one stop");
+        assert_eq!(kills[0].package, package);
+        assert_eq!(kills[0].reason, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
+        // A secondary package's op-92 revoke names that package, too.
+        store.set_all_files_access("com.acos.second", true);
+        store.set_all_files_access("com.acos.second", false);
+        let kills = store.take_pending_kills();
+        assert_eq!(kills.len(), 1);
+        assert_eq!(kills[0].package, "com.acos.second");
+        assert_eq!(kills[0].reason, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
     }
 }

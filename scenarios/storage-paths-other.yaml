@@ -71,6 +71,9 @@ steps:
       expect:
         ok: true
 
+  # Revoking a runtime permission stops the app process, as on stock Android.
+  - reset: {scope: task}
+
   - tap:
       selector: {id: btn_paths_other}
 
@@ -98,6 +101,8 @@ steps:
       args: {permission: "android.permission.MANAGE_EXTERNAL_STORAGE"}
       expect:
         ok: true
+
+  - reset: {scope: task}
 
   - tap:
       selector: {id: btn_paths_other}

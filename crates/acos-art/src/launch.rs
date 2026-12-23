@@ -1275,6 +1275,8 @@ struct SecondaryPool {
     /// SYSUI2: the session's **primary** package (tag 0). A spawn request for it
     /// is a start into a process that already runs, not a package to start.
     primary_package: String,
+    /// SYSUI2: the session's primary package UID (tag 0), when allocated.
+    primary_uid: Option<u32>,
     started: Instant,
     /// Session run root for hot-staged secondary system APKs (`system.settings`).
     run_root: PathBuf,
@@ -1371,6 +1373,7 @@ impl SecondaryPool {
         atms: Arc<std::sync::Mutex<acos_services::atms::AtmsState>>,
         intents: Arc<std::sync::Mutex<acos_services::intents::IntentState>>,
         primary_package: String,
+        primary_uid: Option<u32>,
         run_root: PathBuf,
         out_dir: PathBuf,
     ) -> Self {
@@ -1386,6 +1389,7 @@ impl SecondaryPool {
             atms,
             intents,
             primary_package,
+            primary_uid,
             started: Instant::now(),
             run_root,
             out_dir,
@@ -1528,6 +1532,62 @@ impl SecondaryPool {
             .iter()
             .find(|(_, g)| g.spec.package == package)
             .map(|(tag, _)| *tag)
+    }
+
+    /// Whether a kill request names the session's primary process (tag 0).
+    fn targets_primary(&self, package: &str, uid: Option<u32>) -> bool {
+        (!package.is_empty() && package == self.primary_package)
+            || (uid.is_some() && self.primary_uid == uid)
+    }
+
+    /// Stop every secondary guest whose package or UID matches a permission
+    /// revocation. Mirrors the idle kill: the launcher owns the process, so it
+    /// removes the ATMS record itself and records the kill as evidence.
+    fn kill_for_permission(
+        &mut self,
+        package: &str,
+        uid: Option<u32>,
+        reason: &str,
+    ) -> Vec<serde_json::Value> {
+        let tags: Vec<u32> = self
+            .guests
+            .iter()
+            .filter_map(|(tag, guest)| {
+                let package_match = !package.is_empty() && guest.spec.package == package;
+                let uid_match = uid.is_some() && guest.spec.uid == uid.map(|value| value as i32);
+                (package_match || uid_match).then_some(*tag)
+            })
+            .collect();
+        let mut killed = Vec::new();
+        for tag in tags {
+            let Some(mut guest) = self.guests.remove(&tag) else {
+                continue;
+            };
+            let pid = guest.pid;
+            let guest_package = guest.spec.package.clone();
+            guest.cgroup.kill();
+            let _ = guest.child.kill();
+            let _ = guest.child.wait();
+            drop(guest.control.take());
+            self.atms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .process_died(tag);
+            let record = serde_json::json!({
+                "tag": tag,
+                "package": guest_package,
+                "pid": pid,
+                "reason": "permission-revoked",
+                "kill_reason": reason,
+            });
+            eprintln!(
+                "acos-art: launch: permission kill tag={tag} ({guest_package}, pid {pid}): {reason}"
+            );
+            self.records.push(record.clone());
+            self.kills.push(record.clone());
+            killed.push(record);
+        }
+        killed
     }
 
     /// Handle one spawn request. Idempotent: a package that is already running
@@ -2818,13 +2878,14 @@ pub(crate) fn launch_session(
     };
     let (peer_host, live, peer_registry, primary_uid, primary_internet, session_has_home) =
         live_handles;
-    let shared_mounts = match (crate::shared_mount::helper(), peer_host.permission_store()) {
+    let permission_store = peer_host.permission_store();
+    let shared_mounts = match (crate::shared_mount::helper(), permission_store.as_ref()) {
         (Some(helper), Some(permissions)) => Some((
             helper,
             Arc::new(
                 acos_services::shared_storage::SharedMounts::new(
                     Arc::clone(&live.shared),
-                    permissions,
+                    Arc::clone(permissions),
                     Arc::clone(&delivery_wake),
                 )
                 .map_err(Error::Io)?,
@@ -2855,6 +2916,11 @@ pub(crate) fn launch_session(
     // A live module request wakes the peer's idle wait (see `ServiceControl`).
     service_control.set_wake(peer_wakeup.write);
     let peer_control = Arc::clone(&service_control);
+    // The permission store queues process stops; the peer wakes the serve loop
+    // after any mutation so the launcher stops the process without a poll.
+    let (ctx, crx) = mpsc::channel::<ServeEvent>();
+    let permission_store_for_peer = permission_store.clone();
+    let kill_wake = ctx.clone();
     let interactive = std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some();
     // MPROC4 step 3b: the peer thread owns the `ServiceHost`, so it is the one
     // that learns a component needs a process it cannot start itself. The
@@ -2997,6 +3063,15 @@ pub(crate) fn launch_session(
             let last_live_prompt_seq = std::sync::atomic::AtomicU64::new(0);
             let notify_settle = || {
                 settle_change_for_peer.notify();
+                if permission_store_for_peer.as_ref().is_some_and(|store| {
+                    !store
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending_kills()
+                        .is_empty()
+                }) {
+                    let _ = kill_wake.send(ServeEvent::KillWake);
+                }
                 let pip_pending = !pip_commands_for_peer
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -3438,6 +3513,7 @@ pub(crate) fn launch_session(
         Arc::clone(&live.atms),
         Arc::clone(&live.intents),
         package.clone(),
+        primary_uid,
         run.path().to_path_buf(),
         out.clone(),
     );
@@ -4138,6 +4214,9 @@ pub(crate) fn launch_session(
             &mut cgroup,
             &live,
             &probe_state,
+            permission_store.clone(),
+            ctx.clone(),
+            crx,
             probe_fifo,
             started,
             opts.timeout,
@@ -8288,6 +8367,57 @@ fn kill_guest(child: &mut std::process::Child, cgroup: &mut crate::cgroup::RunCg
     let _ = child.wait();
 }
 
+/// Stop every process named by the permission store's kill queue.
+///
+/// The launcher owns the guest processes: secondary processes are stopped via
+/// the pool, and a request for the primary package (tag 0) kills the primary
+/// guest. Returns true when the primary process was killed so the caller can
+/// wait for its exit event.
+fn drain_permission_kills(
+    store: Option<&Arc<Mutex<acos_services::permissions::PermissionStore>>>,
+    secondary: &mut SecondaryPool,
+    child: &mut std::process::Child,
+    cgroup: &mut crate::cgroup::RunCgroup,
+    atms: &Arc<Mutex<acos_services::atms::AtmsState>>,
+    evidence: &mut Vec<serde_json::Value>,
+) -> bool {
+    let Some(store) = store else {
+        return false;
+    };
+    let kills = store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_pending_kills();
+    if kills.is_empty() {
+        return false;
+    }
+    let mut primary_killed = false;
+    for kill in kills {
+        for record in secondary.kill_for_permission(&kill.package, kill.uid, &kill.reason) {
+            evidence.push(record);
+        }
+        if secondary.targets_primary(&kill.package, kill.uid) && !primary_killed {
+            kill_guest(child, cgroup);
+            atms.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .process_died(0);
+            let record = serde_json::json!({
+                "tag": 0,
+                "package": kill.package,
+                "reason": "permission-revoked",
+                "kill_reason": kill.reason,
+            });
+            eprintln!(
+                "acos-art: launch: permission kill tag=0 ({}): {}",
+                record["package"], record["kill_reason"]
+            );
+            evidence.push(record);
+            primary_killed = true;
+        }
+    }
+    primary_killed
+}
+
 fn redact_masked_fields(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
@@ -11836,6 +11966,8 @@ enum ServeEvent {
     SpawnWake,
     /// U3: the peer published an app-originated orientation request.
     OrientationWake,
+    /// A permission/app-op revocation queued a process stop.
+    KillWake,
 }
 
 /// VIEW1a: the live-view frame source.
@@ -13009,6 +13141,9 @@ fn interactive_serve(
     cgroup: &mut crate::cgroup::RunCgroup,
     live: &acos_services::registry::LiveHandles,
     probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    permission_store: Option<Arc<Mutex<acos_services::permissions::PermissionStore>>>,
+    ctx: mpsc::Sender<ServeEvent>,
+    crx: mpsc::Receiver<ServeEvent>,
     probe_fifo: Option<std::fs::File>,
     started: Instant,
     startup_budget: Duration,
@@ -13302,7 +13437,8 @@ fn interactive_serve(
     evidence.push(ready);
 
     // stdin -> channel, so the loop is event-driven (H4: no 100 ms idle poll).
-    let (ctx, crx) = mpsc::channel::<ServeEvent>();
+    // The sender/receiver were created before the peer thread so permission
+    // revocations can wake this loop.
     {
         let orientation_ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -13404,6 +13540,16 @@ fn interactive_serve(
         for record in secondary.reap(probe_state) {
             evidence.push(record);
         }
+        if drain_permission_kills(
+            permission_store.as_ref(),
+            secondary,
+            child,
+            cgroup,
+            &live.atms,
+            &mut evidence,
+        ) {
+            continue;
+        }
         drain_orientation_requests(
             live,
             probe_state,
@@ -13464,6 +13610,7 @@ fn interactive_serve(
                 );
                 continue;
             }
+            Ok(ServeEvent::KillWake) => continue,
             Ok(ServeEvent::OrientationWake) => continue,
             Ok(ServeEvent::Line(line)) => line,
             Ok(ServeEvent::ChildExited) => {
