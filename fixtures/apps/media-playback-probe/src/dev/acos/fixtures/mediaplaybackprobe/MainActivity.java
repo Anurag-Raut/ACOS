@@ -61,6 +61,7 @@ public final class MainActivity extends Activity {
     private TextureView textureView;
     private VideoView videoView;
     private MediaPlayer player;
+    private SoundPool pool;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -1041,7 +1042,7 @@ public final class MainActivity extends Activity {
     /** Loads a short WAV into a SoundPool, plays it once and logs the stream id. */
     private void playSoundPool() {
         try {
-            SoundPool pool = new SoundPool.Builder().setMaxStreams(2).build();
+            pool = new SoundPool.Builder().setMaxStreams(2).build();
             pool.setOnLoadCompleteListener((p, id, loadStatus) -> {
                 int stream = loadStatus == 0 ? p.play(id, 1f, 1f, 1, 0, 1f) : 0;
                 mainHandler.postDelayed(() -> {
