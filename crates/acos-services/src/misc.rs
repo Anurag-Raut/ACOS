@@ -2785,6 +2785,7 @@ pub struct AudioState {
     stream_mutes: [bool; AUDIO_STREAM_COUNT],
     master_mute: bool,
     mode: i32,
+    music_active: bool,
     capture_policies: std::collections::BTreeMap<u32, i32>,
     pending_broadcasts: Vec<crate::ams::IntentFacts>,
 }
@@ -2808,6 +2809,7 @@ impl Default for AudioState {
             stream_mutes: [false; AUDIO_STREAM_COUNT],
             master_mute: false,
             mode: MODE_NORMAL,
+            music_active: false,
             capture_policies: std::collections::BTreeMap::new(),
             pending_broadcasts: Vec::new(),
         }
@@ -3030,10 +3032,22 @@ impl AudioState {
         }
     }
 
-    /// `AudioService.isMusicActive` (no active output in the core state).
+    /// `AudioService.isMusicActive`: true only while `media.playback` reports a
+    /// playing track.
     #[must_use]
     pub fn is_music_active(&self) -> bool {
-        false
+        self.music_active
+    }
+
+    /// Record whether an audio track plays now.
+    pub fn set_music_active(&mut self, active: bool) {
+        self.music_active = active;
+    }
+
+    /// Volume index of every stream.
+    #[must_use]
+    pub fn stream_volumes(&self) -> [i32; AUDIO_STREAM_COUNT] {
+        self.stream_volumes
     }
 
     fn resolve_volume_stream(&self, suggested_stream: i32) -> i32 {
