@@ -7260,6 +7260,51 @@ fn latest_generation(live: &acos_services::registry::LiveHandles) -> u64 {
         .latest_generation()
 }
 
+type CaptureBaseline = (u64, u128);
+
+fn capture_baseline(live: &acos_services::registry::LiveHandles) -> (u64, Option<u128>) {
+    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = state.latest_generation();
+    (generation, state.capture_latest().map(|frame| frame.pixel_hash))
+}
+
+fn action_baseline(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    last_capture: &mut Option<CaptureBaseline>,
+    mode: SettleMode,
+) -> (Option<u128>, Option<ProbeSample>, u64, u64) {
+    let mut captures_left = 3;
+    loop {
+        let first = if mode == SettleMode::Strict {
+            match *last_capture {
+                Some((generation, hash)) if generation == latest_generation(live) => {
+                    Some((generation, Some(hash)))
+                }
+                _ => Some(capture_baseline(live)),
+            }
+        } else {
+            None
+        };
+        captures_left -= 1;
+        let baseline_probe = latest_probe(probe_state);
+        let publish_epoch_ms = host_ms();
+        let g0 = latest_generation(live);
+        let baseline_hash = match first {
+            None => last_capture.map(|(_, hash)| hash),
+            Some((generation, hash)) if generation == g0 => {
+                if let Some(hash) = hash {
+                    *last_capture = Some((generation, hash));
+                }
+                hash
+            }
+            Some(_) if captures_left > 0 => continue,
+            Some(_) => None,
+        };
+        break (baseline_hash, baseline_probe, publish_epoch_ms, g0);
+    }
+}
+
 /// S3a: a bounded, self-describing snapshot of the C1 state at a startup
 /// timeout. The earlier record only said `c1_generation=0`, which cannot
 /// distinguish "no surface was ever created" (relayout/window path) from "the
@@ -12400,7 +12445,7 @@ fn handle_host_pip_gesture(
     window_failed_seen: &mut u64,
     frames_dir: &Path,
     captures: &mut u64,
-    last_capture_hash: &mut Option<u128>,
+    last_capture: &mut Option<CaptureBaseline>,
     frame_wait: Duration,
     cmd: &str,
     x: i32,
@@ -12413,13 +12458,16 @@ fn handle_host_pip_gesture(
         guard.pip.pinned.clone()?
     };
     let started = Instant::now();
-    let baseline_hash = last_capture_hash.or_else(|| {
-        let state = live
-            .compositor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        state.capture_latest().map(|frame| frame.pixel_hash)
-    });
+    let baseline_hash = match *last_capture {
+        Some((generation, hash)) if generation == latest_generation(live) => Some(hash),
+        _ => {
+            let (generation, hash) = capture_baseline(live);
+            if let Some(hash) = hash {
+                *last_capture = Some((generation, hash));
+            }
+            hash
+        }
+    };
     let p0 = command_ack_probe(probe_state, pinned.process_tag)
         .or_else(|| latest_probe(probe_state))
         .map(|sample| sample.seq)
@@ -12586,7 +12634,7 @@ fn handle_host_pip_gesture(
         .and_then(|capture| baseline_hash.map(|before| before != capture.pixel_hash));
     let mut reply = match &capture {
         Some(capture) => {
-            *last_capture_hash = Some(capture.pixel_hash);
+            *last_capture = Some((capture.generation, capture.pixel_hash));
             capture.fields()
         }
         // ROT8: closing the pinned window finishes its task and removes the
@@ -13341,7 +13389,7 @@ fn interactive_serve(
         Instant::now() + Duration::from_secs(env_u64("ACOSLAUNCH_SESSION_SECS", 900));
     let ack_wait = Duration::from_millis(env_u64("ACOS_INPUT_ACK_MS", 2500));
     let clean: bool;
-    let mut last_capture_hash: Option<u128> = None;
+    let mut last_capture: Option<CaptureBaseline> = None;
     let mut panel_touch = PanelTouchState::default();
     loop {
         CURRENT_REQUEST_ID.store(0, std::sync::atomic::Ordering::Release);
@@ -13915,7 +13963,7 @@ fn interactive_serve(
                 } else {
                     match write_capture(bound_frame, frames_dir, &mut captures) {
                         Ok(Some(capture)) => {
-                            last_capture_hash = Some(capture.pixel_hash);
+                            last_capture = Some((capture.generation, capture.pixel_hash));
                             let mut reply = capture.fields();
                             let map = reply.as_object_mut().expect("capture fields are an object");
                             map.insert("ok".into(), serde_json::json!(true));
@@ -13980,7 +14028,7 @@ fn interactive_serve(
             }
             "screenshot" => match capture_c1(live, frames_dir, &mut captures) {
                 Ok(Some(capture)) => {
-                    last_capture_hash = Some(capture.pixel_hash);
+                    last_capture = Some((capture.generation, capture.pixel_hash));
                     let mut reply = capture.fields();
                     let map = reply.as_object_mut().expect("capture fields are an object");
                     map.insert("ok".into(), serde_json::json!(true));
@@ -15490,7 +15538,7 @@ fn interactive_serve(
                         &mut window_failed_seen,
                         frames_dir,
                         &mut captures,
-                        &mut last_capture_hash,
+                        &mut last_capture,
                         frame_wait,
                         cmd,
                         x.round() as i32,
@@ -15529,33 +15577,8 @@ fn interactive_serve(
                         continue;
                     }
                 }
-                // The pixels `settle.pixels_changed` is measured against. A strict
-                // input whose session has no capture yet (a `pixels:false`
-                // launch) takes one here, so the claim is always measured. Every
-                // later action compares with the capture before it. `fast` makes
-                // no pixel claim and pays nothing. A store between the capture and
-                // the publish time is not the action's change, so the capture is
-                // repeated; a screen that never holds still leaves no baseline,
-                // and an unmeasured change is refused as evidence.
-                let mut captures_left = 3;
-                let (baseline_hash, baseline_probe, publish_epoch_ms, g0) = loop {
-                    let first = (mode == SettleMode::Strict && last_capture_hash.is_none())
-                        .then(|| {
-                            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                            (state.latest_generation(), state.capture_latest())
-                        });
-                    captures_left -= 1;
-                    let baseline_probe = latest_probe(probe_state);
-                    let publish_epoch_ms = host_ms();
-                    let g0 = latest_generation(live);
-                    let baseline_hash = match first {
-                        None => last_capture_hash,
-                        Some((generation, frame)) if generation == g0 => frame.map(|f| f.pixel_hash),
-                        Some(_) if captures_left > 0 => continue,
-                        Some(_) => None,
-                    };
-                    break (baseline_hash, baseline_probe, publish_epoch_ms, g0);
-                };
+                let (baseline_hash, baseline_probe, publish_epoch_ms, g0) =
+                    action_baseline(live, probe_state, &mut last_capture, mode);
                 let p0 = baseline_probe.as_ref().map(|p| p.seq).unwrap_or(0);
                 let prompt_cursor = live
                     .prompts
@@ -16167,7 +16190,7 @@ fn interactive_serve(
                     };
                     let mut reply = match &capture {
                         Some(capture) => {
-                            last_capture_hash = Some(capture.pixel_hash);
+                            last_capture = Some((capture.generation, capture.pixel_hash));
                             capture.fields()
                         }
                         None => serde_json::json!({
@@ -16327,7 +16350,7 @@ fn interactive_serve(
                         continue;
                     }
                 };
-                last_capture_hash = Some(capture.pixel_hash);
+                last_capture = Some((capture.generation, capture.pixel_hash));
                 let probe = settled_probe.expect("settled probe checked above");
                 let mut reply = capture.fields();
                 let map = reply.as_object_mut().expect("capture fields are an object");

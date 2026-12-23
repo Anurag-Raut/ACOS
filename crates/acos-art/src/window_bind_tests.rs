@@ -186,11 +186,18 @@ impl Scene {
 
     /// The app draws `window`: the pending tree is now in its next buffer.
     fn draw(&mut self, window: &mut Window) {
+        self.draw_with_color(window, [9, 9, 9, 255]);
+    }
+
+    fn draw_with_color(&mut self, window: &mut Window, rgba: [u8; 4]) {
         window.queued += 1;
         window.pending = false;
         self.draws += 1;
         self.draw_ms = host_ms();
-        self.store(window.ui, window.queued);
+        let mut buffer = Buf::solid(8, 8, 8, 0x77_0000_0000 + self.draws, rgba);
+        buffer.frame = window.queued;
+        self.rig
+            .apply(&mut transaction(&[buffered(window.ui.0, window.ui.1, 1, &buffer)]));
     }
 
     fn close(&mut self, window: &Window) {
@@ -313,6 +320,31 @@ impl Scene {
         self.sample(0, "a", &[&a]);
         a
     }
+}
+
+#[test]
+fn a_cached_baseline_is_captured_again_when_c1_moved_on() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let mut cache = None;
+    let (first, _, _, first_gen) =
+        action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    assert_eq!(first, Some(cache.expect("cached baseline").1));
+    s.draw_with_color(&mut a, [200, 10, 10, 255]);
+    let (second, _, _, second_gen) =
+        action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    assert!(second_gen > first_gen);
+    assert_ne!(second, first);
+    let expected = s
+        .live
+        .compositor
+        .lock()
+        .unwrap()
+        .capture_latest()
+        .map(|frame| frame.pixel_hash);
+    assert_eq!(second, expected);
+    assert_eq!(cache.map(|(generation, _)| generation), Some(second_gen));
 }
 
 #[test]
