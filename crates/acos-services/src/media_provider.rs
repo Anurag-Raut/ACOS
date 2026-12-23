@@ -39,6 +39,8 @@ const READ_MEDIA_AUDIO: &str = "android.permission.READ_MEDIA_AUDIO";
 const SHELL_UID: i32 = 2000;
 
 const ASSET_UNKNOWN_LENGTH: i64 = -1;
+/// `DatabaseUtils.writeExceptionToParcel` code for `FileNotFoundException`.
+const DB_EX_FILE_NOT_FOUND: i32 = 1;
 
 mod tx {
     pub const GET_TYPE: u32 = 2;
@@ -518,7 +520,15 @@ impl ServiceObject for MediaProviderService {
                 let uri = read_uri(data, "openFile")?;
                 let mode = data.read_string16()?.unwrap_or_else(|| "r".into());
                 let _signal = data.read_strong_binder()?;
-                let fd = self.open_file(&uri, &mode)?;
+                let fd = match self.open_file(&uri, &mode) {
+                    Ok(fd) => fd,
+                    Err(error) => {
+                        reply.reset();
+                        reply.write_int32(DB_EX_FILE_NOT_FOUND);
+                        reply.write_string16(&error.exception_message())?;
+                        return Ok(true);
+                    }
+                };
                 reply.reset();
                 write_no_exception(reply);
                 reply.write_int32(1);
