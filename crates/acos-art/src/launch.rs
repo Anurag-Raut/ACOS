@@ -9337,30 +9337,32 @@ fn wait_for_event_settled(
             }
         }
         if let Some(sample) = valid {
-            let pixels_changed = match previous_hash {
-                // No pre-action capture to compare with (e.g. tree request or
-                // the first action): report the conservative `true`; no pixel
-                // claim is made.
-                None => true,
-                Some(previous) => {
-                    let current = {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|c| c.pixel_hash)
-                    };
-                    current != Some(previous) && current.is_some()
-                }
+            let guarded_change = if pixel_guard {
+                let pixels_changed = match previous_hash {
+                    None => true,
+                    Some(previous) => {
+                        let current = {
+                            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+                            state.capture_latest().map(|c| c.pixel_hash)
+                        };
+                        current != Some(previous) && current.is_some()
+                    }
+                };
+                last_pixels_changed = Some(pixels_changed);
+                Some(pixels_changed)
+            } else {
+                None
             };
-            last_pixels_changed = Some(pixels_changed);
             if Instant::now() >= deadline {
                 return strict_event_timeout(
                     generation,
                     sample.seq,
                     first_change_ms,
                     "deadline".to_string(),
-                    Some(pixels_changed),
+                    last_pixels_changed,
                 );
             }
-            if pixel_guard && !pixels_changed {
+            if pixel_guard && guarded_change == Some(false) {
                 last_reason = "pixels-unchanged".to_string();
                 candidate = None;
             } else {

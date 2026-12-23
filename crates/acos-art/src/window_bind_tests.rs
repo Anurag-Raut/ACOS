@@ -316,6 +316,25 @@ impl Scene {
 }
 
 #[test]
+fn strict_wait_leaves_pixels_changed_to_the_returned_frame() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let tap = s.act();
+    s.draw(&mut a);
+    s.sample(0, "a2", &[&a]);
+    match s.settle(SettleMode::Strict, &tap) {
+        SettleEnd::Settled(settled) => {
+            assert_eq!(settled.timing.pixels_changed, None);
+        }
+        SettleEnd::Timeout { timing, .. } => {
+            panic!("strict settle timed out: {:?}", timing.reason)
+        }
+        _ => panic!("the guest did not run"),
+    }
+}
+
+#[test]
 fn a_strict_result_after_the_deadline_is_a_timeout() {
     let mut s = Scene::new();
     let app = s.session(0);
