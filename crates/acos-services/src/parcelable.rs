@@ -1013,9 +1013,9 @@ pub static SPECS: &[ParcelableSpec] = &[
         verification: Verification::Curated,
     },
     // `android.window.SizeConfigurationBuckets.writeToParcel`:
-    //   writeByte(the single `mConfigurationChanged`/`mChanged` byte)
-    //   writeIntArray(mHorizontalDps); writeIntArray(mVerticalDps);
-    //   writeIntArray(mScreenWidthDps); writeIntArray(mScreenHeightDps)
+    //   writeByte(bitmask: 1 horizontal, 2 vertical, 4 smallest,
+    //   8 screenLayoutSize, 16 screenLayoutLongSet), then each int array
+    //   whose flag bit is set.
     ParcelableSpec {
         class: "android.window.SizeConfigurationBuckets",
         fields: &[
@@ -3036,6 +3036,61 @@ fn unsupported(class: &str) -> ServiceError {
 // generic spec engine
 // ---------------------------------------------------------------------------
 
+const SIZE_CONFIGURATION_BUCKETS_CLASS: &str = "android.window.SizeConfigurationBuckets";
+
+fn read_size_configuration_buckets(parcel: &mut Parcel) -> Result<Parcelable> {
+    let flags = parcel.read_byte()?;
+    let mut values = Vec::with_capacity(5);
+    values.push(Value::Byte(flags));
+    for bit in [0x01_u8, 0x02, 0x04, 0x08] {
+        if (flags as u8) & bit != 0 {
+            values.push(Value::IntArray(parcel.read_int32_array()?));
+        } else {
+            values.push(Value::IntArray(None));
+        }
+    }
+    Ok(Parcelable::Ordered {
+        class: SIZE_CONFIGURATION_BUCKETS_CLASS.into(),
+        values,
+    })
+}
+
+fn write_size_configuration_buckets(parcel: &mut Parcel, values: &[Value]) -> Result<()> {
+    if values.len() != 5 {
+        return Err(ServiceError::BadReply {
+            interface: "parcelable".into(),
+            method: SIZE_CONFIGURATION_BUCKETS_CLASS.into(),
+            detail: format!("expected 5 fields, got {}", values.len()),
+        });
+    }
+    let Value::Byte(flags) = values[0] else {
+        return Err(bad(format!(
+            "expected SizeConfigurationBuckets flags byte, got {:?}",
+            values[0]
+        )));
+    };
+    parcel.write_byte(flags);
+    for (index, bit) in [0x01_u8, 0x02, 0x04, 0x08].into_iter().enumerate() {
+        let array = expect_int_array(&values[index + 1])?;
+        let present = (flags as u8) & bit != 0;
+        match (present, array) {
+            (true, Some(items)) => parcel.write_int32_array(Some(items))?,
+            (true, None) => {
+                return Err(bad(format!(
+                    "SizeConfigurationBuckets flag {bit:#x} set without an array"
+                )));
+            }
+            (false, None) => {}
+            (false, Some(_)) => {
+                return Err(bad(format!(
+                    "SizeConfigurationBuckets flag {bit:#x} clear with an array"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Read a parcelable payload (no `writeTypedObject` presence marker).
 ///
 /// `android.content.Intent` is not a flat field list (it recurses through
@@ -3063,6 +3118,9 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
     }
     if class == SYNC_NOTED_APP_OP_CLASS {
         return read_sync_noted_app_op(parcel).map(Some);
+    }
+    if class == SIZE_CONFIGURATION_BUCKETS_CLASS {
+        return read_size_configuration_buckets(parcel).map(Some);
     }
     // PIFILLIN: a `Location` travels in a `PendingIntent` fill-in's extras
     // (`LocationManager.KEY_LOCATION_CHANGED`), so the codec has to read and
@@ -3143,6 +3201,9 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     }
     if class == SYNC_NOTED_APP_OP_CLASS {
         return write_sync_noted_app_op(parcel, value);
+    }
+    if class == SIZE_CONFIGURATION_BUCKETS_CLASS {
+        return write_size_configuration_buckets(parcel, values);
     }
     if class == crate::modules::location::LOCATION_CLASS {
         return crate::modules::location::write_location_value(parcel, value);

@@ -312,7 +312,7 @@ fn sample_for(class: &str) -> Option<Parcelable> {
         "android.window.SizeConfigurationBuckets" => Parcelable::ordered(
             class,
             vec![
-                Value::Byte(0),
+                Value::Byte(0x0F),
                 Value::IntArray(Some(vec![1080, 2400])),
                 Value::IntArray(Some(vec![2400, 1080])),
                 Value::IntArray(Some(vec![411])),
@@ -1753,4 +1753,81 @@ fn work_source_wire_layout_matches_aosp() {
     assert_eq!(check.read_string16_array().unwrap(), None);
     assert_eq!(check.read_int32().unwrap(), -1);
     check.enforce_no_data_avail().expect("no trailing bytes");
+}
+
+#[test]
+fn size_configuration_buckets_flags_guard_the_arrays() {
+    let mut wire = acos_parcel::Parcel::new();
+    wire.write_byte(0);
+    let bytes = wire.marshall();
+    let mut parcel = acos_parcel::Parcel::new();
+    parcel.unmarshall(&bytes);
+    let decoded = parcelable::read_payload("android.window.SizeConfigurationBuckets", &mut parcel)
+        .expect("flags 0 writes no arrays");
+    assert_eq!(
+        decoded,
+        Parcelable::ordered(
+            "android.window.SizeConfigurationBuckets",
+            vec![
+                Value::Byte(0),
+                Value::IntArray(None),
+                Value::IntArray(None),
+                Value::IntArray(None),
+                Value::IntArray(None),
+            ],
+        )
+    );
+    assert_eq!(parcel.data_position(), bytes.len());
+
+    let mut wire = acos_parcel::Parcel::new();
+    wire.write_byte(0x0F);
+    wire.write_int32_array(Some(&[1080, 2400])).unwrap();
+    wire.write_int32_array(Some(&[800])).unwrap();
+    wire.write_int32_array(Some(&[411])).unwrap();
+    wire.write_int32_array(Some(&[3])).unwrap();
+    let bytes = wire.marshall();
+    let mut parcel = acos_parcel::Parcel::new();
+    parcel.unmarshall(&bytes);
+    let decoded = parcelable::read_payload("android.window.SizeConfigurationBuckets", &mut parcel)
+        .expect("all four flag bits read four arrays");
+    assert_eq!(
+        decoded,
+        Parcelable::ordered(
+            "android.window.SizeConfigurationBuckets",
+            vec![
+                Value::Byte(0x0F),
+                Value::IntArray(Some(vec![1080, 2400])),
+                Value::IntArray(Some(vec![800])),
+                Value::IntArray(Some(vec![411])),
+                Value::IntArray(Some(vec![3])),
+            ],
+        )
+    );
+    assert_eq!(parcel.data_position(), bytes.len());
+
+    let mut malformed = acos_parcel::Parcel::new();
+    malformed.write_byte(0x01);
+    let bytes = malformed.marshall();
+    let mut parcel = acos_parcel::Parcel::new();
+    parcel.unmarshall(&bytes);
+    assert!(
+        parcelable::read_payload("android.window.SizeConfigurationBuckets", &mut parcel).is_err(),
+        "a set array flag without its array must fail"
+    );
+
+    let inconsistent = Parcelable::ordered(
+        "android.window.SizeConfigurationBuckets",
+        vec![
+            Value::Byte(0),
+            Value::IntArray(Some(vec![1])),
+            Value::IntArray(None),
+            Value::IntArray(None),
+            Value::IntArray(None),
+        ],
+    );
+    let mut parcel = acos_parcel::Parcel::new();
+    assert!(
+        parcelable::write_payload(&mut parcel, &inconsistent).is_err(),
+        "a clear array flag with an array must fail"
+    );
 }
