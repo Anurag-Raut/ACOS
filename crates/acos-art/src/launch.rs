@@ -12912,6 +12912,10 @@ fn interactive_serve(
                     if let Some(map) = settle_json.as_object_mut() {
                         map.insert("frame_bound".into(), serde_json::json!(false));
                         map.insert("frame_block".into(), serde_json::json!(reason));
+                        if strict_event {
+                            map.insert("settled".into(), serde_json::json!(false));
+                            map.insert("bound".into(), serde_json::json!("timeout"));
+                        }
                     }
                 }
                 if !want_pixels {

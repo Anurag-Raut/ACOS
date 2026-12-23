@@ -2140,8 +2140,11 @@ public final class LaunchMain {
      * One `window_draws` entry: which layer the window draws to, how many
      * buffers it queued, and whether the tree is ahead of the last one. The
      * Session Controller compares it with the buffers C1 stores
-     * (`acos_services::window_bind`). A traversal with nothing to redraw is not
-     * a pending draw: it posts no buffer. When the current `Surface` is empty
+     * (`acos_services::window_bind`). A traversal with nothing to lay out or
+     * redraw is not a pending draw: it posts no buffer. A scroll moves the tree at
+     * once and redraws on the next frame, so it is pending until then. `mAppVisible`
+     * is not used: it is false between the first traversal and the first draw of
+     * every new window, and the Session Controller never hides an app. When the current `Surface` is empty
      * and no draw is due, the screen still shows the last draw to an earlier
      * `Surface`: the entry then names that frame and counts the replacements. A
      * window that this method cannot read
@@ -2155,8 +2158,7 @@ public final class LaunchMain {
         }
         boolean first = Boolean.TRUE.equals(get(vr, "mFirst"));
         boolean scheduled = Boolean.TRUE.equals(get(vr, "mTraversalScheduled"));
-        boolean shown = root.getVisibility() == View.VISIBLE
-                && (first || Boolean.TRUE.equals(get(vr, "mAppVisible")));
+        boolean shown = root.getVisibility() == View.VISIBLE;
         boolean hiding = !shown && scheduled && !first
                 && Integer.valueOf(View.VISIBLE).equals(get(vr, "mViewVisibility"));
         boolean detached = !Boolean.TRUE.equals(get(vr, "mAdded"))
@@ -2174,8 +2176,11 @@ public final class LaunchMain {
         long ptr = surfacePointer(vr);
         long queued = queuedFrames(ptr);
         boolean redraw = !((android.graphics.Rect) get(vr, "mDirty")).isEmpty()
-                || Boolean.TRUE.equals(get(vr, "mFullRedrawNeeded"));
-        boolean pending = first || hiding || ptr == 0 || (scheduled && redraw);
+                || Boolean.TRUE.equals(get(vr, "mFullRedrawNeeded"))
+                || Boolean.TRUE.equals(get(vr, "mLayoutRequested"));
+        boolean scrolled = Boolean.TRUE.equals(get(get(vr, "mAttachInfo"), "mViewScrollChanged"))
+                && Boolean.TRUE.equals(get(get(vr, "mInvalidateOnAnimationRunnable"), "mPosted"));
+        boolean pending = first || hiding || ptr == 0 || (scheduled && redraw) || scrolled;
         int surface = (Integer) get(get(vr, "mSurface"), "mGenerationId");
         LastDraw last = sLastDraws.get(root);
         int replaced = 0;
@@ -2233,6 +2238,10 @@ public final class LaunchMain {
 
                         @Override
                         public void onWindowDetached() {
+                            synchronized (sWatchedRoots) {
+                                sWatchedRoots.remove(root);
+                            }
+                            sLastDraws.remove(root);
                             markTreeDirty();
                         }
                     });
