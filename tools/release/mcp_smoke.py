@@ -69,6 +69,7 @@ FULL_MODE_TOOLS = {
     "acos_status",
     "acos_swipe",
     "acos_tap",
+    "acos_test",
     "acos_text",
     "acos_verify",
 }

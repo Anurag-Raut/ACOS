@@ -8453,7 +8453,7 @@ pub(crate) fn p3_mark(proc_name: &str, event: &str, extra: &str) {
     p3_trace(proc_name, event, t, t, extra);
 }
 
-fn resolve_binary() -> Result<PathBuf, BackendError> {
+pub(crate) fn resolve_binary() -> Result<PathBuf, BackendError> {
     if let Ok(value) = std::env::var("ACOS_ART_BIN") {
         let path = PathBuf::from(&value);
         if path.is_file() {

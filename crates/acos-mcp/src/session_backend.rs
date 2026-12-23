@@ -2688,7 +2688,7 @@ impl SessionBackend {
                 return Some(envelope);
             }
         }
-        if name != "acos_doctor" && !name.is_empty() {
+        if name != "acos_doctor" && name != "acos_test" && !name.is_empty() {
             // **One** forwarding path for both daemons (merge of SERVELEAK and
             // REL3a): [`Self::forward_session_tool`] forwards to the external
             // daemon when one is configured and to this server's private ART
@@ -2727,6 +2727,7 @@ impl SessionBackend {
             "acos_destroy" => Some(self.call_destroy(&request_id, args, ctx)),
             "acos_text" => Some(self.call_text(&request_id, args, ctx)),
             "acos_doctor" => Some(self.cli.call_doctor(&request_id, args, ctx)),
+            "acos_test" => Some(self.cli.call_test(&request_id, args, ctx)),
             "acos_annotations" => Some(Envelope::failure(
                 &request_id,
                 ProtocolBackend::AcosNative,
@@ -3075,7 +3076,7 @@ impl Backend for SessionBackend {
 fn session_target_tool(tool: &str) -> bool {
     !matches!(
         tool,
-        "acos_launch" | "acos_status" | "acos_doctor" | crate::daemon::TOOL_LIST
+        "acos_launch" | "acos_status" | "acos_doctor" | "acos_test" | crate::daemon::TOOL_LIST
     )
 }
 

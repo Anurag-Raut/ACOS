@@ -12,6 +12,7 @@ mod engine;
 mod failure;
 mod frame_diff;
 mod guide;
+mod instrument;
 mod launch;
 mod live_registry;
 mod native_inventory;
@@ -94,6 +95,8 @@ enum Command {
     },
     /// Run a YAML scenario and write an evidence-backed verdict.
     Verify(verify::VerifyArgs),
+    /// Run a project's own instrumented tests (JUnit, Espresso) from its APKs.
+    Test(instrument::TestArgs),
     /// Artifact collection maintenance (bounded evidence: prune old runs).
     Artifacts {
         #[command(subcommand)]
@@ -219,6 +222,7 @@ fn main() -> ExitCode {
             Command::Serve(args) => serve::run(args),
             Command::Session { command } => session::session(command),
             Command::Verify(args) => verify::run(args),
+            Command::Test(args) => instrument::run(args),
             Command::Artifacts { command } => match command {
                 ArtifactsCommand::Gc(args) => artifacts_gc::run(args),
             },
