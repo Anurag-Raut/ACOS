@@ -117,6 +117,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
     let relay_root = root_dir.join("relay");
     crate::secure_private_dir(&relay_root).expect("relay root");
     let shared = SecondaryShared {
+        shared_mounts: None,
         root,
         image: None,
         substrate: data.join("substrate.so"),

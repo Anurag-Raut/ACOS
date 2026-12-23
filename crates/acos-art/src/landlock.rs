@@ -402,9 +402,14 @@ mod tests {
             !rw.contains(&"/storage"),
             "the volume parent must never be writable: {rw:?}"
         );
+        assert!(
+            write_scoped_plan(&dir, &["/storage/emulated/0".into()], None).is_ok(),
+            "the shared storage mount is allowed: its server checks every operation"
+        );
         for bad in [
             "/storage",
-            "/storage/emulated/0",
+            "/storage/emulated",
+            "/storage/emulated/0/Download",
             "/storage/emulated/0/Android/data/com.example.a",
             "/storage/emulated/0/Android/data/com.example.a/other",
             "/storage/emulated/0/Android/data/../files",

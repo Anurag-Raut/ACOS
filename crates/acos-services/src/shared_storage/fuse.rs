@@ -103,7 +103,8 @@ impl<'a> Body<'a> {
         Ok(u64::from_ne_bytes(self.take(8)?.try_into().unwrap_or_default()))
     }
 
-    /// One NUL-terminated name. Shared storage has only UTF-8 names.
+    /// One NUL-terminated name. Shared storage has only UTF-8 names. The kernel
+    /// never sends a name that walks, so such a name does not come from it.
     fn name(&mut self) -> Result<&'a str, i32> {
         let end = self
             .0
@@ -111,6 +112,9 @@ impl<'a> Body<'a> {
             .position(|byte| *byte == 0)
             .ok_or(code(Errno::INVAL))?;
         let name = std::str::from_utf8(&self.0[..end]).map_err(|_| code(Errno::PERM))?;
+        if matches!(name, "" | "." | "..") || name.contains('/') {
+            return Err(code(Errno::INVAL));
+        }
         self.0 = &self.0[end + 1..];
         Ok(name)
     }
@@ -798,7 +802,8 @@ pub fn send_mount(socket: &std::path::Path, fd: &OwnedFd, ids: MountIds) -> std:
     Ok(())
 }
 
-/// Receive the descriptor that [`send_mount`] sent.
+/// Receive the descriptor that [`send_mount`] sent. Only a `/dev/fuse`
+/// descriptor is taken.
 pub fn receive_mount(stream: &std::os::unix::net::UnixStream) -> std::io::Result<(OwnedFd, MountIds)> {
     use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
     let mut data = [0u8; 8];
@@ -817,6 +822,10 @@ pub fn receive_mount(stream: &std::os::unix::net::UnixStream) -> std::io::Result
             _ => None,
         })
         .filter(|_| received.bytes == data.len())
+        .filter(|fd: &OwnedFd| {
+            let device = rustix::fs::stat("/dev/fuse").map(|stat| stat.st_rdev);
+            rustix::fs::fstat(fd).map(|stat| stat.st_rdev) == device
+        })
         .ok_or_else(|| std::io::Error::other("no mount descriptor arrived"))?;
     let word = |at: usize| u32::from_ne_bytes(data[at..at + 4].try_into().unwrap_or_default());
     Ok((
@@ -826,4 +835,32 @@ pub fn receive_mount(stream: &std::os::unix::net::UnixStream) -> std::io::Result
             gid: word(4),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_that_walks_is_refused() {
+        assert_eq!(Body(b"a.txt\0rest").name(), Ok("a.txt"));
+        for name in [&b"\0"[..], b".\0", b"..\0", b"../index.db\0", b"a/b\0", b"open"] {
+            assert_eq!(Body(name).name(), Err(code(Errno::INVAL)));
+        }
+    }
+
+    #[test]
+    fn a_descriptor_that_is_not_fuse_is_refused() {
+        let (guest, host) = std::os::unix::net::UnixStream::pair().unwrap();
+        let root = acos_test_support::short_scratch_root("ACOS_TEST_SCRATCH", &[], "acos-fuse");
+        std::fs::create_dir_all(&root).unwrap();
+        let socket = root.join(format!("{}.sock", std::process::id()));
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let ids = MountIds { uid: 0, gid: 0 };
+        send_mount(&socket, &OwnedFd::from(guest), ids).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        std::fs::remove_file(&socket).unwrap();
+        assert!(receive_mount(&stream).is_err());
+        drop(host);
+    }
 }

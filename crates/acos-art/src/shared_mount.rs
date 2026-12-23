@@ -125,6 +125,8 @@ pub fn exec(args: &[OsString]) -> io::Error {
             Command::new(program).args(rest).exec()
         }
         Err(error) => {
+            // The guest sees `dir`; it must not find a socket that waits.
+            let _ = std::fs::remove_file(dir.join(SOCKET));
             eprintln!(
                 "acos-art: shared storage has no FUSE mount on this Host ({error}); \
                  the app sees only its own directory"

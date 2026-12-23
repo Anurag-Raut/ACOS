@@ -63,6 +63,7 @@ impl Drop for Scene {
 fn empty_pool(live: &acos_services::registry::LiveHandles) -> SecondaryPool {
     let none = PathBuf::new();
     let shared = SecondaryShared {
+        shared_mounts: None,
         root: ArtRoot {
             repo_root: none.clone(),
             sysroot: none.clone(),
