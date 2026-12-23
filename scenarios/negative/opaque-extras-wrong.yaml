@@ -1,0 +1,37 @@
+# opaque-extras negative twin: the service is bound and every other extra is
+# right, but the short must read as its default here. A delivered value makes
+# this check fail.
+version: 1
+name: negative-opaque-extras-wrong
+description: >-
+  Bind the service with the same extras, then assert that the short extra was
+  lost.
+app: fixtures/build/apps/opaque-extras-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+expectation: fail
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.opaqueextras/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: start}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: bind}
+  - assert_log:
+      tag: AcosOpaqueExtras
+      since_previous_step: false
+      patterns:
+        - '^onBind probe choice=SECOND'
+  - assert_text:
+      selector: {id: result}
+      text: {exact: "probe choice=SECOND args=true/bind/FIRST note=bind/42 small=0 longs=[5000000000, -1] choices=[FIRST, SECOND] remote=true"}

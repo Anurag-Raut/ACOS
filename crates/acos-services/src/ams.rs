@@ -121,8 +121,7 @@ pub struct IntentFacts {
     pub clip_data: Option<Parcelable>,
     /// `Intent.getContentUserHint()` (`UserHandle.USER_CURRENT` =-2 when unset).
     pub content_user_hint: i32,
-    /// `Intent.getExtras()` (string/int/bool values; other types recorded as
-    /// present without a value).
+    /// `Intent.getExtras()`, by value.
     pub extras: BTreeMap<String, Extra>,
 }
 
@@ -158,7 +157,11 @@ pub enum Extra {
     /// A parcelable extra (a `BluetoothDevice` on `ACTION_FOUND`). The payload
     /// is written with its class name, exactly like `Intent.putExtra(Parcelable)`.
     Parcelable(crate::value::Parcelable),
-    /// A value of a type ACOS records but does not interpret.
+    /// Any other value (a `Serializable`, a list, an array, a binder, a float, a
+    /// null): carried as its `writeValue` payload and delivered unchanged.
+    Dynamic(crate::value::DynamicValue),
+    /// An extra that exists but has no value ACOS can deliver. Every delivery
+    /// that would carry it is refused; it never becomes null.
     Present,
 }
 
@@ -502,7 +505,7 @@ fn categories_equal(a: &[String], b: &[String]) -> bool {
     set_a == set_b
 }
 
-fn intent_filter_equals(a: &IntentFacts, b: &IntentFacts) -> bool {
+pub(crate) fn intent_filter_equals(a: &IntentFacts, b: &IntentFacts) -> bool {
     a.action == b.action
         && a.data == b.data
         && a.mime_type == b.mime_type
@@ -512,45 +515,51 @@ fn intent_filter_equals(a: &IntentFacts, b: &IntentFacts) -> bool {
         && categories_equal(&a.categories, &b.categories)
 }
 
-fn reduce_extras(bundle: &Bundle) -> BTreeMap<String, Extra> {
-    let mut out = BTreeMap::new();
-    for (key, value) in &bundle.entries {
-        let extra = match value {
-            Value::Str(Some(s)) | Value::Str8(Some(s)) => Extra::String(s.clone()),
-            Value::StringArray(Some(items)) => {
-                Extra::Strings(items.iter().filter_map(|item| item.clone()).collect())
-            }
-            Value::IntArray(Some(items)) => Extra::Ints(items.clone()),
-            Value::Int(i) => Extra::Int(*i),
-            Value::Long(l) => Extra::Long(*l),
-            Value::Short(s) => Extra::Short(*s),
-            Value::Bool(b) => Extra::Bool(*b),
-            Value::ByteArray(Some(bytes)) => Extra::Bytes(bytes.clone()),
-            Value::Bundle(Some(nested)) => Extra::Bundle(nested.clone()),
-            Value::Parcelable(parcelable) => Extra::Parcelable(parcelable.clone()),
-            Value::ObjectArray(Some(items))
-                if items
-                    .iter()
-                    .all(|item| matches!(item, Value::ByteArray(Some(_)))) =>
-            {
-                Extra::ByteArrays(
-                    items
-                        .iter()
-                        .filter_map(|item| match item {
-                            Value::ByteArray(Some(bytes)) => Some(bytes.clone()),
-                            _ => None,
-                        })
-                        .collect(),
-                )
-            }
-            _ => Extra::Present,
-        };
-        out.insert(key.to_string(), extra);
-    }
-    out
+pub(crate) fn reduce_extras(bundle: &Bundle) -> BTreeMap<String, Extra> {
+    bundle
+        .entries
+        .iter()
+        .map(|(key, value)| (key.clone(), reduce_extra(value)))
+        .collect()
 }
 
-fn encode_extras(extras: &BTreeMap<String, Extra>) -> Bundle {
+/// One decoded `Bundle` value as an [`Extra`].
+fn reduce_extra(value: &Value) -> Extra {
+    match value {
+        Value::Str(Some(s)) | Value::Str8(Some(s)) => Extra::String(s.clone()),
+        Value::StringArray(Some(items)) if items.iter().all(Option::is_some) => {
+            Extra::Strings(items.iter().flatten().cloned().collect())
+        }
+        Value::IntArray(Some(items)) => Extra::Ints(items.clone()),
+        Value::Int(i) => Extra::Int(*i),
+        Value::Long(l) => Extra::Long(*l),
+        Value::Short(s) => Extra::Short(*s),
+        Value::Bool(b) => Extra::Bool(*b),
+        Value::ByteArray(Some(bytes)) => Extra::Bytes(bytes.clone()),
+        Value::Bundle(Some(nested)) => Extra::Bundle(nested.clone()),
+        Value::Parcelable(parcelable) => Extra::Parcelable(parcelable.clone()),
+        Value::ObjectArray(Some(items))
+            if items
+                .iter()
+                .all(|item| matches!(item, Value::ByteArray(Some(_)))) =>
+        {
+            Extra::ByteArrays(
+                items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Value::ByteArray(Some(bytes)) => Some(bytes.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            )
+        }
+        Value::Skipped => Extra::Present,
+        other => crate::parcelable::encodable_dynamic(other)
+            .map_or(Extra::Present, Extra::Dynamic),
+    }
+}
+
+pub(crate) fn encode_extras(extras: &BTreeMap<String, Extra>) -> Bundle {
     let mut bundle = Bundle::new();
     for (key, value) in extras {
         match value {
@@ -575,7 +584,13 @@ fn encode_extras(extras: &BTreeMap<String, Extra>) -> Bundle {
                         .collect(),
                 )),
             ),
-            Extra::Present => bundle.put(key, Value::Skipped),
+            Extra::Dynamic(value) => bundle.put(key, Value::Dynamic(value.clone())),
+            Extra::Present => bundle.put(
+                key,
+                Value::Dynamic(crate::value::DynamicValue::Skipped {
+                    tag: crate::parcelable::val::NULL,
+                }),
+            ),
         }
     }
     bundle
@@ -5227,6 +5242,7 @@ pub fn dispatch_with_caller(
             }
             Vec::new()
         }
+        "unbindFinished" if state.host_services.enabled => Vec::new(),
         "stopServiceToken" if state.host_services.enabled => {
             let token = value(1)
                 .and_then(Value::as_binder)

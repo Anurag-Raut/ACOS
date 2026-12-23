@@ -2356,6 +2356,55 @@
     }
 
     #[test]
+    fn a_manifest_receiver_gets_opaque_and_binder_extras_or_a_refusal() {
+        let schedule = |extras: &[(&str, Extra)]| {
+            let mut state = manifest_receiver_state("dest.pkg", 10_160, "opaque.ACTION");
+            let mut intent = IntentFacts::action("opaque.ACTION");
+            intent.extras = extras
+                .iter()
+                .map(|(key, extra)| ((*key).to_string(), extra.clone()))
+                .collect();
+            state
+                .broadcast(&intent, 0, 0, None, &BroadcastSender::system())
+                .expect("broadcast");
+            let receiver = state.take_pending_manifest_receivers().remove(0);
+            let args = crate::host::manifest_schedule_receiver_args(
+                &receiver,
+                &receiver.intent,
+                &Parcelable::Null,
+            );
+            let thread = "android.app.IApplicationThread";
+            let method = acos_aidl::lookup_by_name(thread, "scheduleReceiver").unwrap();
+            crate::codec::build_request(thread, method, &args)
+        };
+        let mut body = acos_parcel::Parcel::new();
+        body.write_string16("dest.pkg.Choice").unwrap();
+        body.write_string16("SECOND").unwrap();
+        let body = body.marshall();
+        let sent = schedule(&[
+            (
+                "choice",
+                Extra::Parcelable(Parcelable::Opaque {
+                    class: "dest.pkg.Choice".into(),
+                    body: body.clone(),
+                }),
+            ),
+            (
+                "remote",
+                Extra::Dynamic(crate::value::DynamicValue::Binder(Some(
+                    acos_parcel::BinderId(31),
+                ))),
+            ),
+        ])
+        .expect("scheduleReceiver encodes");
+        assert!(sent.marshall().windows(body.len()).any(|w| w == body));
+        assert!(sent.binder_ids().contains(&acos_parcel::BinderId(31)));
+
+        let error = schedule(&[("lost", Extra::Present)]).expect_err("never a null extra");
+        assert!(error.to_string().contains("recorded no value"), "{error}");
+    }
+
+    #[test]
     fn broadcast_options_share_identity_on_both_wire_layouts() {
         let mut state = manifest_receiver_state("dest.pkg", 10_160, "opt.ACTION");
         let intent = IntentFacts::action("opt.ACTION");

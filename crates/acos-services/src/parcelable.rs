@@ -3042,39 +3042,48 @@ fn unsupported(class: &str) -> ServiceError {
 /// `selector`/`originalIntent`, and its `ComponentName` has **no** presence
 /// word), so it has a dynamic codec of its own — see [`read_intent`].
 pub fn read_payload(class: &str, parcel: &mut Parcel) -> Result<Parcelable> {
+    read_known_payload(class, parcel)?.ok_or_else(|| unsupported(class))
+}
+
+/// [`read_payload`], answering `Ok(None)` with nothing consumed when `class` has
+/// no codec. An error always comes from a codec that exists, so a caller that
+/// falls back to opaque bytes on `None` cannot hide a bad codec.
+fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcelable>> {
     if class == INTENT_CLASS {
-        return read_intent(parcel);
+        return read_intent(parcel).map(Some);
     }
     if class == PARCELED_LIST_SLICE {
-        return read_parceled_list_slice(parcel);
+        return read_parceled_list_slice(parcel).map(Some);
     }
     if class == ICON_CLASS {
-        return read_icon(parcel);
+        return read_icon(parcel).map(Some);
     }
     if class == AUDIO_ATTRIBUTES_CLASS {
-        return read_audio_attributes(parcel);
+        return read_audio_attributes(parcel).map(Some);
     }
     if class == SYNC_NOTED_APP_OP_CLASS {
-        return read_sync_noted_app_op(parcel);
+        return read_sync_noted_app_op(parcel).map(Some);
     }
     // PIFILLIN: a `Location` travels in a `PendingIntent` fill-in's extras
     // (`LocationManager.KEY_LOCATION_CHANGED`), so the codec has to read and
     // write it. The layout lives in the `location` module next to the writer the
     // `ILocationListener` path already uses.
     if class == crate::modules::location::LOCATION_CLASS {
-        return crate::modules::location::read_location_value(parcel);
+        return crate::modules::location::read_location_value(parcel).map(Some);
     }
     if class == RECENT_TASK_INFO_CLASS {
         let mut values = Vec::with_capacity(RECENT_TASK_INFO_FIELDS.len());
         for field in RECENT_TASK_INFO_FIELDS {
             values.push(read_field(*field, parcel)?);
         }
-        return Ok(Parcelable::Ordered {
+        return Ok(Some(Parcelable::Ordered {
             class: class.to_string(),
             values,
-        });
+        }));
     }
-    let spec = spec_for(class).ok_or_else(|| unsupported(class))?;
+    let Some(spec) = spec_for(class) else {
+        return Ok(None);
+    };
     let mut values = Vec::with_capacity(spec.fields.len());
     let trace = std::env::var_os("ACOS_PARCEL_TRACE").is_some();
     for (i, field) in spec.fields.iter().enumerate() {
@@ -3088,10 +3097,10 @@ pub fn read_payload(class: &str, parcel: &mut Parcel) -> Result<Parcelable> {
         }
         values.push(v);
     }
-    Ok(Parcelable::Ordered {
+    Ok(Some(Parcelable::Ordered {
         class: class.to_string(),
         values,
-    })
+    }))
 }
 
 /// Write a parcelable payload (no `writeTypedObject` presence marker).
@@ -3100,7 +3109,7 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
         return Err(ServiceError::BadReply {
             interface: "parcelable".into(),
             method: class_of(value).into(),
-            detail: "null payload".into(),
+            detail: "the payload is null, an fd or opaque".into(),
         });
     };
     if class == INTENT_CLASS {
@@ -3752,7 +3761,9 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
                             parcel.write_string16(class)?;
                             write_payload(parcel, p)?;
                         }
-                        Parcelable::Fd(_) => return Err(bad("parcelable list element is an fd")),
+                        Parcelable::Fd(_) | Parcelable::Opaque { .. } => {
+                            return Err(bad("parcelable list element is an fd or opaque"));
+                        }
                     }
                 }
             }
@@ -3774,7 +3785,9 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
                             parcel.write_string16(class)?;
                             write_payload(parcel, p)?;
                         }
-                        Parcelable::Fd(_) => return Err(bad("parcelable list element is an fd")),
+                        Parcelable::Fd(_) | Parcelable::Opaque { .. } => {
+                            return Err(bad("parcelable list element is an fd or opaque"));
+                        }
                     }
                 }
             }
@@ -3902,7 +3915,9 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
                             let _ = class;
                             write_payload(parcel, p)?;
                         }
-                        Parcelable::Fd(_) => return Err(bad("typed list element is an fd")),
+                        Parcelable::Fd(_) | Parcelable::Opaque { .. } => {
+                            return Err(bad("typed list element is an fd or opaque"));
+                        }
                     }
                 }
             }
@@ -3923,7 +3938,9 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
                             parcel.write_int32(1);
                             write_payload(parcel, p)?;
                         }
-                        Parcelable::Fd(_) => return Err(bad("counted typed element is an fd")),
+                        Parcelable::Fd(_) | Parcelable::Opaque { .. } => {
+                            return Err(bad("counted typed element is an fd or opaque"));
+                        }
                     }
                 }
             }
@@ -4036,7 +4053,9 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
                     parcel.write_string16(class)?;
                     write_payload(parcel, p)?;
                 }
-                Parcelable::Fd(_) => return Err(bad("named parcelable is an fd")),
+                Parcelable::Fd(_) | Parcelable::Opaque { .. } => {
+                    return Err(bad("named parcelable is an fd or opaque"));
+                }
             }
         }
         FieldOp::Typed(class) | FieldOp::IgnoredTyped(class) => {
@@ -4056,7 +4075,9 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
                         write_payload(parcel, p)?;
                     }
                 }
-                Parcelable::Fd(_) => return Err(bad("typed parcelable is an fd")),
+                Parcelable::Fd(_) | Parcelable::Opaque { .. } => {
+                    return Err(bad("typed parcelable is an fd or opaque"));
+                }
             }
         }
     }
@@ -4211,6 +4232,32 @@ pub mod val {
     pub const OBJECTARRAY: i32 = 17;
     /// `VAL_LIST` (`Parcel.writeList`).
     pub const LIST: i32 = 11;
+    /// `VAL_PARCELABLEARRAY` (`Parcel.writeParcelableArray`).
+    pub const PARCELABLEARRAY: i32 = 16;
+    /// `VAL_LONGARRAY`.
+    pub const LONGARRAY: i32 = 19;
+    /// `VAL_SERIALIZABLE` (`Parcel.writeSerializable`).
+    pub const SERIALIZABLE: i32 = 21;
+    /// `VAL_BOOLEANARRAY`: one `int` per element.
+    pub const BOOLEANARRAY: i32 = 23;
+    /// `VAL_CHARSEQUENCEARRAY`: one `TextUtils.writeToParcel` per element.
+    pub const CHARSEQUENCEARRAY: i32 = 24;
+    /// `VAL_PERSISTABLEBUNDLE`: `BaseBundle`'s own length and magic.
+    pub const PERSISTABLEBUNDLE: i32 = 25;
+    /// `VAL_SIZE`: two `int`s.
+    pub const SIZE: i32 = 26;
+    /// `VAL_SIZEF`: two `float`s.
+    pub const SIZEF: i32 = 27;
+    /// `VAL_DOUBLEARRAY`.
+    pub const DOUBLEARRAY: i32 = 28;
+    /// `VAL_CHAR`: one `int`.
+    pub const CHAR: i32 = 29;
+    /// `VAL_SHORTARRAY`: one `int` per element.
+    pub const SHORTARRAY: i32 = 30;
+    /// `VAL_CHARARRAY`: one `int` per element.
+    pub const CHARARRAY: i32 = 31;
+    /// `VAL_FLOATARRAY`.
+    pub const FLOATARRAY: i32 = 32;
 
     /// `VAL_SPARSEARRAY` (`writeValue` of a `SparseArray`).
     ///
@@ -4361,7 +4408,9 @@ fn write_parceled_list_slice(parcel: &mut Parcel, value: &Parcelable) -> Result<
                 parcel.write_int32(1);
                 write_payload(parcel, p)?;
             }
-            Parcelable::Fd(_) => return Err(bad("ParceledListSlice element is an fd")),
+            Parcelable::Fd(_) | Parcelable::Opaque { .. } => {
+                return Err(bad("ParceledListSlice element is an fd or opaque"));
+            }
         }
     }
     Ok(())
@@ -4933,7 +4982,9 @@ pub fn write_parcelable_bundle(parcel: &mut Parcel, entries: &[(&str, &Parcelabl
         // `NetworkCallback` receives is made of.
         let dynamic = match value {
             Parcelable::Null => crate::value::DynamicValue::Null,
-            Parcelable::Ordered { .. } => crate::value::DynamicValue::Parcelable((*value).clone()),
+            Parcelable::Ordered { .. } | Parcelable::Opaque { .. } => {
+                crate::value::DynamicValue::Parcelable((*value).clone())
+            }
             Parcelable::Fd(_) => {
                 return Err(bad("a bundle value cannot be a bare file descriptor"));
             }
@@ -4941,7 +4992,8 @@ pub fn write_parcelable_bundle(parcel: &mut Parcel, entries: &[(&str, &Parcelabl
         write_dynamic(parcel, &dynamic)?;
     }
     let payload_end = parcel.data_size();
-    let len = payload_end - payload_start;
+    let len = payload_end - payload_start
+        + parcel.stability_bytes_in_range(payload_start, payload_end);
     parcel.set_data_position(start);
     parcel.write_int32(i32::try_from(len).map_err(|_| bad("bundle too large"))?);
     parcel.set_data_position(payload_end);
@@ -4983,7 +5035,8 @@ pub fn write_bundle(parcel: &mut Parcel, bundle: Option<&Bundle>) -> Result<()> 
                 write_dynamic(parcel, &value_to_dynamic(value)?)?;
             }
             let payload_end = parcel.data_size();
-            let len = payload_end - payload_start;
+            let len = payload_end - payload_start
+                + parcel.stability_bytes_in_range(payload_start, payload_end);
             parcel.set_data_position(start);
             parcel.write_int32(i32::try_from(len).map_err(|_| bad("bundle too large"))?);
             parcel.set_data_position(payload_end);
@@ -4995,7 +5048,6 @@ pub fn write_bundle(parcel: &mut Parcel, bundle: Option<&Bundle>) -> Result<()> 
 fn dynamic_to_value(v: crate::value::DynamicValue) -> Value {
     use crate::value::DynamicValue as D;
     match v {
-        D::Null => Value::Skipped,
         D::String(s) => Value::Str(s),
         D::Int(i) => Value::Int(i),
         D::Short(s) => Value::Short(s),
@@ -5017,11 +5069,8 @@ fn dynamic_to_value(v: crate::value::DynamicValue) -> Value {
         D::Binder(b) => Value::Binder(b),
         D::Map(m) => Value::Map(Some(m)),
         D::Bundle(b) => Value::Bundle(b),
-        D::SparseArray(_) => {
-            // `Value` has no sparse-array variant: a decoded
-            // `VAL_SPARSEARRAY` is represented honestly as skipped when it has
-            // to become a `Value` (the `Bundle` reader above keeps the entries).
-            Value::Skipped
+        v @ (D::Null | D::SparseArray(_) | D::ParcelableArray(_) | D::Raw { .. }) => {
+            Value::Dynamic(v)
         }
         D::Parcelable(p) => Value::Parcelable(p),
         D::Skipped { .. } => Value::Skipped,
@@ -5078,6 +5127,7 @@ fn value_to_dynamic(v: &Value) -> Result<crate::value::DynamicValue> {
         Value::Bundle(None) => D::Null,
         Value::Map(Some(entries)) => D::Map(entries.clone()),
         Value::Map(None) => D::Null,
+        Value::Dynamic(d) => d.clone(),
         Value::Skipped | Value::Unit => D::Null,
         other => return Err(bad(format!("bundle value not dynamic: {other:?}"))),
     })
@@ -5121,6 +5171,136 @@ fn read_value_length(parcel: &mut Parcel, tag: i32) -> Result<(usize, usize)> {
     Ok((declared, start))
 }
 
+/// Take the whole length-delimited body as uninterpreted bytes, which is what a
+/// lazy `Bundle` value is in `system_server`. `start` and `declared` come from
+/// [`read_value_length`]; `class` names the value in a refusal.
+///
+/// A body with a binder or descriptor object is refused: those need translation
+/// between processes, so a byte copy would deliver a false reference.
+fn read_opaque_body(
+    parcel: &mut Parcel,
+    declared: usize,
+    start: usize,
+    class: &str,
+) -> Result<Vec<u8>> {
+    if parcel
+        .objects()
+        .iter()
+        .any(|&offset| offset >= start && offset < start + declared)
+    {
+        return Err(unsupported(&format!(
+            "{class} (its body holds a binder or a file descriptor)"
+        )));
+    }
+    if parcel.data_position() > start + declared {
+        return Err(unsupported(&format!(
+            "{class} (its {declared}-byte length does not cover the class name)"
+        )));
+    }
+    parcel.set_data_position(start);
+    Ok(parcel.read_raw_bytes(declared)?)
+}
+
+/// `value` as a [`DynamicValue`](crate::value::DynamicValue) that
+/// [`write_dynamic`] can encode, or `None`.
+pub(crate) fn encodable_dynamic(value: &Value) -> Option<crate::value::DynamicValue> {
+    let value = value_to_dynamic(value).ok()?;
+    write_dynamic(&mut Parcel::new(), &value).ok()?;
+    Some(value)
+}
+
+/// Read the body of a `writeValue` type that has no length word and a layout
+/// that gives its own size (`Parcel.writeValue(int, Object)`,
+/// Parcel.java:2574-2675), as uninterpreted bytes.
+///
+/// A styled `CharSequence` element is refused: its spans have no length.
+fn read_raw_value(parcel: &mut Parcel, tag: i32) -> Result<crate::value::DynamicValue> {
+    let start = parcel.data_position();
+    let size = match tag {
+        val::CHAR => 4,
+        val::SIZE | val::SIZEF => 8,
+        val::PERSISTABLEBUNDLE => match parcel.read_int32()? {
+            length if length > 0 => 8 + length as usize,
+            _ => 4,
+        },
+        val::CHARSEQUENCEARRAY => {
+            for _ in 0..parcel.read_int32()? {
+                if parcel.read_int32()? != 1 {
+                    return Err(unsupported("android.text.Spanned"));
+                }
+                parcel.read_string8()?;
+            }
+            parcel.data_position() - start
+        }
+        _ => {
+            let width = if tag == val::DOUBLEARRAY { 8 } else { 4 };
+            4 + parcel.read_int32()?.max(0) as usize * width
+        }
+    };
+    let body = read_opaque_body(parcel, size, start, &format!("VAL_{tag}"))?;
+    Ok(crate::value::DynamicValue::Raw { tag, body })
+}
+
+/// Read `VAL_PARCELABLEARRAY` (`Parcel.writeParcelableArray`): a count, then a
+/// class name and a payload per element.
+///
+/// The elements have no length words, so one class without a codec makes the
+/// whole body opaque, with the refusals of [`read_opaque_body`].
+fn read_parcelable_array(parcel: &mut Parcel) -> Result<crate::value::DynamicValue> {
+    let (declared, start) = read_value_length(parcel, val::PARCELABLEARRAY)?;
+    let count = parcel.read_int32()?;
+    if count < 0 {
+        return Err(bad(format!("VAL_PARCELABLEARRAY count {count} is negative")));
+    }
+    let mut items = Vec::with_capacity((count as usize).min(parcel.remaining() / 4));
+    for _ in 0..count {
+        let Some(class) = parcel.read_string16()? else {
+            items.push(Parcelable::Null);
+            continue;
+        };
+        match read_known_payload(&class, parcel)? {
+            Some(item) => items.push(item),
+            None => {
+                return Ok(crate::value::DynamicValue::Raw {
+                    tag: val::PARCELABLEARRAY,
+                    body: read_opaque_body(parcel, declared, start, &class)?,
+                })
+            }
+        }
+    }
+    check_value_length(parcel, declared, start, val::PARCELABLEARRAY)?;
+    Ok(crate::value::DynamicValue::ParcelableArray(items))
+}
+
+/// `Parcel.writeParcelable`: the class name (null for a null value), then the
+/// `writeToParcel` body.
+fn write_named_parcelable(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    match value {
+        Parcelable::Null => {
+            parcel.write_string16_opt(None)?;
+            Ok(())
+        }
+        Parcelable::Ordered { class, .. } => {
+            parcel.write_string16(class)?;
+            write_payload(parcel, value)
+        }
+        Parcelable::Opaque { body, .. } => {
+            parcel.write_raw_bytes(body);
+            Ok(())
+        }
+        Parcelable::Fd(fd) => {
+            // Match `ParcelFileDescriptor.writeToParcel`: the `mCommFd`
+            // presence marker followed by the fd (see the spec above).
+            parcel.write_string16("android.os.ParcelFileDescriptor")?;
+            parcel.write_int32(0);
+            write_fd(
+                parcel,
+                &Value::RawFd(fd.as_ref().and_then(|f| f.try_clone().ok()).map(RawFdValue)),
+            )
+        }
+    }
+}
+
 /// Where AOSP's `readValue` logs `Slog.wtfStack` ("… consumed N bytes, but M
 /// expected", Parcel.java:4539-4543) on a length mismatch, ACOS refuses: a
 /// desynchronised parcel must never be handed to the next field reader.
@@ -5133,15 +5313,9 @@ fn check_value_length(parcel: &Parcel, declared: usize, start: usize, tag: i32) 
     // stability record stripped after every flat object (`peer::import_parcel`),
     // but a length prefix the *framework* wrote still counts those records. The
     // import records every object offset, so the only accepted difference is
-    // exactly 4 bytes per object inside this body — anything else is a real
+    // exactly 4 bytes per binder inside this body — anything else is a real
     // desync and is refused.
-    let end = start + actual;
-    let stripped = parcel
-        .objects()
-        .iter()
-        .filter(|&&offset| offset >= start && offset < end)
-        .count()
-        * 4;
+    let stripped = parcel.stability_bytes_in_range(start, start + actual);
     if actual + stripped == declared {
         return Ok(());
     }
@@ -5153,6 +5327,8 @@ fn check_value_length(parcel: &Parcel, declared: usize, start: usize, tag: i32) 
 /// Write a length-prefixed `writeValue` body exactly as `Parcel.writeValue`
 /// does (android-14.0.0_r75 `base/core/java/android/os/Parcel.java:2458-2481`):
 /// the tag, a backpatched byte count of everything after it, then the body.
+/// The count includes the stability records the wire form adds
+/// ([`Parcel::stability_bytes_in_range`]).
 fn write_value_length_prefixed(
     parcel: &mut Parcel,
     tag: i32,
@@ -5164,8 +5340,9 @@ fn write_value_length_prefixed(
     let start = parcel.data_size();
     body(parcel)?;
     let end = parcel.data_size();
+    let length = end - start + parcel.stability_bytes_in_range(start, end);
     parcel.set_data_position(length_at);
-    parcel.write_int32(i32::try_from(end - start).map_err(|_| bad("writeValue body too large"))?);
+    parcel.write_int32(i32::try_from(length).map_err(|_| bad("writeValue body too large"))?);
     parcel.set_data_position(end);
     Ok(())
 }
@@ -5252,17 +5429,19 @@ pub fn read_dynamic(parcel: &mut Parcel) -> Result<crate::value::DynamicValue> {
                 // turns that into a null Parcelable (5006-5011): a null name is
                 // a null value, not a malformed parcel.
                 None => D::Null,
-                Some(class) => {
-                    let payload = read_payload(&class, parcel)?;
-                    // Name the class when the declared body is not what the
-                    // codec consumed: a bare byte count does not say which
-                    // parcelable's table is short.
-                    check_value_length(parcel, declared, start, val::PARCELABLE).map_err(
-                        |error| {
-                            bad(format!("{class}: {error}"))
-                        },
-                    )?;
-                    D::Parcelable(payload)
+                Some(class) => match read_known_payload(&class, parcel)? {
+                    Some(payload) => {
+                        // Name the class when the declared body is not what the
+                        // codec consumed: a bare byte count does not say which
+                        // parcelable's table is short.
+                        check_value_length(parcel, declared, start, val::PARCELABLE)
+                            .map_err(|error| bad(format!("{class}: {error}")))?;
+                        D::Parcelable(payload)
+                    }
+                    None => {
+                        let body = read_opaque_body(parcel, declared, start, &class)?;
+                        D::Parcelable(Parcelable::Opaque { class, body })
+                    }
                 }
             };
             check_value_length(parcel, declared, start, val::PARCELABLE)?;
@@ -5317,6 +5496,25 @@ pub fn read_dynamic(parcel: &mut Parcel) -> Result<crate::value::DynamicValue> {
             D::SparseArray(entries)
         }
         val::BUNDLE => D::Bundle(read_bundle(parcel)?),
+        val::SERIALIZABLE => {
+            let (declared, start) = read_value_length(parcel, val::SERIALIZABLE)?;
+            D::Raw {
+                tag,
+                body: read_opaque_body(parcel, declared, start, "java.io.Serializable")?,
+            }
+        }
+        val::PARCELABLEARRAY => read_parcelable_array(parcel)?,
+        val::LONGARRAY => D::LongArray(parcel.read_int64_array()?),
+        val::CHAR
+        | val::BOOLEANARRAY
+        | val::CHARSEQUENCEARRAY
+        | val::PERSISTABLEBUNDLE
+        | val::SIZE
+        | val::SIZEF
+        | val::DOUBLEARRAY
+        | val::SHORTARRAY
+        | val::CHARARRAY
+        | val::FLOATARRAY => read_raw_value(parcel, tag)?,
         other => {
             // We cannot know the payload width of an unmodelled tag. Fail loudly
             // rather than desynchronising the rest of the parcel.
@@ -5376,10 +5574,9 @@ pub fn write_dynamic(parcel: &mut Parcel, value: &crate::value::DynamicValue) ->
         }
         D::StringArray(a) => {
             parcel.write_int32(val::STRINGARRAY);
-            let refs: Option<Vec<&str>> = a
-                .as_ref()
-                .map(|v| v.iter().map(|s| s.as_deref().unwrap_or("")).collect());
-            parcel.write_string16_array(refs.as_deref())?;
+            let refs: Option<Vec<Option<&str>>> =
+                a.as_ref().map(|v| v.iter().map(Option::as_deref).collect());
+            parcel.write_string16_array_nullable(refs.as_deref())?;
         }
         D::Binder(b) => {
             parcel.write_int32(val::IBINDER);
@@ -5419,33 +5616,15 @@ pub fn write_dynamic(parcel: &mut Parcel, value: &crate::value::DynamicValue) ->
             }
         },
         D::LongArray(a) => {
-            parcel.write_int32(val::NULL);
-            let _ = a;
-            return Err(bad("VAL_LONGARRAY is not modelled"));
+            parcel.write_int32(val::LONGARRAY);
+            parcel.write_int64_array(a.as_deref())?;
         }
         D::Parcelable(p) => {
             // `VAL_PARCELABLE` is length-prefixed (`isLengthPrefixed`,
             // Parcel.java:4908-4926) and the count covers the class name plus
             // the `writeToParcel` body (`writeValue` 2458-2481, case 2594-2595).
-            write_value_length_prefixed(parcel, val::PARCELABLE, |parcel| match p {
-                Parcelable::Null => {
-                    parcel.write_string16_opt(None)?;
-                    Ok(())
-                }
-                Parcelable::Ordered { class, .. } => {
-                    parcel.write_string16(class)?;
-                    write_payload(parcel, p)
-                }
-                Parcelable::Fd(fd) => {
-                    // Match `ParcelFileDescriptor.writeToParcel`: the `mCommFd`
-                    // presence marker followed by the fd (see the spec above).
-                    parcel.write_string16("android.os.ParcelFileDescriptor")?;
-                    parcel.write_int32(0);
-                    write_fd(
-                        parcel,
-                        &Value::RawFd(fd.as_ref().and_then(|f| f.try_clone().ok()).map(RawFdValue)),
-                    )
-                }
+            write_value_length_prefixed(parcel, val::PARCELABLE, |parcel| {
+                write_named_parcelable(parcel, p)
             })?;
         }
         D::Map(entries) => {
@@ -5481,8 +5660,31 @@ pub fn write_dynamic(parcel: &mut Parcel, value: &crate::value::DynamicValue) ->
                 Ok(())
             })?;
         }
+        D::ParcelableArray(items) => {
+            write_value_length_prefixed(parcel, val::PARCELABLEARRAY, |parcel| {
+                parcel.write_int32(
+                    i32::try_from(items.len()).map_err(|_| bad("parcelable array too large"))?,
+                );
+                for item in items {
+                    write_named_parcelable(parcel, item)?;
+                }
+                Ok(())
+            })?;
+        }
+        D::Raw { tag, body } if matches!(*tag, val::SERIALIZABLE | val::PARCELABLEARRAY) => {
+            write_value_length_prefixed(parcel, *tag, |parcel| {
+                parcel.write_raw_bytes(body);
+                Ok(())
+            })?;
+        }
+        D::Raw { tag, body } => {
+            parcel.write_int32(*tag);
+            parcel.write_raw_bytes(body);
+        }
         D::Skipped { tag } => {
-            return Err(bad(format!("cannot re-write skipped VAL_* tag {tag}")));
+            return Err(unsupported(&format!(
+                "Bundle value with VAL_* tag {tag} (ACOS recorded no value)"
+            )));
         }
     }
     Ok(())
@@ -5556,7 +5758,9 @@ fn write_typed_value(parcel: &mut Parcel, value: &Value) -> Result<()> {
             parcel.write_int32(1);
             write_payload(parcel, p)
         }
-        Parcelable::Fd(_) => Err(bad("typed parcelable is an fd")),
+        Parcelable::Fd(_) | Parcelable::Opaque { .. } => {
+            Err(bad("typed parcelable is an fd or opaque"))
+        }
     }
 }
 

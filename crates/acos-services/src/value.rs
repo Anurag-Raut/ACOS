@@ -26,6 +26,14 @@ pub enum Parcelable {
     },
     /// A `ParcelFileDescriptor`; the parcel owns a duplicate of the descriptor.
     Fd(Option<ParcelFd>),
+    /// A `VAL_PARCELABLE` whose class has no codec, kept as `system_server`
+    /// keeps a lazy `Bundle` value: never interpreted, replayed byte for byte.
+    Opaque {
+        /// The class name the body starts with.
+        class: String,
+        /// Everything the `writeValue` length word covers, class name included.
+        body: Vec<u8>,
+    },
 }
 
 impl Clone for Parcelable {
@@ -37,6 +45,10 @@ impl Clone for Parcelable {
                 values: values.clone(),
             },
             Self::Fd(fd) => Self::Fd(fd.as_ref().and_then(|f| f.try_clone().ok())),
+            Self::Opaque { class, body } => Self::Opaque {
+                class: class.clone(),
+                body: body.clone(),
+            },
         }
     }
 }
@@ -57,6 +69,9 @@ impl PartialEq for Parcelable {
             ) => a == b && av == bv,
             (Self::Fd(Some(a)), Self::Fd(Some(b))) => a.as_raw_fd() == b.as_raw_fd(),
             (Self::Fd(None), Self::Fd(None)) => true,
+            (Self::Opaque { class: a, body: ab }, Self::Opaque { class: b, body: bb }) => {
+                a == b && ab == bb
+            }
             _ => false,
         }
     }
@@ -76,7 +91,7 @@ impl Parcelable {
     #[must_use]
     pub fn class(&self) -> Option<&str> {
         match self {
-            Self::Ordered { class, .. } => Some(class),
+            Self::Ordered { class, .. } | Self::Opaque { class, .. } => Some(class),
             _ => None,
         }
     }
@@ -207,6 +222,17 @@ pub enum DynamicValue {
     /// `VAL_LIST`: `Parcel.writeList(List)` — the Bluetooth bonded-device
     /// result (a `List<BluetoothDevice>`) is written as one.
     List(Option<Vec<DynamicValue>>),
+    /// `VAL_PARCELABLEARRAY` whose element classes all have a codec.
+    ParcelableArray(Vec<Parcelable>),
+    /// A value that is never interpreted and is replayed byte for byte: a
+    /// `VAL_SERIALIZABLE`, a `VAL_PARCELABLEARRAY` of an app class, or a
+    /// fixed-layout type (`char`, `short[]`, `float[]`, `Size`, ...).
+    Raw {
+        /// `Parcel.VAL_*` tag. It decides whether a length word is written.
+        tag: i32,
+        /// The bytes after the tag and the length word.
+        body: Vec<u8>,
+    },
     /// A value this crate does not model; its bytes were skipped.
     Skipped {
         /// `Parcel.VAL_*` tag.

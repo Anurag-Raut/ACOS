@@ -474,7 +474,9 @@ pub fn write_op(parcel: &mut Parcel, op: &WireOp, value: &Value) -> Result<()> {
                     ))
                 }
                 Parcelable::Ordered { .. } => parcelable::write_payload(parcel, p)?,
-                Parcelable::Fd(_) => return Err(bad("fd is not a parcelable argument")),
+                Parcelable::Fd(_) | Parcelable::Opaque { .. } => {
+                    return Err(bad("an fd or opaque value is not a parcelable argument"))
+                },
             }
         }
         WireOp::TypedObject { class, .. } => {
@@ -509,7 +511,9 @@ pub fn write_op(parcel: &mut Parcel, op: &WireOp, value: &Value) -> Result<()> {
                         parcelable::write_payload(parcel, p)?;
                     }
                 }
-                Parcelable::Fd(_) => return Err(bad("fd is not a typed object")),
+                Parcelable::Fd(_) | Parcelable::Opaque { .. } => {
+                    return Err(bad("an fd or opaque value is not a typed object"))
+                },
             }
         }
         WireOp::Bundle => {

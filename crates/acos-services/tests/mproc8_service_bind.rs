@@ -677,7 +677,7 @@ fn same_package_implicit_bind_service_delivers_connected_and_unbinds() {
         "publishService",
         vec![
             Value::Binder(Some(token)),
-            explicit_own_echo_intent(),
+            implicit_own_echo_intent(),
             Value::Binder(Some(service_binder)),
         ],
     );
@@ -707,6 +707,21 @@ fn same_package_implicit_bind_service_delivers_connected_and_unbinds() {
     );
     assert_eq!(parcel.read_int32().expect("dead"), 0);
     assert_eq!(host.held_refs(connection), 1);
+
+    transact(
+        &mut host,
+        "activity",
+        "unbindFinished",
+        vec![
+            Value::Binder(Some(token)),
+            implicit_own_echo_intent(),
+            Value::Bool(true),
+        ],
+    );
+    let rebind = host.take_deliveries();
+    assert_eq!(rebind.len(), 1, "a client is bound, so onRebind runs now");
+    assert_eq!(rebind[0].method, "scheduleBindService");
+    assert_eq!(rebind[0].target, app_thread);
 
     let reply = transact(
         &mut host,
@@ -824,7 +839,7 @@ fn multi_connection_unbind_releases_each_connection_ref_cleanly() {
         "publishService",
         vec![
             Value::Binder(Some(token)),
-            explicit_own_echo_intent(),
+            implicit_own_echo_intent(),
             Value::Binder(Some(service_binder)),
         ],
     );

@@ -124,8 +124,8 @@ pub struct CapturedIntent {
     pub wrapped_mime_type: Option<String>,
     /// `Intent.getCategories()`.
     pub categories: Vec<String>,
-    /// `Intent.getExtras()`: string/int/bool values; other types are recorded
-    /// as present-without-value (`Extra::Present`).
+    /// `Intent.getExtras()`, by value; only an extra ACOS cannot deliver is
+    /// recorded as present-without-value (`Extra::Present`).
     pub extras: BTreeMap<String, Extra>,
     /// The synthetic component the caller was told accepts the intent.
     pub component: String,
@@ -299,6 +299,9 @@ impl CapturedIntent {
                     }),
                     Extra::Parcelable(parcelable) => {
                         serde_json::json!({"parcelable": format!("{parcelable:?}")})
+                    }
+                    Extra::Dynamic(value) => {
+                        serde_json::json!({"value": format!("{value:?}")})
                     }
                     Extra::Present => serde_json::json!({"present": true}),
                 };

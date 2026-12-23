@@ -580,13 +580,16 @@ fn assert_host_owned_record(
     assert_eq!(record.token, 0);
     assert_eq!(record.owner_tag, None);
     assert_eq!(record.app_thread, 0);
-    assert!(record.created && record.bound && record.published);
-    assert_eq!(record.binder, node.0);
+    assert_eq!(record.bindings.len(), 1);
+    let binding = &record.bindings[0];
+    assert!(record.created && binding.requested && binding.received);
+    assert_eq!(binding.binder, node.0);
     let expected: Vec<ServiceConnection> = connections
         .iter()
         .map(|(binder, auto_create)| ServiceConnection {
             binder: *binder,
             auto_create: *auto_create,
+            binding: 0,
         })
         .collect();
     assert_eq!(record.connections, expected);
