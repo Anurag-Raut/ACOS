@@ -29,10 +29,9 @@
 // split when only part of it is needed), adjacent free blocks coalesce, and the
 // high-water mark is the fallback once no free block fits.
 //
-// Reuse is safe here because the driver only frees a buffer the *receiving*
-// thread owns (`T.txn_buf`, `binder_get_txn_from_and_acq_inner` in the kernel):
-// a stale or replayed `BC_FREE_BUFFER` is dropped, so a block can never be
-// handed out while libbinder can still read it.
+// Reuse is safe here because the driver only frees a buffer in its table of live
+// buffers (`g_txnbufs`): a stale or replayed `BC_FREE_BUFFER` is dropped, so a
+// block can never be handed out while libbinder can still read it.
 #include "txn_heap.h"
 
 #include <pthread.h>

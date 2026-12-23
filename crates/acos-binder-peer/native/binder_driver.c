@@ -94,13 +94,6 @@
 #define E3G_MAX_TXN_ONEWAY ((E3G_MAX_TXN / 2) & ~7)
 #define E3G_MAX_FD 16
 #define E3G_MAX_SLOT 32
-// A session registers one local node per callback object (the tail-probe
-// acceptance registers 100+ PhoneStateListeners, each a new Java `Binder`), and
-// nodes are only ever released by the host (the reference model lives in the
-// peer, not here), so this table is the session-long one. It is a plain table
-// in this driver's own memory, not part of the wire contract.
-#define E3G_MAX_NODE 1024
-#define E3G_MAX_HANDLE 512
 // Death registrations (`BC_REQUEST_DEATH_NOTIFICATION`): one per linkToDeath
 // on a peer-owned binder, bounded like the kernel's.
 #define E3G_MAX_DEATH 64
@@ -420,11 +413,16 @@ struct nodework {
     uint32_t wire;
 };
 
-struct handle {        // a handle to a peer node
-    uint32_t h;
+/// One reference of this process to a peer node, the kernel's `binder_ref`. The
+/// handle number is the index in `g.handles` plus one, because handle 0 always
+/// names the service manager. An entry with `peer_node == 0` is free, and the
+/// next new reference takes the lowest free number, as the kernel does.
+struct handle {
     uint64_t peer_node;
     int strong;
     int weak;
+    /// Live transaction buffers that carry this handle.
+    int buffers;
 };
 
 struct drv {
@@ -444,12 +442,11 @@ struct drv {
     struct nodework node_work[256];
     int n_node_work;
     struct slot slots[E3G_MAX_SLOT];
-    struct node nodes[E3G_MAX_NODE];
-    int n_nodes;
-    struct handle handles[E3G_MAX_HANDLE];
-    int n_handles;
+    struct node* nodes;
+    int n_nodes, cap_nodes;
+    struct handle* handles;
+    int n_handles, cap_handles;
     uint32_t next_wire;
-    uint32_t next_handle;
     // MPROC5b: `BC_REQUEST_DEATH_NOTIFICATION` registrations, keyed by our
     // local handle. A registration is one-shot: the kernel drops it when it
     // delivers `BR_DEAD_BINDER`, and the app answers `BC_DEAD_BINDER_DONE`.
@@ -542,12 +539,6 @@ struct tstate {
     int have_reply_to;
     uint8_t* pend;         // BR_* bytes not yet copied into read_buffer
     size_t pend_len, pend_cap;
-    // Transaction buffers delivered to *this* thread and not yet freed by it.
-    // The kernel ties a transaction buffer to the receiving thread; modelling
-    // that is what stops a stale BC_FREE_BUFFER from corrupting another
-    // transaction's buffer.
-    uint8_t* txn_buf[8];
-    int n_txn_buf;
 };
 static __thread struct tstate T;
 
@@ -624,6 +615,18 @@ static void node_unref_cmds(uint64_t weakref, uint64_t cookie) {
 }
 
 // ----------------------------------------------------------- (2) object table
+/// Make room for one more `size`-byte element. Returns 0 when memory is
+/// exhausted; the caller must then fail the transaction.
+static int table_reserve(void** items, int count, int* cap, size_t size) {
+    if (count < *cap) return 1;
+    int want = *cap ? *cap * 2 : 256;
+    void* grown = realloc(*items, (size_t)want * size);
+    if (grown == NULL) return 0;
+    *items = grown;
+    *cap = want;
+    return 1;
+}
+
 static uint32_t node_wire_for(uint64_t binder, uint64_t cookie) {
     // libbinder dispatches with `cookie` (the BBinder*), so that is the
     // identity that must be stable.  The `binder` weakref pointer can differ
@@ -662,9 +665,9 @@ static uint32_t node_wire_for(uint64_t binder, uint64_t cookie) {
             pthread_mutex_unlock(&g_obj_mu);
             return wire;
         }
-    if (g.n_nodes >= E3G_MAX_NODE) {
+    if (!table_reserve((void**)&g.nodes, g.n_nodes, &g.cap_nodes, sizeof(*g.nodes))) {
         pthread_mutex_unlock(&g_obj_mu);
-        WARN("node table full (%d nodes)", E3G_MAX_NODE);
+        WARN("ART_RESOURCE_LIMIT: no memory for a node (%d nodes)", g.n_nodes);
         return 0;
     }
     struct node* n = &g.nodes[g.n_nodes++];
@@ -866,66 +869,75 @@ static int node_for_wire(uint32_t wire, struct node* out) {
     return found;
 }
 
+/// The local handle for `peer_node`, with one reference held for the transaction
+/// buffer that carries it. Returns 0 only when memory is exhausted. The caller
+/// must then fail the transaction, because handle 0 is the service manager.
 static uint32_t handle_for_peer_node(uint64_t peer_node) {
     pthread_mutex_lock(&g_obj_mu);
-    uint32_t found = 0;
-    for (int i = 0; i < g.n_handles; i++)
+    int at = -1;
+    int vacant = -1;
+    for (int i = 0; i < g.n_handles; i++) {
         if (g.handles[i].peer_node == peer_node) {
-            found = g.handles[i].h;
+            at = i;
             break;
         }
-    if (found == 0) {
-        if (g.n_handles >= E3G_MAX_HANDLE) {
-            pthread_mutex_unlock(&g_obj_mu);
-            WARN("handle table full (%d handles)", E3G_MAX_HANDLE);
-            return 0;
-        }
-        struct handle* h = &g.handles[g.n_handles++];
-        h->h = g.next_handle++;
-        h->peer_node = peer_node;
-        h->strong = 0;
-        h->weak = 0;
-        found = h->h;
+        if (vacant < 0 && g.handles[i].peer_node == 0) vacant = i;
     }
+    if (at < 0) {
+        at = vacant;
+        if (at < 0) {
+            if (!table_reserve((void**)&g.handles, g.n_handles, &g.cap_handles,
+                               sizeof(*g.handles))) {
+                pthread_mutex_unlock(&g_obj_mu);
+                WARN("ART_RESOURCE_LIMIT: no memory for a handle (%d handles)", g.n_handles);
+                return 0;
+            }
+            at = g.n_handles++;
+        }
+        memset(&g.handles[at], 0, sizeof(g.handles[at]));
+        g.handles[at].peer_node = peer_node;
+    }
+    g.handles[at].buffers++;
     pthread_mutex_unlock(&g_obj_mu);
-    DBG("handle: peer node=%llx -> handle=%u", (unsigned long long)peer_node, found);
-    return found;
+    DBG("handle: peer node=%llx -> handle=%d", (unsigned long long)peer_node, at + 1);
+    return (uint32_t)at + 1;
 }
 
 static uint64_t peer_node_for_handle(uint32_t h) {
     uint64_t peer = 0;
     pthread_mutex_lock(&g_obj_mu);
-    for (int i = 0; i < g.n_handles; i++)
-        if (g.handles[i].h == h) {
-            peer = g.handles[i].peer_node;
-            break;
-        }
+    if (h != 0 && h <= (uint32_t)g.n_handles) peer = g.handles[h - 1].peer_node;
     pthread_mutex_unlock(&g_obj_mu);
     return peer;
 }
 
+/// Drop the entry of a handle that has no reference left and return its peer
+/// node, or 0 when the handle is still in use. The caller holds `g_obj_mu`.
+static uint64_t handle_retire_locked(struct handle* x) {
+    if (x->strong > 0 || x->weak > 0 || x->buffers > 0) return 0;
+    uint64_t released = x->peer_node;
+    x->peer_node = 0;
+    return released;
+}
+
+/// Apply one `BC_*` reference command. Returns the peer node when this was the
+/// last reference, so that the caller can tell the peer.
 static uint64_t handle_apply_ref(uint32_t h, uint32_t cmd) {
     uint64_t released = 0;
     pthread_mutex_lock(&g_obj_mu);
-    for (int i = 0; i < g.n_handles; i++) {
-        struct handle* x = &g.handles[i];
-        if (x->h != h) continue;
+    if (h != 0 && h <= (uint32_t)g.n_handles && g.handles[h - 1].peer_node != 0) {
+        struct handle* x = &g.handles[h - 1];
         if (cmd == BC_INCREFS) {
             x->weak++;
         } else if (cmd == BC_ACQUIRE) {
             x->strong++;
-        } else if (cmd == BC_RELEASE) {
-            if (x->strong > 0) {
-                x->strong--;
-                if (x->strong == 0 && x->weak == 0) released = x->peer_node;
-            }
-        } else if (cmd == BC_DECREFS) {
-            if (x->weak > 0) {
-                x->weak--;
-                if (x->strong == 0 && x->weak == 0) released = x->peer_node;
-            }
+        } else if (cmd == BC_RELEASE && x->strong > 0) {
+            x->strong--;
+            released = handle_retire_locked(x);
+        } else if (cmd == BC_DECREFS && x->weak > 0) {
+            x->weak--;
+            released = handle_retire_locked(x);
         }
-        break;
     }
     pthread_mutex_unlock(&g_obj_mu);
     return released;
@@ -985,7 +997,7 @@ static int deaths_for_node(uint64_t node) {
     int queued = 0;
     for (int i = 0; i < g.n_handles; i++) {
         if (g.handles[i].peer_node != node) continue;
-        uint32_t handle = g.handles[i].h;
+        uint32_t handle = (uint32_t)i + 1;
         for (int d = 0; d < E3G_MAX_DEATH; d++) {
             if (!g.deaths[d].used || g.deaths[d].handle != handle) continue;
             uint64_t cookie = g.deaths[d].cookie;
@@ -1003,6 +1015,36 @@ static int deaths_for_node(uint64_t node) {
 //   dir 1: peer -> ours   (BINDER(peer node)->HANDLE(ours), HANDLE(wire)->BINDER)
 // fds[] collects BINDER_TYPE_FD payloads on the way out (dir 0); on the way in
 // the received fds are substituted into the objects, in order.
+static int send_frame(uint32_t type, uint32_t seq, uint32_t code, uint32_t flags, uint64_t target,
+                      const void* data, size_t dsize, const void* offs, size_t osize, int* fds,
+                      int nfds);
+
+/// Drop the buffer reference of every handle in a received parcel, and tell the
+/// peer about each handle that has no reference left.
+static void release_object_handles(const uint8_t* data, const uint8_t* offs, size_t osize) {
+    for (size_t i = 0; i + 8 <= osize; i += 8) {
+        uint64_t off;
+        struct flat_binder_object o;
+        memcpy(&off, offs + i, 8);
+        memcpy(&o, data + off, sizeof(o));
+        if (o.hdr.type != BINDER_TYPE_HANDLE && o.hdr.type != BINDER_TYPE_WEAK_HANDLE) continue;
+        uint64_t released = 0;
+        pthread_mutex_lock(&g_obj_mu);
+        if (o.handle != 0 && o.handle <= (uint32_t)g.n_handles) {
+            struct handle* x = &g.handles[o.handle - 1];
+            if (x->peer_node != 0 && x->buffers > 0) {
+                x->buffers--;
+                released = handle_retire_locked(x);
+            }
+        }
+        pthread_mutex_unlock(&g_obj_mu);
+        if (released != 0) send_frame(F_UNREF, 0, 0, 0, released, NULL, 0, NULL, 0, NULL, 0);
+    }
+}
+
+/// Translate the binder objects of a parcel. Returns -1 when an object names
+/// nothing on this side. The caller must then fail the transaction, as the kernel
+/// does, because the raw number would name an unrelated object.
 static int xform_objects(uint8_t* data, size_t dsize, uint8_t* offs, size_t osize, int dir,
                          int* fds, int* nfds) {
     if (osize == 0) return 0;
@@ -1010,13 +1052,14 @@ static int xform_objects(uint8_t* data, size_t dsize, uint8_t* offs, size_t osiz
         WARN("offsets_size %zu not a multiple of 8", osize);
         return -1;
     }
-    for (size_t i = 0; i + 8 <= osize; i += 8) {
+    size_t i;
+    for (i = 0; i + 8 <= osize; i += 8) {
         uint64_t off;
         memcpy(&off, offs + i, 8);
         if (off + sizeof(struct flat_binder_object) > dsize) {
             WARN("object offset %llu out of range (data_size %zu)", (unsigned long long)off,
                  dsize);
-            return -1;
+            goto fail;
         }
         struct flat_binder_object* o = (struct flat_binder_object*)(data + off);
         switch (o->hdr.type) {
@@ -1029,6 +1072,7 @@ static int xform_objects(uint8_t* data, size_t dsize, uint8_t* offs, size_t osiz
                 }
                 if (dir == 0) {
                     wire = node_wire_for(o->binder, o->cookie);
+                    if (wire == 0) goto fail;
                     o->hdr.type = (o->hdr.type == BINDER_TYPE_BINDER) ? BINDER_TYPE_HANDLE
                                                                      : BINDER_TYPE_WEAK_HANDLE;
                     o->binder = 0;
@@ -1036,6 +1080,7 @@ static int xform_objects(uint8_t* data, size_t dsize, uint8_t* offs, size_t osiz
                     o->cookie = 0;
                 } else {
                     uint32_t h = handle_for_peer_node(o->binder);
+                    if (h == 0) goto fail;
                     o->hdr.type = (o->hdr.type == BINDER_TYPE_BINDER) ? BINDER_TYPE_HANDLE
                                                                      : BINDER_TYPE_WEAK_HANDLE;
                     o->binder = 0;
@@ -1049,10 +1094,8 @@ static int xform_objects(uint8_t* data, size_t dsize, uint8_t* offs, size_t osiz
                 if (dir == 0) {
                     uint64_t peer = peer_node_for_handle(o->handle);
                     if (peer == 0) {
-                        // Unknown handle: our own node cannot appear as HANDLE in our
-                        // own parcel, so this is a bug or a stale handle.
                         WARN("outgoing handle %u has no peer node", o->handle);
-                        break;
+                        goto fail;
                     }
                     o->hdr.type = (o->hdr.type == BINDER_TYPE_HANDLE) ? BINDER_TYPE_BINDER
                                                                      : BINDER_TYPE_WEAK_BINDER;
@@ -1062,7 +1105,7 @@ static int xform_objects(uint8_t* data, size_t dsize, uint8_t* offs, size_t osiz
                     struct node local;
                     if (!node_for_wire(o->handle, &local)) {
                         WARN("incoming handle %u is not a local node", o->handle);
-                        break;
+                        goto fail;
                     }
                     o->hdr.type = (o->hdr.type == BINDER_TYPE_HANDLE) ? BINDER_TYPE_BINDER
                                                                      : BINDER_TYPE_WEAK_BINDER;
@@ -1091,6 +1134,9 @@ static int xform_objects(uint8_t* data, size_t dsize, uint8_t* offs, size_t osiz
         }
     }
     return 0;
+fail:
+    if (dir == 1) release_object_handles(data, offs, i);
+    return -1;
 }
 
 // ------------------------------------------------- (3) transaction-buffer heap
@@ -1561,7 +1607,6 @@ static void driver_init(int fd) {
         memset(&g, 0, sizeof(g));
         g.fd = fd;
         g.next_wire = 1;
-        g.next_handle = 1;
         pthread_mutex_init(&g.mu, NULL);
         pthread_cond_init(&g.cv_txn, NULL);
         {
@@ -1607,7 +1652,7 @@ static int emit_transaction(const struct binder_transaction_data* tr, int is_rep
     if (xform_objects(data, dsize, offs, osize, 0, fds, &nfds) != 0) {
         free(data);
         free(offs);
-        return -1;
+        return -2;
     }
     // Dup the fds we hand to the peer: the peer owns the copies it receives.
     int dupfds[E3G_MAX_FD];
@@ -1634,7 +1679,10 @@ static int emit_transaction(const struct binder_transaction_data* tr, int is_rep
         if (target == 0) {
             WARN("outgoing transaction to handle %u has no peer node",
                  tr->target.handle);
-            target = (uint64_t)tr->target.handle;
+            for (int i = 0; i < ndup; i++) close(dupfds[i]);
+            free(data);
+            free(offs);
+            return -2;
         }
     }
     uint32_t type = is_reply ? F_REP : F_REQ;
@@ -1650,6 +1698,57 @@ static int emit_transaction(const struct binder_transaction_data* tr, int is_rep
         TRACE("tid=%d REPLY seq=%u flags=0x%x size=%llu/%llu", (int)syscall(__NR_gettid), seq,
               tr->flags, (unsigned long long)dsize, (unsigned long long)osize);
     return rc;
+}
+
+/// The transaction buffers that libbinder has not freed yet, both deliveries and
+/// replies. As in the kernel, a buffer belongs to the process, so any thread can
+/// free it. The object offsets stay here, because the free drops the handle
+/// references that the buffer holds.
+struct txnbuf {
+    uint8_t* data;
+    const uint8_t* offs;
+    size_t osize;
+};
+static struct txnbuf* g_txnbufs;
+static int g_n_txnbufs, g_cap_txnbufs;
+
+/// Copy a received parcel into a new transaction buffer. Returns NULL when the
+/// buffer space is exhausted.
+static uint8_t* txn_buffer_new(const uint8_t* data, size_t dsize, const uint8_t* offs,
+                               size_t osize) {
+    uint8_t* buf = txn_alloc(dsize + 8 + osize + 8);
+    if (buf == NULL) return NULL;
+    uint8_t* obuf = buf + ((dsize + 7) & ~(size_t)7);
+    memcpy(buf, data, dsize);
+    if (osize) memcpy(obuf, offs, osize);
+    pthread_mutex_lock(&g_slab_mu);
+    int tracked = table_reserve((void**)&g_txnbufs, g_n_txnbufs, &g_cap_txnbufs,
+                                sizeof(*g_txnbufs));
+    if (tracked) g_txnbufs[g_n_txnbufs++] = (struct txnbuf){buf, obuf, osize};
+    pthread_mutex_unlock(&g_slab_mu);
+    if (tracked) return buf;
+    txn_free(buf);
+    return NULL;
+}
+
+/// `BC_FREE_BUFFER`: drop the handle references of the buffer and return its
+/// space. A pointer that names no live buffer is ignored.
+static void txn_buffer_free(uint8_t* p) {
+    struct txnbuf found = {0};
+    pthread_mutex_lock(&g_slab_mu);
+    for (int i = 0; i < g_n_txnbufs; i++)
+        if (g_txnbufs[i].data == p) {
+            found = g_txnbufs[i];
+            g_txnbufs[i] = g_txnbufs[--g_n_txnbufs];
+            break;
+        }
+    pthread_mutex_unlock(&g_slab_mu);
+    if (found.data == NULL) {
+        DBG("BC_FREE_BUFFER %p ignored (not a live buffer)", (void*)p);
+        return;
+    }
+    release_object_handles(found.data, found.offs, found.osize);
+    txn_free(p);
 }
 
 // Deliver one queued incoming transaction as a BR_TRANSACTION into T.pend.
@@ -1691,15 +1790,18 @@ static int deliver_incoming(void) {
     g_owner_held = hold;
     if (hold) clock_gettime(CLOCK_MONOTONIC, &g_owner_since);
     pthread_mutex_unlock(&g.mu);
-    xform_objects(q->data, dsize, offs, osize, 1, fds, &nfds);
-    void* buf = txn_alloc(dsize + 8 + osize + 8);
+    int invalid = xform_objects(q->data, dsize, offs, osize, 1, fds, &nfds) != 0;
+    uint8_t* buf = invalid ? NULL : txn_buffer_new(q->data, dsize, offs, osize);
     if (buf == NULL) {
         uint32_t seq = q->seq;
         // ART_RESOURCE_LIMIT: named, not silent. The oneway delivery is dropped
         // (the kernel driver fails `binder_alloc_new_buf` the same way) and the
         // caller's frame counter records it.
-        WARN("ART_RESOURCE_LIMIT: transaction buffer exhausted (need %zu of %zu)",
-             dsize + 8 + osize + 8, txn_heap_capacity());
+        if (!invalid) {
+            WARN("ART_RESOURCE_LIMIT: transaction buffer exhausted (need %zu of %zu)",
+                 dsize + 8 + osize + 8, txn_heap_capacity());
+            release_object_handles(q->data, offs, osize);
+        }
         free(q->data);
         free(q);
         pthread_mutex_lock(&g.mu);
@@ -1709,17 +1811,14 @@ static int deliver_incoming(void) {
         // dropping it: a delivery the driver could not even copy is evidence,
         // never a silently lost callback. -12 = ENOMEM.
         pthread_mutex_unlock(&g.mu);
-        WARN("no transaction buffer for incoming seq=%u (%zu+%zu bytes): answering NO_MEMORY",
-             seq, dsize, osize);
-        uint32_t status = (uint32_t)-12;
+        WARN("incoming seq=%u (%zu+%zu bytes) cannot be delivered: answering %s", seq, dsize,
+             osize, invalid ? "FAILED_TRANSACTION" : "NO_MEMORY");
+        uint32_t status = invalid ? (uint32_t)-2147483646 : (uint32_t)-12;
         send_frame(F_REP, seq, status, TF_STATUS_CODE, 0, &status, sizeof(status), NULL, 0, NULL, 0);
         pthread_mutex_lock(&g.mu);
         g_owner_held = 0;
         return -1;
     }
-    memcpy(buf, q->data, dsize);
-    void* obuf = (uint8_t*)buf + ((dsize + 7) & ~(size_t)7);
-    if (osize) memcpy(obuf, offs, osize);
     struct binder_transaction_data tr;
     memset(&tr, 0, sizeof(tr));
     tr.target.ptr = local.binder;
@@ -1736,15 +1835,10 @@ static int deliver_incoming(void) {
     tr.data_size = dsize;
     tr.offsets_size = osize;
     tr.data.ptr.buffer = (uintptr_t)buf;
-    tr.data.ptr.offsets = (uintptr_t)obuf;
+    tr.data.ptr.offsets = (uintptr_t)buf + ((dsize + 7) & ~(size_t)7);
     uint32_t cmd = BR_TRANSACTION;
     pend_append(&cmd, 4);
     pend_append(&tr, sizeof(tr));
-    if (T.n_txn_buf < (int)(sizeof(T.txn_buf) / sizeof(T.txn_buf[0]))) {
-        T.txn_buf[T.n_txn_buf++] = (uint8_t*)buf;
-    } else {
-        WARN("too many outstanding transaction buffers on this thread");
-    }
     T.reply_to_seq = q->seq;
     T.have_reply_to = 1;
     DBG("BR_TRANSACTION seq=%u code=%u flags=0x%x node=%llx/%llx size=%zu/%zu", q->seq, q->code,
@@ -1814,7 +1908,7 @@ static int build_reply(struct slot* s) {
     if (g_dbg)
         dprintf(2, "E3G: build_reply seq=%u fds=%d first=%d\n", s->seq, s->nfds,
                 s->nfds > 0 ? s->fds[0] : -1);
-    xform_objects(s->data, dsize, s->offs, osize, 1, fds, &nfds);
+    int invalid = xform_objects(s->data, dsize, s->offs, osize, 1, fds, &nfds) != 0;
     if (g_dbg) {
         for (size_t i = 0; i + 8 <= osize; i += 8) {
             uint64_t off;
@@ -1828,17 +1922,19 @@ static int build_reply(struct slot* s) {
     }
     int keep = s->nfds;
     s->nfds = 0;
-    void* buf = txn_alloc(dsize + 8 + osize + 8);
+    uint8_t* buf = invalid ? NULL : txn_buffer_new(s->data, dsize, s->offs, osize);
     if (buf == NULL) {
+        if (!invalid) {
+            WARN("ART_RESOURCE_LIMIT: transaction buffer exhausted (need %zu of %zu)",
+                 dsize + 8 + osize + 8, txn_heap_capacity());
+            release_object_handles(s->data, s->offs, osize);
+        }
         for (int i = 0; i < keep; i++) close(s->fds[i]);
         return -1;
     }
     // The app now owns the descriptors through the buffer; they are released
     // when it frees the buffer (see `release_fds`).
     remember_fds(buf, s->fds, keep);
-    memcpy(buf, s->data, dsize);
-    void* obuf = (uint8_t*)buf + ((dsize + 7) & ~(size_t)7);
-    if (osize) memcpy(obuf, s->offs, osize);
     struct binder_transaction_data tr;
     memset(&tr, 0, sizeof(tr));
     tr.target.ptr = 0;
@@ -1852,7 +1948,7 @@ static int build_reply(struct slot* s) {
     tr.data_size = dsize;
     tr.offsets_size = osize;
     tr.data.ptr.buffer = (uintptr_t)buf;
-    tr.data.ptr.offsets = (uintptr_t)obuf;
+    tr.data.ptr.offsets = (uintptr_t)buf + ((dsize + 7) & ~(size_t)7);
     uint32_t cmd = BR_REPLY;
     pend_append(&cmd, 4);
     pend_append(&tr, sizeof(tr));
@@ -1996,23 +2092,7 @@ static void handle_commands(const uint8_t* wbuf, size_t wsize) {
                 // descriptors alive until the receiver frees the buffer, exactly
                 // like the kernel's `binder_transaction_buffer_release`.
                 release_fds((void*)(uintptr_t)p);
-                // Only the receiving thread may free the buffer the driver
-                // handed it with BR_TRANSACTION.  A buffer this thread does
-                // not own is stale (a replayed/already-freed free) and freeing
-                // it would let a later allocation reuse live transaction data.
-                int owned = 0;
-                for (int i = 0; i < T.n_txn_buf; i++) {
-                    if (T.txn_buf[i] == (uint8_t*)(uintptr_t)p) {
-                        txn_free((void*)(uintptr_t)p);
-                        T.txn_buf[i] = T.txn_buf[--T.n_txn_buf];
-                        owned = 1;
-                        break;
-                    }
-                }
-                if (!owned) {
-                    DBG("BC_FREE_BUFFER %p ignored (not owned by this thread)",
-                        (void*)(uintptr_t)p);
-                }
+                txn_buffer_free((uint8_t*)(uintptr_t)p);
                 break;
             }
             case BC_INCREFS:
@@ -2614,7 +2694,7 @@ static void crash_handler(int sig, siginfo_t* si, void* ucv) {
         dprintf(2, "  wire=%u weakref=%p cookie=%p\n", g.nodes[i].wire,
                 (void*)(uintptr_t)g.nodes[i].binder, (void*)(uintptr_t)g.nodes[i].cookie);
     dprintf(2, "  this thread: looper=%d have_reply_to=%d reply_to_seq=%u pend=%zu txn_bufs=%d\n",
-            T.is_looper, T.have_reply_to, T.reply_to_seq, T.pend_len, T.n_txn_buf);
+            T.is_looper, T.have_reply_to, T.reply_to_seq, T.pend_len, g_n_txnbufs);
     dprintf(2, "=== end ===\n");
     _exit(70 + (sig & 15));
 }
