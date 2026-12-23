@@ -1515,11 +1515,16 @@ impl AtmsState {
         let index = if let Some(index) = self.activities.iter().position(|a| a.token == token) {
             index
         } else {
-            let launch = self.ams.launch_facts_for(token);
+            let launch = self.ams.launch_facts_for(token).cloned();
             let mut record = ActivityRecord::new(token, activity);
             if let Some(facts) = launch {
                 record.launched_from_uid = facts.launched_from_uid;
                 record.share_identity = facts.share_identity;
+                if facts.result_to != 0 && facts.result_to != token {
+                    record.result_to = facts.result_to;
+                    record.request_code = facts.request_code;
+                    record.result_who = facts.result_who.clone();
+                }
             }
             self.activities.push(record);
             self.activities.len() - 1
@@ -1734,9 +1739,14 @@ impl AtmsState {
         if let Some(task_id) = adopted_task {
             adopted.task_id = task_id;
         }
-        if let Some(facts) = self.ams.launch_facts_for(token) {
+        if let Some(facts) = self.ams.launch_facts_for(token).cloned() {
             adopted.launched_from_uid = facts.launched_from_uid;
             adopted.share_identity = facts.share_identity;
+            if facts.result_to != 0 && facts.result_to != token {
+                adopted.result_to = facts.result_to;
+                adopted.request_code = facts.request_code;
+                adopted.result_who = facts.result_who.clone();
+            }
         }
         self.activities.push(adopted);
         self.seed_activity_orientation(token);
@@ -1752,6 +1762,16 @@ impl AtmsState {
             "adopted token={token:#x} activity={name} placeholder={placeholder:?} guest_tagged={guest_binder} host_minted={host_minted}"
         ));
         true
+    }
+
+    /// Clear result links that `FLAG_ACTIVITY_FORWARD_RESULT` moved off a
+    /// source activity (`ActivityStarter` sets `sourceRecord.resultTo = null`).
+    fn apply_result_clears(&mut self) {
+        for token in self.ams.take_result_clears() {
+            if let Some(record) = self.activities.iter_mut().find(|a| a.token == token) {
+                record.result_to = 0;
+            }
+        }
     }
 
     /// Record the caller of a start that depends on it before it runs: a
@@ -2335,7 +2355,16 @@ impl AtmsState {
                 self.tops.remove(&other_tag);
                 continue;
             };
-            if record.finished {
+            if record.finished
+                || self
+                    .ams
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == other_token && activity.finished)
+            {
+                // A host-forced finish (task clear or no-history) already
+                // queued this activity's Pause(finished)+Destroy; it must not
+                // also receive the ordinary Pause+Stop of a live top.
                 self.tops.remove(&other_tag);
                 continue;
             }
@@ -3832,8 +3861,10 @@ impl AtmsState {
             token
         };
         self.ams.bring_task_to_front(task_id);
+        self.ams.finish_no_history_activities();
         let tag = process_tag_of(token);
         if self.tops.get(&tag) == Some(&token) && self.focused_live_token() == Some(token) {
+            self.enqueue_pending_resumes();
             return true;
         }
         self.ams.pending_resumes.push(token);
@@ -5294,6 +5325,7 @@ impl AtmsService {
                         method: method.name.clone(),
                     });
                 };
+                state.apply_result_clears();
                 state.enqueue_pending_resumes();
                 // `broadcastIntent` reaches the app's dynamic receivers: the
                 // host materialises each `IIntentReceiver.performReceive` from

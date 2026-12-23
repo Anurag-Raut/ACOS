@@ -1112,6 +1112,8 @@ pub struct ManifestDb {
     /// where it differs from the default (the package name). An empty string is
     /// AOSP's "no affinity".
     pub activity_affinities: std::collections::BTreeMap<(String, String), String>,
+    /// Activities declared `android:noHistory="true"`.
+    pub activity_no_history: std::collections::BTreeSet<(String, String)>,
     /// Packages installed from a synthetic host manifest (not an APK).
     pub synthetic_packages: std::collections::BTreeSet<String>,
 }
@@ -1200,6 +1202,8 @@ impl ManifestDb {
             .retain(|(package, _), _| *package != manifest.package);
         self.activity_affinities
             .retain(|(package, _), _| *package != manifest.package);
+        self.activity_no_history
+            .retain(|(package, _)| *package != manifest.package);
         let app_default = manifest.application.resizeable_activity;
         for activity in &manifest.activities {
             if let Some(target) = activity.target_activity.as_deref() {
@@ -1341,6 +1345,8 @@ impl ManifestDb {
             .retain(|(package, _), _| *package != manifest.package);
         self.activity_affinities
             .retain(|(package, _), _| *package != manifest.package);
+        self.activity_no_history
+            .retain(|(package, _)| *package != manifest.package);
         self.packages
             .push(PackageRecord::from_manifest(manifest, uid));
         self.synthetic_packages.insert(manifest.package.clone());
@@ -1736,6 +1742,9 @@ pub const START_DELIVERED_TO_TOP: i32 = 3;
 pub const START_RETURN_INTENT_TO_CALLER: i32 = 1;
 /// `ActivityManager.START_CANCELED`.
 pub const START_CANCELED: i32 = 2;
+/// `ActivityManager.START_FORWARD_AND_REQUEST_CONFLICT` (`FIRST_START_FATAL_ERROR_CODE + 7`):
+/// both `FLAG_ACTIVITY_FORWARD_RESULT` and a `startActivityForResult` request.
+pub const START_FORWARD_AND_REQUEST_CONFLICT: i32 = -93;
 /// `ActivityManager.START_INTENT_NOT_RESOLVED` (`FIRST_START_FATAL_ERROR_CODE + 9 = -91`),
 /// so `ActivityManager.isStartResultFatalError` is true and
 /// `Instrumentation.checkStartActivityResult` throws `ActivityNotFoundException`.
@@ -2303,6 +2312,19 @@ pub struct PendingLaunch {
     pub persistent_state: Option<Bundle>,
 }
 
+/// The result link of an activity token (`ActivityRecord.resultTo`,
+/// `requestCode`, `resultWho`): used by `FLAG_ACTIVITY_FORWARD_RESULT` to
+/// transfer a trampoline's result target to the activity it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultRoute {
+    /// The caller activity waiting for the result (`0` when none).
+    pub result_to: u64,
+    /// `startActivityForResult` request code (`-1` for a plain start).
+    pub request_code: i32,
+    /// `resultWho` string (AOSP embedded id or permission prefix).
+    pub result_who: Option<String>,
+}
+
 /// A `bindService` the runtime must deliver to the real `IServiceConnection`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingBind {
@@ -2512,6 +2534,11 @@ pub struct AmsState {
     /// Launch facts of each activity token in the task stack, kept so a
     /// process that dies while its task records survive can be restarted.
     pub launch_facts: BTreeMap<u64, PendingLaunch>,
+    /// Result routes of activities (`FLAG_ACTIVITY_FORWARD_RESULT`).
+    pub result_routes: BTreeMap<u64, ResultRoute>,
+    /// Activities whose `result_to` was cleared by result forwarding and that
+    /// the ATMS record must clear in step.
+    pub(crate) result_clears: Vec<u64>,
     /// Pending `IServiceConnection.connected` deliveries.
     pub pending_binds: Vec<PendingBind>,
     /// Pending `IIntentReceiver.performReceive` deliveries.
@@ -3475,6 +3502,7 @@ impl AmsState {
                 }
                 self.new_intents.push((token, intent.clone()));
                 self.pending_new_intents.push((token, intent));
+                self.finish_no_history_activities();
                 return Ok(OpenUrlOutcome {
                     delivery: OpenUrlDelivery::NewIntent,
                     package: component.package,
@@ -3507,6 +3535,7 @@ impl AmsState {
                 if top_matches {
                     self.new_intents.push((token, intent.clone()));
                     self.pending_new_intents.push((token, intent));
+                    self.finish_no_history_activities();
                     return Ok(OpenUrlOutcome {
                         delivery: OpenUrlDelivery::NewIntent,
                         package: component.package,
@@ -3581,6 +3610,7 @@ impl AmsState {
             state: None,
             persistent_state: None,
         });
+        self.finish_no_history_activities();
         Ok(OpenUrlOutcome {
             delivery: OpenUrlDelivery::Launch,
             package: component.package,
@@ -3605,6 +3635,9 @@ impl AmsState {
         share_identity: bool,
     ) -> Result<i32> {
         check_start_flags(start_flags, intent.flags)?;
+        let mut result_to = result_to;
+        let mut request_code = request_code;
+        let mut result_who = result_who;
         let only_if_needed = start_flags & START_FLAG_ONLY_IF_NEEDED != 0;
         // `ActivityStarter.setInitialState` takes the launch flags from the
         // `Intent` alone (MPROC7: `Instrumentation.execStartActivity` passes 0 in
@@ -3694,6 +3727,34 @@ impl AmsState {
             }
             Err(other) => return Err(other),
         };
+        // `ActivityStarter.executeRequest`: `FLAG_ACTIVITY_FORWARD_RESULT`
+        // transfers the source activity's result target to the activity being
+        // started. A request code on the forwarding start is a conflict.
+        if flags & FORWARD_RESULT != 0
+            && self
+                .activities
+                .iter()
+                .any(|a| a.token == result_to && !a.finished)
+        {
+            if request_code >= 0 {
+                return Ok(START_FORWARD_AND_REQUEST_CONFLICT);
+            }
+            let source = result_to;
+            let route = self.result_route_for(source).unwrap_or(ResultRoute {
+                result_to: 0,
+                request_code: -1,
+                result_who: None,
+            });
+            let target_alive = route.result_to != 0
+                && self
+                    .activities
+                    .iter()
+                    .any(|a| a.token == route.result_to && !a.finished);
+            result_to = if target_alive { route.result_to } else { 0 };
+            result_who = route.result_who;
+            request_code = route.request_code;
+            self.clear_result_route(source);
+        }
         // `ActivityStarter.setInitialState`: the flag matters only when the
         // caller (or the front task's top, for an unknown caller) is the
         // component being started; otherwise the start is always needed. When
@@ -3764,6 +3825,7 @@ impl AmsState {
                 }
                 self.new_intents.push((token, intent.clone()));
                 self.pending_new_intents.push((token, intent.clone()));
+                self.finish_no_history_activities();
                 return Ok(START_SUCCESS);
             }
         }
@@ -3797,6 +3859,14 @@ impl AmsState {
             });
             if let Some((existing_task_id, root, top_live)) = found_task {
                 self.bring_task_to_front(existing_task_id);
+                if flags & REORDER_TO_FRONT != 0 && flags & CLEAR_TOP == 0 {
+                    if let Some(token) = self.reorder_to_front_in_task(existing_task_id, &component) {
+                        self.new_intents.push((token, intent.clone()));
+                        self.pending_new_intents.push((token, intent.clone()));
+                        self.finish_no_history_activities();
+                        return Ok(START_SUCCESS);
+                    }
+                }
                 if flags & CLEAR_TOP != 0 {
                     let above = self.clear_above(existing_task_id, root);
                     for finished in above {
@@ -3809,7 +3879,26 @@ impl AmsState {
                 } else {
                     self.pending_resumes.push(top_live);
                 }
+                self.finish_no_history_activities();
                 return Ok(START_SUCCESS);
+            }
+        }
+
+        // `ActivityStarter.complyActivityFlags`: without `CLEAR_TOP`, a
+        // `REORDER_TO_FRONT` start moves an existing instance in the current
+        // task to the top and delivers `onNewIntent` instead of adding one.
+        if !clear_task
+            && flags & NEW_TASK == 0
+            && flags & CLEAR_TOP == 0
+            && flags & REORDER_TO_FRONT != 0
+        {
+            if let Some(task_id) = self.tasks.last().map(|task| task.id) {
+                if let Some(token) = self.reorder_to_front_in_task(task_id, &component) {
+                    self.new_intents.push((token, intent.clone()));
+                    self.pending_new_intents.push((token, intent.clone()));
+                    self.finish_no_history_activities();
+                    return Ok(START_SUCCESS);
+                }
             }
         }
 
@@ -3898,6 +3987,7 @@ impl AmsState {
             if behaviour == LaunchBehaviour::ReuseTop {
                 self.new_intents.push((token, intent.clone()));
                 self.pending_new_intents.push((token, intent.clone()));
+                self.finish_no_history_activities();
                 return Ok(START_SUCCESS);
             }
             // `singleTask`: finish everything above the existing instance.
@@ -3909,6 +3999,7 @@ impl AmsState {
             }
             self.new_intents.push((token, intent.clone()));
             self.pending_new_intents.push((token, intent.clone()));
+            self.finish_no_history_activities();
             return Ok(START_SUCCESS);
         }
 
@@ -3927,6 +4018,7 @@ impl AmsState {
         // Record the need here; the launcher decides whether that process
         // already exists (it owns the processes and their tags).
         self.request_process(&component.package, &component.class, "startActivity");
+        self.note_result_route(token, result_to, request_code, result_who.clone());
         self.pending_launches.push(PendingLaunch {
             token,
             package: component.package.clone(),
@@ -3948,6 +4040,7 @@ impl AmsState {
             state: None,
             persistent_state: None,
         });
+        self.finish_no_history_activities();
         Ok(START_SUCCESS)
     }
 
@@ -4002,6 +4095,14 @@ impl AmsState {
             self.task_mut(task_id).base_intent = Some(intent.clone());
         } else if flags & NEW_TASK != 0 && flags & MULTIPLE_TASK == 0 {
             self.bring_task_to_front(task_id);
+            if flags & REORDER_TO_FRONT != 0 && flags & CLEAR_TOP == 0 {
+                if let Some(token) = self.reorder_to_front_in_task(task_id, &component) {
+                    self.new_intents.push((token, intent.clone()));
+                    self.pending_new_intents.push((token, intent.clone()));
+                    self.finish_no_history_activities();
+                    return Ok(START_DELIVERED_TO_TOP);
+                }
+            }
             let top = *live.last().expect("non-empty");
             let top_matches = self
                 .activities
@@ -4011,9 +4112,11 @@ impl AmsState {
             if top_matches && (flags & SINGLE_TOP != 0 || component.launch_mode == 1) {
                 self.new_intents.push((top, intent.clone()));
                 self.pending_new_intents.push((top, intent.clone()));
+                self.finish_no_history_activities();
                 return Ok(START_DELIVERED_TO_TOP);
             }
             self.pending_resumes.push(top);
+            self.finish_no_history_activities();
             return Ok(START_TASK_TO_FRONT);
         } else if flags & CLEAR_TOP != 0 {
             if let Some(position) = live.iter().rposition(|token| {
@@ -4030,6 +4133,7 @@ impl AmsState {
                     self.bring_task_to_front(task_id);
                     self.new_intents.push((target_token, intent.clone()));
                     self.pending_new_intents.push((target_token, intent.clone()));
+                    self.finish_no_history_activities();
                     return Ok(START_DELIVERED_TO_TOP);
                 }
                 let first_removed = if reuse { position + 1 } else { position };
@@ -4044,8 +4148,31 @@ impl AmsState {
                 if reuse {
                     self.new_intents.push((target_token, intent.clone()));
                     self.pending_new_intents.push((target_token, intent.clone()));
+                    self.finish_no_history_activities();
                     return Ok(START_DELIVERED_TO_TOP);
                 }
+            }
+        } else if flags & REORDER_TO_FRONT != 0 {
+            if let Some(position) = live.iter().rposition(|token| {
+                self.activities
+                    .iter()
+                    .find(|a| a.token == *token)
+                    .is_some_and(matches_target)
+            }) {
+                let target_token = live[position];
+                let was_top = position + 1 == live.len();
+                let task = self.task_mut(task_id);
+                task.activities.retain(|token| *token != target_token);
+                task.activities.push(target_token);
+                self.bring_task_to_front(task_id);
+                self.new_intents.push((target_token, intent.clone()));
+                self.pending_new_intents.push((target_token, intent.clone()));
+                self.finish_no_history_activities();
+                return Ok(if was_top {
+                    START_DELIVERED_TO_TOP
+                } else {
+                    START_TASK_TO_FRONT
+                });
             }
         } else if let Some(&top) = live.last() {
             let top_matches = self
@@ -4057,6 +4184,7 @@ impl AmsState {
                 self.bring_task_to_front(task_id);
                 self.new_intents.push((top, intent.clone()));
                 self.pending_new_intents.push((top, intent.clone()));
+                self.finish_no_history_activities();
                 return Ok(START_DELIVERED_TO_TOP);
             }
         }
@@ -4090,6 +4218,7 @@ impl AmsState {
             state: None,
             persistent_state: None,
         });
+        self.finish_no_history_activities();
         Ok(START_SUCCESS)
     }
 
@@ -4321,6 +4450,141 @@ impl AmsState {
         self.launch_facts.remove(&token);
     }
 
+    /// Record (or clear) the result route of `token`.
+    pub fn note_result_route(
+        &mut self,
+        token: u64,
+        result_to: u64,
+        request_code: i32,
+        result_who: Option<String>,
+    ) {
+        if result_to == 0 && request_code < 0 && result_who.is_none() {
+            self.result_routes.remove(&token);
+        } else {
+            self.result_routes.insert(
+                token,
+                ResultRoute {
+                    result_to,
+                    request_code,
+                    result_who,
+                },
+            );
+        }
+    }
+
+    /// The result route `token` was started with; a plain launch has none.
+    #[must_use]
+    pub fn result_route_for(&self, token: u64) -> Option<ResultRoute> {
+        if let Some(route) = self.result_routes.get(&token) {
+            return Some(route.clone());
+        }
+        if let Some(launch) = self.launch_facts.get(&token) {
+            return Some(ResultRoute {
+                result_to: launch.result_to,
+                request_code: launch.request_code,
+                result_who: launch.result_who.clone(),
+            });
+        }
+        self.pending_launches
+            .iter()
+            .find(|launch| launch.token == token)
+            .map(|launch| ResultRoute {
+                result_to: launch.result_to,
+                request_code: launch.request_code,
+                result_who: launch.result_who.clone(),
+            })
+    }
+
+    /// Clear `token`'s result route in AMS and queue the same clear for the
+    /// ATMS activity record (`ActivityStarter` forwarding sets
+    /// `sourceRecord.resultTo = null`).
+    fn clear_result_route(&mut self, token: u64) {
+        self.result_routes.remove(&token);
+        if let Some(launch) = self.launch_facts.get_mut(&token) {
+            launch.result_to = 0;
+        }
+        for launch in &mut self.pending_launches {
+            if launch.token == token {
+                launch.result_to = 0;
+            }
+        }
+        if !self.result_clears.contains(&token) {
+            self.result_clears.push(token);
+        }
+    }
+
+    /// Drain token clears for `AtmsState` (`FLAG_ACTIVITY_FORWARD_RESULT`).
+    pub(crate) fn take_result_clears(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.result_clears)
+    }
+
+    /// Whether `token` is a no-history activity (`android:noHistory` or
+    /// `FLAG_ACTIVITY_NO_HISTORY`).
+    fn activity_is_no_history(&self, token: u64) -> bool {
+        let flags = self
+            .launch_facts
+            .get(&token)
+            .or_else(|| {
+                self.pending_launches
+                    .iter()
+                    .find(|launch| launch.token == token)
+            })
+            .map_or(0, |launch| launch.intent.flags);
+        if flags & NO_HISTORY != 0 {
+            return true;
+        }
+        self.activities
+            .iter()
+            .find(|activity| activity.token == token)
+            .is_some_and(|activity| {
+                self.manifests
+                    .activity_no_history
+                    .contains(&(activity.package.clone(), activity.class.clone()))
+            })
+    }
+
+    /// Finish every no-history activity that is no longer the resumed top
+    /// (`ActivityRecord.stopIfPossible` / `TaskFragment.startPausingLocked`).
+    ///
+    /// On a phone only the front task's live top is resumed; every other
+    /// activity is stopped, so a no-history activity in that position finishes
+    /// instead of staying in the back stack. The finish is queued on
+    /// `pending_finishes` for the ATMS teardown (bottom to top).
+    pub(crate) fn finish_no_history_activities(&mut self) {
+        let front_top = self.tasks.iter().rev().find_map(|task| {
+            task.activities
+                .iter()
+                .rev()
+                .copied()
+                .find(|token| {
+                    self.activities
+                        .iter()
+                        .any(|activity| activity.token == *token && !activity.finished)
+                })
+        });
+        let mut doomed = Vec::new();
+        for task in &self.tasks {
+            for token in &task.activities {
+                if Some(*token) == front_top {
+                    continue;
+                }
+                let live = self
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == *token && !activity.finished);
+                if live && self.activity_is_no_history(*token) {
+                    doomed.push(*token);
+                }
+            }
+        }
+        for token in doomed {
+            if self.finish_activity(token) {
+                self.result_clears.push(token);
+                self.pending_finishes.push(token);
+            }
+        }
+    }
+
     /// MPROC7: the launch recorded for `package` that the host has not
     /// delivered yet (the first one in launch order).
     #[must_use]
@@ -4480,6 +4744,31 @@ impl AmsState {
         }
     }
 
+    /// `Task.moveActivityToFront`: move an existing live instance of
+    /// `component` inside `task_id` to the top of the task. Returns its token
+    /// when one was found (`None`: the caller adds a new instance).
+    fn reorder_to_front_in_task(
+        &mut self,
+        task_id: i32,
+        component: &DeclaredComponent,
+    ) -> Option<u64> {
+        let position = {
+            let task = self.tasks.iter().find(|task| task.id == task_id)?;
+            task.activities.iter().rposition(|token| {
+                self.activities.iter().any(|a| {
+                    a.token == *token
+                        && !a.finished
+                        && a.package == component.package
+                        && a.class == component.class
+                })
+            })?
+        };
+        let task = self.tasks.iter_mut().find(|task| task.id == task_id)?;
+        let token = task.activities.remove(position);
+        task.activities.push(token);
+        Some(token)
+    }
+
     /// MPROC7: take one `onNewIntent` delivery owed to process `tag`
     /// (`singleTop` / `FLAG_ACTIVITY_SINGLE_TOP`). `new_intents` stays the
     /// evidence stream; this queue is what the peer drains into a
@@ -4542,9 +4831,32 @@ impl AmsState {
                 *token = new;
             }
         }
+        for token in &mut self.result_clears {
+            if *token == old {
+                *token = new;
+            }
+        }
+        if let Some(route) = self.result_routes.remove(&old) {
+            self.result_routes.insert(new, route);
+        }
+        for route in self.result_routes.values_mut() {
+            if route.result_to == old {
+                route.result_to = new;
+            }
+        }
+        for launch in &mut self.pending_launches {
+            if launch.result_to == old {
+                launch.result_to = new;
+            }
+        }
         if let Some(mut facts) = self.launch_facts.remove(&old) {
             facts.token = new;
             self.launch_facts.insert(new, facts);
+        }
+        for facts in self.launch_facts.values_mut() {
+            if facts.result_to == old {
+                facts.result_to = new;
+            }
         }
     }
 
@@ -4595,6 +4907,7 @@ impl AmsState {
             }
         }
         self.launch_facts.remove(&token);
+        self.result_routes.remove(&token);
         true
     }
 
@@ -5426,6 +5739,17 @@ pub(crate) const NO_ANIMATION: i32 = 0x0001_0000;
 /// `mUserLeaving` (`ActivityStarter.java:2520`), so the previous activity does
 /// not receive `onUserLeaveHint`.
 pub(crate) const NO_USER_ACTION: i32 = 0x0004_0000;
+/// `Intent.FLAG_ACTIVITY_NO_HISTORY`: the activity finishes instead of staying
+/// in the back stack when it stops (`ActivityRecord.isNoHistory`,
+/// `ActivityRecord.stopIfPossible`).
+pub(crate) const NO_HISTORY: i32 = 0x4000_0000;
+/// `Intent.FLAG_ACTIVITY_FORWARD_RESULT`: the started activity inherits the
+/// caller's result target (`ActivityStarter.executeRequest`).
+pub(crate) const FORWARD_RESULT: i32 = 0x0200_0000;
+/// `Intent.FLAG_ACTIVITY_REORDER_TO_FRONT`: move an existing instance in the
+/// task to the top instead of creating a second one
+/// (`ActivityStarter.complyActivityFlags`, `Task.moveActivityToFront`).
+pub(crate) const REORDER_TO_FRONT: i32 = 0x0002_0000;
 /// `Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS` (`Intent.java`).
 pub(crate) const EXCLUDE_FROM_RECENTS: i32 = 0x0080_0000;
 /// Plain `Intent` flags API 34 defines for activity starts: they stay on the
@@ -5460,6 +5784,12 @@ const HONOURED_INTENT_FLAGS: i32 = NEW_TASK
     | RESET_TASK_IF_NEEDED
     | MULTIPLE_TASK
     | CLEAR_TASK
+    | NO_HISTORY
+    | FORWARD_RESULT
+    | REORDER_TO_FRONT
+    | EXCLUDE_FROM_RECENTS
+    | NO_USER_ACTION
+    | NO_ANIMATION
     | INTENT_URI_GRANT_FLAGS;
 
 /// Refuse a start whose Binder `startFlags` hold a bit ACOS does not honour.

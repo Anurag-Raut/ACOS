@@ -973,7 +973,9 @@ impl AtmsState {
         };
         self.activities[index].result_to = result_to;
         self.activities[index].request_code = request_code;
-        self.activities[index].result_who = result_who;
+        self.activities[index].result_who = result_who.clone();
+        self.ams
+            .note_result_route(token, result_to, request_code, result_who);
     }
 
     /// Encode the `scheduleTransaction` delivery for a recorded launch.
