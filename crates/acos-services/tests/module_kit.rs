@@ -14,9 +14,13 @@
 
 use acos_parcel::Parcel;
 use acos_services::module::{
-    self, conformance, AospReaction, ModuleConfig, ModuleRegistry, Profile, TOMBSTONES,
+    self, conformance, AospReaction, AttachMode, Budget, Module, ModuleConfig, ModuleManifest,
+    ModuleRegistry, ModuleReport, Profile, SecurityClass, TOMBSTONES,
 };
 use acos_services::{ServiceError, ServiceHost};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 fn transact(host: &mut ServiceHost, name: &str, code: u32) -> Result<Vec<i32>, ServiceError> {
     let binder = host
@@ -564,8 +568,6 @@ fn every_registered_module_passes_the_conformance_kit() {
 /// with, and every `hot` module really attaches and detaches on a live host.
 #[test]
 fn every_registered_module_is_a_verdict_row_and_honours_its_attach_mode() {
-    use acos_services::module::AttachMode;
-
     let mut registry = ModuleRegistry::standard();
     let rows = registry.verdict_modules();
     for manifest in registry.manifests() {
@@ -633,4 +635,151 @@ fn every_registered_module_is_a_verdict_row_and_honours_its_attach_mode() {
             }
         }
     }
+}
+
+const LEAK_MODULE_ID: &str = "kit.thread-leak";
+
+struct LeakModule {
+    profile: Profile,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl LeakModule {
+    fn new() -> Self {
+        Self {
+            profile: Profile::Off,
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+        }
+    }
+}
+
+impl Drop for LeakModule {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Module for LeakModule {
+    fn manifest(&self) -> &'static ModuleManifest {
+        static MANIFEST: ModuleManifest = ModuleManifest {
+            id: LEAK_MODULE_ID,
+            version: "1.0.0",
+            summary: "synthetic module that leaks a thread on detach",
+            services: &[],
+            replaces: &[],
+            features: &[],
+            process_initializers: &[],
+            providers: &[],
+            broadcasts: &[],
+            windows: &[LEAK_MODULE_ID],
+            system_apps: &[],
+            requires: &[],
+            requires_host_tools: &[],
+            profiles: &[Profile::Stub],
+            budget: Budget {
+                ram_mib: 1,
+                startup_ms: 1,
+            },
+            attach: AttachMode::Hot,
+            controls: &[],
+            security: SecurityClass::InProcess,
+        };
+        &MANIFEST
+    }
+
+    fn attach(
+        &mut self,
+        _host: &mut ServiceHost,
+        profile: Profile,
+        _config: &ModuleConfig,
+    ) -> Result<(), ServiceError> {
+        if profile != Profile::Stub {
+            return Err(ServiceError::ModuleRejected {
+                module: LEAK_MODULE_ID,
+                detail: format!("{profile} is not implemented"),
+            });
+        }
+        let stop = Arc::clone(&self.stop);
+        self.threads.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }));
+        self.profile = profile;
+        Ok(())
+    }
+
+    fn detach(&mut self, _host: &mut ServiceHost) -> Result<(), ServiceError> {
+        self.profile = Profile::Off;
+        Ok(())
+    }
+
+    fn control(
+        &mut self,
+        _host: &mut ServiceHost,
+        _op: &str,
+        _args: &serde_json::Value,
+    ) -> Result<serde_json::Value, ServiceError> {
+        Err(ServiceError::ModuleRejected {
+            module: LEAK_MODULE_ID,
+            detail: "detached".to_string(),
+        })
+    }
+
+    fn report(&self) -> ModuleReport {
+        ModuleReport::of(self.manifest(), self.profile)
+    }
+}
+
+#[test]
+fn a_detach_that_leaks_a_thread_still_fails_the_conformance_kit() {
+    let exe = std::env::current_exe().expect("test executable");
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "quiet_leak_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("ACOS_KIT_LEAK_CHILD", "1")
+        .output()
+        .expect("spawn the leak child");
+    assert!(
+        output.status.success(),
+        "the leak negative test failed in a quiet process:\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn quiet_leak_child() {
+    if std::env::var("ACOS_KIT_LEAK_CHILD").is_err() {
+        return;
+    }
+    let mut registry = ModuleRegistry::standard();
+    registry
+        .add(Box::new(LeakModule::new()))
+        .expect("leak module registers");
+    let report = conformance::run_with(&mut registry, LEAK_MODULE_ID);
+    let check = report
+        .checks
+        .iter()
+        .find(|check| check.name == "detach-restores")
+        .expect("detach-restores check");
+    assert!(
+        !check.pass,
+        "a leaked thread must fail detach-restores: {}",
+        check.detail
+    );
+    assert!(
+        check.detail.contains("baseline") && check.detail.contains("after"),
+        "the failure must carry the last values: {}",
+        check.detail
+    );
 }

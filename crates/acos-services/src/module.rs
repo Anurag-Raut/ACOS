@@ -3735,7 +3735,12 @@ pub mod conformance {
         });
 
         // 3. detach restores the process and the host
-        let after = baseline(&host);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut after = baseline(&host);
+        while after != before && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            after = baseline(&host);
+        }
         let restored = after == before;
         checks.push(Check {
             name: "detach-restores",
