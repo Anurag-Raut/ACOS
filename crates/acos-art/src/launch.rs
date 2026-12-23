@@ -2879,6 +2879,15 @@ pub(crate) fn launch_session(
     let (peer_host, live, peer_registry, primary_uid, primary_internet, session_has_home) =
         live_handles;
     let permission_store = peer_host.permission_store();
+    if let Some(permissions) = permission_store.as_ref() {
+        if app_data_from_env.is_some() {
+            permissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .attach_state_file(app_data.join(acos_services::permissions::STATE_FILE_NAME))
+                .map_err(Error::Io)?;
+        }
+    }
     let shared_mounts = match (crate::shared_mount::helper(), permission_store.as_ref()) {
         (Some(helper), Some(permissions)) => Some((
             helper,

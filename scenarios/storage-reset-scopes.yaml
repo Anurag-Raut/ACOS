@@ -1,0 +1,141 @@
+# W-STORAGE-C item 3: reset scope task keeps permission and app-op state.
+#
+# A task restart keeps runtime grants and the all-files app-op, like a stock
+# task relaunch. A clearing scope clears app data and resets runtime grants like
+# stock `pm clear`; special app-op modes such as all-files access stay.
+version: 1
+name: storage-reset-scopes
+description: >-
+  A task reset keeps READ_MEDIA_IMAGES and MANAGE_EXTERNAL_STORAGE; a data reset
+  resets the runtime grant like pm clear and keeps the all-files app-op.
+app: fixtures/build/apps/storage-probe.apk
+extra_apks:
+  - fixtures/build/apps/storage-second.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.permissions
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_second}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "second uri=content://media/external/images/media/"}}
+      timeout_ms: 30000
+
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.READ_MEDIA_IMAGES"}
+      expect:
+        ok: true
+
+  - tap:
+      selector: {id: btn_paths_other}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "manager=false text_exists=true text_access=false text_read=EACCES text_write=EACCES text_child=1: image_read=second image_write=EACCES downloads= pictures=second-owned.jpg,second-path.jpg in_root=EPERM text_delete=ENOENT"}}
+      timeout_ms: 30000
+
+  - reset: {scope: task}
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_paths_other}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "manager=false text_exists=true text_access=false text_read=EACCES text_write=EACCES text_child=1: image_read=second image_write=EACCES downloads= pictures=second-owned.jpg,second-path.jpg in_root=EPERM text_delete=ENOENT"}}
+      timeout_ms: 30000
+
+  # Stock `pm clear` resets runtime permissions to the install state.
+  # A clearing scope also clears the session-owned shared storage, so the
+  # second app recreates its files before the denied read is checked.
+  - reset: {scope: data}
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_second}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "second uri=content://media/external/images/media/"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_paths_other}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "manager=false text_exists=true text_access=false text_read=EACCES text_write=EACCES text_child=1: image_read=EACCES image_write=EACCES downloads= pictures= in_root=EPERM text_delete=ENOENT"}}
+      timeout_ms: 30000
+
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.MANAGE_EXTERNAL_STORAGE"}
+      expect:
+        ok: true
+
+  - reset: {scope: task}
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=true"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_paths_other}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "manager=true text_exists=true text_access=true text_read=second text_write=ok text_child=0:second+ image_read=second image_write=ok downloads=second-path.txt pictures=second-owned.jpg,second-path.jpg in_root=ok text_delete=ok"}}
+      timeout_ms: 30000
+
+  # AppOps modes are not reset by stock `pm clear`.
+  - reset: {scope: data}
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=true"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_second}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "second uri=content://media/external/images/media/"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_paths_other}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "manager=true text_exists=true text_access=true text_read=second text_write=ok text_child=0:second+ image_read=second image_write=ok downloads=second-path.txt pictures=second-owned.jpg,second-path.jpg in_root=ok text_delete=ok"}}
+      timeout_ms: 30000
+
+  - assert_no_crash: {}

@@ -42,6 +42,8 @@
 //! does (manifest `<uses-permission>` is a declaration, not a grant).
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -50,6 +52,11 @@ use crate::value::{Parcelable, Value as WireValue};
 
 /// The permission of op 92, all-files access.
 pub const MANAGE_EXTERNAL_STORAGE: &str = "android.permission.MANAGE_EXTERNAL_STORAGE";
+
+/// Host-side file in a Session's app-data root that carries permission and
+/// app-op state across a `reset` task relaunch. It is removed with the app data
+/// on a clearing scope (stock `pm clear`).
+pub const STATE_FILE_NAME: &str = ".acos-permission-state.json";
 
 /// `PermissionManager.KILL_APP_REASON_PERMISSIONS_REVOKED`
 /// (`PermissionManagerServiceImpl.onPermissionRevoked` passes it to
@@ -74,6 +81,65 @@ pub const PERMISSION_DENIED: i32 = -1;
 #[must_use]
 pub fn is_isolated_uid(uid: u32) -> bool {
     (90_000..100_000).contains(&(uid % 100_000))
+}
+
+fn write_state_file(path: &Path, doc: &Value) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", path.display()),
+        )
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid permission state path {}", path.display()),
+            )
+        })?;
+    let tmp = parent.join(format!(".{name}.tmp"));
+    let bytes = serde_json::to_vec(doc)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    fs::write(&tmp, bytes)?;
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Apply stock `pm clear`'s permission half (`clearApplicationUserData` ->
+/// `resetRuntimePermissions`): drop the runtime-grant entries and clear the
+/// user flags of the rest. Special app-op state (`MANAGE_EXTERNAL_STORAGE` and
+/// other packages' op-92 grants) stays, because stock does not reset AppOps
+/// modes when app data is cleared.
+pub fn reset_runtime_permissions_state(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut doc: Value = serde_json::from_slice(bytes).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("permission state is not JSON: {error}"),
+        )
+    })?;
+    let Some(root) = doc.as_object_mut() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "permission state is not a JSON object",
+        ));
+    };
+    if let Some(entries) = root.get_mut("entries").and_then(Value::as_object_mut) {
+        entries.retain(|name, _| !PermissionStore::is_dangerous(name));
+        for entry in entries.values_mut() {
+            if let Some(fields) = entry.as_object_mut() {
+                for flag in ["user_set", "user_fixed", "requested"] {
+                    fields.insert(flag.to_string(), json!(false));
+                }
+            }
+        }
+    }
+    serde_json::to_vec(&doc)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 /// Per-user app id (`UserHandle.getAppId`).
@@ -427,6 +493,8 @@ pub struct PermissionStore {
     all_files: std::collections::BTreeSet<String>,
     /// Process stops the launcher must carry out, in request order.
     pending_kills: Vec<PendingProcessKill>,
+    /// Where mutations are written so a `reset` relaunch keeps this state.
+    persist_path: Option<PathBuf>,
 }
 
 impl PermissionStore {
@@ -453,6 +521,111 @@ impl PermissionStore {
             storage_targets: Vec::new(),
             all_files: std::collections::BTreeSet::new(),
             pending_kills: Vec::new(),
+            persist_path: None,
+        }
+    }
+
+    /// Load a persisted permission/app-op snapshot, then write every later
+    /// mutation back to `path`. A missing file is a fresh install state.
+    pub fn attach_state_file(&mut self, path: PathBuf) -> std::io::Result<()> {
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let doc: Value = serde_json::from_slice(&bytes).map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("permission state {} is not JSON: {error}", path.display()),
+                    )
+                })?;
+                let same_package = doc
+                    .get("package")
+                    .and_then(Value::as_str)
+                    .map_or(true, |package| {
+                        self.package.is_empty() || package == self.package
+                    });
+                if same_package {
+                    let mut entries = BTreeMap::new();
+                    if let Some(map) = doc.get("entries").and_then(Value::as_object) {
+                        for (name, value) in map {
+                            let Some(fields) = value.as_object() else {
+                                continue;
+                            };
+                            entries.insert(
+                                name.clone(),
+                                PermissionEntry {
+                                    granted: fields
+                                        .get("granted")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    user_set: fields
+                                        .get("user_set")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    user_fixed: fields
+                                        .get("user_fixed")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    requested: fields
+                                        .get("requested")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                },
+                            );
+                        }
+                    }
+                    self.entries = entries;
+                    self.all_files = doc
+                        .get("all_files")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.persist_path = Some(path);
+        Ok(())
+    }
+
+    /// Write the runtime-permission table and op-92 grants to the state file.
+    /// Best-effort: a read-only or full disk is reported on stderr and never
+    /// turns a permission API answer into a failure.
+    fn persist_state(&self) {
+        let Some(path) = self.persist_path.as_deref() else {
+            return;
+        };
+        let entries: serde_json::Map<String, Value> = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    json!({
+                        "granted": entry.granted,
+                        "user_set": entry.user_set,
+                        "user_fixed": entry.user_fixed,
+                        "requested": entry.requested,
+                    }),
+                )
+            })
+            .collect();
+        let doc = json!({
+            "version": 1,
+            "package": self.package,
+            "entries": entries,
+            "all_files": self.all_files.iter().cloned().collect::<Vec<_>>(),
+        });
+        if let Err(error) = write_state_file(path, &doc) {
+            eprintln!(
+                "acos-services: permission state: cannot write {}: {error}",
+                path.display()
+            );
         }
     }
 
@@ -675,6 +848,7 @@ impl PermissionStore {
         entry.user_fixed = false;
         entry.requested = true;
         self.mutations.push(format!("grant:{permission}"));
+        self.persist_state();
     }
 
     /// The user answered "Don't allow" (`never_ask_again` = "Don't allow" plus
@@ -694,6 +868,7 @@ impl PermissionStore {
             let package = self.package.clone();
             self.request_kill(&package, KILL_REASON_PERMISSIONS_REVOKED);
         }
+        self.persist_state();
     }
 
     /// `revokeRuntimePermission`: forget the runtime state, back to install.
@@ -705,6 +880,7 @@ impl PermissionStore {
             let package = self.package.clone();
             self.request_kill(&package, KILL_REASON_PERMISSIONS_REVOKED);
         }
+        self.persist_state();
     }
 
     /// `revokeRuntimePermission(packageName, permissionName, userId, reason)`:
@@ -725,6 +901,7 @@ impl PermissionStore {
                     reason.unwrap_or(KILL_REASON_PERMISSIONS_REVOKED),
                 );
             }
+            self.persist_state();
             return;
         }
         self.mutations
@@ -768,6 +945,7 @@ impl PermissionStore {
         entry.user_set = value;
         self.mutations
             .push(format!("update_flags:{permission}:user_set={value}"));
+        self.persist_state();
     }
 
     /// `updatePermissionFlags` with `FLAG_PERMISSION_USER_FIXED` in the mask.
@@ -776,6 +954,7 @@ impl PermissionStore {
         entry.user_fixed = value;
         self.mutations
             .push(format!("update_flags:{permission}:user_fixed={value}"));
+        self.persist_state();
     }
 
     /// Record that the framework asked for these permissions. `requested` is
@@ -793,6 +972,7 @@ impl PermissionStore {
             request_code,
             package: package.to_string(),
         });
+        self.persist_state();
     }
 
     /// Record a request that never reached a dialog: the permission controller
@@ -800,6 +980,7 @@ impl PermissionStore {
     pub fn refuse_request(&mut self, permissions: &[String], package: &str) {
         self.refused
             .push((permissions.to_vec(), package.to_string()));
+        self.persist_state();
     }
 
     /// Record a request the dialog system app is answering (SYSUI1): the same
@@ -818,6 +999,7 @@ impl PermissionStore {
             request_code: -1,
             package: package.to_string(),
         });
+        self.persist_state();
     }
 
     /// Apply the controller's dialog answer to the table (SYSUI1).
@@ -908,6 +1090,7 @@ impl PermissionStore {
             // `MODE_ALLOWED`; granting never kills.
             self.request_kill(package, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
         }
+        self.persist_state();
     }
 
     /// Resolve the single package that owns `uid` in the published UID table.
@@ -1596,5 +1779,58 @@ mod tests {
         assert_eq!(kills.len(), 1);
         assert_eq!(kills[0].package, "com.acos.second");
         assert_eq!(kills[0].reason, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
+    }
+
+    #[test]
+    fn permission_and_app_op_state_survives_a_task_relaunch_and_pm_clear_resets_runtime_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "acos-permission-state-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(STATE_FILE_NAME);
+
+        let mut first = store();
+        first.attach_state_file(path.clone()).unwrap();
+        first.grant("android.permission.CAMERA");
+        first.deny("android.permission.READ_MEDIA_IMAGES", true);
+        first.set_all_files_access(MANAGE_EXTERNAL_STORAGE, true);
+        first.set_all_files_access("com.acos.second", true);
+
+        // A task reset relaunches acos-art and loads the same file.
+        let mut task_reset = store();
+        task_reset.attach_state_file(path.clone()).unwrap();
+        assert_eq!(
+            task_reset.check("android.permission.CAMERA"),
+            PERMISSION_GRANTED
+        );
+        assert_eq!(
+            task_reset.check("android.permission.READ_MEDIA_IMAGES"),
+            PERMISSION_DENIED
+        );
+        assert!(task_reset.never_ask_again("android.permission.READ_MEDIA_IMAGES"));
+        assert!(task_reset.all_files_access(MANAGE_EXTERNAL_STORAGE));
+        assert!(task_reset.all_files_access("com.acos.second"));
+
+        // Stock `pm clear` resets runtime permissions but not AppOps modes.
+        let cleared =
+            reset_runtime_permissions_state(&fs::read(&path).unwrap()).unwrap();
+        fs::write(&path, cleared).unwrap();
+        let mut data_reset = store();
+        data_reset.attach_state_file(path.clone()).unwrap();
+        assert_eq!(
+            data_reset.check("android.permission.CAMERA"),
+            PERMISSION_DENIED
+        );
+        assert_eq!(
+            data_reset.check("android.permission.READ_MEDIA_IMAGES"),
+            PERMISSION_DENIED
+        );
+        assert!(!data_reset.never_ask_again("android.permission.READ_MEDIA_IMAGES"));
+        assert!(data_reset.all_files_access(MANAGE_EXTERNAL_STORAGE));
+        assert!(data_reset.all_files_access("com.acos.second"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
