@@ -3934,6 +3934,107 @@ done\n",
         }
     }
 
+    /// PiP: observe/observe_tree attach the launcher's `pip` snapshot only
+    /// while a task is pinned, cache it on the session, and clear it when a
+    /// later tree or screenshot reply has no `pip` key. Non-PiP replies keep
+    /// their shape.
+    #[test]
+    fn observe_attaches_pip_snapshot_only_while_pinned_and_clears_when_absent() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fb2_scratch("serve-observe-pip");
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, crate::engine::fake::TINY_PNG).unwrap();
+        let pip_path = dir.join("pip.json");
+        let script = dir.join("fake-acos-art-pip.sh");
+        let body = r#"#!/bin/sh
+echo '{"ok":true,"cmd":"ready","package":"dev.test","activity":"dev.test/.Main","width":1080,"height":2400,"density":420}'
+seq=0
+pipf='__PIP__'
+png='__PNG__'
+while IFS= read -r line; do
+  case "$line" in
+    *'"cmd":"tree"'*)
+      seq=$((seq+1))
+      extra=''
+      if [ -f "$pipf" ]; then extra=",\"pip\":$(cat "$pipf")"; fi
+      printf '{"ok":true,"cmd":"tree","frame_seq":%d,"probe_seq":%d,"md5":"m%d","png":"%s","settle":{"mode":"strict","settled":true,"bound":"strict-event"},"tree":{"nodes":[{"class":"android.widget.TextView","text":"PiP","bounds":"[0,0][100,100]","visible":true,"window":"main"}]}%s}\n' "$seq" "$seq" "$seq" "$png" "$extra"
+      ;;
+    *'"cmd":"screenshot"'*)
+      seq=$((seq+1))
+      extra=''
+      if [ -f "$pipf" ]; then extra=",\"pip\":$(cat "$pipf")"; fi
+      printf '{"ok":true,"cmd":"screenshot","frame_seq":%d,"md5":"m%d","png":"%s","width":1080,"height":2400%s}\n' "$seq" "$seq" "$png" "$extra"
+      ;;
+    *'"cmd":"close"'*)
+      echo '{"ok":true,"cmd":"close"}'
+      exit 0
+      ;;
+    *)
+      echo '{"ok":false,"code":"BAD_REQUEST","error":"no"}'
+      ;;
+  esac
+done
+"#
+        .replace("__PIP__", &pip_path.display().to_string())
+        .replace("__PNG__", &png.display().to_string());
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let artifacts = dir.join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let allowed = [dir.clone()];
+
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+
+        let pinned = r#"{"mode":"pinned","active":true,"task_id":7}"#;
+        std::fs::write(&pip_path, pinned).unwrap();
+        let result = observe_tree(&mut session, &artifacts, &allowed, &json!({}))
+            .expect("observe_tree while pinned");
+        assert_eq!(result["pip"]["mode"], "pinned");
+        assert_eq!(result["pip"]["task_id"], 7);
+        assert_eq!(session.last_pip(), Some(&json!({
+            "mode": "pinned",
+            "active": true,
+            "task_id": 7,
+        })));
+
+        std::fs::remove_file(&pip_path).unwrap();
+        let result = observe_tree(&mut session, &artifacts, &allowed, &json!({}))
+            .expect("observe_tree after unpin");
+        assert!(result.get("pip").is_none(), "{result}");
+        assert!(session.last_pip().is_none());
+
+        std::fs::write(&pip_path, r#"{"mode":"pinned","active":true,"task_id":8}"#).unwrap();
+        let result = observe(&mut session, &artifacts, &allowed, &json!({"tree": true}))
+            .expect("observe tree while pinned");
+        assert_eq!(result["pip"]["task_id"], 8, "{result}");
+        std::fs::remove_file(&pip_path).unwrap();
+        let result = observe(&mut session, &artifacts, &allowed, &json!({"tree": true}))
+            .expect("observe tree after unpin");
+        assert!(result.get("pip").is_none(), "{result}");
+
+        std::fs::write(&pip_path, r#"{"mode":"pinned","active":true,"task_id":9}"#).unwrap();
+        let result = observe(&mut session, &artifacts, &allowed, &json!({}))
+            .expect("observe frame-only while pinned");
+        assert_eq!(result["pip"]["task_id"], 9, "{result}");
+        assert!(result.get("tree").is_none());
+        std::fs::remove_file(&pip_path).unwrap();
+        let result = observe(&mut session, &artifacts, &allowed, &json!({}))
+            .expect("observe frame-only after unpin");
+        assert!(result.get("pip").is_none(), "{result}");
+        assert!(session.last_pip().is_none());
+
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
 fn repo_root_for_test() -> std::path::PathBuf {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

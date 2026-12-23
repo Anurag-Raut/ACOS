@@ -3805,6 +3805,16 @@ fn write_screenshot_with_temp_root(
     Ok(())
 }
 
+/// Add the cached pinned PiP snapshot to an observation reply. The key is
+/// present only while a task is pinned, so other replies keep their shape.
+fn attach_pip(session: &ArtSession, result: &mut Value) {
+    if let Some(pip) = session.last_pip() {
+        if let Some(object) = result.as_object_mut() {
+            object.insert("pip".into(), pip.clone());
+        }
+    }
+}
+
 fn observe_tree(
     session: &mut ArtSession,
     artifacts: &Path,
@@ -3889,6 +3899,7 @@ fn observe_tree(
     if let (Some(shot), false) = (result.get_mut("screenshot"), tree.windows.is_empty()) {
         shot["windows"] = json!(tree.windows.len());
     }
+    attach_pip(session, &mut result);
     Ok(result)
 }
 
@@ -4013,6 +4024,7 @@ fn observe(
         if let (Some(shot), false) = (result.get_mut("screenshot"), tree.windows.is_empty()) {
             shot["windows"] = json!(tree.windows.len());
         }
+        attach_pip(session, &mut result);
         return Ok(result);
     }
     // A frame-only observe is a real, fresh host capture.
@@ -4034,6 +4046,7 @@ fn observe(
             "bytes": frame.bytes,
         },
     });
+    attach_pip(session, &mut result);
     // FB2: the capture above *is* the frame this verb answers with, so the
     // screenshot is written from it (never a second capture) and reported with
     // its `display_origin`. No `screenshot` argument keeps the previous shape:
@@ -6463,6 +6476,7 @@ fn attach_observation(
             json!({"tree": true, "png": false, "round_trip": "same-acos-art-reply"}),
         );
     }
+    attach_pip(session, result);
     Ok(())
 }
 

@@ -10,7 +10,7 @@ use acos_services::{
 };
 use acos_wm::{
     RectI, DEFAULT_TASK_ID, WINDOWING_MODE_FREEFORM, WINDOWING_MODE_FULLSCREEN,
-    WINDOWING_MODE_MULTI_WINDOW,
+    WINDOWING_MODE_MULTI_WINDOW, WINDOWING_MODE_PINNED,
 };
 use serde_json::json;
 
@@ -305,6 +305,11 @@ fn host_with_two_activity_app() -> (ServiceHost, Arc<Mutex<WmsState>>, ModuleReg
         .manifests
         .non_resizeable_activities
         .insert((PKG.to_string(), PINNED.to_string()));
+    atms.ams
+        .manifests
+        .picture_in_picture_activities
+        .insert((PKG.to_string(), MAIN.to_string()));
+    atms.wms = Some(Arc::clone(&wms));
     host.set_atms(Arc::new(Mutex::new(atms)));
     registry
         .attach(&mut host, MODULE_ID, Profile::Real, &ModuleConfig::default())
@@ -1058,6 +1063,418 @@ fn freeform_accepts_an_alias_of_the_current_activity_and_rejects_bad_move_bounds
         wms.lock().unwrap().task_bounds(DEFAULT_TASK_ID).unwrap().bounds,
         RectI::new(120, 200, 720, 1000)
     );
+}
+
+fn register_pip_action_sender(host: &ServiceHost, binder: u64) -> u64 {
+    let atms = host.atms().expect("atms");
+    let mut guard = atms.lock().unwrap();
+    guard.ams.intent_senders.bind_nodes(vec![binder]);
+    let intent = acos_services::ams::IntentFacts::explicit(PKG, MAIN);
+    guard
+        .ams
+        .intent_senders
+        .get_intent_sender(
+            acos_services::pending_intent::TYPE_ACTIVITY,
+            PKG,
+            0,
+            acos_services::pending_intent::FLAG_IMMUTABLE,
+            vec![intent],
+            vec![None],
+            None,
+            acos_services::ams::BroadcastSender::system(),
+        )
+        .expect("getIntentSender")
+        .expect("sender binder")
+}
+
+fn pip_action(
+    title: &str,
+    sender: u64,
+    enabled: bool,
+) -> acos_services::atms::PipAction {
+    acos_services::atms::PipAction {
+        title: Some(title.to_string()),
+        description: Some(format!("{title} description")),
+        enabled,
+        should_show_icon: true,
+        pending_intent: sender,
+    }
+}
+
+#[test]
+fn pip_enter_status_expand_and_guards_use_live_wms_and_guest_commands() {
+    use acos_services::atms::ClientTransactionItem;
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status");
+    assert_eq!(status["mode"], "fullscreen");
+    assert_eq!(status["active"], false);
+    assert!(status.get("pip").is_none());
+
+    let entered = registry
+        .control(&mut host, MODULE_ID, "enter_pip", &json!({}))
+        .expect("enter_pip");
+    assert_eq!(entered["mode"], "pinned");
+    assert_eq!(entered["active"], true);
+    assert_eq!(entered["entered"], true);
+    assert_eq!(entered["task_id"], DEFAULT_TASK_ID);
+    assert_eq!(entered["activity"], MAIN);
+    assert_eq!(entered["process"], 0);
+    assert_eq!(entered["windowing_mode"], WINDOWING_MODE_PINNED);
+    assert_eq!(entered["in_picture_in_picture_mode"], true);
+    assert_eq!(entered["bounds"], json!([440, 1959, 1038, 2295]));
+    assert_eq!(entered["app_bounds"], json!([440, 1959, 1038, 2295]));
+    assert_eq!(entered["transitions"], 1);
+    assert_eq!(entered["params"]["actions"], json!([]));
+    assert_eq!(entered["params"]["auto_enter_enabled"], false);
+    assert_eq!(entered["params"]["seamless_resize_enabled"], true);
+    let task = wms
+        .lock()
+        .unwrap()
+        .task_bounds(DEFAULT_TASK_ID)
+        .expect("pinned WMS task bounds");
+    assert_eq!(task.windowing_mode, WINDOWING_MODE_PINNED);
+    assert_eq!(task.bounds, RectI::new(440, 1959, 1038, 2295));
+    assert_eq!(task.app_bounds, RectI::new(440, 1959, 1038, 2295));
+    assert_eq!(
+        host.drain_guest_commands(),
+        vec![GuestCommand::Window {
+            task: DEFAULT_TASK_ID,
+            process: 0,
+            rect: RectI::new(440, 1959, 1038, 2295),
+            app_bounds: RectI::new(440, 1959, 1038, 2295),
+            windowing_mode: WINDOWING_MODE_PINNED,
+            activity: Some(MAIN.to_string()),
+        }]
+    );
+    {
+        let atms = host.atms().expect("atms");
+        let guard = atms.lock().unwrap();
+        assert!(guard.pip.commands.lock().unwrap().is_empty());
+        assert!(guard
+            .pending_lifecycle_calls
+            .iter()
+            .any(|call| call.token == MAIN_TOKEN
+                && matches!(call.item, ClientTransactionItem::PauseActivity { .. })));
+    }
+
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status while pinned");
+    assert_eq!(status["mode"], "pinned");
+    assert_eq!(status["active"], true);
+    assert_eq!(status["windowing_mode"], WINDOWING_MODE_PINNED);
+    assert_eq!(status["bounds"], json!([440, 1959, 1038, 2295]));
+    assert_eq!(status["app_bounds"], json!([440, 1959, 1038, 2295]));
+    assert_eq!(status["pip"]["mode"], "pinned");
+    assert_eq!(status["pip"]["task_id"], DEFAULT_TASK_ID);
+    assert_eq!(status["pip"]["activity"], MAIN);
+    assert_eq!(status["pip"]["in_picture_in_picture_mode"], true);
+
+    for (op, args) in [
+        ("enter_split", json!({})),
+        ("enter_freeform", json!({"bounds": [120, 200, 720, 1000]})),
+        ("resize", json!({"ratio": 0.5})),
+        ("move_resize", json!({"bounds": [120, 200, 720, 1000]})),
+        ("exit", json!({})),
+    ] {
+        let err = registry
+            .control(&mut host, MODULE_ID, op, &args)
+            .expect_err("split/freeform controls must refuse while pinned");
+        assert!(matches!(err, ServiceError::IllegalState { .. }), "{op}: {err:?}");
+        assert!(err.to_string().contains("expand_pip"), "{op}: {err}");
+    }
+    let err = registry
+        .control(&mut host, MODULE_ID, "enter_pip", &json!({}))
+        .expect_err("a second enter_pip must refuse");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    assert!(host.drain_guest_commands().is_empty());
+
+    // The guest reports the PiP pause before the agent expands the task.
+    {
+        let atms = host.atms().expect("atms");
+        let mut guard = atms.lock().unwrap();
+        let record = guard
+            .activities
+            .iter_mut()
+            .find(|record| record.token == MAIN_TOKEN)
+            .expect("activity");
+        record.lifecycle = acos_services::atms::ActivityLifecycle::Paused;
+        guard.pip.menu_open = true;
+    }
+    let expanded = registry
+        .control(&mut host, MODULE_ID, "expand_pip", &json!({}))
+        .expect("expand_pip");
+    assert_eq!(expanded["mode"], "fullscreen");
+    assert_eq!(expanded["expanded"], true);
+    assert_eq!(expanded["task_id"], DEFAULT_TASK_ID);
+    assert_eq!(expanded["activity"], MAIN);
+    assert_eq!(expanded["windowing_mode"], WINDOWING_MODE_FULLSCREEN);
+    assert_eq!(expanded["in_picture_in_picture_mode"], false);
+    assert_eq!(expanded["bounds"], json!([0, 0, 1080, 2400]));
+    assert_eq!(expanded["app_bounds"], json!([0, 0, 1080, 2400]));
+    assert_eq!(expanded["transitions"], 2);
+    assert!(wms.lock().unwrap().task_bounds(DEFAULT_TASK_ID).is_none());
+    assert_eq!(wms.lock().unwrap().focused_task(), Some(DEFAULT_TASK_ID));
+    assert_eq!(
+        host.drain_guest_commands(),
+        vec![GuestCommand::Window {
+            task: DEFAULT_TASK_ID,
+            process: 0,
+            rect: RectI::new(0, 0, 1080, 2400),
+            app_bounds: RectI::new(0, 0, 1080, 2400),
+            windowing_mode: WINDOWING_MODE_FULLSCREEN,
+            activity: Some(MAIN.to_string()),
+        }]
+    );
+    {
+        let atms = host.atms().expect("atms");
+        let guard = atms.lock().unwrap();
+        assert!(guard.pip.pinned.is_none());
+        assert!(!guard.pip.menu_open);
+        assert_eq!(guard.activities[0].lifecycle, acos_services::atms::ActivityLifecycle::Resumed);
+        assert!(guard.pending_lifecycle_calls.iter().any(|call| {
+            call.token == MAIN_TOKEN
+                && matches!(call.item, ClientTransactionItem::ResumeActivity)
+        }));
+    }
+    let status = registry
+        .control(&mut host, MODULE_ID, "status", &json!({}))
+        .expect("status after expand");
+    assert_eq!(status["mode"], "fullscreen");
+    assert_eq!(status["active"], false);
+    assert!(status.get("pip").is_none());
+
+    registry
+        .control(&mut host, MODULE_ID, "close_pip", &json!({}))
+        .expect_err("close without a pinned task fails");
+}
+
+#[test]
+fn pip_close_finishes_the_activity_and_detach_restores_fullscreen() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    registry
+        .control(&mut host, MODULE_ID, "enter_pip", &json!({}))
+        .expect("enter_pip");
+    host.drain_guest_commands();
+    {
+        let atms = host.atms().expect("atms");
+        atms.lock().unwrap().pip.menu_open = true;
+    }
+    let closed = registry
+        .control(&mut host, MODULE_ID, "close_pip", &json!({}))
+        .expect("close_pip");
+    assert_eq!(closed["mode"], "fullscreen");
+    assert_eq!(closed["closed"], true);
+    assert_eq!(closed["finished"], true);
+    assert_eq!(closed["task_id"], DEFAULT_TASK_ID);
+    assert_eq!(closed["activity"], MAIN);
+    assert_eq!(closed["windowing_mode"], WINDOWING_MODE_FULLSCREEN);
+    assert_eq!(closed["transitions"], 2);
+    assert!(wms.lock().unwrap().task_bounds(DEFAULT_TASK_ID).is_none());
+    assert_eq!(
+        host.drain_guest_commands(),
+        vec![GuestCommand::FinishActivity {
+            process: 0,
+            activity: MAIN.to_string(),
+        }]
+    );
+    {
+        let atms = host.atms().expect("atms");
+        let guard = atms.lock().unwrap();
+        assert!(guard.pip.pinned.is_none());
+        assert!(!guard.pip.menu_open);
+        assert!(guard.activities[0].finished);
+    }
+    let err = registry
+        .control(&mut host, MODULE_ID, "expand_pip", &json!({}))
+        .expect_err("expand after close fails");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+
+    // A fresh session detaches while pinned: bounds clear and the pinned
+    // window gets a counted fullscreen restore.
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    registry
+        .control(&mut host, MODULE_ID, "enter_pip", &json!({}))
+        .expect("enter_pip");
+    host.drain_guest_commands();
+    registry.detach(&mut host, MODULE_ID).expect("detach");
+    assert!(wms.lock().unwrap().task_bounds(DEFAULT_TASK_ID).is_none());
+    assert_eq!(
+        host.drain_guest_commands(),
+        vec![GuestCommand::Window {
+            task: DEFAULT_TASK_ID,
+            process: 0,
+            rect: RectI::new(0, 0, 1080, 2400),
+            app_bounds: RectI::new(0, 0, 1080, 2400),
+            windowing_mode: WINDOWING_MODE_FULLSCREEN,
+            activity: Some(MAIN.to_string()),
+        }]
+    );
+    let atms = host.atms().expect("atms");
+    let guard = atms.lock().unwrap();
+    assert!(guard.pip.pinned.is_none());
+    assert!(!guard.supports_picture_in_picture);
+}
+
+#[test]
+fn pip_refuses_split_active_and_stock_unsupported_errors() {
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    registry
+        .control(&mut host, MODULE_ID, "enter_split", &json!({"position": "top"}))
+        .expect("single-task split");
+    host.drain_guest_commands();
+    let err = registry
+        .control(&mut host, MODULE_ID, "enter_pip", &json!({}))
+        .expect_err("split blocks PiP entry");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    assert!(err.to_string().contains("split"), "{err}");
+    registry
+        .control(&mut host, MODULE_ID, "exit", &json!({}))
+        .expect("exit split");
+    host.drain_guest_commands();
+    registry
+        .control(
+            &mut host,
+            MODULE_ID,
+            "enter_freeform",
+            &json!({"bounds": [120, 200, 720, 1000]}),
+        )
+        .expect("freeform");
+    host.drain_guest_commands();
+    let err = registry
+        .control(&mut host, MODULE_ID, "enter_pip", &json!({}))
+        .expect_err("freeform blocks PiP entry");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    assert!(err.to_string().contains("freeform"), "{err}");
+    assert!(host.drain_guest_commands().is_empty());
+    assert!(wms.lock().unwrap().task_bounds(DEFAULT_TASK_ID).is_some());
+
+    // A non-PiP activity keeps the stock IllegalState message.
+    let (mut host, wms, mut registry) = host_with_two_activity_app();
+    {
+        let atms = host.atms().expect("atms");
+        atms.lock()
+            .unwrap()
+            .ams
+            .manifests
+            .picture_in_picture_activities
+            .clear();
+    }
+    let err = registry
+        .control(&mut host, MODULE_ID, "enter_pip", &json!({}))
+        .expect_err("non-PiP activity is refused");
+    assert_eq!(err.code(), "SERVICE_ANDROID_EXCEPTION", "{err:?}");
+    assert!(
+        err.to_string()
+            .contains("Current activity does not support picture-in-picture."),
+        "{err}"
+    );
+    assert!(host.drain_guest_commands().is_empty());
+    assert!(wms.lock().unwrap().task_bounds(DEFAULT_TASK_ID).is_none());
+
+    // Missing device feature also keeps the stock message.
+    let (mut host, _wms, mut registry) = host_with_two_activity_app();
+    {
+        let atms = host.atms().expect("atms");
+        atms.lock().unwrap().supports_picture_in_picture = false;
+    }
+    let err = registry
+        .control(&mut host, MODULE_ID, "enter_pip", &json!({}))
+        .expect_err("missing feature is refused");
+    assert_eq!(err.code(), "SERVICE_ANDROID_EXCEPTION", "{err:?}");
+    assert!(
+        err.to_string()
+            .contains("Device doesn't support picture-in-picture mode."),
+        "{err}"
+    );
+    assert!(host.drain_guest_commands().is_empty());
+}
+
+#[test]
+fn pip_action_control_fires_remote_actions_and_reports_bad_targets() {
+    use acos_services::atms::PipParams;
+    let (mut host, _wms, mut registry) = host_with_two_activity_app();
+    let sender = register_pip_action_sender(&host, 501);
+    {
+        let atms = host.atms().expect("atms");
+        let mut guard = atms.lock().unwrap();
+        let mut params = PipParams::empty();
+        params.aspect_ratio = Some((16, 9));
+        params.actions_set = true;
+        params.actions = vec![
+            pip_action("Pause", sender, true),
+            pip_action("Disabled", sender, false),
+            pip_action("Missing sender", 0x999, true),
+            pip_action("No sender", 0, true),
+        ];
+        guard.pip.params.insert(MAIN_TOKEN, params);
+    }
+    registry
+        .control(&mut host, MODULE_ID, "enter_pip", &json!({}))
+        .expect("enter_pip");
+    host.drain_guest_commands();
+
+    let missing = registry
+        .control(&mut host, MODULE_ID, "pip_action", &json!({}))
+        .expect_err("index is required");
+    assert!(matches!(missing, ServiceError::BadRequest { .. }), "{missing:?}");
+    let negative = registry
+        .control(&mut host, MODULE_ID, "pip_action", &json!({"index": -1}))
+        .expect_err("negative index is refused");
+    assert!(matches!(negative, ServiceError::BadRequest { .. }), "{negative:?}");
+    let out_of_range = registry
+        .control(&mut host, MODULE_ID, "pip_action", &json!({"index": 4}))
+        .expect_err("out-of-range index is refused");
+    assert!(matches!(out_of_range, ServiceError::BadRequest { .. }), "{out_of_range:?}");
+
+    let disabled = registry
+        .control(&mut host, MODULE_ID, "pip_action", &json!({"index": 1}))
+        .expect_err("disabled action is refused");
+    assert!(matches!(disabled, ServiceError::IllegalState { .. }), "{disabled:?}");
+    assert!(disabled.to_string().contains("disabled"), "{disabled}");
+
+    let unknown = registry
+        .control(&mut host, MODULE_ID, "pip_action", &json!({"index": 2}))
+        .expect_err("unknown sender is refused");
+    assert!(matches!(unknown, ServiceError::IllegalState { .. }), "{unknown:?}");
+    assert!(unknown.to_string().contains("not a live pending-intent sender"), "{unknown}");
+
+    let no_sender = registry
+        .control(&mut host, MODULE_ID, "pip_action", &json!({"index": 3}))
+        .expect_err("missing sender is refused");
+    assert!(matches!(no_sender, ServiceError::IllegalState { .. }), "{no_sender:?}");
+    assert!(no_sender.to_string().contains("no PendingIntent"), "{no_sender}");
+
+    {
+        let atms = host.atms().expect("atms");
+        atms.lock().unwrap().pip.menu_open = true;
+    }
+    let fired = registry
+        .control(&mut host, MODULE_ID, "pip_action", &json!({"index": 0}))
+        .expect("enabled action fires");
+    assert_eq!(fired["mode"], "pinned");
+    assert_eq!(fired["action"], 0);
+    assert_eq!(fired["title"], "Pause");
+    assert_eq!(fired["fired"], true);
+    assert_eq!(fired["sender"], sender);
+    assert!(fired["start_result"].as_i64().is_some_and(|code| code >= 0), "{fired}");
+    assert_eq!(fired["menu_open"], false);
+    assert_eq!(fired["pip"]["menu_open"], false);
+    {
+        let atms = host.atms().expect("atms");
+        let mut guard = atms.lock().unwrap();
+        assert!(!guard.pip.menu_open);
+        assert_eq!(guard.ams.intent_senders.record(sender).unwrap().sends.len(), 1);
+        assert!(guard.ams.intent_senders.cancel(sender));
+    }
+    let cancelled = registry
+        .control(&mut host, MODULE_ID, "pip_action", &json!({"index": 0}))
+        .expect_err("cancelled sender is refused");
+    assert!(matches!(cancelled, ServiceError::IllegalState { .. }), "{cancelled:?}");
+    assert!(cancelled.to_string().contains("cancelled"), "{cancelled}");
 }
 
 #[test]

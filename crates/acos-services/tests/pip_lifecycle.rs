@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use acos_parcel::binder::BinderId;
 use acos_services::atms::{
-    ActivityLifecycle, AtmsInterface, AtmsService, AtmsState, PIP_DEFAULT_ASPECT_RATIO,
+    ActivityLifecycle, AtmsInterface, AtmsService, AtmsState, ClientTransactionItem, PipAction,
+    PipParams, PIP_DEFAULT_ASPECT_RATIO,
 };
 use acos_services::exception::{EX_ILLEGAL_ARGUMENT, EX_ILLEGAL_STATE};
 use acos_services::host::{CallResult, ServiceObject, Wiring};
@@ -540,6 +541,373 @@ fn pinned_entry_refreshes_compositor_layer_placement_z() {
 
 fn reference() -> DisplaySpec {
     DisplaySpec::reference_1080x2400()
+}
+
+#[test]
+fn host_helpers_snapshot_expand_close_and_stale_command_cleanup() {
+    let shared = state_with_activity(ACTIVITY);
+    let wms = attach_wms(&shared);
+    {
+        let mut guard = shared.lock().unwrap();
+        assert!(guard.picture_in_picture_snapshot().is_none());
+        let err = guard
+            .host_expand_picture_in_picture()
+            .expect_err("expand without a pinned task fails");
+        assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+        let err = guard
+            .host_close_picture_in_picture()
+            .expect_err("close without a pinned task fails");
+        assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+        let err = guard
+            .host_pip_action(0)
+            .expect_err("action without a pinned task fails");
+        assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    }
+
+    let transition = shared
+        .lock()
+        .unwrap()
+        .host_enter_picture_in_picture()
+        .expect("host enter PiP");
+    assert_eq!(transition.activity, ACTIVITY);
+    assert_eq!(transition.process, 0);
+    assert_eq!(transition.windowing_mode, WINDOWING_MODE_PINNED);
+    assert_eq!(transition.bounds, RectI::new(440, 1959, 1038, 2295));
+    assert_eq!(transition.app_bounds, transition.bounds);
+    let task_id = transition.task_id;
+    {
+        let mut guard = shared.lock().unwrap();
+        assert!(guard.pip.commands.lock().unwrap().is_empty());
+        let pinned = guard.pip.pinned.as_ref().expect("pinned record");
+        assert_eq!(pinned.token, TOKEN);
+        assert_eq!(pinned.task_id, task_id);
+        let snapshot = guard
+            .picture_in_picture_snapshot()
+            .expect("snapshot while pinned");
+        assert_eq!(snapshot["mode"], "pinned");
+        assert_eq!(snapshot["active"], true);
+        assert_eq!(snapshot["task_id"], task_id);
+        assert_eq!(snapshot["activity"], ACTIVITY);
+        assert_eq!(snapshot["process"], 0);
+        assert_eq!(snapshot["windowing_mode"], WINDOWING_MODE_PINNED);
+        assert_eq!(snapshot["in_picture_in_picture_mode"], true);
+        assert_eq!(snapshot["bounds"], serde_json::json!([440, 1959, 1038, 2295]));
+        assert_eq!(snapshot["app_bounds"], serde_json::json!([440, 1959, 1038, 2295]));
+        assert_eq!(snapshot["menu_open"], false);
+        assert_eq!(snapshot["source_rect_hint"], serde_json::Value::Null);
+        assert_eq!(snapshot["params"]["has_set_aspect_ratio"], false);
+        assert_eq!(snapshot["params"]["actions"], serde_json::json!([]));
+        assert_eq!(snapshot["params"]["seamless_resize_enabled"], true);
+        let err = guard
+            .host_enter_picture_in_picture()
+            .expect_err("a second pinned task is refused");
+        assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    }
+    assert!(wms.lock().unwrap().task_bounds(task_id).is_some());
+
+    // The guest reports the PiP pause; the pinned task has a stale queued
+    // PIPWINDOW from before and the menu is open when the agent expands.
+    {
+        let mut guard = shared.lock().unwrap();
+        let record = guard
+            .activities
+            .iter_mut()
+            .find(|record| record.token == TOKEN)
+            .expect("activity");
+        record.lifecycle = ActivityLifecycle::Paused;
+        guard.pip.menu_open = true;
+        guard.pip.commands.lock().unwrap().push_back(GuestCommand::PipWindow {
+            task: task_id,
+            process: 0,
+            rect: RectI::new(440, 1959, 1038, 2295),
+            app_bounds: RectI::new(440, 1959, 1038, 2295),
+            activity: Some(ACTIVITY.to_string()),
+        });
+    }
+    let expanded = {
+        let mut guard = shared.lock().unwrap();
+        guard.host_expand_picture_in_picture().expect("expand PiP")
+    };
+    assert_eq!(expanded.task_id, task_id);
+    assert_eq!(expanded.activity, ACTIVITY);
+    assert_eq!(expanded.windowing_mode, acos_wm::WINDOWING_MODE_FULLSCREEN);
+    assert_eq!(expanded.bounds, RectI::new(0, 0, 1080, 2400));
+    assert_eq!(expanded.app_bounds, RectI::new(0, 0, 1080, 2400));
+    assert!(wms
+        .lock()
+        .unwrap()
+        .task_bounds(task_id)
+        .is_none());
+    {
+        let guard = shared.lock().unwrap();
+        assert!(guard.pip.pinned.is_none());
+        assert!(!guard.pip.menu_open);
+        assert!(guard.pip.commands.lock().unwrap().is_empty());
+        assert!(guard.picture_in_picture_snapshot().is_none());
+        let record = guard
+            .activities
+            .iter()
+            .find(|record| record.token == TOKEN)
+            .unwrap();
+        assert_eq!(record.lifecycle, ActivityLifecycle::Resumed);
+        assert!(guard.pending_lifecycle_calls.iter().any(|call| {
+            call.token == TOKEN && matches!(call.item, ClientTransactionItem::ResumeActivity)
+        }));
+    }
+
+    // Re-enter, queue a stale PIPWINDOW, then close: the close finishes the
+    // activity and drops the stale command.
+    shared
+        .lock()
+        .unwrap()
+        .host_enter_picture_in_picture()
+        .expect("re-enter PiP");
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.pip.menu_open = true;
+        guard.pip.commands.lock().unwrap().push_back(GuestCommand::PipWindow {
+            task: task_id,
+            process: 0,
+            rect: RectI::new(440, 1959, 1038, 2295),
+            app_bounds: RectI::new(440, 1959, 1038, 2295),
+            activity: Some(ACTIVITY.to_string()),
+        });
+    }
+    let closed = {
+        let mut guard = shared.lock().unwrap();
+        guard.host_close_picture_in_picture().expect("close PiP")
+    };
+    assert_eq!(closed.activity, ACTIVITY);
+    assert_eq!(closed.task_id, task_id);
+    assert!(wms
+        .lock()
+        .unwrap()
+        .task_bounds(task_id)
+        .is_none());
+    {
+        let guard = shared.lock().unwrap();
+        assert!(guard.pip.pinned.is_none());
+        assert!(!guard.pip.menu_open);
+        assert!(guard.pip.commands.lock().unwrap().is_empty());
+        assert!(guard
+            .activities
+            .iter()
+            .find(|record| record.token == TOKEN)
+            .unwrap()
+            .finished);
+    }
+    let err = shared
+        .lock()
+        .unwrap()
+        .host_close_picture_in_picture()
+        .expect_err("second close fails");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+}
+
+#[test]
+fn host_enter_reports_stock_errors_without_a_foreground_activity() {
+    let shared = state_with_activity(ACTIVITY);
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.supports_picture_in_picture = false;
+        let err = guard
+            .host_enter_picture_in_picture()
+            .expect_err("feature off");
+        match err {
+            ServiceError::Android { code, message } => {
+                assert_eq!(code, EX_ILLEGAL_STATE);
+                assert_eq!(
+                    message,
+                    "enterPictureInPictureMode: Device doesn't support picture-in-picture mode."
+                );
+            }
+            other => panic!("expected android exception, got {other:?}"),
+        }
+        guard.supports_picture_in_picture = true;
+        guard
+            .ams
+            .manifests
+            .picture_in_picture_activities
+            .clear();
+        let err = guard
+            .host_enter_picture_in_picture()
+            .expect_err("activity does not support PiP");
+        match err {
+            ServiceError::Android { code, message } => {
+                assert_eq!(code, EX_ILLEGAL_STATE);
+                assert_eq!(
+                    message,
+                    "enterPictureInPictureMode: Current activity does not support picture-in-picture."
+                );
+            }
+            other => panic!("expected android exception, got {other:?}"),
+        }
+        guard
+            .ams
+            .manifests
+            .picture_in_picture_activities
+            .insert((PKG.to_string(), ACTIVITY.to_string()));
+        let record = guard
+            .activities
+            .iter_mut()
+            .find(|record| record.token == TOKEN)
+            .unwrap();
+        record.lifecycle = ActivityLifecycle::Stopped;
+        record.resumed = false;
+        let err = guard
+            .host_enter_picture_in_picture()
+            .expect_err("no resumed foreground activity");
+        assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+        assert!(err.to_string().contains("no foreground activity"), "{err}");
+        assert!(guard.pip.pinned.is_none());
+    }
+}
+
+fn register_sender(state: &Arc<Mutex<AtmsState>>, binder: u64) -> u64 {
+    let mut guard = state.lock().unwrap();
+    guard.ams.intent_senders.bind_nodes(vec![binder]);
+    let intent = acos_services::ams::IntentFacts::explicit(PKG, ACTIVITY);
+    guard
+        .ams
+        .intent_senders
+        .get_intent_sender(
+            acos_services::pending_intent::TYPE_ACTIVITY,
+            PKG,
+            0,
+            acos_services::pending_intent::FLAG_IMMUTABLE,
+            vec![intent],
+            vec![None],
+            None,
+            acos_services::ams::BroadcastSender::system(),
+        )
+        .expect("getIntentSender")
+        .expect("sender binder")
+}
+
+#[test]
+fn host_pip_action_fires_enabled_actions_and_refuses_disabled_missing_or_cancelled() {
+    let shared = state_with_activity(ACTIVITY);
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.ams.manifests.packages.push(acos_services::ams::PackageRecord {
+            package: PKG.to_string(),
+            uid: 0x1000,
+            activities: vec![acos_services::ams::DeclaredComponent {
+                package: PKG.to_string(),
+                class: ACTIVITY.to_string(),
+                exported: true,
+                launch_mode: 0,
+                filters: Vec::new(),
+                permission: None,
+            }],
+            ..Default::default()
+        });
+    }
+    let sender = register_sender(&shared, 601);
+    {
+        let mut guard = shared.lock().unwrap();
+        let mut params = PipParams::empty();
+        params.actions_set = true;
+        params.actions = vec![
+            PipAction {
+                title: Some("Pause".to_string()),
+                description: Some("Pause playback".to_string()),
+                enabled: true,
+                should_show_icon: true,
+                pending_intent: sender,
+            },
+            PipAction {
+                title: Some("Disabled".to_string()),
+                description: None,
+                enabled: false,
+                should_show_icon: true,
+                pending_intent: sender,
+            },
+            PipAction {
+                title: Some("Missing".to_string()),
+                description: None,
+                enabled: true,
+                should_show_icon: true,
+                pending_intent: 0x999,
+            },
+            PipAction {
+                title: Some("No sender".to_string()),
+                description: None,
+                enabled: true,
+                should_show_icon: true,
+                pending_intent: 0,
+            },
+        ];
+        guard.pip.params.insert(TOKEN, params);
+        guard
+            .host_enter_picture_in_picture()
+            .expect("enter PiP with actions");
+        guard.pip.menu_open = true;
+    }
+
+    let fired = shared
+        .lock()
+        .unwrap()
+        .host_pip_action(0)
+        .expect("enabled action fires");
+    assert_eq!(fired.index, 0);
+    assert_eq!(fired.title.as_deref(), Some("Pause"));
+    assert_eq!(fired.sender, sender);
+    assert!(fired.start_result >= 0, "{fired:?}");
+    {
+        let guard = shared.lock().unwrap();
+        assert!(!guard.pip.menu_open);
+        let record = guard.ams.intent_senders.record(sender).expect("sender record");
+        assert_eq!(record.sends.len(), 1);
+    }
+
+    let disabled = shared
+        .lock()
+        .unwrap()
+        .host_pip_action(1)
+        .expect_err("disabled action is refused");
+    assert!(matches!(disabled, ServiceError::IllegalState { .. }), "{disabled:?}");
+    assert!(disabled.to_string().contains("disabled"), "{disabled}");
+
+    let missing = shared
+        .lock()
+        .unwrap()
+        .host_pip_action(2)
+        .expect_err("missing sender is refused");
+    assert!(matches!(missing, ServiceError::IllegalState { .. }), "{missing:?}");
+    assert!(
+        missing.to_string().contains("not a live pending-intent sender"),
+        "{missing}"
+    );
+
+    let no_sender = shared
+        .lock()
+        .unwrap()
+        .host_pip_action(3)
+        .expect_err("zero sender is refused");
+    assert!(matches!(no_sender, ServiceError::IllegalState { .. }), "{no_sender:?}");
+    assert!(no_sender.to_string().contains("no PendingIntent"), "{no_sender}");
+
+    let out_of_range = shared
+        .lock()
+        .unwrap()
+        .host_pip_action(9)
+        .expect_err("out-of-range action is refused");
+    assert!(matches!(out_of_range, ServiceError::IllegalState { .. }), "{out_of_range:?}");
+
+    shared
+        .lock()
+        .unwrap()
+        .ams
+        .intent_senders
+        .cancel(sender);
+    let cancelled = shared
+        .lock()
+        .unwrap()
+        .host_pip_action(0)
+        .expect_err("cancelled sender is refused");
+    assert!(matches!(cancelled, ServiceError::IllegalState { .. }), "{cancelled:?}");
+    assert!(cancelled.to_string().contains("cancelled"), "{cancelled}");
 }
 
 #[test]

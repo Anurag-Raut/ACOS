@@ -7974,6 +7974,22 @@ fn pick_file_host_path(args: &serde_json::Value) -> Option<&str> {
         .filter(|p| !p.trim().is_empty())
 }
 
+/// Add the pinned PiP snapshot to a tree or screenshot reply. No key is added
+/// when no task is pinned, so non-PiP replies keep their exact shape.
+fn attach_pip_snapshot(
+    live: &acos_services::registry::LiveHandles,
+    reply: &mut serde_json::Value,
+) {
+    let snapshot = live
+        .atms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .picture_in_picture_snapshot();
+    if let (Some(pip), Some(map)) = (snapshot, reply.as_object_mut()) {
+        map.insert("pip".into(), pip);
+    }
+}
+
 fn protocol_write(value: &serde_json::Value) {
     use std::io::Write;
     // P12: every reply for this session states the animation scales it ran
@@ -13131,6 +13147,7 @@ fn interactive_serve(
                             serde_json::json!("C1 buffer metadata (no pixel copy)"),
                         );
                     }
+                    attach_pip_snapshot(live, &mut reply);
                     let p3_t_built = p3_now_us();
                     protocol_write(&reply);
                     let p3_t_reply = p3_now_us();
@@ -13174,6 +13191,7 @@ fn interactive_serve(
                             map.insert("probe_seq".into(), serde_json::json!(probe.seq));
                             map.insert("probe_at_ms".into(), serde_json::json!(probe.at_ms));
                             map.insert("settle".into(), settle_json);
+                            attach_pip_snapshot(live, &mut reply);
                             let p3_t_built = p3_now_us();
                             protocol_write(&reply);
                             let p3_t_reply = p3_now_us();
@@ -13233,6 +13251,7 @@ fn interactive_serve(
                     map.insert("ok".into(), serde_json::json!(true));
                     map.insert("cmd".into(), serde_json::json!("screenshot"));
                     map.insert("tree".into(), serde_json::Value::Null);
+                    attach_pip_snapshot(live, &mut reply);
                     protocol_write(&reply);
                     evidence.push(serde_json::json!({
                         "cmd": "screenshot", "ok": true, "frame_seq": capture.seq,

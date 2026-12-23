@@ -3,7 +3,11 @@
 Status: **slices 1, 2, 3 and 4 built** (single-task split; two-activity split
 with multi-resume, focus and tap routing; divider resize of both tasks;
 freeform task bounds with move/resize), see §9. Decision §7 item 5 was taken as
-option A (guest-command outbox). Slice 5 (PiP) is not built; no ADR conflict.
+option A (guest-command outbox). Slice 5 (PiP) is in progress on the
+`multiwindow` module: lifecycle and params, pinned task bounds/layer, and agent
+controls (`enter_pip`, `expand_pip`, `close_pip`, `pip_action`, `pip` snapshot
+in `observe`); the tap menu, drag, Home auto-enter and fixture scenarios are
+added later on the same branch. No ADR conflict.
 
 Inputs: `docs/OWNER_DIRECTION_2026-11-18.md` (near-total compatibility, reuse
 AOSP behaviour, modules are attachable building blocks), ADR-0029 (modules,
@@ -320,7 +324,7 @@ windowing mode of the tasks in the session).
 | provides | window type `TYPE_APPLICATION` (documentation row; no new service name), `broadcast` `android.intent.action.CONFIGURATION_CHANGED` is framework-driven and stays in `core` |
 | requires | `core` (WMS/ATMS) |
 | budget | 1 MiB, 5 ms |
-| controls | `enter_split`, `resize`, `enter_freeform`, `move_resize`, `exit`, `status` |
+| controls | `enter_split`, `resize`, `enter_freeform`, `move_resize`, `exit`, `enter_pip`, `expand_pip`, `close_pip`, `pip_action`, `status` |
 
 Wire shape (`acos_service_ctl {module:"multiwindow", op:..., args:...}` and the
 scenario `service_ctl:` step; both already exist):
@@ -332,7 +336,11 @@ scenario `service_ctl:` step; both already exist):
 | `enter_freeform` | `{bounds: [l, t, r, b], task_id?: 10, activity?: "<pkg>/.<Activity>"}` | put the current activity's task in `WINDOWING_MODE_FREEFORM` (5) at `bounds`; `appBounds` = `bounds`, `screenWidthDp`/`screenHeightDp` from the task rect, `smallestScreenWidthDp` = their minimum and `orientation` from the aspect (AOSP `TaskFragment.computeConfigResourceOverrides` for a floating task); reply `{mode: "freeform", task_id, bounds, app_bounds, width_dp, height_dp, smallest_width_dp}`. Refused while a split or freeform is active (`SERVICE_ILLEGAL_STATE`), for a `resizeableActivity=false` activity or alias (`UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`), and for empty, inverted, off-display or smaller-than-220dp bounds (`SERVICE_BAD_REQUEST`) |
 | `move_resize` | `{bounds: [l, t, r, b], task_id?}` | move/resize the active freeform task; same validation and reply shape as `enter_freeform`; refused when no freeform task is active |
 | `exit` | none | restore full-screen: in Slice 2 `top` always keeps its activity and goes full-screen, and `bottom`'s activity is finished (`Pause(finished) → Stop → Destroy`) whichever pane had focus; if `bottom` was focused, `top` becomes the top-resumed activity again. This is ACOS's single-back-stack stand-in for AOSP `dismissSplitScreen`. The reply carries the restored rect, the kept `activity` and the `finished` one |
-| `status` | none | `mode` is `fullscreen`, `single_task`, `two_activity` or `freeform` (freeform adds `bounds`, `app_bounds`, `width_dp`, `height_dp`, `smallest_width_dp`); every task with `{id, activity, bounds, app_bounds, windowing_mode, resumed, focused, visible}`, plus the last transition and the probe sample it was bound to |
+| `enter_pip` | none | pin the foreground activity in `WINDOWING_MODE_PINNED` (2) at the stock PiP default bounds using its stored `PictureInPictureParams` (or stock defaults), pause it with `autoEnteringPip=true` and send the mode-2 `Window` command; reply carries the pinned snapshot with `entered: true`. Refused while a split or freeform is active (`SERVICE_ILLEGAL_STATE`), for an activity without manifest `supportsPictureInPicture` (stock `IllegalStateException` message), when the device feature is off, or when no activity is resumed |
+| `expand_pip` | none | clear the pinned task's bounds, raise and focus it, resume its activity (withdraw stale pause/stop, deliver `ResumeActivity` when needed) and send the mode-1 `Window` command; refused when nothing is pinned |
+| `close_pip` | none | clear the pinned task's bounds and menu, finish its activity and send `FinishActivity`; refused when nothing is pinned |
+| `pip_action` | `{index: i32}` (0-based) | fire the enabled `RemoteAction` at `index` through its stored `PendingIntent`, dismiss the menu and report `{action, title, fired, start_result, sender, menu_open, pip}`; refused for an out-of-range index, a disabled action, a missing or cancelled sender, or when nothing is pinned |
+| `status` | none | `mode` is `fullscreen`, `single_task`, `two_activity`, `freeform` or `pinned` (freeform adds `bounds`, `app_bounds`, `width_dp`, `height_dp`, `smallest_width_dp`; pinned adds the `pip` snapshot `{mode, active, task_id, activity, process, windowing_mode, in_picture_in_picture_mode, bounds, app_bounds, menu_open, source_rect_hint, params}`); every task with `{id, activity, bounds, app_bounds, windowing_mode, resumed, focused, visible}`, plus the last transition and the probe sample it was bound to |
 
 `enter_split` with `bottom` is the two-activity split (both `top` and
 `bottom` required, same package as the session's primary process; another
@@ -349,7 +357,9 @@ the live session (VM engine, no WMS) answers
 
 * The tree already carries `windows[]` (LAYER1). Split adds nothing new: each
   task's root window has its own `bounds`, so `assert_windows order` + a bounds
-  assertion is enough to prove MW-1/MW-4.
+  assertion is enough to prove MW-1/MW-4. While a task is pinned, `observe` /
+  `observe_tree` add the launcher's `pip` snapshot copied from the pinned ATMS
+  record; the key is present only while pinned.
 * A verdict that relied on the module says `multiwindow:real` in its `modules`
   row (ADR-0029 item 5). `core` keeps `WINDOWING_MODE_FULLSCREEN` when the
   module is `off`.
