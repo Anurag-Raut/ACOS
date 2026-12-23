@@ -1,0 +1,69 @@
+# Negative control for the opt-in status bar strip: with no status_bar config
+# the status bar band must stay one solid colour. The scenario claims strip
+# pixels exist and must fail with ASSERTION_FAILED.
+version: 1
+name: sysui-status-bar-wrong
+description: >-
+  Negative twin of the status bar strip: launch with system.notifications
+  attached and no status_bar config, assert the runtime snapshot reports the
+  strip disabled, then assert two or more colours in the status bar band. ACOS
+  must fail with ASSERTION_FAILED because the strip is off by default.
+app: fixtures/build/apps/notif-perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
+  - id: net.wifi
+    profile: scripted
+  - id: system.battery
+    profile: scripted
+    config:
+      level: 33
+      charging: true
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.notifpermprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: posted}
+      timeout_ms: 20000
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        ok: true
+        value:
+          enabled: false
+          visible: false
+  - assert_windows:
+      order: [application]
+      types: [TYPE_BASE_APPLICATION]
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      min_distinct_colors: 2

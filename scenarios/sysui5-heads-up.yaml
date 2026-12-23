@@ -1,13 +1,19 @@
-# SYSUI5: a high-importance notification shows a heads-up overlay; a default
-# importance notification does not. Tapping the heads-up row fires its content
-# PendingIntent and dismisses the notification.
+# SYSUI5: a high-importance notification shows a time-limited heads-up overlay
+# that never takes window focus, never pauses the app, and passes touches below
+# its row to the app. A default-importance notification does not show one.
+# Swiping up hides the heads-up and keeps the notification posted; tapping the
+# row after the 700 ms touch-acceptance delay fires its content PendingIntent
+# and dismisses the notification.
 version: 1
 name: sysui5-heads-up
 description: >-
   Post a default-importance notification and assert no heads-up appears; post a
-  high-importance notification and assert the heads-up overlay shows its row,
-  then tap the row: the content PendingIntent opens TargetActivity and the record
-  leaves the list.
+  high-importance notification and assert the stock heads-up overlay shows its
+  row with the 5700 ms stock timer while the app stays resumed and focused and
+  had zero focus losses, that a tap below the row reaches the app, that a swipe
+  up hides the heads-up while keeping the notification posted, and that a row
+  tap after the touch-acceptance delay opens TargetActivity and removes the
+  record.
 app: fixtures/build/apps/notif-perm-probe.apk
 engine: art
 fallback: report-and-escalate
@@ -47,14 +53,14 @@ steps:
   - wait_for:
       selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
       timeout_ms: 20000
+  - assert_text:
+      selector: {id: focus_losses}
+      text: {exact: "focus_losses=0"}
 
   - assert_visible:
       selector: {id: expand}
   - assert_not_visible:
       selector: {id: shade_heads_up}
-  - assert_text:
-      selector: {id: state}
-      text: {exact: "resume=1 pause=0 stop=0 focus=true"}
 
   - tap:
       selector: {id: heads_up}
@@ -74,8 +80,10 @@ steps:
       tag: AcosSystemUI
       since_previous_step: false
       timeout_ms: 20000
+      ordered: true
       patterns:
         - '^heads-up created rows=1 keys=8:heads-up$'
+        - '^heads-up timer key=8:heads-up delay=5700$'
   - assert_text:
       selector: {text: {exact: "Heads-up title"}}
       text: {exact: "Heads-up title"}
@@ -84,14 +92,61 @@ steps:
       text: {exact: "Heads-up text"}
   - assert_windows:
       order: [application]
-      focus: application
-      focus_type: TYPE_BASE_APPLICATION
+  - assert_text:
+      selector: {text: {exact: "Heads-up title"}}
+      text: {exact: "Heads-up title"}
+
+  - wait: {ms: 900}
+  - tap:
+      x: 540
+      y: 1200
+      settle: content
+      settle_timeout_ms: 8000
+      expect_change: false
+      expect_handled: false
   - assert_log:
       tag: AcosNotifProbe
-      patterns:
-        - '^focus=false$'
+      since_previous_step: true
       timeout_ms: 20000
+      patterns:
+        - '^app_tap x=540 y=1200$'
 
+  - swipe:
+      from: {x: 540, y: 280}
+      to: {x: 540, y: 20}
+      duration_ms: 150
+  - assert_log:
+      tag: AcosSystemUI
+      timeout_ms: 20000
+      patterns:
+        - '^closed reason=swipe_up heads_up=8:heads-up$'
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: focus_losses}
+      text: {exact: "focus_losses=0"}
+
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 7
+              tag: probe-notification
+            - id: 8
+              tag: heads-up
+          heads_up: []
+          top_heads_up: null
+
+  - tap:
+      selector: {id: heads_up}
+      settle_timeout_ms: 30000
+  - wait_for:
+      selector: {id: shade_heads_up}
+      timeout_ms: 30000
+  - wait: {ms: 900}
   - tap:
       selector: {id: shade_row_0}
   - assert_log:
@@ -117,3 +172,5 @@ steps:
           posted:
             - id: 7
               tag: probe-notification
+          heads_up: []
+          top_heads_up: null
