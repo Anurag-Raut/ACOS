@@ -86,7 +86,7 @@ Verified measurements from `DENSITY20` (`results/handoff/DENSITY20/README.md`), 
 | Per-session network (`netns` + `veth` + `dnsproxyd`) | **Per-Session (opt-in)** | **~0–2 MiB/session** | Manifest budget: 2 MiB (`network` module) |
 | Per-session WebView (`BrowserContext` + gate socket) | **Per-Session (opt-in)** | **~4 MiB/session** | Manifest budget: 4 MiB (`webview` module; ~32 MiB PSS when actively rendering complex pages) |
 | Attachable in-process Rust modules (`accessibility`, `system.permissions`, `system.notifications`, `sensors`, `location`, `net.wifi`, `net.telephony`, `hw.bluetooth`, `hw.biometric`, `media.session`, `feedback.vibrator`) | **Per-Session (opt-in)** | **0 MiB when `off`**, **1–2 MiB** budget each | Pure Rust state inside the Session Controller |
-| Lazy system app PIDs (`permissioncontroller`, `systemui`) | **Per-App (lazy)** | **0 MiB until triggered** | Spawned only when the permission dialog or notification shade opens, or a high-importance notification shows a heads-up |
+| Lazy system app PIDs (`permissioncontroller`, `systemui`) | **Per-App (lazy)** | **0 MiB until triggered** | Spawned only when the permission dialog or notification shade opens, or a high-importance notification shows a heads-up; the optional status bar strip is drawn by C1 in the Session Controller and starts no process |
 
 ### Scaling vs Stock AOSP Emulator
 
@@ -129,6 +129,7 @@ Every Android system service outside the always-on `core` bundle is an **attacha
 - **Clean teardown:** Detaching a module leaves zero lingering registrations, threads, fds, or sockets.
 - **No silent fakes:** Looking up an unattached service returns either a structured `UNSUPPORTED_ANDROID_API` tombstone naming the module and attach call, or Android's honest missing-service path (`null`) where AOSP handles it natively. Every verdict lists attached modules and profiles; any pass relying on `stub`/`scripted` is labeled explicitly.
 - **Multi-process & launch origin (MERGEFIX2):** Primary app launches (`PendingLaunch.origin = Guest`) are materialized by the guest's `ActivityThread`; Host-initiated launches (`PendingLaunch.origin = Host`, such as notification `PendingIntent` taps or permission dialogs) are delivered by the Session Controller (`AmsState::pending_launch_for_tag`) so two `Activity` instances never collide.
+- **Notification shade, heads-up and opt-in status bar strip (W-SHADE):** `system.notifications` serves the shade through the lazy `com.android.systemui` app and opens a heads-up for `IMPORTANCE_HIGH` posts. The status bar strip is opt-in (`config: {status_bar: true}` or control `status_bar`), off by default, and C1 draws it from scripted session state in the capture path. C1 finds the window chrome on the parent window layer when the buffer sits on a BLAST child layer.
 
 The complete generated table of `core` and all 34 attachable modules, budgets, and control operations lives in [`../MODULES.md`](../MODULES.md).
 
