@@ -66,6 +66,10 @@ def scan(where, data, emails=True):
 
 
 def scan_path(path):
+    if HOME.search(path):
+        hits.add("home path in a file name")
+    if any(not PUBLIC_EMAIL.search(m) for m in EMAIL.findall(path)):
+        hits.add("email address in a file name")
     if NAMES and NAMES.search(path):
         hits.add("private name in a path: " + NAMES.sub(b"***", path).decode("utf8", "replace"))
 
@@ -90,7 +94,7 @@ def scan_diff(diff, prefix=""):
 
 
 def scan_identity(where, ident):
-    if NAMES and NAMES.search(ident):
+    if (NAMES and NAMES.search(ident)) or any(not PUBLIC_EMAIL.search(m) for m in EMAIL.findall(ident)):
         hits.add(f"private name or email in the {where} (set user.name / user.email to your GitHub noreply address)")
 
 

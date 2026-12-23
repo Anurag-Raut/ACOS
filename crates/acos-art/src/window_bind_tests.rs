@@ -687,3 +687,30 @@ fn an_app_that_only_animates_still_binds_in_fast() {
     s.draw(&mut a);
     s.binds(SettleMode::Fast, &tap, "frame 2");
 }
+
+/// The reply reads C1 under the lock of the check: a dialog that closes after
+/// the wait ended must block the read, not lend its tree to the pixels below.
+#[test]
+fn a_window_that_closes_after_the_wait_blocks_the_capture() {
+    for mode in BOTH {
+        let mut s = Scene::new();
+        let app = s.session(0);
+        let mut a = s.first_screen(app);
+        let tap = s.act();
+        let mut dialog = s.open(app, "Dialog");
+        s.draw(&mut a);
+        s.draw(&mut dialog);
+        s.sample(0, "dialog", &[&a, &dialog]);
+        let SettleEnd::Settled(settled) = s.settle(mode, &tap) else {
+            panic!("{} did not bind the open dialog", mode.as_str());
+        };
+        let read = |s: &Scene| {
+            read_bound(&s.live, &settled.probe, |state| state.latest_frame_metadata())
+        };
+        let (block, frame) = read(&s);
+        assert_eq!(block, None);
+        assert_eq!(frame.map(|f| f.layer_id), Some(dialog.ui.1));
+        s.close(&dialog);
+        assert_eq!(read(&s).0, Some(WINDOW_UNDRAWN), "{}", mode.as_str());
+    }
+}

@@ -6157,15 +6157,30 @@ fn sample_bind_block(
     live: &acos_services::registry::LiveHandles,
     sample: &ProbeSample,
 ) -> Option<&'static str> {
-    let Some(windows) = &sample.windows else {
-        return Some("window-draws-unreported");
-    };
+    read_bound(live, sample, |_| ()).0
+}
+
+/// Check `sample` with [`sample_bind_block`]'s rule and read C1 under the same
+/// compositor lock. A window that closes after the check can therefore not
+/// change the pixels or the metadata a reply pairs with the tree.
+fn read_bound<T>(
+    live: &acos_services::registry::LiveHandles,
+    sample: &ProbeSample,
+    read: impl FnOnce(&acos_services::surface_client::SurfaceState) -> T,
+) -> (Option<&'static str>, T) {
     let foreground = live
         .top_process
         .load(std::sync::atomic::Ordering::Relaxed);
     let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
     let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-    acos_services::window_bind::tree_bind_block(windows, foreground, &wms, &state)
+    let block = match &sample.windows {
+        Some(windows) => {
+            acos_services::window_bind::tree_bind_block(windows, foreground, &wms, &state)
+        }
+        None => Some("window-draws-unreported"),
+    };
+    drop(wms);
+    (block, read(&state))
 }
 
 fn latest_probe(state: &Arc<std::sync::Mutex<ProbeState>>) -> Option<ProbeSample> {
@@ -6817,11 +6832,20 @@ fn capture_c1(
         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
         state.capture_latest()
     };
+    m5_trace("art.capture_composite", t_capture, m5_now_us(), "");
+    write_capture(frame, dir, seq)
+}
+
+/// Write an already captured C1 frame as a PNG and return it with its evidence.
+fn write_capture(
+    frame: Option<acos_services::surface_client::FrameCapture>,
+    dir: &Path,
+    seq: &mut u64,
+) -> std::io::Result<Option<Capture>> {
     let Some(frame) = frame else {
         return Ok(None);
     };
     let t_encode = m5_now_us();
-    m5_trace("art.capture_composite", t_capture, t_encode, "");
     fs::create_dir_all(dir)?;
     *seq += 1;
     let path = dir.join(format!(
@@ -6850,7 +6874,7 @@ fn capture_c1(
         t_encode + hash_us as u128,
         "in_process=1",
     );
-    m5_trace("art.capture_total", t_capture, t_end, "");
+    m5_trace("art.capture_total", t_encode, t_end, "");
     if p3_enabled() {
         p3_trace(
             "art",
@@ -6859,7 +6883,7 @@ fn capture_c1(
             t_encode + hash_us as u128,
             "in_process=1",
         );
-        p3_trace("art", "art.capture_total", t_capture, t_end, "");
+        p3_trace("art", "art.capture_total", t_encode, t_end, "");
     }
     // ZM2 quick-win knob (off by default): trim after a capture. W1's default
     // mmap threshold already returns the frame buffers on free, so this is now
@@ -12907,7 +12931,13 @@ fn interactive_serve(
                         );
                     }
                 }
-                let block = sample_bind_block(live, &probe);
+                let (block, (bound_frame, bound_meta)) = read_bound(live, &probe, |state| {
+                    if want_pixels {
+                        (state.capture_latest(), None)
+                    } else {
+                        (None, state.latest_frame_metadata())
+                    }
+                });
                 if let Some(reason) = block {
                     if let Some(map) = settle_json.as_object_mut() {
                         map.insert("frame_bound".into(), serde_json::json!(false));
@@ -12931,10 +12961,6 @@ fn interactive_serve(
                     // host-side logical frame id; the bound C1 buffer is named by
                     // `buffer_generation`/`frame_number` below.
                     captures += 1;
-                    let meta = {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.latest_frame_metadata()
-                    };
                     let mut reply = serde_json::json!({
                         "ok": true,
                         "cmd": "tree",
@@ -12950,7 +12976,7 @@ fn interactive_serve(
                         "frame_seq": captures,
                     });
                     let map = reply.as_object_mut().expect("tree reply is an object");
-                    if let Some(meta) = meta.filter(|_| block.is_none()) {
+                    if let Some(meta) = bound_meta.filter(|_| block.is_none()) {
                         map.insert(
                             "buffer_generation".into(),
                             serde_json::json!(meta.generation),
@@ -12998,7 +13024,7 @@ fn interactive_serve(
                         "probe_seq": probe.seq,
                     }));
                 } else {
-                    match capture_c1(live, frames_dir, &mut captures) {
+                    match write_capture(bound_frame, frames_dir, &mut captures) {
                         Ok(Some(capture)) => {
                             last_capture_fnv = Some(capture.fnv1a);
                             let mut reply = capture.fields();
@@ -14944,26 +14970,50 @@ fn interactive_serve(
                     secondary,
                     pending_spawns: Some(&pending_spawns),
                 };
-                let settled = wait_for_settled_observation(
-                    child,
-                    cgroup,
-                    live,
-                    probe_state,
-                    &mut ctx,
-                    Instant::now() + settle_timeout,
-                    g0,
-                    p0,
-                    last_capture_fnv,
-                    mode,
-                    baseline_probe,
-                    publish_epoch_ms,
-                    None,
-                    unhandled_ack_floor,
-                    entry_fnv,
-                    (!is_home_key && injected.token.0 != 0)
-                        .then_some((injected.token, removal_mark)),
-                    window_reshown,
-                );
+                let settle_deadline = Instant::now() + settle_timeout;
+                let (settled, bound_frame) = loop {
+                    let settled = wait_for_settled_observation(
+                        child,
+                        cgroup,
+                        live,
+                        probe_state,
+                        &mut ctx,
+                        settle_deadline,
+                        g0,
+                        p0,
+                        last_capture_fnv,
+                        mode,
+                        baseline_probe.clone(),
+                        publish_epoch_ms,
+                        None,
+                        unhandled_ack_floor,
+                        entry_fnv,
+                        (!is_home_key && injected.token.0 != 0)
+                            .then_some((injected.token, removal_mark)),
+                        window_reshown.clone(),
+                    );
+                    let bound = match settled {
+                        SettleEnd::Settled(bound) if !bound.timing.task_finished => bound,
+                        other => break (other, None),
+                    };
+                    let (block, frame) =
+                        read_bound(live, &bound.probe, |state| state.capture_latest());
+                    let Some(reason) = block else {
+                        break (SettleEnd::Settled(bound), frame);
+                    };
+                    if Instant::now() >= settle_deadline {
+                        let end = SettleEnd::Timeout {
+                            generation: bound.generation,
+                            probe_seq: bound.probe.seq,
+                            timing: SettleTiming {
+                                bound: "timeout",
+                                reason: Some(reason.to_string()),
+                                ..bound.timing
+                            },
+                        };
+                        break (end, None);
+                    }
+                };
                 let (settled_probe, g1, p1, settle_timing) = match settled {
                     SettleEnd::Settled(settled) => (
                         Some(settled.probe.clone()),
@@ -15182,7 +15232,7 @@ fn interactive_serve(
                     evidence.push(reply);
                     continue;
                 }
-                let capture = match capture_c1(live, frames_dir, &mut captures) {
+                let capture = match write_capture(bound_frame, frames_dir, &mut captures) {
                     // ROT8b: a finished task never publishes a capture, even if
                     // the compositor still holds a stale buffer of the
                     // destroyed window (it would be the dead window's pixels
