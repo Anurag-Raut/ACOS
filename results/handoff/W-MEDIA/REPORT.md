@@ -186,7 +186,7 @@ Changed assertions:
 - **Element Classic** starts `MainActivity` and `OnboardingActivity` in an endless loop, and stops before the first live frame. This belongs to the `v0110/start-flags` branch.
 - **`MediaRouter2`** and the volume of a global route are refused by name.
 - **Effects and the microphone** are refused by name.
-- **A stopped Session can hang.** One Session Controller did not exit after a stop signal. A thread of it and a thread of VLC waited for an answer of the shared storage mount, which that same process serves. An abort of the FUSE connection ended both. It occurred once and belongs to the shared storage work.
+- **A stopped Session can hang.** Six Session Controllers of VLC Sessions did not exit fully after a stop signal or a destroy. A last thread (`acos-live-view`, `shared-storage` or the main program) waited in the kernel for an answer of the shared storage mount, which the same process serves. An abort of the FUSE connection (`/sys/fs/fuse/connections/<n>/abort`) ended all six. The cause is not found. It belongs to the shared storage work.
 
 ## Risks
 
