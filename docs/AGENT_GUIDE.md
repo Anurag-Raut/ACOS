@@ -2015,31 +2015,43 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   A scenario seeds before boot with `launch.app_files[]`. The `shared_put`,
   `shared_ls`, `shared_read` and `shared_rm` ops act as the shell on the
   Session's private shared storage volume (`/storage/emulated/0`).
-* **Shared storage is Session-private and served through MediaStore and the
-  agent API.** The Session owns `/storage/emulated/0` through a private volume
-  at `<app data>.storage/@shared/volume` with the API 34 default directories;
-  no Host folder is exposed. The in-process MediaStore provider
-  (`content://media/...`) serves images, audio, video, files and downloads with
-  scoped-storage path rules, and the Settings all-files switch and
-  `system.permissions` control grant or revoke op 92
-  (`MANAGE_EXTERNAL_STORAGE`). Guest libc path calls are **not** intercepted
-  for the shared volume: the `bwrap` sandbox still mounts only the per-package
-  view at `/storage/emulated/0`, so the scoped rules apply to MediaStore
-  transactions and agent `shared_*` operations, not to direct app `open(2)`
-  calls. A later change needs a per-caller interception layer such as a
-  filtered FUSE view. A package without a provisioned view gets `unmounted`,
-  and `mkdirs` fails honestly.
+* **Shared storage is one private volume per Session.** `/storage/emulated/0`
+  (also `/sdcard`) is a FUSE mount of the volume at
+  `<app data>.storage/@shared/volume`. No Host folder is in it. Each Guest App
+  Process has its own mount, so the volume knows the caller of each operation:
+  `java.io.File`, libc, a raw syscall and a child process follow the same rules
+  and get the errno of the API 34 `MediaProvider`. An app without a permission
+  uses its own files in the standard folders, `READ_MEDIA_*` adds the media of
+  other apps, and all-files access opens the volume. The MediaStore provider
+  (`content://media/...`) shows the same files with the same owners.
+* **Change a storage permission during the run** with `system.permissions`
+  `grant` or `revoke`, also for `android.permission.MANAGE_EXTERNAL_STORAGE`, or
+  with the switch in the Settings app (attach `system.settings`; without it an
+  app gets `ActivityNotFoundException` for the all-files screen). The next path
+  operation uses the new state. A descriptor that is open keeps its access.
+  Android stops the app when all-files access is revoked; ACOS keeps it alive,
+  so restart it with `acos_reset {"scope": "task"}` to test that path. That reset
+  also clears the grants.
+* **Limits of shared storage.** ACOS does not read the tags or the EXIF data of a
+  file: columns such as `duration`, `artist` and `width` are `NULL`, and location
+  data in a picture is not removed for an app without `ACCESS_MEDIA_LOCATION`. A
+  query of audio artists, albums, genres or playlists is empty while the caller
+  can see no audio, and `UNSUPPORTED_ANDROID_API` after that. `FileObserver` sees
+  only the changes of its own process. Two processes that map one file with
+  `MAP_SHARED` do not see each other's writes. A file that the agent adds sends no
+  observer message to the app. The directory tree picker is not available.
+* **When the Host allows no FUSE mount** (no `/dev/fuse`, or no unprivileged user
+  namespaces, as in many containers), and with the opt-in Host Zygote
+  (`ACOS_ART_ZYGOTE=on`), an app sees only a read-only `/storage/emulated/0` with
+  its own `Android/data/<package>`. MediaStore and the agent operations still
+  work. The launcher writes `shared storage has no FUSE mount on this Host` to its
+  log.
 * **External app files are Session-private.** Each Session provisions its own
   `/storage/emulated/0/Android/data/<package>/{files,cache}` tree for
-  `getExternalFilesDir()` and `getExternalCacheDir()`. `/storage/emulated/0` is a
-  read-only package view, only the package `files` and `cache` subtrees are
-  writable, and the per-run Landlock plan grants no broader storage write root.
-  Parent writes, sibling packages, symlink escapes and other Sessions cannot
-  read or write the package tree. `reset` scope `task` preserves this tree with
-  app data; `app`, `data` and `all` clear it. The persistent Host Zygote
-  (`ACOS_ART_ZYGOTE=on`) mounts the same view in each child: the volume reports
-  `mounted` and `mkdirs` creates real directories. Only a child mount test covers
-  that path; no app-level storage scenario ran under the Host Zygote.
+  `getExternalFilesDir()` and `getExternalCacheDir()`. It is a native bind mount
+  inside the shared volume, so it costs no FUSE request. Other packages and other
+  Sessions cannot read or write it. `reset` scope `task` preserves this tree with
+  app data; `app`, `data` and `all` clear it.
 * **v0.8.0 reset-scope migration**: `task` is now the CLI default and preserves
   app data. Existing clean-state automation that relied on bare `acos session
   reset` wiping data must pass `--scope all` (or `--scope app`). For 0.7

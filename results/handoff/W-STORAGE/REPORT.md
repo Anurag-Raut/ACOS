@@ -1,146 +1,154 @@
 # W-STORAGE report
 
-Branch: `v0110/shared-storage` (base `1fab6b7cb`).
+Branch: `v0110/shared-storage`. Part A made the volume, the MediaStore provider,
+the Settings switch and the agent file operations; none of it had run live. Part
+B added direct file paths, ran everything live and corrected part A.
 
 ## Summary
 
-| Area | State | Notes |
+| Area | State |
+|---|---|
+| Direct paths (`/storage/emulated/0`, `/sdcard`), Java and native | Works live, with the API 34 rules and errno values |
+| Grant and revoke during the run | Works live; the next path operation uses the new state |
+| MediaStore and paths show the same files and owners | Works live |
+| Part A scenarios | 6 of 6 pass, 6 of 6 negative twins fail with the stated code, after the corrections below |
+| New path scenarios | 2 of 2 pass, 2 of 2 negative twins fail as stated |
+| Real apps | Material Files, AnkiDroid, Vinyl Music Player pass; Markor passes with the grant from `system.permissions`, its own permission screen flow fails (see Remains) |
+| Hard limits | Proved by `crates/acos-art/tests/shared_mount.rs` and live kills |
+| Cost when unused | No thread, no process, no measurable time or memory; two descriptors |
+
+## Design
+
+| Option | Cost | Result |
 |---|---|---|
-| Session-shared volume | Done | Private `<app data>.storage/@shared/volume` with API 34 default directories; no Host folder. Created lazily on first access. |
-| Scoped-storage path rules | Done for served paths | Rust policy mirrors AOSP ownership, media permissions, legacy mode, all-files access, placement, sanitization and symlink escape. |
-| Per-app syscall enforcement | Not implemented | Guest libc calls stay on the package view at `/storage/emulated/0`; `bwrap` has no FUSE or syscall interception for the shared volume. Direct file access is not claimed to be enforced. |
-| MediaStore provider | Done (subset) | In-process provider under `content://media` over the shared index; query, insert, update, delete, `IS_PENDING`, `openFile`, observers and `scan_file`/`scan_volume`. |
-| All-files access (op 92) | Done | AppOps `setMode`/`setUidMode`, `Environment.isExternalStorageManager()`, Settings switches for both actions, `system.permissions` grant/revoke. |
-| Agent shared-storage files | Done | `shared_put`, `shared_ls`, `shared_read`, `shared_rm` on `acos_files` and `acos session files shared-*`; shell rights, `scope: "shared"`. |
-| Picker family | Done for single files; tree refused | `OPEN_DOCUMENT`, `CREATE_DOCUMENT`, `PICK_IMAGES`, `GET_CONTENT`, `PICK` captured; `OPEN_DOCUMENT_TREE` refused with `IllegalStateException` and a capability prompt. |
-| Fixtures and scenarios | Sources written; local build OK; live NOT RUN | `storage-probe`, `storage-second`, `picker-probe`, Settings all-files switches, 6 positive scenarios and 6 negative twins. |
-| Zero cost when unused | Done for threads, processes, guest classes, volume and SQLite | No listener, thread, provider process, guest class load, boot step, volume directory or SQLite open until first access. A small in-process provider entry is registered with the session's content providers. |
+| 1. FUSE server, one mount per Guest App Process | A helper before `bwrap`, a small FUSE server | **Chosen.** The mount names the caller. Java, libc, raw syscalls, `mmap` and child processes cannot go around it |
+| 2. Path rules in `artshim.c` | Most file functions of libc, plus directory and descriptor emulation | Rejected. Static code and raw syscalls go around it |
+| 3. Bind mounts by permission | Smallest | Rejected. No owner per file, no live revoke, no MediaStore owner |
 
-## Design and implementation
-
-### Volume and state
-
-`crates/acos-services/src/shared_storage/` owns one per-Session state and one
-SQLite index beside the private volume root. `paths.rs` mirrors the `*ForFuse`
-path rules of API 34 `MediaProvider` and `AccessChecker`; `index.rs` stores
-MediaStore rows, query options, selection, sort order, updates, deletes and
-written-file refresh. The session binds the state to its private storage root at
-launch, but creates no directory and opens no database until the first access.
-
-### Sandbox limit
-
-The current `bwrap` sandbox mounts only the per-package view at
-`/storage/emulated/0`. It owns no FUSE mount or syscall interception for the
-shared volume. Mounting the shared volume read-write into every app would break
-scoped-storage isolation. This change therefore does **not** mount the shared
-volume into the guest and does **not** claim that direct libc path access is
-enforced by the Android rules. The Rust policy, MediaStore provider and agent
-file operations use the shared volume; the limitation is also documented in
-`docs/AGENT_GUIDE.md`. A later change needs a per-caller interception layer,
-such as a filtered FUSE view or a controlled mount per caller.
-
-### MediaStore provider
-
-The stock MediaProvider module requires the provider APK, its FUSE daemon and
-framework hooks that are not part of the current Session Controller, so the
-provider is a small in-process service registered for `content://media`.
-Rows live in the SQLite index and are created on first insert or scan. Supported
-collections are images, audio, video, files and downloads. Query supports the
-22 MediaStore columns listed in `media_provider.rs`, selection, selection args,
-sort order, limit and offset. Insert, update, delete, `IS_PENDING`, `openFile`
-and `openAssetFile` follow API 34 rules; `openFile` failures answer
-`FileNotFoundException`. Insert, update and delete publish content-observer
-notifications. `call("scan_file")` adds a visible shared file to the index;
-`scan_volume` returns an empty bundle; every other provider call returns
-`UNSUPPORTED_ANDROID_API`. Unknown projection columns and unsupported values
-return Android-style errors, not empty success. Thumbnails, transcoding and
-other MediaProvider extensions are not implemented.
-
-### All-files access
-
-`appops` op 92 (`MANAGE_EXTERNAL_STORAGE`) reads the one permission store.
-`AppOpsService::setMode` and `setUidMode` update the store entry for the
-session's package, and `Environment.isExternalStorageManager()` reads it.
-`com.android.settings` answers `ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION`
-with a per-app switch (id `settings_all_files_switch`) and
-`ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION` with one switch per installed
-package; toggling calls hidden `AppOpsManager.setMode(String, int, String, int)`
-for the literal op `"android:manage_external_storage"`. `system.permissions`
-`grant` and `revoke` accept `android.permission.MANAGE_EXTERNAL_STORAGE` beside
-the runtime permissions.
-
-### Agent files
-
-`acos_files` adds `shared_put`, `shared_ls`, `shared_read` and `shared_rm`.
-Paths are relative to `/storage/emulated/0`; parent directories are created for
-`shared_put`; `overwrite: true` is needed to replace an existing file; `..`,
-absolute paths and symlinks are refused. The operations act as
-`StorageCaller::shell()` and never expose a Host path. The CLI exposes the same
-four operations as `acos session files shared-put|shared-ls|shared-read|shared-rm`.
-MCP schemas stay closed, and `docs/AGENT_API.md`, `docs/AGENT_GUIDE.md` and
-`docs/MCP.md` describe the operations.
-
-### Picker family
-
-`ACTION_PICK_IMAGES` is capture-eligible beside the existing single-file picker
-actions, `ACTION_OPEN_DOCUMENT_TREE` is answered with `IllegalStateException`
-and a capability prompt naming the missing DocumentsUI tree provider. The
-picker provider keeps serving selected single files through
-`content://com.acos.picker/...`.
-
-### Fixtures and scenarios
-
-Fixture sources: `fixtures/apps/storage-probe`, `fixtures/apps/storage-second`,
-`fixtures/apps/picker-probe`, and the Settings all-files switch in
-`fixtures/apps/settings`. They are registered in `tools/build/build-apps.sh`
-and build locally with `bash tools/build/build-apps.sh`.
-
-Positive scenarios: `storage-download-roundtrip`, `storage-empty-music`,
-`storage-second-app-refused`, `storage-all-files-granted`,
-`storage-all-files-settings` (the AnkiDroid permission path) and
-`storage-picker-family`.
-
-Negative twins under `scenarios/negative/`: `storage-download-roundtrip-wrong`,
-`storage-empty-music-wrong`, `storage-second-app-refused-wrong`,
-`storage-all-files-granted-wrong`, `storage-all-files-settings-wrong` and
-`storage-picker-family-wrong`.
-
-## Tests run
-
-- `cargo test -p acos-services --lib shared_storage::` — 7 passed, 0 failed.
-- `cargo test -p acos-services --lib media_provider::` — 2 passed, 0 failed.
-- `cargo test -p acos-protocol --test scenarios every_checked_in_scenario_parses_and_validates` with `ACOS_ALLOW_ART_SKIP=1` (only the new fixtures were built locally; unrelated fixture APKs were absent and counted skipped by the test) — 1 passed, 0 failed; all 12 new scenarios parse and validate.
-- Earlier focused suites on this branch: `acos-services` unit tests for intents, capability prompts, shared storage and media provider; `acos-cli` `files_verb`; `acos-services` `modules_doc`; `acos-mcp` `docs` and `documentation_args`.
-- Fixture build: `ACOS_BUILD_ONLY=storage-probe`, `ACOS_BUILD_ONLY=storage-second`, `ACOS_BUILD_ONLY=picker-probe`, `ACOS_BUILD_ONLY=settings` all produced APKs locally (build output is not committed).
-
-## Live runs: NOT RUN
-
-The shared v0110 `LIVE-OK` gate file was absent, so no live ACOS session
-or scenario was run. After the gate file exists, run:
-
-```sh
-bash tools/build/build-apps.sh
-tools/art-runtime/run-exclusive.sh --task W-STORAGE -- tools/guard/guarded.sh --mem 12G --time 300 -- cargo run --release -p acos-cli -- verify scenarios/storage-download-roundtrip.yaml --engine art --artifacts out/storage-download-roundtrip --overwrite --json
-tools/art-runtime/run-exclusive.sh --task W-STORAGE -- tools/guard/guarded.sh --mem 12G --time 300 -- cargo run --release -p acos-cli -- verify scenarios/storage-empty-music.yaml --engine art --artifacts out/storage-empty-music --overwrite --json
-tools/art-runtime/run-exclusive.sh --task W-STORAGE -- tools/guard/guarded.sh --mem 12G --time 300 -- cargo run --release -p acos-cli -- verify scenarios/storage-second-app-refused.yaml --engine art --artifacts out/storage-second-app-refused --overwrite --json
-tools/art-runtime/run-exclusive.sh --task W-STORAGE -- tools/guard/guarded.sh --mem 12G --time 300 -- cargo run --release -p acos-cli -- verify scenarios/storage-all-files-granted.yaml --engine art --artifacts out/storage-all-files-granted --overwrite --json
-tools/art-runtime/run-exclusive.sh --task W-STORAGE -- tools/guard/guarded.sh --mem 12G --time 300 -- cargo run --release -p acos-cli -- verify scenarios/storage-all-files-settings.yaml --engine art --artifacts out/storage-all-files-settings --overwrite --json
-tools/art-runtime/run-exclusive.sh --task W-STORAGE -- tools/guard/guarded.sh --mem 12G --time 300 -- cargo run --release -p acos-cli -- verify scenarios/storage-picker-family.yaml --engine art --artifacts out/storage-picker-family --overwrite --json
+```text
+cgroup / network wrappers -> acos-art storage-exec -> bwrap -> guest
+                                   |  FUSE descriptor
+                                   v
+                        Session Controller peer loop --first request--> thread
 ```
 
-Also run each `scenarios/negative/storage-*-wrong.yaml` with `--overwrite` and
-confirm `expectation: fail` with the stated error code, and run
-`cargo test -p acos-mcp --test guide` when a built `acos` binary is present.
+The helper mounts FUSE, binds the package's own `Android/data/<package>` natively
+over it, sends the descriptor and becomes `bwrap`. The server
+(`crates/acos-services/src/shared_storage/fuse.rs`) asks the path rules with the
+grants of that moment.
 
-## Remains and risks
+## Sandbox change
 
-- Direct guest `open(2)` scoped-storage enforcement is not implemented; apps
-  still see only their private package view through libc.
-- Live ART behavior of MediaStore, AppOps op 92, Settings switches and the
-  scenarios is unverified until the live gate opens.
-- The Settings switch relies on the hidden framework signature
-  `AppOpsManager.setMode(String, int, String, int)`.
-- The MediaStore provider is a focused subset, not stock MediaProvider.
-- Release metrics were not measured. Expected impact: zero idle memory, CPU,
-  threads or boot time when unused; first use creates one private volume and
-  one small SQLite index per Session.
+- One user namespace (own uid and gid only) and one mount namespace are added
+  outside of `bwrap`. No privilege, no setuid program.
+- `/storage/emulated` is a read-only tmpfs with the FUSE mount
+  (`nosuid,nodev,noexec`) at `0`. It replaces the read-only package view.
+- Landlock has one more writable root: `/storage/emulated/0`.
+- seccomp has no change. The guest has no `/dev/fuse` descriptor.
+- `ANDROID_STORAGE` is `/storage` (it was `/data`), `EXTERNAL_STORAGE` is
+  `/sdcard`, and `/sdcard`, `/mnt/sdcard` and `/storage/self/primary` are links.
+- If a step fails, `bwrap` starts with the old read-only package view.
+
+## Hard limits
+
+`cargo test -p acos-art --test shared_mount`, 3 passed. The guest is a shell in the
+same helper and the same storage arguments as an app:
+
+- `..`, symbolic links, hard links, a link that the test planted in the volume,
+  `rename` from the package directory, `/proc/self/fd`, `/proc/1/root`,
+  `/proc/self/cwd`, `mount` and `umount` do not reach a Host folder. No mount
+  shows in the mount table of the Host.
+- Server gone: `ENOTCONN`, and the guest continues. Server slow: the call waits,
+  and a killed guest ends at once.
+
+Live, after `destroy`, `kill -9` of the guest, of the Session Controller and of
+the daemon: no process, no mount and no FUSE connection stays.
+
+The review of the server closed two gaps: a name such as `..` in a FUSE request
+is refused, and the setup socket is removed when the mount fails. The server also
+takes only a `/dev/fuse` descriptor.
+
+## Cost when unused
+
+`counter.apk`, 10 alternating launches of each variant, two rounds, warm daemon:
+
+| Variant | Launch median (ms) | Processes | Threads | Descriptors |
+|---|---|---|---|---|
+| v0.10.0 | 305 / 313 | 4 | 35 | 99 |
+| This build, mount off | 312 / 310 | 4 | 35 | 99 |
+| This build, mount on | 310 / 319 | 4 | 35 | 101 |
+
+Memory (PSS of the Session): 107.8 / 107.4 MiB with the mount off and 107.7 /
+107.6 MiB with it on. v0.10.0 shows 220 MiB, but the two variants of this build
+share pages with each other and v0.10.0 does not, so that is not a gain.
+
+Paid before the first access, per app process: one `exec` of `acos-art`, two
+namespaces, two mounts and one socket message (287 µs in the prototype, below the
+noise of a launch), and one descriptor. Per Session: one epoll descriptor. The
+first version also started the server thread in every launch, because of one
+`stat` of the mount root; the helper now caches that answer.
+
+The speed of large reads and writes through FUSE is not measured.
+
+## Corrections to part A
+
+- MediaStore selection, sort, group and limit run in SQLite on the rows that the
+  caller may see. The hand-written parser refused most columns.
+- `openTypedAssetFile` was missing, so `openInputStream` always failed.
+- `scan_file` never found a file and returned the URI under a wrong key.
+- The first query failed until something else had opened the volume.
+- Playlist, artist, album and genre queries failed. Vinyl Music Player showed its
+  crash dialog for this.
+- An update or a delete touches only rows that the caller may write; an item of
+  another app is a `SecurityException`.
+- Any app could give itself all-files access with `setMode`. Now only the system,
+  the shell and the Settings app can.
+- The scenarios put `text` beside `selector` in `wait_for`, where the parser
+  ignores it. Those waits checked nothing.
+- `/sdcard` of the adb file commands is now the shared volume.
+
+Two faults outside of storage blocked the apps and are fixed: an app that shows a
+dialog in `onCreate` had the dialog below its window, and two processes that
+attach at the same time could get each other's start sequence.
+
+## Changed contracts and assertions
+
+- `appops_checks`: an app's own `setMode` of op 92 must now fail.
+- `landlock` test: `/storage/emulated/0` is now an allowed root;
+  `/storage/emulated` and `/storage/emulated/0/Download` are refused.
+- `external-app-files`: the old read-only view was stricter than Android. An app
+  may write in all of its own `Android/data/<package>`, and a list of
+  `Android/data` is empty. The scenario now checks that the directory above the
+  package is denied. This follows the AOSP source; it was not run on an emulator.
+
+## Remains
+
+- **Markor permission screen.** Markor opens the all-files screen and a runtime
+  dialog together. When the dialog ends, ACOS resumes Markor and not the Settings
+  screen above it, because a result always resumes its caller. The fix belongs in
+  `AtmsState::deliver_result`. The grant from `system.permissions` works.
+- Android stops an app when all-files access is revoked. ACOS keeps it alive.
+- `acos_reset` scope `task` clears the grants.
+- `wait_for` still ignores unknown keys. Scenarios outside of this task have the
+  same mistake (`theme-*`, `emu-*`, `activity-theme-override`,
+  `requested-orientation-rotate`), so some of their waits check nothing.
+- Tags, thumbnails from metadata and EXIF redaction, `FileObserver` across
+  processes, `MAP_SHARED` across processes, observer messages for agent files, and
+  the directory tree picker are not available.
+- Hosts without unprivileged FUSE, and the opt-in Host Zygote, keep the read-only
+  package view.
+
+## Bypasses
+
+None is known for path access. A descriptor that is open keeps its access after a
+revoke, as on Android.
+
+## Tests
+
+`acos-services` complete (1685 passed; the 19 `microg_identity` tests passed after
+the local microG files were linked), `acos-art --lib` 348, `acos-art --test
+shared_mount` 3, `acos-wm` and `acos-binder-peer` complete, `acos-cli --bins` 457,
+`acos-protocol`, `acos-apk`, and the `acos-mcp` document tests. One
+`authorized_processes` test failed once (`Connection refused` at start) and then
+passed 12 of 12 times. Regression scenarios: dialogs, windows, two processes,
+reset and `external-app-files` pass.
