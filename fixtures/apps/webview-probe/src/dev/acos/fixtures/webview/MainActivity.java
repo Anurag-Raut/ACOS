@@ -1,6 +1,7 @@
 package dev.acos.fixtures.webview;
 
 import android.app.Activity;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Process;
 import android.util.Log;
@@ -9,6 +10,10 @@ import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebMessage;
+import android.webkit.WebMessagePort;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -17,6 +22,8 @@ import android.view.accessibility.AccessibilityNodeProvider;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+
+import java.io.InputStream;
 
 /**
  * WV6 end-to-end probe: two real WebViews, two real pages, one engine.
@@ -871,6 +878,168 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
+    private static String unquote(String value) {
+        if (value == null) {
+            return "null";
+        }
+        if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+            return value.substring(1, value.length() - 1);
+        }
+        return value;
+    }
+
+    private static String mimeFor(String path) {
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+            return "text/html";
+        }
+        if (lower.endsWith(".css")) {
+            return "text/css";
+        }
+        if (lower.endsWith(".js")) {
+            return "text/javascript";
+        }
+        if (lower.endsWith(".txt")) {
+            return "text/plain";
+        }
+        if (lower.endsWith(".svg")) {
+            return "image/svg+xml";
+        }
+        return "application/octet-stream";
+    }
+
+    private void runHybrid() {
+        final LinearLayout root = statusRoot();
+        final String origin = "https://localhost";
+        final ProbeWebView wv = new ProbeWebView(this, "hybrid", origin + "/index.html");
+        wv.setId(R.id.webview);
+        wv.getSettings().setJavaScriptEnabled(true);
+        final java.util.HashMap<String, String> emptyHeaders = new java.util.HashMap<>();
+        final boolean[] finished = {false};
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                if (!"https".equals(uri.getScheme()) || !"localhost".equals(uri.getHost())) {
+                    append("hybrid bypass " + request.getMethod() + " " + uri
+                            + " main=" + request.isForMainFrame());
+                    return null;
+                }
+                String path = uri.getPath();
+                if (path == null || path.isEmpty()) {
+                    path = "/";
+                }
+                if (path.contains("..")) {
+                    append("hybrid traversal denied path=" + path);
+                    return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden",
+                            emptyHeaders,
+                            new java.io.ByteArrayInputStream("forbidden".getBytes()));
+                }
+                String asset = path.startsWith("/") ? path.substring(1) : path;
+                if (asset.isEmpty()) {
+                    asset = "index.html";
+                }
+                try {
+                    InputStream in = getAssets().open("hybrid/" + asset);
+                    append("hybrid intercept " + request.getMethod() + " " + path
+                            + " main=" + request.isForMainFrame() + " status=200");
+                    return new WebResourceResponse(mimeFor(asset), "utf-8", 200, "OK",
+                            emptyHeaders, in);
+                } catch (java.io.IOException e) {
+                    append("hybrid intercept " + request.getMethod() + " " + path
+                            + " main=" + request.isForMainFrame() + " status=404");
+                    return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found",
+                            emptyHeaders,
+                            new java.io.ByteArrayInputStream(("missing:" + path).getBytes()));
+                }
+            }
+
+            @Override
+            public void onPageFinished(final WebView view, String url) {
+                append("hybrid page finished " + url);
+                waitReady(view, 0);
+            }
+
+            private void waitReady(final WebView view, final int n) {
+                view.evaluateJavascript("String(window.__ready === true)", value -> {
+                    if ("\"true\"".equals(value) || "true".equals(value)) {
+                        startChannel(view);
+                    } else if (n < 100) {
+                        view.postDelayed(() -> waitReady(view, n + 1), 100);
+                    } else {
+                        append("hybrid TIMEOUT waiting ready");
+                    }
+                });
+            }
+
+            private void startChannel(final WebView view) {
+                final WebMessagePort[] channel = view.createWebMessageChannel();
+                channel[0].setWebMessageCallback(new WebMessagePort.WebMessageCallback() {
+                    @Override
+                    public void onMessage(WebMessagePort port, WebMessage message) {
+                        String data = message.getData();
+                        append("hybrid port app<-page " + data);
+                        if ("page-ready".equals(data)) {
+                            new android.os.Handler(android.os.Looper.getMainLooper())
+                                    .post(() -> channel[0].postMessage(
+                                            new WebMessage("app-on-port")));
+                        } else if (data.startsWith("page-reply:")) {
+                            finishHybrid(view, finished);
+                        }
+                    }
+                });
+                view.postWebMessage(new WebMessage("blocked"), Uri.parse("https://wrong.example"));
+                view.postWebMessage(
+                        new WebMessage("hello-from-app", new WebMessagePort[] {channel[1]}),
+                        Uri.parse(origin));
+                view.postDelayed(() -> {
+                    if (!finished[0]) {
+                        append("hybrid TIMEOUT waiting port reply");
+                    }
+                }, 12000);
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        setContentView(root);
+    }
+
+    private void finishHybrid(WebView view, boolean[] finished, int attempt) {
+        if (finished[0]) {
+            return;
+        }
+        if (attempt >= 50) {
+            append("hybrid TIMEOUT waiting frame");
+            return;
+        }
+        view.evaluateJavascript(
+                "(function(){var f=document.getElementById('f');var fc='pending';"
+                + "try{var d=f&&f.contentDocument;var el=d&&d.getElementById('fh');"
+                + "if(el&&el.textContent){fc=el.textContent;}}catch(e){fc='err';}"
+                + "return 'css='+getComputedStyle(document.getElementById('styled')).color"
+                + "+' module='+window.__module"
+                + "+' fetch='+window.__fetch"
+                + "+' missing='+window.__missing"
+                + "+' frame='+fc"
+                + "+' blocked='+window.__blocked"
+                + "+' fromApp='+window.__fromApp"
+                + "+' portFromApp='+window.__portFromApp"
+                + "+' outside='+window.__outside;})()",
+                value -> {
+                    String shown = unquote(value);
+                    if (shown.contains("frame=pending")) {
+                        view.postDelayed(() -> finishHybrid(view, finished, attempt + 1), 100);
+                        return;
+                    }
+                    finished[0] = true;
+                    append("hybrid summary " + shown);
+                    append("hybrid done");
+                });
+    }
+
+    private void finishHybrid(WebView view, boolean[] finished) {
+        finishHybrid(view, finished, 0);
+    }
+
     private LinearLayout statusRoot() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -1036,6 +1205,10 @@ public class MainActivity extends Activity {
         }
         if (getIntent() != null && "nav".equals(getIntent().getStringExtra("arm"))) {
             runNav();
+            return;
+        }
+        if (getIntent() != null && "hybrid".equals(getIntent().getStringExtra("arm"))) {
+            runHybrid();
             return;
         }
         if (getIntent() != null && "cache".equals(getIntent().getStringExtra("arm"))) {

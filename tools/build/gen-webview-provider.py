@@ -892,6 +892,10 @@ def main() -> int:
                 "        mCore.addJavascriptInterface(p0, p1);",
             "removeJavascriptInterface(Ljava/lang/String;)":
                 "        mCore.removeJavascriptInterface(p0);",
+            "createWebMessageChannel()":
+                "        return mCore.createWebMessageChannel();",
+            "postMessageToMainFrame(Landroid/webkit/WebMessage;Landroid/net/Uri;)":
+                "        mCore.postMessageToMainFrame(p0, p1);",
             "reload()": "        mCore.reload();",
             "stopLoading()": "        mCore.stopLoading();",
             "destroy()": "        mCore.destroy();",
@@ -979,6 +983,25 @@ def main() -> int:
         ("WebViewChromiumFactoryProvider", factory),
     ):
         ok &= write(os.path.join(SRC, PKG_DIR, name + ".java"), src, check)
+
+    ok &= write(
+        os.path.join(STUBS, "WebMessagePort.java"),
+        """package android.webkit;
+
+public abstract class WebMessagePort {
+    public WebMessagePort() {}
+    public abstract void postMessage(WebMessage message);
+    public abstract void close();
+    public abstract void setWebMessageCallback(WebMessageCallback callback);
+    public abstract void setWebMessageCallback(WebMessageCallback callback, android.os.Handler handler);
+    public static abstract class WebMessageCallback {
+        public WebMessageCallback() {}
+        public void onMessage(WebMessagePort port, WebMessage message) {}
+    }
+}
+""",
+        check,
+    )
 
     ws_impl, ws_members = websettings_spec()
     ok &= write(

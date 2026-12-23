@@ -1559,9 +1559,9 @@ fn javascript_bridge_replies_return_to_calling_frame() {
 window.__main='pending';
 window.__frame='pending';
 window.addEventListener('message',function(e){if(e.data&&e.data.frame){window.__frame=e.data.frame;}});
-window.testBridge.ping('main').then(function(v){window.__main=v;},function(e){window.__main='err:'+e;});
+window.__main=window.testBridge.ping('main');
 </script>
-<iframe srcdoc="<script>window.testBridge.ping('iframe').then(function(v){parent.postMessage({frame:v},'*');},function(e){parent.postMessage({frame:'err:'+e},'*');});</script>"></iframe>
+<iframe srcdoc="<script>parent.postMessage({frame:window.testBridge.ping('iframe')},'*');</script>"></iframe>
 </body></html>"#;
     guest
         .call(

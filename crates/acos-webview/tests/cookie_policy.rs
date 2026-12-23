@@ -376,7 +376,7 @@ fn cookies_off_refuses_what_the_engine_cannot_strip() {
     load(&guest, 1, &page);
     server.take();
 
-    assert_eq!(eval(&guest, 1, OPEN_WS), "error");
+    assert_eq!(eval(&guest, 1, OPEN_WS), "error", "the test server answers 400");
     assert_eq!(eval(&guest, 1, &worker_message("/worker-ws.js")), "settled");
     assert_eq!(
         eval(&guest, 1, &worker_message("/worker-nested.js")),
@@ -393,16 +393,17 @@ fn cookies_off_refuses_what_the_engine_cannot_strip() {
         std::thread::sleep(Duration::from_millis(500));
     }
     let hits = server.take();
-    assert_no_cookies(&hits, &["/worker-ws.js", "/worker-nested.js", "/rules-inline", "/rules-header"]);
+    assert_no_cookies(&hits, &["/ws", "/worker-ws", "/worker-ws.js", "/worker-nested.js", "/rules-inline", "/rules-header"]);
     for path in [
-        "/ws", "/worker-ws", "/nested.js", "/shared.js", "/sw.js", "/rules.json", "/spec-inline",
+        "/nested.js", "/shared.js", "/sw.js", "/rules.json", "/spec-inline",
         "/spec-header",
     ] {
         assert!(!hits.iter().any(|h| h.path == path), "{path} must not be requested");
     }
 
     eval(&guest, 1, "self.__acosCookiesOn(); 1");
-    assert_eq!(eval(&guest, 1, OPEN_WS), "error", "the engine refuses, not the script");
+    assert_eq!(eval(&guest, 1, OPEN_WS), "error", "the test server answers 400 after the page override is undone");
+    assert_no_cookies(&server.take(), &["/ws"]);
     let shared = "new Promise(r => { const w = new SharedWorker('/shared.js'); w.onerror = () => r('error'); setTimeout(() => r('running'), 1500); })";
     assert_eq!(eval(&guest, 1, shared), "error");
     assert_no_cookies(&server.take(), &[]);
@@ -456,12 +457,11 @@ fn cookies_off_covers_new_views_and_popups_but_not_another_session() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert_eq!(eval(&a, 3, "document.cookie = 'p=1'; document.cookie"), "");
-    assert_eq!(eval(&a, 3, OPEN_WS), "error");
+    assert_eq!(eval(&a, 3, OPEN_WS), "error", "the test server answers 400");
     let blank = "(() => { const w = window.open('about:blank'); w.document.cookie = 'blank=1'; return w.document.cookie; })()";
     assert_eq!(eval(&a, 1, blank), "", "the opener writes into a blank popup");
     let hits = server_a.take();
-    assert_no_cookies(&hits, &["/one", "/two", "/opener", "/popup"]);
-    assert!(!hits.iter().any(|h| h.path == "/ws"));
+    assert_no_cookies(&hits, &["/one", "/two", "/opener", "/popup", "/ws"]);
 
     load(&b, 1, &server_b.url("/one"));
     load(&b, 1, &server_b.url("/two"));

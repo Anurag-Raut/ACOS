@@ -36,6 +36,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -59,21 +60,30 @@ import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebMessage;
+import android.webkit.WebMessagePort;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -83,6 +93,8 @@ public final class WebViewChromiumCore {
     static final String TAG = "ACOSWvProvider";
 
     private static final AtomicInteger NEXT_VIEW = new AtomicInteger();
+    private static final AtomicInteger NEXT_LOCAL_CHANNEL = new AtomicInteger();
+    private static final int MAX_INTERCEPT_BODY = 8 * 1024 * 1024;
 
     private final AcosWebViewTransport.Transport mTransport;
     /** The framework's provider seam (`WebView.PrivateAccess`), as AwContents. */
@@ -96,9 +108,14 @@ public final class WebViewChromiumCore {
     private final java.util.concurrent.atomic.AtomicInteger mFrameDrawLogs =
             new java.util.concurrent.atomic.AtomicInteger();
     private final Map<String, JavascriptInterfaceBridge> mInterfaces = new ConcurrentHashMap<>();
+    private final Map<String, MessagePort> mPorts = new ConcurrentHashMap<>();
+    private final Map<String, Listener> mListeners = new ConcurrentHashMap<>();
+    private final Map<Long, ScriptRecord> mScripts = new ConcurrentHashMap<>();
+    private final AtomicLong mScriptSeq = new AtomicLong();
 
     private volatile WebView mWebView;
     private volatile WebViewClient mClient;
+    private volatile boolean mInterceptAll;
     private volatile WebChromeClient mChromeClient;
     private volatile DownloadListener mDownloadListener;
     private volatile WebSettingsChromium mSettings;
@@ -321,6 +338,48 @@ public final class WebViewChromiumCore {
 
     void setWebViewClient(WebViewClient client) {
         mClient = client;
+        boolean intercept = overridesShouldIntercept(client);
+        if (intercept == mInterceptAll) {
+            return;
+        }
+        mInterceptAll = intercept;
+        if (mCreated) {
+            sendInterceptAll(intercept);
+        }
+    }
+
+    private static boolean overridesShouldIntercept(WebViewClient client) {
+        if (client == null) {
+            return false;
+        }
+        Class<?> type = client.getClass();
+        try {
+            if (type.getMethod("shouldInterceptRequest", WebView.class, WebResourceRequest.class)
+                    .getDeclaringClass() != WebViewClient.class) {
+                return true;
+            }
+        } catch (NoSuchMethodException ignored) {
+        }
+        try {
+            if (type.getMethod("shouldInterceptRequest", WebView.class, String.class)
+                    .getDeclaringClass() != WebViewClient.class) {
+                return true;
+            }
+        } catch (NoSuchMethodException ignored) {
+        }
+        return false;
+    }
+
+    private void sendInterceptAll(boolean enabled) {
+        JSONObject params = params();
+        try {
+            params.put("view", mView);
+            params.put("enabled", enabled);
+            mTransport.call("view.setInterceptAll", params);
+            Log.i(TAG, "view.setInterceptAll view=" + mView + " enabled=" + enabled);
+        } catch (Exception e) {
+            throw failure("view.setInterceptAll", e);
+        }
     }
 
     WebViewClient client() {
@@ -657,6 +716,10 @@ public final class WebViewChromiumCore {
             serverCreated = true;
             Log.i(TAG, "view.create view=" + mView + " " + mWidth + "x" + mHeight
                     + " density=" + mDensity + " js=" + mJavascriptEnabled);
+            if (mInterceptAll) {
+                sendInterceptAll(true);
+            }
+            replayBridgeState();
             if (adopted) {
                 sendVisibilityOrThrow();
                 requestAxRefresh();
@@ -950,6 +1013,9 @@ public final class WebViewChromiumCore {
         mCreated = false;
         sCores.remove(mView);
         mFrame = null;
+        mPorts.clear();
+        mListeners.clear();
+        mScripts.clear();
         synchronized (mPendingCalls) {
             mPendingCalls.clear();
         }
@@ -1960,6 +2026,464 @@ public final class WebViewChromiumCore {
         }
     }
 
+    private static JSONArray rulesArray(String[] rules) {
+        JSONArray out = new JSONArray();
+        if (rules != null) {
+            for (String rule : rules) {
+                if (rule != null) {
+                    out.put(rule);
+                }
+            }
+        }
+        return out;
+    }
+
+    WebMessagePort[] createWebMessageChannel() {
+        String idA;
+        String idB;
+        try {
+            if (mCreated) {
+                JSONObject params = params();
+                params.put("view", mView);
+                JSONObject result = mTransport.call("webmessage.createChannel", params).result();
+                JSONArray ports = result.optJSONArray("ports");
+                if (ports == null || ports.length() != 2) {
+                    throw new IllegalStateException("webmessage.createChannel returned no ports");
+                }
+                idA = ports.getString(0);
+                idB = ports.getString(1);
+            } else {
+                int n = NEXT_LOCAL_CHANNEL.incrementAndGet();
+                idA = "j" + n + "a";
+                idB = "j" + n + "b";
+            }
+        } catch (Exception e) {
+            throw failure("createWebMessageChannel", e);
+        }
+        MessagePort first = new MessagePort(idA);
+        MessagePort second = new MessagePort(idB);
+        mPorts.put(idA, first);
+        mPorts.put(idB, second);
+        return new WebMessagePort[] { first, second };
+    }
+
+    void postMessageToMainFrame(WebMessage message, Uri targetOrigin) {
+        if (message == null) {
+            throw new NullPointerException("message must not be null");
+        }
+        String data = message.getData();
+        if (data == null) {
+            data = "";
+        }
+        WebMessagePort[] ports = message.getPorts();
+        List<String> moved = new ArrayList<>();
+        List<MessagePort> movedPorts = new ArrayList<>();
+        if (ports != null) {
+            for (WebMessagePort port : ports) {
+                MessagePort owned = ownedPort(port, "postMessage");
+                if (!owned.isUsable()) {
+                    throw new IllegalStateException("transferred port is closed or transferred");
+                }
+                moved.add(owned.portId());
+                movedPorts.add(owned);
+            }
+        }
+        String target = targetOrigin == null ? "*" : targetOrigin.toString();
+        if (target.isEmpty()) {
+            target = "*";
+        }
+        JSONObject params = params();
+        try {
+            params.put("view", mView);
+            params.put("data", data);
+            params.put("targetOrigin", target);
+            params.put("ports", new JSONArray(moved));
+        } catch (Exception e) {
+            throw failure("postMessageToMainFrame", e);
+        }
+        boolean delivered = callMessageOp("webmessage.postToMainFrame", params, "postMessageToMainFrame");
+        if (delivered) {
+            for (MessagePort port : movedPorts) {
+                port.markTransferred();
+            }
+        }
+    }
+
+    private boolean callMessageOp(String op, JSONObject params, String label) {
+        if (!mCreated) {
+            queuePendingCall(() -> {
+                if (!mCreated) {
+                    return;
+                }
+                try {
+                    mTransport.call(op, params);
+                } catch (Exception e) {
+                    Log.w(TAG, label + " failed: " + e);
+                }
+            });
+            return true;
+        }
+        try {
+            JSONObject result = mTransport.call(op, params).result();
+            return result.optBoolean("delivered", false);
+        } catch (Exception e) {
+            throw failure(label, e);
+        }
+    }
+
+    void addWebMessageListener(String name, String[] rules, InvocationHandler listener) {
+        if (name == null || name.isEmpty()) {
+            throw new NullPointerException("name must not be null or empty");
+        }
+        if (listener == null) {
+            throw new NullPointerException("listener must not be null");
+        }
+        Listener record = new Listener(listener, rules == null ? new String[0] : rules.clone());
+        mListeners.put(name, record);
+        if (mCreated) {
+            try {
+                sendAddListener(name, record);
+            } catch (Exception e) {
+                mListeners.remove(name, record);
+                throw failure("addWebMessageListener", e);
+            }
+        }
+    }
+
+    private void sendAddListener(String name, Listener record) throws Exception {
+        JSONObject params = params();
+        params.put("view", mView);
+        params.put("name", name);
+        params.put("allowedOriginRules", rulesArray(record.rules));
+        mTransport.call("view.addWebMessageListener", params);
+    }
+
+    void removeWebMessageListener(String name) {
+        if (name == null || name.isEmpty()) {
+            return;
+        }
+        Listener removed = mListeners.remove(name);
+        if (removed == null || !mCreated) {
+            return;
+        }
+        try {
+            JSONObject params = params();
+            params.put("view", mView);
+            params.put("name", name);
+            mTransport.call("view.removeWebMessageListener", params);
+        } catch (Exception e) {
+            throw failure("removeWebMessageListener", e);
+        }
+    }
+
+    long addDocumentStartScript(String script, String[] rules) {
+        if (script == null) {
+            throw new NullPointerException("script must not be null");
+        }
+        long id = mScriptSeq.incrementAndGet();
+        ScriptRecord record = new ScriptRecord(id, script, rules == null ? new String[0] : rules.clone());
+        mScripts.put(id, record);
+        if (mCreated) {
+            try {
+                sendStartScript(record);
+            } catch (Exception e) {
+                mScripts.remove(id, record);
+                throw failure("addDocumentStartJavaScript", e);
+            }
+        }
+        return id;
+    }
+
+    private void sendStartScript(ScriptRecord record) throws Exception {
+        JSONObject params = params();
+        params.put("view", mView);
+        params.put("script", record.script);
+        params.put("allowedOriginRules", rulesArray(record.rules));
+        JSONObject result = mTransport.call("view.addDocumentStartScript", params).result();
+        long hostId = result.optLong("identifier", -1);
+        if (hostId < 0) {
+            throw new IllegalStateException("view.addDocumentStartScript returned no identifier");
+        }
+        record.hostId = hostId;
+    }
+
+    void removeDocumentStartScript(long id) {
+        ScriptRecord record = mScripts.remove(id);
+        if (record == null) {
+            return;
+        }
+        Long hostId = record.hostId;
+        if (hostId == null || !mCreated) {
+            return;
+        }
+        try {
+            JSONObject params = params();
+            params.put("view", mView);
+            params.put("identifier", hostId);
+            mTransport.call("view.removeDocumentStartScript", params);
+        } catch (Exception e) {
+            Log.w(TAG, "removeDocumentStartScript failed: " + e);
+        }
+    }
+
+    private void replayBridgeState() {
+        for (Map.Entry<String, Listener> entry : mListeners.entrySet()) {
+            try {
+                sendAddListener(entry.getKey(), entry.getValue());
+            } catch (Exception e) {
+                throw failure("view.addWebMessageListener", e);
+            }
+        }
+        for (ScriptRecord record : mScripts.values()) {
+            if (record.hostId != null) {
+                continue;
+            }
+            try {
+                sendStartScript(record);
+            } catch (Exception e) {
+                throw failure("view.addDocumentStartScript", e);
+            }
+        }
+    }
+
+    boolean replyToListener(String name, long contextId, String data) {
+        if (!mCreated) {
+            return false;
+        }
+        JSONObject params = params();
+        try {
+            params.put("view", mView);
+            params.put("name", name);
+            params.put("contextId", contextId);
+            params.put("data", data == null ? "" : data);
+            JSONObject result = mTransport.call("view.replyToListener", params).result();
+            return result.optBoolean("delivered", false);
+        } catch (Exception e) {
+            throw failure("view.replyToListener", e);
+        }
+    }
+
+    private MessagePort ownedPort(WebMessagePort port, String label) {
+        if (!(port instanceof WebViewChromiumCore.MessagePort)) {
+            throw new IllegalArgumentException(label + ": port is not from this WebView");
+        }
+        MessagePort owned = (MessagePort) port;
+        if (owned.owner() != this) {
+            throw new IllegalArgumentException(label + ": port belongs to another WebView");
+        }
+        return owned;
+    }
+
+    private List<MessagePort> inboundPorts(JSONArray ids) {
+        List<MessagePort> out = new ArrayList<>();
+        if (ids == null) {
+            return out;
+        }
+        for (int i = 0; i < ids.length(); i++) {
+            String id = ids.optString(i, "");
+            if (id.isEmpty()) {
+                continue;
+            }
+            MessagePort port = mPorts.get(id);
+            if (port == null) {
+                port = new MessagePort(id);
+                mPorts.put(id, port);
+            }
+            out.add(port);
+        }
+        return out;
+    }
+
+    private void callPortOp(String op, JSONObject params, String label) {
+        if (mCreated) {
+            callPortOpNow(op, params, label, false);
+            return;
+        }
+        queuePendingCall(() -> callPortOpNow(op, params, label, true));
+    }
+
+    private void callPortOpNow(String op, JSONObject params, String label, boolean quiet) {
+        if (!mCreated) {
+            return;
+        }
+        try {
+            mTransport.call(op, params);
+        } catch (Exception e) {
+            if (quiet) {
+                Log.w(TAG, label + " failed: " + e);
+            } else {
+                throw failure(label, e);
+            }
+        }
+    }
+
+    private static final class Listener {
+        final InvocationHandler handler;
+        final String[] rules;
+
+        Listener(InvocationHandler handler, String[] rules) {
+            this.handler = handler;
+            this.rules = rules;
+        }
+    }
+
+    private static final class ScriptRecord {
+        final long id;
+        final String script;
+        final String[] rules;
+        volatile Long hostId;
+
+        ScriptRecord(long id, String script, String[] rules) {
+            this.id = id;
+            this.script = script;
+            this.rules = rules;
+        }
+    }
+
+    final class MessagePort extends WebMessagePort {
+        private final String mPortId;
+        private volatile boolean mClosed;
+        private volatile boolean mTransferred;
+        private volatile boolean mStarted;
+        private volatile WebMessageCallback mCallback;
+        private volatile Handler mCallbackHandler;
+
+        MessagePort(String id) {
+            mPortId = id;
+        }
+
+        String portId() {
+            return mPortId;
+        }
+
+        WebViewChromiumCore owner() {
+            return WebViewChromiumCore.this;
+        }
+
+        boolean isUsable() {
+            return !mClosed && !mTransferred;
+        }
+
+        void markTransferred() {
+            mTransferred = true;
+        }
+
+        private JSONObject portParams(String port, String data, List<String> ports) {
+            JSONObject params = params();
+            try {
+                params.put("view", mView);
+                params.put("port", port);
+                if (data != null) {
+                    params.put("data", data);
+                }
+                if (ports != null) {
+                    params.put("ports", new JSONArray(ports));
+                }
+            } catch (Exception e) {
+                throw failure("WebMessagePort", e);
+            }
+            return params;
+        }
+
+        @Override
+        public void postMessage(WebMessage message) {
+            if (message == null) {
+                throw new NullPointerException("message must not be null");
+            }
+            if (mClosed) {
+                throw new IllegalStateException("WebMessagePort is closed");
+            }
+            if (mTransferred) {
+                throw new IllegalStateException("WebMessagePort is transferred");
+            }
+            String data = message.getData();
+            if (data == null) {
+                data = "";
+            }
+            WebMessagePort[] ports = message.getPorts();
+            List<String> moved = new ArrayList<>();
+            List<MessagePort> movedPorts = new ArrayList<>();
+            if (ports != null) {
+                for (WebMessagePort port : ports) {
+                    MessagePort owned = ownedPort(port, "postMessage");
+                    if (!owned.isUsable()) {
+                        throw new IllegalStateException(
+                                "transferred port is closed or transferred");
+                    }
+                    moved.add(owned.portId());
+                    movedPorts.add(owned);
+                }
+            }
+            callPortOp(
+                    "webmessage.portPost",
+                    portParams(mPortId, data, moved),
+                    "postMessage");
+            for (MessagePort port : movedPorts) {
+                port.markTransferred();
+            }
+        }
+
+        @Override
+        public void close() {
+            if (mClosed) {
+                return;
+            }
+            mClosed = true;
+            mCallback = null;
+            if (mTransferred) {
+                return;
+            }
+            callPortOp(
+                    "webmessage.portClose",
+                    portParams(mPortId, null, null),
+                    "close");
+        }
+
+        @Override
+        public void setWebMessageCallback(WebMessageCallback callback) {
+            setWebMessageCallback(callback, null);
+        }
+
+        @Override
+        public void setWebMessageCallback(WebMessageCallback callback, Handler handler) {
+            if (mClosed) {
+                throw new IllegalStateException("WebMessagePort is closed");
+            }
+            if (mTransferred) {
+                throw new IllegalStateException("WebMessagePort is transferred");
+            }
+            mCallback = callback;
+            mCallbackHandler = handler;
+            if (callback == null || mStarted) {
+                return;
+            }
+            mStarted = true;
+            callPortOp(
+                    "webmessage.portStart",
+                    portParams(mPortId, null, null),
+                    "setWebMessageCallback");
+        }
+
+        void deliver(String data, List<MessagePort> inbound) {
+            WebMessagePort[] ports = inbound.toArray(new WebMessagePort[0]);
+            WebMessage message = ports.length == 0
+                    ? new WebMessage(data)
+                    : new WebMessage(data, ports);
+            Handler handler = mCallbackHandler;
+            Runnable run = () -> {
+                WebMessageCallback callback = mCallback;
+                if (callback != null) {
+                    callback.onMessage(this, message);
+                }
+            };
+            if (handler != null) {
+                handler.post(run);
+            } else {
+                mUi.post(run);
+            }
+        }
+    }
+
     /** The page-side call table, resolved on this side at call time. */
     private final class JavascriptInterfaceBridge {
         private final Object target;
@@ -2874,6 +3398,47 @@ public final class WebViewChromiumCore {
                     invalidateAxSnapshot();
                     break;
                 }
+                case "webmessage.received": {
+                    final String listenerName = event.optString("listener", "");
+                    final Listener listener = mListeners.get(listenerName);
+                    if (listener == null) {
+                        break;
+                    }
+                    final String data = event.optString("data", "");
+                    final String origin = event.optString("origin", "");
+                    final boolean isMainFrame = event.optBoolean("isMainFrame", false);
+                    final long contextId = event.optLong("contextId", -1);
+                    if (contextId < 0) {
+                        break;
+                    }
+                    postIfCreated(() -> SupportLibBoundary.onPostMessage(
+                            listener.handler,
+                            mWebView,
+                            WebViewChromiumCore.this,
+                            listenerName,
+                            contextId,
+                            data,
+                            origin,
+                            isMainFrame));
+                    break;
+                }
+                case "webmessage.portMessage": {
+                    final String portId = event.optString("port", "");
+                    final MessagePort port = mPorts.get(portId);
+                    if (port == null) {
+                        break;
+                    }
+                    final String type = event.optString("type", "");
+                    if (!"string".equals(type)) {
+                        Log.w(TAG, "webmessage.portMessage: unsupported type " + type);
+                        break;
+                    }
+                    final String data = event.optString("data", "");
+                    final List<MessagePort> inbound =
+                            inboundPorts(event.optJSONArray("ports"));
+                    port.deliver(data, inbound);
+                    break;
+                }
                 default:
                     // Unknown events are ignored (WIRE.md §2, forward compatible).
                     break;
@@ -2952,6 +3517,12 @@ public final class WebViewChromiumCore {
             String url = params.optString("url", "");
             JSONObject result = new JSONObject();
             try {
+                if (mInterceptAll && mClient != null) {
+                    WebResourceResponse response = callShouldIntercept(mClient, params, url);
+                    if (response != null) {
+                        return serializeResponse(result, response);
+                    }
+                }
                 String prefix = "file:///android_asset/";
                 if (url.startsWith(prefix)) {
                     String path = url.substring(prefix.length());
@@ -3122,6 +3693,134 @@ public final class WebViewChromiumCore {
                 }
                 Log.w(TAG, "req.intercept failed: " + e);
                 return result;
+            }
+        }
+
+        private WebResourceResponse callShouldIntercept(
+                WebViewClient client, JSONObject params, String url) {
+            Map<String, String> headers = new HashMap<>();
+            JSONObject raw = params.optJSONObject("headers");
+            if (raw != null) {
+                java.util.Iterator<String> keys = raw.keys();
+                while (keys.hasNext()) {
+                    String key = keys.next();
+                    Object value = raw.opt(key);
+                    if (value != null && value != JSONObject.NULL) {
+                        headers.put(key, String.valueOf(value));
+                    }
+                }
+            }
+            String method = params.optString("method", "GET");
+            AcosWebResourceRequest request = new AcosWebResourceRequest(
+                    url, method, headers, params.optBoolean("isForMainFrame", false),
+                    params.optBoolean("hasGesture", false), params.optBoolean("isRedirect", false));
+            Log.i(TAG, "shouldInterceptRequest " + method + " " + url
+                    + " main=" + request.isForMainFrame() + " gesture=" + request.hasGesture());
+            return client.shouldInterceptRequest(mWebView, (WebResourceRequest) request);
+        }
+
+        private JSONObject serializeResponse(
+                JSONObject result, WebResourceResponse response) throws Exception {
+            result.put("action", "fulfill");
+            int status = response.getStatusCode();
+            if (status < 100 || status > 999) {
+                status = 200;
+            }
+            result.put("status", status);
+            String reason = response.getReasonPhrase();
+            if (reason != null && !reason.isEmpty()) {
+                result.put("reason", reason);
+            }
+            String mime = response.getMimeType();
+            if (mime != null && !mime.isEmpty()) {
+                result.put("mime", mime);
+            }
+            String encoding = response.getEncoding();
+            if (encoding != null && !encoding.isEmpty()) {
+                result.put("encoding", encoding);
+            }
+            JSONObject headers = new JSONObject();
+            Map<String, String> responseHeaders = response.getResponseHeaders();
+            if (responseHeaders != null) {
+                for (Map.Entry<String, String> entry : responseHeaders.entrySet()) {
+                    if (entry.getKey() != null && entry.getValue() != null) {
+                        headers.put(entry.getKey(), entry.getValue());
+                    }
+                }
+            }
+            result.put("headers", headers);
+            InputStream data = response.getData();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            if (data != null) {
+                try {
+                    byte[] chunk = new byte[8192];
+                    int total = 0;
+                    int n;
+                    while ((n = data.read(chunk)) > 0) {
+                        total += n;
+                        if (total > MAX_INTERCEPT_BODY) {
+                            result.put("action", "fail");
+                            result.put("reason", "net::ERR_TOO_LARGE");
+                            Log.w(TAG, "shouldInterceptRequest response too large: " + result.optString("url", ""));
+                            return result;
+                        }
+                        out.write(chunk, 0, n);
+                    }
+                } finally {
+                    data.close();
+                }
+            }
+            result.put("bodyB64", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP));
+            return result;
+        }
+
+        private final class AcosWebResourceRequest implements WebResourceRequest {
+            private final String mUrl;
+            private final String mMethod;
+            private final Map<String, String> mHeaders;
+            private final boolean mMainFrame;
+            private final boolean mGesture;
+            private final boolean mRedirect;
+
+            AcosWebResourceRequest(
+                    String url, String method, Map<String, String> headers,
+                    boolean mainFrame, boolean gesture, boolean redirect) {
+                mUrl = url;
+                mMethod = method;
+                mHeaders = headers;
+                mMainFrame = mainFrame;
+                mGesture = gesture;
+                mRedirect = redirect;
+            }
+
+            @Override
+            public android.net.Uri getUrl() {
+                return android.net.Uri.parse(mUrl);
+            }
+
+            @Override
+            public boolean isForMainFrame() {
+                return mMainFrame;
+            }
+
+            @Override
+            public boolean isRedirect() {
+                return mRedirect;
+            }
+
+            @Override
+            public boolean hasGesture() {
+                return mGesture;
+            }
+
+            @Override
+            public String getMethod() {
+                return mMethod;
+            }
+
+            @Override
+            public Map<String, String> getRequestHeaders() {
+                return mHeaders;
             }
         }
 
