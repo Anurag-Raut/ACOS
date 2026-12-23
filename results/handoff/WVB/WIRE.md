@@ -261,6 +261,13 @@ contract — a page that is slow must not block the guest's UI thread), and a
 post-input `ax` read waits at most 250 ms for the engine before serving the last
 snapshot, so one busy page cannot stall the whole screen tree.
 
+After a `render` that reports `hasDamage:true`, the provider keeps pulling
+frames at 16 ms intervals while the decoded pixels keep changing. It stops after
+8 identical frames, 40 frames or 600 ms, whichever comes first, and a new
+`render.invalidated` event resets that budget. This lets a page-driven CSS or
+WAAPI animation advance without guest input. A static page still pays the
+bounded stable-frame stop on each damaged invalidation burst.
+
 `view.loadUrl` and friends are **async at the protocol level** even though the
 response reports `loadMs`: the response is written after `Page.loadEventFired`
 *or* after `Page.loadEventFired` already happened for that navigation; the guest
@@ -282,19 +289,22 @@ and pays no per-request pause for `http(s)`.
 | `view.replyToListener` | `{view, name, contextId, data}` | `{view, delivered:bool}` — call `window[name]`'s message handler in the execution context that sent the message; `false` when that context is gone. |
 | `view.addDocumentStartScript` | `{view, script, allowedOriginRules:[string]}` | `{view, identifier:u64}` — run `script` before the page's own scripts in matching frames, from the next navigation. |
 | `view.removeDocumentStartScript` | `{view, identifier:u64}` | `{view, identifier}` |
-| `webmessage.createChannel` | `{view}` | `{view, ports:[portA, portB]}` — allocate one pair of port ids (`c<n>a`, `c<n>b`). A JS `MessageChannel` is materialized when either id is first used. |
+| `webmessage.createChannel` | `{view}` | `{view, ports:[portA, portB]}` — allocate one pair of port ids (`e<epoch>c<n>a`, `e<epoch>c<n>b`). A JS `MessageChannel` is materialized when either id is first used in the same document. |
 | `webmessage.postToMainFrame` | `{view, data, targetOrigin, ports:[portId]}` | `{view, delivered:bool}` — deliver a `MessageEvent` to the main frame; if `targetOrigin` is not empty/`*`, it must equal the document origin. A wrong origin or an unknown/gone port returns `false` and moves nothing. |
 | `webmessage.portPost` | `{view, port, data, ports:[portId]}` | `{view, delivered:bool}` — post on a port (string data). A transferred/closed/unknown port, or a transferred port id in `ports`, returns `false`. |
 | `webmessage.portStart` | `{view, port}` | `{view, started:bool}` — start receiving messages on a port. |
 | `webmessage.portClose` | `{view, port}` | `{view, closed:bool}` |
 
-Port ids are opaque strings. A pair id `<prefix><n>a`/`<prefix><n>b` is
-materialized lazily in the current main-frame document; a transferred or closed
-id becomes `gone` and can never be reused. Opaque ports received from the page
-get a per-document id. Payload support is strings only: an array-buffer or
-non-string message is a structured refusal (`ACOS UNSUPPORTED` in the page), not
-a silent conversion. The hub lives in the page's main world and is reset with
-the document.
+Port ids are opaque strings. `webmessage.createChannel` allocates a pair id
+`e<epoch>c<n>a`/`e<epoch>c<n>b`. The host increments `<epoch>` on every
+main-frame document commit and sets `self.__acosPortEpoch` before it evaluates
+the port hub in the new document. A pair id is materialized lazily only when its
+epoch matches the current document; an id from an earlier document is not
+materialized. A transferred or closed id becomes `gone` and can never be reused.
+Opaque ports received from the page get a per-document id. Payload support is
+strings only: an array-buffer or non-string message is a structured refusal
+(`ACOS UNSUPPORTED` in the page), not a silent conversion. The hub lives in the
+page's main world and is reset with the document.
 
 ### 4.2.3 Cookies off and WebSockets
 
@@ -317,6 +327,17 @@ and speculation rules stay refused.
 `Page.frameRequestedNavigation` maps to `nav.shouldOverride` for the main frame
 and for custom schemes in any frame. An `http(s)` subframe navigation does not
 ask `shouldOverrideUrlLoading` (matching Android's main-frame-only contract).
+
+### 4.2.5 Provider-side `ServiceWorkerController`
+
+`ServiceWorkerController.getInstance()` returns one cached controller per
+provider. `getServiceWorkerWebSettings()` returns an object that stores
+`cacheMode`, `allowContentAccess`, `allowFileAccess` and `blockNetworkLoads`
+with Android's defaults (`-1`, `true`, `true`, `false`). `setServiceWorkerClient`
+accepts and stores the client, and logs `ServiceWorkerClient set; service worker
+request interception is unsupported` when the client is non-null. The provider
+does not call the client's `shouldInterceptRequest`: service worker request
+interception is unsupported.
 
 ### 4.3 Request interception (`file:///android_asset`, `content://`, `http(s)`)
 
@@ -407,8 +428,9 @@ order from the AX tree).
 | `req.intercept` | see §4.3 | see §4.3 |
 
 Answer cap: 30 s per host request. A guest that never answers gets a
-`TIMEOUT` on the page side (the JS call throws `acos: timeout`), and the broker
-records the count in `engineStatus` as `unanswered`.
+`TIMEOUT` on the page side (the JS call throws
+`TIMEOUT: guest did not answer js.call within 30s`), and the broker records the
+count in `engineStatus` as `unanswered`.
 
 ### 5.3 JS interface, both ways
 

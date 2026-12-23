@@ -3,22 +3,25 @@
 | item | value |
 |---|---|
 | branch | `v0110/webview-hybrid` |
-| base | `6832ff4dd` (`v0110/webview-cookie-policy`) |
+| base | `6832ff4dd` (`v0110/webview-cookie-policy`); merged `v0110/integration` at `1a74ce015` |
 | head | local commit containing this report (not pushed) |
-| status | engine and provider work complete and live-tested; full ART fixture scenario NOT RUN |
+| status | complete; live-tested on ART and Tuta Calendar |
 
-## 1. What is delivered
+## 1. Delivered behaviour
 
 | # | deliverable | state |
 |---|---|---|
-| 1 | `WebViewClient.shouldInterceptRequest` for `http(s)`, `file` and custom schemes, with method, headers, `isForMainFrame`, `hasGesture`, `isRedirect`, `frameId`, status, reason, headers, encoding and streamed body; `null` continues to the network; no POST body | done for page/iframe/subresource/fetch/XHR `Fetch` requests. Workers and `ServiceWorkerClient` are not covered (see §5). |
+| 1 | `WebViewClient.shouldInterceptRequest` for `http(s)`, `file` and custom schemes, with method, headers, `isForMainFrame`, `hasGesture`, `isRedirect`, `frameId`, status, reason, headers, encoding and streamed body; `null` continues to the network; no POST body | done for page/iframe/subresource/fetch/XHR `Fetch` requests. Workers and `ServiceWorkerClient` requests are not covered (see §5). |
 | 2 | `createWebMessageChannel`, `WebMessagePort` (post, close, callback, transfer), `postWebMessage` with target origin | done. String payloads work in both directions; non-string payloads are a structured refusal. |
 | 3 | androidx.webkit support library boundary through the glue class | done. Reports only implemented features: `WEB_MESSAGE_LISTENER`, `DOCUMENT_START_SCRIPT:1`, `WEB_MESSAGE_PORT_POST_MESSAGE`, `WEB_MESSAGE_PORT_CLOSE`, `WEB_MESSAGE_PORT_SET_MESSAGE_CALLBACK`, `CREATE_WEB_MESSAGE_CHANNEL`, `POST_WEB_MESSAGE`, `WEB_MESSAGE_CALLBACK_ON_MESSAGE`. Never claims array-buffer or payload features. |
-| 4 | WebSockets while cookies are off | done. Cookies-off allows WebSockets, clears the cookie store first, checks handshake headers, discards handshake-response cookies, emits structured warning `view.cookieLeaked` and stderr warning. Existing refusals remain for service/shared/nested workers and speculation rules. |
-| 5 | tests and fixture | 4 new live engine tests; 3 updated existing test files; `webview-probe` `arm=hybrid` with `assets/hybrid/` and `scenarios/webview-hybrid.yaml`. No Capacitor runtime was present in local caches, so no Capacitor fixture was added. |
-| 6 | Tuta Calendar needs | addressed at engine level: app-served `https://assets.tutanota.com/index-app.html`-style pages use `shouldInterceptRequest`; message channel and WebSocket-with-cookies-off work. The real app was not launched here. |
+| 4 | WebSockets while cookies are off | done. Cookies-off allows WebSockets, clears the cookie store first, checks handshake headers, discards handshake-response cookies, emits structured warning `view.cookieLeaked` and stderr warning. Existing refusals remain for service/shared/nested workers and speculation rules. The leak warning now has a deterministic live test. |
+| 5 | WebMessage port id lifecycle | done. The host increments a port epoch on each main-frame document commit; pair ids are `e<epoch>c<n>a`/`e<epoch>c<n>b`; the page hub only materializes ids from the current epoch. |
+| 6 | Page-driven animation frames | done. The provider pumps frames after a damaged render while pixels change (bounded by 40 frames, 600 ms and 8 identical frames). This fixes the Tuta Calendar frozen modal fade/scrim. |
+| 7 | `ServiceWorkerController` without a crash | done. `getInstance()` returns one cached controller, settings store Android's four values, and `setServiceWorkerClient` accepts and stores the client with a warning. Service worker request interception callbacks remain unsupported. |
+| 8 | tests and fixture | 3 new live engine tests (port navigation, JS interface timeout, WebSocket cookie leak); `WireGuest` gained `set_ignore_js_calls`; `webview-probe` has arms `hybrid`, `anim`, `sw`, `cost-normal`, `cost-intercept`. 32 positive and 30 negative `webview-*` scenarios. No Capacitor runtime was present in local caches, so no Capacitor fixture was added. |
+| 9 | Tuta Calendar | latest live run: `works` (1/1, 20-node tree, 2 taps, launch 940 ms, first frame 351 ms). Post-fix series: 5/5 `works`. |
 
-### 1.1 Cost for a normal page
+### 1.1 Cost when unused
 
 When the app's client does not override `shouldInterceptRequest`, the provider does
 not send `view.setInterceptAll`. The broker keeps only its default `file://` and
@@ -27,156 +30,162 @@ The JavaScript bridge lane (thread and queue) is opened lazily only when an
 interface, message listener, document-start script or message port is used. A
 plain page has no extra thread.
 
-## 2. Implementation notes
+## 2. Part 2 gap fixes
 
-- Provider: `WebViewChromiumCore.intercept()` calls
-  `shouldInterceptRequest(WebView, WebResourceRequest)` on the background caller
-  thread when `mInterceptAll` is set; `mInterceptAll` is true only if the client
-  class overrides the method. `WebResourceResponse` fields map to the wire.
-  `WebViewChromium` delegates `createWebMessageChannel` and
-  `postMessageToMainFrame`.
-- Boundary: `SupportLibBoundary.java` provides the provider factory and handler
-  objects; boundary interface classes are loaded from the handler's class loader
-  and invoked reflectively. The provider Java does not reference
-  `org.chromium.support_lib_boundary.*` directly. `gen-webview-provider.py`
-  emits a public `android.webkit.WebMessagePort` hidden stub; `--check` is clean.
-- Broker: `crates/acos-webview/src/view/bridge.rs` holds the interface shim,
-  listener shim, document-start scripts, origin matcher and the page-world port
-  hub. `server.rs` adds the wire ops, events, intercept fields and cookie-leak
-  forwarding; `view.rs` adds cookie/WebSocket handling, intercept fields and
-  fulfilled-response `Set-Cookie` retention; `cdp.rs` routes bridge events to
-  the per-view lane.
-- JS interface is synchronous as on Android: the page reports the call through
-  the binding and waits in `prompt()`, which the broker answers with the
-  provider's result.
-- Fixture: `fixtures/apps/webview-probe` `arm=hybrid` serves
-  `https://localhost/index.html` from `assets/hybrid/` via
-  `shouldInterceptRequest` with CSS, a module script, fetch, a 404, an iframe,
-  a network-bypass request (other origin returns `null`), wrong-target-origin
-  message check, and a raw `WebMessageChannel` round trip both ways. The scenario
-  `scenarios/webview-hybrid.yaml` asserts those neutral `hybrid ...` status
-  lines.
+### 2.1 Port id lifecycle
 
-## 3. Tests and live runs
+`Bridge.port_epoch` in `crates/acos-webview/src/view/bridge.rs` increments on
+each main-frame document commit. `create_message_channel` returns
+`e<epoch>c<n>a`/`e<epoch>c<n>b`. `PORT_HUB.pairOf` requires the id epoch to match
+the current document epoch, and the host sets `self.__acosPortEpoch` before it
+evaluates the hub. A pair id from an earlier document is not materialized.
 
-Commands used (same pattern for every test binary; replace the test name):
+Live test: `webview_hybrid::message_port_ids_do_not_survive_navigation` passes.
+
+### 2.2 Deterministic timeout and cookie-leak tests
+
+- `WireGuest` now has `set_ignore_js_calls`. The test
+  `unanswered_javascript_interface_call_times_out_and_page_stays_usable` waits
+  the real 30 s `HOST_REQUEST_TIMEOUT`, asserts that the page sees the structured
+  timeout error, asserts that the page remains usable, and then makes a second
+  call succeed.
+- `cookies_off_warns_when_a_worker_websocket_handshake_carries_a_cookie` uses a
+  worker that opens `/worker-ws-cookie` (a 101 response with
+  `Set-Cookie: srvworkerws=1`) and then immediately opens `/worker-ws2`, before
+  `pump_cookies_off_workers` clears the store. The server observes the cookie in
+  the second handshake, the broker emits `view.cookieLeaked` and the stderr
+  warning, and the test asserts that the first handshake carried no cookie. The
+  test takes about 0.28 s.
+
+### 2.3 `ServiceWorkerController`
+
+`AcosServiceWorkerController` and `AcosServiceWorkerWebSettings` are new
+provider classes. `getServiceWorkerController()` returns a cached singleton.
+The settings object stores `cacheMode`, `allowContentAccess`, `allowFileAccess`
+and `blockNetworkLoads` with Android defaults (`-1`, `true`, `true`, `false`).
+`setServiceWorkerClient` accepts and stores the client, and logs
+`ServiceWorkerClient set; service worker request interception is unsupported`
+when the client is non-null. The provider does not call the client's
+`shouldInterceptRequest`.
+
+Live scenario: `scenarios/webview-serviceworker.yaml` passes; the negative twin
+`scenarios/negative/webview-serviceworker.yaml` fails with `ASSERTION_FAILED`.
+
+### 2.4 Frame pump and Tuta animation
+
+Root cause: page-driven CSS/WAAPI animation frames never advanced because guest
+frame pulling was demand-only. Modal fade and scrim animations froze near the
+start, which caused flaky `BLANK_WEBVIEW`.
+
+Fix: after a render that reports `hasDamage:true`, the provider pumps up to 40
+frames at 16 ms intervals while pixels change. It stops after 8 identical
+frames, 40 frames or 600 ms. Pump state is under `mFrameLock` and resets on
+`render.invalidated`. `setFrame` compares the new bitmap with the previous one
+using `Bitmap.sameAs` and returns whether it changed.
+
+Live scenario: `scenarios/webview-animation.yaml` passes; the negative twin
+fails with `ASSERTION_FAILED`. Tuta Calendar reaches a fully painted Recover
+dialog with a full scrim and the latest live run reports `works`.
+
+## 3. Cost measurement
+
+Method: `webview-probe` arms `cost-normal` and `cost-intercept` write timing
+markers to logcat. Page load is the probe's `finished ms=`/`one ms=`/`many ms=`.
+First frame is the first `ACOSWvProvider: frame decoded view=1` timestamp after
+the `start` marker. I ran 10 alternating runs of installed v0.10.0 and the
+current branch for `cost-normal`, plus 10 current-branch runs for
+`cost-intercept`. Each run used its own artifact directory and isolated
+sockets.
+
+| run | n | page load median / p95 (min–max) | first frame median / p95 (min–max) |
+|---|---|---|---|
+| v0.10.0 normal page | 10 | 21.0 / 22.65 ms (20–24) | 23.5 / 25.55 ms (22–26) |
+| current normal page | 10 | 21.0 / 21.55 ms (20–22) | 23.0 / 24.0 ms (22–24) |
+| current intercept, 1 request | 10 | 21.0 / 22.0 ms (20–22) | 25.0 / 26.55 ms (24–27) |
+| current intercept, 40 sequential XHRs | 10 | 33.0 / 34.55 ms (32–35) | — |
+
+Per-request cost from `(manyMs - oneMs) / 39`: median **0.31 ms**. The
+v0.10.0 provider does not support `http(s)` `shouldInterceptRequest`, so the
+intercept case has no v0.10.0 baseline.
+
+The normal-page load and first-frame medians match v0.10.0 within noise. One
+extra bounded cost is visible in the logs: the animation pump produced 9 frames
+for a static page load where v0.10.0 produced 1. This is the stable-frame stop
+cost of the animation fix; it is bounded by 8 identical frames, 40 frames and
+600 ms per damaged invalidation burst.
+
+## 4. Tests and live runs
+
+Commands used for the live engine tests (replace the test binary and filter):
 
 ```sh
-source tools/dev/agent-env.sh
-export CARGO_TARGET_DIR=$PWD/.cache/target
-unset TMPDIR
-tools/art-runtime/run-exclusive.sh --task W-WEBHYBRID -- \
-  tools/guard/guarded.sh --mem 8G --time 280 -- \
-  env ACOS_WEBVIEW_TEST=1 CARGO_TARGET_DIR=$PWD/.cache/target \
-  cargo test -j 2 -p acos-webview --test <name> -- --nocapture --test-threads=1
+source .cache/live-env.sh
+ACOS_WEBVIEW_TEST=1 CARGO_TARGET_DIR="$PWD/.cache/target" \
+  ACOS_WEBVIEW_CACHE="$PWD/.cache/webview" ACOS_VIEW_TEST_DIR="/tmp/opencode/lv" \
+  tools/art-runtime/run-exclusive.sh --task W-WEBHYBRID -- \
+  tools/guard/guarded.sh --mem 12G --time 600 -- \
+  cargo test -p acos-webview --test <name> <filter> -- --nocapture --test-threads=1
 ```
 
 | run | result |
 |---|---|
-| `cargo test -j 2 -p acos-webview --lib` (guarded light build) | **126 passed, 0 failed** (0.82 s) |
-| live `webview_hybrid` | **4 passed, 0 failed** (0.30 s): intercept assets/fields/404/redirect/POST method/continue; fail + recovery; listener + start script + origin filtering + removal; channel/origin/transfer/close |
-| live `engine_gate` | **1 passed, 0 failed** (5.45 s) |
-| live `cookie_policy` | **4 passed, 0 failed** (1.55 s) |
-| live `wv_fix_b::javascript_bridge_replies_return_to_calling_frame` | **1 passed, 0 failed** (0.14 s) |
-| live `wv_fix_b::adopted_popup_has_javascript_interfaces_before_first_inline_script` | **1 passed, 0 failed** (0.16 s) |
-| live `wv_fix_b::file_iframe_img_load_and_script_reads_are_denied` | **1 passed, 0 failed** (0.18 s) |
-| live `wv_settings::file_url_interception_covers_plain_and_localhost_urls` | **1 passed, 0 failed** (0.12 s) |
+| live `webview_hybrid` | **6 passed, 0 failed** (30.68 s); includes port navigation, JS interface timeout (30.0 s), and the four earlier hybrid tests |
+| live `webview_hybrid` filter `message_` | **3 passed, 0 failed** (earlier gap (a) run) |
+| live `cookie_policy` | **5 passed, 0 failed**; includes the deterministic worker WebSocket cookie-leak test (about 0.28 s) |
+| `python3 tools/build/gen-webview-provider.py --check` | pass |
+| `ACOS_APP_ONLY="webview-provider webview-probe" tools/build/build-apps.sh` | provider 74131 bytes; probe 42162 bytes |
+| live positive scenarios `scenarios/webview-*.yaml` | **32/32 pass** |
+| live negative scenarios `scenarios/negative/webview-*.yaml` | **30/30 expected fail** (27 `ASSERTION_FAILED`, 3 `APP_CRASHED`) |
+| Tuta Calendar live run | **1/1 works**; 20-node tree, 2 taps, launch 940 ms, first frame 351 ms, peak RSS 141 MiB, guest exit 0 |
 
-Build checks (guarded light build, disk 83%):
-
-- `ACOS_APP_ONLY=webview-provider tools/build/build-apps.sh` built
-  `fixtures/build/apps/webview-provider.apk` (74131 bytes).
-- `ACOS_APP_ONLY=webview-probe tools/build/build-apps.sh` built
-  `fixtures/build/apps/webview-probe.apk` (42162 bytes).
-- `python3 tools/build/gen-webview-provider.py --check` exited 0.
-- `cargo test -j 2 -p acos-webview --lib --tests --no-run` compiled all test
-  binaries.
-
-### Contract changes (named per COMMON rules)
-
-1. `window.<interface>.<method>(...)` is now **synchronous** (returns the value,
-   throws on provider error) instead of returning a Promise. Tests changed:
-   `tests/engine_gate.rs` (`window.acosEcho.echo('ping')[0]` and synchronous
-   try/catch) and `tests/wv_fix_b.rs` (bridge replies in main and srcdoc iframe).
-2. Cookies-off now **allows WebSockets** instead of refusing them. Tests changed:
-   `tests/cookie_policy.rs` expects `/ws` and `/worker-ws` to be requested with
-   no cookie and updates the negative lists. `Set-Cookie` in fulfilled intercept
-   responses is kept unless cookies are blocked.
-3. A failed main-frame intercept makes `view.loadUrl` answer
-   `NAVIGATION_FAILED` (`net::ERR_ACCESS_DENIED`); no `navigation.failed` event
-   is emitted for that case.
-4. `fetch()` pauses report `resourceType:"XHR"` (verified live); wire docs list
-   the new ops/events/fields in `results/handoff/WVB/WIRE.md` (§4.2.2–§4.2.4,
-   §4.3, §5.1–§5.3).
-
-## 4. NOT RUN
-
-Full ART/emulator fixture scenario was not run: no prebuilt `acos` binary was
-present in this worktree, and COMMON restricts builds to narrow crates. Exact
-command for the lead after building the CLI/runtime and linking the shared
-sysroot assets:
-
-```sh
-ACOS_APP_ONLY="webview-provider webview-probe" tools/build/build-apps.sh
-cargo build -j 2 -p acos-cli -p acos-art -p acos-netd
-tools/art-runtime/run-exclusive.sh --task W-WEBHYBRID -- \
-  tools/guard/guarded.sh --mem 8G --time 300 -- \
-  target/debug/acos verify scenarios/webview-hybrid.yaml --engine art --json
-```
-
-Also not measured live: the full Tuta Calendar app launch, a Capacitor runtime
-fixture (no local runtime in Gradle/npm caches), and exact cost delta on the ART
-emulator for a normal page versus a client that overrides
-`shouldInterceptRequest` (design cost is zero extra Fetch patterns and no bridge
-thread; not timed on device).
+Scenario fix: `scenarios/webview-fair.yaml` accepted only frame sequence numbers
+starting with `2-9`, so a valid `seq=16` after the animation pump did not match.
+The pattern now accepts all sequences at or above 2. The scenario passes after
+the fix.
 
 ## 5. Gaps, limits and risks
 
 - `shouldInterceptRequest` covers page/frame/subresource/fetch/XHR requests
   paused by the view's Fetch domain. Workers and `ServiceWorkerClient` requests
-  are not attached to that view session and are not intercepted; worker
-  WebSockets still run and are checked for cookie leaks when cookies are off.
+  are not attached to that view session and are not intercepted. The
+  `ServiceWorkerController` object exists and accepts settings and a client, but
+  it does not deliver request callbacks.
 - WebMessage payloads are strings only; array-buffer and non-string payloads are
   refused in the page/host, never converted silently. Port transfer supports one
   level of ports per message.
 - Listener and document-start-script installation applies from the next
   navigation; removal affects subsequent documents. A pre-existing document is
   not retrofitted with a listener object.
-- The port hub lives in the main-frame page world and resets with the document;
-  pair ids are lazily materialized, so after a navigation a not-yet-transferred
-  pair id could be materialized again by the new document.
-- The 30 s dead-callback/intercept timeout path is not exercised by the live
-  tests.
-- The `view.cookieLeaked` event is implemented and wired, but the current test
-  server did not deterministically induce a leak, so that event/warning path has
-  no live test assertion.
+- The 30 s JS interface timeout now has a live test. The 30 s `req.intercept`
+  timeout still has no live test.
+- The cookie-leak check is after the fact. It reports `view.cookieLeaked` and
+  discards handshake-response cookies, but it cannot stop a handshake that
+  already carries a cookie.
+- The animation pump adds bounded frames on static pages (9 frames versus 1 for
+  v0.10.0 on the cost probe). The limit is 8 identical frames, 40 frames and
+  600 ms per damaged invalidation burst.
 - Capacitor fallback to `addJavascriptInterface` remains available; unsupported
-  androidx features get structured refusals. No Capacitor or Tuta live run was
-  performed in this slice.
+  androidx features get structured refusals. No Capacitor runtime was present in
+  local caches. Tuta Calendar was run live and reports `works`.
 
-## 6. Expected metric impact
+## 6. Files changed
 
-- Normal pages without an overriding client: expected neutral. No extra Fetch
-  pattern, no bridge lane thread, no extra guest class load; not measured on the
-  emulator.
-- Pages with a hybrid client: one `req.intercept` round trip per request plus
-  provider `shouldInterceptRequest` call; expected like Android's emulator, not
-  measured here.
-- Cookies-off sessions: enable request and response Fetch stages and worker
-  auto-attach as before; unchanged cost for cookies-on sessions.
-
-## 7. Files changed
-
-- `crates/acos-webview/src/cdp.rs`, `server.rs`, `view.rs`,
-  `view/bridge.rs` (new)
-- `crates/acos-webview/tests/webview_hybrid.rs` (new), `cookie_policy.rs`,
-  `engine_gate.rs`, `wv_fix_b.rs`
-- `fixtures/apps/webview-provider/src/com/android/webview/chromium/SupportLibBoundary.java` (new),
-  `WebViewChromium.java`, `WebViewChromiumCore.java`
-- `fixtures/apps/webview-provider/src/org/chromium/support_lib_glue/SupportLibReflectionUtil.java` (new)
-- `fixtures/apps/webview-provider/hidden-stubs/WebMessagePort.java` (new)
+- `crates/acos-webview/src/cdp.rs`, `server.rs`, `view.rs`, `view/bridge.rs`
+- `crates/acos-webview/tests/common/mod.rs`, `webview_hybrid.rs`,
+  `cookie_policy.rs`, `engine_gate.rs`, `wv_fix_b.rs`
+- `fixtures/apps/webview-provider/src/com/android/webview/chromium/AcosServiceWorkerController.java`,
+  `AcosServiceWorkerWebSettings.java`, `SupportLibBoundary.java`,
+  `WebViewChromium.java`, `WebViewChromiumCore.java`,
+  `WebViewChromiumFactoryProvider.java`
+- `fixtures/apps/webview-provider/src/org/chromium/support_lib_glue/SupportLibReflectionUtil.java`
+- `fixtures/apps/webview-provider/hidden-stubs/WebMessagePort.java`
 - `tools/build/gen-webview-provider.py`
 - `fixtures/apps/webview-probe/src/dev/acos/fixtures/webview/MainActivity.java`
-- `fixtures/apps/webview-probe/assets/hybrid/*`, `assets/hybrid-secret.txt` (new)
-- `scenarios/webview-hybrid.yaml` (new)
-- `results/handoff/WVB/WIRE.md`, `results/handoff/W-WEBHYBRID/REPORT.md` (new)
+- `fixtures/apps/webview-probe/assets/hybrid/*`, `assets/hybrid-secret.txt`
+- `scenarios/webview-hybrid.yaml`, `webview-animation.yaml`,
+  `webview-serviceworker.yaml`, `webview-cost-normal.yaml`,
+  `webview-cost-intercept.yaml`, `webview-fair.yaml`
+- `scenarios/negative/webview-hybrid.yaml`, `webview-animation.yaml`,
+  `webview-serviceworker.yaml`, `webview-cost-normal.yaml`,
+  `webview-cost-intercept.yaml`
+- `results/handoff/WVB/WIRE.md`, `results/handoff/W-WEBHYBRID/REPORT.md`
