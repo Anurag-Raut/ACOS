@@ -117,6 +117,12 @@ pub enum ClientTransactionItem {
     PauseActivity {
         /// `finished`.
         finished: bool,
+        /// `userLeaving` (`performUserLeavingActivity`: `onPictureInPictureRequested`
+        /// then `onUserLeaveHint`).
+        user_leaving: bool,
+        /// `autoEnteringPip`: the framework marks the activity as in PiP before
+        /// `onPause` runs.
+        auto_entering_pip: bool,
     },
     /// `StopActivityItem`.
     StopActivity {
@@ -164,8 +170,16 @@ impl ClientTransactionItem {
         match self {
             // `PauseActivityItem(mFinished, mUserLeaving, mConfigChanges,
             // mDontReport, mAutoEnteringPip)`.
-            Self::PauseActivity { finished } => Some(crate::client_transaction::pause_item(
-                *finished, false, 0, false, false,
+            Self::PauseActivity {
+                finished,
+                user_leaving,
+                auto_entering_pip,
+            } => Some(crate::client_transaction::pause_item(
+                *finished,
+                *user_leaving,
+                0,
+                false,
+                *auto_entering_pip,
             )),
             // `StopActivityItem(configChanges)`.
             Self::StopActivity { .. } => Some(crate::client_transaction::stop_item(0)),
@@ -352,6 +366,209 @@ pub struct OrientationTarget {
     pub rotation: u8,
     /// Monotonic publication generation.
     pub generation: u64,
+}
+
+/// `config_pictureInPictureMinAspectRatio` / `config_pictureInPictureMaxAspectRatio`.
+pub const PIP_MIN_ASPECT_RATIO: f32 = 0.418_410_04;
+pub const PIP_MAX_ASPECT_RATIO: f32 = 2.39;
+/// `config_pictureInPictureDefaultAspectRatio`.
+pub const PIP_DEFAULT_ASPECT_RATIO: f32 = 1.777_778;
+/// `config_pictureInPictureMaxNumberOfActions`.
+pub const PIP_MAX_ACTIONS: usize = 3;
+
+/// One `RemoteAction` from `PictureInPictureParams`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipAction {
+    /// Action title.
+    pub title: Option<String>,
+    /// Action content description.
+    pub description: Option<String>,
+    /// `RemoteAction.isEnabled()`.
+    pub enabled: bool,
+    /// `RemoteAction.shouldShowIcon()`.
+    pub should_show_icon: bool,
+    /// The `PendingIntent` binder the action sends; `0` when absent.
+    pub pending_intent: u64,
+}
+
+/// One `PictureInPictureParams` as the framework sent it, with the "set"
+/// information preserved (so `copyOnlySet` merge semantics match stock).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipParams {
+    /// `mAspectRatio` (`None` = not set).
+    pub aspect_ratio: Option<(i32, i32)>,
+    /// `mExpandedAspectRatio` (null explicitly clears on merge, like stock).
+    pub expanded_aspect_ratio: Option<(i32, i32)>,
+    /// `hasSetActions()`: a present empty list is distinct from null.
+    pub actions_set: bool,
+    /// User actions, truncated to `PIP_MAX_ACTIONS`.
+    pub actions: Vec<PipAction>,
+    /// `hasSetCloseAction()`.
+    pub close_action_set: bool,
+    /// Close action when set.
+    pub close_action: Option<PipAction>,
+    /// `hasSourceBoundsHint()`.
+    pub source_rect_hint_set: bool,
+    /// Source rect hint in display coordinates.
+    pub source_rect_hint: Option<(i32, i32, i32, i32)>,
+    /// `mAutoEnterEnabled` (`None` = not set).
+    pub auto_enter_enabled: Option<bool>,
+    /// `mSeamlessResizeEnabled` (`None` = not set; stock getter defaults true).
+    pub seamless_resize_enabled: Option<bool>,
+    /// `mTitle`.
+    pub title: Option<String>,
+    /// `mSubtitle`.
+    pub subtitle: Option<String>,
+    /// `mIsLaunchIntoPip`.
+    pub launch_into_pip: Option<bool>,
+}
+
+impl PipParams {
+    /// Default stock `PictureInPictureParams.Builder().build()`.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            aspect_ratio: None,
+            expanded_aspect_ratio: None,
+            actions_set: false,
+            actions: Vec::new(),
+            close_action_set: false,
+            close_action: None,
+            source_rect_hint_set: false,
+            source_rect_hint: None,
+            auto_enter_enabled: None,
+            seamless_resize_enabled: None,
+            title: None,
+            subtitle: None,
+            launch_into_pip: None,
+        }
+    }
+
+    /// `PictureInPictureParams.copyOnlySet`: merge only the fields the caller
+    /// set, and always replace the expanded aspect ratio (null unsets it).
+    pub fn copy_only_set(&mut self, other: &Self) {
+        if other.aspect_ratio.is_some() {
+            self.aspect_ratio = other.aspect_ratio;
+        }
+        self.expanded_aspect_ratio = other.expanded_aspect_ratio;
+        if other.actions_set {
+            self.actions_set = true;
+            self.actions = other.actions.clone();
+        }
+        if other.close_action_set {
+            self.close_action_set = true;
+            self.close_action = other.close_action.clone();
+        }
+        if other.source_rect_hint_set {
+            self.source_rect_hint_set = true;
+            self.source_rect_hint = other.source_rect_hint;
+        }
+        if other.auto_enter_enabled.is_some() {
+            self.auto_enter_enabled = other.auto_enter_enabled;
+        }
+        if other.seamless_resize_enabled.is_some() {
+            self.seamless_resize_enabled = other.seamless_resize_enabled;
+        }
+        if other.title.is_some() {
+            self.title = other.title.clone();
+        }
+        if other.subtitle.is_some() {
+            self.subtitle = other.subtitle.clone();
+        }
+        if other.launch_into_pip.is_some() {
+            self.launch_into_pip = other.launch_into_pip;
+        }
+    }
+
+    /// `hasSetAspectRatio`.
+    #[must_use]
+    pub fn has_set_aspect_ratio(&self) -> bool {
+        self.aspect_ratio.is_some()
+    }
+
+    /// `getAspectRatioFloat`.
+    #[must_use]
+    pub fn aspect_ratio_float(&self) -> Option<f32> {
+        self.aspect_ratio.map(|(n, d)| n as f32 / d as f32)
+    }
+
+    /// `isAutoEnterEnabled`.
+    #[must_use]
+    pub fn is_auto_enter_enabled(&self) -> bool {
+        self.auto_enter_enabled.unwrap_or(false)
+    }
+
+    /// `isSeamlessResizeEnabled`.
+    #[must_use]
+    pub fn is_seamless_resize_enabled(&self) -> bool {
+        self.seamless_resize_enabled.unwrap_or(true)
+    }
+
+    /// JSON view for `multiwindow status` and `observe`.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "has_set_aspect_ratio": self.has_set_aspect_ratio(),
+            "aspect_ratio": self.aspect_ratio,
+            "expanded_aspect_ratio": self.expanded_aspect_ratio,
+            "has_set_actions": self.actions_set,
+            "actions": self.actions.iter().map(|a| serde_json::json!({
+                "title": a.title,
+                "description": a.description,
+                "enabled": a.enabled,
+                "should_show_icon": a.should_show_icon,
+            })).collect::<Vec<_>>(),
+            "has_set_close_action": self.close_action_set,
+            "close_action": self.close_action.as_ref().map(|a| serde_json::json!({
+                "title": a.title,
+                "description": a.description,
+                "enabled": a.enabled,
+                "should_show_icon": a.should_show_icon,
+            })),
+            "has_source_bounds_hint": self.source_rect_hint_set,
+            "source_rect_hint": self.source_rect_hint.map(|(l,t,r,b)| [l,t,r,b]),
+            "auto_enter_enabled": self.is_auto_enter_enabled(),
+            "seamless_resize_enabled": self.is_seamless_resize_enabled(),
+            "title": self.title,
+            "subtitle": self.subtitle,
+            "is_launch_into_pip": self.launch_into_pip.unwrap_or(false),
+        })
+    }
+}
+
+/// One pinned activity (PiP) record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedPip {
+    /// Activity token.
+    pub token: u64,
+    /// Activity class.
+    pub activity: String,
+    /// Owning process tag.
+    pub process_tag: u32,
+    /// Task id.
+    pub task_id: i32,
+    /// Pinned bounds `[left, top, right, bottom]` in display pixels.
+    pub bounds: [i32; 4],
+    /// Number of remote actions exposed by the current params.
+    pub action_count: usize,
+    /// Whether a close action is set.
+    pub has_close_action: bool,
+}
+
+/// PiP state on the session's `AtmsState`.
+#[derive(Debug, Clone, Default)]
+pub struct PipState {
+    /// The one pinned PiP task, if any.
+    pub pinned: Option<PinnedPip>,
+    /// Per-activity picture-in-picture params (`copyOnlySet` merged).
+    pub params: std::collections::BTreeMap<u64, PipParams>,
+    /// Per-package aspect-ratio changes used by the 60/minute quota.
+    pub aspect_ratio_events: Vec<(String, std::time::Instant)>,
+    /// Whether the PiP menu is open on the pinned window.
+    pub menu_open: bool,
+    /// Guest commands queued by app-initiated PiP calls, drained by the
+    /// launcher's live serve loop.
+    pub commands: Arc<Mutex<std::collections::VecDeque<crate::host::GuestCommand>>>,
 }
 
 /// MPROC5/SYSUI4: one `IApplicationThread` lifecycle call queued for a
@@ -702,6 +919,12 @@ pub struct AtmsState {
     /// launches) may be adopted; an arbitrary id still fails.
     pub host_minted_activity_tokens: std::collections::BTreeSet<u64>,
     pub uimode: Option<std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>>,
+    /// Whether the device advertises `android.software.picture_in_picture`
+    /// (`mSupportsPictureInPicture`); the `multiwindow` module toggles it at
+    /// attach/detach.
+    pub supports_picture_in_picture: bool,
+    /// Picture-in-picture params, pinned task and queued window commands.
+    pub pip: PipState,
 }
 
 impl AtmsState {
@@ -747,6 +970,8 @@ impl AtmsState {
             expected_guest_activities: std::collections::VecDeque::new(),
             host_minted_activity_tokens: std::collections::BTreeSet::new(),
             uimode: None,
+            supports_picture_in_picture: false,
+            pip: PipState::default(),
         }
     }
 
@@ -2237,7 +2462,11 @@ impl AtmsState {
                 self.queue_lifecycle(
                     other_tag,
                     other_token,
-                    ClientTransactionItem::PauseActivity { finished: false },
+                    ClientTransactionItem::PauseActivity {
+                        finished: false,
+                        user_leaving: false,
+                        auto_entering_pip: false,
+                    },
                 );
             }
             if matches!(
@@ -2326,7 +2555,11 @@ impl AtmsState {
                 self.queue_lifecycle(
                     tag,
                     token,
-                    ClientTransactionItem::PauseActivity { finished: true },
+                    ClientTransactionItem::PauseActivity {
+                        finished: true,
+                        user_leaving: false,
+                        auto_entering_pip: false,
+                    },
                 );
             }
             self.queue_lifecycle(
@@ -3352,7 +3585,11 @@ impl AtmsState {
                 self.queue_lifecycle(
                     process_tag_of(top),
                     top,
-                    ClientTransactionItem::PauseActivity { finished: true },
+                    ClientTransactionItem::PauseActivity {
+                        finished: true,
+                        user_leaving: false,
+                        auto_entering_pip: false,
+                    },
                 );
             }
             if let Some(next) = next {
@@ -3507,6 +3744,356 @@ impl AtmsState {
                 Value::Int(0),
             ],
         ))
+    }
+}
+
+impl AtmsState {
+    /// The package that owns an activity record.
+    fn package_for_activity(&self, record: &ActivityRecord) -> String {
+        let tag = process_tag_of(record.token);
+        self.processes
+            .iter()
+            .find(|p| p.tag == tag)
+            .map(|p| p.package_name.clone())
+            .filter(|p| !p.is_empty())
+            .or_else(|| self.primary_package.clone())
+            .unwrap_or_default()
+    }
+
+    /// `ActivityRecord.supportsPictureInPicture()`: device feature, standard
+    /// activity type (every ACOS activity is standard) and manifest flag.
+    pub fn activity_supports_picture_in_picture(&self, index: usize) -> bool {
+        if !self.supports_picture_in_picture {
+            return false;
+        }
+        let Some(record) = self.activities.get(index) else {
+            return false;
+        };
+        let package = self.package_for_activity(record);
+        self.ams
+            .manifests
+            .supports_picture_in_picture_activity(&package, &record.activity)
+    }
+
+    /// Parse an `android.app.PictureInPictureParams` value (or null) into its
+    /// typed form. Malformed payloads are refused rather than guessed.
+    fn parse_pip_params(value: Option<&Value>) -> Result<PipParams> {
+        let Some(value) = value else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                "Expected non-null picture-in-picture params",
+            ));
+        };
+        let Some(parcelable) = value.as_parcelable() else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                "Expected non-null picture-in-picture params",
+            ));
+        };
+        let Parcelable::Ordered { class, values } = parcelable else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                "Expected non-null picture-in-picture params",
+            ));
+        };
+        if class != "android.app.PictureInPictureParams" {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                format!("Expected PictureInPictureParams, got {class}"),
+            ));
+        }
+        let pair = |index: usize| -> Option<(i32, i32)> {
+            match values.get(index) {
+                Some(Value::Cond { present: true, values }) => match values.as_slice() {
+                    [Value::Int(n), Value::Int(d)] => Some((*n, *d)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let bool_field = |index: usize| -> Option<bool> {
+            match values.get(index) {
+                Some(Value::Cond { present: true, values }) => values.first().and_then(Value::as_bool),
+                _ => None,
+            }
+        };
+        let str_field = |index: usize| -> Option<String> {
+            match values.get(index) {
+                Some(Value::Cond { present: true, values }) => {
+                    values.first().and_then(Value::as_str).map(str::to_string)
+                }
+                _ => None,
+            }
+        };
+        let parse_action = |p: &Parcelable| -> Option<PipAction> {
+            let Parcelable::Ordered { class, values } = p else {
+                return None;
+            };
+            if class != "android.app.RemoteAction" {
+                return None;
+            }
+            let pending_intent = values
+                .get(3)
+                .and_then(Value::as_parcelable)
+                .and_then(|p| p.field(0))
+                .and_then(Value::as_binder)
+                .map(|b| b.0)
+                .unwrap_or(0);
+            Some(PipAction {
+                title: values.get(1).and_then(Value::as_str).map(str::to_string),
+                description: values.get(2).and_then(Value::as_str).map(str::to_string),
+                enabled: values.get(4).and_then(Value::as_bool).unwrap_or(false),
+                should_show_icon: values.get(5).and_then(Value::as_bool).unwrap_or(true),
+                pending_intent,
+            })
+        };
+        let actions_set = matches!(
+            values.get(2),
+            Some(Value::Cond { present: true, .. })
+        );
+        let mut actions = Vec::new();
+        if let Some(Value::Cond { present: true, values: body }) = values.get(2) {
+            if let Some(Value::List(Some(items))) = body.first() {
+                for item in items {
+                    if let Some(p) = item.as_parcelable() {
+                        if let Some(action) = parse_action(p) {
+                            actions.push(action);
+                        }
+                    }
+                }
+            }
+        }
+        actions.truncate(PIP_MAX_ACTIONS);
+        let (close_action_set, close_action) = match values.get(3).and_then(Value::as_parcelable) {
+            Some(Parcelable::Ordered { .. }) => (true, values
+                .get(3)
+                .and_then(Value::as_parcelable)
+                .and_then(parse_action)),
+            _ => (false, None),
+        };
+        let (source_rect_hint_set, source_rect_hint) = match values.get(4) {
+            Some(Value::Cond { present: true, values: body }) => {
+                let rect = body
+                    .first()
+                    .and_then(Value::as_parcelable)
+                    .and_then(|p| match p.fields() {
+                        Some([
+                            Value::Int(l),
+                            Value::Int(t),
+                            Value::Int(r),
+                            Value::Int(b),
+                        ]) => Some((*l, *t, *r, *b)),
+                        _ => None,
+                    });
+                (true, rect)
+            }
+            _ => (false, None),
+        };
+        Ok(PipParams {
+            aspect_ratio: pair(0),
+            expanded_aspect_ratio: pair(1),
+            actions_set,
+            actions,
+            close_action_set,
+            close_action,
+            source_rect_hint_set,
+            source_rect_hint,
+            auto_enter_enabled: bool_field(5),
+            seamless_resize_enabled: bool_field(6),
+            title: str_field(7),
+            subtitle: str_field(8),
+            launch_into_pip: bool_field(9),
+        })
+    }
+
+    /// Stock `ActivityClientController.ensureValidPictureInPictureActivityParams`.
+    fn validate_pip_params(
+        &mut self,
+        caller: &str,
+        token: u64,
+        value: Option<&Value>,
+    ) -> Result<(usize, PipParams)> {
+        if !self.supports_picture_in_picture {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                format!("{caller}: Device doesn't support picture-in-picture mode."),
+            ));
+        }
+        let Some(index) = self.activities.iter().position(|a| a.token == token) else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                format!("{caller}: Can't find activity for token={token:#x}"),
+            ));
+        };
+        if !self.activity_supports_picture_in_picture(index) {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                format!("{caller}: Current activity does not support picture-in-picture."),
+            ));
+        }
+        let params = Self::parse_pip_params(value)?;
+        let package = self.package_for_activity(&self.activities[index]);
+        // Rate limit aspect-ratio changes to 60 per minute per package, like
+        // `mSetPipAspectRatioQuotaTracker`.
+        let current_ratio = self
+            .pip
+            .params
+            .get(&token)
+            .and_then(|p| p.aspect_ratio);
+        if current_ratio.is_some()
+            && params.aspect_ratio.is_some()
+            && current_ratio != params.aspect_ratio
+        {
+            let now = std::time::Instant::now();
+            self.pip
+                .aspect_ratio_events
+                .retain(|(_, at)| now.duration_since(*at) < std::time::Duration::from_secs(60));
+            let count = self
+                .pip
+                .aspect_ratio_events
+                .iter()
+                .filter(|(pkg, _)| *pkg == package)
+                .count();
+            if count >= 60 {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_STATE,
+                    format!(
+                        "{caller}: Too many PiP aspect ratio change requests from {package}"
+                    ),
+                ));
+            }
+            self.pip.aspect_ratio_events.push((package, now));
+        }
+        if let Some((num, den)) = params.aspect_ratio {
+            let ratio = num as f32 / den as f32;
+            if !ratio.is_finite()
+                || ratio < PIP_MIN_ASPECT_RATIO
+                || ratio > PIP_MAX_ASPECT_RATIO
+            {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    format!(
+                        "{caller}: Aspect ratio is too extreme (must be between {:.6} and {:.6}).",
+                        PIP_MIN_ASPECT_RATIO, PIP_MAX_ASPECT_RATIO
+                    ),
+                ));
+            }
+        }
+        Ok((index, params))
+    }
+
+    /// `IActivityClientController.setPictureInPictureParams`.
+    pub fn set_picture_in_picture_params(
+        &mut self,
+        caller: &str,
+        token: u64,
+        value: Option<&Value>,
+    ) -> Result<()> {
+        let (index, incoming) = self.validate_pip_params(caller, token, value)?;
+        // AOSP offsets the source rect hint by the task window bounds.
+        let task_bounds = self
+            .amm_pip_task_bounds(self.activities[index].task_id)
+            .unwrap_or([0, 0, 0, 0]);
+        let mut incoming = incoming;
+        if let Some((l, t, r, b)) = incoming.source_rect_hint {
+            incoming.source_rect_hint = Some((
+                l + task_bounds[0],
+                t + task_bounds[1],
+                r + task_bounds[0],
+                b + task_bounds[1],
+            ));
+        }
+        let entry = self.pip.params.entry(token).or_insert_with(PipParams::empty);
+        entry.copy_only_set(&incoming);
+        Ok(())
+    }
+
+    /// `IActivityClientController.enterPictureInPictureMode`.
+    pub fn enter_picture_in_picture_mode(
+        &mut self,
+        caller: &str,
+        token: u64,
+        value: Option<&Value>,
+    ) -> Result<bool> {
+        let (index, incoming) = self.validate_pip_params(caller, token, value)?;
+        if self.pip.pinned.as_ref().is_some_and(|p| p.token == token) {
+            return Ok(true);
+        }
+        let record = self.activities[index].clone();
+        if self.pip.pinned.is_some() {
+            return Ok(false);
+        }
+        let can_enter = matches!(
+            record.lifecycle,
+            ActivityLifecycle::Resumed | ActivityLifecycle::Started
+        ) || record.resumed;
+        if !can_enter {
+            return Ok(false);
+        }
+        // AOSP `r.setPictureInPictureParams(params)` merges only set fields and
+        // truncates actions to the stock maximum.
+        let task_bounds = self
+            .amm_pip_task_bounds(record.task_id)
+            .unwrap_or([0, 0, 0, 0]);
+        let mut incoming = incoming;
+        if let Some((l, t, r, b)) = incoming.source_rect_hint {
+            incoming.source_rect_hint = Some((
+                l + task_bounds[0],
+                t + task_bounds[1],
+                r + task_bounds[0],
+                b + task_bounds[1],
+            ));
+        }
+        let merged = self.pip.params.entry(token).or_insert_with(PipParams::empty);
+        merged.copy_only_set(&incoming);
+        let params = merged.clone();
+        let tag = process_tag_of(token);
+        let bounds = self.compute_pip_bounds(record.task_id, &params);
+        self.pip.pinned = Some(PinnedPip {
+            token,
+            activity: record.activity.clone(),
+            process_tag: tag,
+            task_id: record.task_id,
+            bounds,
+            action_count: params.actions.len(),
+            has_close_action: params.close_action.is_some(),
+        });
+        // The activity is paused but remains visible: stock enters PiP by
+        // moving to the pinned task and scheduling pause with autoEnteringPip.
+        self.withdraw_pending_pause_stop(tag, token);
+        self.queue_lifecycle(
+            tag,
+            token,
+            ClientTransactionItem::PauseActivity {
+                finished: false,
+                user_leaving: false,
+                auto_entering_pip: true,
+            },
+        );
+        Ok(true)
+    }
+
+    /// Placeholder bounds accessor; replaced by the stock PipBoundsAlgorithm
+    /// implementation in the pinned-bounds step.
+    fn amm_pip_task_bounds(&self, _task_id: i32) -> Option<[i32; 4]> {
+        None
+    }
+
+    /// Stock PiP entry bounds (implemented with the pinned layer step).
+    fn compute_pip_bounds(&self, _task_id: i32, _params: &PipParams) -> [i32; 4] {
+        [0, 0, 0, 0]
+    }
+
+    /// Clear all pinned state (used when the feature module detaches).
+    pub fn clear_picture_in_picture_state(&mut self) {
+        self.pip.pinned = None;
+        self.pip.params.clear();
+        self.pip.menu_open = false;
+        self.pip
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -4699,6 +5286,24 @@ impl AtmsService {
             (AtmsInterface::ClientController, "overrideActivityTransition")
             | (AtmsInterface::ClientController, "clearOverrideActivityTransition")
             | (AtmsInterface::ClientController, "overridePendingTransition") => Vec::new(),
+            (AtmsInterface::ClientController, "setPictureInPictureParams") => {
+                let token = binder_u64(args.first());
+                state.set_picture_in_picture_params(
+                    "setPictureInPictureParams",
+                    token,
+                    args.get(1),
+                )?;
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "enterPictureInPictureMode") => {
+                let token = binder_u64(args.first());
+                let entered = state.enter_picture_in_picture_mode(
+                    "enterPictureInPictureMode",
+                    token,
+                    args.get(1),
+                )?;
+                vec![Value::Bool(entered)]
+            }
             (AtmsInterface::ClientController, "willActivityBeVisible") => {
                 vec![Value::Bool(true)]
             }

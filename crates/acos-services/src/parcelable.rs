@@ -2492,6 +2492,45 @@ pub static SPECS: &[ParcelableSpec] = &[
         fields: &[],
         verification: Verification::Curated,
     },
+    // `PictureInPictureParams.writeToParcel` (API 34): two nullable
+    // `Rational` pairs, optional action list, optional close action,
+    // source-rect hint, three nullable booleans, title, subtitle and
+    // launch-into-PiP flag.
+    ParcelableSpec {
+        class: "android.app.PictureInPictureParams",
+        fields: &[
+            FieldOp::Cond(&[FieldOp::Int, FieldOp::Int]),
+            FieldOp::Cond(&[FieldOp::Int, FieldOp::Int]),
+            FieldOp::Cond(&[FieldOp::TypedList("android.app.RemoteAction")]),
+            FieldOp::Typed("android.app.RemoteAction"),
+            FieldOp::Cond(&[FieldOp::Nested("android.graphics.Rect")]),
+            FieldOp::Cond(&[FieldOp::Bool]),
+            FieldOp::Cond(&[FieldOp::Bool]),
+            FieldOp::Cond(&[FieldOp::CharSequence]),
+            FieldOp::Cond(&[FieldOp::CharSequence]),
+            FieldOp::Cond(&[FieldOp::Bool]),
+        ],
+        verification: Verification::Full,
+    },
+    // `RemoteAction.writeToParcel` (API 34): icon, title, content
+    // description, pending intent, enabled and should-show-icon flags.
+    ParcelableSpec {
+        class: "android.app.RemoteAction",
+        fields: &[
+            FieldOp::Icon,
+            FieldOp::CharSequence,
+            FieldOp::CharSequence,
+            FieldOp::Nested("android.app.PendingIntent"),
+            FieldOp::Bool,
+            FieldOp::Bool,
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.app.PictureInPictureUiState",
+        fields: &[FieldOp::Bool],
+        verification: Verification::Full,
+    },
     ParcelableSpec {
         // `BluetoothDevice.writeToParcel` (image dex `BluetoothDevice.writeToParcel`:
         // `writeString(mAddress)` then `writeInt(mAddressType)`; the image's
@@ -6811,7 +6850,7 @@ pub mod scan {
             out.calls.push("writeParcelable".to_string());
             out.delegates.push(m.class.to_string());
         } else if m.name.starts_with("write")
-            && m.parameters.first() == Some(&"Landroid/os/Parcel;")
+            && m.parameters.iter().any(|p| *p == "Landroid/os/Parcel;")
         {
             // A private helper that writes into the Parcel
             // (`LinkProperties.writeAddresses`/`writeAddress`,

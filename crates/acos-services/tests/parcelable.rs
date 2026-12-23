@@ -774,6 +774,114 @@ fn sample_for(class: &str) -> Option<Parcelable> {
                 Value::Int(5), // BlendMode.SRC_IN
             ],
         ),
+        "android.app.RemoteAction" => Parcelable::ordered(
+            class,
+            vec![
+                Value::Parcelable(Parcelable::ordered(
+                    "android.graphics.drawable.Icon",
+                    vec![
+                        Value::Int(2),
+                        Value::Str(Some("dev.acos.fixtures.pip".into())),
+                        Value::Int(0x7f_01_0002),
+                        Value::Cond {
+                            present: false,
+                            values: vec![],
+                        },
+                        Value::Int(5),
+                    ],
+                )),
+                Value::Str(Some("Pause".into())),
+                Value::Str(Some("Pause playback".into())),
+                Value::Parcelable(Parcelable::ordered(
+                    "android.app.PendingIntent",
+                    vec![Value::Binder(Some(acos_parcel::binder::BinderId(9)))],
+                )),
+                Value::Bool(true),
+                Value::Bool(true),
+            ],
+        ),
+        "android.app.PictureInPictureParams" => Parcelable::ordered(
+            class,
+            vec![
+                Value::Cond {
+                    present: true,
+                    values: vec![Value::Int(16), Value::Int(9)],
+                },
+                Value::Cond {
+                    present: false,
+                    values: vec![],
+                },
+                Value::Cond {
+                    present: true,
+                    values: vec![Value::List(Some(vec![Value::Parcelable(
+                        Parcelable::ordered(
+                            "android.app.RemoteAction",
+                            vec![
+                                Value::Parcelable(Parcelable::ordered(
+                                    "android.graphics.drawable.Icon",
+                                    vec![
+                                        Value::Int(2),
+                                        Value::Str(Some("dev.acos.fixtures.pip".into())),
+                                        Value::Int(0x7f_01_0002),
+                                        Value::Cond {
+                                            present: false,
+                                            values: vec![],
+                                        },
+                                        Value::Int(5),
+                                    ],
+                                )),
+                                Value::Str(Some("Pause".into())),
+                                Value::Str(Some("Pause playback".into())),
+                                Value::Parcelable(Parcelable::ordered(
+                                    "android.app.PendingIntent",
+                                    vec![Value::Binder(Some(
+                                        acos_parcel::binder::BinderId(9),
+                                    ))],
+                                )),
+                                Value::Bool(true),
+                                Value::Bool(true),
+                            ],
+                        ),
+                    )]))],
+                },
+                Value::TypedObject(Parcelable::Null),
+                Value::Cond {
+                    present: true,
+                    values: vec![Value::Parcelable(Parcelable::ordered(
+                        "android.graphics.Rect",
+                        vec![
+                            Value::Int(10),
+                            Value::Int(20),
+                            Value::Int(500),
+                            Value::Int(300),
+                        ],
+                    ))],
+                },
+                Value::Cond {
+                    present: true,
+                    values: vec![Value::Bool(false)],
+                },
+                Value::Cond {
+                    present: true,
+                    values: vec![Value::Bool(true)],
+                },
+                Value::Cond {
+                    present: true,
+                    values: vec![Value::Str(Some("Video".into()))],
+                },
+                Value::Cond {
+                    present: false,
+                    values: vec![],
+                },
+                Value::Cond {
+                    present: false,
+                    values: vec![],
+                },
+            ],
+        ),
+        "android.app.PictureInPictureUiState" => {
+            Parcelable::ordered(class, vec![Value::Bool(false)])
+        }
         "android.view.RoundedCorners" => Parcelable::ordered(
             class,
             vec![Value::Cond {

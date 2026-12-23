@@ -75,7 +75,7 @@ fn manifest_ref() -> &'static ModuleManifest {
         services: &[],
         replaces: &[],
         process_initializers: &[],
-        features: &[],
+        features: &["android.software.picture_in_picture"],
         providers: &[],
         broadcasts: &[],
         windows: &["TYPE_APPLICATION"],
@@ -1172,7 +1172,7 @@ impl Module for MultiwindowModule {
 
     fn attach(
         &mut self,
-        _host: &mut ServiceHost,
+        host: &mut ServiceHost,
         profile: Profile,
         _config: &ModuleConfig,
     ) -> Result<()> {
@@ -1190,10 +1190,22 @@ impl Module for MultiwindowModule {
         self.active = None;
         self.paired = None;
         self.freeform = None;
+        if let Some(atms) = host.atms() {
+            atms.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .supports_picture_in_picture = true;
+        }
         Ok(())
     }
 
     fn detach(&mut self, host: &mut ServiceHost) -> Result<()> {
+        if let Some(atms) = host.atms() {
+            let mut guard = atms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear_picture_in_picture_state();
+            guard.supports_picture_in_picture = false;
+        }
         if let Some(split) = self.paired.take() {
             if let Some(wms) = host.wms() {
                 let (display, focused) = {

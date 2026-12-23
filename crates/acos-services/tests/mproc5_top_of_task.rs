@@ -270,7 +270,7 @@ fn an_adopted_token_resumes_through_create_start_and_resume() {
 /// token (MPROC5b run0: `proc-a-paused-or-stopped-under-b` FAIL).
 #[test]
 fn the_lifecycle_transaction_parcels_exactly_like_the_image() {
-    let item = acos_services::atms::ClientTransactionItem::PauseActivity { finished: false };
+    let item = acos_services::atms::ClientTransactionItem::PauseActivity { finished: false, user_leaving: false, auto_entering_pip: false };
     let token = token(0, 0x101);
     let transaction = acos_services::atms::ClientTransaction::lifecycle_parcelable(&item, token)
         .expect("PauseActivityItem has a decoded shape");

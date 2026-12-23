@@ -23,6 +23,42 @@ fn host_with_live_wms() -> (ServiceHost, Arc<Mutex<WmsState>>, ModuleRegistry) {
 }
 
 #[test]
+fn pip_system_feature_and_atms_support_follow_the_module() {
+    let feature = "android.software.picture_in_picture";
+    let mut host = ServiceHost::new();
+    let mut registry = acos_services::module::install_standard(&mut host);
+    assert!(!host
+        .pms_state()
+        .expect("core installs the package manager")
+        .lock()
+        .unwrap()
+        .has_system_feature(feature));
+    assert!(!host.atms().expect("core installs ATMS").lock().unwrap().supports_picture_in_picture);
+
+    registry
+        .attach(&mut host, MODULE_ID, Profile::Real, &ModuleConfig::default())
+        .expect("attach real multiwindow");
+    assert!(host
+        .pms_state()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .has_system_feature(feature));
+    assert!(host.atms().unwrap().lock().unwrap().supports_picture_in_picture);
+
+    registry
+        .detach(&mut host, MODULE_ID)
+        .expect("detach multiwindow");
+    assert!(!host
+        .pms_state()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .has_system_feature(feature));
+    assert!(!host.atms().unwrap().lock().unwrap().supports_picture_in_picture);
+}
+
+#[test]
 fn off_profile_refuses_controls_and_unsupported_profiles_are_rejected() {
     let (mut host, _wms, mut registry) = host_with_live_wms();
 

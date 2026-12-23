@@ -1051,6 +1051,7 @@ pub fn synthetic_manifest() -> acos_apk::manifest::Manifest {
             enabled: Some(true),
             meta_data: Vec::new(),
             resizeable_activity: None,
+            supports_picture_in_picture: None,
         }],
         receivers: Vec::new(),
         providers: Vec::new(),

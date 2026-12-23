@@ -290,6 +290,9 @@ pub struct Component {
     /// copy into the parcelable `metaData` field only under `GET_META_DATA`).
     pub meta_data: Vec<MetaDataEntry>,
     pub resizeable_activity: Option<bool>,
+    /// `android:supportsPictureInPicture` on an activity declaration; `None`
+    /// when absent (platform default `false`).
+    pub supports_picture_in_picture: Option<bool>,
 }
 
 /// The typed `AndroidManifest.xml` model.
@@ -777,6 +780,7 @@ const COMPONENT_BOOLS: &[&str] = &[
     "grantUriPermissions",
     "enabled",
     "resizeableActivity",
+    "supportsPictureInPicture",
 ];
 
 fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) -> ApplicationInfo {
@@ -984,6 +988,7 @@ fn parse_component(
         enabled: bool_attr_resolved(node, "enabled", res),
         meta_data: parse_meta_data(node, res),
         resizeable_activity: bool_attr_resolved(node, "resizeableActivity", res),
+        supports_picture_in_picture: bool_attr_resolved(node, "supportsPictureInPicture", res),
     })
 }
 
