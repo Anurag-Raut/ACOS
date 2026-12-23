@@ -17013,7 +17013,7 @@ fn build_launch_guest(root: &ArtRoot) -> Result<PathBuf> {
     let out = Command::new(&javac)
         // JVM dumps go to ACOS scratch, never the caller's cwd (`crate::jvm`).
         .args(crate::jvm::dump_args())
-        .args(["-nowarn", "-source", "11", "-target", "11"])
+        .args(["-nowarn", "-source", "11", "-target", "11", "-encoding", "UTF-8"])
         .arg("-cp")
         .arg(&android_jar)
         .arg("-d")
