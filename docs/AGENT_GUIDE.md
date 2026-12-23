@@ -1602,11 +1602,12 @@ that re-lays the overlay out on every `MOVE` makes the guest batch the stream an
 only the first sample's position survives, so move the window on `ACTION_UP` (or
 read `getRawX()` at `UP`).
 
-### Multi-window & freeform (`multiwindow`)
+### Multi-window, freeform & PiP (`multiwindow`)
 
 `multiwindow` (`off` by default / `real`, `hot` attach, no `stub`/`scripted`
 profile) mutates real `WmsState` task bounds and delivers `Configuration` +
-`onMultiWindowModeChanged` / relaunch per `android:configChanges`.
+`onMultiWindowModeChanged` / relaunch per `android:configChanges`. Attaching
+it also publishes the `android.software.picture_in_picture` feature.
 
 | control op | arguments | effect |
 |---|---|---|
@@ -1615,20 +1616,56 @@ profile) mutates real `WmsState` task bounds and delivers `Configuration` +
 | `enter_freeform` | `{bounds: [l, t, r, b], task_id?, activity?}` | put the task in `WINDOWING_MODE_FREEFORM` (display px, inside display frame, `>= 220dp` per side; `appBounds == bounds`, recomputing `smallestScreenWidthDp` and `orientation`) |
 | `move_resize` | `{bounds: [l, t, r, b], task_id?}` | move/resize the active freeform task with the same bounds validation |
 | `exit` | `{task?}` (or `{}`) | restore `WINDOWING_MODE_FULLSCREEN` (two-activity split keeps `top` fullscreen and finishes `bottom`) |
-| `status` | none | current mode (`fullscreen` / `single_task` / `two_activity` / `freeform`), panes, bounds, dp sizes, resumed/focused flags |
+| `enter_pip` | `{}` | pin the foreground activity in `WINDOWING_MODE_PINNED` (2) at the stock PiP default bounds using its stored `PictureInPictureParams` (or stock defaults), pause it with `autoEnteringPip=true` and send the mode-2 window update; refused while a split or freeform is active, when the activity manifest lacks `supportsPictureInPicture`, or when nothing is resumed |
+| `expand_pip` | `{}` | expand the pinned task back to fullscreen: clear its bounds, raise and focus it, resume its activity and send the mode-1 window update |
+| `close_pip` | `{}` | close the pinned task: clear its bounds and menu, finish its activity and send the guest finish command |
+| `pip_action` | `{index: i32}` (0-based) | fire the enabled remote action at `index` from the pinned activity's `PictureInPictureParams` through its `PendingIntent`, dismiss the menu and report the delivery result; refused for a disabled action, an out-of-range index, or a missing or cancelled sender |
+| `status` | none | current mode (`fullscreen` / `single_task` / `two_activity` / `freeform` / `pinned`), panes, bounds, dp sizes, resumed/focused flags, and the pinned `pip` snapshot (task, bounds, params, menu state) only while pinned |
 
 ```
 acos_service_ctl {"module": "multiwindow", "op": "enter_freeform", "args": {"bounds": [120, 200, 720, 1000]}}
 acos_service_ctl {"module": "multiwindow", "op": "move_resize", "args": {"bounds": [240, 500, 960, 1500]}}
 acos_service_ctl {"module": "multiwindow", "op": "exit"}
+acos_service_ctl {"module": "multiwindow", "op": "enter_pip"}
+acos_service_ctl {"module": "multiwindow", "op": "expand_pip"}
 ```
+
+While a task is pinned, `acos_observe` / `acos_observe_tree` include a `pip`
+snapshot (`mode`, `active`, `task_id`, `activity`, `process`,
+`windowing_mode`, `in_picture_in_picture_mode`, `bounds`, `app_bounds`,
+`menu_open`, `menu`, `source_rect_hint`, `params`); the key is absent when no
+task is pinned. `menu` holds `{open, bounds, items}`; each item has `kind`
+(`close`, `action`, `expand`), `bounds`, `enabled`, `title`, and actions also
+have a 0-based `index`.
+
+The host draws the PiP menu strip (48dp at the bottom of the pinned window:
+close, actions, expand) as a C1 overlay layer `acos-pip-menu` above all
+windows. A tap in the pinned window toggles the menu, a tap outside closes it,
+and a tap on a menu item runs close, `pip_action`, or expand. A swipe that
+starts on the pinned window or its menu drags the window within the display
+insets and snaps it to the closest horizontal edge; a swipe outside an open
+menu dismisses it. The launcher consumes these gestures before guest input and
+reports `gesture.handled_by: "pip"` with `settle.bound: "host-pip"`; a disabled
+action is consumed and leaves the menu open. `close_pip` and the close menu
+item fire the enabled custom close action (`setCloseAction`) before finishing.
+
+On the Home key, a resumed fullscreen activity with
+`setAutoEnterEnabled(true)` enters PiP before Home shows. The pinned task stays
+above Home windows. Without auto-enter, Home sends a `user_leaving=true` pause
+so `onUserLeaveHint` / `onPictureInPictureRequested` can enter PiP before the
+activity stops. Without either path the activity stops normally.
 
 Honest limits: `resizeableActivity=false` targets are refused
 (`UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`); empty, inverted, off-display, or
 smaller-than-`220dp` bounds are refused (`SERVICE_BAD_REQUEST`); secondary-process
 `enter_freeform` is unsupported; active split or freeform blocks display
-`rotate` (call `exit` first); Picture-in-Picture (`WINDOWING_MODE_PINNED`) is
-not modelled.
+`rotate` (call `exit` first); active split or freeform also blocks `enter_pip`,
+and a pinned task blocks split/freeform controls until `expand_pip` or
+`close_pip`. PiP entry requires the manifest `supportsPictureInPicture` flag
+and keeps the stock `IllegalStateException` messages otherwise.
+`scenarios/pip-lifecycle.yaml`, `scenarios/pip-home-auto.yaml`, and the
+negative twins under `scenarios/negative/negative-pip-*.yaml` drive the
+`pip-probe` fixture on the ART engine.
 
 ### React Native Metro dev loop (`dev_server`, `assert_tree`, `assert_js_error`)
 

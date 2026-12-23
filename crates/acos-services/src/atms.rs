@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use acos_aidl::MethodInfo;
 use acos_protocol::{Event, LifecycleState};
+use acos_wm::RectI;
 
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, PendingDelivery, ServiceObject, Wiring};
@@ -117,6 +118,12 @@ pub enum ClientTransactionItem {
     PauseActivity {
         /// `finished`.
         finished: bool,
+        /// `userLeaving` (`performUserLeavingActivity`: `onPictureInPictureRequested`
+        /// then `onUserLeaveHint`).
+        user_leaving: bool,
+        /// `autoEnteringPip`: the framework marks the activity as in PiP before
+        /// `onPause` runs.
+        auto_entering_pip: bool,
     },
     /// `StopActivityItem`.
     StopActivity {
@@ -164,8 +171,16 @@ impl ClientTransactionItem {
         match self {
             // `PauseActivityItem(mFinished, mUserLeaving, mConfigChanges,
             // mDontReport, mAutoEnteringPip)`.
-            Self::PauseActivity { finished } => Some(crate::client_transaction::pause_item(
-                *finished, false, 0, false, false,
+            Self::PauseActivity {
+                finished,
+                user_leaving,
+                auto_entering_pip,
+            } => Some(crate::client_transaction::pause_item(
+                *finished,
+                *user_leaving,
+                0,
+                false,
+                *auto_entering_pip,
             )),
             // `StopActivityItem(configChanges)`.
             Self::StopActivity { .. } => Some(crate::client_transaction::stop_item(0)),
@@ -355,6 +370,289 @@ pub struct OrientationTarget {
     pub rotation: u8,
     /// Monotonic publication generation.
     pub generation: u64,
+}
+
+/// `config_pictureInPictureMinAspectRatio` / `config_pictureInPictureMaxAspectRatio`.
+pub const PIP_MIN_ASPECT_RATIO: f32 = 0.418_410_04;
+pub const PIP_MAX_ASPECT_RATIO: f32 = 2.39;
+/// `config_pictureInPictureDefaultAspectRatio`.
+pub const PIP_DEFAULT_ASPECT_RATIO: f32 = 1.777_778;
+/// `config_pictureInPictureMaxNumberOfActions`.
+pub const PIP_MAX_ACTIONS: usize = 3;
+
+/// One `RemoteAction` from `PictureInPictureParams`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipAction {
+    /// Action title.
+    pub title: Option<String>,
+    /// Action content description.
+    pub description: Option<String>,
+    /// `RemoteAction.isEnabled()`.
+    pub enabled: bool,
+    /// `RemoteAction.shouldShowIcon()`.
+    pub should_show_icon: bool,
+    /// The `PendingIntent` binder the action sends; `0` when absent.
+    pub pending_intent: u64,
+}
+
+/// One `PictureInPictureParams` as the framework sent it, with the "set"
+/// information preserved (so `copyOnlySet` merge semantics match stock).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipParams {
+    /// `mAspectRatio` (`None` = not set).
+    pub aspect_ratio: Option<(i32, i32)>,
+    /// `mExpandedAspectRatio` (null explicitly clears on merge, like stock).
+    pub expanded_aspect_ratio: Option<(i32, i32)>,
+    /// `hasSetActions()`: a present empty list is distinct from null.
+    pub actions_set: bool,
+    /// User actions, truncated to `PIP_MAX_ACTIONS`.
+    pub actions: Vec<PipAction>,
+    /// `hasSetCloseAction()`.
+    pub close_action_set: bool,
+    /// Close action when set.
+    pub close_action: Option<PipAction>,
+    /// `hasSourceBoundsHint()`.
+    pub source_rect_hint_set: bool,
+    /// Source rect hint in display coordinates.
+    pub source_rect_hint: Option<(i32, i32, i32, i32)>,
+    /// `mAutoEnterEnabled` (`None` = not set).
+    pub auto_enter_enabled: Option<bool>,
+    /// `mSeamlessResizeEnabled` (`None` = not set; stock getter defaults true).
+    pub seamless_resize_enabled: Option<bool>,
+    /// `mTitle`.
+    pub title: Option<String>,
+    /// `mSubtitle`.
+    pub subtitle: Option<String>,
+    /// `mIsLaunchIntoPip`.
+    pub launch_into_pip: Option<bool>,
+}
+
+impl PipParams {
+    /// Default stock `PictureInPictureParams.Builder().build()`.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            aspect_ratio: None,
+            expanded_aspect_ratio: None,
+            actions_set: false,
+            actions: Vec::new(),
+            close_action_set: false,
+            close_action: None,
+            source_rect_hint_set: false,
+            source_rect_hint: None,
+            auto_enter_enabled: None,
+            seamless_resize_enabled: None,
+            title: None,
+            subtitle: None,
+            launch_into_pip: None,
+        }
+    }
+
+    /// `PictureInPictureParams.copyOnlySet`: merge only the fields the caller
+    /// set, and always replace the expanded aspect ratio (null unsets it).
+    pub fn copy_only_set(&mut self, other: &Self) {
+        if other.aspect_ratio.is_some() {
+            self.aspect_ratio = other.aspect_ratio;
+        }
+        self.expanded_aspect_ratio = other.expanded_aspect_ratio;
+        if other.actions_set {
+            self.actions_set = true;
+            self.actions = other.actions.clone();
+        }
+        if other.close_action_set {
+            self.close_action_set = true;
+            self.close_action = other.close_action.clone();
+        }
+        if other.source_rect_hint_set {
+            self.source_rect_hint_set = true;
+            self.source_rect_hint = other.source_rect_hint;
+        }
+        if other.auto_enter_enabled.is_some() {
+            self.auto_enter_enabled = other.auto_enter_enabled;
+        }
+        if other.seamless_resize_enabled.is_some() {
+            self.seamless_resize_enabled = other.seamless_resize_enabled;
+        }
+        if other.title.is_some() {
+            self.title = other.title.clone();
+        }
+        if other.subtitle.is_some() {
+            self.subtitle = other.subtitle.clone();
+        }
+        if other.launch_into_pip.is_some() {
+            self.launch_into_pip = other.launch_into_pip;
+        }
+    }
+
+    /// `hasSetAspectRatio`.
+    #[must_use]
+    pub fn has_set_aspect_ratio(&self) -> bool {
+        self.aspect_ratio.is_some()
+    }
+
+    /// `getAspectRatioFloat`.
+    #[must_use]
+    pub fn aspect_ratio_float(&self) -> Option<f32> {
+        self.aspect_ratio.map(|(n, d)| n as f32 / d as f32)
+    }
+
+    /// `isAutoEnterEnabled`.
+    #[must_use]
+    pub fn is_auto_enter_enabled(&self) -> bool {
+        self.auto_enter_enabled.unwrap_or(false)
+    }
+
+    /// `isSeamlessResizeEnabled`.
+    #[must_use]
+    pub fn is_seamless_resize_enabled(&self) -> bool {
+        self.seamless_resize_enabled.unwrap_or(true)
+    }
+
+    /// JSON view for `multiwindow status` and `observe`.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "has_set_aspect_ratio": self.has_set_aspect_ratio(),
+            "aspect_ratio": self.aspect_ratio,
+            "expanded_aspect_ratio": self.expanded_aspect_ratio,
+            "has_set_actions": self.actions_set,
+            "actions": self.actions.iter().map(|a| serde_json::json!({
+                "title": a.title,
+                "description": a.description,
+                "enabled": a.enabled,
+                "should_show_icon": a.should_show_icon,
+            })).collect::<Vec<_>>(),
+            "has_set_close_action": self.close_action_set,
+            "close_action": self.close_action.as_ref().map(|a| serde_json::json!({
+                "title": a.title,
+                "description": a.description,
+                "enabled": a.enabled,
+                "should_show_icon": a.should_show_icon,
+            })),
+            "has_source_bounds_hint": self.source_rect_hint_set,
+            "source_rect_hint": self.source_rect_hint.map(|(l,t,r,b)| [l,t,r,b]),
+            "auto_enter_enabled": self.is_auto_enter_enabled(),
+            "seamless_resize_enabled": self.is_seamless_resize_enabled(),
+            "title": self.title,
+            "subtitle": self.subtitle,
+            "is_launch_into_pip": self.launch_into_pip.unwrap_or(false),
+        })
+    }
+}
+
+/// One pinned activity (PiP) record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedPip {
+    /// Activity token.
+    pub token: u64,
+    /// Activity class.
+    pub activity: String,
+    /// Owning process tag.
+    pub process_tag: u32,
+    /// Task id.
+    pub task_id: i32,
+    /// Pinned bounds `[left, top, right, bottom]` in display pixels.
+    pub bounds: [i32; 4],
+    /// Number of remote actions exposed by the current params.
+    pub action_count: usize,
+    /// Whether a close action is set.
+    pub has_close_action: bool,
+    /// Validated source rect hint in display pixels, if any
+    /// (`PipBoundsAlgorithm.getValidSourceHintRect`).
+    pub source_rect_hint: Option<[i32; 4]>,
+}
+
+/// PiP state on the session's `AtmsState`.
+#[derive(Debug, Clone, Default)]
+pub struct PipState {
+    /// The one pinned PiP task, if any.
+    pub pinned: Option<PinnedPip>,
+    /// Per-activity picture-in-picture params (`copyOnlySet` merged).
+    pub params: std::collections::BTreeMap<u64, PipParams>,
+    /// Per-package aspect-ratio changes used by the 60/minute quota.
+    pub aspect_ratio_events: Vec<(String, std::time::Instant)>,
+    /// Whether the PiP menu is open on the pinned window.
+    pub menu_open: bool,
+    /// Host compositor layer handle of the visible PiP menu, when one was
+    /// created (`None` until the menu opens, and in hosts without C1).
+    pub menu_layer: Option<u64>,
+    /// Guest commands queued by app-initiated PiP calls, drained by the
+    /// launcher's live serve loop.
+    pub commands: Arc<Mutex<std::collections::VecDeque<crate::host::GuestCommand>>>,
+}
+
+/// Result of an agent-driven PiP transition (enter, expand or close).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipControlTransition {
+    /// Task whose bounds or windowing mode changed.
+    pub task_id: i32,
+    /// Owning guest process tag.
+    pub process: u32,
+    /// Activity class.
+    pub activity: String,
+    /// `WindowConfiguration.WINDOWING_MODE_*` after the transition.
+    pub windowing_mode: i32,
+    /// Task bounds in display pixels after the transition.
+    pub bounds: RectI,
+    /// Task app bounds in display pixels after the transition.
+    pub app_bounds: RectI,
+}
+
+/// What a tap at a display point did to the pinned PiP window and its menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipMenuTap {
+    /// The point is outside the pinned window and the menu was closed: deliver
+    /// the touch to the app below as usual.
+    NotHandled,
+    /// The menu opened or closed with no item hit.
+    Toggled {
+        /// Menu state after the tap.
+        open: bool,
+    },
+    /// The close button was hit.
+    Close,
+    /// The expand button was hit.
+    Expand,
+    /// A remote action slot was hit.
+    Action {
+        /// Zero-based action index.
+        index: usize,
+        /// Whether the action was enabled (`RemoteAction.isEnabled()`).
+        enabled: bool,
+    },
+    /// The menu was open and the tap landed outside the pinned window; the
+    /// tap dismissed the menu and did not reach an app.
+    Dismissed,
+}
+
+/// What a swipe did to the pinned PiP window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipSwipeOutcome {
+    /// The swipe neither started on the pinned window nor dismissed its menu.
+    NotHandled,
+    /// The swipe dismissed an open PiP menu.
+    DismissedMenu,
+    /// The swipe started on the pinned window and moved it (possibly snapped
+    /// back to the same edge).
+    Moved {
+        /// Pinned task state after the drag.
+        transition: PipControlTransition,
+        /// Whether the snapped bounds differ from the bounds before the drag.
+        changed: bool,
+    },
+}
+
+/// Result of firing one PiP remote action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipActionFired {
+    /// Zero-based action index.
+    pub index: usize,
+    /// Action title, if set.
+    pub title: Option<String>,
+    /// PendingIntent sender binder that was fired.
+    pub sender: u64,
+    /// Delivery result (`IActivityManager` start/service/broadcast answer).
+    pub start_result: i32,
 }
 
 /// MPROC5/SYSUI4: one `IApplicationThread` lifecycle call queued for a
@@ -657,6 +955,12 @@ pub struct AtmsState {
     /// below it in the task stack; ACOS keeps one task per process, so the
     /// record that just lost the top is the one below.
     pub previous_top: Option<(u32, u64)>,
+    /// Token displaced by HOME whose next PauseActivity carries
+    /// `user_leaving=true` (`onPictureInPictureRequested` + `onUserLeaveHint`).
+    pub home_leave_target: Option<u64>,
+    /// Token whose HOME user-leaving pause was sent. Its StopActivity waits for
+    /// `activityPaused` and is skipped when it entered PiP there.
+    pub home_leave_paused: Option<u64>,
     /// MPROC5: the session's foreground process tag, published to the launcher
     /// (`LiveHandles::top_process`) so the served probe tree/screenshot come
     /// from the process whose window is on top.
@@ -733,6 +1037,15 @@ pub struct AtmsState {
     /// launches) may be adopted; an arbitrary id still fails.
     pub host_minted_activity_tokens: std::collections::BTreeSet<u64>,
     pub uimode: Option<std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>>,
+    /// The session's window manager, when installed. PiP reads the display
+    /// geometry and applies pinned task bounds/layer order through it.
+    pub wms: Option<Arc<Mutex<crate::wms::WmsState>>>,
+    /// Whether the device advertises `android.software.picture_in_picture`
+    /// (`mSupportsPictureInPicture`); the `multiwindow` module toggles it at
+    /// attach/detach.
+    pub supports_picture_in_picture: bool,
+    /// Picture-in-picture params, pinned task and queued window commands.
+    pub pip: PipState,
 }
 
 impl AtmsState {
@@ -749,6 +1062,8 @@ impl AtmsState {
             pending_app_thread_calls: Vec::new(),
             tops: std::collections::BTreeMap::new(),
             previous_top: None,
+            home_leave_target: None,
+            home_leave_paused: None,
             pending_lifecycle_calls: Vec::new(),
             display_rotation: 0,
             user_rotation: 0,
@@ -779,6 +1094,9 @@ impl AtmsState {
             expected_guest_activities: std::collections::VecDeque::new(),
             host_minted_activity_tokens: std::collections::BTreeSet::new(),
             uimode: None,
+            wms: None,
+            supports_picture_in_picture: false,
+            pip: PipState::default(),
         }
     }
 
@@ -2331,23 +2649,46 @@ impl AtmsState {
                 self.tops.remove(&other_tag);
                 continue;
             }
+            // A pinned activity stays paused and visible above the fullscreen
+            // task. Switching to Home must not pause or stop it a second time.
+            if self.pip.pinned.as_ref().is_some_and(|p| p.token == other_token) {
+                if self.home_leave_target == Some(other_token) {
+                    self.home_leave_target = None;
+                }
+                self.tops.remove(&other_tag);
+                continue;
+            }
             if shade_overlay {
                 self.tops.remove(&other_tag);
                 self.previous_top = Some((other_tag, other_token));
                 continue;
             }
+            let home_leaving = self.home_leave_target == Some(other_token);
+            if home_leaving {
+                self.home_leave_target = None;
+            }
             // `resumed` is the flag the app's own `activityResumed` set; a
             // record can be `Started` in this model while the app has already
             // reported the resume, and stock ATMS pauses exactly the activity
             // that is resumed on screen.
-            if record.resumed || matches!(record.lifecycle, ActivityLifecycle::Resumed) {
+            let resumed = record.resumed || matches!(record.lifecycle, ActivityLifecycle::Resumed);
+            if resumed {
                 self.queue_lifecycle(
                     other_tag,
                     other_token,
-                    ClientTransactionItem::PauseActivity { finished: false },
+                    ClientTransactionItem::PauseActivity {
+                        finished: false,
+                        user_leaving: home_leaving,
+                        auto_entering_pip: false,
+                    },
                 );
             }
-            if matches!(
+            if home_leaving && resumed {
+                // Stock lets an activity enter PiP from `onUserLeaveHint`/
+                // `onPictureInPictureRequested` before it stops: defer the stop
+                // until `activityPaused` reports whether it entered PiP.
+                self.home_leave_paused = Some(other_token);
+            } else if matches!(
                 record.lifecycle,
                 ActivityLifecycle::Resumed | ActivityLifecycle::Started | ActivityLifecycle::Paused
             ) {
@@ -2442,7 +2783,11 @@ impl AtmsState {
                 self.queue_lifecycle(
                     tag,
                     token,
-                    ClientTransactionItem::PauseActivity { finished: true },
+                    ClientTransactionItem::PauseActivity {
+                        finished: true,
+                        user_leaving: false,
+                        auto_entering_pip: false,
+                    },
                 );
             }
             self.queue_lifecycle(
@@ -2616,8 +2961,21 @@ impl AtmsState {
 
     /// Report `activityPaused`.
     pub fn activity_paused(&mut self, token: u64) -> Result<()> {
-        self.ensure_known(token)?;
-        self.transition(token, Transition::Pause).map(|_| ())
+        let index = self.ensure_known(token)?;
+        self.transition(token, Transition::Pause)?;
+        if self.home_leave_paused == Some(token) {
+            self.home_leave_paused = None;
+            let pinned = self.pip.pinned.as_ref().is_some_and(|p| p.token == token);
+            if !pinned && !self.activities[index].finished {
+                let tag = self.activity_tag(token);
+                self.queue_lifecycle(
+                    tag,
+                    token,
+                    ClientTransactionItem::StopActivity { show_window: false },
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Report `activityStopped` (with saved state).
@@ -3555,7 +3913,11 @@ impl AtmsState {
                 self.queue_lifecycle(
                     process_tag_of(top),
                     top,
-                    ClientTransactionItem::PauseActivity { finished: true },
+                    ClientTransactionItem::PauseActivity {
+                        finished: true,
+                        user_leaving: false,
+                        auto_entering_pip: false,
+                    },
                 );
             }
             if let Some(next) = next {
@@ -3711,6 +4073,1361 @@ impl AtmsState {
             ],
         ))
     }
+}
+
+impl AtmsState {
+    /// The package that owns an activity record.
+    fn package_for_activity(&self, record: &ActivityRecord) -> String {
+        let tag = process_tag_of(record.token);
+        self.processes
+            .iter()
+            .find(|p| p.tag == tag)
+            .map(|p| p.package_name.clone())
+            .filter(|p| !p.is_empty())
+            .or_else(|| self.primary_package.clone())
+            .unwrap_or_default()
+    }
+
+    /// `ActivityRecord.supportsPictureInPicture()`: device feature, standard
+    /// activity type (every ACOS activity is standard) and manifest flag.
+    pub fn activity_supports_picture_in_picture(&self, index: usize) -> bool {
+        if !self.supports_picture_in_picture {
+            return false;
+        }
+        let Some(record) = self.activities.get(index) else {
+            return false;
+        };
+        let package = self.package_for_activity(record);
+        self.ams
+            .manifests
+            .supports_picture_in_picture_activity(&package, &record.activity)
+    }
+
+    /// Parse an `android.app.PictureInPictureParams` value (or null) into its
+    /// typed form. Malformed payloads are refused rather than guessed.
+    fn parse_pip_params(value: Option<&Value>) -> Result<PipParams> {
+        let Some(value) = value else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                "Expected non-null picture-in-picture params",
+            ));
+        };
+        let Some(parcelable) = value.as_parcelable() else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                "Expected non-null picture-in-picture params",
+            ));
+        };
+        let Parcelable::Ordered { class, values } = parcelable else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                "Expected non-null picture-in-picture params",
+            ));
+        };
+        if class != "android.app.PictureInPictureParams" {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                format!("Expected PictureInPictureParams, got {class}"),
+            ));
+        }
+        let pair = |index: usize| -> Option<(i32, i32)> {
+            match values.get(index) {
+                Some(Value::Cond { present: true, values }) => match values.as_slice() {
+                    [Value::Int(n), Value::Int(d)] => Some((*n, *d)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let bool_field = |index: usize| -> Option<bool> {
+            match values.get(index) {
+                Some(Value::Cond { present: true, values }) => values.first().and_then(Value::as_bool),
+                _ => None,
+            }
+        };
+        let str_field = |index: usize| -> Option<String> {
+            match values.get(index) {
+                Some(Value::Cond { present: true, values }) => {
+                    values.first().and_then(Value::as_str).map(str::to_string)
+                }
+                _ => None,
+            }
+        };
+        let parse_action = |p: &Parcelable| -> Option<PipAction> {
+            let Parcelable::Ordered { class, values } = p else {
+                return None;
+            };
+            if class != "android.app.RemoteAction" {
+                return None;
+            }
+            let pending_intent = values
+                .get(3)
+                .and_then(Value::as_parcelable)
+                .and_then(|p| p.field(0))
+                .and_then(Value::as_binder)
+                .map(|b| b.0)
+                .unwrap_or(0);
+            Some(PipAction {
+                title: values.get(1).and_then(Value::as_str).map(str::to_string),
+                description: values.get(2).and_then(Value::as_str).map(str::to_string),
+                enabled: values.get(4).and_then(Value::as_bool).unwrap_or(false),
+                should_show_icon: values.get(5).and_then(Value::as_bool).unwrap_or(true),
+                pending_intent,
+            })
+        };
+        let actions_set = matches!(
+            values.get(2),
+            Some(Value::Cond { present: true, .. })
+        );
+        let mut actions = Vec::new();
+        if let Some(Value::Cond { present: true, values: body }) = values.get(2) {
+            if let Some(Value::List(Some(items))) = body.first() {
+                for item in items {
+                    if let Some(p) = item.as_parcelable() {
+                        if let Some(action) = parse_action(p) {
+                            actions.push(action);
+                        }
+                    }
+                }
+            }
+        }
+        actions.truncate(PIP_MAX_ACTIONS);
+        let (close_action_set, close_action) = match values.get(3).and_then(Value::as_parcelable) {
+            Some(Parcelable::Ordered { .. }) => (true, values
+                .get(3)
+                .and_then(Value::as_parcelable)
+                .and_then(parse_action)),
+            _ => (false, None),
+        };
+        let (source_rect_hint_set, source_rect_hint) = match values.get(4) {
+            Some(Value::Cond { present: true, values: body }) => {
+                let rect = body
+                    .first()
+                    .and_then(Value::as_parcelable)
+                    .and_then(|p| match p.fields() {
+                        Some([
+                            Value::Int(l),
+                            Value::Int(t),
+                            Value::Int(r),
+                            Value::Int(b),
+                        ]) => Some((*l, *t, *r, *b)),
+                        _ => None,
+                    });
+                (true, rect)
+            }
+            _ => (false, None),
+        };
+        Ok(PipParams {
+            aspect_ratio: pair(0),
+            expanded_aspect_ratio: pair(1),
+            actions_set,
+            actions,
+            close_action_set,
+            close_action,
+            source_rect_hint_set,
+            source_rect_hint,
+            auto_enter_enabled: bool_field(5),
+            seamless_resize_enabled: bool_field(6),
+            title: str_field(7),
+            subtitle: str_field(8),
+            launch_into_pip: bool_field(9),
+        })
+    }
+
+    /// Stock `ActivityClientController.ensureValidPictureInPictureActivityParams`.
+    fn validate_pip_params(
+        &mut self,
+        caller: &str,
+        token: u64,
+        value: Option<&Value>,
+    ) -> Result<(usize, PipParams)> {
+        if !self.supports_picture_in_picture {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                format!("{caller}: Device doesn't support picture-in-picture mode."),
+            ));
+        }
+        let Some(index) = self.activities.iter().position(|a| a.token == token) else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                format!("{caller}: Can't find activity for token={token:#x}"),
+            ));
+        };
+        if !self.activity_supports_picture_in_picture(index) {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                format!("{caller}: Current activity does not support picture-in-picture."),
+            ));
+        }
+        let params = Self::parse_pip_params(value)?;
+        let package = self.package_for_activity(&self.activities[index]);
+        // Rate limit aspect-ratio changes to 60 per minute per package, like
+        // `mSetPipAspectRatioQuotaTracker`.
+        let current_ratio = self
+            .pip
+            .params
+            .get(&token)
+            .and_then(|p| p.aspect_ratio);
+        if current_ratio.is_some()
+            && params.aspect_ratio.is_some()
+            && current_ratio != params.aspect_ratio
+        {
+            let now = std::time::Instant::now();
+            self.pip
+                .aspect_ratio_events
+                .retain(|(_, at)| now.duration_since(*at) < std::time::Duration::from_secs(60));
+            let count = self
+                .pip
+                .aspect_ratio_events
+                .iter()
+                .filter(|(pkg, _)| *pkg == package)
+                .count();
+            if count >= 60 {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_STATE,
+                    format!(
+                        "{caller}: Too many PiP aspect ratio change requests from {package}"
+                    ),
+                ));
+            }
+            self.pip.aspect_ratio_events.push((package, now));
+        }
+        if let Some((num, den)) = params.aspect_ratio {
+            let ratio = num as f32 / den as f32;
+            if !ratio.is_finite()
+                || ratio < PIP_MIN_ASPECT_RATIO
+                || ratio > PIP_MAX_ASPECT_RATIO
+            {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    format!(
+                        "{caller}: Aspect ratio is too extreme (must be between {:.6} and {:.6}).",
+                        PIP_MIN_ASPECT_RATIO, PIP_MAX_ASPECT_RATIO
+                    ),
+                ));
+            }
+        }
+        Ok((index, params))
+    }
+
+    fn pip_display(&self) -> acos_wm::DisplaySpec {
+        self.wms.as_ref().map_or_else(
+            acos_wm::DisplaySpec::reference_1080x2400,
+            |wms| {
+                wms.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .display()
+            },
+        )
+    }
+
+    /// Auto-PiP on HOME only applies to a fullscreen task; split and freeform
+    /// tasks keep their multi-window state until the module exits them.
+    fn pip_task_is_fullscreen(&self, task_id: i32) -> bool {
+        let Some(wms) = &self.wms else {
+            return true;
+        };
+        let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+        guard.task_bounds(task_id).is_none_or(|task| {
+            matches!(
+                task.windowing_mode,
+                acos_wm::WINDOWING_MODE_FULLSCREEN | acos_wm::WINDOWING_MODE_UNDEFINED
+            )
+        })
+    }
+
+    /// Display-space bounds of the pinned task: the live WMS task bounds when
+    /// one exists, else the bounds recorded at entry.
+    fn pinned_pip_rect(&self) -> Option<RectI> {
+        let pinned = self.pip.pinned.as_ref()?;
+        let recorded = RectI::new(
+            pinned.bounds[0],
+            pinned.bounds[1],
+            pinned.bounds[2],
+            pinned.bounds[3],
+        );
+        if let Some(wms) = &self.wms {
+            let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(task) = guard.task_bounds(pinned.task_id) {
+                return Some(task.bounds);
+            }
+        }
+        Some(recorded)
+    }
+
+    fn pip_menu_items_for(&self, bounds: RectI) -> Vec<crate::pip_bounds::PipMenuItem> {
+        let display = self.pip_display();
+        let action_count = self.pip.pinned.as_ref().map_or(0, |pinned| {
+            self.pip
+                .params
+                .get(&pinned.token)
+                .map_or(pinned.action_count, |params| params.actions.len())
+        });
+        crate::pip_bounds::menu_items(bounds, action_count, display.density)
+    }
+
+    /// Destroy the host overlay layer of the visible PiP menu, if one exists.
+    fn destroy_pip_menu_layer(&mut self) {
+        let Some(handle) = self.pip.menu_layer.take() else {
+            return;
+        };
+        let compositor = self.wms.as_ref().and_then(|wms| {
+            wms.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .compositor
+                .clone()
+        });
+        if let Some(compositor) = compositor {
+            compositor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .destroy_layer_tree(acos_parcel::BinderId(handle));
+        }
+    }
+
+    /// Create (or recreate) the host C1 overlay layer for the open PiP menu.
+    /// The layer draws a rendered menu strip above every window and owns no
+    /// guest surface; closing the menu destroys it so an idle PiP window pays
+    /// no compositor layer cost.
+    fn install_pip_menu_layer(
+        &mut self,
+        bounds: RectI,
+        items: &[crate::pip_bounds::PipMenuItem],
+    ) {
+        self.destroy_pip_menu_layer();
+        if !self.pip.menu_open || items.is_empty() {
+            return;
+        }
+        let strip_top = items
+            .iter()
+            .map(|item| item.bounds.top)
+            .min()
+            .unwrap_or(bounds.top);
+        let Ok(width) = u32::try_from(bounds.width()) else {
+            return;
+        };
+        let Ok(height) = u32::try_from(bounds.bottom - strip_top) else {
+            return;
+        };
+        if width == 0 || height == 0 {
+            return;
+        }
+        let Some((compositor, z)) = self.wms.as_ref().and_then(|wms| {
+            let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+            let compositor = guard.compositor.clone()?;
+            let max_z = guard.wm.windows.values().map(|w| w.z).max().unwrap_or(0);
+            let z = i32::try_from(max_z.saturating_add(1)).unwrap_or(i32::MAX);
+            Some((compositor, z))
+        }) else {
+            return;
+        };
+        let rgba = render_pip_menu_overlay(width, height, bounds, strip_top, items);
+        let placement = crate::surface_client::LayerPlacement {
+            x: bounds.left,
+            y: strip_top,
+            z,
+            alpha: 1.0,
+            dim_amount: 0.0,
+            secure: false,
+        };
+        let layer = compositor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .create_host_layer("acos-pip-menu", placement, width, height, &rgba);
+        if let Some(handle) = layer {
+            self.pip.menu_layer = Some(handle.0);
+        }
+    }
+
+    fn refresh_pip_menu_overlay(&mut self) {
+        let Some(bounds) = self.pinned_pip_rect() else {
+            self.destroy_pip_menu_layer();
+            return;
+        };
+        let items = self.pip_menu_items_for(bounds);
+        self.install_pip_menu_layer(bounds, &items);
+    }
+
+    fn set_pip_menu_state(&mut self, open: bool) {
+        self.pip.menu_open = open;
+        self.refresh_pip_menu_overlay();
+    }
+
+    /// Open or close the pinned task's menu overlay.
+    pub fn set_pip_menu(&mut self, open: bool) -> Result<()> {
+        if self.pip.pinned.is_none() {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "no task is pinned in picture-in-picture".to_string(),
+            });
+        }
+        self.set_pip_menu_state(open);
+        Ok(())
+    }
+
+    /// Close the menu and destroy its overlay layer.
+    fn close_pip_menu(&mut self) {
+        self.pip.menu_open = false;
+        self.destroy_pip_menu_layer();
+    }
+
+    /// Current task bounds for the source-hint offset. A fullscreen task has
+    /// the display frame; a split/freeform/pinned task has its WMS bounds.
+    fn amm_pip_task_bounds(&self, task_id: i32) -> Option<[i32; 4]> {
+        let frame = if let Some(wms) = &self.wms {
+            let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(task) = guard.task_bounds(task_id) {
+                return Some([
+                    task.bounds.left,
+                    task.bounds.top,
+                    task.bounds.right,
+                    task.bounds.bottom,
+                ]);
+            }
+            guard.display().frame
+        } else {
+            acos_wm::DisplaySpec::reference_1080x2400().frame
+        };
+        Some([frame.left, frame.top, frame.right, frame.bottom])
+    }
+
+    fn offset_pip_source_hint(incoming: &mut PipParams, task_bounds: [i32; 4]) {
+        if let Some((l, t, r, b)) = incoming.source_rect_hint {
+            incoming.source_rect_hint = Some((
+                l + task_bounds[0],
+                t + task_bounds[1],
+                r + task_bounds[0],
+                b + task_bounds[1],
+            ));
+        }
+    }
+
+    /// Put the task in `WINDOWING_MODE_PINNED` at `bounds`, bind its activity
+    /// window and raise it above the other app windows without taking focus.
+    /// Returns the task's app bounds.
+    fn set_wms_pinned_task(&self, task_id: i32, activity: &str, bounds: RectI) -> RectI {
+        let Some(wms) = &self.wms else {
+            return self.pip_display().task_app_bounds(bounds);
+        };
+        let mut guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+        guard.bind_task_activity(task_id, activity);
+        let task = guard.set_task_bounds(task_id, bounds, acos_wm::WINDOWING_MODE_PINNED);
+        guard.raise_task(task_id);
+        // A pinned task never holds window focus; move it to a fullscreen
+        // window if one exists, else focus becomes none.
+        guard.refresh_focus();
+        let compositor = guard.compositor.clone();
+        if let Some(compositor) = compositor {
+            guard.refresh_bound_layer_placements(&compositor);
+        }
+        task.app_bounds
+    }
+
+    fn queue_pip_window(
+        &mut self,
+        task_id: i32,
+        process: u32,
+        bounds: RectI,
+        app_bounds: RectI,
+        activity: &str,
+    ) {
+        self.pip
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(crate::host::GuestCommand::PipWindow {
+                task: task_id,
+                process,
+                rect: bounds,
+                app_bounds,
+                activity: Some(activity.to_string()),
+            });
+    }
+
+    /// `IActivityClientController.setPictureInPictureParams`.
+    pub fn set_picture_in_picture_params(
+        &mut self,
+        caller: &str,
+        token: u64,
+        value: Option<&Value>,
+    ) -> Result<()> {
+        let (index, incoming) = self.validate_pip_params(caller, token, value)?;
+        // AOSP offsets the source rect hint by the task window bounds.
+        let task_bounds = self
+            .amm_pip_task_bounds(self.activities[index].task_id)
+            .unwrap_or([0, 0, 0, 0]);
+        let mut incoming = incoming;
+        Self::offset_pip_source_hint(&mut incoming, task_bounds);
+        let previous_aspect = self
+            .pip
+            .params
+            .get(&token)
+            .and_then(|p| p.aspect_ratio);
+        let entry = self.pip.params.entry(token).or_insert_with(PipParams::empty);
+        entry.copy_only_set(&incoming);
+        let merged = entry.clone();
+        if !self.pip.pinned.as_ref().is_some_and(|p| p.token == token) {
+            return Ok(());
+        }
+        let previous_bounds = {
+            let pinned = self.pip.pinned.as_mut().expect("checked pinned token");
+            pinned.action_count = merged.actions.len();
+            pinned.has_close_action = merged.close_action.is_some();
+            pinned.bounds
+        };
+        if merged.aspect_ratio != previous_aspect {
+            let display = self.pip_display();
+            let current = RectI::new(
+                previous_bounds[0],
+                previous_bounds[1],
+                previous_bounds[2],
+                previous_bounds[3],
+            );
+            let aspect = merged
+                .aspect_ratio_float()
+                .unwrap_or(PIP_DEFAULT_ASPECT_RATIO);
+            let adjusted = crate::pip_bounds::adjusted_bounds(&display, current, aspect);
+            if adjusted != current {
+                let (task_id, process, activity) = {
+                    let pinned = self.pip.pinned.as_ref().expect("still pinned");
+                    (pinned.task_id, pinned.process_tag, pinned.activity.clone())
+                };
+                let app_bounds = self.set_wms_pinned_task(task_id, &activity, adjusted);
+                if let Some(pinned) = self.pip.pinned.as_mut() {
+                    pinned.bounds = [
+                        adjusted.left,
+                        adjusted.top,
+                        adjusted.right,
+                        adjusted.bottom,
+                    ];
+                }
+                self.queue_pip_window(task_id, process, adjusted, app_bounds, &activity);
+            }
+        }
+        if self.pip.menu_open {
+            self.refresh_pip_menu_overlay();
+        }
+        Ok(())
+    }
+
+    /// Pin one activity at the stock default PiP bounds, bind its WMS task and
+    /// queue the `autoEnteringPip` pause. `queue_pip_command` is true only for
+    /// app-initiated entries (which drain `pip.commands`); agent controls push a
+    /// counted `GuestCommand::Window` through the module instead.
+    fn pin_activity_in_picture_in_picture(
+        &mut self,
+        index: usize,
+        token: u64,
+        params: &PipParams,
+        queue_pip_command: bool,
+    ) -> Result<bool> {
+        let record = self.activities[index].clone();
+        let can_enter = matches!(
+            record.lifecycle,
+            ActivityLifecycle::Resumed | ActivityLifecycle::Started
+        ) || record.resumed;
+        if !can_enter {
+            return Ok(false);
+        }
+        let task_bounds = self
+            .amm_pip_task_bounds(record.task_id)
+            .unwrap_or([0, 0, 0, 0]);
+        let tag = process_tag_of(token);
+        let display = self.pip_display();
+        let aspect = params
+            .aspect_ratio_float()
+            .unwrap_or(PIP_DEFAULT_ASPECT_RATIO);
+        let bounds = crate::pip_bounds::entry_bounds(&display, aspect);
+        let task_rect = RectI::new(
+            task_bounds[0],
+            task_bounds[1],
+            task_bounds[2],
+            task_bounds[3],
+        );
+        let source_rect_hint = crate::pip_bounds::valid_source_hint(
+            params
+                .source_rect_hint
+                .map(|(l, t, r, b)| RectI::new(l, t, r, b)),
+            task_rect,
+            bounds,
+        )
+        .map(|rect| [rect.left, rect.top, rect.right, rect.bottom]);
+        let app_bounds = self.set_wms_pinned_task(record.task_id, &record.activity, bounds);
+        self.close_pip_menu();
+        self.pip.pinned = Some(PinnedPip {
+            token,
+            activity: record.activity.clone(),
+            process_tag: tag,
+            task_id: record.task_id,
+            bounds: [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            action_count: params.actions.len(),
+            has_close_action: params.close_action.is_some(),
+            source_rect_hint,
+        });
+        if queue_pip_command {
+            self.queue_pip_window(
+                record.task_id,
+                tag,
+                bounds,
+                app_bounds,
+                &record.activity,
+            );
+        }
+        // The activity is paused but remains visible: stock enters PiP by
+        // moving to the pinned task and scheduling pause with autoEnteringPip.
+        // A legacy entry from `onUserLeaveHint` already runs inside the HOME
+        // user-leaving PauseActivityItem: keep that item and do not schedule a
+        // second pause.
+        if self.home_leave_paused != Some(token) {
+            self.withdraw_pending_pause_stop(tag, token);
+            self.queue_lifecycle(
+                tag,
+                token,
+                ClientTransactionItem::PauseActivity {
+                    finished: false,
+                    user_leaving: false,
+                    auto_entering_pip: true,
+                },
+            );
+        }
+        Ok(true)
+    }
+
+    /// `IActivityClientController.enterPictureInPictureMode`.
+    pub fn enter_picture_in_picture_mode(
+        &mut self,
+        caller: &str,
+        token: u64,
+        value: Option<&Value>,
+    ) -> Result<bool> {
+        let (index, incoming) = self.validate_pip_params(caller, token, value)?;
+        if self.pip.pinned.as_ref().is_some_and(|p| p.token == token) {
+            return Ok(true);
+        }
+        if self.pip.pinned.is_some() {
+            return Ok(false);
+        }
+        // AOSP `r.setPictureInPictureParams(params)` merges only set fields and
+        // truncates actions to the stock maximum.
+        let task_bounds = self
+            .amm_pip_task_bounds(self.activities[index].task_id)
+            .unwrap_or([0, 0, 0, 0]);
+        let mut incoming = incoming;
+        Self::offset_pip_source_hint(&mut incoming, task_bounds);
+        let merged = self.pip.params.entry(token).or_insert_with(PipParams::empty);
+        merged.copy_only_set(&incoming);
+        let params = merged.clone();
+        self.pin_activity_in_picture_in_picture(index, token, &params, true)
+    }
+
+    fn foreground_activity_index(&self) -> Option<usize> {
+        let active = |a: &ActivityRecord| {
+            a.token != FIXTURE_ACTIVITY_TOKEN
+                && !a.finished
+                && matches!(
+                    a.lifecycle,
+                    ActivityLifecycle::Resumed | ActivityLifecycle::Started
+                )
+        };
+        if let Some(tag) = self.top_process_tag() {
+            if let Some(token) = self.tops.get(&tag).copied() {
+                if let Some(index) = self
+                    .activities
+                    .iter()
+                    .position(|a| active(a) && a.token == token)
+                {
+                    return Some(index);
+                }
+            }
+            if let Some(index) = self
+                .activities
+                .iter()
+                .rposition(|a| active(a) && process_tag_of(a.token) == tag)
+            {
+                return Some(index);
+            }
+        }
+        if let Some((_, token)) = self.tops.iter().next_back() {
+            if let Some(index) = self
+                .activities
+                .iter()
+                .position(|a| active(a) && a.token == *token)
+            {
+                return Some(index);
+            }
+        }
+        self.activities.iter().rposition(active)
+    }
+
+    /// Agent control: enter PiP for the foreground activity using its stored
+    /// parameters (or stock empty defaults).
+    pub fn host_enter_picture_in_picture(&mut self) -> Result<PipControlTransition> {
+        if !self.supports_picture_in_picture {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                "enterPictureInPictureMode: Device doesn't support picture-in-picture mode.",
+            ));
+        }
+        if self.pip.pinned.is_some() {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "a task is already pinned in picture-in-picture; expand or close it \
+                         before entering again"
+                    .to_string(),
+            });
+        }
+        let Some(index) = self.foreground_activity_index() else {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "no foreground activity is resumed; cannot enter picture-in-picture"
+                    .to_string(),
+            });
+        };
+        if !self.activity_supports_picture_in_picture(index) {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_STATE,
+                "enterPictureInPictureMode: Current activity does not support picture-in-picture.",
+            ));
+        }
+        let token = self.activities[index].token;
+        let params = self
+            .pip
+            .params
+            .get(&token)
+            .cloned()
+            .unwrap_or_else(PipParams::empty);
+        if !self.pin_activity_in_picture_in_picture(index, token, &params, false)? {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "the foreground activity is not resumed; cannot enter picture-in-picture"
+                    .to_string(),
+            });
+        }
+        let pinned = self.pip.pinned.clone().expect("pinned after entry");
+        let display = self.pip_display();
+        let rect = RectI::new(
+            pinned.bounds[0],
+            pinned.bounds[1],
+            pinned.bounds[2],
+            pinned.bounds[3],
+        );
+        let (bounds, app_bounds) = match &self.wms {
+            Some(wms) => {
+                let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.task_bounds(pinned.task_id) {
+                    Some(task) => (task.bounds, task.app_bounds),
+                    None => (rect, display.task_app_bounds(rect)),
+                }
+            }
+            None => (rect, display.task_app_bounds(rect)),
+        };
+        Ok(PipControlTransition {
+            task_id: pinned.task_id,
+            process: pinned.process_tag,
+            activity: pinned.activity,
+            windowing_mode: acos_wm::WINDOWING_MODE_PINNED,
+            bounds,
+            app_bounds,
+        })
+    }
+
+    fn discard_queued_pip_windows(&self, task_id: i32) {
+        self.pip
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|command| {
+                !matches!(
+                    command,
+                    crate::host::GuestCommand::PipWindow { task, .. } if *task == task_id
+                )
+            });
+    }
+
+    /// Agent control: expand the pinned task back to fullscreen and resume it.
+    pub fn host_expand_picture_in_picture(&mut self) -> Result<PipControlTransition> {
+        let Some(pinned) = self.pip.pinned.clone() else {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "no task is pinned in picture-in-picture".to_string(),
+            });
+        };
+        let index = self.ensure_known(pinned.token)?;
+        if self.activities[index].finished
+            || self.activities[index].lifecycle == ActivityLifecycle::Destroyed
+        {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: format!(
+                    "the pinned activity {} is no longer alive",
+                    pinned.activity
+                ),
+            });
+        }
+        self.pip.pinned = None;
+        self.close_pip_menu();
+        self.discard_queued_pip_windows(pinned.task_id);
+        let display = self.pip_display();
+        let (bounds, app_bounds) = match &self.wms {
+            Some(wms) => {
+                let mut guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clear_task_bounds(pinned.task_id);
+                guard.raise_task(pinned.task_id);
+                guard.set_focused_task(Some(pinned.task_id));
+                guard.refresh_focus();
+                let compositor = guard.compositor.clone();
+                if let Some(compositor) = compositor {
+                    guard.refresh_bound_layer_placements(&compositor);
+                }
+                let display = guard.display();
+                (display.frame, display.window_frame())
+            }
+            None => (display.frame, display.window_frame()),
+        };
+        let tag = process_tag_of(pinned.token);
+        let was_resumed = self.activities[index].lifecycle == ActivityLifecycle::Resumed;
+        self.withdraw_pending_pause_stop(tag, pinned.token);
+        self.notify_caller_resumed(pinned.token);
+        if self.activities[index].lifecycle == ActivityLifecycle::Resumed {
+            self.activities[index].resumed = true;
+        }
+        if !was_resumed {
+            self.queue_lifecycle(tag, pinned.token, ClientTransactionItem::ResumeActivity);
+        }
+        self.top_of_task(pinned.token);
+        self.mark_process_active(tag);
+        self.recompute_orientation_for_top();
+        Ok(PipControlTransition {
+            task_id: pinned.task_id,
+            process: tag,
+            activity: pinned.activity,
+            windowing_mode: acos_wm::WINDOWING_MODE_FULLSCREEN,
+            bounds,
+            app_bounds,
+        })
+    }
+
+    /// Agent control: close the pinned task, finishing its activity.
+    pub fn host_close_picture_in_picture(&mut self) -> Result<PipControlTransition> {
+        let Some(pinned) = self.pip.pinned.clone() else {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "no task is pinned in picture-in-picture".to_string(),
+            });
+        };
+        self.ensure_known(pinned.token)?;
+        let close_action = self
+            .pip
+            .params
+            .get(&pinned.token)
+            .and_then(|params| params.close_action.clone());
+        self.pip.pinned = None;
+        self.close_pip_menu();
+        self.discard_queued_pip_windows(pinned.task_id);
+        let display = self.pip_display();
+        let (bounds, app_bounds) = match &self.wms {
+            Some(wms) => {
+                let mut guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clear_task_bounds(pinned.task_id);
+                let compositor = guard.compositor.clone();
+                if let Some(compositor) = compositor {
+                    guard.refresh_bound_layer_placements(&compositor);
+                }
+                let display = guard.display();
+                (display.frame, display.window_frame())
+            }
+            None => (display.frame, display.window_frame()),
+        };
+        // Stock invokes a custom close action before the default finish. The
+        // action is best-effort: a disabled or dead sender never blocks close.
+        if let Some(action) = close_action {
+            if action.enabled && action.pending_intent != 0 {
+                let _ = self.ams.send_pending_intent_with_fill_in(
+                    action.pending_intent,
+                    0,
+                    crate::pending_intent::FillIn::None,
+                );
+            }
+        }
+        self.finish_activity(pinned.token, 0, None)?;
+        Ok(PipControlTransition {
+            task_id: pinned.task_id,
+            process: pinned.process_tag,
+            activity: pinned.activity,
+            windowing_mode: acos_wm::WINDOWING_MODE_FULLSCREEN,
+            bounds,
+            app_bounds,
+        })
+    }
+
+    /// Agent control: fire the `index`-th enabled remote action of the pinned
+    /// task through its stored `PendingIntent`.
+    pub fn host_pip_action(&mut self, index: usize) -> Result<PipActionFired> {
+        let Some(pinned) = self.pip.pinned.as_ref() else {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "no task is pinned in picture-in-picture".to_string(),
+            });
+        };
+        let token = pinned.token;
+        let params = self
+            .pip
+            .params
+            .get(&token)
+            .cloned()
+            .unwrap_or_else(PipParams::empty);
+        let Some(action) = params.actions.get(index).cloned() else {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: format!(
+                    "no PiP action {index}; the pinned task has {} remote action(s)",
+                    params.actions.len()
+                ),
+            });
+        };
+        let label = action
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("action {index}"));
+        if !action.enabled {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: format!("PiP action {index} ({label}) is disabled"),
+            });
+        }
+        if action.pending_intent == 0 {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: format!("PiP action {index} ({label}) has no PendingIntent"),
+            });
+        }
+        let sender = action.pending_intent;
+        let evidence = self
+            .ams
+            .send_pending_intent_with_fill_in(sender, 0, crate::pending_intent::FillIn::None)
+            .map_err(|error| ServiceError::IllegalState {
+                component: "atms",
+                detail: format!("PiP action {index} ({label}) sender {sender}: {error}"),
+            })?;
+        if evidence.refused_cancelled {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: format!("PiP action {index} ({label}) was not sent: the pending intent was cancelled"),
+            });
+        }
+        let start_result = match evidence.outcome {
+            Ok(code) if code >= 0 => code,
+            Ok(code) => {
+                return Err(ServiceError::IllegalState {
+                    component: "atms",
+                    detail: format!(
+                        "PiP action {index} ({label}) was not resolved (start_result={code})"
+                    ),
+                });
+            }
+            Err(error) => {
+                return Err(ServiceError::IllegalState {
+                    component: "atms",
+                    detail: format!("PiP action {index} ({label}) failed: {error}"),
+                });
+            }
+        };
+        self.close_pip_menu();
+        Ok(PipActionFired {
+            index,
+            title: action.title,
+            sender,
+            start_result,
+        })
+    }
+
+    /// Handle a host tap at display-space `(x, y)` on the pinned window and its
+    /// menu. A tap outside the pinned window with the menu closed returns
+    /// [`PipMenuTap::NotHandled`] so the normal input path delivers it.
+    pub fn host_pip_tap(&mut self, x: i32, y: i32) -> PipMenuTap {
+        let Some(pinned) = self.pip.pinned.as_ref() else {
+            return PipMenuTap::NotHandled;
+        };
+        let token = pinned.token;
+        let action_count = self
+            .pip
+            .params
+            .get(&token)
+            .map_or(pinned.action_count, |params| params.actions.len());
+        let Some(bounds) = self.pinned_pip_rect() else {
+            return PipMenuTap::NotHandled;
+        };
+        let display = self.pip_display();
+        let items = crate::pip_bounds::menu_items(bounds, action_count, display.density);
+        if self.pip.menu_open {
+            if !bounds.contains(x, y) {
+                self.close_pip_menu();
+                return PipMenuTap::Dismissed;
+            }
+            for item in &items {
+                if !item.bounds.contains(x, y) {
+                    continue;
+                }
+                return match item.kind {
+                    crate::pip_bounds::PipMenuKind::Close => PipMenuTap::Close,
+                    crate::pip_bounds::PipMenuKind::Expand => PipMenuTap::Expand,
+                    crate::pip_bounds::PipMenuKind::Action(index) => {
+                        let enabled = self
+                            .pip
+                            .params
+                            .get(&token)
+                            .and_then(|params| params.actions.get(index))
+                            .is_some_and(|action| action.enabled);
+                        PipMenuTap::Action { index, enabled }
+                    }
+                };
+            }
+            self.close_pip_menu();
+            return PipMenuTap::Toggled { open: false };
+        }
+        if bounds.contains(x, y) {
+            self.set_pip_menu_state(true);
+            return PipMenuTap::Toggled { open: true };
+        }
+        PipMenuTap::NotHandled
+    }
+
+    /// Handle a host swipe from `from` to `to` in display coordinates. A swipe
+    /// that starts on the pinned window closes its menu and moves/snaps the
+    /// pinned bounds; a swipe outside an open menu dismisses the menu.
+    pub fn host_pip_swipe(&mut self, from: (i32, i32), to: (i32, i32)) -> PipSwipeOutcome {
+        let Some(pinned) = self.pip.pinned.clone() else {
+            return PipSwipeOutcome::NotHandled;
+        };
+        let Some(bounds) = self.pinned_pip_rect() else {
+            return PipSwipeOutcome::NotHandled;
+        };
+        let started_inside = bounds.contains(from.0, from.1);
+        if self.pip.menu_open {
+            if !started_inside {
+                self.close_pip_menu();
+                return PipSwipeOutcome::DismissedMenu;
+            }
+            self.close_pip_menu();
+        } else if !started_inside {
+            return PipSwipeOutcome::NotHandled;
+        }
+        let display = self.pip_display();
+        let dx = to.0.saturating_sub(from.0);
+        let dy = to.1.saturating_sub(from.1);
+        let moved = crate::pip_bounds::drag_bounds(&display, bounds, dx, dy);
+        if moved == bounds {
+            let app_bounds = self
+                .wms
+                .as_ref()
+                .and_then(|wms| {
+                    wms.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .task_bounds(pinned.task_id)
+                })
+                .map_or_else(|| display.task_app_bounds(bounds), |task| task.app_bounds);
+            return PipSwipeOutcome::Moved {
+                transition: PipControlTransition {
+                    task_id: pinned.task_id,
+                    process: pinned.process_tag,
+                    activity: pinned.activity,
+                    windowing_mode: acos_wm::WINDOWING_MODE_PINNED,
+                    bounds,
+                    app_bounds,
+                },
+                changed: false,
+            };
+        }
+        let app_bounds = self.set_wms_pinned_task(pinned.task_id, &pinned.activity, moved);
+        if let Some(record) = self.pip.pinned.as_mut() {
+            record.bounds = [moved.left, moved.top, moved.right, moved.bottom];
+        }
+        self.queue_pip_window(
+            pinned.task_id,
+            pinned.process_tag,
+            moved,
+            app_bounds,
+            &pinned.activity,
+        );
+        PipSwipeOutcome::Moved {
+            transition: PipControlTransition {
+                task_id: pinned.task_id,
+                process: pinned.process_tag,
+                activity: pinned.activity,
+                windowing_mode: acos_wm::WINDOWING_MODE_PINNED,
+                bounds: moved,
+                app_bounds,
+            },
+            changed: true,
+        }
+    }
+
+    /// JSON snapshot of the pinned PiP task for `multiwindow status` and
+    /// `observe`; `None` when nothing is pinned.
+    #[must_use]
+    pub fn picture_in_picture_snapshot(&self) -> Option<serde_json::Value> {
+        let pinned = self.pip.pinned.as_ref()?;
+        let display = self.pip_display();
+        let rect = RectI::new(
+            pinned.bounds[0],
+            pinned.bounds[1],
+            pinned.bounds[2],
+            pinned.bounds[3],
+        );
+        let (bounds, app_bounds, windowing_mode) = match &self.wms {
+            Some(wms) => {
+                let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.task_bounds(pinned.task_id) {
+                    Some(task) => (task.bounds, task.app_bounds, task.windowing_mode),
+                    None => (
+                        rect,
+                        display.task_app_bounds(rect),
+                        acos_wm::WINDOWING_MODE_PINNED,
+                    ),
+                }
+            }
+            None => (
+                rect,
+                display.task_app_bounds(rect),
+                acos_wm::WINDOWING_MODE_PINNED,
+            ),
+        };
+        let params = self
+            .pip
+            .params
+            .get(&pinned.token)
+            .cloned()
+            .unwrap_or_else(PipParams::empty);
+        let items = crate::pip_bounds::menu_items(bounds, params.actions.len(), display.density);
+        let strip_top = items
+            .first()
+            .map_or(bounds.top, |item| item.bounds.top);
+        let menu_bounds = [bounds.left, strip_top, bounds.right, bounds.bottom];
+        let menu_items: Vec<serde_json::Value> = items
+            .iter()
+            .map(|item| match item.kind {
+                crate::pip_bounds::PipMenuKind::Close => serde_json::json!({
+                    "kind": "close",
+                    "title": "Close",
+                    "enabled": true,
+                    "bounds": [
+                        item.bounds.left,
+                        item.bounds.top,
+                        item.bounds.right,
+                        item.bounds.bottom,
+                    ],
+                }),
+                crate::pip_bounds::PipMenuKind::Expand => serde_json::json!({
+                    "kind": "expand",
+                    "title": "Expand",
+                    "enabled": true,
+                    "bounds": [
+                        item.bounds.left,
+                        item.bounds.top,
+                        item.bounds.right,
+                        item.bounds.bottom,
+                    ],
+                }),
+                crate::pip_bounds::PipMenuKind::Action(index) => {
+                    let action = params.actions.get(index);
+                    serde_json::json!({
+                        "kind": "action",
+                        "index": index,
+                        "title": action.and_then(|a| a.title.clone()),
+                        "enabled": action.is_some_and(|a| a.enabled),
+                        "bounds": [
+                            item.bounds.left,
+                            item.bounds.top,
+                            item.bounds.right,
+                            item.bounds.bottom,
+                        ],
+                    })
+                }
+            })
+            .collect();
+        Some(serde_json::json!({
+            "mode": "pinned",
+            "active": true,
+            "task_id": pinned.task_id,
+            "activity": pinned.activity,
+            "process": pinned.process_tag,
+            "windowing_mode": windowing_mode,
+            "in_picture_in_picture_mode": true,
+            "bounds": [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            "app_bounds": [app_bounds.left, app_bounds.top, app_bounds.right, app_bounds.bottom],
+            "menu_open": self.pip.menu_open,
+            "menu": {
+                "open": self.pip.menu_open,
+                "bounds": menu_bounds,
+                "items": menu_items,
+            },
+            "source_rect_hint": pinned.source_rect_hint,
+            "params": params.to_json(),
+        }))
+    }
+
+    /// Clear all pinned state (used when the feature module detaches).
+    pub fn clear_picture_in_picture_state(&mut self) {
+        if let Some(pinned) = self.pip.pinned.take() {
+            if let Some(wms) = &self.wms {
+                let mut guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clear_task_bounds(pinned.task_id);
+                let compositor = guard.compositor.clone();
+                if let Some(compositor) = compositor {
+                    guard.refresh_bound_layer_placements(&compositor);
+                }
+            }
+        }
+        self.pip.params.clear();
+        self.close_pip_menu();
+        self.pip
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+fn fill_pip_overlay_rect(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    px: [u8; 4],
+) {
+    let x0 = x0.clamp(0, width as i32);
+    let y0 = y0.clamp(0, height as i32);
+    let x1 = x1.clamp(0, width as i32);
+    let y1 = y1.clamp(0, height as i32);
+    for y in y0..y1 {
+        let row = y as usize * width as usize * 4;
+        for x in x0..x1 {
+            let at = row + x as usize * 4;
+            if let Some(slot) = buf.get_mut(at..at + 4) {
+                slot.copy_from_slice(&px);
+            }
+        }
+    }
+}
+
+/// Render the pinned window's stock-style menu strip into an RGBA_8888 buffer:
+/// a dark scrim over the bottom strip with a lightweight button per item.
+fn render_pip_menu_overlay(
+    width: u32,
+    height: u32,
+    bounds: RectI,
+    strip_top: i32,
+    items: &[crate::pip_bounds::PipMenuItem],
+) -> Vec<u8> {
+    let mut buf = vec![0u8; width as usize * height as usize * 4];
+    fill_pip_overlay_rect(
+        &mut buf,
+        width,
+        height,
+        0,
+        0,
+        width as i32,
+        height as i32,
+        [18, 18, 22, 235],
+    );
+    for item in items {
+        let x0 = item.bounds.left - bounds.left + 6;
+        let y0 = item.bounds.top - strip_top + 6;
+        let x1 = item.bounds.right - bounds.left - 6;
+        let y1 = item.bounds.bottom - strip_top - 6;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let (card, icon) = match item.kind {
+            crate::pip_bounds::PipMenuKind::Close => ([132, 42, 42, 245], [255, 255, 255, 255]),
+            crate::pip_bounds::PipMenuKind::Expand => ([42, 90, 138, 245], [255, 255, 255, 255]),
+            crate::pip_bounds::PipMenuKind::Action(_) => ([62, 62, 72, 245], [240, 240, 240, 255]),
+        };
+        fill_pip_overlay_rect(&mut buf, width, height, x0, y0, x1, y1, card);
+        let cx = (x0 + x1) / 2;
+        let cy = (y0 + y1) / 2;
+        let radius = ((x1 - x0).min(y1 - y0) / 5).clamp(4, 14);
+        match item.kind {
+            crate::pip_bounds::PipMenuKind::Close => {
+                for offset in -radius..=radius {
+                    for t in -2..=2 {
+                        fill_pip_overlay_rect(
+                            &mut buf,
+                            width,
+                            height,
+                            cx + offset + t,
+                            cy + offset,
+                            cx + offset + t + 1,
+                            cy + offset + 1,
+                            icon,
+                        );
+                        fill_pip_overlay_rect(
+                            &mut buf,
+                            width,
+                            height,
+                            cx + offset + t,
+                            cy - offset,
+                            cx + offset + t + 1,
+                            cy - offset + 1,
+                            icon,
+                        );
+                    }
+                }
+            }
+            crate::pip_bounds::PipMenuKind::Expand => {
+                let arm = (radius * 2 / 3).max(3);
+                for delta in 0..arm {
+                    fill_pip_overlay_rect(
+                        &mut buf,
+                        width,
+                        height,
+                        cx - radius,
+                        cy - radius + delta,
+                        cx - radius + arm,
+                        cy - radius + delta + 2,
+                        icon,
+                    );
+                    fill_pip_overlay_rect(
+                        &mut buf,
+                        width,
+                        height,
+                        cx + radius - arm,
+                        cy + radius - 2 - delta,
+                        cx + radius,
+                        cy + radius - delta,
+                        icon,
+                    );
+                }
+            }
+            crate::pip_bounds::PipMenuKind::Action(_) => {
+                let r = radius * 2 / 3;
+                fill_pip_overlay_rect(
+                    &mut buf,
+                    width,
+                    height,
+                    cx - r,
+                    cy - r,
+                    cx + r,
+                    cy + r,
+                    icon,
+                );
+                fill_pip_overlay_rect(
+                    &mut buf,
+                    width,
+                    height,
+                    cx - r / 2,
+                    cy - r / 2,
+                    cx + r / 2,
+                    cy + r / 2,
+                    card,
+                );
+            }
+        }
+    }
+    buf
 }
 
 impl Default for AtmsState {
@@ -3979,6 +5696,11 @@ impl AtmsService {
     }
 
     /// Host-initiated HOME launch (`ACTION_MAIN` + `CATEGORY_HOME`).
+    ///
+    /// Stock API 34 behavior: a resumed foreground activity with
+    /// `setAutoEnterEnabled(true)` enters PiP before HOME shows; otherwise the
+    /// activity receives a `userLeaving=true` pause so `onUserLeaveHint` /
+    /// `onPictureInPictureRequested` may enter PiP, then stops normally.
     /// Fails honestly (`IllegalState`) when no HOME activity is installed.
     pub fn launch_home(&mut self) -> Result<i32> {
         let mut state = self.state.lock().unwrap();
@@ -3987,10 +5709,64 @@ impl AtmsService {
             categories: vec!["android.intent.category.HOME".into()],
             ..Default::default()
         };
-        // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+        let home_component = state.ams.manifests.resolve_activity(&intent).ok();
+        let top = state.foreground_activity_index();
+        // Start HOME first so a missing HOME handler fails before any PiP
+        // mutation. The launch is asynchronous; the old top is still foreground
+        // in ATMS until HOME reports `activityResumed`.
         let code = state
             .ams
             .start_activity_from_host(&intent, 0x1020_0000, 0, 0)?;
+        state.home_leave_target = None;
+        let top_displaced = top.filter(|index| {
+            let record = &state.activities[*index];
+            if record.finished
+                || !matches!(
+                    record.lifecycle,
+                    ActivityLifecycle::Resumed | ActivityLifecycle::Started
+                )
+            {
+                return false;
+            }
+            !home_component.as_ref().is_some_and(|home| {
+                state.package_for_activity(record) == home.package
+                    && record.activity == home.class
+            })
+        });
+        let mut auto_entered = false;
+        if let Some(index) = top_displaced {
+            let token = state.activities[index].token;
+            let auto_enter = state.pip.pinned.is_none()
+                && state.supports_picture_in_picture
+                && state.activity_supports_picture_in_picture(index)
+                && (state.activities[index].resumed
+                    || state.activities[index].lifecycle == ActivityLifecycle::Resumed)
+                && state.pip_task_is_fullscreen(state.activities[index].task_id)
+                && state
+                    .pip
+                    .params
+                    .get(&token)
+                    .is_some_and(PipParams::is_auto_enter_enabled);
+            if auto_enter {
+                let params = state
+                    .pip
+                    .params
+                    .get(&token)
+                    .cloned()
+                    .unwrap_or_else(PipParams::empty);
+                auto_entered =
+                    state.pin_activity_in_picture_in_picture(index, token, &params, true)?;
+            }
+            if !auto_entered
+                && !state
+                    .pip
+                    .pinned
+                    .as_ref()
+                    .is_some_and(|pinned| pinned.token == token)
+            {
+                state.home_leave_target = Some(token);
+            }
+        }
         state.enqueue_pending_resumes();
         Ok(code)
     }
@@ -4959,6 +6735,24 @@ impl AtmsService {
             (AtmsInterface::ClientController, "overrideActivityTransition")
             | (AtmsInterface::ClientController, "clearOverrideActivityTransition")
             | (AtmsInterface::ClientController, "overridePendingTransition") => Vec::new(),
+            (AtmsInterface::ClientController, "setPictureInPictureParams") => {
+                let token = binder_u64(args.first());
+                state.set_picture_in_picture_params(
+                    "setPictureInPictureParams",
+                    token,
+                    args.get(1),
+                )?;
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "enterPictureInPictureMode") => {
+                let token = binder_u64(args.first());
+                let entered = state.enter_picture_in_picture_mode(
+                    "enterPictureInPictureMode",
+                    token,
+                    args.get(1),
+                )?;
+                vec![Value::Bool(entered)]
+            }
             (AtmsInterface::ClientController, "willActivityBeVisible") => {
                 vec![Value::Bool(true)]
             }

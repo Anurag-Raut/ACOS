@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <TextView
+        android:id="@+id/pip_state"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingBottom="8dp"
+        android:text="inPip=false pipCb=0 lastPip=false mw=false wmode=1 feature=false" />
+
+    <TextView
+        android:id="@+id/pip_params"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingBottom="8dp"
+        android:text="ratio=none auto=false seamless=true actions=0 hint=false err=none" />
+
+    <Button
+        android:id="@+id/btn_params"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Set Params" />
+
+    <Button
+        android:id="@+id/btn_bad_ratio"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Bad Ratio" />
+
+    <Button
+        android:id="@+id/btn_auto"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Auto Enter" />
+
+    <Button
+        android:id="@+id/btn_leave"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Enter On Leave" />
+
+    <Button
+        android:id="@+id/btn_enter"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Enter PiP" />
+
+    <Button
+        android:id="@+id/btn_plain"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Open Plain" />
+</LinearLayout>

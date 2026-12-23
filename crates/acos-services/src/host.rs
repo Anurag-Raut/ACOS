@@ -873,6 +873,16 @@ pub enum GuestCommand {
         windowing_mode: i32,
         activity: Option<String>,
     },
+    /// Deliver an app-initiated PiP window update to the owning guest process
+    /// (`PIPWINDOW <l> <t> <r> <b> <al> <at> <ar> <ab> [activity]`), i.e.
+    /// `WINDOW 2 …` without consuming the multi-window command ack counter.
+    PipWindow {
+        task: i32,
+        process: u32,
+        rect: acos_wm::RectI,
+        app_bounds: acos_wm::RectI,
+        activity: Option<String>,
+    },
     LaunchAdjacent {
         task: i32,
         process: u32,
@@ -905,6 +915,7 @@ impl GuestCommand {
     pub fn process(&self) -> u32 {
         match self {
             Self::Window { process, .. }
+            | Self::PipWindow { process, .. }
             | Self::LaunchAdjacent { process, .. }
             | Self::FinishActivity { process, .. }
             | Self::TopResumed { process, .. }
@@ -930,6 +941,28 @@ impl GuestCommand {
             } => {
                 let base = format!(
                     "WINDOW {windowing_mode} {} {} {} {} {} {} {} {}",
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    app_bounds.left,
+                    app_bounds.top,
+                    app_bounds.right,
+                    app_bounds.bottom
+                );
+                match activity {
+                    Some(activity) => format!("{base} {activity}"),
+                    None => base,
+                }
+            }
+            Self::PipWindow {
+                rect,
+                app_bounds,
+                activity,
+                ..
+            } => {
+                let base = format!(
+                    "PIPWINDOW {} {} {} {} {} {} {} {}",
                     rect.left,
                     rect.top,
                     rect.right,

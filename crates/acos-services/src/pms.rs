@@ -1418,16 +1418,27 @@ impl InstalledPackage {
         let app = AppInfo::from_manifest(&manifest, path, uid);
         let widget_providers =
             crate::extras::app_widget_providers_from_apk(&manifest, apk, &app);
+        let pip_activities: std::collections::BTreeSet<String> = manifest
+            .activities
+            .iter()
+            .filter(|c| c.supports_picture_in_picture == Some(true))
+            .map(|c| acos_apk::manifest::fq_name(&manifest.package, &c.name))
+            .collect();
         let activities = manifest
             .activities
             .iter()
             .map(|c| {
                 let label = LabelSpec::from_parts(c.label.as_ref(), c.label_ref);
+                let supports_pip = c.supports_picture_in_picture == Some(true)
+                    || c.target_activity.as_deref().is_some_and(|target| {
+                        pip_activities.contains(&acos_apk::manifest::fq_name(&manifest.package, target))
+                    });
                 ActivityInfo {
                     name: acos_apk::manifest::fq_name(&manifest.package, &c.name),
                     package_name: manifest.package.clone(),
                     launch_mode: launch_mode_code(c.launch_mode.as_deref()),
-                    flags: 0x200, // ActivityInfo.FLAG_HARDWARE_ACCELERATED (API default, targetSdk >= 14)
+                    flags: 0x200 // ActivityInfo.FLAG_HARDWARE_ACCELERATED (API default, targetSdk >= 14)
+                        | if supports_pip { 0x0040_0000 } else { 0 },
                     theme: c.theme.unwrap_or(0) as i32,
                     label_res: label.res,
                     non_localized_label: label.literal,
