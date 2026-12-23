@@ -1752,6 +1752,11 @@ pub struct PmsState {
     /// *setting*, and `PackageManager.getComponentEnabledSetting` reports
     /// `COMPONENT_ENABLED_STATE_DEFAULT` (0) until an app calls the setter.
     pub component_settings: Vec<((String, String), i32)>,
+    /// Package-level `setComponentEnabledSettings`/`setApplicationEnabledSetting`
+    /// overrides keyed by package name.
+    pub application_settings: Vec<(String, i32)>,
+    /// Recorded `notifyPackageUse(package, reason)` observations.
+    pub package_uses: Vec<(String, i32)>,
     /// The session's capability-prompt state: where a probe of Google Play
     /// services that this table answered "absent" is counted (`gms_probed`).
     /// `None` in a bare state machine; nothing is recorded then.
@@ -1829,6 +1834,8 @@ impl PmsState {
             uid_packages,
             dex_loads: Vec::new(),
             component_settings: Vec::new(),
+            application_settings: Vec::new(),
+            package_uses: Vec::new(),
             prompts: None,
             microg_pending: None,
             microg_active: None,
@@ -1913,6 +1920,8 @@ impl PmsState {
             uid_packages,
             dex_loads: Vec::new(),
             component_settings: Vec::new(),
+            application_settings: Vec::new(),
+            package_uses: Vec::new(),
             prompts: None,
             microg_pending: None,
             microg_active: None,
@@ -2933,13 +2942,52 @@ impl PmsState {
             .unwrap_or(Self::COMPONENT_ENABLED_STATE_DEFAULT)
     }
 
+    /// `PackageManager.getApplicationEnabledSetting(packageName)`.
+    #[must_use]
+    pub fn application_setting(&self, package: &str) -> i32 {
+        self.application_settings
+            .iter()
+            .find(|(p, _)| p == package)
+            .map(|(_, state)| *state)
+            .unwrap_or(Self::COMPONENT_ENABLED_STATE_DEFAULT)
+    }
+
+    /// Record an application-level enabled setting; `false` keeps the five
+    /// valid `COMPONENT_ENABLED_STATE_*` values invariant.
+    pub fn set_application_setting(&mut self, package: &str, new_state: i32) -> bool {
+        if !(Self::COMPONENT_ENABLED_STATE_DEFAULT
+            ..=Self::COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED)
+            .contains(&new_state)
+        {
+            return false;
+        }
+        match self
+            .application_settings
+            .iter_mut()
+            .find(|(p, _)| p == package)
+        {
+            Some((_, state)) => *state = new_state,
+            None => self
+                .application_settings
+                .push((package.to_string(), new_state)),
+        }
+        true
+    }
+
     /// Whether an activity, alias, service or receiver is enabled: its
     /// `setComponentEnabledSetting` override, else its manifest state. A
     /// disabled application disables all of them.
     #[must_use]
     pub fn is_component_enabled(&self, package: &str, class: &str) -> bool {
         let record = self.lookup(Some(package));
-        if record.is_some_and(|record| !record.app_enabled) {
+        let application_disabled = match self.application_setting(package) {
+            Self::COMPONENT_ENABLED_STATE_ENABLED => false,
+            Self::COMPONENT_ENABLED_STATE_DISABLED
+            | Self::COMPONENT_ENABLED_STATE_DISABLED_USER
+            | Self::COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED => true,
+            _ => record.is_some_and(|record| !record.app_enabled),
+        };
+        if application_disabled {
             return false;
         }
         match self.component_setting(package, class) {
@@ -2949,6 +2997,27 @@ impl PmsState {
             | Self::COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED => false,
             _ => record.is_none_or(|record| !record.manifest.disabled.contains(class)),
         }
+    }
+
+    /// Whether `package`'s manifest declares `class` as an activity, service,
+    /// receiver or provider.
+    #[must_use]
+    pub fn has_declared_component(&self, package: &str, class: &str) -> bool {
+        let Some(record) = self.lookup(Some(package)) else {
+            return false;
+        };
+        record
+            .manifest
+            .activities
+            .iter()
+            .chain(&record.manifest.services)
+            .chain(&record.manifest.receivers)
+            .any(|component| component.class == class)
+            || record
+                .manifest
+                .providers
+                .iter()
+                .any(|provider| provider.class == class)
     }
 
     /// Record a `setComponentEnabledSetting` override. Returns `false` (and
@@ -2961,7 +3030,14 @@ impl PmsState {
         let Some((record, service)) = self.service_declaration(package, class) else {
             return false;
         };
-        if !record.app_enabled {
+        let application_disabled = match self.application_setting(package) {
+            Self::COMPONENT_ENABLED_STATE_ENABLED => false,
+            Self::COMPONENT_ENABLED_STATE_DISABLED
+            | Self::COMPONENT_ENABLED_STATE_DISABLED_USER
+            | Self::COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED => true,
+            _ => !record.app_enabled,
+        };
+        if application_disabled {
             return false;
         }
         match self.component_setting(package, class) {
@@ -3412,6 +3488,101 @@ impl ServiceObject for PmsService {
                     _ => Value::TypedObject(Parcelable::Null),
                 }]
             }
+            "getReceiverInfo" => {
+                let component = args.first().and_then(Value::as_parcelable);
+                let (component_package, name) = component_parts(component);
+                let flags = flags_arg(args, 1);
+                let record = state.lookup(Some(&component_package));
+                let answer = record.and_then(|r| {
+                    let declared = r.manifest.receivers.iter().find(|receiver| {
+                        receiver.package == component_package && receiver.class == name
+                    })?;
+                    let enabled = state.is_component_enabled(&component_package, &name);
+                    if !enabled && flags & MATCH_DISABLED_COMPONENTS == 0 {
+                        return None;
+                    }
+                    let info = ActivityInfo {
+                        name: declared.class.clone(),
+                        package_name: declared.package.clone(),
+                        launch_mode: 0,
+                        flags: 0,
+                        theme: 0,
+                        label_res: 0,
+                        non_localized_label: None,
+                        exported: declared.exported,
+                        parent_activity_name: String::new(),
+                        meta_data: Vec::new(),
+                    }
+                    .to_parcelable_with_flags_and_enabled(&r.app, flags, enabled);
+                    Some((r, info))
+                });
+                vec![match answer {
+                    Some((r, info)) => {
+                        Self::cache(r);
+                        Value::TypedObject(info)
+                    }
+                    None => Value::TypedObject(Parcelable::Null),
+                }]
+            }
+            "getModuleInfo" => {
+                let [Value::Str(_), Value::Int(_)] = args else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "getModuleInfo expects (String packageName, int flags)".into(),
+                    });
+                };
+                vec![Value::TypedObject(Parcelable::Null)]
+            }
+            "notifyPackageUse" => {
+                let [Value::Str(package), Value::Int(reason)] = args else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "notifyPackageUse expects (String packageName, int reason)".into(),
+                    });
+                };
+                if let Some(package) = package {
+                    state.package_uses.push((package.clone(), *reason));
+                }
+                Vec::new()
+            }
+            "getApplicationEnabledSetting" => {
+                let [Value::Str(package), Value::Int(_)] = args else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "getApplicationEnabledSetting expects (String packageName, int userId)"
+                            .into(),
+                    });
+                };
+                vec![Value::Int(
+                    state.application_setting(package.as_deref().unwrap_or_default()),
+                )]
+            }
+            "setApplicationEnabledSetting" => {
+                let [Value::Str(package), Value::Int(new_state), Value::Int(_flags), Value::Int(_user_id), Value::Str(_calling_package)] =
+                    args
+                else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "setApplicationEnabledSetting expects (String packageName, int newState, int flags, int userId, String callingPackage)"
+                            .into(),
+                    });
+                };
+                let package = package.as_deref().unwrap_or_default();
+                if !state.set_application_setting(package, *new_state) {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: format!(
+                            "setApplicationEnabledSetting: newState {new_state} is not a COMPONENT_ENABLED_STATE_* value"
+                        ),
+                    });
+                }
+                Vec::new()
+            }
             "getPackagesForUid" => {
                 let uid = args.first().and_then(Value::as_int).unwrap_or(FIXTURE_UID);
                 let packages = state.packages_for_uid(uid);
@@ -3574,6 +3745,149 @@ impl ServiceObject for PmsService {
                              COMPONENT_ENABLED_STATE_* value"
                         ),
                     });
+                }
+                Vec::new()
+            }
+            "setComponentEnabledSettings" => {
+                let bad = |detail: String| ServiceError::BadRequest {
+                    interface: interface.to_string(),
+                    method: method.name.clone(),
+                    detail,
+                };
+                let [Value::List(settings), Value::Int(_user_id), Value::Str(_calling_package)] =
+                    args
+                else {
+                    return Err(bad(
+                        "setComponentEnabledSettings expects (List settings, int userId, String callingPackage)"
+                            .into(),
+                    ));
+                };
+                let Some(entries) = settings else {
+                    return Err(bad("The list of enabled settings is empty".into()));
+                };
+                if entries.is_empty() {
+                    return Err(bad("The list of enabled settings is empty".into()));
+                }
+                let mut planned: Vec<(bool, String, String, i32)> =
+                    Vec::with_capacity(entries.len());
+                let mut seen_components: std::collections::BTreeSet<(String, String)> =
+                    std::collections::BTreeSet::new();
+                let mut seen_packages: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                let mut kill_flags: std::collections::BTreeMap<String, i32> =
+                    std::collections::BTreeMap::new();
+                for (index, entry) in entries.iter().enumerate() {
+                    let Value::Parcelable(Parcelable::Ordered { class, values }) = entry else {
+                        return Err(bad(format!(
+                            "setting {index}: expected ComponentEnabledSetting"
+                        )));
+                    };
+                    if class != "android.content.pm.PackageManager$ComponentEnabledSetting"
+                        || values.len() != 4
+                    {
+                        return Err(bad(format!(
+                            "setting {index}: expected ComponentEnabledSetting with 4 fields"
+                        )));
+                    }
+                    let package_field = match &values[0] {
+                        Value::Str(name) => name.as_deref(),
+                        other => {
+                            return Err(bad(format!("setting {index} packageName: {other:?}")));
+                        }
+                    };
+                    let component = match &values[1] {
+                        Value::Parcelable(Parcelable::Null) => None,
+                        Value::Parcelable(component @ Parcelable::Ordered { class, .. })
+                            if class == "android.content.ComponentName" =>
+                        {
+                            Some(component)
+                        }
+                        other => {
+                            return Err(bad(format!("setting {index} componentName: {other:?}")));
+                        }
+                    };
+                    let enabled_state = values[2].as_int().ok_or_else(|| {
+                        bad(format!("setting {index} enabledState: {:?}", values[2]))
+                    })?;
+                    let enabled_flags = values[3].as_int().ok_or_else(|| {
+                        bad(format!("setting {index} enabledFlags: {:?}", values[3]))
+                    })?;
+                    if !(PmsState::COMPONENT_ENABLED_STATE_DEFAULT
+                        ..=PmsState::COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED)
+                        .contains(&enabled_state)
+                    {
+                        return Err(bad(format!(
+                            "Invalid new component state: {enabled_state}"
+                        )));
+                    }
+                    if enabled_flags & !0x3 != 0 {
+                        return Err(bad(format!(
+                            "Invalid component enabled flags: {enabled_flags}"
+                        )));
+                    }
+                    let (is_component, package, class_name) = if let Some(component) = component {
+                        let (package, class_name) = component_parts(Some(component));
+                        if package.is_empty() || class_name.is_empty() {
+                            return Err(bad(format!(
+                                "setting {index}: componentName has an empty package or class"
+                            )));
+                        }
+                        (true, package, class_name)
+                    } else {
+                        let Some(package) = package_field.filter(|package| !package.is_empty())
+                        else {
+                            return Err(bad(format!(
+                                "setting {index}: has neither packageName nor componentName"
+                            )));
+                        };
+                        (false, package.to_string(), String::new())
+                    };
+                    if state.lookup(Some(&package)).is_none() {
+                        return Err(bad(if is_component {
+                            format!("Unknown component: {package}/{class_name}")
+                        } else {
+                            format!("Unknown package: {package}")
+                        }));
+                    }
+                    if is_component && !state.has_declared_component(&package, &class_name) {
+                        return Err(bad(format!(
+                            "Component class {class_name} does not exist in {package}"
+                        )));
+                    }
+                    if entries.len() > 1 {
+                        if is_component {
+                            if !seen_components
+                                .insert((package.clone(), class_name.clone()))
+                            {
+                                return Err(bad(format!(
+                                    "The component {package}/{class_name} is duplicated"
+                                )));
+                            }
+                            match kill_flags.get(&package) {
+                                Some(existing)
+                                    if (existing & 0x1) != (enabled_flags & 0x1) =>
+                                {
+                                    return Err(bad(format!(
+                                        "A conflict of the DONT_KILL_APP flag between components in the package {package}"
+                                    )));
+                                }
+                                Some(_) => {}
+                                None => {
+                                    kill_flags.insert(package.clone(), enabled_flags);
+                                }
+                            }
+                        } else if !seen_packages.insert(package.clone()) {
+                            return Err(bad(format!("The package {package} is duplicated")));
+                        }
+                    }
+                    planned.push((is_component, package, class_name, enabled_state));
+                }
+                for (is_component, package, class_name, enabled_state) in planned {
+                    if is_component {
+                        state.set_component_setting(&package, &class_name, enabled_state);
+                    } else {
+                        state.set_application_setting(&package, enabled_state);
+                    }
                 }
                 Vec::new()
             }

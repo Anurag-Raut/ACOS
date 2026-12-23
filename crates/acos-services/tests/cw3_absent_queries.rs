@@ -101,7 +101,7 @@ fn get_property_as_user_answers_not_declared() {
 }
 
 #[test]
-fn an_unimplemented_package_manager_call_stays_unsupported() {
+fn notify_package_use_is_accepted_and_another_missing_call_stays_unsupported() {
     let mut host = session_host();
     let result = transact(
         &mut host,
@@ -113,7 +113,17 @@ fn an_unimplemented_package_manager_call_stays_unsupported() {
             d.write_int32(0);
         },
     );
-    assert_unsupported(result, "notifyPackageUse");
+    let reply = result.expect("notifyPackageUse is accepted");
+    assert_eq!(reply.data_avail(), 0, "void reply has no body");
+
+    let result = transact(
+        &mut host,
+        "package",
+        PACKAGE,
+        (104, "hasSystemUidErrors"),
+        |_| {},
+    );
+    assert_unsupported(result, "hasSystemUidErrors");
 }
 
 #[test]

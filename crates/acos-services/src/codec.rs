@@ -66,6 +66,10 @@ pub fn read_args(
 /// (`IPackageManager$Stub$Proxy.notifyDexLoad`, `const/16 v4, #int 106`).
 pub const IPACKAGE_MANAGER_NOTIFY_DEX_LOAD: u32 = 106;
 
+/// Transaction code of `IPackageManager.setComponentEnabledSettings` on the
+/// API-34 image (`IPackageManager$Stub$Proxy`, code 84).
+pub const IPACKAGE_MANAGER_SET_COMPONENT_ENABLED_SETTINGS: u32 = 84;
+
 /// Image-verified argument layouts for the few methods whose generated
 /// `acos-aidl` table entry does not match the image's writer.
 ///
@@ -86,6 +90,10 @@ pub fn read_args_override(
         ("android.content.pm.IPackageManager", IPACKAGE_MANAGER_NOTIFY_DEX_LOAD) => {
             Ok(Some(read_notify_dex_load(parcel)?))
         }
+        (
+            "android.content.pm.IPackageManager",
+            IPACKAGE_MANAGER_SET_COMPONENT_ENABLED_SETTINGS,
+        ) => Ok(Some(read_component_enabled_settings(parcel)?)),
         ("android.view.accessibility.IAccessibilityManager", 2) => {
             let (event_type, event_time, bytes) = crate::a11y_event::read_send_args(parcel)?;
             Ok(Some(vec![
@@ -263,6 +271,181 @@ fn read_notify_dex_load(parcel: &mut Parcel) -> Result<Vec<Value>> {
         Value::Map(if count < 0 { None } else { Some(entries) }),
         Value::Str(loader),
     ])
+}
+
+fn read_component_enabled_settings(parcel: &mut Parcel) -> Result<Vec<Value>> {
+    let bad = |detail: String| ServiceError::BadRequest {
+        interface: "android.content.pm.IPackageManager".to_string(),
+        method: "setComponentEnabledSettings".to_string(),
+        detail,
+    };
+    let count = parcel
+        .read_int32()
+        .map_err(|e| bad(format!("arg 0 (settings count): {e}")))?;
+    if count < -1 {
+        return Err(bad(format!(
+            "arg 0 (settings count): {count} is neither -1 nor a size"
+        )));
+    }
+    let mut settings = Vec::new();
+    if count >= 0 {
+        let count = count as usize;
+        let needed = count.saturating_mul(13).saturating_add(8);
+        if needed > parcel.data_avail() {
+            return Err(bad(format!(
+                "arg 0 (settings): {count} entries need at least {needed} byte(s), have {}",
+                parcel.data_avail()
+            )));
+        }
+        for index in 0..count {
+            let present = parcel
+                .read_int32()
+                .map_err(|e| bad(format!("arg 0 setting {index} presence: {e}")))?;
+            if present == 0 {
+                settings.push(Value::Parcelable(Parcelable::Null));
+                continue;
+            }
+            let flags = parcel
+                .read_byte()
+                .map_err(|e| bad(format!("arg 0 setting {index} flags: {e}")))?;
+            let package_name = if (flags & 0x1) != 0 {
+                Value::Str(
+                    parcel
+                        .read_string16()
+                        .map_err(|e| bad(format!("arg 0 setting {index} packageName: {e}")))?,
+                )
+            } else {
+                Value::Str(None)
+            };
+            let component = if (flags & 0x2) != 0 {
+                let present = parcel
+                    .read_int32()
+                    .map_err(|e| bad(format!("arg 0 setting {index} component presence: {e}")))?;
+                if present == 0 {
+                    Value::Parcelable(Parcelable::Null)
+                } else {
+                    Value::Parcelable(
+                        parcelable::read_payload("android.content.ComponentName", parcel)
+                            .map_err(|e| {
+                                bad(format!("arg 0 setting {index} componentName: {e}"))
+                            })?,
+                    )
+                }
+            } else {
+                Value::Parcelable(Parcelable::Null)
+            };
+            let enabled_state = parcel
+                .read_int32()
+                .map_err(|e| bad(format!("arg 0 setting {index} enabledState: {e}")))?;
+            let enabled_flags = parcel
+                .read_int32()
+                .map_err(|e| bad(format!("arg 0 setting {index} enabledFlags: {e}")))?;
+            settings.push(Value::Parcelable(Parcelable::ordered(
+                "android.content.pm.PackageManager$ComponentEnabledSetting",
+                vec![
+                    package_name,
+                    component,
+                    Value::Int(enabled_state),
+                    Value::Int(enabled_flags),
+                ],
+            )));
+        }
+    }
+    let user_id = parcel
+        .read_int32()
+        .map_err(|e| bad(format!("arg 1 (userId): {e}")))?;
+    let calling_package = parcel
+        .read_string16()
+        .map_err(|e| bad(format!("arg 2 (callingPackage): {e}")))?;
+    Ok(vec![
+        Value::List(if count < 0 { None } else { Some(settings) }),
+        Value::Int(user_id),
+        Value::Str(calling_package),
+    ])
+}
+
+/// Write the image's `setComponentEnabledSettings` argument layout.
+fn write_component_enabled_settings(
+    interface: &str,
+    args: &[Value],
+    parcel: &mut Parcel,
+) -> Result<()> {
+    let bad = |detail: String| ServiceError::BadRequest {
+        interface: interface.to_string(),
+        method: "setComponentEnabledSettings".to_string(),
+        detail,
+    };
+    let [Value::List(settings), Value::Int(user_id), Value::Str(calling_package)] = args else {
+        return Err(bad(format!(
+            "expected (List settings, int userId, String callingPackage), got {args:?}"
+        )));
+    };
+    match settings {
+        None => parcel.write_int32(-1),
+        Some(entries) => {
+            parcel.write_int32(
+                i32::try_from(entries.len()).map_err(|_| bad("settings list too long".into()))?,
+            );
+            for (index, entry) in entries.iter().enumerate() {
+                let Value::Parcelable(Parcelable::Ordered { class, values }) = entry else {
+                    return Err(bad(format!(
+                        "setting {index}: expected ComponentEnabledSetting, got {entry:?}"
+                    )));
+                };
+                if class != "android.content.pm.PackageManager$ComponentEnabledSetting"
+                    || values.len() != 4
+                {
+                    return Err(bad(format!(
+                        "setting {index}: expected ComponentEnabledSetting with 4 fields"
+                    )));
+                }
+                let package_name = match &values[0] {
+                    Value::Str(name) => name.as_deref(),
+                    other => return Err(bad(format!("setting {index} packageName: {other:?}"))),
+                };
+                let component = match &values[1] {
+                    Value::Parcelable(Parcelable::Null) => None,
+                    Value::Parcelable(component @ Parcelable::Ordered { class, .. })
+                        if class == "android.content.ComponentName" =>
+                    {
+                        Some(component)
+                    }
+                    other => return Err(bad(format!("setting {index} componentName: {other:?}"))),
+                };
+                let state = values[2]
+                    .as_int()
+                    .ok_or_else(|| bad(format!("setting {index} enabledState: {:?}", values[2])))?;
+                let enabled_flags = values[3].as_int().ok_or_else(|| {
+                    bad(format!("setting {index} enabledFlags: {:?}", values[3]))
+                })?;
+                let mut flags = 0u8;
+                if package_name.is_some() {
+                    flags |= 0x1;
+                }
+                if component.is_some() {
+                    flags |= 0x2;
+                }
+                parcel.write_byte(flags as i8);
+                if let Some(name) = package_name {
+                    parcel
+                        .write_string16(name)
+                        .map_err(|e| bad(format!("setting {index} packageName: {e}")))?;
+                }
+                if let Some(component) = component {
+                    parcel.write_int32(1);
+                    parcelable::write_payload(parcel, component)
+                        .map_err(|e| bad(format!("setting {index} componentName: {e}")))?;
+                }
+                parcel.write_int32(state);
+                parcel.write_int32(enabled_flags);
+            }
+        }
+    }
+    parcel.write_int32(*user_id);
+    parcel
+        .write_string16_opt(calling_package.as_deref())
+        .map_err(|e| bad(format!("callingPackage: {e}")))?;
+    Ok(())
 }
 
 /// Write a reply value list in decoded order.
@@ -769,6 +952,13 @@ pub fn write_args_override(
             parcel
                 .write_string16_opt(loader.as_deref())
                 .map_err(ServiceError::Parcel)?;
+            Ok(true)
+        }
+        (
+            "android.content.pm.IPackageManager",
+            IPACKAGE_MANAGER_SET_COMPONENT_ENABLED_SETTINGS,
+        ) => {
+            write_component_enabled_settings(interface, args, parcel)?;
             Ok(true)
         }
         _ => Ok(false),

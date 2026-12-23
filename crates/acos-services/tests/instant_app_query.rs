@@ -7,8 +7,8 @@
 //! ACOS supports only user `0` (`UserHandle.USER_SYSTEM`) and installs no
 //! ephemeral/instant apps, so a valid query for the primary package, an unknown
 //! package, or a null package name in user `0` returns `false`. Invalid user
-//! IDs and malformed arguments return `ServiceError::BadRequest`, and unrelated
-//! `notifyPackageUse` (code 105) remains `UNSUPPORTED_ANDROID_API`.
+//! IDs and malformed arguments return `ServiceError::BadRequest`, and
+//! `notifyPackageUse` (code 105) is accepted as a oneway call.
 
 use std::sync::{Arc, Mutex};
 
@@ -162,26 +162,18 @@ fn is_instant_app_rejects_malformed_wire_and_direct_arguments() {
 }
 
 #[test]
-fn notify_package_use_remains_unsupported() {
+fn notify_package_use_is_accepted_and_recorded() {
     let mut host = ServiceHost::standard();
     let binder = pms_binder(&mut host);
     let mut data = request(|d| {
         d.write_string16(OWN_PACKAGE).expect("package");
-        d.write_int32(0);
+        d.write_int32(3);
     });
     let mut reply = Parcel::new();
-    let err = host
-        .transact(binder, CODE_NOTIFY_PACKAGE_USE, &mut data, &mut reply, 0)
-        .expect_err("notifyPackageUse must remain unsupported");
-    assert!(
-        matches!(
-            err,
-            ServiceError::UnsupportedAndroidApi {
-                ref interface,
-                code: CODE_NOTIFY_PACKAGE_USE,
-                ref method,
-            } if interface == IPACKAGE_MANAGER && method == "notifyPackageUse"
-        ),
-        "expected UnsupportedAndroidApi for notifyPackageUse (105), got {err:?}"
-    );
+    host.transact(binder, CODE_NOTIFY_PACKAGE_USE, &mut data, &mut reply, 1)
+        .expect("notifyPackageUse is accepted");
+    assert_eq!(reply.data_size(), 0, "oneway call has no reply body");
+    let state = host.pms_state().expect("pms state");
+    let state = state.lock().unwrap();
+    assert_eq!(state.package_uses, vec![(OWN_PACKAGE.to_string(), 3)]);
 }
