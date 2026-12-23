@@ -1,13 +1,21 @@
 use std::path::Path;
 
-use acos_parcel::BinderId;
-use acos_services::ams::Extra;
+use acos_parcel::{BinderId, Parcel};
+use acos_services::ams::{
+    BroadcastSender, Extra, IntentFacts, START_CANCELED, START_SUCCESS,
+};
+use acos_services::exception::EX_ILLEGAL_ARGUMENT;
 use acos_services::host::CallResult;
 use acos_services::module::{ModuleConfig, ModuleRegistry, Profile};
 use acos_services::parcelable::{
-    parceled_list_items, read_payload, PENDING_HOST_UPDATE_CLASS, REMOTE_VIEWS_CLASS,
+    parceled_list_items, read_payload, write_payload, PENDING_HOST_UPDATE_CLASS,
+    REMOTE_VIEWS_CLASS,
 };
-use acos_services::pms::{AppInfo, WidgetProvider};
+use acos_services::pending_intent::{
+    FLAG_IMMUTABLE, FLAG_MUTABLE, TYPE_BROADCAST,
+};
+use acos_services::pms::{AppInfo, ServiceInfo, WidgetProvider};
+use acos_services::service_bind::BIND_AUTO_CREATE;
 use acos_services::value::{Bundle, Parcelable, Value};
 use acos_services::{ServiceError, ServiceHost};
 use serde_json::json;
@@ -33,16 +41,34 @@ fn session() -> (ServiceHost, ModuleRegistry) {
     (host, registry)
 }
 
+fn component_parcelable(package: &str, class: &str) -> Parcelable {
+    Parcelable::ordered(
+        "android.content.ComponentName",
+        vec![
+            Value::Str(Some(package.to_string())),
+            Value::Str(Some(class.to_string())),
+        ],
+    )
+}
+
 fn provider_info(package: &str, receiver: &str, category: i32) -> Parcelable {
-    let component = |class: &str| {
-        Value::TypedObject(Parcelable::ordered(
-            "android.content.ComponentName",
-            vec![
-                Value::Str(Some(package.to_string())),
-                Value::Str(Some(class.to_string())),
-            ],
-        ))
-    };
+    provider_info_with(
+        package,
+        receiver,
+        category,
+        None,
+        1800000,
+    )
+}
+
+fn provider_info_with(
+    package: &str,
+    receiver: &str,
+    category: i32,
+    configure: Option<&str>,
+    update_period_ms: i32,
+) -> Parcelable {
+    let component = |class: &str| Value::TypedObject(component_parcelable(package, class));
     Parcelable::ordered(
         "android.appwidget.AppWidgetProviderInfo",
         vec![
@@ -55,10 +81,13 @@ fn provider_info(package: &str, receiver: &str, category: i32) -> Parcelable {
             Value::Int(240),
             Value::Int(4),
             Value::Int(2),
-            Value::Int(1800000),
+            Value::Int(update_period_ms),
             Value::Int(0x7f0b0001),
             Value::Int(0),
-            Value::TypedObject(Parcelable::Null),
+            match configure {
+                Some(class) => Value::TypedObject(component_parcelable(package, class)),
+                None => Value::TypedObject(Parcelable::Null),
+            },
             Value::Str(Some("Fixture Widget".to_string())),
             Value::Int(0),
             Value::Int(0x7f0b0002),
@@ -75,6 +104,22 @@ fn provider_info(package: &str, receiver: &str, category: i32) -> Parcelable {
 }
 
 fn install_provider(host: &mut ServiceHost, package: &str, receiver: &str, category: i32) {
+    install_provider_info(
+        host,
+        package,
+        receiver,
+        category,
+        provider_info(package, receiver, category),
+    );
+}
+
+fn install_provider_info(
+    host: &mut ServiceHost,
+    package: &str,
+    receiver: &str,
+    category: i32,
+    info: Parcelable,
+) {
     let pms = host.pms_state().expect("pms state");
     pms.lock().unwrap().packages[0]
         .widget_providers
@@ -82,8 +127,126 @@ fn install_provider(host: &mut ServiceHost, package: &str, receiver: &str, categ
             package: package.to_string(),
             component: receiver.to_string(),
             category,
-            info: provider_info(package, receiver, category),
+            info,
         });
+}
+
+fn install_service(host: &mut ServiceHost, package: &str, class: &str, permission: &str) {
+    let pms = host.pms_state().expect("pms state");
+    pms.lock().unwrap().packages[0].services.push(ServiceInfo {
+        name: class.to_string(),
+        package_name: package.to_string(),
+        process_name: package.to_string(),
+        permission: permission.to_string(),
+        exported: true,
+        enabled: true,
+        flags: 0,
+        foreground_service_type: 0,
+        meta_data: Vec::new(),
+    });
+}
+
+fn intent_sender_value(binder: BinderId) -> Value {
+    Value::TypedObject(Parcelable::ordered(
+        "android.content.IntentSender",
+        vec![Value::Binder(Some(binder))],
+    ))
+}
+
+fn activity_binder(host: &mut ServiceHost) -> BinderId {
+    host.check_service("activity_task")
+        .expect("lookup")
+        .expect("activity task binder")
+}
+
+fn invoke_ams(
+    host: &mut ServiceHost,
+    name: &str,
+    args: &[Value],
+) -> Result<Vec<Value>, ServiceError> {
+    let binder = activity_binder(host);
+    host.invoke(binder, "android.app.IActivityTaskManager", name, args)
+}
+
+fn bind_remote_views_args(
+    calling_package: &str,
+    widget_id: i32,
+    provider_package: Option<&str>,
+    service_class: &str,
+    connection: Option<BinderId>,
+) -> Vec<Value> {
+    let intent = match provider_package {
+        Some(package) => Value::TypedObject(
+            IntentFacts::explicit(package, service_class).to_parcelable(),
+        ),
+        None => Value::TypedObject(Parcelable::Null),
+    };
+    vec![
+        Value::Str(Some(calling_package.to_string())),
+        Value::Int(widget_id),
+        intent,
+        Value::Binder(None),
+        Value::Binder(None),
+        match connection {
+            Some(connection) => Value::Binder(Some(connection)),
+            None => Value::Binder(None),
+        },
+        Value::Long(BIND_AUTO_CREATE),
+    ]
+}
+
+fn ensure_launcher_host(host: &mut ServiceHost) {
+    let callback = BinderId((1u64 << 32) | 200);
+    let _ = invoke(
+        host,
+        "startListening",
+        &[
+            Value::Binder(Some(callback)),
+            Value::Str(Some(HOST_PACKAGE.to_string())),
+            Value::Int(0),
+            Value::IntArray(Some(Vec::new())),
+        ],
+    )
+    .expect("startListening launcher host");
+}
+
+fn bind_widget(host: &mut ServiceHost, package: &str, receiver: &str) -> i32 {
+    let mut id = invoke(
+        host,
+        "allocateAppWidgetId",
+        &[Value::Str(Some(HOST_PACKAGE.to_string())), Value::Int(0)],
+    )
+    .expect("allocate")[0]
+        .as_int()
+        .expect("id");
+    if id < 0 {
+        ensure_launcher_host(host);
+        id = invoke(
+            host,
+            "allocateAppWidgetId",
+            &[Value::Str(Some(HOST_PACKAGE.to_string())), Value::Int(0)],
+        )
+        .expect("allocate after startListening")[0]
+            .as_int()
+            .expect("id");
+    }
+    assert!(id > 0, "allocated widget id {id}");
+    let bound = invoke(
+        host,
+        "bindAppWidgetId",
+        &[
+            Value::Str(Some(HOST_PACKAGE.to_string())),
+            Value::Int(id),
+            Value::Int(0),
+            component_value(package, receiver),
+            bundle_value(&Bundle::new()),
+        ],
+    )
+    .expect("bind")[0]
+        .as_bool()
+        .expect("bool");
+    assert!(bound, "widget {id} binds");
+    id
 }
 
 fn app_info() -> Parcelable {
@@ -735,22 +898,21 @@ fn host_binder_round_trip_and_negative_twins() {
     assert!(host.take_released_binders().contains(&callback));
 
     let _ = sender;
-    assert_binder_unsupported(
-        direct_call(
-            &mut host,
-            "bindRemoteViewsService",
-            &[
-                Value::Str(Some(PROVIDER_PACKAGE.to_string())),
-                Value::Int(id),
-                Value::TypedObject(Parcelable::Null),
-                Value::Binder(None),
-                Value::Binder(None),
-                Value::Binder(None),
-                Value::Long(0),
-            ],
-        ),
+    let invalid_remote_bind = direct_call(
+        &mut host,
         "bindRemoteViewsService",
-    );
+        &[
+            Value::Str(Some(PROVIDER_PACKAGE.to_string())),
+            Value::Int(id),
+            Value::TypedObject(Parcelable::Null),
+            Value::Binder(None),
+            Value::Binder(None),
+            Value::Binder(None),
+            Value::Long(0),
+        ],
+    )
+    .expect("invalid bindRemoteViewsService");
+    assert_eq!(invalid_remote_bind.reply, vec![Value::Bool(false)]);
     assert_binder_unsupported(
         direct_call(
             &mut host,
@@ -789,6 +951,20 @@ fn host_binder_round_trip_and_negative_twins() {
         .as_bool()
         .expect("bool");
     assert!(!pin_after);
+    assert_binder_unsupported(
+        direct_call(
+            &mut host,
+            "bindRemoteViewsService",
+            &bind_remote_views_args(
+                HOST_PACKAGE,
+                id,
+                Some(PROVIDER_PACKAGE),
+                "dev.acos.fixtures.widgets.FixtureCollectionService",
+                Some(BinderId((1u64 << 32) | 51)),
+            ),
+        ),
+        "bindRemoteViewsService",
+    );
 }
 
 fn invoke_pms(host: &mut ServiceHost, feature: &str) -> bool {
@@ -929,4 +1105,871 @@ fn control_add_resize_update_remove_and_reject_bad_args() {
         .control(&mut host, "system.widgets", "no-such-op", &json!({}))
         .expect_err("unknown op rejected");
     assert!(matches!(unknown_op, ServiceError::ModuleRejected { .. }));
+}
+
+#[test]
+fn create_app_widget_config_intent_sender_and_start_sender_flow() {
+    let (mut host, _registry) = session();
+    let apk = Path::new("../../fixtures/build/apps/widget-probe.apk");
+    assert!(
+        apk.exists(),
+        "the widget-probe fixture is built: {}",
+        apk.display()
+    );
+    let config_receiver = "dev.acos.fixtures.widgets.FixtureConfigWidgetProvider";
+    install_provider_info(
+        &mut host,
+        PROVIDER_PACKAGE,
+        config_receiver,
+        1,
+        provider_info_with(
+            PROVIDER_PACKAGE,
+            config_receiver,
+            1,
+            Some(".FixtureConfigActivity"),
+            0,
+        ),
+    );
+    install_provider(&mut host, PROVIDER_PACKAGE, PROVIDER_CLASS, 1);
+    host.atms()
+        .expect("ams state")
+        .lock()
+        .unwrap()
+        .ams
+        .manifests
+        .add_apk(apk, acos_services::pms::FIXTURE_UID)
+        .expect("widget-probe manifest installs");
+    let id = bind_widget(&mut host, PROVIDER_PACKAGE, config_receiver);
+
+    let unknown = invoke(
+        &mut host,
+        "createAppWidgetConfigIntentSender",
+        &[
+            Value::Str(Some(HOST_PACKAGE.to_string())),
+            Value::Int(999),
+            Value::Int(0),
+        ],
+    )
+    .expect_err("unknown widget rejected");
+    assert_eq!(unknown.exception_code(), EX_ILLEGAL_ARGUMENT);
+    assert!(unknown.to_string().contains("Bad widget id 999"));
+
+    let unbound = invoke(
+        &mut host,
+        "allocateAppWidgetId",
+        &[Value::Str(Some(HOST_PACKAGE.to_string())), Value::Int(0)],
+    )
+    .expect("allocate unbound")[0]
+        .as_int()
+        .expect("id");
+    let unbound_error = invoke(
+        &mut host,
+        "createAppWidgetConfigIntentSender",
+        &[
+            Value::Str(Some(HOST_PACKAGE.to_string())),
+            Value::Int(unbound),
+            Value::Int(0),
+        ],
+    )
+    .expect_err("unbound widget rejected");
+    assert_eq!(unbound_error.exception_code(), EX_ILLEGAL_ARGUMENT);
+    assert!(unbound_error.to_string().contains("Widget not bound"));
+
+    let wrong_package = invoke(
+        &mut host,
+        "createAppWidgetConfigIntentSender",
+        &[
+            Value::Str(Some("com.example.other".to_string())),
+            Value::Int(id),
+            Value::Int(0),
+        ],
+    )
+    .expect_err("wrong caller package rejected");
+    assert_eq!(wrong_package.exception_code(), EX_ILLEGAL_ARGUMENT);
+
+    let plain_id = bind_widget(&mut host, PROVIDER_PACKAGE, PROVIDER_CLASS);
+    let missing_configure = invoke(
+        &mut host,
+        "createAppWidgetConfigIntentSender",
+        &[
+            Value::Str(Some(HOST_PACKAGE.to_string())),
+            Value::Int(plain_id),
+            Value::Int(FLAG_MUTABLE),
+        ],
+    )
+    .expect_err("provider without configure rejected");
+    assert_eq!(missing_configure.exception_code(), EX_ILLEGAL_ARGUMENT);
+    assert!(missing_configure.to_string().contains("no configure activity"));
+
+    let reply = invoke(
+        &mut host,
+        "createAppWidgetConfigIntentSender",
+        &[
+            Value::Str(Some(HOST_PACKAGE.to_string())),
+            Value::Int(id),
+            Value::Int(0x0000_0001),
+        ],
+    )
+    .expect("config sender");
+    let Some(Parcelable::Ordered { class, values }) = reply[0].as_parcelable() else {
+        panic!("expected IntentSender, got {:?}", reply[0]);
+    };
+    assert_eq!(class, "android.content.IntentSender");
+    let binder = values[0]
+        .as_binder()
+        .expect("sender binder")
+        .0;
+
+    let mut fill_in = IntentFacts::default();
+    fill_in
+        .extras
+        .insert("fillInIgnored".to_string(), Extra::Int(7));
+    let sender_args = vec![
+        Value::Binder(None),
+        Value::Binder(Some(BinderId(binder))),
+        Value::Binder(None),
+        Value::TypedObject(fill_in.to_parcelable()),
+        Value::Str(None),
+        Value::Binder(None),
+        Value::Str(None),
+        Value::Int(0),
+        Value::Int(0),
+        Value::Int(0),
+        bundle_value(&Bundle::new()),
+    ];
+    let started = invoke_ams(&mut host, "startActivityIntentSender", &sender_args)
+        .expect("startActivityIntentSender");
+    assert_eq!(started[0].as_int(), Some(START_SUCCESS));
+    let record = {
+        let atms = host.atms().expect("ams state");
+        let state = atms.lock().unwrap();
+        assert_eq!(
+            state.ams.pending_launches.len(),
+            1,
+            "the sender starts the configure activity"
+        );
+        state
+            .ams
+            .intent_senders
+            .record(binder)
+            .expect("sender record")
+            .clone()
+    };
+    assert_eq!(record.sends.len(), 1);
+    let evidence = &record.sends[0];
+    assert!(evidence.fill_in_ignored);
+    assert_eq!(
+        evidence.intent.action.as_deref(),
+        Some("android.appwidget.action.APPWIDGET_CONFIGURE")
+    );
+    assert_eq!(
+        evidence.intent.component,
+        Some((
+            PROVIDER_PACKAGE.to_string(),
+            "dev.acos.fixtures.widgets.FixtureConfigActivity".to_string()
+        ))
+    );
+    assert_eq!(
+        evidence.intent.extras.get("appWidgetId"),
+        Some(&Extra::Int(id))
+    );
+    assert!(!evidence.intent.extras.contains_key("fillInIgnored"));
+
+    let second = invoke_ams(&mut host, "startActivityIntentSender", &sender_args)
+        .expect("second one-shot send");
+    assert_eq!(second[0].as_int(), Some(START_CANCELED));
+
+    let unknown_sender = invoke_ams(
+        &mut host,
+        "startActivityIntentSender",
+        &[
+            Value::Binder(None),
+            Value::Binder(Some(BinderId(0xdead_beef))),
+            Value::Binder(None),
+            Value::TypedObject(Parcelable::Null),
+            Value::Str(None),
+            Value::Binder(None),
+            Value::Str(None),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            bundle_value(&Bundle::new()),
+        ],
+    )
+    .expect("unknown sender");
+    assert_eq!(unknown_sender[0].as_int(), Some(START_CANCELED));
+}
+
+#[test]
+fn configure_and_period_controls_handle_timers_and_reject_bad_states() {
+    let (mut host, mut registry) = session();
+    install_provider_info(
+        &mut host,
+        PROVIDER_PACKAGE,
+        "dev.acos.fixtures.widgets.TimedWidget",
+        1,
+        provider_info_with(
+            PROVIDER_PACKAGE,
+            "dev.acos.fixtures.widgets.TimedWidget",
+            1,
+            None,
+            0,
+        ),
+    );
+    let added = registry
+        .control(
+            &mut host,
+            "system.widgets",
+            "add",
+            &json!({
+                "provider": "dev.acos.fixtures.widgets.TimedWidget",
+                "update_period_ms": 0
+            }),
+        )
+        .expect("add with zero period");
+    let id = added["id"].as_i64().expect("id") as i32;
+    assert_eq!(added["widget"]["update_period_ms"].as_i64(), Some(0));
+    assert_eq!(added["widget"]["configured"].as_bool(), Some(true));
+    assert!(
+        host.next_timed_deadline().is_none(),
+        "a zero period schedules no timer"
+    );
+
+    let configure_missing = registry
+        .control(
+            &mut host,
+            "system.widgets",
+            "configure",
+            &json!({"id": id}),
+        )
+        .expect_err("provider without configure activity");
+    assert!(
+        matches!(configure_missing, ServiceError::ModuleRejected { .. }),
+        "{configure_missing:?}"
+    );
+    let configure_unknown = registry
+        .control(
+            &mut host,
+            "system.widgets",
+            "configure",
+            &json!({"id": 999}),
+        )
+        .expect_err("unknown configure id");
+    assert!(matches!(configure_unknown, ServiceError::ModuleRejected { .. }));
+    let configure_extra = registry
+        .control(
+            &mut host,
+            "system.widgets",
+            "configure",
+            &json!({"id": id, "bogus": 1}),
+        )
+        .expect_err("unknown configure key");
+    assert!(matches!(configure_extra, ServiceError::ModuleRejected { .. }));
+
+    let initial_updates = registry
+        .control(&mut host, "system.widgets", "state", &json!({}))
+        .expect("state")
+        ["lifecycle"]
+        .as_array()
+        .expect("lifecycle")
+        .iter()
+        .filter(|entry| entry["action"].as_str() == Some("android.appwidget.action.APPWIDGET_UPDATE"))
+        .count();
+    let timed = registry
+        .control(
+            &mut host,
+            "system.widgets",
+            "period",
+            &json!({"id": id, "update_period_ms": 20}),
+        )
+        .expect("period");
+    assert_eq!(timed["update_period_ms"].as_i64(), Some(20));
+    assert_eq!(timed["scheduled"].as_u64(), Some(1));
+    assert!(host.next_timed_deadline().is_some());
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let _ = host.take_timed_deliveries();
+    let state = registry
+        .control(&mut host, "system.widgets", "state", &json!({}))
+        .expect("state after timer");
+    let periodic_updates = state["lifecycle"]
+        .as_array()
+        .expect("lifecycle")
+        .iter()
+        .filter(|entry| entry["action"].as_str() == Some("android.appwidget.action.APPWIDGET_UPDATE"))
+        .count();
+    assert!(
+        periodic_updates > initial_updates,
+        "periodic update broadcasts must fire: {state:?}"
+    );
+    assert!(
+        host.next_timed_deadline().is_some(),
+        "the timer reschedules after firing"
+    );
+
+    let disabled = registry
+        .control(
+            &mut host,
+            "system.widgets",
+            "period",
+            &json!({"id": id, "update_period_ms": 0}),
+        )
+        .expect("period zero");
+    assert_eq!(disabled["scheduled"].as_u64(), Some(0));
+    assert!(
+        host.next_timed_deadline().is_none(),
+        "period zero removes the timer"
+    );
+
+    for (args, label) in [
+        (json!({"id": id, "update_period_ms": -1}), "negative period"),
+        (json!({"id": 999, "update_period_ms": 5}), "unknown period id"),
+        (json!({"id": id}), "missing period"),
+        (json!({"id": id, "update_period_ms": 5, "extra": 1}), "extra period key"),
+        (json!({"id": id, "update_period_ms": "5"}), "string period"),
+    ] {
+        let error = registry
+            .control(&mut host, "system.widgets", "period", &args)
+            .expect_err(label);
+        assert!(
+            matches!(error, ServiceError::ModuleRejected { .. }),
+            "{label}: {error:?}"
+        );
+    }
+    ensure_launcher_host(&mut host);
+    let unbound = invoke(
+        &mut host,
+        "allocateAppWidgetId",
+        &[Value::Str(Some(HOST_PACKAGE.to_string())), Value::Int(0)],
+    )
+    .expect("allocate unbound")[0]
+        .as_int()
+        .expect("id");
+    let unbound_period = registry
+        .control(
+            &mut host,
+            "system.widgets",
+            "period",
+            &json!({"id": unbound, "update_period_ms": 5}),
+        )
+        .expect_err("unbound widget period rejected");
+    assert!(matches!(unbound_period, ServiceError::ModuleRejected { .. }));
+
+    let negative_add = registry
+        .control(
+            &mut host,
+            "system.widgets",
+            "add",
+            &json!({"provider": "dev.acos.fixtures.widgets.TimedWidget", "update_period_ms": -1}),
+        )
+        .expect_err("negative add period rejected");
+    assert!(matches!(negative_add, ServiceError::ModuleRejected { .. }));
+}
+
+#[test]
+fn request_pin_validates_host_and_fires_callback_fill_in() {
+    let (mut host, mut registry) = session();
+    let receiver = "dev.acos.fixtures.widgets.PinWidget";
+    install_provider_info(
+        &mut host,
+        PROVIDER_PACKAGE,
+        receiver,
+        1,
+        provider_info_with(PROVIDER_PACKAGE, receiver, 1, None, 0),
+    );
+    install_provider(&mut host, "com.example.keyguard", "com.example.keyguard.KeyguardWidget", 2);
+    install_service(
+        &mut host,
+        PROVIDER_PACKAGE,
+        "dev.acos.fixtures.widgets.PinResultReceiver",
+        "",
+    );
+
+    let no_host = invoke(
+        &mut host,
+        "requestPinAppWidget",
+        &[
+            Value::Str(Some(PROVIDER_PACKAGE.to_string())),
+            component_value(PROVIDER_PACKAGE, receiver),
+            bundle_value(&Bundle::new()),
+            Value::TypedObject(Parcelable::Null),
+        ],
+    )
+    .expect("pin without host");
+    assert_eq!(no_host[0], Value::Bool(false));
+
+    let callback = BinderId((1u64 << 32) | 61);
+    let started = invoke(
+        &mut host,
+        "startListening",
+        &[
+            Value::Binder(Some(callback)),
+            Value::Str(Some(HOST_PACKAGE.to_string())),
+            Value::Int(0),
+            Value::IntArray(Some(Vec::new())),
+        ],
+    )
+    .expect("startListening");
+    assert!(parceled_list_items(
+        callback_slice(&started).expect("slice")
+    )
+    .expect("items")
+    .is_empty());
+
+    let non_home = invoke(
+        &mut host,
+        "requestPinAppWidget",
+        &[
+            Value::Str(Some("com.example.keyguard".to_string())),
+            component_value("com.example.keyguard", "com.example.keyguard.KeyguardWidget"),
+            bundle_value(&Bundle::new()),
+            Value::TypedObject(Parcelable::Null),
+        ],
+    )
+    .expect("pin non-home");
+    assert_eq!(non_home[0], Value::Bool(false));
+
+    let unknown = invoke(
+        &mut host,
+        "requestPinAppWidget",
+        &[
+            Value::Str(Some(PROVIDER_PACKAGE.to_string())),
+            component_value(PROVIDER_PACKAGE, "dev.acos.fixtures.widgets.Missing"),
+            bundle_value(&Bundle::new()),
+            Value::TypedObject(Parcelable::Null),
+        ],
+    )
+    .expect("pin unknown");
+    assert_eq!(unknown[0], Value::Bool(false));
+
+    let sender_binder = {
+        let atms = host.atms().expect("ams state");
+        let mut state = atms.lock().unwrap();
+        state
+            .ams
+            .intent_senders
+            .get_intent_sender(
+                TYPE_BROADCAST,
+                PROVIDER_PACKAGE,
+                0,
+                FLAG_MUTABLE,
+                vec![IntentFacts::explicit(
+                    PROVIDER_PACKAGE,
+                    "dev.acos.fixtures.widgets.PinResultReceiver",
+                )],
+                vec![None],
+                None,
+                BroadcastSender::system(),
+            )
+            .expect("get sender")
+            .expect("sender binder")
+    };
+    let pinned = invoke(
+        &mut host,
+        "requestPinAppWidget",
+        &[
+            Value::Str(Some(PROVIDER_PACKAGE.to_string())),
+            component_value(PROVIDER_PACKAGE, receiver),
+            bundle_value(&Bundle::new()),
+            intent_sender_value(BinderId(sender_binder)),
+        ],
+    )
+    .expect("requestPinAppWidget");
+    assert_eq!(pinned[0], Value::Bool(true));
+
+    let deliveries = host.take_deliveries();
+    assert_eq!(deliveries.len(), 2, "provider changed and update views");
+    assert!(deliveries.iter().all(|delivery| delivery.target == callback));
+    assert_eq!(deliveries[0].interface, HOST_DESCRIPTOR);
+    assert_eq!(deliveries[0].code, 2);
+    assert_eq!(deliveries[1].code, 1);
+    let host_deliveries = host.take_deliveries();
+    assert!(host_deliveries.is_empty());
+
+    let state = registry
+        .control(&mut host, "system.widgets", "state", &json!({}))
+        .expect("state");
+    let widgets = state["widgets"].as_array().expect("widgets");
+    assert_eq!(widgets.len(), 1);
+    let widget_id = widgets[0]["id"].as_i64().expect("id") as i32;
+    assert_eq!(widgets[0]["configured"].as_bool(), Some(true));
+    assert_eq!(widgets[0]["host_package"].as_str(), Some(HOST_PACKAGE));
+
+    let evidence = {
+        let atms = host.atms().expect("ams state");
+        let state = atms.lock().unwrap();
+        state
+            .ams
+            .intent_senders
+            .record(sender_binder)
+            .expect("sender record")
+            .sends[0]
+            .clone()
+    };
+    assert!(!evidence.fill_in_ignored);
+    assert_eq!(
+        evidence.intent.extras.get("appWidgetId"),
+        Some(&Extra::Int(widget_id))
+    );
+
+    let immutable_binder = {
+        let atms = host.atms().expect("ams state");
+        let mut state = atms.lock().unwrap();
+        state
+            .ams
+            .intent_senders
+            .get_intent_sender(
+                TYPE_BROADCAST,
+                PROVIDER_PACKAGE,
+                1,
+                FLAG_IMMUTABLE,
+                vec![IntentFacts::explicit(
+                    PROVIDER_PACKAGE,
+                    "dev.acos.fixtures.widgets.PinResultReceiver",
+                )],
+                vec![None],
+                None,
+                BroadcastSender::system(),
+            )
+            .expect("get immutable sender")
+            .expect("sender binder")
+    };
+    let pinned_immutable = invoke(
+        &mut host,
+        "requestPinAppWidget",
+        &[
+            Value::Str(Some(PROVIDER_PACKAGE.to_string())),
+            component_value(PROVIDER_PACKAGE, receiver),
+            bundle_value(&Bundle::new()),
+            intent_sender_value(BinderId(immutable_binder)),
+        ],
+    )
+    .expect("requestPinAppWidget immutable");
+    assert_eq!(pinned_immutable[0], Value::Bool(true));
+    let evidence = {
+        let atms = host.atms().expect("ams state");
+        let state = atms.lock().unwrap();
+        state
+            .ams
+            .intent_senders
+            .record(immutable_binder)
+            .expect("immutable sender record")
+            .sends[0]
+            .clone()
+    };
+    assert!(evidence.fill_in_ignored);
+    assert!(!evidence.intent.extras.contains_key("appWidgetId"));
+}
+
+fn callback_slice(values: &[Value]) -> Option<&Parcelable> {
+    values.first().and_then(Value::as_parcelable)
+}
+
+#[test]
+fn bind_remote_views_service_binds_host_side_and_rejects_invalid_twins() {
+    let (mut host, mut registry) = session();
+    let apk = Path::new("../../fixtures/build/apps/widget-probe.apk");
+    assert!(
+        apk.exists(),
+        "the widget-probe fixture is built: {}",
+        apk.display()
+    );
+    let collection_receiver = "dev.acos.fixtures.widgets.FixtureCollectionWidgetProvider";
+    install_provider_info(
+        &mut host,
+        PROVIDER_PACKAGE,
+        collection_receiver,
+        1,
+        provider_info_with(PROVIDER_PACKAGE, collection_receiver, 1, None, 0),
+    );
+    install_service(
+        &mut host,
+        PROVIDER_PACKAGE,
+        "dev.acos.fixtures.widgets.FixtureCollectionService",
+        "android.permission.BIND_REMOTEVIEWS",
+    );
+    install_service(
+        &mut host,
+        PROVIDER_PACKAGE,
+        "dev.acos.fixtures.widgets.UnprotectedService",
+        "",
+    );
+    host.atms()
+        .expect("ams state")
+        .lock()
+        .unwrap()
+        .ams
+        .manifests
+        .add_apk(apk, acos_services::pms::FIXTURE_UID)
+        .expect("widget-probe manifest installs");
+    let id = bind_widget(&mut host, PROVIDER_PACKAGE, collection_receiver);
+    host.set_host_side_services(true);
+
+    let connection = BinderId((1u64 << 32) | 71);
+    let service_class = "dev.acos.fixtures.widgets.FixtureCollectionService";
+
+    let wrong_caller = invoke(
+        &mut host,
+        "bindRemoteViewsService",
+        &bind_remote_views_args(
+            "com.example.other",
+            id,
+            Some(PROVIDER_PACKAGE),
+            service_class,
+            Some(connection),
+        ),
+    )
+    .expect("wrong caller");
+    assert_eq!(wrong_caller[0], Value::Bool(false));
+    assert_eq!(host.held_refs(connection), 0);
+
+    let wrong_widget = invoke(
+        &mut host,
+        "bindRemoteViewsService",
+        &bind_remote_views_args(
+            HOST_PACKAGE,
+            999,
+            Some(PROVIDER_PACKAGE),
+            service_class,
+            Some(connection),
+        ),
+    )
+    .expect("wrong widget");
+    assert_eq!(wrong_widget[0], Value::Bool(false));
+
+    let missing_component = invoke(
+        &mut host,
+        "bindRemoteViewsService",
+        &bind_remote_views_args(
+            HOST_PACKAGE,
+            id,
+            None,
+            service_class,
+            Some(connection),
+        ),
+    )
+    .expect("missing component");
+    assert_eq!(missing_component[0], Value::Bool(false));
+
+    let wrong_package = invoke(
+        &mut host,
+        "bindRemoteViewsService",
+        &bind_remote_views_args(
+            HOST_PACKAGE,
+            id,
+            Some("com.example.other"),
+            service_class,
+            Some(connection),
+        ),
+    )
+    .expect("wrong service package");
+    assert_eq!(wrong_package[0], Value::Bool(false));
+
+    let undeclared = invoke(
+        &mut host,
+        "bindRemoteViewsService",
+        &bind_remote_views_args(
+            HOST_PACKAGE,
+            id,
+            Some(PROVIDER_PACKAGE),
+            "dev.acos.fixtures.widgets.MissingService",
+            Some(connection),
+        ),
+    )
+    .expect("undeclared service");
+    assert_eq!(undeclared[0], Value::Bool(false));
+
+    let unprotected = invoke(
+        &mut host,
+        "bindRemoteViewsService",
+        &bind_remote_views_args(
+            HOST_PACKAGE,
+            id,
+            Some(PROVIDER_PACKAGE),
+            "dev.acos.fixtures.widgets.UnprotectedService",
+            Some(connection),
+        ),
+    )
+    .expect("service without BIND_REMOTEVIEWS");
+    assert_eq!(unprotected[0], Value::Bool(false));
+
+    let no_connection = invoke(
+        &mut host,
+        "bindRemoteViewsService",
+        &bind_remote_views_args(
+            HOST_PACKAGE,
+            id,
+            Some(PROVIDER_PACKAGE),
+            service_class,
+            None,
+        ),
+    )
+    .expect("null connection");
+    assert_eq!(no_connection[0], Value::Bool(false));
+    assert_eq!(host.held_refs(connection), 0);
+
+    let bound = invoke(
+        &mut host,
+        "bindRemoteViewsService",
+        &bind_remote_views_args(
+            HOST_PACKAGE,
+            id,
+            Some(PROVIDER_PACKAGE),
+            service_class,
+            Some(connection),
+        ),
+    )
+    .expect("bind remote views service");
+    assert_eq!(bound[0], Value::Bool(true));
+    assert_eq!(host.held_refs(connection), 1);
+    let (held, bound_child) = {
+        let atms = host.atms().expect("ams state");
+        let state = atms.lock().unwrap();
+        (
+            state.ams.host_services.holds_connection(connection.0),
+            state
+                .ams
+                .host_services
+                .services
+                .iter()
+                .any(|service| {
+                    service.package == PROVIDER_PACKAGE
+                        && service.class == service_class
+                        && service
+                            .connections
+                            .iter()
+                            .any(|entry| entry.binder == connection.0)
+                }),
+        )
+    };
+    assert!(held, "host services must hold the connection");
+    assert!(bound_child, "the service record must exist");
+
+    let state = registry
+        .control(&mut host, "system.widgets", "state", &json!({}))
+        .expect("state");
+    assert_eq!(
+        state["widgets"][0]["provider"].as_str(),
+        Some("dev.acos.fixtures.widgets/dev.acos.fixtures.widgets.FixtureCollectionWidgetProvider")
+    );
+}
+
+#[test]
+fn bind_remote_views_service_without_host_side_services_is_refused() {
+    let (mut host, _registry) = session();
+    let collection_receiver = "dev.acos.fixtures.widgets.FixtureCollectionWidgetProvider";
+    install_provider_info(
+        &mut host,
+        PROVIDER_PACKAGE,
+        collection_receiver,
+        1,
+        provider_info_with(PROVIDER_PACKAGE, collection_receiver, 1, None, 0),
+    );
+    install_service(
+        &mut host,
+        PROVIDER_PACKAGE,
+        "dev.acos.fixtures.widgets.FixtureCollectionService",
+        "android.permission.BIND_REMOTEVIEWS",
+    );
+    let id = bind_widget(&mut host, PROVIDER_PACKAGE, collection_receiver);
+    let connection = BinderId((1u64 << 32) | 81);
+    let reply = invoke(
+        &mut host,
+        "bindRemoteViewsService",
+        &bind_remote_views_args(
+            HOST_PACKAGE,
+            id,
+            Some(PROVIDER_PACKAGE),
+            "dev.acos.fixtures.widgets.FixtureCollectionService",
+            Some(connection),
+        ),
+    )
+    .expect("bind without host-side services");
+    assert_eq!(reply[0], Value::Bool(false));
+    assert_eq!(host.held_refs(connection), 0);
+}
+
+#[test]
+fn core_appwidget_bind_remote_views_service_stays_unsupported() {
+    let mut host = ServiceHost::standard();
+    assert_binder_unsupported(
+        direct_call(
+            &mut host,
+            "bindRemoteViewsService",
+            &bind_remote_views_args(
+                HOST_PACKAGE,
+                1,
+                Some(PROVIDER_PACKAGE),
+                "dev.acos.fixtures.widgets.FixtureCollectionService",
+                Some(BinderId((1u64 << 32) | 91)),
+            ),
+        ),
+        "bindRemoteViewsService",
+    );
+}
+
+fn write_squashed_collection_views(marker_override: Option<i32>) -> Parcel {
+    let mut parcel = Parcel::new();
+    parcel.write_int32(0);
+    parcel.write_int32(0);
+    let app_start = parcel.data_position();
+    write_payload(&mut parcel, &app_info()).expect("application info");
+    parcel.write_int32(0);
+    parcel.write_int32(0x7f020002);
+    parcel.write_int32(-1);
+    parcel.write_int32(0);
+    parcel.write_int32(1);
+    parcel.write_int32(31);
+    parcel.write_int32(123);
+    parcel.write_bool(true);
+    parcel.write_int32(1);
+    parcel.write_int32(1);
+    parcel.write_int32(1);
+    parcel.write_int64(7);
+    parcel.write_bool(true);
+    parcel.write_int32(0);
+    let marker = marker_override
+        .unwrap_or_else(|| i32::try_from(parcel.data_position() - app_start).expect("marker"));
+    parcel.write_int32(marker);
+    parcel.write_int32(0);
+    parcel.write_int32(0x7f020001);
+    parcel.write_int32(-1);
+    parcel.write_int32(0);
+    parcel.write_int32(0);
+    parcel.write_int32(0);
+    parcel.write_int64(-1);
+    parcel.write_int32(0);
+    parcel.write_int64(-1);
+    parcel
+}
+
+#[test]
+fn remote_views_collection_decodes_squashed_application_info_and_rejects_bad_offset() {
+    let mut parcel = write_squashed_collection_views(None);
+    parcel.set_data_position(0);
+    let views = read_payload(REMOTE_VIEWS_CLASS, &mut parcel).expect("squashed collection views");
+    let actions = views.field(6).expect("actions");
+    let Value::List(Some(actions)) = actions else {
+        panic!("expected action list");
+    };
+    let Some(Parcelable::Ordered { values, .. }) = actions[0].as_parcelable() else {
+        panic!("expected collection action");
+    };
+    assert_eq!(values[0].as_int(), Some(31));
+    let Value::List(Some(children)) = &values[6] else {
+        panic!("expected collection children");
+    };
+    assert_eq!(children.len(), 1);
+    let Some(Parcelable::Ordered { values: child, .. }) = children[0].as_parcelable() else {
+        panic!("expected child RemoteViews");
+    };
+    assert_eq!(child[1].as_parcelable(), Some(&app_info()));
+    assert_eq!(child[3].as_int(), Some(0x7f020001));
+
+    let mut broken = write_squashed_collection_views(Some(100));
+    broken.set_data_position(0);
+    let error = read_payload(REMOTE_VIEWS_CLASS, &mut broken).expect_err("bad squash offset");
+    assert!(
+        error.to_string().contains("squashed ApplicationInfo has no first record"),
+        "{error}"
+    );
 }

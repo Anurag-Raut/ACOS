@@ -14,6 +14,7 @@
 //! order and the remainder is documented as a gap. `CURATED` means the type is
 //! a small ACOS-owned value whose Java reader is not on the V1 path.
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use acos_parcel::{Parcel, ParcelError};
@@ -6953,10 +6954,6 @@ pub mod scan {
     }
 }
 
-// ---------------------------------------------------------------------------
-// RemoteViews (API 34 image dex)
-// ---------------------------------------------------------------------------
-
 /// The codec key for `android.widget.RemoteViews`.
 pub const REMOTE_VIEWS_CLASS: &str = "android.widget.RemoteViews";
 /// The codec key for `android.appwidget.PendingHostUpdate`.
@@ -7253,7 +7250,10 @@ fn write_remote_response(parcel: &mut Parcel, value: &Parcelable) -> Result<()> 
     Ok(())
 }
 
-fn read_remote_views_action(parcel: &mut Parcel) -> Result<Parcelable> {
+fn read_remote_views_action(
+    parcel: &mut Parcel,
+    squash: &mut BTreeMap<usize, Parcelable>,
+) -> Result<Parcelable> {
     let tag = parcel.read_int32()?;
     let mut values = vec![Value::Int(tag)];
     match tag {
@@ -7312,7 +7312,7 @@ fn read_remote_views_action(parcel: &mut Parcel) -> Result<Parcelable> {
             values.push(Value::Int(parcel.read_int32()?));
             values.push(Value::Int(parcel.read_int32()?));
             values.push(Value::Int(parcel.read_int32()?));
-            values.push(Value::Parcelable(read_remote_views(parcel, false)?));
+            values.push(Value::Parcelable(read_remote_views_inner(parcel, false, squash)?));
         }
         5 => {
             values.push(Value::Int(parcel.read_int32()?));
@@ -7369,7 +7369,7 @@ fn read_remote_views_action(parcel: &mut Parcel) -> Result<Parcelable> {
                 if parcel.read_int32()? == 0 {
                     items.push(Value::Parcelable(Parcelable::Null));
                 } else {
-                    items.push(Value::Parcelable(read_remote_views(parcel, false)?));
+                    items.push(Value::Parcelable(read_remote_views_inner(parcel, false, squash)?));
                 }
             }
             values.push(Value::List(Some(items)));
@@ -7429,7 +7429,9 @@ fn read_remote_views_action(parcel: &mut Parcel) -> Result<Parcelable> {
             let mut views = Vec::new();
             for i in 0..length.max(0) {
                 let is_root = !attached && i == 0;
-                views.push(Value::Parcelable(read_remote_views(parcel, is_root)?));
+                views.push(Value::Parcelable(read_remote_views_inner(
+                    parcel, is_root, squash,
+                )?));
             }
             values.push(Value::Bool(has_stable_ids));
             values.push(Value::Int(view_type_count));
@@ -7716,7 +7718,36 @@ fn write_pending_host_update(parcel: &mut Parcel, value: &Parcelable) -> Result<
     Ok(())
 }
 
+fn read_remote_views_app_info(
+    parcel: &mut Parcel,
+    squash: &mut BTreeMap<usize, Parcelable>,
+) -> Result<Parcelable> {
+    let start = parcel.data_position();
+    let marker = parcel.read_int32()?;
+    if marker == 0 {
+        parcel.set_data_position(start);
+        let info = read_payload("android.content.pm.ApplicationInfo", parcel)?;
+        squash.insert(start + 4, info.clone());
+        return Ok(info);
+    }
+    let target = (parcel.data_position() as i64) - i64::from(marker);
+    let target = usize::try_from(target).map_err(|_| bad("squashed ApplicationInfo offset"))?;
+    squash
+        .get(&target)
+        .cloned()
+        .ok_or_else(|| bad("squashed ApplicationInfo has no first record"))
+}
+
 fn read_remote_views(parcel: &mut Parcel, is_root: bool) -> Result<Parcelable> {
+    let mut squash = BTreeMap::new();
+    read_remote_views_inner(parcel, is_root, &mut squash)
+}
+
+fn read_remote_views_inner(
+    parcel: &mut Parcel,
+    is_root: bool,
+    squash: &mut BTreeMap<usize, Parcelable>,
+) -> Result<Parcelable> {
     let mode = parcel.read_int32()?;
     if mode != 0 {
         return Err(ServiceError::UnsupportedParcelable {
@@ -7737,7 +7768,7 @@ fn read_remote_views(parcel: &mut Parcel, is_root: bool) -> Result<Parcelable> {
     } else {
         Value::List(Some(Vec::new()))
     };
-    let app_info = Value::Parcelable(read_payload("android.content.pm.ApplicationInfo", parcel)?);
+    let app_info = Value::Parcelable(read_remote_views_app_info(parcel, squash)?);
     let ideal_present = parcel.read_int32()? != 0;
     let ideal = if ideal_present {
         Value::Cond {
@@ -7759,7 +7790,7 @@ fn read_remote_views(parcel: &mut Parcel, is_root: bool) -> Result<Parcelable> {
     let action_count = parcel.read_int32()?;
     let mut actions = Vec::new();
     for _ in 0..action_count.max(0) {
-        actions.push(Value::Parcelable(read_remote_views_action(parcel)?));
+        actions.push(Value::Parcelable(read_remote_views_action(parcel, squash)?));
     }
     let apply_flags = parcel.read_int32()?;
     let provider_instance_id = parcel.read_int64()?;

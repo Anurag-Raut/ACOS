@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use acos_aidl::MethodInfo;
 use acos_parcel::{BinderId, Parcel};
 use serde_json::{json, Value as Json};
 
-use crate::ams::{Extra, IntentFacts};
+use crate::ams::{BroadcastSender, Extra, IntentFacts};
+use crate::atms::AtmsState;
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, FireSender, PendingDelivery, ServiceHost, ServiceObject};
 use crate::module::{
@@ -15,6 +17,9 @@ use crate::module::{
 };
 use crate::parcelable::{
     parceled_list_of, INTENT_SENDER_CLASS, PENDING_HOST_UPDATE_CLASS, REMOTE_VIEWS_CLASS,
+};
+use crate::pending_intent::{
+    FLAG_CANCEL_CURRENT, FLAG_IMMUTABLE, FLAG_ONE_SHOT, TYPE_ACTIVITY,
 };
 use crate::pms::PmsState;
 use crate::value::{Bundle, Parcelable, Value as WireValue};
@@ -34,6 +39,10 @@ pub const ACTION_APPWIDGET_DISABLED: &str = "android.appwidget.action.APPWIDGET_
 pub const ACTION_APPWIDGET_DELETED: &str = "android.appwidget.action.APPWIDGET_DELETED";
 pub const ACTION_APPWIDGET_OPTIONS_CHANGED: &str =
     "android.appwidget.action.APPWIDGET_UPDATE_OPTIONS";
+pub const ACTION_APPWIDGET_CONFIGURE: &str = "android.appwidget.action.APPWIDGET_CONFIGURE";
+pub const PERMISSION_BIND_REMOTEVIEWS: &str = "android.permission.BIND_REMOTEVIEWS";
+const TIMER_DESCRIPTOR: &str = "acos.widgets.timer";
+const INTENT_IMMUTABLE_FLAGS: i32 = 0x0000_00c3;
 
 pub const EXTRA_APPWIDGET_ID: &str = "appWidgetId";
 pub const EXTRA_APPWIDGET_IDS: &str = "appWidgetIds";
@@ -59,7 +68,7 @@ const SERVICES: &[ServiceProvide] = &[ServiceProvide {
     descriptor: DESCRIPTOR,
 }];
 
-const CONTROL_OPS: [ControlOp; 11] = [
+const CONTROL_OPS: [ControlOp; 12] = [
     ControlOp {
         name: "state",
         args: "none — providers, widget records, listening hosts and lifecycle events",
@@ -78,7 +87,7 @@ const CONTROL_OPS: [ControlOp; 11] = [
     },
     ControlOp {
         name: "add",
-        args: "{provider, width?, height?} — allocate and bind a widget to a provider, start the launcher host, send onEnabled/onUpdate",
+        args: "{provider, width?, height?, update_period_ms?} — allocate and bind a widget, start the launcher host and configure activity, send onEnabled/onUpdate",
     },
     ControlOp {
         name: "resize",
@@ -102,7 +111,11 @@ const CONTROL_OPS: [ControlOp; 11] = [
     },
     ControlOp {
         name: "pin",
-        args: "{provider} — requestPinAppWidget on the launcher host",
+        args: "{provider, width?, height?, update_period_ms?} — pin a widget on a listening launcher host, bind it to the provider and deliver its update",
+    },
+    ControlOp {
+        name: "period",
+        args: "{id, update_period_ms} — set the agent-controlled updatePeriodMillis for one widget",
     },
 ];
 
@@ -157,6 +170,15 @@ struct WidgetRecord {
     options: Bundle,
     views: Option<Parcelable>,
     hidden: bool,
+    configured: bool,
+    update_period_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteBindRequest {
+    pub(crate) intent: IntentFacts,
+    pub(crate) connection: u64,
+    pub(crate) flags: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +232,8 @@ struct WidgetState {
     pending_broadcasts: Vec<IntentFacts>,
     pending_retained: Vec<BinderId>,
     pending_released: Vec<BinderId>,
+    pending_remote_binds: Vec<RemoteBindRequest>,
+    next_periodic: BTreeMap<(String, String), Instant>,
     lifecycle: Vec<Json>,
     taps: Vec<Json>,
 }
@@ -296,6 +320,8 @@ impl WidgetState {
                 options: Bundle::new(),
                 views: None,
                 hidden: false,
+                configured: true,
+                update_period_ms: 0,
             },
         );
         id
@@ -372,6 +398,28 @@ impl WidgetState {
         }
     }
 
+    fn queue_bind_broadcasts(&mut self, id: i32, package: &str, component: &str) {
+        let ids_after = self.widget_ids_for_provider(package, component);
+        if ids_after.len() == 1 {
+            self.queue_provider_broadcast(
+                package,
+                component,
+                ACTION_APPWIDGET_ENABLED,
+                &[],
+                None,
+                None,
+            );
+        }
+        self.queue_provider_broadcast(
+            package,
+            component,
+            ACTION_APPWIDGET_UPDATE,
+            &[id],
+            Some(id),
+            None,
+        );
+    }
+
     fn bind_to_provider(
         &mut self,
         id: i32,
@@ -396,32 +444,104 @@ impl WidgetState {
         let package = provider.package.clone();
         let component = provider.component.clone();
         let info = provider.info.clone();
+        let configured = configure_component(&info).is_none();
+        let update_period_ms = i64::from(info_int(&info, 9, 0));
         if let Some(widget) = self.widgets.get_mut(&id) {
             widget.provider_package = Some(package.clone());
             widget.provider_component = Some(component.clone());
             widget.provider_info = Some(info);
             widget.options = options;
+            widget.configured = configured;
+            widget.update_period_ms = update_period_ms;
         }
-        let ids_after = self.widget_ids_for_provider(&package, &component);
-        if ids_after.len() == 1 {
+        self.queue_bind_broadcasts(id, &package, &component);
+        self.reschedule_periodic(Instant::now());
+        true
+    }
+
+    fn complete_configure(&mut self, id: i32) -> Option<(String, String)> {
+        let widget = self.widgets.get_mut(&id)?;
+        let package = widget.provider_package.clone()?;
+        let component = widget.provider_component.clone()?;
+        widget.configured = true;
+        self.reschedule_periodic(Instant::now());
+        Some((package, component))
+    }
+
+    fn set_update_period(&mut self, id: i32, update_period_ms: i64) -> bool {
+        let Some(widget) = self.widgets.get_mut(&id) else {
+            return false;
+        };
+        if widget.provider_component.is_none() {
+            return false;
+        }
+        widget.update_period_ms = update_period_ms;
+        self.reschedule_periodic(Instant::now());
+        true
+    }
+
+    fn reschedule_periodic(&mut self, now: Instant) {
+        let mut next = BTreeMap::new();
+        for widget in self.widgets.values() {
+            if !widget.configured || widget.update_period_ms <= 0 {
+                continue;
+            }
+            let (Some(package), Some(component)) = (
+                widget.provider_package.as_ref(),
+                widget.provider_component.as_ref(),
+            ) else {
+                continue;
+            };
+            let deadline =
+                now + Duration::from_millis(u64::try_from(widget.update_period_ms).unwrap_or(0));
+            next.entry((package.clone(), component.clone()))
+                .and_modify(|existing: &mut Instant| {
+                    if deadline < *existing {
+                        *existing = deadline;
+                    }
+                })
+                .or_insert(deadline);
+        }
+        self.next_periodic = next;
+    }
+
+    fn advance_periodic(&mut self, now: Instant) {
+        let due: Vec<(String, String)> = self
+            .next_periodic
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for (package, component) in due {
+            let mut ids = Vec::new();
+            let mut min_period = i64::MAX;
+            for widget in self.widgets.values() {
+                if widget.configured
+                    && widget.update_period_ms > 0
+                    && widget.provider_package.as_deref() == Some(package.as_str())
+                    && widget.provider_component.as_deref() == Some(component.as_str())
+                {
+                    ids.push(widget.id);
+                    min_period = min_period.min(widget.update_period_ms);
+                }
+            }
+            if ids.is_empty() || min_period <= 0 || min_period == i64::MAX {
+                self.next_periodic.remove(&(package, component));
+                continue;
+            }
             self.queue_provider_broadcast(
                 &package,
                 &component,
-                ACTION_APPWIDGET_ENABLED,
-                &[],
+                ACTION_APPWIDGET_UPDATE,
+                &ids,
                 None,
                 None,
             );
+            let deadline =
+                now + Duration::from_millis(u64::try_from(min_period).unwrap_or(1));
+            self.next_periodic
+                .insert((package, component), deadline);
         }
-        self.queue_provider_broadcast(
-            &package,
-            &component,
-            ACTION_APPWIDGET_UPDATE,
-            &[id],
-            Some(id),
-            None,
-        );
-        true
     }
 
     fn remove_widget(&mut self, id: i32) -> Option<WidgetRecord> {
@@ -450,6 +570,7 @@ impl WidgetState {
                 );
             }
         }
+        self.reschedule_periodic(Instant::now());
         Some(widget)
     }
 
@@ -463,6 +584,8 @@ impl WidgetState {
                 _ => None,
             },
             "bound": widget.provider_component.is_some(),
+            "configured": widget.configured,
+            "update_period_ms": widget.update_period_ms,
             "hidden": widget.hidden,
             "options": bundle_to_json(&widget.options),
             "views": views_summary(widget.views.as_ref()),
@@ -519,6 +642,43 @@ fn component_from_value(value: &WireValue) -> Option<(String, String)> {
     value
         .as_parcelable()
         .and_then(component_from_parcelable)
+}
+
+fn full_component(class: &str, package: &str) -> String {
+    if class.starts_with('.') {
+        format!("{package}{class}")
+    } else {
+        class.to_string()
+    }
+}
+
+fn configure_component(info: &Parcelable) -> Option<(String, String)> {
+    let (package, class) = component_from_value(info.field(12)?)?;
+    if package.is_empty() || class.is_empty() {
+        return None;
+    }
+    let class = full_component(&class, &package);
+    Some((package, class))
+}
+
+fn service_declared(pms: &Option<Arc<Mutex<PmsState>>>, package: &str, class: &str) -> bool {
+    let Some(pms) = pms else {
+        return false;
+    };
+    let state = pms
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !state.is_component_enabled(package, class) {
+        return false;
+    }
+    state.packages.iter().any(|record| {
+        record.services.iter().any(|service| {
+            service.package_name == package
+                && service.name == class
+                && service.enabled
+                && service.permission == PERMISSION_BIND_REMOTEVIEWS
+        })
+    })
 }
 
 fn bundle_from_value(value: &WireValue) -> Option<Bundle> {
@@ -891,6 +1051,22 @@ fn collect_view_actions(
                     collect_view_actions(child, texts, clicks, collections, depth + 1);
                 }
             }
+            10 => {
+                let view_id = afields.get(1).and_then(WireValue::as_int);
+                let adapter = afields
+                    .get(2)
+                    .and_then(WireValue::as_parcelable)
+                    .map(IntentFacts::from_parcelable);
+                collections.push(json!({
+                    "kind": "adapter_intent",
+                    "view_id": view_id,
+                    "intent_action": adapter.as_ref().and_then(|intent| intent.action.clone()),
+                    "intent_component": adapter
+                        .as_ref()
+                        .and_then(|intent| intent.component.as_ref())
+                        .map(|(package, class)| format!("{package}/{class}")),
+                }));
+            }
             31 => {
                 let view_id = afields.get(1).and_then(WireValue::as_int);
                 let items = afields
@@ -901,6 +1077,7 @@ fn collect_view_actions(
                     })
                     .map_or(0, <[WireValue]>::len);
                 collections.push(json!({
+                    "kind": "collection_items",
                     "view_id": view_id,
                     "child_count": items,
                 }));
@@ -975,10 +1152,64 @@ fn remote_views_tree(views: &Parcelable, depth: usize) -> Json {
     })
 }
 
-struct WidgetService {
+struct WidgetTimerNode {
+    state: Arc<Mutex<WidgetState>>,
+}
+
+impl ServiceObject for WidgetTimerNode {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[WireValue],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+
+    fn next_delivery_deadline(&self) -> Option<Instant> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.next_periodic.values().min().copied()
+    }
+
+    fn advance_timed(&mut self, now: Instant) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.advance_periodic(now);
+    }
+
+    fn drain_broadcasts(&mut self) -> Vec<IntentFacts> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut state.pending_broadcasts)
+    }
+}
+
+pub(crate) struct WidgetService {
     state: Arc<Mutex<WidgetState>>,
     pms: Option<Arc<Mutex<PmsState>>>,
+    atms: Option<Arc<Mutex<AtmsState>>>,
     fire: Option<FireSender>,
+}
+
+impl WidgetService {
+    pub(crate) fn take_remote_bind_requests(&mut self) -> Vec<RemoteBindRequest> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut state.pending_remote_binds)
+    }
 }
 
 impl ServiceObject for WidgetService {
@@ -1015,7 +1246,7 @@ impl ServiceObject for WidgetService {
             }
         };
         let mut deliveries: Vec<PendingDelivery> = Vec::new();
-        let mut fire_sender: Option<BinderId> = None;
+        let mut fire_sender: Option<(BinderId, Option<IntentFacts>)> = None;
         let reply: Vec<WireValue> = match method.name.as_str() {
             "startListening" => {
                 let callback = args.first().and_then(WireValue::as_binder).ok_or_else(|| {
@@ -1176,11 +1407,79 @@ impl ServiceObject for WidgetService {
                 Vec::new()
             }
             "createAppWidgetConfigIntentSender" => {
-                return Err(ServiceError::UnsupportedAndroidApi {
-                    interface: interface.to_string(),
-                    code: method.code,
-                    method: method.name.clone(),
-                });
+                let package = string(0);
+                let id = int(1);
+                let intent_flags = int(2);
+                let configure = {
+                    let state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(widget) = state.widgets.get(&id) else {
+                        return Err(ServiceError::android(
+                            crate::exception::EX_ILLEGAL_ARGUMENT,
+                            format!("Bad widget id {id}"),
+                        ));
+                    };
+                    if widget.host_package != package
+                        && widget.provider_package.as_deref() != Some(package.as_str())
+                    {
+                        return Err(ServiceError::android(
+                            crate::exception::EX_ILLEGAL_ARGUMENT,
+                            format!("Bad widget id {id}"),
+                        ));
+                    }
+                    let Some(info) = widget.provider_info.as_ref() else {
+                        return Err(ServiceError::android(
+                            crate::exception::EX_ILLEGAL_ARGUMENT,
+                            format!("Widget not bound {id}"),
+                        ));
+                    };
+                    let Some(configure) = configure_component(info) else {
+                        return Err(ServiceError::android(
+                            crate::exception::EX_ILLEGAL_ARGUMENT,
+                            format!("Widget {id} has no configure activity"),
+                        ));
+                    };
+                    configure
+                };
+                let Some(atms) = self.atms.clone() else {
+                    return Err(ServiceError::UnsupportedAndroidApi {
+                        interface: interface.to_string(),
+                        code: method.code,
+                        method: method.name.clone(),
+                    });
+                };
+                let mut intent = IntentFacts::default();
+                intent.action = Some(ACTION_APPWIDGET_CONFIGURE.to_string());
+                intent.component = Some(configure);
+                intent.flags = intent_flags & !INTENT_IMMUTABLE_FLAGS;
+                intent
+                    .extras
+                    .insert(EXTRA_APPWIDGET_ID.to_string(), Extra::Int(id));
+                let binder = {
+                    let mut state = atms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.ams.intent_senders.get_intent_sender(
+                        TYPE_ACTIVITY,
+                        "android",
+                        0,
+                        FLAG_ONE_SHOT | FLAG_IMMUTABLE | FLAG_CANCEL_CURRENT,
+                        vec![intent],
+                        vec![None],
+                        None,
+                        BroadcastSender::system(),
+                    )?
+                };
+                let sender = match binder {
+                    Some(binder) => Parcelable::ordered(
+                        INTENT_SENDER_CLASS,
+                        vec![WireValue::Binder(Some(BinderId(binder)))],
+                    ),
+                    None => Parcelable::Null,
+                };
+                vec![WireValue::TypedObject(sender)]
             }
             "updateAppWidgetIds" | "partiallyUpdateAppWidgetIds" => {
                 let package = string(0);
@@ -1448,11 +1747,51 @@ impl ServiceObject for WidgetService {
                 vec![WireValue::Bool(bound)]
             }
             "bindRemoteViewsService" => {
-                return Err(ServiceError::UnsupportedAndroidApi {
-                    interface: interface.to_string(),
-                    code: method.code,
-                    method: method.name.clone(),
-                });
+                let calling_package = string(0);
+                let widget_id = int(1);
+                let intent = args
+                    .get(2)
+                    .and_then(WireValue::as_parcelable)
+                    .map(IntentFacts::from_parcelable);
+                let connection = args
+                    .get(5)
+                    .and_then(WireValue::as_binder)
+                    .map(|binder| binder.0)
+                    .unwrap_or(0);
+                let flags = args.get(6).and_then(WireValue::as_long).unwrap_or(0);
+                let valid = connection != 0
+                    && intent.as_ref().and_then(|intent| intent.component.as_ref()).is_some_and(
+                        |(package, class)| {
+                            let state = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            state.widgets.get(&widget_id).is_some_and(|widget| {
+                                let owner_ok = widget.host_package == calling_package
+                                    || widget.provider_package.as_deref()
+                                        == Some(calling_package.as_str());
+                                let provider_ok =
+                                    widget.provider_package.as_deref() == Some(package.as_str());
+                                owner_ok
+                                    && provider_ok
+                                    && service_declared(&self.pms, package, class)
+                            })
+                        },
+                    );
+                if valid {
+                    if let (Some(intent), Some(connection)) = (intent, Some(connection)) {
+                        self.state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .pending_remote_binds
+                            .push(RemoteBindRequest {
+                                intent,
+                                connection,
+                                flags,
+                            });
+                    }
+                }
+                vec![WireValue::Bool(valid)]
             }
             "notifyProviderInheritance" => Vec::new(),
             "getAppWidgetIds" => {
@@ -1489,9 +1828,8 @@ impl ServiceObject for WidgetService {
                     .and_then(|fields| fields.first())
                     .and_then(WireValue::as_binder);
                 let pinned = if let Some((package, component)) = provider_component {
-                    let provider = find_provider_component(&self.pms, &package, &component);
-                    match provider {
-                        Some(provider) => {
+                    match find_provider_component(&self.pms, &package, &component) {
+                        Some(provider) if provider.category & 1 != 0 => {
                             let mut state = self
                                 .state
                                 .lock()
@@ -1499,11 +1837,7 @@ impl ServiceObject for WidgetService {
                             let host = state
                                 .hosts
                                 .iter()
-                                .find(|host| {
-                                    host.callback.is_some()
-                                        && (host.package == LAUNCHER_PACKAGE
-                                            || host.host_id == LAUNCHER_HOST_ID)
-                                })
+                                .find(|host| host.callback.is_some())
                                 .cloned();
                             if let Some(host) = host {
                                 let id = state.allocate_for_host(&host.package, host.host_id);
@@ -1516,6 +1850,7 @@ impl ServiceObject for WidgetService {
                                     None,
                                 );
                                 if ok {
+                                    state.complete_configure(id);
                                     if let Some(callback) = state
                                         .host(&host.package, host.host_id)
                                         .and_then(|host| host.callback)
@@ -1534,7 +1869,12 @@ impl ServiceObject for WidgetService {
                                         }
                                     }
                                     if let Some(sender) = callback_sender {
-                                        fire_sender = Some(sender);
+                                        let mut fill_in = IntentFacts::default();
+                                        fill_in.extras.insert(
+                                            EXTRA_APPWIDGET_ID.to_string(),
+                                            Extra::Int(id),
+                                        );
+                                        fire_sender = Some((sender, Some(fill_in)));
                                     }
                                 }
                                 ok
@@ -1542,7 +1882,7 @@ impl ServiceObject for WidgetService {
                                 false
                             }
                         }
-                        None => false,
+                        _ => false,
                     }
                 } else {
                     false
@@ -1579,8 +1919,8 @@ impl ServiceObject for WidgetService {
                 });
             }
         };
-        if let (Some(sender), Some(fire)) = (fire_sender, self.fire.as_ref()) {
-            let _ = fire(sender.0, 0, None);
+        if let (Some((sender, fill_in)), Some(fire)) = (fire_sender, self.fire.as_ref()) {
+            let _ = fire(sender.0, 0, fill_in);
         }
         Ok(CallResult { reply, deliveries })
     }
@@ -1621,6 +1961,10 @@ impl ServiceObject for WidgetService {
             .collect();
         released.extend(std::mem::take(&mut state.pending_released));
         released
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 }
 
@@ -1749,9 +2093,10 @@ pub struct WidgetsModule {
     profile: Profile,
     state: Option<Arc<Mutex<WidgetState>>>,
     pms: Option<Arc<Mutex<PmsState>>>,
-    atms: Option<Arc<Mutex<crate::atms::AtmsState>>>,
+    atms: Option<Arc<Mutex<AtmsState>>>,
     fire: Option<FireSender>,
     apk: Option<PathBuf>,
+    timer: Option<BinderId>,
 }
 
 impl WidgetsModule {
@@ -1764,6 +2109,7 @@ impl WidgetsModule {
             atms: None,
             fire: None,
             apk: None,
+            timer: None,
         }
     }
 
@@ -1813,6 +2159,61 @@ impl WidgetsModule {
             "start_result": start_result,
         }))
     }
+
+    fn launch_configure(
+        &self,
+        state: &Arc<Mutex<WidgetState>>,
+        id: i32,
+    ) -> Result<Json> {
+        let configure = {
+            let state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(widget) = state.widgets.get(&id) else {
+                return Err(ServiceError::ModuleRejected {
+                    module: MODULE_ID,
+                    detail: format!("configure: no widget with id {id}"),
+                });
+            };
+            let Some(info) = widget.provider_info.as_ref() else {
+                return Err(ServiceError::ModuleRejected {
+                    module: MODULE_ID,
+                    detail: format!("configure: widget {id} is not bound to a provider"),
+                });
+            };
+            configure_component(info).ok_or_else(|| ServiceError::ModuleRejected {
+                module: MODULE_ID,
+                detail: format!("configure: widget {id} provider declares no configure activity"),
+            })?
+        };
+        let Some(atms) = self.atms.clone() else {
+            return Err(ServiceError::ModuleRejected {
+                module: MODULE_ID,
+                detail: "no activity manager is published on this host".into(),
+            });
+        };
+        let mut intent = IntentFacts::default();
+        intent.action = Some(ACTION_APPWIDGET_CONFIGURE.to_string());
+        intent.component = Some(configure.clone());
+        intent.flags = FLAG_ACTIVITY_NEW_TASK;
+        intent
+            .extras
+            .insert(EXTRA_APPWIDGET_ID.to_string(), Extra::Int(id));
+        let start_result = atms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ams
+            .start_activity_from_host(&intent, FLAG_ACTIVITY_NEW_TASK, 0, -1)?;
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .complete_configure(id);
+        Ok(json!({
+            "id": id,
+            "component": format!("{}/{}", configure.0, configure.1),
+            "start_result": start_result,
+        }))
+    }
 }
 
 impl Default for WidgetsModule {
@@ -1856,24 +2257,35 @@ impl Module for WidgetsModule {
         let fire = host.pending_intent_fire();
         let service_state = Arc::clone(&state);
         let service_pms = pms.clone();
+        let service_atms = atms.clone();
         let service_fire = fire.clone();
         host.register(SERVICE_NAME, DESCRIPTOR, move |_wiring| {
             Box::new(WidgetService {
                 state: Arc::clone(&service_state),
                 pms: service_pms.clone(),
+                atms: service_atms.clone(),
                 fire: service_fire.clone(),
             }) as Box<dyn ServiceObject>
         });
+        let timer_state = Arc::clone(&state);
+        let timer = host.register_dynamic(
+            TIMER_DESCRIPTOR,
+            Box::new(WidgetTimerNode { state: timer_state }),
+        );
         self.state = Some(state);
         self.pms = pms;
         self.atms = atms;
         self.fire = fire;
         self.apk = Some(crate::modules::launcher::launcher_apk(config));
+        self.timer = Some(timer);
         self.profile = profile;
         Ok(())
     }
 
-    fn detach(&mut self, _host: &mut ServiceHost) -> Result<()> {
+    fn detach(&mut self, host: &mut ServiceHost) -> Result<()> {
+        if let Some(timer) = self.timer.take() {
+            host.drop_dynamic_node(timer);
+        }
         self.state = None;
         self.pms = None;
         self.atms = None;
@@ -1911,7 +2323,11 @@ impl Module for WidgetsModule {
                 self.open_host(host)
             }
             "add" => {
-                check_control_args(op, args, &["provider", "width", "height"])?;
+                check_control_args(
+                    op,
+                    args,
+                    &["provider", "width", "height", "update_period_ms"],
+                )?;
                 let query = args
                     .get("provider")
                     .and_then(Json::as_str)
@@ -1929,6 +2345,10 @@ impl Module for WidgetsModule {
                     Some(_) => Some(require_arg_int(op, args, "height")?),
                     None => None,
                 };
+                let update_period_ms = match args.get("update_period_ms") {
+                    Some(_) => Some(require_arg_int(op, args, "update_period_ms")?),
+                    None => None,
+                };
                 if width.is_some_and(|value| value <= 0)
                     || height.is_some_and(|value| value <= 0)
                 {
@@ -1937,8 +2357,14 @@ impl Module for WidgetsModule {
                         detail: "add: width and height must be positive integers".into(),
                     });
                 }
+                if update_period_ms.is_some_and(|value| value < 0) {
+                    return Err(ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        detail: "add: update_period_ms must not be negative".into(),
+                    });
+                }
                 let provider = resolve_provider_query(&self.pms, query)?;
-                let id = {
+                let (id, needs_configure) = {
                     let mut state = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1957,7 +2383,14 @@ impl Module for WidgetsModule {
                             detail: format!("add: widget {id} could not be bound to {}", provider.full_name()),
                         });
                     }
-                    id
+                    if let Some(period) = update_period_ms {
+                        state.set_update_period(id, i64::from(period));
+                    }
+                    let needs_configure = state
+                        .widgets
+                        .get(&id)
+                        .is_some_and(|widget| !widget.configured);
+                    (id, needs_configure)
                 };
                 let broadcasts = Self::flush_broadcasts(host, &state)?;
                 let host_start = if self.atms.is_some() {
@@ -1983,6 +2416,14 @@ impl Module for WidgetsModule {
                 } else {
                     Json::Null
                 };
+                let configure = if needs_configure {
+                    match self.launch_configure(&state, id) {
+                        Ok(started) => started,
+                        Err(error) => json!({"error": error.to_string()}),
+                    }
+                } else {
+                    Json::Null
+                };
                 let widget_state = state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1993,6 +2434,7 @@ impl Module for WidgetsModule {
                     "widget": widget,
                     "broadcasts": broadcasts,
                     "host_start": host_start,
+                    "configure": configure,
                 }))
             }
             "resize" => {
@@ -2196,10 +2638,179 @@ impl Module for WidgetsModule {
                     .push(tapped.clone());
                 Ok(json!({ "tapped": tapped }))
             }
-            "configure" | "pin" => Err(ServiceError::ModuleRejected {
-                module: MODULE_ID,
-                detail: format!("{op} is not implemented in this build step"),
-            }),
+            "configure" => {
+                check_control_args(op, args, &["id"])?;
+                let id = require_arg_int(op, args, "id")?;
+                let started = self.launch_configure(&state, id)?;
+                let broadcasts = Self::flush_broadcasts(host, &state)?;
+                let widget_state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let widget = widget_state.widgets.get(&id).map(|w| widget_state.widget_json(w));
+                Ok(json!({
+                    "configure": started,
+                    "widget": widget,
+                    "broadcasts": broadcasts,
+                }))
+            }
+            "pin" => {
+                check_control_args(
+                    op,
+                    args,
+                    &["provider", "width", "height", "update_period_ms"],
+                )?;
+                let query = args
+                    .get("provider")
+                    .and_then(Json::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        detail: "pin needs a non-empty string `provider`".into(),
+                    })?;
+                let width = match args.get("width") {
+                    Some(_) => Some(require_arg_int(op, args, "width")?),
+                    None => None,
+                };
+                let height = match args.get("height") {
+                    Some(_) => Some(require_arg_int(op, args, "height")?),
+                    None => None,
+                };
+                let update_period_ms = match args.get("update_period_ms") {
+                    Some(_) => Some(require_arg_int(op, args, "update_period_ms")?),
+                    None => None,
+                };
+                if width.is_some_and(|value| value <= 0)
+                    || height.is_some_and(|value| value <= 0)
+                {
+                    return Err(ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        detail: "pin: width and height must be positive integers".into(),
+                    });
+                }
+                if update_period_ms.is_some_and(|value| value < 0) {
+                    return Err(ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        detail: "pin: update_period_ms must not be negative".into(),
+                    });
+                }
+                let provider = resolve_provider_query(&self.pms, query)?;
+                if provider.category & 1 == 0 {
+                    return Err(ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        detail: format!(
+                            "pin: provider {} is not a home screen widget",
+                            provider.full_name()
+                        ),
+                    });
+                }
+                let (id, host_record, delivery_list) = {
+                    let mut state_guard = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(host_record) = state_guard
+                        .hosts
+                        .iter()
+                        .find(|host| host.callback.is_some())
+                        .cloned()
+                    else {
+                        return Err(ServiceError::ModuleRejected {
+                            module: MODULE_ID,
+                            detail: "pin: no listening launcher widget host is attached".into(),
+                        });
+                    };
+                    let id = state_guard.allocate_for_host(&host_record.package, host_record.host_id);
+                    if !state_guard.bind_to_provider(
+                        id,
+                        &host_record.package,
+                        &provider,
+                        None,
+                        width,
+                        height,
+                    ) {
+                        return Err(ServiceError::ModuleRejected {
+                            module: MODULE_ID,
+                            detail: format!("pin: widget {id} could not be bound"),
+                        });
+                    }
+                    state_guard.complete_configure(id);
+                    if let Some(period) = update_period_ms {
+                        state_guard.set_update_period(id, i64::from(period));
+                    }
+                    let callback = state_guard
+                        .host(&host_record.package, host_record.host_id)
+                        .and_then(|host| host.callback);
+                    let mut deliveries = Vec::new();
+                    if let Some(callback) = callback {
+                        deliveries.push(delivery_provider_changed(
+                            callback,
+                            id,
+                            Some(&provider.info),
+                        ));
+                        if let Some(widget) = state_guard.widgets.get(&id) {
+                            deliveries.push(delivery_update_app_widget(
+                                callback,
+                                id,
+                                widget.views.as_ref(),
+                            ));
+                        }
+                    }
+                    (id, host_record, deliveries)
+                };
+                for delivery in delivery_list {
+                    host.queue_delivery(delivery);
+                }
+                let broadcasts = Self::flush_broadcasts(host, &state)?;
+                let widget_state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let widget = widget_state.widgets.get(&id).map(|w| widget_state.widget_json(w));
+                Ok(json!({
+                    "id": id,
+                    "provider": provider_component_json(&provider),
+                    "host": {
+                        "package": host_record.package,
+                        "host_id": host_record.host_id,
+                    },
+                    "widget": widget,
+                    "broadcasts": broadcasts,
+                }))
+            }
+            "period" => {
+                check_control_args(op, args, &["id", "update_period_ms"])?;
+                let id = require_arg_int(op, args, "id")?;
+                let update_period_ms = require_arg_int(op, args, "update_period_ms")?;
+                if update_period_ms < 0 {
+                    return Err(ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        detail: "period: update_period_ms must not be negative".into(),
+                    });
+                }
+                let mut state_guard = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state_guard.widgets.contains_key(&id) {
+                    return Err(ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        detail: format!("period: no widget with id {id}"),
+                    });
+                }
+                if !state_guard.set_update_period(id, i64::from(update_period_ms)) {
+                    return Err(ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        detail: format!("period: widget {id} is not bound to a provider"),
+                    });
+                }
+                let widget = state_guard
+                    .widgets
+                    .get(&id)
+                    .map(|widget| state_guard.widget_json(widget));
+                Ok(json!({
+                    "id": id,
+                    "update_period_ms": update_period_ms,
+                    "widget": widget,
+                    "scheduled": state_guard.next_periodic.len(),
+                }))
+            }
             other => Err(ServiceError::ModuleRejected {
                 module: MODULE_ID,
                 detail: format!(

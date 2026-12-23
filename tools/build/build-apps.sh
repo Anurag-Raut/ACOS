@@ -465,6 +465,10 @@ build_apk gms-fcm-probe
 build_apk webview-probe "$APPS_DIR/webview-probe/assets:assets"
 build_apk webview-settings-probe
 
+# widget-probe is the W-WIDGET fixture: AppWidgetProvider lifecycle, configure
+# activity, RemoteViewsService collection and RemoteCollectionItems adapter.
+build_apk widget-probe
+
 # insets-probe is the W7 window-model fixture: an edge-to-edge Activity that
 # prints the frame and the reported system-bar insets. It is the only fixture
 # built at targetSdk 35, the Android 15 edge-to-edge default.

@@ -375,8 +375,8 @@ impl AppInfo {
                     present: false,
                     values: Vec::new(),
                 }, // storageUuid
-                Value::Str8(Some(self.source_dir.clone())), // scanSourceDir
-                Value::Str8(Some(self.public_source_dir.clone())), // scanPublicSourceDir
+                Value::Str8(Some(self.source_dir.clone())),
+                Value::Str8(Some(self.public_source_dir.clone())),
                 Value::Str8(Some(self.source_dir.clone())),
                 Value::Str8(Some(self.public_source_dir.clone())),
                 Value::StringArray(strings(&self.split_names)),
