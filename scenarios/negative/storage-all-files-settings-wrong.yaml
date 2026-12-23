@@ -1,0 +1,74 @@
+# W-STORAGE negative twin: the Settings switch grants all-files access, so
+# asserting the refused state after toggling it on must fail with
+# ASSERTION_FAILED.
+version: 1
+name: storage-all-files-settings-wrong
+description: >-
+  NEGATIVE: after the Settings all-files switch is enabled the other app's
+  image is readable; asserting refusal must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/storage-probe.apk
+extra_apks:
+  - fixtures/build/apps/storage-second.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.permissions
+    profile: real
+  - id: system.settings
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: manager_state}
+      text: {exact: "manager=false"}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: btn_request_all_files}
+  - wait_for:
+      selector: {id: settings_title}
+      text: {exact: "All files access"}
+      timeout_ms: 30000
+  - tap:
+      selector: {id: settings_all_files_switch}
+  - assert_state:
+      selector: {id: settings_all_files_switch}
+      checked: true
+  - tap:
+      selector: {id: settings_back}
+  - wait_for:
+      selector: {id: manager_state}
+      text: {exact: "manager=true"}
+      timeout_ms: 30000
+  - tap:
+      selector: {id: btn_second}
+  - wait_for:
+      selector: {id: status}
+      text: {contains: "second uri=content://media/external/images/media/"}
+      timeout_ms: 30000
+  - tap:
+      selector: {id: btn_probe_other}
+  - wait_for:
+      selector: {id: status}
+      text: {exact: "other manager=true query=1 read=ok:14"}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "other manager=false query=0 read=error:FileNotFoundException"}

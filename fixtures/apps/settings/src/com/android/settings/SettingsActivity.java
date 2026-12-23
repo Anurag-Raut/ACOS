@@ -21,6 +21,8 @@ import android.widget.LinearLayout;
 import android.widget.Switch;
 import android.widget.TextView;
 
+import java.lang.reflect.Method;
+
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -38,6 +40,7 @@ import java.util.Set;
  */
 public class SettingsActivity extends Activity {
     private static final String TAG = "AcosSettings";
+    private static final String OP_MANAGE_EXTERNAL_STORAGE = "android:manage_external_storage";
 
     private TextView titleView;
     private TextView actionView;
@@ -189,7 +192,7 @@ public class SettingsActivity extends Activity {
                 if (info == null || info.packageName == null || info.applicationInfo == null) {
                     continue;
                 }
-                addAllFilesSwitch(appOps, info.packageName, info.applicationInfo.uid);
+                addAllFilesSwitch(appOps, info.packageName, info.applicationInfo.uid, false);
                 count++;
             }
             return count == 0 ? "No installed packages" : "Toggle all files access per package";
@@ -205,16 +208,23 @@ public class SettingsActivity extends Activity {
             Log.w(TAG, "getApplicationInfo failed: " + t);
             return "Package: " + packageName + " (not found)";
         }
-        addAllFilesSwitch(appOps, packageName, uid);
+        addAllFilesSwitch(appOps, packageName, uid, true);
         return "Package: " + packageName + " uid=" + uid;
     }
 
-    private void addAllFilesSwitch(final AppOpsManager appOps, final String packageName, final int uid) {
+    private void addAllFilesSwitch(
+            final AppOpsManager appOps,
+            final String packageName,
+            final int uid,
+            boolean withId) {
         final Switch toggle = new Switch(this);
+        if (withId) {
+            toggle.setId(R.id.settings_all_files_switch);
+        }
         boolean enabled = false;
         try {
             enabled = appOps.checkOpNoThrow(
-                    AppOpsManager.OPSTR_MANAGE_EXTERNAL_STORAGE, uid, packageName)
+                    OP_MANAGE_EXTERNAL_STORAGE, uid, packageName)
                     == AppOpsManager.MODE_ALLOWED;
         } catch (Throwable t) {
             Log.w(TAG, "checkOpNoThrow failed: " + t);
@@ -227,13 +237,16 @@ public class SettingsActivity extends Activity {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 try {
-                    appOps.setMode(
-                            AppOpsManager.OPSTR_MANAGE_EXTERNAL_STORAGE,
+                    Method setMode = AppOpsManager.class.getMethod(
+                            "setMode", String.class, int.class, String.class, int.class);
+                    setMode.invoke(
+                            appOps,
+                            OP_MANAGE_EXTERNAL_STORAGE,
                             uid,
                             packageName,
                             isChecked ? AppOpsManager.MODE_ALLOWED : AppOpsManager.MODE_IGNORED);
                     int now = appOps.checkOpNoThrow(
-                            AppOpsManager.OPSTR_MANAGE_EXTERNAL_STORAGE, uid, packageName);
+                            OP_MANAGE_EXTERNAL_STORAGE, uid, packageName);
                     Log.i(TAG, "ACOSPROBE settings_all_files package=" + packageName
                             + " uid=" + uid + " enabled=" + isChecked + " mode=" + now);
                 } catch (Throwable t) {

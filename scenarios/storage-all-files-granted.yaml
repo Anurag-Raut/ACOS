@@ -1,0 +1,101 @@
+# W-STORAGE: all-files access grant and revoke through the permission control.
+#
+# The same second-package flow as storage-second-app-refused, then
+# system.permissions grants MANAGE_EXTERNAL_STORAGE. Environment reports
+# isExternalStorageManager=true, MediaStore shows the other app's row and the
+# item URI opens. Revoking the permission restores the refusal.
+version: 1
+name: storage-all-files-granted
+description: >-
+  Granting MANAGE_EXTERNAL_STORAGE through the permission control lets the app
+  see the second package's image row and open its URI; revoking it restores
+  the scoped-storage refusal.
+app: fixtures/build/apps/storage-probe.apk
+extra_apks:
+  - fixtures/build/apps/storage-second.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.permissions
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state}
+      text: {exact: "manager=false"}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_second}
+
+  - wait_for:
+      selector: {id: status}
+      text: {contains: "second uri=content://media/external/images/media/"}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_probe_other}
+
+  - wait_for:
+      selector: {id: status}
+      text: {exact: "other manager=false query=0 read=error:FileNotFoundException"}
+      timeout_ms: 30000
+
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.MANAGE_EXTERNAL_STORAGE"}
+      expect:
+        ok: true
+
+  - tap:
+      selector: {id: btn_probe_other}
+
+  - wait_for:
+      selector: {id: status}
+      text: {exact: "other manager=true query=1 read=ok:14"}
+      timeout_ms: 30000
+
+  - service_ctl:
+      module: system.permissions
+      op: revoke
+      args: {permission: "android.permission.MANAGE_EXTERNAL_STORAGE"}
+      expect:
+        ok: true
+
+  - tap:
+      selector: {id: btn_probe_other}
+
+  - wait_for:
+      selector: {id: status}
+      text: {exact: "other manager=false query=0 read=error:FileNotFoundException"}
+      timeout_ms: 30000
+
+  - assert_log:
+      tag: AcosStorage
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSSTORAGE other manager=false query=0 read=error:FileNotFoundException$'
+        - '^ACOSSTORAGE other manager=true query=1 read=ok:14$'
+        - '^ACOSSTORAGE other manager=false query=0 read=error:FileNotFoundException$'
+
+  - assert_no_crash: {}

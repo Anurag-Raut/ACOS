@@ -1,0 +1,59 @@
+# W-STORAGE: shared storage Download roundtrip through the MediaStore provider.
+#
+# The probe inserts a Downloads row with IS_PENDING=1, writes the payload
+# through openOutputStream, clears IS_PENDING, queries the row back and reads
+# the bytes through openInputStream. The provider serves the Session-private
+# shared volume; the row index and volume directory are created on first use.
+version: 1
+name: storage-download-roundtrip
+description: >-
+  An app writes a text file to shared Download through MediaStore insert,
+  openOutputStream, update and query, then reads the bytes back through
+  openInputStream.
+app: fixtures/build/apps/storage-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state}
+      text: {exact: "manager=false"}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_roundtrip}
+
+  - wait_for:
+      selector: {id: status}
+      text: {contains: "roundtrip query=1"}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "roundtrip query=1 size=19 read=acos-shared-report"}
+
+  - assert_log:
+      tag: AcosStorage
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSSTORAGE roundtrip uri=content://media/external/downloads/[0-9]+ updated=1 query=1 name=acos-report\.txt size=19 owner=dev\.acos\.fixtures\.storageprobe read=acos-shared-report$'
+
+  - assert_no_crash: {}
