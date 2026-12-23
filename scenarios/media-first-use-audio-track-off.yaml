@@ -2,7 +2,7 @@ version: 1
 name: media-first-use-audio-track-off
 description: >-
   Twin of media-first-use-audio-track with an explicit off: AudioTrack is refused
-  and the volume keys still work.
+  and the volume keys and AudioManager.setMode still work.
 app: fixtures/build/apps/media-playback-probe.apk
 engine: art
 fallback: forbid
@@ -41,6 +41,6 @@ steps:
   - tap:
       selector: {text: {exact: "Volume"}}
   - wait_for:
-      selector: {text: {regex: "VOL stream=3 cur=9 "}}
+      selector: {text: {regex: "VOL stream=3 cur=9 min=0 max=15 mode=3,0"}}
       timeout_ms: 60000
   - assert_no_crash: {}

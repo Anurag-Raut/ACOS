@@ -3,7 +3,7 @@ name: media-first-use-audio-track
 description: >-
   AudioTrack with default modules: the first audio call attaches media.playback
   as real, the PCM reaches the null sink, and a volume key pressed before the
-  attach keeps its effect after it.
+  attach keeps its effect after it. AudioManager.setMode is answered.
 app: fixtures/build/apps/media-playback-probe.apk
 engine: art
 fallback: forbid
@@ -39,14 +39,14 @@ steps:
   - tap:
       selector: {text: {exact: "Volume"}}
   - wait_for:
-      selector: {text: {regex: "VOL stream=3 cur=9 "}}
+      selector: {text: {regex: "VOL stream=3 cur=9 min=0 max=15 mode=3,0"}}
       timeout_ms: 60000
   - key:
       key: volume_down
   - tap:
       selector: {text: {exact: "Volume"}}
   - wait_for:
-      selector: {text: {regex: "VOL stream=3 cur=8 "}}
+      selector: {text: {regex: "VOL stream=3 cur=8 min=0 max=15 mode=3,0"}}
       timeout_ms: 60000
   - service_ctl:
       module: media.playback

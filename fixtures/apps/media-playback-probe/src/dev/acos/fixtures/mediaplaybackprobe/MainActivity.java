@@ -434,7 +434,11 @@ public final class MainActivity extends Activity {
             int vol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
             int min = am.getStreamMinVolume(AudioManager.STREAM_MUSIC);
             int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            log("VOL stream=3 cur=" + vol + " min=" + min + " max=" + max);
+            am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            int inCall = am.getMode();
+            am.setMode(AudioManager.MODE_NORMAL);
+            log("VOL stream=3 cur=" + vol + " min=" + min + " max=" + max
+                    + " mode=" + inCall + "," + am.getMode());
         } catch (Throwable t) {
             log("VOL err=" + t.getClass().getSimpleName() + ":" + t.getMessage());
         }
