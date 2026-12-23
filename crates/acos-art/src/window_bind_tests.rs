@@ -186,11 +186,18 @@ impl Scene {
 
     /// The app draws `window`: the pending tree is now in its next buffer.
     fn draw(&mut self, window: &mut Window) {
+        self.draw_with_color(window, [9, 9, 9, 255]);
+    }
+
+    fn draw_with_color(&mut self, window: &mut Window, rgba: [u8; 4]) {
         window.queued += 1;
         window.pending = false;
         self.draws += 1;
         self.draw_ms = host_ms();
-        self.store(window.ui, window.queued);
+        let mut buffer = Buf::solid(8, 8, 8, 0x77_0000_0000 + self.draws, rgba);
+        buffer.frame = window.queued;
+        self.rig
+            .apply(&mut transaction(&[buffered(window.ui.0, window.ui.1, 1, &buffer)]));
     }
 
     fn close(&mut self, window: &Window) {
@@ -248,6 +255,10 @@ impl Scene {
     }
 
     fn settle(&mut self, mode: SettleMode, action: &Action) -> SettleEnd {
+        self.settle_for(mode, action, Duration::from_millis(400))
+    }
+
+    fn settle_for(&mut self, mode: SettleMode, action: &Action, timeout: Duration) -> SettleEnd {
         wait_for_settled_observation(
             &mut self.child,
             &mut self.cgroup,
@@ -258,7 +269,7 @@ impl Scene {
                 secondary: &mut self.pool,
                 pending_spawns: None,
             },
-            Instant::now() + Duration::from_millis(400),
+            Instant::now() + timeout,
             action.generation,
             action.seq,
             None,
@@ -309,6 +320,107 @@ impl Scene {
         self.sample(0, "a", &[&a]);
         a
     }
+}
+
+#[test]
+fn a_cached_baseline_is_captured_again_when_c1_moved_on() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let mut cache = None;
+    let (first, _, _, first_gen) =
+        action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    assert_eq!(first, Some(cache.expect("cached baseline").1));
+    s.draw_with_color(&mut a, [200, 10, 10, 255]);
+    let (second, _, _, second_gen) =
+        action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    assert!(second_gen > first_gen);
+    assert_ne!(second, first);
+    let expected = s
+        .live
+        .compositor
+        .lock()
+        .unwrap()
+        .capture_latest()
+        .map(|frame| frame.pixel_hash);
+    assert_eq!(second, expected);
+    assert_eq!(cache.map(|(generation, _)| generation), Some(second_gen));
+}
+
+#[test]
+fn a_strict_timeout_without_a_baseline_reports_no_pixel_claim() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let tap = s.act();
+    let b = s.open(app, "B");
+    s.draw(&mut a);
+    s.sample(0, "b", &[&a, &b]);
+    match s.settle_for(SettleMode::Strict, &tap, Duration::from_millis(80)) {
+        SettleEnd::Timeout { timing, .. } => {
+            assert_eq!(timing.reason.as_deref(), Some(WINDOW_UNDRAWN));
+            assert_eq!(timing.pixels_changed, None);
+        }
+        SettleEnd::Settled(settled) => panic!(
+            "bound tree by {} while B was undrawn",
+            settled.timing.bound
+        ),
+        _ => panic!("the guest did not run"),
+    }
+}
+
+#[test]
+fn strict_wait_leaves_pixels_changed_to_the_returned_frame() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let tap = s.act();
+    s.draw(&mut a);
+    s.sample(0, "a2", &[&a]);
+    match s.settle(SettleMode::Strict, &tap) {
+        SettleEnd::Settled(settled) => {
+            assert_eq!(settled.timing.pixels_changed, None);
+        }
+        SettleEnd::Timeout { timing, .. } => {
+            panic!("strict settle timed out: {:?}", timing.reason)
+        }
+        _ => panic!("the guest did not run"),
+    }
+}
+
+#[test]
+fn a_strict_result_after_the_deadline_is_a_timeout() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let tap = s.act();
+    s.draw(&mut a);
+    s.sample(0, "a2", &[&a]);
+    match s.settle_for(SettleMode::Strict, &tap, Duration::from_millis(26)) {
+        SettleEnd::Timeout { timing, .. } => {
+            assert_eq!(timing.bound, "timeout");
+        }
+        SettleEnd::Settled(settled) => panic!(
+            "settled after the deadline via {} at {:?}",
+            settled.timing.bound, settled.probe.tree
+        ),
+        _ => panic!("the guest did not run"),
+    }
+}
+
+#[test]
+fn a_failed_frame_check_is_never_settled_in_fast_observe() {
+    let mut settle = serde_json::json!({
+        "mode": "fast",
+        "settled": true,
+        "bound": "probe-fresh",
+    });
+    mark_frame_blocked(&mut settle, WINDOW_UNDRAWN);
+    assert_eq!(settle["settled"], serde_json::json!(false));
+    assert_eq!(settle["bound"], serde_json::json!("timeout"));
+    assert_eq!(settle["frame_bound"], serde_json::json!(false));
+    assert_eq!(settle["frame_block"], serde_json::json!(WINDOW_UNDRAWN));
+    assert_eq!(settle["reason"], serde_json::json!(WINDOW_UNDRAWN));
 }
 
 #[test]

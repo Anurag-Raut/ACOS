@@ -127,6 +127,20 @@ fn frame_hash_sees_row_padding_bytes() {
     }
 }
 
+/// Expected values from `xxhsum -H2` (XXH3-128, independent implementation).
+#[test]
+fn frame_hash_matches_fixed_xxh3_128_values() {
+    let all_bytes: Vec<u8> = (0u8..=255).collect();
+    let cases: [(&[u8], u128); 3] = [
+        (b"", 0x99aa_06d3_0147_98d8_6001_c324_468d_497f),
+        (b"acos", 0xb917_b95f_2ea7_f429_4a2b_eb2b_bf00_5913),
+        (&all_bytes, 0xf1f8_a93f_5084_9ac3_9408_a443_3b95_2d71),
+    ];
+    for (bytes, expected) in cases {
+        assert_eq!(frame_hash(bytes).0, expected, "len {}", bytes.len());
+    }
+}
+
 #[test]
 fn frame_hash_non_zero_count_matches_fnv1a_contract() {
     let frames: [Vec<u8>; 5] = [
