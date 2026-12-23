@@ -1265,6 +1265,7 @@ pub fn prune_kept_crash_trees(runs_root: &Path, keep: usize) -> Vec<PathBuf> {
 ///
 /// Returns the kept path (for `session-exit.json.kept_run_dir`) or `None` when
 /// nothing was kept — either the cap is `0` or the tree did not survive pruning.
+/// The relay control directory (PID, join token) is not evidence and is removed.
 /// `ACOS_ART_KEEP_SESSION=1` keeps everything and is exempt from the cap, as
 /// before (explicit opt-in).
 pub fn keep_run_for_guest_crash(run: RunDir, detail: serde_json::Value) -> Option<PathBuf> {
@@ -1297,6 +1298,7 @@ pub fn keep_run_for_guest_crash(run: RunDir, detail: serde_json::Value) -> Optio
         // Pruned under us (a concurrent run lowered the cap): nothing to keep.
         return None;
     }
+    let _ = fs::remove_dir_all(run.relay_dir());
     run.keep();
     eprintln!(
         "acos-art: kept crashed run tree {} ({} of at most {}; {} pruned)",
