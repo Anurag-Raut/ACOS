@@ -2711,6 +2711,22 @@ impl AtmsState {
         self.mark_process_active(tag);
     }
 
+    /// The top live activity of the front task, as `AmsState` records it.
+    fn ams_top_live(&self) -> Option<u64> {
+        for task in self.ams.tasks.iter().rev() {
+            if let Some(token) = task.activities.iter().rev().copied().find(|token| {
+                self.activities.iter().any(|a| {
+                    a.token == *token
+                        && !a.finished
+                        && a.lifecycle != ActivityLifecycle::Destroyed
+                })
+            }) {
+                return Some(token);
+            }
+        }
+        None
+    }
+
     /// The process tag an activity token belongs to (peer binder id bits).
     fn activity_tag(&self, token: u64) -> u32 {
         self.activities
@@ -2859,6 +2875,26 @@ impl AtmsState {
             .any(|a| a.token == next && !a.finished);
         if !alive {
             self.relaunch_dead_activity(next);
+            return;
+        }
+        // A result kept pending while another activity sat above its caller
+        // is delivered now, as the caller returns to the top (AOSP resumes
+        // `next` with `next.results` in one transaction).
+        let pending_results: Vec<u64> = self
+            .activities
+            .iter()
+            .filter(|a| {
+                a.finished
+                    && !a.result_delivered
+                    && a.result_to == next
+                    && a.result_to != a.token
+            })
+            .map(|a| a.token)
+            .collect();
+        if !pending_results.is_empty() {
+            for token in pending_results {
+                self.deliver_result(token);
+            }
             return;
         }
         let already_resumed = self.is_shade_overlay(finished)
@@ -3285,7 +3321,12 @@ impl AtmsState {
         self.mark_process_active(self.activity_tag(token));
         // MPROC7: when the caller waits for a result, its resume travels with
         // that result (`ActivityResultItem` + `ResumeActivityItem`, stock ATMS's
-        // shape), not as a second, earlier resume.
+        // shape), not as a second, earlier resume. AOSP only returns that
+        // result to the caller when the caller is the activity the finished one
+        // uncovers (`TaskFragment.resumeTopActivity`); if another activity sits
+        // between them (Markor -> Settings -> permission dialog), the result
+        // stays pending on the finished record and the activity directly below
+        // resumes first.
         let result_to = self.activities[index].result_to;
         let owes_result = result_to != 0 && result_to != token;
         if owes_result {
@@ -3298,6 +3339,9 @@ impl AtmsState {
                     self.activities[index].request_code
                 ),
             );
+            if self.ams_top_live() != Some(result_to) {
+                self.resume_below_after_finish(token);
+            }
         } else {
             // MPROC5: when the activity below belongs to another process, the
             // host resumes it (the guest can only resume its own process's
@@ -3334,6 +3378,19 @@ impl AtmsState {
             return;
         }
         let caller = record.result_to;
+        // Stock keeps the result in `ActivityRecord.results` until the caller
+        // is the activity the top stack uncovers; resuming a caller hidden
+        // under another activity would pull it over that activity.
+        if !self.ams.tasks.is_empty() && self.ams_top_live() != Some(caller) {
+            self.log_event(
+                "ActivityManagerResult",
+                acos_protocol::LogLevel::Debug,
+                format!(
+                    "token={token:#x} result_to={caller:#x} waits: caller is not the live top"
+                ),
+            );
+            return;
+        }
         let request_code = record.request_code;
         let result_who = record.result_who.clone();
         let result_code = record.result_code;
