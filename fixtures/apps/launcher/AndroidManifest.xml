@@ -20,5 +20,9 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".WidgetHostActivity"
+            android:exported="true"
+            android:launchMode="singleTask" />
     </application>
 </manifest>

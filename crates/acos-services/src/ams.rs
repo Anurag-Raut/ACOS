@@ -3776,6 +3776,7 @@ impl AmsState {
                 }
                 self.new_intents.push((token, intent.clone()));
                 self.pending_new_intents.push((token, intent.clone()));
+                self.pending_resumes.push(token);
                 return Ok(START_SUCCESS);
             }
         }
@@ -3818,6 +3819,7 @@ impl AmsState {
                     }
                     self.new_intents.push((root, intent.clone()));
                     self.pending_new_intents.push((root, intent.clone()));
+                    self.pending_resumes.push(root);
                 } else {
                     self.pending_resumes.push(top_live);
                 }

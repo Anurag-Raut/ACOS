@@ -375,8 +375,8 @@ impl AppInfo {
                     present: false,
                     values: Vec::new(),
                 }, // storageUuid
-                Value::Str8(None), // scanSourceDir
-                Value::Str8(None), // scanPublicSourceDir
+                Value::Str8(Some(self.source_dir.clone())), // scanSourceDir
+                Value::Str8(Some(self.public_source_dir.clone())), // scanPublicSourceDir
                 Value::Str8(Some(self.source_dir.clone())),
                 Value::Str8(Some(self.public_source_dir.clone())),
                 Value::StringArray(strings(&self.split_names)),
@@ -1632,6 +1632,9 @@ impl InstalledPackage {
             app.source_dir = guest.to_string();
             app.public_source_dir = guest.to_string();
         }
+        for provider in &mut self.widget_providers {
+            rewrite_widget_provider_app_paths(&mut provider.info, Some(guest), None);
+        }
     }
 
     /// Publish `guest` as the installed package's `nativeLibraryDir`.
@@ -1644,6 +1647,54 @@ impl InstalledPackage {
     pub fn set_guest_native_lib_dir(&mut self, guest: &str) {
         for app in [&mut self.app, &mut self.package.application] {
             app.native_library_dir = guest.to_string();
+        }
+        for provider in &mut self.widget_providers {
+            rewrite_widget_provider_app_paths(&mut provider.info, None, Some(guest));
+        }
+    }
+}
+
+fn rewrite_widget_provider_app_paths(
+    info: &mut Parcelable,
+    guest_source: Option<&str>,
+    guest_native: Option<&str>,
+) {
+    let Parcelable::Ordered { values, .. } = info else {
+        return;
+    };
+    let Some(Value::TypedObject(activity)) = values.get_mut(20) else {
+        return;
+    };
+    let Parcelable::Ordered {
+        values: activity_values,
+        ..
+    } = activity
+    else {
+        return;
+    };
+    let Some(application) = activity_values.get_mut(9) else {
+        return;
+    };
+    let app = match application {
+        Value::Parcelable(app) | Value::TypedObject(app) | Value::NamedParcelable(app) => app,
+        _ => return,
+    };
+    let Parcelable::Ordered {
+        values: app_values, ..
+    } = app
+    else {
+        return;
+    };
+    if let Some(source) = guest_source {
+        for index in [22, 23, 24, 25] {
+            if let Some(Value::Str8(slot)) = app_values.get_mut(index) {
+                *slot = Some(source.to_string());
+            }
+        }
+    }
+    if let Some(native) = guest_native {
+        if let Some(Value::Str8(slot)) = app_values.get_mut(30) {
+            *slot = Some(native.to_string());
         }
     }
 }

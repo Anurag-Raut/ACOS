@@ -3151,6 +3151,9 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
     if class == REMOTE_VIEWS_CLASS {
         return read_remote_views(parcel, true).map(Some);
     }
+    if class == PENDING_HOST_UPDATE_CLASS {
+        return read_pending_host_update(parcel).map(Some);
+    }
     if class == INTENT_SENDER_CLASS {
         return Ok(Some(Parcelable::ordered(
             INTENT_SENDER_CLASS,
@@ -3247,6 +3250,9 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     }
     if class == REMOTE_VIEWS_CLASS {
         return write_remote_views(parcel, value, true);
+    }
+    if class == PENDING_HOST_UPDATE_CLASS {
+        return write_pending_host_update(parcel, value);
     }
     if class == INTENT_SENDER_CLASS {
         let binder = match values.first() {
@@ -6953,6 +6959,9 @@ pub mod scan {
 
 /// The codec key for `android.widget.RemoteViews`.
 pub const REMOTE_VIEWS_CLASS: &str = "android.widget.RemoteViews";
+/// The codec key for `android.appwidget.PendingHostUpdate`.
+pub const PENDING_HOST_UPDATE_CLASS: &str = "android.appwidget.PendingHostUpdate";
+const APPWIDGET_PROVIDER_INFO_CLASS: &str = "android.appwidget.AppWidgetProviderInfo";
 /// The codec key for `android.graphics.Bitmap`.
 pub const BITMAP_CLASS: &str = "android.graphics.Bitmap";
 /// The codec key for `android.app.RemoteInput`.
@@ -7635,6 +7644,74 @@ fn write_remote_views_action(parcel: &mut Parcel, value: &Parcelable) -> Result<
                 class: format!("android.widget.RemoteViews (action tag {other})"),
             })
         }
+    }
+    Ok(())
+}
+
+fn read_pending_host_update(parcel: &mut Parcel) -> Result<Parcelable> {
+    let app_widget_id = parcel.read_int32()?;
+    let update_type = parcel.read_int32()?;
+    let mut values = vec![Value::Int(app_widget_id), Value::Int(update_type)];
+    match update_type {
+        0 | 1 => {
+            let present = parcel.read_int32()?;
+            if present != 0 {
+                let class = if update_type == 0 {
+                    REMOTE_VIEWS_CLASS
+                } else {
+                    APPWIDGET_PROVIDER_INFO_CLASS
+                };
+                values.push(Value::Parcelable(read_payload(class, parcel)?));
+            } else {
+                values.push(Value::Parcelable(Parcelable::Null));
+            }
+        }
+        2 => values.push(Value::Int(parcel.read_int32()?)),
+        3 => {}
+        other => return Err(bad(format!("unknown PendingHostUpdate type {other}"))),
+    }
+    Ok(Parcelable::ordered(PENDING_HOST_UPDATE_CLASS, values))
+}
+
+fn write_pending_host_update(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad("PendingHostUpdate payload is not an ordered parcelable"));
+    };
+    if class != PENDING_HOST_UPDATE_CLASS || values.len() < 2 {
+        return Err(bad("expected an android.appwidget.PendingHostUpdate payload"));
+    }
+    parcel.write_int32(expect_int(&values[0])?);
+    let update_type = expect_int(&values[1])?;
+    parcel.write_int32(update_type);
+    match update_type {
+        0 | 1 => {
+            let payload = expect_parcelable(
+                values
+                    .get(2)
+                    .ok_or_else(|| bad("PendingHostUpdate is missing its payload"))?,
+            )?;
+            let expected = if update_type == 0 {
+                REMOTE_VIEWS_CLASS
+            } else {
+                APPWIDGET_PROVIDER_INFO_CLASS
+            };
+            match payload {
+                Parcelable::Null => parcel.write_int32(0),
+                Parcelable::Ordered { class, .. } if class == expected => {
+                    parcel.write_int32(1);
+                    write_payload(parcel, payload)?;
+                }
+                _ => return Err(bad("PendingHostUpdate payload has the wrong class")),
+            }
+        }
+        2 => {
+            let view_id = values
+                .get(2)
+                .ok_or_else(|| bad("PendingHostUpdate viewDataChanged needs a viewId"))?;
+            parcel.write_int32(expect_int(view_id)?);
+        }
+        3 => {}
+        other => return Err(bad(format!("unknown PendingHostUpdate type {other}"))),
     }
     Ok(())
 }

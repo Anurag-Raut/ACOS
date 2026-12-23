@@ -13,7 +13,9 @@ use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
     SecurityClass, ServiceProvide,
 };
-use crate::parcelable::{parceled_list_of, INTENT_SENDER_CLASS, REMOTE_VIEWS_CLASS};
+use crate::parcelable::{
+    parceled_list_of, INTENT_SENDER_CLASS, PENDING_HOST_UPDATE_CLASS, REMOTE_VIEWS_CLASS,
+};
 use crate::pms::PmsState;
 use crate::value::{Bundle, Parcelable, Value as WireValue};
 
@@ -786,6 +788,28 @@ fn delivery_removed(callback: BinderId, id: i32) -> PendingDelivery {
     })
 }
 
+fn pending_host_update_views(id: i32, views: &Parcelable) -> Parcelable {
+    Parcelable::ordered(
+        PENDING_HOST_UPDATE_CLASS,
+        vec![
+            WireValue::Int(id),
+            WireValue::Int(0),
+            WireValue::Parcelable(views.clone()),
+        ],
+    )
+}
+
+fn pending_host_update_provider_changed(id: i32, info: &Parcelable) -> Parcelable {
+    Parcelable::ordered(
+        PENDING_HOST_UPDATE_CLASS,
+        vec![
+            WireValue::Int(id),
+            WireValue::Int(1),
+            WireValue::Parcelable(info.clone()),
+        ],
+    )
+}
+
 fn provider_component_json(provider: &ProviderRef) -> Json {
     provider.to_json()
 }
@@ -1015,14 +1039,23 @@ impl ServiceObject for WidgetService {
                     .cloned()
                     .collect();
                 drop(state);
+                let mut updates = Vec::new();
                 for widget in widgets {
+                    if widget.provider_component.is_none() {
+                        continue;
+                    }
+                    if let Some(info) = widget.provider_info.as_ref() {
+                        updates.push(WireValue::Parcelable(pending_host_update_provider_changed(
+                            widget.id, info,
+                        )));
+                    }
                     if let Some(views) = widget.views.as_ref() {
-                        deliveries.push(delivery_update_app_widget(callback, widget.id, Some(views)));
-                    } else if let Some(info) = widget.provider_info.as_ref() {
-                        deliveries.push(delivery_provider_changed(callback, widget.id, Some(info)));
+                        updates.push(WireValue::Parcelable(pending_host_update_views(
+                            widget.id, views,
+                        )));
                     }
                 }
-                vec![WireValue::TypedObject(parceled_list_of(Vec::new()))]
+                vec![WireValue::TypedObject(parceled_list_of(updates))]
             }
             "stopListening" => {
                 let package = string(0);

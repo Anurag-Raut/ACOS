@@ -4,7 +4,9 @@ use acos_parcel::BinderId;
 use acos_services::ams::Extra;
 use acos_services::host::CallResult;
 use acos_services::module::{ModuleConfig, ModuleRegistry, Profile};
-use acos_services::parcelable::{read_payload, REMOTE_VIEWS_CLASS};
+use acos_services::parcelable::{
+    parceled_list_items, read_payload, PENDING_HOST_UPDATE_CLASS, REMOTE_VIEWS_CLASS,
+};
 use acos_services::pms::{AppInfo, WidgetProvider};
 use acos_services::value::{Bundle, Parcelable, Value};
 use acos_services::{ServiceError, ServiceHost};
@@ -691,6 +693,36 @@ fn host_binder_round_trip_and_negative_twins() {
     )
     .expect("provider ids");
     assert_eq!(provider_ids[0], Value::IntArray(Some(vec![id])));
+
+    let pending = invoke(
+        &mut host,
+        "startListening",
+        &[
+            Value::Binder(Some(callback)),
+            Value::Str(Some(HOST_PACKAGE.to_string())),
+            Value::Int(0),
+            Value::IntArray(Some(Vec::new())),
+        ],
+    )
+    .expect("startListening with existing widget");
+    let Value::TypedObject(slice) = &pending[0] else {
+        panic!("expected ParceledListSlice reply");
+    };
+    let items = parceled_list_items(slice).expect("pending updates");
+    assert_eq!(items.len(), 2);
+    let info_update = items[0].as_parcelable().expect("provider changed update");
+    assert_eq!(info_update.class(), Some(PENDING_HOST_UPDATE_CLASS));
+    assert_eq!(info_update.field(0).and_then(Value::as_int), Some(id));
+    assert_eq!(info_update.field(1).and_then(Value::as_int), Some(1));
+    let info = info_update.field(2).and_then(Value::as_parcelable).expect("provider info");
+    assert_eq!(info.class(), Some("android.appwidget.AppWidgetProviderInfo"));
+    let views_update = items[1].as_parcelable().expect("views update");
+    assert_eq!(views_update.class(), Some(PENDING_HOST_UPDATE_CLASS));
+    assert_eq!(views_update.field(0).and_then(Value::as_int), Some(id));
+    assert_eq!(views_update.field(1).and_then(Value::as_int), Some(0));
+    let views = views_update.field(2).and_then(Value::as_parcelable).expect("RemoteViews");
+    assert_eq!(views.class(), Some(REMOTE_VIEWS_CLASS));
+    assert_eq!(views.field(3).and_then(Value::as_int), Some(0x7f0a0002));
 
     let stopped = invoke(
         &mut host,
