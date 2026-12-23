@@ -449,10 +449,16 @@ fn jdb_breaks_prints_steps_resumes_and_release_build_is_refused() {
         String::from_utf8_lossy(&install.stderr)
     );
     let started = adb(serial, &["shell", "am", "start", "-W", "-n", ACTIVITY]);
+    let started_text = String::from_utf8_lossy(&started.stdout);
     assert!(
-        started.status.success() && String::from_utf8_lossy(&started.stdout).contains("Complete"),
+        started.status.success()
+            && started_text.contains("Complete")
+            && started_text.contains("Status: ok")
+            && started_text.contains("LaunchState: COLD")
+            && started_text.contains("Activity: dev.acos.fixtures.helloviews/.MainActivity")
+            && started_text.contains("TotalTime:"),
         "am start: {}\n{}",
-        String::from_utf8_lossy(&started.stdout),
+        started_text,
         String::from_utf8_lossy(&started.stderr)
     );
 
@@ -544,6 +550,11 @@ fn jdb_breaks_prints_steps_resumes_and_release_build_is_refused() {
         stopped_json["error"]["details"]["stopped_by_debugger"], true,
         "{stopped_json:#}"
     );
+    assert_eq!(
+        stopped_json["error"]["message"],
+        "a debugger is attached; the app did not answer; it may be stopped at a breakpoint",
+        "{stopped_json:#}"
+    );
 
     send_jdb(&mut jdb, "locals");
     std::thread::sleep(Duration::from_millis(400));
@@ -561,6 +572,32 @@ fn jdb_breaks_prints_steps_resumes_and_release_build_is_refused() {
     );
     send_jdb(&mut jdb, "cont");
     std::thread::sleep(Duration::from_millis(500));
+    // Negative twin: an attached debugger with a running app gives the normal
+    // result, not STOPPED_BY_DEBUGGER.
+    let running = Command::new(acos())
+        .current_dir(workspace())
+        .env("ACOS_ART_BIN", &art)
+        .env("ACOS_SESSION_SOCKET", &serve.socket)
+        .env("ANDROID_ADB_SERVER_PORT", ADB_PORT)
+        .args([
+            "session",
+            "observe",
+            "--session",
+            &serve.session_id,
+            "--tree",
+            "--settle-timeout-ms",
+            "3000",
+            "--json",
+        ])
+        .output()
+        .expect("run acos session observe while debugger attached and app running");
+    let running_json: Value =
+        serde_json::from_slice(&running.stdout).expect("running observe JSON");
+    assert_eq!(running_json["status"], "pass", "{running_json:#}");
+    assert_ne!(
+        running_json["error"]["code"], "STOPPED_BY_DEBUGGER",
+        "{running_json:#}"
+    );
     send_jdb(&mut jdb, "quit");
     finish_child(&mut jdb, Duration::from_secs(5));
     let text = read_accum(&output);
@@ -576,27 +613,44 @@ fn jdb_breaks_prints_steps_resumes_and_release_build_is_refused() {
         adb_text(serial, &["shell", "logcat", "-d", "-s", "AcosFixture"])
     );
 
-    // `am start -D`: the guest waits for the debugger before onCreate.
-    let _ = adb(serial, &["shell", "am", "force-stop", PACKAGE]);
-    let _ = adb(serial, &["uninstall", PACKAGE]);
-    let install = adb(serial, &["install", "-r", apk.to_str().unwrap()]);
-    assert!(install.status.success(), "reinstall debug hello-views");
+    // `am start -D` on the running app: ActivityManager force-stops the app
+    // for a debug start, and without `-W` the shell command returns at once
+    // (the Studio order: read the result, then attach).
     let _ = adb(serial, &["shell", "logcat", "-c"]);
-    let mut waiting = Command::new("adb")
-        .env("ANDROID_ADB_SERVER_PORT", ADB_PORT)
-        .args(["-s", serial, "shell", "am", "start", "-D", "-n", ACTIVITY])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn am start -D");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let serial_owned = serial.to_string();
+    std::thread::spawn(move || {
+        let out = Command::new("adb")
+            .env("ANDROID_ADB_SERVER_PORT", ADB_PORT)
+            .args(["-s", &serial_owned, "shell", "am", "start", "-D", "-n", ACTIVITY])
+            .output()
+            .expect("run am start -D");
+        let _ = tx.send(out);
+    });
+    let waited = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("am start -D without -W must return immediately");
     assert!(
-        wait_until(Duration::from_secs(10), || {
-            !adb_text(serial, &["jdwp"]).is_empty()
-        }),
-        "am start -D must expose the waiting guest to adb jdwp"
+        waited.status.success()
+            && String::from_utf8_lossy(&waited.stdout).contains("Starting: Intent"),
+        "am start -D without -W must print Starting and exit 0: {}{}",
+        String::from_utf8_lossy(&waited.stdout),
+        String::from_utf8_lossy(&waited.stderr)
     );
-    let wait_pid = adb_text(serial, &["jdwp"]);
-    let wait_pid = wait_pid.lines().next().expect("pid").to_string();
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let list = adb_text(serial, &["jdwp"]);
+            list.lines().any(|p| !p.is_empty() && p != pid)
+        }),
+        "am start -D must expose the new waiting guest to adb jdwp: {}",
+        adb_text(serial, &["jdwp"])
+    );
+    let list = adb_text(serial, &["jdwp"]);
+    assert!(
+        !list.lines().any(|p| p == pid),
+        "am start -D must force-stop the running guest first: {list}"
+    );
+    let wait_pid = list.lines().next().expect("pid").to_string();
     assert_ne!(wait_pid, pid, "am start -D starts a fresh guest");
     let _ = adb(serial, &["forward", "--remove-all"]);
     let forwarded = adb(
@@ -622,13 +676,6 @@ fn jdb_breaks_prints_steps_resumes_and_release_build_is_refused() {
         "jdb must attach to the -D guest: {}{}",
         String::from_utf8_lossy(&attach_out.stdout),
         String::from_utf8_lossy(&attach_out.stderr)
-    );
-    let waited = waiting.wait_with_output().expect("am start -D output");
-    assert!(
-        String::from_utf8_lossy(&waited.stdout).contains("Starting: Intent"),
-        "am start -D must finish after the debugger attaches: {}{}",
-        String::from_utf8_lossy(&waited.stdout),
-        String::from_utf8_lossy(&waited.stderr)
     );
     assert!(
         wait_until(Duration::from_secs(5), || {
@@ -704,5 +751,68 @@ fn jdb_breaks_prints_steps_resumes_and_release_build_is_refused() {
     assert!(
         refused_text.contains("handshake failed") || !refused_out.status.success(),
         "release build attach must fail: {refused_text}"
+    );
+
+    // `am start` without `-W`: a later launch failure stays visible in logcat
+    // and the next guest command gives the honest launch error.
+    let broken = workspace().join("fixtures/build/apps/broken-crash.apk");
+    let Some(broken) = acos_test_support::require_some(
+        broken.is_file().then_some(broken),
+        test,
+        "fixtures/build/apps/broken-crash.apk is missing (tools/build/build-negative-apps.sh)",
+    ) else {
+        return;
+    };
+    let _ = adb(serial, &["shell", "am", "force-stop", PACKAGE]);
+    let _ = adb(serial, &["uninstall", PACKAGE]);
+    let install = adb(serial, &["install", "-r", broken.to_str().unwrap()]);
+    assert!(
+        install.status.success(),
+        "install broken-crash: {}\n{}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let _ = adb(serial, &["shell", "logcat", "-c"]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let serial_owned = serial.to_string();
+    std::thread::spawn(move || {
+        let out = Command::new("adb")
+            .env("ANDROID_ADB_SERVER_PORT", ADB_PORT)
+            .args(["-s", &serial_owned, "shell", "am", "start", "-n", ACTIVITY])
+            .output()
+            .expect("run am start without -W");
+        let _ = tx.send(out);
+    });
+    let started = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("am start without -W must return immediately");
+    assert!(
+        started.status.success()
+            && String::from_utf8_lossy(&started.stdout).contains("Starting: Intent"),
+        "am start without -W: {}{}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            let log = adb_text(serial, &["shell", "logcat", "-d"]);
+            log.contains("ACOS_TEST_CRASH_BOOM") || log.contains("IllegalStateException")
+        }),
+        "logcat must show the failed background launch: {}",
+        adb_text(serial, &["shell", "logcat", "-d"])
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let out = adb(serial, &["shell", "pidof", PACKAGE]);
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("Error: Activity not started")
+        }),
+        "the next command must give the honest launch error: {}",
+        String::from_utf8_lossy(&adb(serial, &["shell", "pidof", PACKAGE]).stderr)
+    );
+    let log = adb_text(serial, &["shell", "logcat", "-d"]);
+    assert!(
+        log.contains("ACOS_TEST_CRASH_BOOM") || log.contains("IllegalStateException"),
+        "logcat must stay readable after the failure: {log}"
     );
 }

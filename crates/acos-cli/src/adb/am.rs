@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use acos_protocol::{ExtraValue, LaunchIntent};
@@ -313,7 +314,7 @@ fn start_intent(shell: &Shell<'_>, parsed: &Parsed, out: &mut Output) -> Result<
     intent.component = Some(format!("{}/{}", activity.package, activity.class));
 
     let begun = Instant::now();
-    let started = launch_or_deliver(shell, &activity.package, &intent, out, parsed.debug)?;
+    let started = launch_or_deliver(shell, &activity.package, &intent, out, parsed.debug, parsed.wait)?;
     let millis = begun.elapsed().as_millis();
     let report = if parsed.wait { &mut out.stdout } else { &mut out.stderr };
     let state = match started {
@@ -387,6 +388,7 @@ fn launch_or_deliver(
     intent: &LaunchIntent,
     out: &mut Output,
     wait_for_debugger: bool,
+    wait: bool,
 ) -> Result<Started, String> {
     let device = shell.device;
     let engine = &shell.engine;
@@ -409,16 +411,21 @@ fn launch_or_deliver(
     };
     if let Some(guest) = engine.guest_view(&id) {
         if guest.apks.contains(&apk) {
-            let reply = engine.with_guest(&id, |session| {
-                session.ctl("intents", "start_activity", json!({"intent": intent}))
-            })?;
-            return Ok(Started::Live(reply["start_result"].as_i64().unwrap_or(0)));
+            if !wait_for_debugger {
+                let reply = engine.with_guest(&id, |session| {
+                    session.ctl("intents", "start_activity", json!({"intent": intent}))
+                })?;
+                return Ok(Started::Live(reply["start_result"].as_i64().unwrap_or(0)));
+            }
+            // ActivityManager.setDebugApp force-stops a running app before a
+            // debug start, so the new process starts and waits for the debugger.
+        } else {
+            let _ = writeln!(
+                Text(&mut out.stderr),
+                "Warning: the session restarts with {package} installed; {} was stopped",
+                guest.package
+            );
         }
-        let _ = writeln!(
-            Text(&mut out.stderr),
-            "Warning: the session restarts with {package} installed; {} was stopped",
-            guest.package
-        );
     }
     device.stop_guest()?;
     engine.adb_data_dir(&id)?;
@@ -426,17 +433,57 @@ fn launch_or_deliver(
     if wait_for_debugger {
         options["wait_for_debugger"] = json!(true);
     }
-    if let Err(error) = engine.adb_launch(&id, &apk, &others, intent, options) {
-        if let Some((token, log)) = engine.failed_launch_log(&id) {
-            device.state().log.archive(&token, log);
-        }
-        return Err(format!("Error: Activity not started: {error}"));
-    }
     let ports = device.state().reverse.clone();
-    for port in ports {
-        if let Err(error) = super::reverse::open(engine, &id, port) {
-            let _ = writeln!(Text(&mut out.stderr), "Warning: reverse tcp:{port}: {error}");
+    let generation = device
+        .begin_launch()
+        .map_err(|error| format!("Error: Activity not started: {error}"))?;
+    if wait {
+        if let Err(error) = engine.adb_launch(&id, &apk, &others, intent, options) {
+            if let Some((token, log)) = engine.failed_launch_log(&id) {
+                device.state().log.archive(&token, log);
+            }
+            let message = format!("Error: Activity not started: {error}");
+            device.finish_launch(generation, Some(message.clone()));
+            return Err(message);
         }
+        for port in ports {
+            if let Err(error) = super::reverse::open(engine, &id, port) {
+                let _ = writeln!(Text(&mut out.stderr), "Warning: reverse tcp:{port}: {error}");
+            }
+        }
+        device.finish_launch(generation, None);
+        return Ok(Started::Cold);
+    }
+    let launch_device = Arc::clone(device);
+    let launch_engine = Arc::clone(engine);
+    let intent = intent.clone();
+    let spawned = std::thread::Builder::new()
+        .name("acos-adb-launch".into())
+        .spawn(move || {
+            match launch_engine.adb_launch(&id, &apk, &others, &intent, options) {
+                Ok(()) => {
+                    for port in ports {
+                        if let Err(error) = super::reverse::open(&launch_engine, &id, port) {
+                            eprintln!("acos serve: adb: reverse tcp:{port}: {error}");
+                        }
+                    }
+                    launch_device.finish_launch(generation, None);
+                }
+                Err(error) => {
+                    if let Some((token, log)) = launch_engine.failed_launch_log(&id) {
+                        launch_device.state().log.archive(&token, log);
+                    }
+                    launch_device.finish_launch(
+                        generation,
+                        Some(format!("Error: Activity not started: {error}")),
+                    );
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        let message = format!("Error: Activity not started: {error}");
+        device.finish_launch(generation, Some(message.clone()));
+        return Err(message);
     }
     Ok(Started::Cold)
 }
@@ -759,7 +806,11 @@ fn force_stop(shell: &mut Shell<'_>, args: &[&str]) -> Output {
     };
     let device = shell.device;
     let _ops = device.ops.lock().unwrap_or_else(|e| e.into_inner());
-    force_stop_package(device, package).map(|()| Output::default()).into()
+    let stopped = force_stop_package(device, package);
+    if stopped.is_ok() {
+        device.clear_launch_error();
+    }
+    stopped.map(|()| Output::default()).into()
 }
 
 /// Stop the guest when it runs `package`. The packages of one Session run in one

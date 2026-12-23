@@ -73,6 +73,11 @@ struct DeviceState {
     animations: Option<&'static str>,
     /// The density of the guest with this token before `wm density <n>`.
     density: Option<(String, u32)>,
+    /// Generation of the launch currently in flight in the background.
+    pending_launch: Option<u64>,
+    next_launch_generation: u64,
+    /// The error of the last failed `am start`, shown to the next guest command.
+    launch_error: Option<String>,
     log: logcat::History,
 }
 
@@ -283,6 +288,36 @@ impl AdbManager {
 impl Device {
     fn state(&self) -> MutexGuard<'_, DeviceState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Mark a new launch in flight and clear the previous launch error.
+    pub(super) fn begin_launch(&self) -> Result<u64, String> {
+        let mut state = self.state();
+        if state.pending_launch.is_some() {
+            return Err("a launch is already in progress for this session".to_string());
+        }
+        state.next_launch_generation = state.next_launch_generation.wrapping_add(1);
+        let generation = state.next_launch_generation;
+        state.pending_launch = Some(generation);
+        state.launch_error = None;
+        Ok(generation)
+    }
+
+    /// Record the end of a launch generation. A superseded generation is ignored.
+    pub(super) fn finish_launch(&self, generation: u64, error: Option<String>) {
+        let mut state = self.state();
+        if state.pending_launch == Some(generation) {
+            state.pending_launch = None;
+            state.launch_error = error;
+        }
+    }
+
+    pub(super) fn clear_launch_error(&self) {
+        self.state().launch_error = None;
+    }
+
+    pub(super) fn launch_error(&self) -> Option<String> {
+        self.state().launch_error.clone()
     }
 
     fn engine(&self) -> Result<Arc<ServeEngine>, String> {

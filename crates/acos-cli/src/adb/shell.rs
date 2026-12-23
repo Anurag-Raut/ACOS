@@ -180,6 +180,29 @@ fn run_one(words: &[String], shell: &mut Shell<'_>) -> Output {
         return Output::fail("acos: an interactive shell is not supported; pass a command");
     };
     let name = name.strip_prefix("/system/bin/").unwrap_or(name);
+    let exempt = matches!(
+        name,
+        "am" | "pm"
+            | "logcat"
+            | "getprop"
+            | "date"
+            | "echo"
+            | "export"
+            | "id"
+            | "whoami"
+            | "true"
+            | "false"
+            | "cat"
+            | "ls"
+            | "cp"
+            | "mkdir"
+            | "rm"
+    );
+    if !exempt {
+        if let Some(error) = shell.device.launch_error() {
+            return Output::fail(error);
+        }
+    }
     match COMMANDS.iter().find(|(command, _)| *command == name) {
         Some((_, handler)) => handler(shell, args),
         None => unsupported(name, args),

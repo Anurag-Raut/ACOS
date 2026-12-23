@@ -1813,6 +1813,28 @@ fn services_request_network_real(services: &[serde_json::Value]) -> bool {
     }) || acos_services::network::spike_override()
 }
 
+/// Read the final log dump of an ended guest (`logd-final.jsonl`) after `since`.
+pub(crate) fn read_log_dump(
+    artifacts: &Path,
+    since: u64,
+) -> (Vec<acos_art::LogEntry>, u64) {
+    let dump = artifacts.join("art-frames").join("logd-final.jsonl");
+    let text = std::fs::read_to_string(dump).unwrap_or_default();
+    let mut total = since;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let seq = row["seq"].as_u64().unwrap_or(0);
+        if seq > since {
+            total = total.max(seq);
+            entries.extend(serde_json::from_value(row).ok());
+        }
+    }
+    (entries, total)
+}
+
 impl ArtSession {
     /// Spawn `acos-art launch --apk <apk> --until activity-resumed` in its
     /// interactive mode (`ACOSLAUNCH_INTERACTIVE=1`) and wait for its ready
@@ -3753,21 +3775,7 @@ impl ArtSession {
         since: u64,
     ) -> Result<(Vec<acos_art::LogEntry>, u64), BackendError> {
         if self.closed || self.liveness().is_some() {
-            let dump = self.artifacts.join("art-frames").join("logd-final.jsonl");
-            let text = std::fs::read_to_string(dump).unwrap_or_default();
-            let mut total = since;
-            let mut entries = Vec::new();
-            for line in text.lines() {
-                let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
-                    continue;
-                };
-                let seq = row["seq"].as_u64().unwrap_or(0);
-                if seq > since {
-                    total = total.max(seq);
-                    entries.extend(serde_json::from_value(row).ok());
-                }
-            }
-            return Ok((entries, total));
+            return Ok(read_log_dump(&self.artifacts, since));
         }
         let mut reply = self.command(serde_json::json!({"cmd": "logs", "since": since}))?;
         let total = reply["total"].as_u64().unwrap_or(since);

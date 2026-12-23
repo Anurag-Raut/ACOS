@@ -774,10 +774,12 @@ impl ServeEngine {
             if let Some(object) = details.as_object_mut() {
                 object.insert("reason".into(), json!("stopped_by_debugger"));
                 object.insert("stopped_by_debugger".into(), json!(true));
+                object.insert("original_code".into(), json!(error.code.as_str()));
+                object.insert("original_message".into(), json!(error.message));
             }
             let new_error = ProtocolError::new(
                 ErrorCode::StoppedByDebugger,
-                format!("stopped by debugger: {}", error.message),
+                "a debugger is attached; the app did not answer; it may be stopped at a breakpoint",
             )
             .with_details(details);
             let mut rebuilt = Envelope::failure(
@@ -815,13 +817,12 @@ impl ServeEngine {
                     object.insert("stopped_by_debugger".into(), json!(true));
                 }
                 if let Some(settle) = result.get_mut("settle").and_then(Value::as_object_mut) {
-                    let warning = settle
-                        .get("warning")
-                        .and_then(Value::as_str)
-                        .unwrap_or("strict settle timed out");
                     settle.insert(
                         "warning".into(),
-                        json!(format!("stopped by debugger: {warning}")),
+                        json!(
+                            "a debugger is attached; the app did not answer; it may be stopped at \
+                             a breakpoint"
+                        ),
                     );
                 }
             }
@@ -1611,12 +1612,18 @@ impl ServeEngine {
                         // native-crash record) as it tears down, i.e. after the
                         // reply the engine already classified; closing first and
                         // re-reading is what makes the record complete.
-                        let data = parked_args.is_some().then(|| session.take_app_data()).flatten();
+                        let data = session.take_app_data();
                         let evidence = session.keep_launch_failure_evidence(&error);
-                        if let (Some(args), Some(data)) = (parked_args, data) {
+                        if let Some(data) = data {
                             let failed_log = session.log_batch(0).ok();
-                            self.parked_guests()
-                                .insert(id.to_string(), adb_ops::ParkedGuest { data, args, failed_log });
+                            self.parked_guests().insert(
+                                id.to_string(),
+                                adb_ops::ParkedGuest {
+                                    data,
+                                    args: parked_args.unwrap_or_else(|| json!({})),
+                                    failed_log,
+                                },
+                            );
                         }
                         if let (Some(adb), Some(fresh)) = (self.adb.get(), jdwp_prepared) {
                             adb.abort_prepared(id, fresh);
@@ -1680,7 +1687,8 @@ impl ServeEngine {
                 reply
             }
             Err(error) => {
-                if let Some(parked) = parked {
+                if let Some(mut parked) = parked {
+                    parked.failed_log = Some(super::art::read_log_dump(&artifacts, 0));
                     self.parked_guests().insert(id.to_string(), parked);
                 }
                 if let (Some(adb), Some(fresh)) = (self.adb.get(), jdwp_prepared) {

@@ -151,14 +151,18 @@ adb forward tcp:8700 jdwp:$PID
 jdb -attach localhost:8700
 ```
 
-`am start -D` waits for a debugger before the activity's `onCreate`; the
-`am start` command returns after a debugger attaches (ACOS launches
-synchronously). `Debug.waitForDebugger()` in app code also waits until a
-debugger attaches. While a debugger is attached and a request times out,
-`acos serve` reports `STOPPED_BY_DEBUGGER` (status `blocked`, class `harness`,
-`details.stopped_by_debugger: true`) instead of `TIMEOUT` or
-`APP_NOT_RESPONDING`; a settled observation that timed out carries
-`result.stopped_by_debugger: true`. Resume or detach the debugger and retry.
+`am start -D` force-stops an already-running app and starts a fresh guest that
+waits for a debugger before the activity's `onCreate` (as ActivityManager does
+through `setDebugApp`). Without `-W` the command returns after the start
+request like stock `am start`; `-W` waits and prints the stock launch lines.
+`Debug.waitForDebugger()` in app code also waits until a debugger attaches.
+While a debugger is attached and a request times out, `acos serve` reports
+`STOPPED_BY_DEBUGGER` (status `blocked`, class `harness`,
+`details.stopped_by_debugger: true`) with the message `a debugger is attached;
+the app did not answer; it may be stopped at a breakpoint`, instead of
+`TIMEOUT` or `APP_NOT_RESPONDING`; a settled observation that timed out carries
+`result.stopped_by_debugger: true`. Resume or detach the debugger and retry. An
+attached debugger with a responsive app gives the normal result.
 
 Limits: only the stock JDWP provider is supported. `--suspend` is not parsed.
 `track-app` carries `pid`, `debuggable`, `profileable`, and `architecture`.
@@ -186,7 +190,10 @@ Commands:
   force-stop`, `am broadcast`, `am monitor` refusal, and `monkey`. `am start`
   prints the same `Starting: Intent { ... }` text as Android and reports
   `Status: ok`, `LaunchState`, `Activity`, `TotalTime` and `Complete` with
-  `-W`. `am instrument` resolves the test package from the device package store
+  `-W`. Without `-W` it returns after the start request like stock Android and
+  the launch continues in the background. If that background launch fails, the
+  failed guest's log stays readable in `logcat` and the next guest command
+  returns `Error: Activity not started: ...`. `am instrument` resolves the test package from the device package store
   and routes to the one `acos test` seam (`crates/acos-cli/src/instrument.rs`);
   it prints the `am instrument -w -r` text with `-r`, the pretty stream without
   it, and exits 1 for a refused start. `-w` is required: an ACOS session cannot

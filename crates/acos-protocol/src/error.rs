@@ -659,7 +659,7 @@ impl ErrorCode {
                 "The main thread is blocked. Inspect the ANR stack and recent events; fix the deadlock/long task, then rerun."
             }
             ErrorCode::StoppedByDebugger => {
-                "The guest is stopped by an attached debugger. Resume or detach the debugger, then retry the request; this is not an app ANR or a timeout."
+                "A debugger is attached; the app did not answer; it may be stopped at a breakpoint. Resume or detach the debugger, then retry the request; this is not proof of an app ANR or timeout."
             }
             ErrorCode::AssertionFailed => {
                 "Compare expected vs actual in the assertion diff, inspect the linked frame/tree, then fix the app or the expectation. Rerun the scenario."
