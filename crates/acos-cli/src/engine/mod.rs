@@ -1129,6 +1129,7 @@ fn request_launch_intent(request: &LaunchRequest) -> acos_protocol::LaunchIntent
         action: request.intent_action.clone(),
         data: request.data.clone(),
         extras: request.extras.clone(),
+        ..Default::default()
     }
 }
 

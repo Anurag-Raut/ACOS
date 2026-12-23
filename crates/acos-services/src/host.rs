@@ -3993,6 +3993,40 @@ impl ServiceHost {
         atms.open_url(url, package, mime_type, flags)
     }
 
+    /// `am start` into the running session.
+    pub fn start_activity_from_shell(
+        &mut self,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<std::result::Result<crate::ams::ShellStartOutcome, crate::ams::ShellStartError>>
+    {
+        self.atms_service()?.start_activity_from_shell(intent)
+    }
+
+    /// `am broadcast`: send `intent` as the adb shell uid. Returns the matched and
+    /// queued receiver counts and one line per receiver the checks skipped.
+    pub fn broadcast_from_shell(
+        &mut self,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<(i32, i32, Vec<String>)> {
+        let before = self.atms_service()?.broadcast_skips_since(0).len();
+        let sender = crate::ams::BroadcastSender {
+            uid: crate::ams::SHELL_UID,
+            package: "com.android.shell".into(),
+        };
+        let outcome = self.broadcast_from(&sender, intent)?;
+        let skipped = self.atms_service()?.broadcast_skips_since(before);
+        Ok((outcome.matched, outcome.queued, skipped))
+    }
+
+    fn atms_service(&mut self) -> Result<&mut crate::atms::AtmsService> {
+        self.ensure("android.app.IActivityTaskManager")?
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
+            .ok_or_else(|| {
+                ServiceError::Internal("activity task service is not an AtmsService".into())
+            })
+    }
+
     /// Whether the package manager binds `package` to `uid`.
     ///
     /// Prefers the installed record when present; otherwise accepts an exact
