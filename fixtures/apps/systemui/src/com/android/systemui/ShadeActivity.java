@@ -44,6 +44,7 @@ public class ShadeActivity extends Activity {
     public static final String EXTRA_OP = "acos.shade.op";
     public static final String EXTRA_REPLY_KEY = "acos.shade.reply_key";
     public static final String EXTRA_REPLY_TEXT = "acos.shade.reply_text";
+    public static final String EXTRA_HEADS_UP = "acos.shade.heads_up";
 
     private static final int MAX_ROWS = 12;
     private static final int MAX_ACTIONS = 4;
@@ -96,23 +97,37 @@ public class ShadeActivity extends Activity {
         String[] titles = strings(launch.getStringArrayExtra(EXTRA_TITLES));
         String[] texts = strings(launch.getStringArrayExtra(EXTRA_TEXTS));
         String[] actions = strings(launch.getStringArrayExtra(EXTRA_ACTIONS));
-        Log.i(TAG, "shade created rows=" + keys.length + " keys=" + join(keys));
+        boolean headsUp = launch.getBooleanExtra(EXTRA_HEADS_UP, false);
+        Log.i(TAG, (headsUp ? "heads-up created rows=" : "shade created rows=")
+                + keys.length + " keys=" + join(keys));
 
-        setContentView(R.layout.shade);
+        setContentView(headsUp ? R.layout.heads_up : R.layout.shade);
         View root = findViewById(R.id.shade_root);
         View scrim = findViewById(R.id.shade_scrim);
         View clearAll = findViewById(R.id.shade_clear_all);
         View rowsContainer = findViewById(R.id.shade_rows);
         root.setOnClickListener(v -> close("outside"));
-        scrim.setOnClickListener(v -> close("outside"));
+        if (scrim != null) {
+            scrim.setOnClickListener(v -> close("outside"));
+        }
         rowsContainer.setClickable(true);
         rowsContainer.setOnClickListener(v -> close("outside"));
         if (keys.length == 0) {
-            findViewById(R.id.shade_empty).setVisibility(View.VISIBLE);
-            clearAll.setVisibility(View.GONE);
+            View empty = findViewById(R.id.shade_empty);
+            if (empty != null) {
+                empty.setVisibility(View.VISIBLE);
+            }
+            if (clearAll != null) {
+                clearAll.setVisibility(View.GONE);
+            }
+            if (headsUp) {
+                close("empty");
+            }
             return;
         }
-        clearAll.setOnClickListener(v -> onClearAll());
+        if (clearAll != null) {
+            clearAll.setOnClickListener(v -> onClearAll());
+        }
         LinearLayout rows = (LinearLayout) rowsContainer;
         for (int i = 0; i < keys.length && i < MAX_ROWS; i++) {
             rows.addView(buildRow(i, keys[i], at(titles, i), at(texts, i), at(actions, i)));

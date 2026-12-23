@@ -97,6 +97,10 @@ pub const SHADE_EXTRA_ACTION: &str = "acos.shade.action";
 pub const SHADE_EXTRA_REPLY_KEY: &str = "acos.shade.reply_key";
 /// SYSUI3: result extra — the inline reply text.
 pub const SHADE_EXTRA_REPLY_TEXT: &str = "acos.shade.reply_text";
+/// SYSUI5: launch extra — the shade system app shows a heads-up notification.
+pub const SHADE_EXTRA_HEADS_UP: &str = "acos.shade.heads_up";
+/// `NotificationManager.IMPORTANCE_HIGH`.
+pub const IMPORTANCE_HIGH: i32 = 4;
 /// `config: {"shade_apk": …}` override for the shade system app.
 pub const SHADE_APK_CONFIG: &str = "shade_apk";
 /// Environment override for the shade system app.
@@ -410,6 +414,19 @@ impl NotificationStore {
         before - self.posted.len()
     }
 
+    /// The importance of a channel the package created (0 when unknown).
+    #[must_use]
+    pub fn channel_importance(&self, package: &str, channel: Option<&str>) -> i32 {
+        let Some(channel) = channel else {
+            return 0;
+        };
+        self.channels
+            .iter()
+            .find(|record| record.package == package && record.id == channel)
+            .map(|record| record.importance)
+            .unwrap_or(0)
+    }
+
     /// The JSON the control op and the report use.
     #[must_use]
     pub fn to_json(&self) -> Value {
@@ -599,6 +616,7 @@ impl Default for NotificationsModule {
 pub struct NotificationsService {
     store: Arc<Mutex<NotificationStore>>,
     a11y: Option<Arc<Mutex<crate::misc::A11yState>>>,
+    atms: Option<Arc<Mutex<crate::atms::AtmsState>>>,
 }
 
 impl NotificationsService {
@@ -700,8 +718,11 @@ impl ServiceObject for NotificationsService {
                         ),
                     });
                 }
-                store.post(PostedNotification {
-                    package,
+                let important = store.channel_importance(&package, facts.channel.as_deref())
+                    >= IMPORTANCE_HIGH;
+                let key = format!("{}:{}", id, tag.clone().unwrap_or_default());
+                let posted = store.post(PostedNotification {
+                    package: package.clone(),
                     id,
                     tag,
                     channel: facts.channel,
@@ -714,6 +735,11 @@ impl ServiceObject for NotificationsService {
                     payload: payload.clone(),
                 });
                 drop(store);
+                if posted && important {
+                    if let Some(atms) = self.atms.clone() {
+                        launch_heads_up_at(&atms, &self.store, &key)?;
+                    }
+                }
                 if let Some(a11y) = &self.a11y {
                     let mut a11y = a11y
                         .lock()
@@ -987,10 +1013,12 @@ impl Module for NotificationsModule {
         // what makes the takeover an overwrite `end_scope` restores.
         let service_store = Arc::clone(&store);
         let service_a11y = host.accessibility_state();
+        let service_atms = host.atms();
         host.register(SERVICE_NAME, DESCRIPTOR, move |_wiring| {
             Box::new(NotificationsService {
                 store: Arc::clone(&service_store),
                 a11y: service_a11y.clone(),
+                atms: service_atms.clone(),
             }) as Box<dyn ServiceObject>
         });
         self.store = Some(store);
@@ -1280,13 +1308,83 @@ fn open_shade_at(
         (keys, titles, texts, actions, payloads)
     };
     let rows = keys.len();
+    let start_result = launch_shade_activity(
+        atms, keys.clone(), titles, texts, actions, payloads, false,
+    )?;
+    Ok(json!({
+        "shade": {
+            "component": SHADE_COMPONENT,
+            "rows": rows,
+            "keys": keys,
+            "start_result": start_result,
+        }
+    }))
+}
+
+fn launch_heads_up_at(
+    atms: &Arc<Mutex<crate::atms::AtmsState>>,
+    store: &Arc<Mutex<NotificationStore>>,
+    key: &str,
+) -> Result<Value> {
+    let (key, title, text, action, payload) = {
+        let store = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(posted) = store
+            .posted
+            .iter()
+            .find(|posted| shade_key(posted) == key)
+            .cloned()
+        else {
+            return Ok(json!({"heads_up": null}));
+        };
+        (
+            shade_key(&posted),
+            posted.title.clone().unwrap_or_default(),
+            posted.text.clone().unwrap_or_default(),
+            posted
+                .actions
+                .iter()
+                .map(|action| action.title.clone())
+                .collect::<Vec<_>>()
+                .join(", "),
+            posted.payload.clone(),
+        )
+    };
+    let start_result = launch_shade_activity(
+        atms,
+        vec![key.clone()],
+        vec![title],
+        vec![text],
+        vec![action],
+        vec![payload],
+        true,
+    )?;
+    Ok(json!({
+        "heads_up": {
+            "component": SHADE_COMPONENT,
+            "key": key,
+            "start_result": start_result,
+        }
+    }))
+}
+
+fn launch_shade_activity(
+    atms: &Arc<Mutex<crate::atms::AtmsState>>,
+    keys: Vec<String>,
+    titles: Vec<String>,
+    texts: Vec<String>,
+    actions: Vec<String>,
+    payloads: Vec<Parcelable>,
+    heads_up: bool,
+) -> Result<i32> {
     let mut intent = crate::ams::IntentFacts::default();
     intent.component = Some((SHADE_PACKAGE.to_string(), SHADE_ACTIVITY.to_string()));
     intent.package = Some(SHADE_PACKAGE.to_string());
     intent.flags = FLAG_ACTIVITY_NEW_TASK;
     intent.extras.insert(
         SHADE_EXTRA_KEYS.to_string(),
-        crate::ams::Extra::Strings(keys.clone()),
+        crate::ams::Extra::Strings(keys),
     );
     intent.extras.insert(
         SHADE_EXTRA_TITLES.to_string(),
@@ -1300,25 +1398,22 @@ fn open_shade_at(
         SHADE_EXTRA_ACTIONS.to_string(),
         crate::ams::Extra::Strings(actions),
     );
+    if heads_up {
+        intent.extras.insert(
+            SHADE_EXTRA_HEADS_UP.to_string(),
+            crate::ams::Extra::Bool(true),
+        );
+    }
     for (index, payload) in payloads.into_iter().enumerate() {
         intent.extras.insert(
             format!("{SHADE_EXTRA_NOTIFICATION_PREFIX}{index}"),
             crate::ams::Extra::Parcelable(payload),
         );
     }
-    let start_result = atms
-        .lock()
+    atms.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .ams
-        .start_activity_from_host(&intent, FLAG_ACTIVITY_NEW_TASK, 0, -1)?;
-    Ok(json!({
-        "shade": {
-            "component": SHADE_COMPONENT,
-            "rows": rows,
-            "keys": keys,
-            "start_result": start_result,
-        }
-    }))
+        .start_activity_from_host(&intent, FLAG_ACTIVITY_NEW_TASK, 0, -1)
 }
 
 /// `Intent.FLAG_ACTIVITY_NEW_TASK`: the shade is a top-level window.
@@ -1667,6 +1762,28 @@ mod tests {
     }
 
     #[test]
+    fn channel_importance_reads_the_channel_record_for_the_package() {
+        let mut store = NotificationStore::new("pkg");
+        store.channels.push(ChannelRecord {
+            package: "pkg".into(),
+            id: "default".into(),
+            name: Some("Default".into()),
+            importance: 3,
+        });
+        store.channels.push(ChannelRecord {
+            package: "pkg".into(),
+            id: "high".into(),
+            name: Some("High".into()),
+            importance: IMPORTANCE_HIGH,
+        });
+        assert_eq!(store.channel_importance("pkg", Some("high")), 4);
+        assert_eq!(store.channel_importance("pkg", Some("default")), 3);
+        assert_eq!(store.channel_importance("pkg", Some("missing")), 0);
+        assert_eq!(store.channel_importance("pkg", None), 0);
+        assert_eq!(store.channel_importance("other", Some("high")), 0);
+    }
+
+    #[test]
     fn the_manifest_is_valid_and_declares_the_takeover() {
         manifest_ref().validate().expect("valid manifest");
         assert_eq!(manifest_ref().replaces, &["notification"]);
@@ -1715,6 +1832,7 @@ mod tests {
         let mut svc = NotificationsService {
             store: Arc::new(Mutex::new(NotificationStore::new("com.example.app"))),
             a11y: None,
+            atms: None,
         };
         let method = acos_aidl::MethodInfo {
             code: 139,
@@ -1741,6 +1859,7 @@ mod tests {
         let mut svc = NotificationsService {
             store: Arc::new(Mutex::new(NotificationStore::new("com.example.app"))),
             a11y: None,
+            atms: None,
         };
         let get = acos_aidl::lookup_by_name(DESCRIPTOR, "getNotificationDelegate")
             .expect("AIDL getNotificationDelegate");

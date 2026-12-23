@@ -36,6 +36,12 @@ public class MainActivity extends Activity {
 
     /** The channel the notification is posted into. */
     public static final String CHANNEL_ID = "probe";
+    /** The high-importance channel that shows a heads-up. */
+    public static final String CHANNEL_HIGH = "probe-high";
+    /** {@code notify(tag, id, notification)} for the heads-up notification. */
+    public static final String HEADS_UP_TAG = "heads-up";
+    /** The notification id the module records for the heads-up. */
+    public static final int HEADS_UP_ID = 8;
     /** {@code notify(tag, id, notification)}. */
     public static final String NOTIFICATION_TAG = "probe-notification";
     /** The notification id the module records. */
@@ -82,6 +88,8 @@ public class MainActivity extends Activity {
                 Log.i(TAG, "expand failed " + error);
             }
         });
+        Button headsUp = (Button) findViewById(R.id.heads_up);
+        headsUp.setOnClickListener(v -> postHeadsUp());
         NotificationManager notifications = getSystemService(NotificationManager.class);
 
         // 1. The channel (`createNotificationChannels`, a ParceledListSlice).
@@ -133,6 +141,28 @@ public class MainActivity extends Activity {
         boolean enabledAfter = notifications.areNotificationsEnabled();
         Log.i(TAG, "areNotificationsEnabled after notify=" + enabledAfter);
         showEnabled(enabledAfter);
+    }
+
+    private void postHeadsUp() {
+        NotificationManager notifications = getSystemService(NotificationManager.class);
+        notifications.createNotificationChannel(new NotificationChannel(
+                CHANNEL_HIGH, "High", NotificationManager.IMPORTANCE_HIGH));
+        Log.i(TAG, "high channel created id=" + CHANNEL_HIGH);
+        Intent target = new Intent(this, TargetActivity.class)
+                .setAction(ACTION_OPEN)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra("from", "heads-up-" + HEADS_UP_ID);
+        PendingIntent contentIntent = PendingIntent.getActivity(
+                this, HEADS_UP_ID, target,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification notification = new Notification.Builder(this, CHANNEL_HIGH)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("Heads-up title")
+                .setContentText("Heads-up text")
+                .setContentIntent(contentIntent)
+                .build();
+        notifications.notify(HEADS_UP_TAG, HEADS_UP_ID, notification);
+        Log.i(TAG, "heads-up posted id=" + HEADS_UP_ID);
     }
 
     @Override

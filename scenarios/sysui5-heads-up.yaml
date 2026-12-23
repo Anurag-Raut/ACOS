@@ -1,0 +1,119 @@
+# SYSUI5: a high-importance notification shows a heads-up overlay; a default
+# importance notification does not. Tapping the heads-up row fires its content
+# PendingIntent and dismisses the notification.
+version: 1
+name: sysui5-heads-up
+description: >-
+  Post a default-importance notification and assert no heads-up appears; post a
+  high-importance notification and assert the heads-up overlay shows its row,
+  then tap the row: the content PendingIntent opens TargetActivity and the record
+  leaves the list.
+app: fixtures/build/apps/notif-perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.notifpermprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: posted}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: posted}
+      text: {exact: "posted: id 7"}
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+
+  - assert_visible:
+      selector: {id: expand}
+  - assert_not_visible:
+      selector: {id: shade_heads_up}
+  - assert_text:
+      selector: {id: state}
+      text: {exact: "resume=1 pause=0 stop=0 focus=true"}
+
+  - tap:
+      selector: {id: heads_up}
+      settle_timeout_ms: 30000
+  - wait_for:
+      selector: {id: shade_heads_up}
+      timeout_ms: 30000
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: false
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^high channel created id=probe-high$'
+        - '^heads-up posted id=8$'
+  - assert_log:
+      tag: AcosSystemUI
+      since_previous_step: false
+      timeout_ms: 20000
+      patterns:
+        - '^heads-up created rows=1 keys=8:heads-up$'
+  - assert_text:
+      selector: {text: {exact: "Heads-up title"}}
+      text: {exact: "Heads-up title"}
+  - assert_text:
+      selector: {text: {exact: "Heads-up text"}}
+      text: {exact: "Heads-up text"}
+  - assert_windows:
+      order: [application]
+      focus: application
+      focus_type: TYPE_BASE_APPLICATION
+  - assert_log:
+      tag: AcosNotifProbe
+      patterns:
+        - '^focus=false$'
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: shade_row_0}
+  - assert_log:
+      tag: AcosSystemUI
+      timeout_ms: 30000
+      patterns:
+        - '^tapped key=8:heads-up action=-1$'
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: false
+      timeout_ms: 30000
+      patterns:
+        - '^TargetActivity opened from=heads-up-8 action=dev\.acos\.fixtures\.notifpermprobe\.OPEN$'
+  - assert_text:
+      selector: {text: {contains: "target opened from=heads-up-8"}}
+      text: {contains: "target opened from=heads-up-8"}
+
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 7
+              tag: probe-notification

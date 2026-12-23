@@ -3,6 +3,7 @@
     <item type="id" name="shade_root"/>
     <item type="id" name="shade_title"/>
     <item type="id" name="shade_empty"/>
+    <item type="id" name="shade_heads_up"/>
     <item type="id" name="shade_clear_all"/>
     <item type="id" name="shade_scrim"/>
     <item type="id" name="shade_scroll"/>
