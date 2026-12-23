@@ -7094,6 +7094,17 @@ fn capture_c1(
     write_capture(frame, dir, seq)
 }
 
+/// Join a hash thread, or compute the hash inline when the thread could not start.
+fn join_or_compute<T>(
+    spawned: std::io::Result<std::thread::ScopedJoinHandle<'_, T>>,
+    compute: impl FnOnce() -> T,
+) -> T {
+    match spawned {
+        Ok(thread) => thread.join().expect("fnv1a thread"),
+        Err(_) => compute(),
+    }
+}
+
 /// Write an already captured C1 frame as a PNG and return it with its evidence.
 fn write_capture(
     frame: Option<acos_services::surface_client::FrameCapture>,
@@ -7117,10 +7128,15 @@ fn write_capture(
     // ~80 KB and the encode is the only part left to overlap. `content_hash`
     // is still the MD5 of exactly the bytes in this file.
     let (pixels_fnv1a, encoded) = std::thread::scope(|scope| {
-        let fnv = scope.spawn(|| acos_services::frame_hash::fnv1a_pixels(&frame.rgba).0);
+        let fnv = std::thread::Builder::new()
+            .name("acos-fnv1a".to_string())
+            .spawn_scoped(scope, || acos_services::frame_hash::fnv1a_pixels(&frame.rgba).0);
         let encoded =
             encode_write_and_hash(frame.width, frame.height, frame.stride, &frame.rgba, &path);
-        (fnv.join().expect("fnv1a thread"), encoded)
+        (
+            join_or_compute(fnv, || acos_services::frame_hash::fnv1a_pixels(&frame.rgba).0),
+            encoded,
+        )
     });
     let (bytes, md5, encode_us, write_us, hash_us) = encoded?;
     let t_end = m5_now_us();
