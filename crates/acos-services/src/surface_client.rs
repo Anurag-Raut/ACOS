@@ -700,6 +700,8 @@ pub struct SurfaceState {
     destroyed: std::collections::HashSet<u64>,
     /// Layers dropped by [`SurfaceState::destroy_layer_tree`] (evidence).
     destroyed_layers: u64,
+    /// Layer handles the guest released whose layer must stay until superseded.
+    released: std::collections::HashSet<u64>,
     /// Stored buffers dropped with their layer (evidence: memfds released).
     released_buffers: u64,
     video_frames_posted: u64,
@@ -736,6 +738,7 @@ impl SurfaceState {
             next_cache_gen: 1,
             destroyed: std::collections::HashSet::new(),
             destroyed_layers: 0,
+            released: std::collections::HashSet::new(),
             released_buffers: 0,
             video_frames_posted: 0,
             display,
@@ -836,6 +839,7 @@ impl SurfaceState {
             // Dropping `layer.latest` closes this process's memfd dup.
             self.stats.remove(&handle);
             self.destroyed.insert(handle);
+            self.released.remove(&handle);
             // Give the handle binder back. The pool is pre-allocated (a
             // `createSurface` has no `&mut ServiceHost` to mint a node), so a
             // destroyed layer that kept its handle leaked one of the
@@ -864,6 +868,64 @@ impl SurfaceState {
             );
         }
         dropped
+    }
+
+    fn layer_root(&self, handle: u64) -> Option<u64> {
+        if !self.layers.contains_key(&handle) {
+            return None;
+        }
+        let mut current = handle;
+        for _ in 0..64 {
+            let Some(layer) = self.layers.get(&current) else {
+                break;
+            };
+            let Some(parent) = layer.parent else {
+                break;
+            };
+            if !self.layers.contains_key(&parent.0) {
+                break;
+            }
+            current = parent.0;
+        }
+        Some(current)
+    }
+
+    fn reap_released(&mut self, root: BinderId) -> usize {
+        let carrier = self
+            .window_ui_layers(root)
+            .filter(|layer| layer.latest.is_some())
+            .max_by_key(|layer| layer.latest_generation)
+            .map(|layer| layer.layer_id);
+        let doomed: Vec<u64> = self
+            .window_ui_layers(root)
+            .filter(|layer| self.released.contains(&layer.handle.0) && layer.placement.is_none())
+            .filter(|layer| match carrier {
+                Some(carrier) => layer.layer_id < carrier,
+                None => true,
+            })
+            .filter(|layer| {
+                !self
+                    .layers
+                    .values()
+                    .any(|child| child.parent == Some(layer.handle))
+            })
+            .map(|layer| layer.handle.0)
+            .collect();
+        let mut dropped = 0;
+        for handle in doomed {
+            dropped += self.destroy_layer_tree(BinderId(handle));
+        }
+        dropped
+    }
+
+    /// Retire a layer whose guest handle lost its last reference, unless its
+    /// frame is still shown or it is still needed for `window_surface_layer`.
+    pub fn release_layer_handle(&mut self, handle: BinderId) -> usize {
+        let Some(root) = self.layer_root(handle.0) else {
+            return 0;
+        };
+        self.released.insert(handle.0);
+        self.reap_released(BinderId(root))
     }
 
     /// Set a layer's `eLayerHidden` state. `false` when the handle is not a
@@ -1574,6 +1636,7 @@ impl SurfaceState {
         let handle = self.take_handle()?;
         // A recycled handle is a *new* layer: it must not stay tombstoned.
         self.destroyed.remove(&handle.0);
+        self.released.remove(&handle.0);
         let layer_id = self.next_layer_id;
         self.next_layer_id += 1;
         let record = LayerRecord {
@@ -2291,6 +2354,7 @@ fn apply_layer_state(
     }
     let mut release: Option<(BinderId, ReleaseCallbackId)> = None;
     let mut latched_frame_number = 0u64;
+    let mut stored = false;
     if let Some(buffer) = &layer.buffer {
         // The client strips a `GraphicBuffer` it has already sent from later
         // parcels: `Transaction::cacheBuffers()` replaces it with a
@@ -2329,6 +2393,7 @@ fn apply_layer_state(
             // a stored buffer always advances C1's monotonic store counter.
             state.buffer_generations = state.buffer_generations.saturating_add(1);
             let generation = state.buffer_generations;
+            stored = true;
             let record = state.layers.get_mut(&handle.0).expect("inserted above");
             let previous = record.latest.take();
             let old_listener = record.latest_listener;
@@ -2493,6 +2558,11 @@ fn apply_layer_state(
             latch_time,
             state.max_acquired_buffers,
         ));
+    }
+    if stored {
+        if let Some(root) = state.layer_root(handle.0) {
+            state.reap_released(BinderId(root));
+        }
     }
 }
 

@@ -319,14 +319,15 @@ enum {
     F_REP = 4,
     F_HELLO = 5,
     F_REF = 6,
-    F_DEATH = 7
+    F_DEATH = 7,
+    F_UNREF = 8
 };
 enum { REF_ACQUIRE = 1, REF_RELEASE = 2 };
 // v4: the header's last 8 bytes carry the sender's pid and euid instead of
 // being `reserved`. A v3 peer wrote zeros there, so a v4 driver reads them as
 // the "unknown sender" a v3 build reported (`Binder.getCallingPid()` = 0) —
-// nothing a v3 peer sends is misread.
-#define ACOS_WIRE_VERSION 4
+// nothing a v3 peer sends is misread. v5 adds driver -> peer `F_UNREF`.
+#define ACOS_WIRE_VERSION 5
 
 // `F_RSP` flag (MPROC5b): the peer refused because the target process is dead.
 // The caller must see `BR_DEAD_REPLY` (DeadObjectException), not the generic
@@ -422,6 +423,8 @@ struct nodework {
 struct handle {        // a handle to a peer node
     uint32_t h;
     uint64_t peer_node;
+    int strong;
+    int weak;
 };
 
 struct drv {
@@ -880,6 +883,8 @@ static uint32_t handle_for_peer_node(uint64_t peer_node) {
         struct handle* h = &g.handles[g.n_handles++];
         h->h = g.next_handle++;
         h->peer_node = peer_node;
+        h->strong = 0;
+        h->weak = 0;
         found = h->h;
     }
     pthread_mutex_unlock(&g_obj_mu);
@@ -897,6 +902,33 @@ static uint64_t peer_node_for_handle(uint32_t h) {
         }
     pthread_mutex_unlock(&g_obj_mu);
     return peer;
+}
+
+static uint64_t handle_apply_ref(uint32_t h, uint32_t cmd) {
+    uint64_t released = 0;
+    pthread_mutex_lock(&g_obj_mu);
+    for (int i = 0; i < g.n_handles; i++) {
+        struct handle* x = &g.handles[i];
+        if (x->h != h) continue;
+        if (cmd == BC_INCREFS) {
+            x->weak++;
+        } else if (cmd == BC_ACQUIRE) {
+            x->strong++;
+        } else if (cmd == BC_RELEASE) {
+            if (x->strong > 0) {
+                x->strong--;
+                if (x->strong == 0 && x->weak == 0) released = x->peer_node;
+            }
+        } else if (cmd == BC_DECREFS) {
+            if (x->weak > 0) {
+                x->weak--;
+                if (x->strong == 0 && x->weak == 0) released = x->peer_node;
+            }
+        }
+        break;
+    }
+    pthread_mutex_unlock(&g_obj_mu);
+    return released;
 }
 
 // -------------------------------------------------- death notifications (MPROC5b)
@@ -1994,6 +2026,9 @@ static void handle_commands(const uint8_t* wbuf, size_t wsize) {
                 DBG("BC_%s handle=%u", cmd == BC_ACQUIRE ? "ACQUIRE" : cmd == BC_RELEASE ? "RELEASE"
                                        : cmd == BC_INCREFS ? "INCREFS" : "DECREFS",
                     handle);
+                uint64_t released = handle_apply_ref(handle, cmd);
+                if (released != 0)
+                    send_frame(F_UNREF, 0, 0, 0, released, NULL, 0, NULL, 0, NULL, 0);
                 break;
             }
             case BC_INCREFS_DONE:

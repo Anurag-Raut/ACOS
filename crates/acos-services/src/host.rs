@@ -2757,6 +2757,22 @@ impl ServiceHost {
         self.compositor.clone()
     }
 
+    /// Retire a guest-released compositor layer handle unless its frame is
+    /// still shown.
+    pub fn guest_released_node(&mut self, binder: BinderId) -> usize {
+        if self.descriptor_of(binder) != Some(crate::surface_client::LAYER_HANDLE_DESCRIPTOR) {
+            return 0;
+        }
+        let Some(compositor) = self.compositor.get() else {
+            return 0;
+        };
+        let dropped = compositor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release_layer_handle(binder);
+        dropped
+    }
+
     /// Release every compositor `BufferCache` entry owned by process `tag` or
     /// any of its recorded binder tokens.
     pub fn release_process_compositor_buffers(
