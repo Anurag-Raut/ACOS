@@ -1,0 +1,78 @@
+# W-STORAGE: a second app's media is refused without permission.
+#
+# storage-probe starts storage-second, which inserts and owns an image row and
+# returns its item URI. The first app has no READ_MEDIA_IMAGES grant and no
+# all-files access, so the MediaStore query hides the row and openInputStream
+# throws FileNotFoundException.
+version: 1
+name: storage-second-app-refused
+description: >-
+  A second package inserts an image row; the first package without
+  READ_MEDIA_IMAGES or all-files access sees zero rows and gets
+  FileNotFoundException when it opens the returned item URI.
+app: fixtures/build/apps/storage-probe.apk
+extra_apks:
+  - fixtures/build/apps/storage-second.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.permissions
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_second}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "second uri=content://media/external/images/media/"}}
+      timeout_ms: 30000
+
+  - assert_log:
+      tag: AcosStorageSecond
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSSTORAGE second package=dev\.acos\.fixtures\.storagesecond uid=[0-9]+ uri=content://media/external/images/media/[0-9]+ bytes=14$'
+        - '^ACOSSTORAGE second query=1 size=14$'
+
+  - tap:
+      selector: {id: btn_probe_other}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "other manager="}}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "other manager=false query=0 read=error:FileNotFoundException"}
+
+  - assert_log:
+      tag: AcosStorage
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSSTORAGE other manager=false query=0 read=error:FileNotFoundException$'
+
+  - assert_no_crash: {}

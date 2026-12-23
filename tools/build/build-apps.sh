@@ -29,6 +29,8 @@
 #   fixtures/build/apps/settings.apk   (LAUNCHER2: minimal Settings stub system app)
 #   fixtures/build/apps/settings-probe.apk (LAUNCHER2: Settings intent probe)
 #   fixtures/build/apps/jobs-probe.apk (JOBS: JobScheduler/AlarmManager state, framework-only)
+#   fixtures/build/apps/storage-probe.apk / storage-second.apk (W-STORAGE: MediaStore, shared storage, all-files)
+#   fixtures/build/apps/picker-probe.apk (W-STORAGE: PICK_IMAGES capture, tree picker refusal)
 #
 #
 # `tools/verify/run-matrix.sh` calls this script with ACOS_APP_ONLY for any scenario
@@ -319,7 +321,8 @@ for app in counter tree-cap widget-gallery todo-list multi-activity two-activity
            hw-bitmap-probe thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
            notif-perm-probe permissioncontroller perm-probe systemui \
            launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
-           theme-probe theme-config-probe emu-config-probe prefs-seed; do
+           theme-probe theme-config-probe emu-config-probe prefs-seed storage-probe storage-second \
+           picker-probe; do
     build_apk "$app"
 done
 

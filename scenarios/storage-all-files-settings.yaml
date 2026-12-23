@@ -1,0 +1,135 @@
+# W-STORAGE: all-files access through the guest Settings switch.
+#
+# The AnkiDroid permission path: the app fires
+# Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION with its package URI.
+# com.android.settings shows the per-app switch; toggling it calls AppOps
+# setMode for op 92. Returning to the app shows isExternalStorageManager=true
+# and allows the other app's image. Toggling the switch off restores refusal.
+version: 1
+name: storage-all-files-settings
+description: >-
+  The app opens ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, the guest
+  Settings switch grants and then revokes op 92, and the app's MediaStore
+  access follows Environment.isExternalStorageManager().
+app: fixtures/build/apps/storage-probe.apk
+extra_apks:
+  - fixtures/build/apps/storage-second.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.permissions
+    profile: real
+  - id: system.settings
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_request_all_files}
+
+  - wait_for:
+      selector: {id: settings_title, text: {exact: "All files access"}}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: settings_detail}
+      text: {contains: "Package: dev.acos.fixtures.storageprobe uid="}
+
+  - assert_state:
+      selector: {id: settings_all_files_switch}
+      checked: false
+
+  - tap:
+      selector: {id: settings_all_files_switch}
+
+  - assert_log:
+      tag: AcosSettings
+      since_previous_step: false
+      patterns:
+        - '^ACOSPROBE settings_all_files package=dev\.acos\.fixtures\.storageprobe uid=[0-9]+ enabled=true mode=0$'
+
+  - assert_state:
+      selector: {id: settings_all_files_switch}
+      checked: true
+
+  - tap:
+      selector: {id: settings_back}
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=true"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_second}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "second uri=content://media/external/images/media/"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_probe_other}
+
+  - wait_for:
+      selector: {id: status, text: {exact: "other manager=true query=1 read=ok:14"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_request_all_files}
+
+  - wait_for:
+      selector: {id: settings_title, text: {exact: "All files access"}}
+      timeout_ms: 30000
+
+  - assert_state:
+      selector: {id: settings_all_files_switch}
+      checked: true
+
+  - tap:
+      selector: {id: settings_all_files_switch}
+
+  - assert_log:
+      tag: AcosSettings
+      since_previous_step: false
+      patterns:
+        - '^ACOSPROBE settings_all_files package=dev\.acos\.fixtures\.storageprobe uid=[0-9]+ enabled=false mode=2$'
+
+  - assert_state:
+      selector: {id: settings_all_files_switch}
+      checked: false
+
+  - tap:
+      selector: {id: settings_back}
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_probe_other}
+
+  - wait_for:
+      selector: {id: status, text: {exact: "other manager=false query=0 read=error:FileNotFoundException"}}
+      timeout_ms: 30000
+
+  - assert_no_crash: {}

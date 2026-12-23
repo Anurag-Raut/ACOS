@@ -17,6 +17,7 @@ acos-dex = { path = "../acos-dex" }
 acos-netd-ctl = { path = "../acos-netd-ctl" }
 acos-parcel = { path = "../acos-parcel" }
 acos-protocol = { path = "../acos-protocol" }
+acos-sqlite = { path = "../acos-sqlite" }
 acos-sfgeom = { path = "../acos-sfgeom" }
 acos-shm = { path = "../acos-shm" }
 acos-wm = { path = "../acos-wm" }
@@ -24,7 +25,7 @@ cbc = { version = "0.1", features = ["alloc", "block-padding"] }
 ctr = "0.9"
 hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-rustix = { version = "1.1", features = ["fs", "net", "process", "time"] }
+rustix = { version = "1.1", features = ["event", "fs", "net", "process", "time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha1 = "0.10"

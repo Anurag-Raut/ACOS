@@ -5235,7 +5235,7 @@ pub fn write_bundle(parcel: &mut Parcel, bundle: Option<&Bundle>) -> Result<()> 
     }
 }
 
-fn dynamic_to_value(v: crate::value::DynamicValue) -> Value {
+pub(crate) fn dynamic_to_value(v: crate::value::DynamicValue) -> Value {
     use crate::value::DynamicValue as D;
     match v {
         D::String(s) => Value::Str(s),

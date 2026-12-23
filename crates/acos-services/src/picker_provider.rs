@@ -2,8 +2,9 @@
 //! zero-overhead File & Photo Picker.
 //!
 //! When an app fires `ACTION_OPEN_DOCUMENT`, `ACTION_CREATE_DOCUMENT`,
-//! `ACTION_GET_CONTENT`, `ACTION_PICK` (or an `ACTION_CHOOSER` wrapping one of
-//! them) and no installed guest app handles it, ACOS captures the intent in
+//! `ACTION_GET_CONTENT`, `ACTION_PICK`, `ACTION_PICK_IMAGES` (or an
+//! `ACTION_CHOOSER` wrapping one of them) and no installed guest app handles
+//! it, ACOS captures the intent in
 //! [`crate::intents::IntentState`]. A human (`acos view`) or agent
 //! (`acos_service_ctl {module: "intents", op: "pick_file", ...}`) then picks a
 //! host file.

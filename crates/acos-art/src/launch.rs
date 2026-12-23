@@ -776,6 +776,8 @@ struct SecondaryShared {
     net_join_token_file: Option<PathBuf>,
     net_join_token_cache: Arc<Mutex<Option<String>>>,
     relay_root: PathBuf,
+    /// The `storage-exec` helper and the FUSE mounts of this Session.
+    shared_mounts: Option<(&'static Path, Arc<acos_services::shared_storage::SharedMounts>)>,
 }
 
 impl SecondaryShared {
@@ -882,6 +884,12 @@ impl SecondaryShared {
             )));
         };
         sb.app_uid(uid as u32);
+        if let (Some((helper, mounts)), Some(dir)) = (&self.shared_mounts, peer_sock.parent()) {
+            mounts
+                .expect(&dir.join(crate::shared_mount::SOCKET), &spec.package, uid as u32)
+                .map_err(Error::Io)?;
+            sb.shared_mount(helper, dir);
+        }
         sb.seccomp_guest(true);
         sb.inet_allowed(spec.internet);
         sb.with_shim(false);
@@ -2686,6 +2694,10 @@ pub(crate) fn launch_session(
         let handles = session_modules
             .take_session_handles()
             .expect("core publishes the session handles at attach");
+        acos_services::shared_storage::SharedStorage::bind(
+            &handles.shared,
+            &crate::session_data::storage_root_for(&app_data),
+        );
         let (host, registry) = session_modules.into_parts();
         let mut host = host;
         // MPROC8: this session runs real app processes, so the host performs
@@ -2806,6 +2818,20 @@ pub(crate) fn launch_session(
     };
     let (peer_host, live, peer_registry, primary_uid, primary_internet, session_has_home) =
         live_handles;
+    let shared_mounts = match (crate::shared_mount::helper(), peer_host.permission_store()) {
+        (Some(helper), Some(permissions)) => Some((
+            helper,
+            Arc::new(
+                acos_services::shared_storage::SharedMounts::new(
+                    Arc::clone(&live.shared),
+                    permissions,
+                    Arc::clone(&delivery_wake),
+                )
+                .map_err(Error::Io)?,
+            ),
+        )),
+        _ => None,
+    };
     {
         let wms = Arc::clone(&live.wms);
         let input = live.input.clone();
@@ -2859,6 +2885,7 @@ pub(crate) fn launch_session(
     };
     let (orientation_tx, orientation_rx) = mpsc::sync_channel::<()>(1);
     let listeners_for_peer = authorized_listeners.clone();
+    let mounts_for_peer = shared_mounts.as_ref().map(|(_, mounts)| Arc::clone(mounts));
     let instrumentation_for_peer = opts
         .instrumentation
         .as_ref()
@@ -2871,6 +2898,9 @@ pub(crate) fn launch_session(
             // hello-views fixture (and never a fabricated null).
             let mut peer = Peer::with_host(peer_host, Some(peer_log));
             peer.set_enforce_authorized_processes(true);
+            if let Some(mounts) = mounts_for_peer {
+                peer.set_shared_mounts(mounts);
+            }
             if let Some((run, input)) = instrumentation_for_peer {
                 peer.set_instrumentation(run, input);
             }
@@ -3391,6 +3421,7 @@ pub(crate) fn launch_session(
         net_join_token_file: net_join_token_file.clone(),
         net_join_token_cache: Arc::new(Mutex::new(None)),
         relay_root: run.relay_dir().to_path_buf(),
+        shared_mounts: shared_mounts.clone(),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -3452,6 +3483,14 @@ pub(crate) fn launch_session(
     // its own contract directory (`/sessions/<tag>`, measured: EACCES). With
     // the zygote seam unset this expression is exactly `session_dir.is_none()`.
     sb.seccomp_guest(session_dir.is_none() && zygote_app.is_none());
+    if let (Some((helper, mounts)), Some(dir), Some(uid)) =
+        (&shared_mounts, &direct_peer_sock_dir, primary_uid)
+    {
+        mounts
+            .expect(&dir.0.join(crate::shared_mount::SOCKET), &package, uid)
+            .map_err(Error::Io)?;
+        sb.shared_mount(helper, &dir.0);
+    }
     sb.inet_allowed(primary_internet);
     sb.with_shim(false);
     sb.ro_bind(&shims.art_shim, "/data/shim/libartshim.so");

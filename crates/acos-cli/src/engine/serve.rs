@@ -6151,10 +6151,23 @@ fn files_verb(
     allowed_roots: &[PathBuf],
 ) -> Result<Value, BackendError> {
     let op = match args.get("op").and_then(Value::as_str) {
-        Some(op @ ("push" | "pull" | "ls" | "rm" | "read")) => op,
+        Some(
+            op @ ("push"
+            | "pull"
+            | "ls"
+            | "rm"
+            | "read"
+            | "shared_put"
+            | "shared_ls"
+            | "shared_read"
+            | "shared_rm"),
+        ) => op,
         Some(other) => {
             return Err(files_invalid(
-                format!("unknown acos_files op `{other}`; expected push, pull, ls, rm or read"),
+                format!(
+                    "unknown acos_files op `{other}`; expected push, pull, ls, rm, read, shared_put, \
+                     shared_ls, shared_read or shared_rm"
+                ),
                 "op",
                 Some(json!(other)),
             ))
@@ -6165,9 +6178,6 @@ fn files_verb(
         Some(path) => path,
         None => return Err(files_invalid("acos_files needs a string `path`", "path", None)),
     };
-    let path = acos_protocol::AppDataPath::parse(raw_path).map_err(|reason| {
-        files_unsafe_path(reason, "path", allowed_roots)
-    })?;
     let overwrite = match args.get("overwrite") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
@@ -6208,14 +6218,14 @@ fn files_verb(
             ))
         }
     };
-    if matches!(op, "push" | "pull") && host_path.is_none() {
+    if matches!(op, "push" | "pull" | "shared_put") && host_path.is_none() {
         return Err(files_invalid(
             format!("acos_files {op} needs a string `host_path`"),
             "host_path",
             None,
         ));
     }
-    if matches!(op, "ls" | "rm" | "read") && host_path.is_some() {
+    if !matches!(op, "push" | "pull" | "shared_put") && host_path.is_some() {
         return Err(files_invalid(
             format!("acos_files {op} does not take `host_path`"),
             "host_path",
@@ -6228,6 +6238,9 @@ fn files_verb(
         hint: None,
         details: Some(json!({"field": "session_id"})),
     })?;
+    if op.starts_with("shared_") {
+        return files_shared_verb(op, raw_path, host_path, overwrite, data, allowed_roots);
+    }
     let package = session.package();
     if package.is_empty() {
         return Err(BackendError::Protocol {
@@ -6237,6 +6250,9 @@ fn files_verb(
             details: Some(json!({"field": "session_id"})),
         });
     }
+    let path = acos_protocol::AppDataPath::parse(raw_path).map_err(|reason| {
+        files_unsafe_path(reason, "path", allowed_roots)
+    })?;
     let guest_path = format!("/data/app-data/{package}/{}", path.as_str());
     let mut result = json!({
         "op": op,
@@ -6353,6 +6369,142 @@ fn files_verb(
             if let Some(reason) = facts.content_omitted {
                 result["content_omitted"] = json!(reason);
             }
+        }
+        _ => unreachable!(),
+    }
+    Ok(result)
+}
+
+fn parse_shared_path(raw: &str, allow_root: bool) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("shared storage path must not contain NUL".to_string());
+    }
+    if raw.starts_with('/') {
+        return Err(
+            "shared storage path must be relative to the shared storage root (`/storage/emulated/0`)"
+                .to_string(),
+        );
+    }
+    if raw.is_empty() || raw == "." {
+        if allow_root {
+            return Ok(String::new());
+        }
+        return Err("shared storage path must name a file or directory inside the shared volume"
+            .to_string());
+    }
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!(
+                "invalid shared storage path `{raw}`: empty, `.` and `..` components are refused"
+            ));
+        }
+        if part.len() > 255 {
+            return Err(format!(
+                "invalid shared storage path `{raw}`: a component is longer than 255 bytes"
+            ));
+        }
+        parts.push(part);
+    }
+    Ok(parts.join("/"))
+}
+
+fn files_shared_verb(
+    op: &str,
+    raw_path: &str,
+    host_path: Option<&str>,
+    overwrite: bool,
+    app_data: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<Value, BackendError> {
+    let rel = parse_shared_path(raw_path, op == "shared_ls")
+        .map_err(|reason| files_unsafe_path(reason, "path", allowed_roots))?;
+    let guest_path = if rel.is_empty() {
+        acos_services::shared_storage::GUEST_ROOT.to_string()
+    } else {
+        format!(
+            "{}/{}",
+            acos_services::shared_storage::GUEST_ROOT,
+            rel
+        )
+    };
+    let mut result = json!({
+        "op": op,
+        "scope": "shared",
+        "path": rel,
+        "guest_path": guest_path,
+    });
+    match op {
+        "shared_put" => {
+            let raw_host = host_path.expect("checked");
+            let canonical = acos_mcp::safety::validate_path(raw_host, allowed_roots).map_err(
+                |reason| {
+                    files_unsafe_path(
+                        format!("refusing host_path `{raw_host}`: {reason}"),
+                        "host_path",
+                        allowed_roots,
+                    )
+                },
+            )?;
+            if !canonical.is_file() {
+                return Err(files_invalid(
+                    format!("host_path `{raw_host}` is not a regular file"),
+                    "host_path",
+                    Some(json!(raw_host)),
+                ));
+            }
+            let facts = crate::engine::app_files::shared_put(
+                app_data,
+                &rel,
+                &canonical,
+                overwrite,
+            )
+            .map_err(|error| files_io(error, op, raw_path))?;
+            result["bytes"] = json!(facts.bytes);
+            result["sha256"] = json!(facts.sha256);
+            result["mode"] = json!(format!("{:04o}", facts.mode));
+            result["overwritten"] = json!(facts.overwritten);
+            result["overwrite"] = json!(overwrite);
+        }
+        "shared_ls" => {
+            let entries = crate::engine::app_files::shared_list(app_data, &rel)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            let count = entries.len();
+            let rows: Vec<Value> = entries
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "name": entry.name,
+                        "kind": entry.kind,
+                        "bytes": entry.bytes,
+                        "mode": format!("{:04o}", entry.mode),
+                    })
+                })
+                .collect();
+            result["entries"] = json!(rows);
+            result["count"] = json!(count);
+        }
+        "shared_read" => {
+            let facts = crate::engine::app_files::shared_read(app_data, &rel)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            result["bytes"] = json!(facts.bytes);
+            result["sha256"] = json!(facts.sha256);
+            result["mode"] = json!(format!("{:04o}", facts.mode));
+            result["content_inline_cap"] = json!(crate::engine::app_files::READ_INLINE_CAP);
+            match facts.content {
+                Some(content) => result["content"] = json!(content),
+                None => result["content"] = Value::Null,
+            }
+            if let Some(reason) = facts.content_omitted {
+                result["content_omitted"] = json!(reason);
+            }
+        }
+        "shared_rm" => {
+            let facts = crate::engine::app_files::shared_remove(app_data, &rel)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            result["removed"] = json!(true);
+            result["kind"] = json!(facts.kind);
+            result["bytes"] = json!(facts.bytes);
         }
         _ => unreachable!(),
     }

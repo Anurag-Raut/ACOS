@@ -4621,14 +4621,14 @@ impl AtmsService {
             }
             (AtmsInterface::ActivityManager, "finishAttachApplication") => {
                 let seq = args.first().and_then(Value::as_long).unwrap_or(0);
-                // The calling process is the one that just attached: the app
-                // thread it named is recorded, and the last attach that is not
-                // yet finished is that process (MPROC4 step 3b).
+                // The calling process is the unfinished attach with this start
+                // sequence. Two processes can attach at the same time, so the
+                // newest attach is only the fallback (MPROC4 step 3b).
                 let tag = state
                     .processes
                     .iter()
                     .filter(|p| !p.attached)
-                    .max_by_key(|p| p.attach_seq)
+                    .max_by_key(|p| (p.attach_seq == seq, p.attach_seq))
                     .map(|p| p.tag)
                     .unwrap_or(0);
                 let data = state.finish_attach_application_for(tag, seq)?;

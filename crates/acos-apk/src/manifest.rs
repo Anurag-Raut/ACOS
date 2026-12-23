@@ -176,6 +176,8 @@ pub struct ApplicationInfo {
     /// stock default is applied in [`Manifest::application_flags`], never here.
     pub has_code: Option<bool>,
     pub uses_cleartext_traffic: Option<bool>,
+    /// `android:requestLegacyExternalStorage`.
+    pub request_legacy_external_storage: Option<bool>,
     pub large_heap: Option<bool>,
     pub supports_rtl: Option<bool>,
     pub is_game: Option<bool>,
@@ -762,6 +764,7 @@ const APPLICATION_BOOLS: &[&str] = &[
     "resizeableActivity",
     "hasCode",
     "usesCleartextTraffic",
+    "requestLegacyExternalStorage",
     "largeHeap",
     "supportsRtl",
     "isGame",
@@ -793,6 +796,11 @@ fn parse_application(app: &XmlNode, package: &str, res: Option<&ResourceTable>) 
         resizeable_activity: bool_attr_resolved(app, "resizeableActivity", res),
         has_code: bool_attr_resolved(app, "hasCode", res),
         uses_cleartext_traffic: bool_attr_resolved(app, "usesCleartextTraffic", res),
+        request_legacy_external_storage: bool_attr_resolved(
+            app,
+            "requestLegacyExternalStorage",
+            res,
+        ),
         large_heap: bool_attr_resolved(app, "largeHeap", res),
         supports_rtl: bool_attr_resolved(app, "supportsRtl", res),
         is_game: bool_attr_resolved(app, "isGame", res),

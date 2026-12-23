@@ -18,6 +18,19 @@ Everything below either **widens a limit**, **redirects a root**, or **loads
 guest code**; each one is opt-in, and each one is a trust decision by whoever
 sets it.
 
+## Shared storage mount
+
+`acos-art storage-exec` adds one user namespace and one mount namespace around
+`bwrap` and needs no privilege. The user namespace maps only the caller's own
+uid and gid. The FUSE mount is `nosuid,nodev,noexec`, it is in no Host mount
+table, and it ends with the last process of the guest. The guest runs in a child
+user namespace without capabilities, holds no `/dev/fuse` descriptor and cannot
+unmount or mount. The server opens each path with `openat2(RESOLVE_BENEATH |
+RESOLVE_NO_SYMLINKS)` below the Session volume and refuses a name that walks.
+Links are refused. seccomp is unchanged. Landlock grants one more writable root,
+`/storage/emulated/0`. `crates/acos-art/tests/shared_mount.rs` proves these
+limits, also for a dead and for a slow server.
+
 ## Safety-relevant knobs
 
 | Knob | Scope | What it changes | Trust requirement / mitigation |

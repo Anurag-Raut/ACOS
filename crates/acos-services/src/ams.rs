@@ -3652,6 +3652,25 @@ impl AmsState {
                         // S3: a launch aimed at Google Play services / the Play
                         // Store that nothing handles is a probe answered absent.
                         self.note_gms_probe_intent(intent);
+                        if crate::intents::is_unsupported_picker_action(action) {
+                            if let Some(prompts) = self.prompts.as_ref() {
+                                if let Ok(mut prompts) = prompts.lock() {
+                                    prompts.record_unsupported_picker(
+                                        action,
+                                        crate::intents::now_ms(),
+                                    );
+                                }
+                            }
+                            return Err(ServiceError::IllegalState {
+                                component: "atms",
+                                detail: format!(
+                                    "{action} (directory tree picker) is unsupported: ACOS \
+                                     serves single files through ACTION_OPEN_DOCUMENT, \
+                                     ACTION_CREATE_DOCUMENT or PICK_IMAGES; no DocumentsUI tree \
+                                     provider is installed"
+                                ),
+                            });
+                        }
                         if crate::capability_prompts::settings_action_supported(action)
                             && self
                                 .manifests

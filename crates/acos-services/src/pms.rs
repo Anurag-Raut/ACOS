@@ -281,7 +281,11 @@ impl AppInfo {
             native_library_dir,
             uid,
             flags,
-            private_flags: 0,
+            private_flags: if manifest.application.request_legacy_external_storage == Some(true) {
+                PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE
+            } else {
+                0
+            },
             target_sdk,
             min_sdk: manifest.min_sdk.unwrap_or(26) as i32,
             process_name,
@@ -1724,6 +1728,8 @@ const PLATFORM_GUEST_APK: &str = "/system/framework/framework-res.apk";
 const PLATFORM_HOST_APK: &str = ".cache/boot/android-34/framework-res.apk";
 const FLAG_SYSTEM: i32 = 1;
 const PRIVATE_FLAG_PRIVILEGED: i32 = 1 << 3;
+/// `ApplicationInfo.PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE`.
+const PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE: i32 = 1 << 29;
 const PRIVATE_FLAG_SIGNED_WITH_PLATFORM_KEY: i32 = 1 << 20;
 
 /// The image's own `android` package, read from its `framework-res.apk` on the
@@ -2968,6 +2974,22 @@ impl PmsState {
             .collect()
     }
 
+    /// `(package, targetSdkVersion, requestLegacyExternalStorage)` of every
+    /// installed package: the manifest half of the scoped storage rules.
+    #[must_use]
+    pub fn storage_targets(&self) -> Vec<(String, i32, bool)> {
+        self.packages
+            .iter()
+            .map(|p| {
+                (
+                    p.app.package_name.clone(),
+                    p.app.target_sdk,
+                    p.app.private_flags & PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE != 0,
+                )
+            })
+            .collect()
+    }
+
     /// Republish [`Self::uid_grants`] into the session's permission table.
     ///
     /// Called whenever the installed set changes (first install, extra package):
@@ -2980,6 +3002,7 @@ impl PmsState {
         };
         if let Ok(mut store) = store.lock() {
             store.set_uid_grants(self.uid_grants());
+            store.set_storage_targets(self.storage_targets());
             store.set_microg_verified(self.microg_verified_grants());
         }
     }

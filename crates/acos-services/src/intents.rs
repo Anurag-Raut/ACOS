@@ -56,6 +56,10 @@ pub const CAPTURE_CLASS: &str = "com.acos.capture.Capture";
 pub const ACTION_OPEN_DOCUMENT: &str = "android.intent.action.OPEN_DOCUMENT";
 /// Storage Access Framework document create action.
 pub const ACTION_CREATE_DOCUMENT: &str = "android.intent.action.CREATE_DOCUMENT";
+/// Storage Access Framework directory tree action (not served by the file picker).
+pub const ACTION_OPEN_DOCUMENT_TREE: &str = "android.intent.action.OPEN_DOCUMENT_TREE";
+/// Android 13+ photo picker action (`MediaStore.ACTION_PICK_IMAGES`).
+pub const ACTION_PICK_IMAGES: &str = "android.provider.action.PICK_IMAGES";
 /// Generic content picker action.
 pub const ACTION_GET_CONTENT: &str = "android.intent.action.GET_CONTENT";
 /// Legacy gallery/content pick action.
@@ -83,8 +87,18 @@ pub const FLAG_GRANT_PREFIX_URI_PERMISSION: i32 = 0x0000_0080;
 pub fn is_picker_action(action: &str) -> bool {
     matches!(
         action,
-        ACTION_OPEN_DOCUMENT | ACTION_CREATE_DOCUMENT | ACTION_GET_CONTENT | ACTION_PICK
+        ACTION_OPEN_DOCUMENT
+            | ACTION_CREATE_DOCUMENT
+            | ACTION_GET_CONTENT
+            | ACTION_PICK
+            | ACTION_PICK_IMAGES
     )
+}
+
+/// True when `action` is a picker action whose result ACOS cannot serve.
+#[must_use]
+pub fn is_unsupported_picker_action(action: &str) -> bool {
+    action == ACTION_OPEN_DOCUMENT_TREE
 }
 
 /// Unwrap the target `Intent` from an `Intent.ACTION_CHOOSER` wrapper, if
@@ -375,7 +389,7 @@ pub fn capture_eligible(facts: &IntentFacts) -> bool {
             Some(uri) => uri.starts_with("http://") || uri.starts_with("https://"),
             None => false,
         },
-        ACTION_OPEN_DOCUMENT | ACTION_CREATE_DOCUMENT => true,
+        ACTION_OPEN_DOCUMENT | ACTION_CREATE_DOCUMENT | ACTION_PICK_IMAGES => true,
         ACTION_PICK | ACTION_GET_CONTENT => {
             !mime.is_empty()
                 || facts.data.is_some()
@@ -878,6 +892,28 @@ mod tests {
             json["scripted_result"]["data"],
             "content://com.acos.capture.images/pick.png"
         );
+    }
+
+    #[test]
+    fn photo_picker_is_captured_and_tree_picker_is_refused() {
+        let mut state = IntentState::new();
+        let pick_images = IntentFacts {
+            action: Some(ACTION_PICK_IMAGES.into()),
+            mime_type: Some("image/*".into()),
+            ..IntentFacts::default()
+        };
+        let captured = state
+            .capture(&pick_images, 0, 5, true, 20)
+            .expect("PICK_IMAGES is capture-eligible");
+        assert!(captured.is_picker());
+        assert_eq!(captured.picker_accept_hint().as_deref(), Some("image/*"));
+        let tree = IntentFacts {
+            action: Some(ACTION_OPEN_DOCUMENT_TREE.into()),
+            ..IntentFacts::default()
+        };
+        assert!(state.capture(&tree, 0, 6, true, 21).is_none());
+        assert!(is_unsupported_picker_action(ACTION_OPEN_DOCUMENT_TREE));
+        assert!(!is_unsupported_picker_action(ACTION_PICK_IMAGES));
     }
 
     #[test]

@@ -2386,7 +2386,7 @@ tools hold their state across `tools/call` requests:
 | `acos_key` | — | `{code}` |
 | `acos_swipe` | — | `{from,to,duration_ms}` |
 | `acos_logs` | — | guest log buffer |
-| `acos_files` | — | `push`/`pull`/`ls`/`rm`/`read` inside the app's private data directory |
+| `acos_files` | — | `push`/`pull`/`ls`/`rm`/`read` inside the app's private data directory; `shared_put`/`shared_ls`/`shared_read`/`shared_rm` on the shared volume |
 | `acos_status` | — | launched/stage/frames |
 | `acos_reset` | `reset` | recreate task state |
 | `acos_destroy` | `destroy` | drop the session |
