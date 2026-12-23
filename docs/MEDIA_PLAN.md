@@ -106,7 +106,7 @@ ACOS runs headless with no ALSA/PulseAudio/PipeWire hardware. The clean AOSP-fir
 
 - **Module ID**: `media.playback` (pending Open Decision D1; `media.session` remains separate and composes cleanly).
 - **Profiles**: `off` (default), `stub`, `scripted`, `real`.
-- **Attach**: `hot` for `stub`/`scripted`; `at-launch` (or `hot` with pre-registered JNI + lazy `.so` load) for `real`.
+- **Attach**: at launch when a spec names it, else once as `real` on the first call that needs it (`auto: first media.playback transaction`); see [`internals/decisions.md`](internals/decisions.md). An explicit `off` always wins.
 - **Declared budgets**: `off`: `0 MiB / 0 ms`; `stub`/`scripted`: `2 MiB / 5 ms`; `real`: `4 MiB / 15 ms` controller budget (+ lazy in-guest `libcodec2_soft_*.so` mmap/decode buffers ~12–28 MiB only when an app opens a decoder).
 - **Services provided**: `audio` (replaces `core` handler on attach), `media.audio_flinger`, `media.audio_policy`, `media.player`, `media.extractor`, `media.metrics`, `media.resource_manager`, `media.aaudio`, plus `MediaCodec` / `MediaCodecList` bridge.
 
