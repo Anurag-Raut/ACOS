@@ -827,6 +827,13 @@
           "type": "string"
         },
         {
+          "description": "The pinned WebView engine (`chrome-headless-shell`) could not be downloaded or verified before a `webview: real` session started. The message names the URL and the reason; `acos doctor --fetch-webview` installs it before the next launch.",
+          "enum": [
+            "WEBVIEW_ENGINE_UNAVAILABLE"
+          ],
+          "type": "string"
+        },
+        {
           "description": "METRO4: the React Native app reported a JS error (redbox / LogBox / `ExceptionsManager`). `error.details.js_error` carries name, message, frames (symbolicated when Metro or a source map was available) and the component stack.",
           "enum": [
             "JS_ERROR"

@@ -1,0 +1,43 @@
+version: 1
+name: webview-cost-normal
+description: >-
+  Cost probe: load a plain page without a shouldInterceptRequest override and
+  report page load and first frame timing markers.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: cost-normal}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "cost-normal done"}
+      timeout_ms: 20000
+  - assert_log:
+      tag: ACOSWvProvider
+      patterns:
+        - 'frame decoded view=1 [0-9]+x[0-9]+ seq=[0-9]+ bytes=[0-9]+'
+      timeout_ms: 15000

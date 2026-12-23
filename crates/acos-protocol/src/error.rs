@@ -309,6 +309,12 @@ pub enum ErrorCode {
     /// (fail closed, ADR-0030 amendment 3). The supervisor restarts `pasta`
     /// itself, so a retry after the relay is back succeeds.
     NetworkUnavailable,
+    /// The pinned WebView engine (`chrome-headless-shell`) could not be
+    /// downloaded or verified before a `webview: real` session started. The
+    /// message names the URL and the reason; `acos doctor --fetch-webview`
+    /// installs it before the next launch.
+    #[serde(rename = "WEBVIEW_ENGINE_UNAVAILABLE")]
+    WebViewEngineUnavailable,
     /// METRO4: the React Native app reported a JS error (redbox / LogBox /
     /// `ExceptionsManager`). `error.details.js_error` carries name, message,
     /// frames (symbolicated when Metro or a source map was available) and the
@@ -507,6 +513,7 @@ impl ErrorCode {
             ErrorCode::GuestExited => "GUEST_EXITED",
             ErrorCode::ZygoteDead => "ZYGOTE_DEAD",
             ErrorCode::NetworkUnavailable => "NETWORK_UNAVAILABLE",
+            ErrorCode::WebViewEngineUnavailable => "WEBVIEW_ENGINE_UNAVAILABLE",
             ErrorCode::JsError => "JS_ERROR",
             ErrorCode::BundleUnreachable => "BUNDLE_UNREACHABLE",
             ErrorCode::DaemonVersionMismatch => "DAEMON_VERSION_MISMATCH",
@@ -772,6 +779,9 @@ impl ErrorCode {
             ErrorCode::NetworkUnavailable => {
                 "The shared network relay (`acos-netd`) is down, so this session has no network. This is a host condition, not app behaviour: the guest's own failure (an exception in the app) is a different code. The relay supervisor restarts `pasta` on its next tick, so retry once it is back; `acos net status` reports `up`."
             }
+            ErrorCode::WebViewEngineUnavailable => {
+                "The pinned WebView engine (`chrome-headless-shell`) is not installed. The message names the download URL and the reason. Check the host network and retry, or run `acos doctor --fetch-webview` to download and verify it before launching `webview: real`; install the verified zip at `<cache>/engine/chrome-headless-shell-linux64.zip` to avoid the download."
+            }
             ErrorCode::JsError => {
                 "The React Native app threw: read error.details.js_error (name, message, frames, component_stack). Frames point at source when `symbolicated` is true; otherwise `symbolication_reason` says why (no Metro, no map). Fix the JS, then reload (`dev_server: {op: reload}` or `acos_service_ctl {module: react_native, op: reload}`) and assert `assert_js_error: {none: true}`."
             }
@@ -809,6 +819,7 @@ impl ErrorCode {
                 | ErrorCode::HostMemoryLimit
                 | ErrorCode::ZygoteDead
                 | ErrorCode::NetworkUnavailable
+                | ErrorCode::WebViewEngineUnavailable
                 | ErrorCode::HostMemoryLow
                 | ErrorCode::BundleUnreachable
         )
@@ -875,6 +886,7 @@ impl ErrorCode {
             | ErrorCode::HostMemoryLimit
             | ErrorCode::ZygoteDead
             | ErrorCode::NetworkUnavailable
+            | ErrorCode::WebViewEngineUnavailable
             | ErrorCode::BundleUnreachable
             | ErrorCode::HostMemoryLow => ErrorClass::HostGuard,
 
@@ -923,6 +935,7 @@ impl ErrorCode {
             | ErrorCode::HostDiskFull
             | ErrorCode::HostMemoryLimit
             | ErrorCode::HostMemoryLow
+            | ErrorCode::WebViewEngineUnavailable
             | ErrorCode::PlaceholderContent
             | ErrorCode::BundleUnreachable
             | ErrorCode::UntrustedApkNotCertified => Status::Blocked,
@@ -1228,6 +1241,7 @@ pub const ALL_ERROR_CODES: &[ErrorCode] = &[
     ErrorCode::GuestExited,
     ErrorCode::ZygoteDead,
     ErrorCode::NetworkUnavailable,
+    ErrorCode::WebViewEngineUnavailable,
     ErrorCode::JsError,
     ErrorCode::BundleUnreachable,
     ErrorCode::DaemonVersionMismatch,
@@ -1303,6 +1317,7 @@ pub const EXISTING_CRATE_CODES: &[&str] = &[
     "HOST_MEMORY_LIMIT",
     "SECCOMP_UNAVAILABLE",
     "GUEST_EXITED",
+    "WEBVIEW_ENGINE_UNAVAILABLE",
 ];
 
 #[cfg(test)]
@@ -1364,6 +1379,15 @@ mod tests {
             "SECCOMP_UNAVAILABLE"
         );
         assert_eq!(ErrorCode::GuestExited.as_str(), "GUEST_EXITED");
+        assert_eq!(
+            ErrorCode::WebViewEngineUnavailable.as_str(),
+            "WEBVIEW_ENGINE_UNAVAILABLE"
+        );
+        assert!(ErrorCode::WebViewEngineUnavailable.retryable());
+        assert_eq!(
+            ErrorCode::WebViewEngineUnavailable.class(),
+            ErrorClass::HostGuard
+        );
     }
 
     #[test]

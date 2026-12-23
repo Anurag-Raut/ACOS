@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 
 use crate::broker::{Broker, Session};
 use crate::error::{Error, Result};
+use crate::view::bridge::{BridgeEvent, CALL_PROMPT};
 use crate::view::{base64_encode, truncate, Viewport};
 use crate::wire::{
     err_response, event, ok_response, read_frame, write_frame, Blob, ErrorBody, Frame,
@@ -1008,6 +1009,9 @@ impl Conn {
                         view.install_deferred_view()?;
                     }
                     apply_create_settings(view)?;
+                    if req.get("javascriptInterfaces").is_some() {
+                        self.ensure_bridge_pump(view);
+                    }
                     apply_create_interfaces(view)?;
                     if deferred {
                         view.finish_deferred_init()?;
@@ -1267,6 +1271,7 @@ impl Conn {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        self.ensure_bridge_pump(&view);
                         view.add_javascript_interface(name, &methods)?;
                         Ok(Outcome::Value(
                             json!({"view": view_id, "name": name, "methods": methods}),
@@ -1276,6 +1281,114 @@ impl Conn {
                         let name = req["name"].as_str().unwrap_or("");
                         view.remove_javascript_interface(name)?;
                         Ok(Outcome::Value(json!({"view": view_id, "name": name})))
+                    }
+                    "view.addWebMessageListener" => {
+                        let name = req["name"].as_str().ok_or_else(|| {
+                            Error::proto(code::BAD_REQUEST, "addWebMessageListener needs name")
+                        })?;
+                        let rules: Vec<String> = req["allowedOriginRules"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|r| r.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.ensure_bridge_pump(&view);
+                        view.add_message_listener(name, &rules)?;
+                        Ok(Outcome::Value(json!({"view": view_id, "name": name})))
+                    }
+                    "view.removeWebMessageListener" => {
+                        let name = req["name"].as_str().ok_or_else(|| {
+                            Error::proto(code::BAD_REQUEST, "removeWebMessageListener needs name")
+                        })?;
+                        view.remove_message_listener(name)?;
+                        Ok(Outcome::Value(json!({"view": view_id, "name": name})))
+                    }
+                    "view.replyToListener" => {
+                        let name = req["name"].as_str().unwrap_or("");
+                        let context_id = req["contextId"].as_i64().ok_or_else(|| {
+                            Error::proto(code::BAD_REQUEST, "replyToListener needs contextId")
+                        })?;
+                        let data = req["data"].as_str().unwrap_or("");
+                        let delivered = view.reply_to_listener(name, context_id, data)?;
+                        Ok(Outcome::Value(
+                            json!({"view": view_id, "delivered": delivered}),
+                        ))
+                    }
+                    "view.addDocumentStartScript" => {
+                        let script = req["script"].as_str().ok_or_else(|| {
+                            Error::proto(code::BAD_REQUEST, "addDocumentStartScript needs script")
+                        })?;
+                        let rules: Vec<String> = req["allowedOriginRules"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|r| r.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.ensure_bridge_pump(&view);
+                        let identifier = view.add_start_script(script, &rules)?;
+                        Ok(Outcome::Value(
+                            json!({"view": view_id, "identifier": identifier}),
+                        ))
+                    }
+                    "view.removeDocumentStartScript" => {
+                        let identifier = req["identifier"].as_u64().ok_or_else(|| {
+                            Error::proto(
+                                code::BAD_REQUEST,
+                                "removeDocumentStartScript needs identifier",
+                            )
+                        })?;
+                        view.remove_start_script(identifier)?;
+                        Ok(Outcome::Value(
+                            json!({"view": view_id, "identifier": identifier}),
+                        ))
+                    }
+                    "webmessage.createChannel" => {
+                        let (first, second) = view.create_message_channel();
+                        Ok(Outcome::Value(json!({
+                            "view": view_id, "ports": [first, second]
+                        })))
+                    }
+                    "webmessage.postToMainFrame" => {
+                        self.ensure_bridge_pump(&view);
+                        let data = req["data"].as_str().unwrap_or("");
+                        let target_origin = req["targetOrigin"].as_str().unwrap_or("*");
+                        let ports = req["ports"].as_array().cloned().unwrap_or_default();
+                        let delivered = view.port_op(
+                            "message",
+                            &json!({"data": data, "targetOrigin": target_origin, "ports": ports}),
+                        )?;
+                        Ok(Outcome::Value(
+                            json!({"view": view_id, "delivered": delivered}),
+                        ))
+                    }
+                    "webmessage.portPost" => {
+                        self.ensure_bridge_pump(&view);
+                        let port = req["port"].as_str().unwrap_or("");
+                        let data = req["data"].as_str().unwrap_or("");
+                        let ports = req["ports"].as_array().cloned().unwrap_or_default();
+                        let delivered = view.port_op(
+                            "post",
+                            &json!({"port": port, "data": data, "ports": ports}),
+                        )?;
+                        Ok(Outcome::Value(
+                            json!({"view": view_id, "delivered": delivered}),
+                        ))
+                    }
+                    "webmessage.portStart" => {
+                        self.ensure_bridge_pump(&view);
+                        let port = req["port"].as_str().unwrap_or("");
+                        let started = view.port_op("start", &json!({"port": port}))?;
+                        Ok(Outcome::Value(json!({"view": view_id, "started": started})))
+                    }
+                    "webmessage.portClose" => {
+                        self.ensure_bridge_pump(&view);
+                        let port = req["port"].as_str().unwrap_or("");
+                        let closed = view.port_op("close", &json!({"port": port}))?;
+                        Ok(Outcome::Value(json!({"view": view_id, "closed": closed})))
                     }
                     "view.history" => {
                         let action = req["action"].as_str().unwrap_or("back");
@@ -1490,6 +1603,125 @@ impl Conn {
         }
     }
 
+    fn ensure_bridge_pump(self: &Arc<Self>, view: &Arc<crate::view::View>) {
+        let Some(lane) = view.open_bridge_lane() else {
+            return;
+        };
+        let conn = Arc::clone(self);
+        let view = Arc::clone(view);
+        let handle = std::thread::Builder::new()
+            .name(format!("wv-bridge-{}", view.id))
+            .spawn(move || conn.bridge_loop(view, lane));
+        if let Ok(h) = handle {
+            if let Ok(mut pumps) = self.pumps.lock() {
+                pumps.push(h);
+            }
+        }
+    }
+
+    fn bridge_loop(
+        self: &Arc<Self>,
+        view: Arc<crate::view::View>,
+        lane: Arc<crate::cdp::EventQueue>,
+    ) {
+        while !self.closed() && !view.closed.load(Ordering::SeqCst) {
+            let item = match lane.pop_item(Duration::from_millis(200)) {
+                Some(crate::cdp::QueueItem::Event(ev)) => ev,
+                Some(_) => continue,
+                None => continue,
+            };
+            let Some(event) = view.bridge_event(&item) else {
+                continue;
+            };
+            match event {
+                BridgeEvent::Call {
+                    name,
+                    method,
+                    args,
+                    call_id,
+                } => {
+                    let conn = Arc::clone(self);
+                    let view = Arc::clone(&view);
+                    std::thread::Builder::new()
+                        .name("wv-jsi".into())
+                        .spawn(move || {
+                            let args = serde_json::to_string(&args).unwrap_or_else(|_| "[]".into());
+                            let answer = conn.host_request(
+                                "js.call",
+                                json!({"view": view.id, "name": name, "method": method,
+                                       "argsJson": args, "callId": call_id}),
+                            );
+                            match answer {
+                                Ok(a) => view.answer_js_call(
+                                    call_id,
+                                    a["resultJson"].as_str(),
+                                    a["error"].as_str(),
+                                ),
+                                Err(e) => view.answer_js_call(
+                                    call_id,
+                                    None,
+                                    Some(&e.to_string()),
+                                ),
+                            }
+                        })
+                        .ok();
+                }
+                BridgeEvent::Dialog {
+                    kind,
+                    message,
+                    default_prompt,
+                    ..
+                } => {
+                    if let Some(call_id) = message.strip_prefix(CALL_PROMPT) {
+                        let deadline = Instant::now() + HOST_REQUEST_TIMEOUT + Duration::from_secs(5);
+                        let reply = loop {
+                            if let Some(reply) = view.take_js_answer(call_id) {
+                                break reply;
+                            }
+                            if Instant::now() >= deadline || self.closed() {
+                                break json!({"error": "js.call TIMEOUT"}).to_string();
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        };
+                        let _ = view.close_dialog(true, &reply);
+                    } else {
+                        let _ = view.close_dialog(true, &default_prompt);
+                        self.send_event(
+                            "render.invalidated",
+                            json!({"view": view.id, "reason": "load"}),
+                        );
+                    }
+                    let _ = kind;
+                }
+                BridgeEvent::ListenerMessage {
+                    listener,
+                    data,
+                    context_id,
+                    origin,
+                    is_main_frame,
+                } => {
+                    self.send_event(
+                        "webmessage.received",
+                        json!({
+                            "view": view.id, "listener": listener, "data": data,
+                            "origin": origin, "isMainFrame": is_main_frame,
+                            "contextId": context_id,
+                        }),
+                    );
+                }
+                BridgeEvent::PortMessage(payload) => {
+                    self.send_event(
+                        "webmessage.portMessage",
+                        json!({
+                            "view": view.id, "port": payload["port"], "type": payload["type"],
+                            "data": payload["data"], "ports": payload["ports"],
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
     fn pump_loop(self: &Arc<Self>, view: Arc<crate::view::View>) {
         let mut last_render_event = Instant::now() - Duration::from_secs(1);
         while !self.closed() && !view.closed.load(Ordering::SeqCst) {
@@ -1582,25 +1814,18 @@ impl Conn {
                             );
                         }
                     }
-                    crate::view::ViewEvent::BindingCalled {
-                        name,
-                        payload,
-                        execution_context_id,
-                    } => {
-                        if name == "__acos_jsi" {
-                            let conn = Arc::clone(self);
-                            let view = Arc::clone(&view);
-                            std::thread::Builder::new()
-                                .name("wv-jsi".into())
-                                .spawn(move || {
-                                    conn.handle_binding_call(
-                                        &view,
-                                        &payload,
-                                        execution_context_id,
-                                    )
-                                })
-                                .ok();
-                        }
+                    crate::view::ViewEvent::CookieLeaked { url } => {
+                        eprintln!(
+                            "acos-webview: WARNING: {}",
+                            json!({
+                                "warning": "cookie_leaked_in_websocket_handshake",
+                                "view": view.id, "url": url
+                            })
+                        );
+                        self.send_event(
+                            "view.cookieLeaked",
+                            json!({"view": view.id, "url": url}),
+                        );
                     }
                     crate::view::ViewEvent::NewWindow {
                         target_id,
@@ -1664,6 +1889,7 @@ impl Conn {
                         frame_id,
                         headers,
                         is_asset,
+                        is_redirect,
                     } => {
                         if view.mixed_content_blocked(&url, &resource_type, &frame_id) {
                             let _ = view.fail_request(&request_id, "ERR_BLOCKED_BY_CLIENT");
@@ -1707,52 +1933,13 @@ impl Conn {
                                     headers,
                                     is_asset,
                                     guest_scheme,
+                                    is_redirect,
                                 );
                                 conn.intercepts.fetch_sub(1, Ordering::SeqCst);
                             })
                             .ok();
                     }
                 }
-            }
-        }
-    }
-
-    /// A page called `window.<iface>.<method>(…)`: forward as `js.call` and
-    /// resolve the page-side promise with the provider's answer.
-    fn handle_binding_call(
-        &self,
-        view: &Arc<crate::view::View>,
-        payload: &str,
-        execution_context_id: Option<i64>,
-    ) {
-        let Ok(v) = serde_json::from_str::<Value>(payload) else {
-            return;
-        };
-        let name = v["name"].as_str().unwrap_or("").to_string();
-        let method = v["method"].as_str().unwrap_or("").to_string();
-        let call_id = v["callId"].as_str().unwrap_or("").to_string();
-        let args = serde_json::to_string(&v["args"].clone()).unwrap_or_else(|_| "[]".into());
-        let answer = self.host_request(
-            "js.call",
-            json!({"view": view.id, "name": name, "method": method, "argsJson": args, "callId": call_id}),
-        );
-        match answer {
-            Ok(a) => {
-                let result = a["resultJson"].as_str().map(str::to_string);
-                let _ = view.resolve_js_call(
-                    &call_id,
-                    result.as_deref(),
-                    a["error"].as_str(),
-                    execution_context_id,
-                );
-            }
-            Err(e) => {
-                let _ = view.resolve_js_call(
-                    &call_id,
-                    None,
-                    Some(&e.to_string()),
-                    execution_context_id,
-                );
             }
         }
     }
@@ -2017,12 +2204,17 @@ impl Conn {
         headers: Value,
         is_asset: bool,
         guest_scheme: bool,
+        is_redirect: bool,
     ) {
+        let is_main_frame = view.is_main_frame_request(&resource_type, &frame_id);
+        let has_gesture = view.has_user_gesture();
         let answer = self.host_request(
             "req.intercept",
             json!({
                 "view": view.id, "requestId": request_id, "url": url, "method": method,
                 "headers": &headers, "resourceType": resource_type, "isAsset": is_asset,
+                "frameId": frame_id, "isForMainFrame": is_main_frame,
+                "hasGesture": has_gesture, "isRedirect": is_redirect,
             }),
         );
         let result = match answer {
@@ -2057,9 +2249,14 @@ impl Conn {
                     return;
                 };
                 let status = result["status"].as_u64().unwrap_or(200) as u16;
-                let mime = result["mime"]
-                    .as_str()
-                    .unwrap_or("application/octet-stream");
+                let mime = result["mime"].as_str().filter(|m| !m.is_empty());
+                let encoding = result["encoding"].as_str().filter(|e| !e.is_empty());
+                let content_type = mime.map(|mime| match encoding {
+                    Some(encoding) if !mime.to_ascii_lowercase().contains("charset=") => {
+                        format!("{mime}; charset={encoding}")
+                    }
+                    _ => mime.to_string(),
+                });
                 let mut headers = result["headers"].clone();
                 if url.starts_with("file://")
                     && view.allow_file_access_from_file_urls() != Some(true)
@@ -2071,7 +2268,15 @@ impl Conn {
                         });
                     }
                 }
-                let _ = view.fulfill(&request_id, &bytes, status, mime, headers);
+                let reason = result["reason"].as_str().filter(|r| !r.is_empty());
+                let _ = view.fulfill(
+                    &request_id,
+                    &bytes,
+                    status,
+                    reason,
+                    content_type.as_deref(),
+                    headers,
+                );
             }
             "fail" => {
                 let reason = result["reason"].as_str().unwrap_or("ERR_FAILED");

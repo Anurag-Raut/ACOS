@@ -407,7 +407,7 @@ fn engine_gate() {
     );
     let round = guest.call(
         "view.evaluateJavascript",
-        json!({"view": 1, "script": "window.acosEcho.echo('ping').then(r => r[0])"}),
+        json!({"view": 1, "script": "window.acosEcho.echo('ping')[0]"}),
     );
     assert_eq!(
         round["valueJson"],
@@ -429,15 +429,15 @@ fn engine_gate() {
     );
     assert_eq!(calls[0]["method"], json!("echo"));
     assert_eq!(calls[0]["argsJson"], json!("[\"ping\"]"));
-    // A provider-side error must reject the page promise, not resolve it.
+    // A provider-side error must surface as a synchronous throw, not resolve.
     let failed = guest.call(
         "view.evaluateJavascript",
-        json!({"view": 1, "script": "window.acosEcho.fail().then(() => 'resolved', e => 'rejected:' + e.message)"}),
+        json!({"view": 1, "script": "(() => { try { window.acosEcho.fail(); return 'resolved'; } catch (e) { return 'rejected:' + e.message; } })()"}),
     );
     assert_eq!(
         failed["valueJson"],
         json!("\"rejected:JS_EXCEPTION: asked to fail\""),
-        "provider errors must reject the promise: {failed}"
+        "provider errors must throw synchronously: {failed}"
     );
     report["gate_b_page_to_host"] = json!({"value": round["valueJson"], "jsCall": calls[0],
         "errorPropagation": failed["valueJson"]});
