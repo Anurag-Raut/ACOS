@@ -6162,17 +6162,19 @@ fn sample_bind_block(
 
 /// Check `sample` with [`sample_bind_block`]'s rule and read C1 under the same
 /// compositor lock. A window that closes after the check can therefore not
-/// change the pixels or the metadata a reply pairs with the tree.
+/// change the pixels or the metadata a reply pairs with the tree. The
+/// foreground tag is read under that lock too: a process that took the
+/// foreground and drew while this waited must be seen.
 fn read_bound<T>(
     live: &acos_services::registry::LiveHandles,
     sample: &ProbeSample,
     read: impl FnOnce(&acos_services::surface_client::SurfaceState) -> T,
 ) -> (Option<&'static str>, T) {
+    let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
     let foreground = live
         .top_process
         .load(std::sync::atomic::Ordering::Relaxed);
-    let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
-    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
     let block = match &sample.windows {
         Some(windows) => {
             acos_services::window_bind::tree_bind_block(windows, foreground, &wms, &state)
@@ -8519,11 +8521,6 @@ fn wait_for_event_settled(
     // shortcut (see [`UnhandledSettleGate`]), so a sample taken before the UI
     // thread ran the handler can never bind. `None` = not an unhandled input.
     unhandled_ack_floor: Option<u64>,
-    // REL3H: the newest C1 capture's pixel hash **at publish**, used only when
-    // the caller has no pre-action capture of its own (`previous_fnv: None`,
-    // e.g. after a `pixels:false` launch). The unhandled-input branch measures
-    // `pixels_changed` against it instead of inventing a value.
-    entry_fnv: Option<u64>,
     // REL3I3: `(delivered token, removal mark)`. A dialog's Back destroys the
     // window it was delivered to: the app never traverses (its views are
     // unchanged), so no guest draw follows the press, while the composite still
@@ -8913,7 +8910,7 @@ fn wait_for_event_settled(
                         // fail that claim on a measured `false` rather than a
                         // hard-coded one. No pre-action capture (a tree request)
                         // keeps the established conservative `true` = no claim.
-                        let pixels_changed = match previous_fnv.or(entry_fnv) {
+                        let pixels_changed = match previous_fnv {
                             None => true,
                             Some(previous) => {
                                 let current = {
@@ -9191,10 +9188,8 @@ fn wait_for_settled_observation(
     await_tree: Option<&serde_json::Value>,
     // REL3H/REL3H2: the gesture's own acks said nothing consumed it (input
     // verbs only; every tree/launch caller passes `None`), with the probe
-    // sequence that was current when the last ack arrived, and the pixel hash the
-    // unhandled branch measures against when the caller has no capture of its own.
+    // sequence that was current when the last ack arrived.
     unhandled_ack_floor: Option<u64>,
-    entry_fnv: Option<u64>,
     // REL3I3: `(delivered token, removal mark)` for an input action. When the
     // window this input went to is removed during the wait, the removal is the
     // draw (the composite changes with no guest traversal), so the step may bind
@@ -9218,7 +9213,6 @@ fn wait_for_settled_observation(
             publish_epoch_ms,
             await_tree,
             unhandled_ack_floor,
-            entry_fnv,
             window_removal,
             window_reshown,
         );
@@ -12776,7 +12770,6 @@ fn interactive_serve(
                         None,
                         None,
                         None,
-                        None,
                     );
                     match settled {
                         SettleEnd::Settled(settled) => {
@@ -14589,6 +14582,18 @@ fn interactive_serve(
                         continue;
                     }
                 }
+                // The pixels `settle.pixels_changed` is measured against. A strict
+                // input whose session has no capture yet (a `pixels:false`
+                // launch) takes one here, so the claim is always measured. Every
+                // later action compares with the capture before it. `fast` makes
+                // no pixel claim and pays nothing. It runs before the publish time is
+                // taken, so a draw during the capture is never the action's draw.
+                let baseline_fnv = last_capture_fnv.or_else(|| {
+                    (mode == SettleMode::Strict).then(|| {
+                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+                        state.capture_latest().map(|capture| capture.fnv1a)
+                    })?
+                });
                 let baseline_probe = latest_probe(probe_state);
                 let publish_epoch_ms = host_ms();
                 let p0 = baseline_probe.as_ref().map(|p| p.seq).unwrap_or(0);
@@ -14629,16 +14634,6 @@ fn interactive_serve(
                         ack_wait.as_millis()
                     ),
                 );
-                // PERF4: the fallback pre-action pixels are NOT captured here.
-                // They used to be, and the cost was a full composite of the
-                // display (`capture_latest`: every visible layer's buffer copied
-                // and hashed, 1080x2400) on every action whose caller had no
-                // capture of its own — i.e. every tap after a `pixels:false`
-                // reply, which is the whole M8 form loop and any agent that does
-                // not ask for pixels. Measured on the bench's form-fast loop:
-                // 8.7-9.2 ms per tap (`diagnosis/tap-split-*.txt`), the entire
-                // v0.3.0 M8 regression. See `unhandled_entry_fnv` below for where
-                // the value is taken now and why moving it changes nothing.
                 if cmd == "key" {
                     if let Some(reply) = key_code.and_then(|code| recents_key_reply(cmd, code)) {
                         protocol_write(&reply);
@@ -14932,33 +14927,6 @@ fn interactive_serve(
                         .map(|sample| sample.seq)
                         .unwrap_or(p0)
                 });
-                // REL3H's fallback pre-action pixels, taken here instead of at
-                // publish (PERF4; see the publish site for the measured 9 ms).
-                //
-                // What the value is for: the unhandled-input branch reports
-                // `pixels_changed` against it instead of inventing one, so an
-                // `expect_change: true` claim on a tap nothing consumed fails on
-                // a *measured* false. The branch can only bind a sample whose
-                // draw predates the publish (that is what makes the gesture
-                // unhandled: no draw followed it), so when no C1 store has
-                // landed since `g0` the composite in C1 is still the pre-action
-                // screen, byte for byte — the same value the old code captured
-                // before publishing, just read later. If a store *did* land, the
-                // pre-action screen is gone; the old comparison would then have
-                // reported a change by construction (current != entry, unless a
-                // redraw reproduced the same pixels), and `None` makes the branch
-                // report exactly that: the conservative `true`, no claim.
-                // The capture is skipped entirely when the branch cannot be
-                // reached (fast mode never sets `unhandled_ack_floor`; a handled
-                // gesture never does) and when the caller supplied its own
-                // pre-action capture.
-                let entry_fnv = match (unhandled_ack_floor, last_capture_fnv) {
-                    (Some(_), None) if latest_generation(live) == g0 => {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|capture| capture.fnv1a)
-                    }
-                    _ => None,
-                };
                 // BACKSETTLE: the window forest as it is **now** - every ack of
                 // this gesture has arrived (the collect above returned), so a
                 // top-window change observed later is this gesture's, and one
@@ -14981,24 +14949,28 @@ fn interactive_serve(
                         settle_deadline,
                         g0,
                         p0,
-                        last_capture_fnv,
+                        baseline_fnv,
                         mode,
                         baseline_probe.clone(),
                         publish_epoch_ms,
                         None,
                         unhandled_ack_floor,
-                        entry_fnv,
                         (!is_home_key && injected.token.0 != 0)
                             .then_some((injected.token, removal_mark)),
                         window_reshown.clone(),
                     );
-                    let bound = match settled {
+                    let mut bound = match settled {
                         SettleEnd::Settled(bound) if !bound.timing.task_finished => bound,
                         other => break (other, None),
                     };
                     let (block, frame) =
                         read_bound(live, &bound.probe, |state| state.capture_latest());
                     let Some(reason) = block else {
+                        if mode == SettleMode::Strict {
+                            bound.timing.pixels_changed = baseline_fnv
+                                .zip(frame.as_ref())
+                                .map(|(before, frame)| frame.fnv1a != before);
+                        }
                         break (SettleEnd::Settled(bound), frame);
                     };
                     if Instant::now() >= settle_deadline {

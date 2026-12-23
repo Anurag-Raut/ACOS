@@ -266,7 +266,6 @@ impl Scene {
             action.publish_ms,
             None,
             None,
-            None,
             action.removal,
             None,
         )
@@ -712,5 +711,38 @@ fn a_window_that_closes_after_the_wait_blocks_the_capture() {
         assert_eq!(frame.map(|f| f.layer_id), Some(dialog.ui.1));
         s.close(&dialog);
         assert_eq!(read(&s).0, Some(WINDOW_UNDRAWN), "{}", mode.as_str());
+    }
+}
+
+/// Another process takes the foreground and draws while the reply waits for
+/// C1. The check must use the foreground of the pixels it reads.
+#[test]
+fn a_foreground_change_during_the_lock_wait_blocks_the_capture() {
+    for mode in BOTH {
+        let mut s = Scene::new();
+        let app = s.session(0);
+        let mut a = s.first_screen(app);
+        let tap = s.act();
+        s.draw(&mut a);
+        s.sample(0, "a pressed", &[&a]);
+        let SettleEnd::Settled(settled) = s.settle(mode, &tap) else {
+            panic!("{} did not bind the app", mode.as_str());
+        };
+        let other = s.session(1);
+        let mut b = s.open(other, "Other");
+        s.draw(&mut b);
+        let (live, probe) = (&s.live, &settled.probe);
+        let block = std::thread::scope(|scope| {
+            let c1 = live.compositor.lock().unwrap();
+            let reader = scope.spawn(|| read_bound(live, probe, |_| ()).0);
+            while live.wms.try_lock().is_ok() {
+                std::thread::yield_now();
+            }
+            live.top_process
+                .store(1, std::sync::atomic::Ordering::Relaxed);
+            drop(c1);
+            reader.join().expect("reader")
+        });
+        assert_eq!(block, Some(FOREGROUND_CHANGED), "{}", mode.as_str());
     }
 }
