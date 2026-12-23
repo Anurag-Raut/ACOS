@@ -82,3 +82,21 @@ fn a_foreign_package_name_and_an_unmodelled_call_are_refused() {
         "{error:?}"
     );
 }
+
+/// `MediaRouter` reads the A2DP state from `IAudioService` when the app creates it,
+/// also in a session without `media.playback`.
+#[test]
+fn the_core_audio_service_reports_no_a2dp_output() {
+    let mut session = session(Profile::Off);
+    let host = session.host_mut();
+    let interface = "android.media.IAudioService";
+    let binder = host.check_service("audio").expect("lookup").expect("audio");
+    let method = host.method(interface, "isBluetoothA2dpOn").expect("method").clone();
+    let mut data = codec::build_request(interface, &method, &[]).expect("request");
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    host.transact(binder, method.code, &mut data, &mut reply, 0).expect("isBluetoothA2dpOn");
+    reply.set_data_position(0);
+    assert_eq!(reply.read_int32().expect("exception word"), 0);
+    assert!(!reply.read_bool().expect("bool"));
+}

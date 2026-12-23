@@ -3497,6 +3497,7 @@ impl ServiceObject for AudioService {
             }
             // The built-in speaker route without Bluetooth is the only one a
             // Session has, so the observer is never called.
+            "isBluetoothA2dpOn" => vec![Value::Bool(false)],
             "startWatchingRoutes" => vec![Value::TypedObject(Parcelable::ordered(
                 "android.media.AudioRoutesInfo",
                 vec![Value::Str(None), Value::Int(0)],
