@@ -2202,6 +2202,10 @@ pub struct PendingLaunch {
     /// Cross-process launches targeting tag 0 (`caller_tag != Some(0)`) still
     /// need host delivery because tag 0's guest never marshalled them locally.
     pub caller_tag: Option<u32>,
+    /// `ActivityRecord.launchedFromUid`: the uid of the process that asked.
+    pub launched_from_uid: i32,
+    /// `ActivityRecord.mShareIdentity`: `ActivityOptions.setShareIdentityEnabled`.
+    pub share_identity: bool,
     /// Saved instance state the relaunched activity restores.
     pub state: Option<Bundle>,
     /// Persistent saved state the relaunched activity restores.
@@ -3016,7 +3020,30 @@ impl AmsState {
         result_who: Option<String>,
         caller_tag: Option<u32>,
     ) -> Result<i32> {
-        self.start_activity_origin_tagged(
+        self.start_activity_with_caller_options(
+            intent,
+            start_flags,
+            result_to,
+            request_code,
+            result_who,
+            caller_tag,
+            false,
+        )
+    }
+
+    /// [`Self::start_activity_with_caller`] with the launch's share-identity option.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_activity_with_caller_options(
+        &mut self,
+        intent: &IntentFacts,
+        start_flags: i32,
+        result_to: u64,
+        request_code: i32,
+        result_who: Option<String>,
+        caller_tag: Option<u32>,
+        share_identity: bool,
+    ) -> Result<i32> {
+        self.start_activity_origin_tagged_options(
             intent,
             start_flags,
             result_to,
@@ -3024,6 +3051,7 @@ impl AmsState {
             result_who,
             LaunchOrigin::Guest,
             caller_tag,
+            share_identity,
         )
     }
 
@@ -3050,6 +3078,30 @@ impl AmsState {
             result_who,
             origin,
             caller_tag,
+        )
+    }
+
+    /// Full activity-start implementation with explicit `origin` and `caller_tag`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_activity_origin_tagged(
+        &mut self,
+        intent: &IntentFacts,
+        start_flags: i32,
+        result_to: u64,
+        request_code: i32,
+        result_who: Option<String>,
+        origin: LaunchOrigin,
+        caller_tag: Option<u32>,
+    ) -> Result<i32> {
+        self.start_activity_origin_tagged_options(
+            intent,
+            start_flags,
+            result_to,
+            request_code,
+            result_who,
+            origin,
+            caller_tag,
+            false,
         )
     }
 
@@ -3306,6 +3358,8 @@ impl AmsState {
             result_who: None,
             origin: LaunchOrigin::Host,
             caller_tag: None,
+            launched_from_uid: crate::permissions::SYSTEM_UID as i32,
+            share_identity: false,
             state: None,
             persistent_state: None,
         });
@@ -3321,7 +3375,7 @@ impl AmsState {
 
     /// Full activity-start implementation with explicit `origin` and `caller_tag`.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_activity_origin_tagged(
+    pub fn start_activity_origin_tagged_options(
         &mut self,
         intent: &IntentFacts,
         start_flags: i32,
@@ -3330,6 +3384,7 @@ impl AmsState {
         result_who: Option<String>,
         origin: LaunchOrigin,
         caller_tag: Option<u32>,
+        share_identity: bool,
     ) -> Result<i32> {
         check_start_flags(start_flags, intent.flags)?;
         let only_if_needed = start_flags & START_FLAG_ONLY_IF_NEEDED != 0;
@@ -3662,6 +3717,13 @@ impl AmsState {
             result_who,
             origin,
             caller_tag,
+            launched_from_uid: match origin {
+                LaunchOrigin::Guest => {
+                    i32::try_from(acos_parcel::calling_uid()).unwrap_or(crate::atms::INVALID_UID)
+                }
+                LaunchOrigin::Host => crate::permissions::SYSTEM_UID as i32,
+            },
+            share_identity,
             state: None,
             persistent_state: None,
         });
@@ -5029,6 +5091,8 @@ pub struct StartActivityArgs {
     pub request_code: usize,
     /// `startFlags` (`int`).
     pub flags: usize,
+    /// `bOptions` (`Bundle`, a typed object).
+    pub options: usize,
 }
 
 /// Argument positions for `startActivity`/`startActivityWithFeature`/
@@ -5053,6 +5117,7 @@ pub fn start_activity_args(interface: &str, method: &str) -> Option<StartActivit
         result_who: 5 + base,
         request_code: 6 + base,
         flags: 7 + base,
+        options: 9 + base,
     })
 }
 
@@ -5163,6 +5228,19 @@ fn ordered_broadcast_unsupported() -> ServiceError {
     }
 }
 
+/// The `Bundle` a nullable typed-object argument carries.
+fn typed_bundle_at(args: &[Value], index: usize) -> Option<Bundle> {
+    match args.get(index) {
+        Some(Value::Bundle(bundle)) => bundle.clone(),
+        Some(Value::TypedObject(Parcelable::Ordered { class, values }))
+            if class == "android.os.Bundle" =>
+        {
+            values.first().and_then(Value::as_bundle).cloned()
+        }
+        _ => None,
+    }
+}
+
 /// Decode an `Intent` argument, or `None` when `value` does not hold one.
 pub(crate) fn intent_from_value(value: &Value) -> Option<IntentFacts> {
     value
@@ -5229,13 +5307,21 @@ pub fn dispatch_with_caller(
             let result_who = value(positions.result_who)
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let code = match state.start_activity_with_caller(
+            let share_identity = typed_bundle_at(args, positions.options)
+                .and_then(|bundle| {
+                    bundle
+                        .get("android:activity.shareIdentity")
+                        .and_then(Value::as_bool)
+                })
+                .unwrap_or(false);
+            let code = match state.start_activity_with_caller_options(
                 &intent,
                 start_flags,
                 result_to,
                 request_code,
                 result_who,
                 caller_tag,
+                share_identity,
             ) {
                 Ok(code) => code,
                 Err(ServiceError::IllegalState { .. }) => START_NOT_FOUND,

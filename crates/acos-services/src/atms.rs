@@ -329,6 +329,9 @@ pub const SCREEN_ORIENTATION_FULL_USER: i32 = 13;
 /// Locked to the current rotation.
 pub const SCREEN_ORIENTATION_LOCKED: i32 = 14;
 
+/// `Process.INVALID_UID`.
+pub const INVALID_UID: i32 = -1;
+
 /// Whether `requested_orientation` is a valid API 34 orientation constant.
 ///
 /// `SCREEN_ORIENTATION_UNSET` (-2) is an internal sentinel, not an app request;
@@ -422,6 +425,16 @@ pub struct ActivityRecord {
     pub result_delivered: bool,
     /// `IActivityClientController.onBackPressed` arrived for this token (ROT7).
     pub back_pressed: bool,
+    /// `ActivityRecord.launchedFromUid` (`Process.INVALID_UID` when unknown).
+    pub launched_from_uid: i32,
+    /// `ActivityRecord.mShareIdentity` (`ActivityOptions.setShareIdentityEnabled`).
+    pub share_identity: bool,
+    /// `ActivityRecord.mShowWhenLocked`.
+    pub show_when_locked: bool,
+    /// `ActivityRecord.mTurnScreenOn`.
+    pub turn_screen_on: bool,
+    /// `ActivityRecord.mEnableRecentsScreenshot`.
+    pub recents_screenshot_enabled: bool,
 }
 
 impl ActivityRecord {
@@ -443,6 +456,11 @@ impl ActivityRecord {
             result_data: None,
             result_delivered: false,
             back_pressed: false,
+            launched_from_uid: INVALID_UID,
+            share_identity: false,
+            show_when_locked: false,
+            turn_screen_on: false,
+            recents_screenshot_enabled: true,
         }
     }
 }
@@ -1479,7 +1497,13 @@ impl AtmsState {
         let index = if let Some(index) = self.activities.iter().position(|a| a.token == token) {
             index
         } else {
-            self.activities.push(ActivityRecord::new(token, activity));
+            let launch = self.ams.launch_facts_for(token);
+            let mut record = ActivityRecord::new(token, activity);
+            if let Some(facts) = launch {
+                record.launched_from_uid = facts.launched_from_uid;
+                record.share_identity = facts.share_identity;
+            }
+            self.activities.push(record);
             self.activities.len() - 1
         };
         self.seed_activity_orientation(token);
@@ -1690,6 +1714,10 @@ impl AtmsState {
         let mut adopted = ActivityRecord::new(token, name.clone());
         if let Some(task_id) = adopted_task {
             adopted.task_id = task_id;
+        }
+        if let Some(facts) = self.ams.launch_facts_for(token) {
+            adopted.launched_from_uid = facts.launched_from_uid;
+            adopted.share_identity = facts.share_identity;
         }
         self.activities.push(adopted);
         self.seed_activity_orientation(token);
@@ -2139,6 +2167,64 @@ impl AtmsState {
             ));
         }
         Ok(self.current_requested_orientation(token))
+    }
+
+    fn live_activity_index(&mut self, token: u64) -> Option<usize> {
+        if token == 0 {
+            return None;
+        }
+        let index = self
+            .activities
+            .iter()
+            .position(|a| a.token == token)
+            .or_else(|| {
+                if self.adopt_activity(token) {
+                    self.activities.iter().position(|a| a.token == token)
+                } else {
+                    None
+                }
+            })?;
+        let record = &self.activities[index];
+        if record.finished || record.lifecycle == ActivityLifecycle::Destroyed {
+            return None;
+        }
+        Some(index)
+    }
+
+    /// `IActivityClientController.setShowWhenLocked`.
+    pub fn set_show_when_locked(&mut self, token: u64, show_when_locked: bool) {
+        if let Some(index) = self.live_activity_index(token) {
+            self.activities[index].show_when_locked = show_when_locked;
+        }
+    }
+
+    /// `IActivityClientController.setTurnScreenOn`.
+    pub fn set_turn_screen_on(&mut self, token: u64, turn_screen_on: bool) {
+        if let Some(index) = self.live_activity_index(token) {
+            self.activities[index].turn_screen_on = turn_screen_on;
+        }
+    }
+
+    /// `IActivityClientController.setRecentsScreenshotEnabled`.
+    pub fn set_recents_screenshot_enabled(&mut self, token: u64, enabled: bool) {
+        if let Some(index) = self.live_activity_index(token) {
+            self.activities[index].recents_screenshot_enabled = enabled;
+        }
+    }
+
+    /// Resolve `IActivityClientController.getLaunchedFromUid(IBinder token)`.
+    pub fn get_launched_from_uid(&mut self, token: u64, caller_uid: u32) -> i32 {
+        let Some(index) = self.live_activity_index(token) else {
+            return INVALID_UID;
+        };
+        let record = &self.activities[index];
+        let internal = crate::permissions::app_id(caller_uid) == crate::permissions::SYSTEM_UID;
+        let own = u32::try_from(record.launched_from_uid).ok() == Some(caller_uid);
+        if internal || record.share_identity || own {
+            record.launched_from_uid
+        } else {
+            INVALID_UID
+        }
     }
 
     /// Report `activityResumed`.
@@ -4724,6 +4810,32 @@ impl AtmsService {
                 )?;
                 Vec::new()
             }
+            (AtmsInterface::ClientController, "getLaunchedFromUid") => {
+                let token = binder_u64(args.first());
+                vec![Value::Int(
+                    state.get_launched_from_uid(token, acos_parcel::calling_uid()),
+                )]
+            }
+            (AtmsInterface::ClientController, "setShowWhenLocked") => {
+                let token = binder_u64(args.first());
+                let show_when_locked = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                state.set_show_when_locked(token, show_when_locked);
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "setTurnScreenOn") => {
+                let token = binder_u64(args.first());
+                let turn_screen_on = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                state.set_turn_screen_on(token, turn_screen_on);
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "setRecentsScreenshotEnabled") => {
+                let token = binder_u64(args.first());
+                let enabled = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+                state.set_recents_screenshot_enabled(token, enabled);
+                Vec::new()
+            }
+            (AtmsInterface::ClientController, "reportActivityFullyDrawn")
+            | (AtmsInterface::ClientController, "overridePendingTransition") => Vec::new(),
             (AtmsInterface::ClientController, "getRequestedOrientation") => {
                 let token = binder_u64(args.first());
                 let requested = state.requested_orientation(
