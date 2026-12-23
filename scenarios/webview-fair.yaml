@@ -133,7 +133,7 @@ steps:
   - assert_log:
       tag: ACOSWvProvider
       patterns:
-        - 'frame decoded view=2 [0-9]+x[0-9]+ seq=[2-9][0-9]* bytes=[0-9]+'
+        - 'frame decoded view=2 [0-9]+x[0-9]+ (seq=[2-9]|seq=[1-9][0-9]+) bytes=[0-9]+'
       since_previous_step: true
       timeout_ms: 30000
   # A's page is still a live page: its viewport arm answers after the tap.
