@@ -614,6 +614,7 @@ impl Relay {
             .arg("acos-session");
         cmd.args(argv);
         cmd.stdin(stdin_f).stdout(stdout_f).stderr(stderr_f);
+        cmd.process_group(0);
         if die_with_relay.unwrap_or(true) {
             // The guest dies with the supervisor (`PR_SET_PDEATHSIG` is not
             // available through `unshare`, so the supervisor kills it explicitly

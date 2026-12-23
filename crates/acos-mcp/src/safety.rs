@@ -21,7 +21,7 @@ pub const DEFAULT_MAX_ARG_CHARS: usize = 8 * 1024;
 /// writes `out/counter` means *its own* directory, and the server resolves it
 /// against wherever it was started. A relative path is therefore refused with
 /// the absolute path the server would have used, so the agent can decide.
-pub const PATH_ARG_FIELDS: &[&str] = &["apk", "scenario", "artifacts", "host_path", "from_file"];
+pub const PATH_ARG_FIELDS: &[&str] = &["apk", "test_apk", "scenario", "artifacts", "host_path", "from_file"];
 
 /// The first relative path argument in `args`: `(field, raw, resolved)`.
 #[must_use]

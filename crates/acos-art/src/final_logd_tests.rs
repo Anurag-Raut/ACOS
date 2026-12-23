@@ -13,8 +13,8 @@
         let dir = std::env::temp_dir().join(format!("final-logd-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let logs = vec![
-            crate::LogEntry { prio: 6, tag: "a".into(), message: "first kept".into(), ts_ms: 0 },
-            crate::LogEntry { prio: 7, tag: "b".into(), message: "last".into(), ts_ms: 0 },
+            crate::LogEntry { prio: 6, tag: "a".into(), message: "first kept".into(), ts_ms: 0, pid: 0 },
+            crate::LogEntry { prio: 7, tag: "b".into(), message: "last".into(), ts_ms: 0, pid: 0 },
         ];
         write_final_logd(&dir, &logs, 7);
         let text = std::fs::read_to_string(dir.join(FINAL_LOGD_FILE)).unwrap();

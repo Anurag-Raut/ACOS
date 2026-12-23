@@ -882,6 +882,36 @@ impl OpenUrlOutcome {
     }
 }
 
+/// Why `am start` cannot start an activity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellStartError {
+    /// The named component is not declared, or it is disabled
+    /// (`START_CLASS_NOT_FOUND`).
+    NoSuchClass { package: String, class: String },
+    /// No exported activity matches the implicit intent
+    /// (`START_INTENT_NOT_RESOLVED`).
+    Unresolved,
+    /// The activity is not exported and the shell uid does not own it.
+    NotExported { package: String, class: String },
+    /// The activity asks its callers for an app permission the shell never holds.
+    NeedsPermission {
+        package: String,
+        class: String,
+        permission: String,
+    },
+}
+
+/// What a shell start did, as `ActivityManager.START_*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellStartOutcome {
+    pub package: String,
+    pub class: String,
+    /// [`START_SUCCESS`], [`START_TASK_TO_FRONT`] or [`START_DELIVERED_TO_TOP`].
+    pub start_result: i32,
+    /// The activity token that receives the start.
+    pub token: u64,
+}
+
 /// A declared activity/service/receiver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredComponent {
@@ -1378,6 +1408,59 @@ impl ManifestDb {
         out
     }
 
+    /// Resolve an activity for the adb shell uid, which owns no app: the target
+    /// must be declared, enabled and exported. Among several implicit matches the
+    /// most specific filter wins, then the first installed package.
+    pub fn resolve_shell_activity(
+        &self,
+        intent: &IntentFacts,
+    ) -> std::result::Result<DeclaredComponent, ShellStartError> {
+        let app_permission = |name: &String| !name.starts_with("android.permission.");
+        let enabled = |c: &DeclaredComponent| {
+            self.package(&c.package)
+                .is_some_and(|record| !record.disabled.contains(&c.class))
+        };
+        if let Some((package, class)) = &intent.component {
+            let component = self
+                .component_by_class(package, class, ComponentKind::Activity)
+                .filter(enabled)
+                .ok_or_else(|| ShellStartError::NoSuchClass {
+                    package: package.clone(),
+                    class: class.clone(),
+                })?;
+            if !component.exported {
+                return Err(ShellStartError::NotExported {
+                    package: component.package,
+                    class: component.class,
+                });
+            }
+            if let Some(permission) = component.permission.clone().filter(app_permission) {
+                return Err(ShellStartError::NeedsPermission {
+                    package: component.package,
+                    class: component.class,
+                    permission,
+                });
+            }
+            return Ok(component);
+        }
+        let open = |c: &DeclaredComponent| {
+            c.exported && enabled(c) && !c.permission.as_ref().is_some_and(app_permission)
+        };
+        let specificity = |c: &DeclaredComponent| {
+            c.filters
+                .iter()
+                .filter(|f| f.matches(intent))
+                .map(|f| f.specificity(intent))
+                .max()
+        };
+        self.matching_activities(intent)
+            .into_iter()
+            .filter(open)
+            .rev()
+            .max_by_key(specificity)
+            .ok_or(ShellStartError::Unresolved)
+    }
+
     /// Resolve an activity via explicit component or implicit filter.
     pub fn resolve_activity(&self, intent: &IntentFacts) -> Result<DeclaredComponent> {
         self.resolve_component(intent, ComponentKind::Activity)
@@ -1645,6 +1728,10 @@ fn launch_mode_code(mode: Option<&str>) -> i32 {
 
 /// `ActivityManager.START_SUCCESS`.
 pub const START_SUCCESS: i32 = 0;
+/// `ActivityManager.START_TASK_TO_FRONT`.
+pub const START_TASK_TO_FRONT: i32 = 2;
+/// `ActivityManager.START_DELIVERED_TO_TOP`.
+pub const START_DELIVERED_TO_TOP: i32 = 3;
 /// `ActivityManager.START_CANCELED`.
 pub const START_CANCELED: i32 = 2;
 /// `ActivityManager.START_INTENT_NOT_RESOLVED` (`FIRST_START_FATAL_ERROR_CODE + 9 = -91`),
@@ -2251,6 +2338,44 @@ impl BroadcastSender {
         Self {
             uid: crate::permissions::SYSTEM_UID,
             package: "android".to_string(),
+        }
+    }
+}
+
+/// The uid of `com.android.shell`.
+pub const SHELL_UID: u32 = 2000;
+
+impl From<&acos_protocol::LaunchIntent> for IntentFacts {
+    fn from(intent: &acos_protocol::LaunchIntent) -> Self {
+        use acos_protocol::ExtraValue;
+        Self {
+            action: intent.action.clone(),
+            data: intent.data.clone(),
+            mime_type: intent.mime_type.clone(),
+            flags: intent.flags,
+            package: intent.package.clone(),
+            component: intent
+                .component_parts()
+                .map(|(package, class)| (package.to_string(), class.to_string())),
+            categories: intent.categories.clone(),
+            extras: intent
+                .extras
+                .iter()
+                .map(|(key, value)| {
+                    let extra = match value {
+                        ExtraValue::String(v) => Extra::String(v.clone()),
+                        ExtraValue::Int(v) => Extra::Int(*v),
+                        ExtraValue::Long(v) => Extra::Long(*v),
+                        ExtraValue::Float(v) => Extra::Dynamic(crate::value::DynamicValue::Float(*v)),
+                        ExtraValue::Double(v) => Extra::Dynamic(crate::value::DynamicValue::Double(*v)),
+                        ExtraValue::Boolean(v) => Extra::Bool(*v),
+                        ExtraValue::StringArray(v) => Extra::Strings(v.clone()),
+                        ExtraValue::Parcelable(_) => Extra::Present,
+                    };
+                    (key.clone(), extra)
+                })
+                .collect(),
+            ..Self::default()
         }
     }
 }
@@ -2956,6 +3081,92 @@ impl AmsState {
             LaunchOrigin::Host,
             None,
         )
+    }
+
+    /// The live activities of every task, front task first, top activity first.
+    #[must_use]
+    pub fn activity_stack(&self) -> Vec<(i32, Vec<(String, String)>)> {
+        self.tasks
+            .iter()
+            .rev()
+            .map(|task| {
+                let activities = task
+                    .activities
+                    .iter()
+                    .rev()
+                    .filter_map(|token| {
+                        self.activities.iter().find(|a| a.token == *token && !a.finished)
+                    })
+                    .map(|a| (a.package.clone(), a.class.clone()))
+                    .collect();
+                (task.id, activities)
+            })
+            .filter(|(_, activities): &(i32, Vec<_>)| !activities.is_empty())
+            .collect()
+    }
+
+    /// `am start`: start `intent` as the adb shell and say which of the three
+    /// outcomes happened. Nothing is captured: an intent no exported activity
+    /// handles is an error, as on a device.
+    ///
+    /// `am` always adds `NEW_TASK`. AOSP then reuses the task with the target's
+    /// affinity, while [`Self::start_activity_origin_tagged`] only reuses a task
+    /// whose root is the target. So a start into the package that already owns
+    /// the front task drops the flag, unless it names the task root again without
+    /// data (which only brings the task forward) or clears the task.
+    pub fn start_activity_from_shell(
+        &mut self,
+        intent: &IntentFacts,
+    ) -> Result<std::result::Result<ShellStartOutcome, ShellStartError>> {
+        let component = match self.manifests.resolve_shell_activity(intent) {
+            Ok(component) => component,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        let live = |token: u64| self.activities.iter().find(|a| a.token == token && !a.finished);
+        let front = self.tasks.last();
+        let front_task = front.map(|task| task.id);
+        let front_root = front
+            .and_then(|task| task.activities.first().copied())
+            .and_then(live);
+        let same_package = front_root.is_some_and(|a| a.package == component.package);
+        let target = self
+            .manifests
+            .resolve_activity_alias(&component.package, &component.class);
+        let is_root =
+            front_root.is_some_and(|a| a.package == component.package && a.class == target);
+        let plain = intent.data.is_none() && intent.mime_type.is_none();
+        let class = if is_root && plain { target } else { component.class.clone() };
+        let mut intent = intent.clone();
+        intent.component = Some((component.package.clone(), class));
+        intent.flags |= NEW_TASK;
+        if same_package && !(is_root && plain) && intent.flags & (CLEAR_TASK | MULTIPLE_TASK) == 0 {
+            intent.flags &= !NEW_TASK;
+        }
+        let launches = self.pending_launches.len();
+        let delivered = self.new_intents.len();
+        let resumes = self.pending_resumes.len();
+        self.start_activity_from_host(&intent, 0, 0, -1)?;
+        let (start_result, token) = if self.pending_launches.len() > launches {
+            (START_SUCCESS, self.pending_launches[launches].token)
+        } else if self.new_intents.len() > delivered {
+            (START_DELIVERED_TO_TOP, self.new_intents[delivered].0)
+        } else if self.pending_resumes.len() > resumes {
+            let token = self.pending_resumes[resumes];
+            if self.tasks.last().map(|task| task.id) == front_task {
+                self.pending_resumes.truncate(resumes);
+            }
+            (START_TASK_TO_FRONT, token)
+        } else {
+            return Err(ServiceError::Internal(
+                "a shell start produced no launch, new intent or resume".into(),
+            ));
+        };
+        Ok(Ok(ShellStartOutcome {
+            package: component.package,
+            class: component.class,
+            start_result,
+            token,
+        }))
     }
 
     /// [`Self::start_activity`] with the AIDL `resultWho` string.

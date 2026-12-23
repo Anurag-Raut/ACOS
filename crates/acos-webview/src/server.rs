@@ -1684,7 +1684,7 @@ impl Conn {
                             continue;
                         }
                         if !guest_scheme && !view.intercepts_all() {
-                            let _ = view.continue_request(&request_id);
+                            let _ = view.continue_request(&request_id, &headers);
                             continue;
                         }
                         if self.intercepts.fetch_add(1, Ordering::SeqCst) >= MAX_INTERCEPTS {
@@ -1798,7 +1798,14 @@ impl Conn {
                 ),
             ));
         }
-        let ctx = session.context_id.clone();
+        if op == "cookie.setAccept" {
+            let accept = req["accept"].as_bool().ok_or_else(|| {
+                Error::proto(code::BAD_REQUEST, "cookie.setAccept needs accept")
+            })?;
+            self.broker.set_accept_cookies(&browser, session, accept)?;
+            return Ok(Outcome::Value(json!({"accept": accept})));
+        }
+        let ctx = session.cookie_context();
         match op {
             "cookie.get" => {
                 let url = req["url"].as_str().ok_or_else(|| {
@@ -1893,7 +1900,7 @@ impl Conn {
                     if !matches {
                         continue;
                     }
-                    self.delete_cookie(&browser, session, &cookie)?;
+                    self.delete_cookie(&browser, session, &ctx, &cookie)?;
                     removed += 1;
                 }
                 Ok(Outcome::Value(json!({"ok": true, "removed": removed})))
@@ -1935,6 +1942,7 @@ impl Conn {
         &self,
         browser: &Arc<crate::broker::Browser>,
         session: &Arc<Session>,
+        ctx: &str,
         cookie: &Value,
     ) -> Result<()> {
         let existing_session = session
@@ -1942,14 +1950,14 @@ impl Conn {
             .lock()
             .expect("views")
             .values()
-            .next()
+            .find(|v| v.context_id == ctx)
             .map(|v| v.cdp_session.clone());
         let (cdp_session, temp_target) = match existing_session {
             Some(s) => (s, None),
             None => {
                 let target = browser.cdp.call(
                     "Target.createTarget",
-                    json!({"url": "about:blank", "browserContextId": session.context_id}),
+                    json!({"url": "about:blank", "browserContextId": ctx}),
                     None,
                     browser.call_timeout,
                 )?;
@@ -2014,7 +2022,7 @@ impl Conn {
             "req.intercept",
             json!({
                 "view": view.id, "requestId": request_id, "url": url, "method": method,
-                "headers": headers, "resourceType": resource_type, "isAsset": is_asset,
+                "headers": &headers, "resourceType": resource_type, "isAsset": is_asset,
             }),
         );
         let result = match answer {
@@ -2073,7 +2081,7 @@ impl Conn {
                 if guest_scheme {
                     let _ = view.fail_request(&request_id, "ERR_ACCESS_DENIED");
                 } else {
-                    let _ = view.continue_request(&request_id);
+                    let _ = view.continue_request(&request_id, &headers);
                 }
             }
         }

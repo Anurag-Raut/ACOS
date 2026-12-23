@@ -187,6 +187,42 @@ impl Browser {
         Ok(())
     }
 
+    pub(crate) fn clear_cookies(&self, context_id: &str) -> Result<()> {
+        self.cdp.call(
+            "Storage.clearCookies",
+            json!({"browserContextId": context_id}),
+            None,
+            self.call_timeout,
+        )?;
+        Ok(())
+    }
+
+    /// Copy every cookie of one browser context into another.
+    fn copy_cookies(&self, from: &str, to: &str) -> Result<()> {
+        let res = self.cdp.call(
+            "Storage.getCookies",
+            json!({"browserContextId": from}),
+            None,
+            self.call_timeout,
+        )?;
+        let cookies: Vec<Value> = res["cookies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(cookie_param)
+            .collect();
+        if cookies.is_empty() {
+            return Ok(());
+        }
+        self.cdp.call(
+            "Storage.setCookies",
+            json!({"cookies": cookies, "browserContextId": to}),
+            None,
+            self.call_timeout,
+        )?;
+        Ok(())
+    }
+
     pub fn alive(&self) -> bool {
         !self.cdp.exited()
     }
@@ -199,6 +235,31 @@ impl Browser {
     pub fn memory(&self) -> MemoryReport {
         process_tree(self.cdp.pid())
     }
+}
+
+/// A `Storage.getCookies` entry as `Storage.setCookies` input. A host-only cookie
+/// goes back through `url`, because `domain` would widen it to subdomains.
+fn cookie_param(cookie: &Value) -> Value {
+    let mut out = json!({});
+    for key in [
+        "name", "value", "path", "secure", "httpOnly", "sameSite", "priority", "sourceScheme",
+        "sourcePort", "partitionKey",
+    ] {
+        if let Some(value) = cookie.get(key) {
+            out[key] = value.clone();
+        }
+    }
+    if cookie["session"].as_bool() != Some(true) {
+        out["expires"] = cookie["expires"].clone();
+    }
+    let domain = cookie["domain"].as_str().unwrap_or("");
+    if domain.starts_with('.') {
+        out["domain"] = json!(domain);
+    } else {
+        let scheme = if cookie["secure"].as_bool() == Some(true) { "https" } else { "http" };
+        out["url"] = json!(format!("{scheme}://{domain}/"));
+    }
+    out
 }
 
 /// Memory of the engine tree. PSS is the number that matters (shared pages are
@@ -321,7 +382,21 @@ pub struct PopupState {
     pub preinitialized: bool,
 }
 
+/// `CookieManager.setAcceptCookie` for one Session.
+#[derive(Default)]
+struct CookiePolicy {
+    /// Cookies are off. The app's own `CookieManager` calls use this browser
+    /// context, which no page ever runs in.
+    jar_context: Option<String>,
+    /// A service or shared worker started while cookies were on. DevTools cannot
+    /// take cookies away from it, so turning them off is refused.
+    worker_started: bool,
+    /// Service workers that started while cookies were off, still paused.
+    paused_workers: Vec<String>,
+}
+
 pub struct Session {
+    cookies: Mutex<CookiePolicy>,
     pub id: String,
     pub context_id: String,
     pub views: Mutex<HashMap<i64, Arc<View>>>,
@@ -335,6 +410,35 @@ pub struct Session {
 }
 
 impl Session {
+    /// The browser context that answers the app's `CookieManager` calls.
+    pub fn cookie_context(&self) -> String {
+        let policy = self.cookies.lock().expect("cookie policy");
+        policy
+            .jar_context
+            .clone()
+            .unwrap_or_else(|| self.context_id.clone())
+    }
+
+    /// Start `view` with the Session's cookie policy.
+    fn apply_cookie_policy(&self, view: &View) -> Result<()> {
+        let policy = self.cookies.lock().expect("cookie policy");
+        if policy.jar_context.is_some() {
+            view.set_cookies_blocked(true)?;
+            view.set_discard_cookies(true);
+        }
+        Ok(())
+    }
+
+    fn live_views(&self) -> Vec<Arc<View>> {
+        self.views
+            .lock()
+            .expect("views")
+            .values()
+            .filter(|view| !view.closed.load(Ordering::SeqCst))
+            .cloned()
+            .collect()
+    }
+
     pub fn view(&self, id: i64) -> Option<Arc<View>> {
         self.views.lock().expect("views").get(&id).cloned()
     }
@@ -452,7 +556,39 @@ fn spawn_root_router(
                     if child_session.is_empty() || target_id.is_empty() {
                         continue;
                     }
-                    if info["type"].as_str() != Some("page") {
+                    let kind = info["type"].as_str().unwrap_or("");
+                    if matches!(kind, "service_worker" | "shared_worker") {
+                        let owner = sessions
+                            .lock()
+                            .expect("sessions")
+                            .values()
+                            .find(|s| info["browserContextId"].as_str() == Some(&s.context_id))
+                            .cloned();
+                        if let Some(session) = owner {
+                            let mut policy = session.cookies.lock().expect("cookie policy");
+                            if policy.jar_context.is_none() {
+                                policy.worker_started = true;
+                            } else {
+                                eprintln!(
+                                    "acos-webview: UNSUPPORTED: session {}: {kind} refused while \
+                                     CookieManager.setAcceptCookie(false) is active",
+                                    session.id
+                                );
+                                if kind == "service_worker" {
+                                    policy.paused_workers.push(child_session.to_string());
+                                } else {
+                                    let _ = browser.cdp.call(
+                                        "Target.closeTarget",
+                                        json!({"targetId": target_id}),
+                                        None,
+                                        Duration::from_secs(5),
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if kind != "page" {
                         let _ = browser.cdp.call(
                             "Runtime.runIfWaitingForDebugger",
                             json!({}),
@@ -524,8 +660,15 @@ fn spawn_root_router(
                         );
                         continue;
                     };
+                    let cookies_blocked = session
+                        .cookies
+                        .lock()
+                        .expect("cookie policy")
+                        .jar_context
+                        .is_some();
                     if view.support_multiple_windows() {
-                        let settings = match view.arm_popup_paused(child_session) {
+                        let settings = match view.arm_popup_paused(child_session, cookies_blocked)
+                        {
                             Ok(settings) => settings,
                             Err(_) => {
                                 let _ = browser.cdp.call(
@@ -572,7 +715,7 @@ fn spawn_root_router(
                             }));
                         }
                     } else {
-                        let _ = view.arm_popup_paused(child_session);
+                        let _ = view.arm_popup_paused(child_session, cookies_blocked);
                         let _ = browser.cdp.call(
                             "Runtime.runIfWaitingForDebugger",
                             json!({}),
@@ -1025,8 +1168,12 @@ impl Broker {
             .get(id)
             .map(|s| s.generation != browser.generation)
             .unwrap_or(false);
+        let mut cookies = CookiePolicy::default();
         if stale {
-            sessions.remove(id);
+            let old = sessions.remove(id);
+            if old.is_some_and(|s| s.cookie_context() != s.context_id) {
+                cookies.jar_context = Some(browser.create_context()?);
+            }
         } else if let Some(s) = sessions.get(id) {
             return Ok(Arc::clone(s));
         }
@@ -1042,6 +1189,7 @@ impl Broker {
             browser.call_timeout,
         );
         let session = Arc::new(Session {
+            cookies: Mutex::new(cookies),
             id: id.to_string(),
             context_id,
             views: Mutex::new(HashMap::new()),
@@ -1054,6 +1202,92 @@ impl Broker {
         sessions.insert(id.to_string(), Arc::clone(&session));
         self.touch();
         Ok(session)
+    }
+
+    /// `CookieManager.setAcceptCookie` for one Session.
+    ///
+    /// Off: every page of the Session is blocked first, then the cookies move to
+    /// a second browser context that serves the app's own `CookieManager` calls,
+    /// so nothing is left for a page to send or read. On: the cookies move back
+    /// before the pages are released. A failure leaves the previous state active.
+    pub fn set_accept_cookies(
+        &self,
+        browser: &Arc<Browser>,
+        session: &Arc<Session>,
+        accept: bool,
+    ) -> Result<()> {
+        let mut policy = session.cookies.lock().expect("cookie policy");
+        if accept == policy.jar_context.is_none() {
+            return Ok(());
+        }
+        let page = &session.context_id;
+        let views = session.live_views();
+        let Some(jar) = policy.jar_context.clone() else {
+            if policy.worker_started {
+                return Err(Error::proto(
+                    code::UNSUPPORTED,
+                    "CookieManager.setAcceptCookie(false): a service worker or shared worker \
+                     already started in this Session, and its cookies cannot be turned off",
+                ));
+            }
+            let jar = browser.create_context()?;
+            let block = || -> Result<()> {
+                for view in &views {
+                    view.set_cookies_blocked(true)?;
+                }
+                browser.copy_cookies(page, &jar)?;
+                browser.clear_cookies(page)
+            };
+            if let Err(e) = block() {
+                for view in &views {
+                    let _ = view.set_cookies_blocked(false);
+                }
+                let _ = browser.copy_cookies(&jar, page);
+                let _ = browser.dispose_context(&jar);
+                return Err(e);
+            }
+            for view in &views {
+                view.set_discard_cookies(true);
+            }
+            policy.jar_context = Some(jar);
+            return Ok(());
+        };
+        for view in &views {
+            view.set_discard_cookies(false);
+        }
+        let restore = || -> Result<()> {
+            browser.clear_cookies(page)?;
+            browser.copy_cookies(&jar, page)?;
+            for view in &views {
+                view.set_cookies_blocked(false)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = restore() {
+            for view in &views {
+                let _ = view.set_cookies_blocked(true);
+                view.set_discard_cookies(true);
+            }
+            return Err(e);
+        }
+        policy.jar_context = None;
+        for worker in std::mem::take(&mut policy.paused_workers) {
+            policy.worker_started = true;
+            let _ = browser.cdp.call(
+                "Runtime.runIfWaitingForDebugger",
+                json!({}),
+                Some(&worker),
+                Duration::from_secs(5),
+            );
+            let _ = browser.cdp.call(
+                "Target.detachFromTarget",
+                json!({"sessionId": worker}),
+                None,
+                Duration::from_secs(5),
+            );
+        }
+        let _ = browser.dispose_context(&jar);
+        Ok(())
     }
 
     pub fn session(&self, id: &str) -> Option<Arc<Session>> {
@@ -1075,6 +1309,10 @@ impl Broker {
             }
             if let Ok(browser) = self.browser() {
                 self.sync_gate_views(&browser);
+                let jar = session.cookie_context();
+                if jar != session.context_id {
+                    let _ = browser.dispose_context(&jar);
+                }
                 let _ = browser.dispose_context(&session.context_id);
             }
         }
@@ -1172,6 +1410,10 @@ impl Broker {
         let view = View::create(Arc::clone(&browser), &session.context_id, id, viewport)?;
         session.insert(Arc::clone(&view))?;
         self.open_views.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = session.apply_cookie_policy(&view) {
+            let _ = self.destroy_view(session, id);
+            return Err(e);
+        }
         self.sync_gate_views(&browser);
         self.touch();
         Ok(view)
@@ -1397,6 +1639,10 @@ impl Broker {
                 code::NO_VIEW,
                 format!("window target {target_id} was closed during adoption"),
             ));
+        }
+        if let Err(e) = session.apply_cookie_policy(&view) {
+            let _ = self.destroy_view(session, id);
+            return Err(e);
         }
         if !deferred {
             let _ = browser.cdp.call(
@@ -1642,6 +1888,7 @@ mod tests {
 
     fn session(generation: u64) -> Session {
         Session {
+            cookies: Mutex::new(CookiePolicy::default()),
             id: "wv".to_string(),
             context_id: "ctx".to_string(),
             views: Mutex::new(HashMap::new()),
@@ -1651,6 +1898,28 @@ mod tests {
             restarted_generation: AtomicU64::new(0),
             created: Instant::now(),
         }
+    }
+
+    /// A host-only cookie must not come back as a domain cookie, and a session
+    /// cookie must not gain an expiry.
+    #[test]
+    fn cookie_params_keep_host_only_and_session_cookies() {
+        let host_only = cookie_param(&json!({
+            "name": "a", "value": "1", "domain": "example.test", "path": "/p",
+            "expires": -1, "session": true, "secure": true, "httpOnly": true, "size": 2
+        }));
+        assert_eq!(
+            host_only,
+            json!({"name": "a", "value": "1", "path": "/p", "secure": true,
+                   "httpOnly": true, "url": "https://example.test/"})
+        );
+        let domain = cookie_param(&json!({
+            "name": "b", "value": "2", "domain": ".example.test", "path": "/",
+            "expires": 1900000000.5, "session": false, "secure": false, "httpOnly": false
+        }));
+        assert_eq!(domain["domain"], json!(".example.test"));
+        assert_eq!(domain["expires"], json!(1900000000.5));
+        assert!(domain.get("url").is_none(), "{domain}");
     }
 
     /// Before the engine ever restarted, an unknown id is the guest's own

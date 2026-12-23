@@ -66,6 +66,10 @@ def scan(where, data, emails=True):
 
 
 def scan_path(path):
+    if HOME.search(b"/" + path):
+        hits.add("home path in a file name")
+    if any(not PUBLIC_EMAIL.search(m) for m in EMAIL.findall(path)):
+        hits.add("email address in a file name")
     if NAMES and NAMES.search(path):
         hits.add("private name in a path: " + NAMES.sub(b"***", path).decode("utf8", "replace"))
 
@@ -89,8 +93,14 @@ def scan_diff(diff, prefix=""):
             line += 1
 
 
+def scan_names(names):
+    for path in names.split(b"\0"):
+        if path:
+            scan_path(path)
+
+
 def scan_identity(where, ident):
-    if NAMES and NAMES.search(ident):
+    if (NAMES and NAMES.search(ident)) or any(not PUBLIC_EMAIL.search(m) for m in EMAIL.findall(ident)):
         hits.add(f"private name or email in the {where} (set user.name / user.email to your GitHub noreply address)")
 
 
@@ -115,6 +125,7 @@ def check_tree():
 
 
 def check_staged():
+    scan_names(git("diff", "--cached", "--name-only", "--no-renames", "--diff-filter=d", "-z"))
     scan_diff(git("diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"))
     allowed = []
     if os.path.isfile("tools/verify/layout-allow.txt"):
@@ -151,6 +162,8 @@ def check_push(remote):
             short = sha[:9]
             scan_identity(f"author or committer of {short}", git("log", "-1", "--format=%an %ae %cn %ce", sha))
             scan(f"message of {short}", git("log", "-1", "--format=%B", sha))
+            scan_names(git("show", "--name-only", "--no-renames", "--diff-filter=d", "--format=", "-z",
+                           "--diff-merges=first-parent", sha))
             scan_diff(
                 git("show", "-U0", "--format=", "--no-color", "--no-ext-diff", "--diff-merges=first-parent",
                     "--src-prefix=a/", "--dst-prefix=b/", sha),

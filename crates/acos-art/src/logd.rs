@@ -35,6 +35,7 @@
 use crate::capture::log_cap_from_env;
 use serde::{Deserialize, Serialize};
 use std::io;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +55,10 @@ pub struct LogEntry {
     /// none (an older dump): readers then fall back to their own read time.
     #[serde(default)]
     pub ts_ms: u64,
+    /// The writing process as the Host sees it (`SCM_CREDENTIALS`). `0` when the
+    /// kernel sent no credentials.
+    #[serde(default)]
+    pub pid: i32,
 }
 
 /// Wall-clock Unix milliseconds, the clock of [`LogEntry::ts_ms`].
@@ -265,6 +270,7 @@ impl Logd {
         // timeout is only a safety bound, not the stop path. 1 s removes a
         // 10/s idle timer per session without delaying teardown.
         sock.set_read_timeout(Some(Duration::from_secs(1)))?;
+        enable_passcred(&sock)?;
         let mirror_active = Arc::new(AtomicBool::new(initial_mirror.is_some()));
         let mirror_active_writer = Arc::clone(&mirror_active);
         let mirror: Arc<Mutex<Option<LogcatMirror>>> = Arc::new(Mutex::new(initial_mirror));
@@ -296,12 +302,13 @@ impl Logd {
                     draining = true;
                     let _ = sock.set_read_timeout(Some(Duration::from_millis(5)));
                 }
-                match sock.recv(&mut buf) {
-                    Ok(n) => {
+                match recv_with_pid(&sock, &mut buf) {
+                    Ok((n, pid)) => {
                         if draining && n == 0 {
                             break; // the wake token: nothing left to drain
                         }
-                        if let Some(entry) = parse_frame(&buf[..n]) {
+                        if let Some(mut entry) = parse_frame(&buf[..n]) {
+                            entry.pid = pid;
                             let mut v = e.lock().unwrap();
                             let mut s = st.lock().unwrap();
                             s.total = s.total.saturating_add(1);
@@ -470,12 +477,74 @@ impl Logd {
         self.entries.lock().unwrap().clone()
     }
 
+    /// The retained entries after the first `from` of the session, with the
+    /// accounting read at the same moment.
+    pub fn since(&self, from: u64) -> (Vec<LogEntry>, LogStats) {
+        let entries = self.entries.lock().unwrap();
+        let mut stats = *self.stats.lock().unwrap();
+        stats.kept = entries.len();
+        let first = stats.total - entries.len() as u64;
+        let skip = usize::try_from(from.saturating_sub(first)).unwrap_or(usize::MAX);
+        (entries.iter().skip(skip).cloned().collect(), stats)
+    }
+
     /// Live accounting, without stopping the sink.
     pub fn stats(&self) -> LogStats {
         let mut s = *self.stats.lock().unwrap();
         s.kept = self.entries.lock().unwrap().len();
         s
     }
+}
+
+/// Ask the kernel to attach the sender's credentials to every datagram.
+fn enable_passcred(sock: &UnixDatagram) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            std::ptr::from_ref(&on).cast(),
+            std::mem::size_of_val(&on) as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// `recv` plus the sender's pid as the Host sees it (`0` when the kernel sent no
+/// credentials). The guest cannot forge the pid: `SCM_CREDENTIALS` is checked.
+fn recv_with_pid(sock: &UnixDatagram, buf: &mut [u8]) -> io::Result<(usize, i32)> {
+    let mut control = [0u64; 8];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&control);
+    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut pid = 0;
+    unsafe {
+        let mut header = libc::CMSG_FIRSTHDR(&msg);
+        while !header.is_null() {
+            if (*header).cmsg_level == libc::SOL_SOCKET
+                && (*header).cmsg_type == libc::SCM_CREDENTIALS
+            {
+                pid = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::ucred>()).pid;
+            }
+            header = libc::CMSG_NXTHDR(&msg, header);
+        }
+    }
+    Ok((n as usize, pid))
 }
 
 fn parse_frame(buf: &[u8]) -> Option<LogEntry> {
@@ -492,6 +561,7 @@ fn parse_frame(buf: &[u8]) -> Option<LogEntry> {
                 tag,
                 message,
                 ts_ms: now_ms(),
+                pid: 0,
             });
         }
     }
@@ -510,6 +580,7 @@ fn parse_frame(buf: &[u8]) -> Option<LogEntry> {
         tag: "logdw".to_string(),
         message,
         ts_ms: now_ms(),
+        pid: 0,
     })
 }
 
@@ -782,5 +853,31 @@ mod tests {
         );
         let _ = logd.finish();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn since_returns_only_newer_entries_with_the_senders_pid() {
+        let dir = std::env::temp_dir().join(format!("acos-logd-since-{}", std::process::id()));
+        let logd = Logd::start(&dir).expect("logd");
+        let sock = UnixDatagram::unbound().expect("socket");
+        let mut frame = |text: &str| {
+            let mut f = vec![4u8, 1, 0, text.len() as u8, 0, 0, b'T'];
+            f.extend_from_slice(text.as_bytes());
+            sock.send_to(&f, logd.path()).expect("send");
+        };
+        frame("one");
+        frame("two");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while logd.stats().total < 2 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (all, stats) = logd.since(0);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].pid, std::process::id() as i32);
+        let (newer, _) = logd.since(1);
+        assert_eq!(newer.iter().map(|e| e.message.as_str()).collect::<Vec<_>>(), ["two"]);
+        assert!(logd.since(stats.total).0.is_empty());
+        logd.finish();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

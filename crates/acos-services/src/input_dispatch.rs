@@ -241,6 +241,14 @@ impl InputDispatch {
         self.tokens.contains(&token.0)
     }
 
+    /// `true` while `token`'s window still owes the ack of `seq`.
+    #[must_use]
+    pub fn is_pending(&self, token: BinderId, seq: u32) -> bool {
+        self.registry
+            .publisher(token)
+            .is_some_and(|publisher| publisher.pending_seqs().any(|pending| pending == seq))
+    }
+
     /// The number of `relayout` calls observed.
     #[must_use]
     pub fn relayouts(&self) -> usize {
@@ -779,6 +787,28 @@ impl InputDispatch {
                 Err(e)
             }
         }
+    }
+
+    /// Publish a complete `KeyEvent` on `token`'s channel with a new event id.
+    pub fn publish_key_event(
+        &mut self,
+        token: BinderId,
+        mut event: crate::input_channel::KeyEvent,
+    ) -> Result<Gesture> {
+        let Some(publisher) = self.registry.publisher_mut(token) else {
+            return Err(ChannelError::Malformed("no input channel for the key event"));
+        };
+        event.event_id = publisher.allocate_event_id();
+        let dispatch = publisher.publish_key(&event)?;
+        self.events.push(InputEvent::Published {
+            token,
+            seq: dispatch.seq,
+            kind: "key",
+            detail: format!("{:?} keyCode={}", dispatch.kind, event.key_code),
+        });
+        Ok(Gesture {
+            dispatches: vec![dispatch],
+        })
     }
 
     /// Publish a key press on `token`'s channel.

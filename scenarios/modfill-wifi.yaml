@@ -32,6 +32,11 @@ budgets:
   memory_mib: 512
   wall_ms: 240000
 services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.ACCESS_FINE_LOCATION
   - id: net.wifi
     profile: scripted
     config:
