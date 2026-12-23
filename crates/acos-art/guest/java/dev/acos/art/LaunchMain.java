@@ -1962,6 +1962,8 @@ public final class LaunchMain {
         s.horizonMs = settleHorizonMs();
         if (roots == null || roots.isEmpty()) addPending(s, "no-window");
         boolean anyFocus = false;
+        boolean anyLive = false;
+        boolean anyFocusable = false;
         if (roots != null) {
             for (int i = 0; i < roots.size(); i++) {
                 View root = roots.get(i);
@@ -1980,6 +1982,13 @@ public final class LaunchMain {
                 // still checked below, and `no-focus` covers "no live window".
                 if (Boolean.FALSE.equals(get(vr, "mAdded"))) continue;
                 if (Boolean.TRUE.equals(get(vr, "mStopped"))) continue;
+                anyLive = true;
+                Object attrs = get(vr, "mWindowAttributes");
+                Object attrsFlags = attrs == null ? null : get(attrs, "flags");
+                if (!(attrsFlags instanceof Integer)
+                        || (((Integer) attrsFlags).intValue() & 0x8) == 0) {
+                    anyFocusable = true;
+                }
                 if (Boolean.TRUE.equals(get(vr, "mPausedForTransition"))) {
                     addPending(s, "window-paused");
                 }
@@ -2013,7 +2022,7 @@ public final class LaunchMain {
                 checkViewAnimations(root, s);
             }
         }
-        if (!anyFocus) addPending(s, "no-focus");
+        if (!anyFocus && (!anyLive || anyFocusable)) addPending(s, "no-focus");
 
         // Choreographer: pending INPUT/ANIMATION/TRAVERSAL/INSETS callbacks.
         try {
@@ -2280,6 +2289,17 @@ public final class LaunchMain {
                     });
             synchronized (sWatchedRoots) {
                 sWatchedRoots.put(root, Boolean.TRUE);
+            }
+            try {
+                Object vr = viewRootOf(root);
+                if (vr != null && queuedFrames(surfacePointer(vr)) > 0) {
+                    sLastDrawMs = System.currentTimeMillis();
+                    sDrawSeq++;
+                    recordDraw(root);
+                    markTreeDirty();
+                }
+            } catch (Throwable error) {
+                probeError("watch-drawn", sDrawSeq, "", error);
             }
         } catch (Throwable ignored) {
             // A listener we cannot register is covered by the fallback poll.

@@ -3818,6 +3818,16 @@ impl AmsState {
                     }
                     self.new_intents.push((root, intent.clone()));
                     self.pending_new_intents.push((root, intent.clone()));
+                } else if flags & SINGLE_TOP != 0
+                    && self.activities.iter().any(|a| {
+                        a.token == top_live
+                            && !a.finished
+                            && a.package == component.package
+                            && a.class == component.class
+                    })
+                {
+                    self.new_intents.push((top_live, intent.clone()));
+                    self.pending_new_intents.push((top_live, intent.clone()));
                 } else {
                     self.pending_resumes.push(top_live);
                 }

@@ -336,6 +336,7 @@ impl Module for TimeModule {
                         let matched = host.broadcast_intent(&intent)?;
                         self.pending = None;
                         self.timezone = Some(tz.clone());
+                        host.set_status_strip_timezone(Some(tz.clone()));
                         Ok(json!({
                             "timezone": tz,
                             "offset_ms": self.offset_ms,
@@ -357,6 +358,7 @@ impl Module for TimeModule {
                         self.offset_ms = offset_ms;
                         host.guest_clock_offset_ms()
                             .store(offset_ms, std::sync::atomic::Ordering::Relaxed);
+                        host.refresh_status_strip();
                         Ok(json!({
                             "timezone": self.timezone,
                             "offset_ms": offset_ms,

@@ -8,7 +8,11 @@ import android.app.PendingIntent;
 import android.content.Intent;
 import android.graphics.drawable.Icon;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.util.Log;
+import android.view.MotionEvent;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.TextView;
 
@@ -54,9 +58,11 @@ public class MainActivity extends Activity {
     private TextView enabledView;
     private TextView postedView;
     private TextView stateView;
+    private TextView focusLossView;
     private int resumeCount;
     private int pauseCount;
     private int stopCount;
+    private int focusLossCount;
     private boolean focused;
 
     @Override
@@ -73,6 +79,7 @@ public class MainActivity extends Activity {
         enabledView = (TextView) findViewById(R.id.enabled);
         postedView = (TextView) findViewById(R.id.posted);
         stateView = (TextView) findViewById(R.id.state);
+        focusLossView = (TextView) findViewById(R.id.focus_losses);
         updateState();
         Button expand = (Button) findViewById(R.id.expand);
         expand.setOnClickListener(v -> {
@@ -90,6 +97,24 @@ public class MainActivity extends Activity {
         });
         Button headsUp = (Button) findViewById(R.id.heads_up);
         headsUp.setOnClickListener(v -> postHeadsUp());
+        Button headsUpFsi = (Button) findViewById(R.id.heads_up_fsi);
+        headsUpFsi.setOnClickListener(v -> postHeadsUpFsi());
+        Button headsUpSecond = (Button) findViewById(R.id.heads_up_second);
+        headsUpSecond.setOnClickListener(v -> postHeadsUpSecond());
+        Button callOngoing = (Button) findViewById(R.id.call_ongoing);
+        callOngoing.setOnClickListener(v -> postOngoingCall());
+        Button setTimeout = (Button) findViewById(R.id.set_timeout);
+        setTimeout.setOnClickListener(v -> writeUiTimeout(8000));
+        Button clearTimeout = (Button) findViewById(R.id.clear_timeout);
+        clearTimeout.setOnClickListener(v -> writeUiTimeout(0));
+        Button statusLight = (Button) findViewById(R.id.status_light);
+        statusLight.setOnClickListener(v -> setStatusIcons(true));
+        Button statusDark = (Button) findViewById(R.id.status_dark);
+        statusDark.setOnClickListener(v -> setStatusIcons(false));
+        Button hideBars = (Button) findViewById(R.id.hide_bars);
+        hideBars.setOnClickListener(v -> setBarsHidden(true));
+        Button showBars = (Button) findViewById(R.id.show_bars);
+        showBars.setOnClickListener(v -> setBarsHidden(false));
         NotificationManager notifications = getSystemService(NotificationManager.class);
 
         // 1. The channel (`createNotificationChannels`, a ParceledListSlice).
@@ -165,6 +190,112 @@ public class MainActivity extends Activity {
         Log.i(TAG, "heads-up posted id=" + HEADS_UP_ID);
     }
 
+    private void postHeadsUpFsi() {
+        NotificationManager notifications = getSystemService(NotificationManager.class);
+        notifications.createNotificationChannel(new NotificationChannel(
+                CHANNEL_HIGH, "High", NotificationManager.IMPORTANCE_HIGH));
+        Intent target = new Intent(this, TargetActivity.class)
+                .setAction(ACTION_OPEN)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra("from", "fsi-9");
+        PendingIntent contentIntent = PendingIntent.getActivity(
+                this, 9, target, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification notification = new Notification.Builder(this, CHANNEL_HIGH)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("FSI title")
+                .setContentText("FSI text")
+                .setContentIntent(contentIntent)
+                .setFullScreenIntent(contentIntent, true)
+                .build();
+        notifications.notify("heads-up-fsi", 9, notification);
+        Log.i(TAG, "heads-up-fsi posted id=9");
+    }
+
+    private void postHeadsUpSecond() {
+        NotificationManager notifications = getSystemService(NotificationManager.class);
+        notifications.createNotificationChannel(new NotificationChannel(
+                CHANNEL_HIGH, "High", NotificationManager.IMPORTANCE_HIGH));
+        Intent target = new Intent(this, TargetActivity.class)
+                .setAction(ACTION_OPEN)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra("from", "heads-up-11");
+        PendingIntent contentIntent = PendingIntent.getActivity(
+                this, 11, target, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification notification = new Notification.Builder(this, CHANNEL_HIGH)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("Second title")
+                .setContentText("Second text")
+                .setContentIntent(contentIntent)
+                .build();
+        notifications.notify("heads-up-second", 11, notification);
+        Log.i(TAG, "heads-up-second posted id=11");
+    }
+
+    private void postOngoingCall() {
+        NotificationManager notifications = getSystemService(NotificationManager.class);
+        notifications.createNotificationChannel(new NotificationChannel(
+                CHANNEL_HIGH, "High", NotificationManager.IMPORTANCE_HIGH));
+        Intent target = new Intent(this, TargetActivity.class)
+                .setAction(ACTION_OPEN)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra("from", "call-10");
+        PendingIntent contentIntent = PendingIntent.getActivity(
+                this, 10, target, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification notification = new Notification.Builder(this, CHANNEL_HIGH)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("Call title")
+                .setContentText("Call text")
+                .setContentIntent(contentIntent)
+                .setOngoing(true)
+                .setCategory(Notification.CATEGORY_CALL)
+                .build();
+        notifications.notify("call-ongoing", 10, notification);
+        Log.i(TAG, "call-ongoing posted id=10");
+    }
+
+    private void writeUiTimeout(int milliseconds) {
+        boolean interactive = Settings.Secure.putInt(getContentResolver(),
+                "accessibility_interactive_ui_timeout_ms", milliseconds);
+        boolean nonInteractive = Settings.Secure.putInt(getContentResolver(),
+                "accessibility_non_interactive_ui_timeout_ms", milliseconds);
+        Log.i(TAG, "timeout set ms=" + milliseconds
+                + " interactive=" + interactive + " non_interactive=" + nonInteractive);
+    }
+
+    private void setStatusIcons(boolean light) {
+        WindowInsetsController controller = getWindow().getDecorView().getWindowInsetsController();
+        if (controller == null) {
+            Log.i(TAG, "status icons unavailable");
+            return;
+        }
+        controller.setSystemBarsAppearance(
+                light ? WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS : 0,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
+        Log.i(TAG, "status icons light=" + light);
+    }
+
+    private void setBarsHidden(boolean hidden) {
+        WindowInsetsController controller = getWindow().getDecorView().getWindowInsetsController();
+        if (controller == null) {
+            Log.i(TAG, "bars unavailable");
+            return;
+        }
+        if (hidden) {
+            controller.hide(WindowInsets.Type.systemBars());
+        } else {
+            controller.show(WindowInsets.Type.systemBars());
+        }
+        Log.i(TAG, "bars hidden=" + hidden);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+            Log.i(TAG, "app_tap x=" + (int) event.getRawX() + " y=" + (int) event.getRawY());
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -192,6 +323,9 @@ public class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus && resumeCount > 0) {
+            focusLossCount++;
+        }
         focused = hasFocus;
         updateState();
         Log.i(TAG, "focus=" + hasFocus);
@@ -201,6 +335,9 @@ public class MainActivity extends Activity {
         if (stateView != null) {
             stateView.setText("resume=" + resumeCount + " pause=" + pauseCount
                     + " stop=" + stopCount + " focus=" + focused);
+        }
+        if (focusLossView != null) {
+            focusLossView.setText("focus_losses=" + focusLossCount);
         }
     }
 

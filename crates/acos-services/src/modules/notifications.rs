@@ -99,6 +99,12 @@ pub const SHADE_EXTRA_REPLY_KEY: &str = "acos.shade.reply_key";
 pub const SHADE_EXTRA_REPLY_TEXT: &str = "acos.shade.reply_text";
 /// SYSUI5: launch extra — the shade system app shows a heads-up notification.
 pub const SHADE_EXTRA_HEADS_UP: &str = "acos.shade.heads_up";
+/// SYSUI5: launch extra — the heads-up stays until the user hides it (full-screen intent).
+pub const SHADE_EXTRA_HEADS_UP_STICKY: &str = "acos.shade.heads_up_sticky";
+/// `Notification.CallStyle` template class name (`android.template`).
+pub const CALL_STYLE_TEMPLATE: &str = "android.app.Notification$CallStyle";
+/// `Notification.CallStyle` call type extra (`android.callType`).
+pub const EXTRA_CALL_TYPE: &str = "android.callType";
 /// `NotificationManager.IMPORTANCE_HIGH`.
 pub const IMPORTANCE_HIGH: i32 = 4;
 /// `config: {"shade_apk": …}` override for the shade system app.
@@ -121,7 +127,7 @@ pub const FLAG_ONGOING_EVENT: i32 = 0x2;
 /// `Notification.FLAG_FOREGROUND_SERVICE`.
 pub const FLAG_FOREGROUND_SERVICE: i32 = 0x40;
 
-const CONTROL_OPS: [ControlOp; 6] = [
+const CONTROL_OPS: [ControlOp; 7] = [
     ControlOp {
         name: "list",
         args: "none — every posted notification with id/tag/title/text/channel/actions/content sender",
@@ -146,13 +152,17 @@ const CONTROL_OPS: [ControlOp; 6] = [
         name: OPEN_SHADE,
         args: "none — open the notification shade: start the com.android.systemui system app's ShadeActivity with one stock content-view row per posted notification; top-edge swipe down, expandNotificationsPanel and Back/swipe-up/outside-close keep the app resumed and toggle its window focus; an IMPORTANCE_HIGH post opens a heads-up overlay",
     },
+    ControlOp {
+        name: "status_bar",
+        args: "{} to query the optional status bar strip snapshot (enabled, visible, light_icons, icon_color, clock, timezone, offset_ms, notifications, battery_level, battery_charging, wifi_enabled, wifi_connected); {enabled: bool} to turn the strip on or off; launch config {status_bar: true} also opts in",
+    },
 ];
 
 fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "notification channels, POST_NOTIFICATIONS gate, posted records with stock content-view shade and heads-up rows in the system-UI app, taps/actions/inline replies fired through the real PendingIntent sender, dismiss/clear (no status-bar pixels)",
+        summary: "notification channels, POST_NOTIFICATIONS gate, posted records with stock content-view shade and heads-up rows in the system-UI app, taps/actions/inline replies fired through the real PendingIntent sender, dismiss/clear, and an opt-in status bar strip (launch config status_bar, off by default) drawing clock, notification, battery and Wi-Fi glyphs",
         services: SERVICES,
         replaces: &[SERVICE_NAME],
         process_initializers: &[],
@@ -214,12 +224,37 @@ pub struct PostedNotification {
     /// `true` when the notification is a foreground-service notification and the
     /// service is still running.
     pub foreground_service: bool,
+    /// The channel importance at post time.
+    pub importance: i32,
+    /// `Notification.fullScreenIntent` is not null.
+    pub full_screen_intent: bool,
+    /// `Notification.getCategory()`.
+    pub category: Option<String>,
+    /// The style template class (`android.template`).
+    pub template: Option<String>,
+    /// The `android.callType` extra, when present.
+    pub call_type: Option<i32>,
     /// The full decoded `android.app.Notification` payload, so the shade guest
     /// can rebuild stock content views from it.
     pub payload: Parcelable,
 }
 
 impl PostedNotification {
+    /// `true` when the notification is ongoing (`FLAG_ONGOING_EVENT`).
+    #[must_use]
+    pub fn is_ongoing(&self) -> bool {
+        self.flags & FLAG_ONGOING_EVENT != 0
+    }
+
+    /// `BaseHeadsUpManager.isCriticalCallNotif`: a CallStyle incoming call or
+    /// an ongoing notification in the call category.
+    #[must_use]
+    pub fn is_critical_call(&self) -> bool {
+        let incoming_call = self.template.as_deref() == Some(CALL_STYLE_TEMPLATE)
+            && self.call_type == Some(1);
+        incoming_call || (self.is_ongoing() && self.category.as_deref() == Some("call"))
+    }
+
     /// A JSON view (the control ops and the module report).
     #[must_use]
     pub fn to_json(&self) -> Value {
@@ -232,7 +267,13 @@ impl PostedNotification {
             "text": self.text,
             "flags": self.flags,
             "foreground_service": self.foreground_service,
-            "ongoing": self.flags & FLAG_ONGOING_EVENT != 0,
+            "ongoing": self.is_ongoing(),
+            "importance": self.importance,
+            "full_screen_intent": self.full_screen_intent,
+            "category": self.category,
+            "template": self.template,
+            "call_type": self.call_type,
+            "critical_call": self.is_critical_call(),
             "actions": self.actions.iter().map(|a| json!({
                 "index": a.index,
                 "title": a.title,
@@ -318,6 +359,27 @@ pub struct FiredNotification {
     pub result: std::result::Result<i32, String>,
 }
 
+/// One active heads-up entry, ranked by the stock `HeadsUpEntry.compareTo`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveHeadsUp {
+    /// The posted notification key (`<id>:<tag>`).
+    pub key: String,
+    /// Monotonic post sequence (newest wins after the stock classes).
+    pub seq: u64,
+    /// The notification has a full-screen intent (sticky and ranked first).
+    pub full_screen_intent: bool,
+    /// The notification is a critical call (`isCriticalCallNotif`).
+    pub critical_call: bool,
+}
+
+fn heads_up_order(a: &ActiveHeadsUp, b: &ActiveHeadsUp) -> std::cmp::Ordering {
+    b.full_screen_intent
+        .cmp(&a.full_screen_intent)
+        .then_with(|| b.critical_call.cmp(&a.critical_call))
+        .then_with(|| b.seq.cmp(&a.seq))
+        .then_with(|| a.key.cmp(&b.key))
+}
+
 /// The notification state a session's module owns.
 #[derive(Debug, Default)]
 pub struct NotificationStore {
@@ -329,6 +391,10 @@ pub struct NotificationStore {
     pub dropped: Vec<DroppedNotification>,
     /// Every sender a `tap`/`action` fired.
     pub fired: Vec<FiredNotification>,
+    /// Active heads-up entries; the top one is shown.
+    pub heads_up: Vec<ActiveHeadsUp>,
+    /// Monotonic heads-up post sequence.
+    pub heads_up_seq: u64,
     /// The permission table the gate reads (`None` = no table, which is the
     /// conformance kit's bare host).
     pub permissions: Option<Arc<Mutex<PermissionStore>>>,
@@ -339,6 +405,8 @@ pub struct NotificationStore {
     /// `setNotificationDelegate(callingPkg, delegate)` per calling package; a
     /// null/empty delegate clears it (`NotificationManagerService`).
     pub delegates: std::collections::BTreeMap<String, String>,
+    /// The optional status bar strip state to keep the notification count in.
+    pub strip: Option<Arc<Mutex<crate::status_strip::StatusStripState>>>,
 }
 
 impl NotificationStore {
@@ -393,7 +461,62 @@ impl NotificationStore {
                 && posted.tag == notification.tag)
         });
         self.posted.push(notification);
+        self.sync_strip();
         true
+    }
+
+    /// Copy the posted count into the optional status bar strip state.
+    pub fn sync_strip(&self) {
+        if let Some(strip) = &self.strip {
+            strip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .notifications = self.posted.len();
+        }
+    }
+
+    /// Record a heads-up arrival and answer whether the new entry takes the
+    /// display (`Some(sticky)` when it replaces the active heads-up, `None`
+    /// when a higher-ranked entry stays on screen).
+    pub fn show_heads_up(
+        &mut self,
+        key: &str,
+        importance: i32,
+        full_screen_intent: bool,
+        critical_call: bool,
+    ) -> Option<bool> {
+        self.heads_up.retain(|entry| entry.key != key);
+        if importance < IMPORTANCE_HIGH {
+            return None;
+        }
+        self.heads_up_seq = self.heads_up_seq.saturating_add(1);
+        let candidate = ActiveHeadsUp {
+            key: key.to_string(),
+            seq: self.heads_up_seq,
+            full_screen_intent,
+            critical_call,
+        };
+        if let Some(current) = self.heads_up.first() {
+            if heads_up_order(&candidate, current) != std::cmp::Ordering::Less {
+                return None;
+            }
+        }
+        let sticky = candidate.full_screen_intent;
+        self.heads_up.clear();
+        self.heads_up.push(candidate);
+        Some(sticky)
+    }
+
+    /// The top heads-up entry by the stock ranking order.
+    #[must_use]
+    pub fn top_heads_up(&self) -> Option<&ActiveHeadsUp> {
+        self.heads_up.iter().min_by(|a, b| heads_up_order(a, b))
+    }
+
+    fn prune_heads_up(&mut self) {
+        self.heads_up.retain(|entry| {
+            self.posted.iter().any(|posted| shade_key(posted) == entry.key)
+        });
     }
 
     /// Remove one notification (`cancelNotificationWithTag`).
@@ -404,13 +527,18 @@ impl NotificationStore {
                 && posted.id == id
                 && (tag.is_none() || posted.tag.as_deref() == tag))
         });
-        self.posted.len() != before
+        self.prune_heads_up();
+        let removed = self.posted.len() != before;
+        self.sync_strip();
+        removed
     }
 
     /// Remove every notification of `package`.
     pub fn cancel_all(&mut self, package: &str) -> usize {
         let before = self.posted.len();
         self.posted.retain(|posted| posted.package != package);
+        self.prune_heads_up();
+        self.sync_strip();
         before - self.posted.len()
     }
 
@@ -455,6 +583,13 @@ impl NotificationStore {
                     Err(error) => json!({"error": error}),
                 },
             })).collect::<Vec<_>>(),
+            "heads_up": self.heads_up.iter().map(|entry| json!({
+                "key": entry.key,
+                "seq": entry.seq,
+                "full_screen_intent": entry.full_screen_intent,
+                "critical_call": entry.critical_call,
+            })).collect::<Vec<_>>(),
+            "top_heads_up": self.top_heads_up().map(|entry| entry.key.clone()),
         })
     }
 }
@@ -478,6 +613,14 @@ pub struct NotificationFacts {
     pub text: Option<String>,
     /// The content `PendingIntent` sender binder.
     pub content_sender: Option<u64>,
+    /// `Notification.fullScreenIntent` is not null.
+    pub full_screen_intent: bool,
+    /// `Notification.getCategory()`.
+    pub category: Option<String>,
+    /// The style template class (`android.template`).
+    pub template: Option<String>,
+    /// The `android.callType` extra, when present.
+    pub call_type: Option<i32>,
     /// The actions.
     pub actions: Vec<PostedAction>,
 }
@@ -575,6 +718,13 @@ pub fn decode_notification(payload: &Parcelable) -> Result<NotificationFacts> {
         title: string_extra("android.title"),
         text: string_extra("android.text"),
         content_sender: cond_sender(payload, 6),
+        full_screen_intent: matches!(
+            payload.field(22),
+            Some(WireValue::Cond { present: true, .. })
+        ),
+        category: payload.field(24).and_then(WireValue::as_str).map(str::to_string),
+        template: string_extra("android.template"),
+        call_type: extras.get(EXTRA_CALL_TYPE).and_then(WireValue::as_int),
         actions,
     })
 }
@@ -632,6 +782,7 @@ impl NotificationsService {
             store
                 .posted
                 .retain(|p| !(p.package == package && p.id == id && p.tag.is_none()));
+            store.sync_strip();
             return;
         }
         for posted in store
@@ -718,9 +869,13 @@ impl ServiceObject for NotificationsService {
                         ),
                     });
                 }
-                let important = store.channel_importance(&package, facts.channel.as_deref())
-                    >= IMPORTANCE_HIGH;
+                let importance = store.channel_importance(&package, facts.channel.as_deref());
                 let key = format!("{}:{}", id, tag.clone().unwrap_or_default());
+                let full_screen_intent = facts.full_screen_intent;
+                let critical_call = (facts.template.as_deref() == Some(CALL_STYLE_TEMPLATE)
+                    && facts.call_type == Some(1))
+                    || (facts.flags & FLAG_ONGOING_EVENT != 0
+                        && facts.category.as_deref() == Some("call"));
                 let posted = store.post(PostedNotification {
                     package: package.clone(),
                     id,
@@ -732,12 +887,22 @@ impl ServiceObject for NotificationsService {
                     actions: facts.actions,
                     content_sender: facts.content_sender,
                     foreground_service: facts.flags & FLAG_FOREGROUND_SERVICE != 0,
+                    importance,
+                    full_screen_intent,
+                    category: facts.category,
+                    template: facts.template,
+                    call_type: facts.call_type,
                     payload: payload.clone(),
                 });
+                let heads_up_sticky = if posted {
+                    store.show_heads_up(&key, importance, full_screen_intent, critical_call)
+                } else {
+                    None
+                };
                 drop(store);
-                if posted && important {
+                if let Some(sticky) = heads_up_sticky {
                     if let Some(atms) = self.atms.clone() {
-                        launch_heads_up_at(&atms, &self.store, &key)?;
+                        launch_heads_up_at(&atms, &self.store, &key, sticky)?;
                     }
                 }
                 if let Some(a11y) = &self.a11y {
@@ -807,6 +972,7 @@ impl ServiceObject for NotificationsService {
                 for notification in keep {
                     store.posted.push(notification);
                 }
+                store.sync_strip();
                 Vec::new()
             }
             "areNotificationsEnabled" | "areNotificationsEnabledForPackage" => {
@@ -959,9 +1125,22 @@ impl Module for NotificationsModule {
                 ),
             });
         }
+        let status_bar = match config.get("status_bar") {
+            None => false,
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(other) => {
+                return Err(ServiceError::ModuleRejected {
+                    module: MODULE_ID,
+                    detail: format!(
+                        "status_bar config must be a boolean, got {other}"
+                    ),
+                });
+            }
+        };
         let store = Arc::new(Mutex::new(NotificationStore::new(
             config.string("package").unwrap_or("").to_string(),
         )));
+        host.set_status_strip_enabled(status_bar);
         {
             let mut store = store
                 .lock()
@@ -970,6 +1149,8 @@ impl Module for NotificationsModule {
             // (the conformance kit) has none, and then the gate is open — the
             // same answer AOSP gives an app with no runtime-permission state.
             store.permissions = host.permission_store();
+            store.strip = host.status_strip_state();
+            store.sync_strip();
             if let Some(sdk) = config.get("target_sdk").and_then(Value::as_i64) {
                 store.target_sdk =
                     i32::try_from(sdk).map_err(|_| ServiceError::ModuleRejected {
@@ -1005,6 +1186,7 @@ impl Module for NotificationsModule {
         self.configured = Some(json!({
             "package": config.string("package"),
             "target_sdk": config.get("target_sdk"),
+            "status_bar": status_bar,
             "has_permission_store": host.permission_store().is_some(),
             "has_sender_delivery": self.fire.is_some(),
         }));
@@ -1043,6 +1225,7 @@ impl Module for NotificationsModule {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .set_expand_hook(None);
         }
+        host.set_status_strip_enabled(false);
         self.store = None;
         self.fire = None;
         self.configured = None;
@@ -1204,6 +1387,58 @@ impl Module for NotificationsModule {
                 store.cancel(&target.package, target.tag.as_deref(), target.id);
                 Ok(json!({"dismissed": target.to_json(), "remaining": store.posted.len()}))
             }
+            "status_bar" => {
+                let enabled = match args {
+                    Value::Null => None,
+                    Value::Object(map) => {
+                        if map.is_empty() {
+                            None
+                        } else if map.len() == 1 {
+                            match map.get("enabled") {
+                                Some(Value::Bool(enabled)) => Some(*enabled),
+                                Some(other) => {
+                                    return Err(ServiceError::ModuleRejected {
+                                        module: MODULE_ID,
+                                        detail: format!(
+                                            "status_bar `enabled` must be a boolean, got {other}"
+                                        ),
+                                    });
+                                }
+                                None => {
+                                    return Err(ServiceError::ModuleRejected {
+                                        module: MODULE_ID,
+                                        detail: "status_bar accepts {} or {enabled: bool}".into(),
+                                    });
+                                }
+                            }
+                        } else {
+                            return Err(ServiceError::ModuleRejected {
+                                module: MODULE_ID,
+                                detail: "status_bar accepts {} or {enabled: bool}".into(),
+                            });
+                        }
+                    }
+                    other => {
+                        return Err(ServiceError::ModuleRejected {
+                            module: MODULE_ID,
+                            detail: format!(
+                                "status_bar accepts {{}} or {{enabled: bool}}, got {other}"
+                            ),
+                        });
+                    }
+                };
+                if let Some(enabled) = enabled {
+                    host.set_status_strip_enabled(enabled);
+                }
+                {
+                    let mut store = store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    store.strip = host.status_strip_state();
+                    store.sync_strip();
+                }
+                Ok(host.status_strip_snapshot())
+            }
             OPEN_SHADE => open_shade(host, store),
             other => Err(ServiceError::ModuleRejected {
                 module: MODULE_ID,
@@ -1226,11 +1461,22 @@ impl Module for NotificationsModule {
                 let store = store
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let strip = store
+                    .strip
+                    .as_ref()
+                    .map(|strip| {
+                        strip
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .enabled
+                    })
+                    .unwrap_or(false);
                 report.reason = Some(format!(
-                    "real notification records: {} posted, {} dropped by the POST_NOTIFICATIONS gate, {} sender(s) fired; no status-bar pixels (the shade is the system-UI track)",
+                    "real notification records: {} posted, {} dropped by the POST_NOTIFICATIONS gate, {} sender(s) fired; optional status bar strip {} (launch config status_bar or control status_bar)",
                     store.posted.len(),
                     store.dropped.len(),
                     store.fired.len(),
+                    if strip { "on" } else { "off" },
                 ));
             }
         }
@@ -1309,7 +1555,7 @@ fn open_shade_at(
     };
     let rows = keys.len();
     let start_result = launch_shade_activity(
-        atms, keys.clone(), titles, texts, actions, payloads, false,
+        atms, keys.clone(), titles, texts, actions, payloads, false, false,
     )?;
     Ok(json!({
         "shade": {
@@ -1325,6 +1571,7 @@ fn launch_heads_up_at(
     atms: &Arc<Mutex<crate::atms::AtmsState>>,
     store: &Arc<Mutex<NotificationStore>>,
     key: &str,
+    sticky: bool,
 ) -> Result<Value> {
     let (key, title, text, action, payload) = {
         let store = store
@@ -1359,11 +1606,13 @@ fn launch_heads_up_at(
         vec![action],
         vec![payload],
         true,
+        sticky,
     )?;
     Ok(json!({
         "heads_up": {
             "component": SHADE_COMPONENT,
             "key": key,
+            "sticky": sticky,
             "start_result": start_result,
         }
     }))
@@ -1377,11 +1626,17 @@ fn launch_shade_activity(
     actions: Vec<String>,
     payloads: Vec<Parcelable>,
     heads_up: bool,
+    sticky: bool,
 ) -> Result<i32> {
     let mut intent = crate::ams::IntentFacts::default();
     intent.component = Some((SHADE_PACKAGE.to_string(), SHADE_ACTIVITY.to_string()));
     intent.package = Some(SHADE_PACKAGE.to_string());
-    intent.flags = FLAG_ACTIVITY_NEW_TASK;
+    let flags = if heads_up {
+        FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_SINGLE_TOP
+    } else {
+        FLAG_ACTIVITY_NEW_TASK
+    };
+    intent.flags = flags;
     intent.extras.insert(
         SHADE_EXTRA_KEYS.to_string(),
         crate::ams::Extra::Strings(keys),
@@ -1403,6 +1658,12 @@ fn launch_shade_activity(
             SHADE_EXTRA_HEADS_UP.to_string(),
             crate::ams::Extra::Bool(true),
         );
+        if sticky {
+            intent.extras.insert(
+                SHADE_EXTRA_HEADS_UP_STICKY.to_string(),
+                crate::ams::Extra::Bool(true),
+            );
+        }
     }
     for (index, payload) in payloads.into_iter().enumerate() {
         intent.extras.insert(
@@ -1413,11 +1674,14 @@ fn launch_shade_activity(
     atms.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .ams
-        .start_activity_from_host(&intent, FLAG_ACTIVITY_NEW_TASK, 0, -1)
+        .start_activity_from_host(&intent, flags, 0, -1)
 }
 
 /// `Intent.FLAG_ACTIVITY_NEW_TASK`: the shade is a top-level window.
 const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
+
+/// `Intent.FLAG_ACTIVITY_SINGLE_TOP`: a new heads-up replaces the visible one.
+const FLAG_ACTIVITY_SINGLE_TOP: i32 = 0x2000_0000;
 
 /// SYSUI2/SYSUI3: interpret the shade's result and apply it to the records.
 ///
@@ -1441,10 +1705,21 @@ fn shade_result_fires(
     let mut store = store
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if op == "heads_up_hidden" {
+        match facts.extras.get(SHADE_EXTRA_TAPPED) {
+            Some(crate::ams::Extra::String(key)) => {
+                store.heads_up.retain(|entry| entry.key != *key);
+            }
+            _ => store.heads_up.clear(),
+        }
+        return Vec::new();
+    }
     if op == "clear_all" {
         store
             .posted
             .retain(|posted| posted.foreground_service || posted.flags & FLAG_ONGOING_EVENT != 0);
+        store.prune_heads_up();
+        store.sync_strip();
         return Vec::new();
     }
     let Some(crate::ams::Extra::String(key)) = facts.extras.get(SHADE_EXTRA_TAPPED) else {
@@ -1461,6 +1736,7 @@ fn shade_result_fires(
     else {
         return Vec::new();
     };
+    store.heads_up.retain(|entry| entry.key != *key);
     let locked = posted.foreground_service || posted.flags & FLAG_ONGOING_EVENT != 0;
     match op {
         "dismiss" => {
@@ -1555,6 +1831,11 @@ mod tests {
             actions,
             content_sender,
             foreground_service: false,
+            importance: 0,
+            full_screen_intent: false,
+            category: None,
+            template: None,
+            call_type: None,
             payload: Parcelable::Null,
         }
     }
@@ -1781,6 +2062,26 @@ mod tests {
         assert_eq!(store.channel_importance("pkg", Some("missing")), 0);
         assert_eq!(store.channel_importance("pkg", None), 0);
         assert_eq!(store.channel_importance("other", Some("high")), 0);
+    }
+
+    #[test]
+    fn heads_up_replacement_follows_stock_ranking() {
+        let mut store = NotificationStore::new("pkg");
+        assert_eq!(store.show_heads_up("8:normal", 4, false, false), Some(false));
+        assert_eq!(store.show_heads_up("9:fsi", 4, true, false), Some(true));
+        assert_eq!(store.top_heads_up().map(|entry| entry.key.as_str()), Some("9:fsi"));
+        assert_eq!(store.show_heads_up("10:call", 4, false, true), None);
+        assert_eq!(store.top_heads_up().map(|entry| entry.key.as_str()), Some("9:fsi"));
+        assert_eq!(store.heads_up.len(), 1);
+
+        let mut store = NotificationStore::new("pkg");
+        assert_eq!(store.show_heads_up("8:normal", 4, false, false), Some(false));
+        assert_eq!(store.show_heads_up("10:call", 4, false, true), Some(false));
+        assert_eq!(store.top_heads_up().map(|entry| entry.key.as_str()), Some("10:call"));
+        assert_eq!(store.show_heads_up("11:newer", 4, false, false), None);
+        assert_eq!(store.top_heads_up().map(|entry| entry.key.as_str()), Some("10:call"));
+        assert_eq!(store.heads_up.len(), 1);
+        assert_eq!(store.show_heads_up("12:newer", 3, false, false), None);
     }
 
     #[test]

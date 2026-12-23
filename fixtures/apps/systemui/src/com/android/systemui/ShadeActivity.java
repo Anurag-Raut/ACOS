@@ -5,10 +5,17 @@ import android.app.Notification;
 import android.app.RemoteInput;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.view.accessibility.AccessibilityManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -45,11 +52,18 @@ public class ShadeActivity extends Activity {
     public static final String EXTRA_REPLY_KEY = "acos.shade.reply_key";
     public static final String EXTRA_REPLY_TEXT = "acos.shade.reply_text";
     public static final String EXTRA_HEADS_UP = "acos.shade.heads_up";
+    public static final String EXTRA_HEADS_UP_STICKY = "acos.shade.heads_up_sticky";
 
     private static final int MAX_ROWS = 12;
     private static final int MAX_ACTIONS = 4;
     private static final int SWIPE_DISTANCE_PX = 120;
     private static final int CLOSE_SWIPE_DISTANCE_PX = 120;
+    private static final int TOUCH_ACCEPTANCE_DELAY_MS = 700;
+    private static final int HEADS_UP_DECAY_MS = 5000;
+    private static final int MINIMUM_DISPLAY_TIME_MS = 2000;
+    private static final int HEADS_UP_CONTENT_FLAGS = AccessibilityManager.FLAG_CONTENT_CONTROLS
+            | AccessibilityManager.FLAG_CONTENT_ICONS
+            | AccessibilityManager.FLAG_CONTENT_TEXT;
 
     private static final int[] ROW_IDS = {
             R.id.shade_row_0, R.id.shade_row_1, R.id.shade_row_2, R.id.shade_row_3,
@@ -88,30 +102,126 @@ public class ShadeActivity extends Activity {
     private float closeDownX;
     private float closeDownY;
     private boolean closeSwipeCandidate;
+    private boolean headsUp;
+    private boolean headsUpSticky;
+    private String headsUpKey = "";
+    private long headsUpPostTime;
+    private long headsUpFinishTime;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable hideRunnable = () -> hideHeadsUp("timeout");
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        Intent launch = getIntent();
+        applyIntent(getIntent());
+        if (headsUp) {
+            configureHeadsUpWindow();
+        }
+        Log.i(TAG, (headsUp ? "heads-up created rows=" : "shade created rows=")
+                + keys.length + " keys=" + join(keys));
+        render();
+        if (headsUp) {
+            scheduleHeadsUpTimer();
+        }
+    }
+
+    @Override
+    public void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handler.removeCallbacks(hideRunnable);
+        closing = false;
+        applyIntent(intent);
+        if (headsUp) {
+            configureHeadsUpWindow();
+        }
+        Log.i(TAG, (headsUp ? "heads-up replaced rows=" : "shade replaced rows=")
+                + keys.length + " keys=" + join(keys));
+        render();
+        if (headsUp) {
+            scheduleHeadsUpTimer();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        handler.removeCallbacks(hideRunnable);
+        super.onDestroy();
+    }
+
+    private void applyIntent(Intent launch) {
         keys = strings(launch.getStringArrayExtra(EXTRA_KEYS));
+        headsUp = launch.getBooleanExtra(EXTRA_HEADS_UP, false);
+        headsUpSticky = launch.getBooleanExtra(EXTRA_HEADS_UP_STICKY, false);
+        headsUpKey = keys.length > 0 ? keys[0] : "";
+    }
+
+    private void configureHeadsUpWindow() {
+        Window window = getWindow();
+        WindowManager.LayoutParams lp = window.getAttributes();
+        lp.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+        lp.gravity = Gravity.TOP;
+        lp.width = WindowManager.LayoutParams.MATCH_PARENT;
+        lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+        window.setAttributes(lp);
+        window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.WRAP_CONTENT);
+    }
+
+    private void scheduleHeadsUpTimer() {
+        handler.removeCallbacks(hideRunnable);
+        if (!headsUp) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        headsUpPostTime = now + TOUCH_ACCEPTANCE_DELAY_MS;
+        if (headsUpSticky) {
+            Log.i(TAG, "heads-up sticky key=" + headsUpKey);
+            return;
+        }
+        int recommended = HEADS_UP_DECAY_MS;
+        try {
+            AccessibilityManager manager =
+                    (AccessibilityManager) getSystemService(ACCESSIBILITY_SERVICE);
+            if (manager != null) {
+                recommended = manager.getRecommendedTimeoutMillis(
+                        HEADS_UP_DECAY_MS, HEADS_UP_CONTENT_FLAGS);
+            }
+        } catch (Throwable error) {
+            Log.i(TAG, "heads-up timeout read failed " + error);
+        }
+        long duration = Math.max(HEADS_UP_DECAY_MS, recommended);
+        headsUpFinishTime = headsUpPostTime + duration;
+        long delay = Math.max(headsUpFinishTime - now, MINIMUM_DISPLAY_TIME_MS);
+        Log.i(TAG, "heads-up timer key=" + headsUpKey + " delay=" + delay);
+        handler.postDelayed(hideRunnable, delay);
+    }
+
+    private boolean headsUpSwallowsTap(String key, int action) {
+        if (!headsUp || SystemClock.uptimeMillis() >= headsUpPostTime) {
+            return false;
+        }
+        Log.i(TAG, "swallowed key=" + key + " action=" + action);
+        return true;
+    }
+
+    private void render() {
+        Intent launch = getIntent();
         String[] titles = strings(launch.getStringArrayExtra(EXTRA_TITLES));
         String[] texts = strings(launch.getStringArrayExtra(EXTRA_TEXTS));
         String[] actions = strings(launch.getStringArrayExtra(EXTRA_ACTIONS));
-        boolean headsUp = launch.getBooleanExtra(EXTRA_HEADS_UP, false);
-        Log.i(TAG, (headsUp ? "heads-up created rows=" : "shade created rows=")
-                + keys.length + " keys=" + join(keys));
-
         setContentView(headsUp ? R.layout.heads_up : R.layout.shade);
         View root = findViewById(R.id.shade_root);
         View scrim = findViewById(R.id.shade_scrim);
         View clearAll = findViewById(R.id.shade_clear_all);
         View rowsContainer = findViewById(R.id.shade_rows);
-        root.setOnClickListener(v -> close("outside"));
+        root.setOnClickListener(v -> closeFromOutside());
         if (scrim != null) {
-            scrim.setOnClickListener(v -> close("outside"));
+            scrim.setOnClickListener(v -> closeFromOutside());
         }
         rowsContainer.setClickable(true);
-        rowsContainer.setOnClickListener(v -> close("outside"));
+        rowsContainer.setOnClickListener(v -> closeFromOutside());
         if (keys.length == 0) {
             View empty = findViewById(R.id.shade_empty);
             if (empty != null) {
@@ -121,6 +231,8 @@ public class ShadeActivity extends Activity {
                 clearAll.setVisibility(View.GONE);
             }
             if (headsUp) {
+                hideHeadsUp("empty");
+            } else {
                 close("empty");
             }
             return;
@@ -134,9 +246,21 @@ public class ShadeActivity extends Activity {
         }
     }
 
+    private void closeFromOutside() {
+        if (headsUp) {
+            hideHeadsUp("outside");
+        } else {
+            close("outside");
+        }
+    }
+
     @Override
     public void onBackPressed() {
-        close("back");
+        if (headsUp) {
+            hideHeadsUp("back");
+        } else {
+            close("back");
+        }
     }
 
     @Override
@@ -153,7 +277,11 @@ public class ShadeActivity extends Activity {
                     float dy = event.getRawY() - closeDownY;
                     if (-dy >= CLOSE_SWIPE_DISTANCE_PX && Math.abs(dy) > Math.abs(dx)) {
                         closeSwipeCandidate = false;
-                        close("swipe_up");
+                        if (headsUp) {
+                            hideHeadsUp("swipe_up");
+                        } else {
+                            close("swipe_up");
+                        }
                         return true;
                     }
                 }
@@ -189,7 +317,22 @@ public class ShadeActivity extends Activity {
             return;
         }
         closing = true;
+        handler.removeCallbacks(hideRunnable);
         Log.i(TAG, "closed reason=" + reason);
+        finish();
+    }
+
+    private void hideHeadsUp(String reason) {
+        if (closing) {
+            return;
+        }
+        closing = true;
+        handler.removeCallbacks(hideRunnable);
+        Log.i(TAG, "closed reason=" + reason + " heads_up=" + headsUpKey);
+        Intent result = new Intent();
+        result.putExtra(EXTRA_OP, "heads_up_hidden");
+        result.putExtra(EXTRA_TAPPED, headsUpKey);
+        setResult(RESULT_OK, result);
         finish();
     }
 
@@ -383,6 +526,9 @@ public class ShadeActivity extends Activity {
     }
 
     private void onRow(String key) {
+        if (headsUpSwallowsTap(key, -1)) {
+            return;
+        }
         Log.i(TAG, "tapped key=" + key + " action=-1");
         Intent result = new Intent();
         result.putExtra(EXTRA_OP, "tap");
@@ -392,6 +538,9 @@ public class ShadeActivity extends Activity {
     }
 
     private void onAction(String key, int action) {
+        if (headsUpSwallowsTap(key, action)) {
+            return;
+        }
         Log.i(TAG, "tapped key=" + key + " action=" + action);
         Intent result = new Intent();
         result.putExtra(EXTRA_OP, "action");
@@ -432,6 +581,7 @@ public class ShadeActivity extends Activity {
 
     private void finishWith(Intent result) {
         closing = true;
+        handler.removeCallbacks(hideRunnable);
         setResult(RESULT_OK, result);
         finish();
     }

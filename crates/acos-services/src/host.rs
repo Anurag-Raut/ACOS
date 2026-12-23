@@ -842,6 +842,11 @@ pub struct ServiceHost {
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
     shared_storage: Option<std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
+    wifi: Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>>,
+    status_strip: Option<
+        std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>,
+    >,
+    status_strip_timezone: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pending_alarm_completion: Option<std::sync::Arc<crate::alarm_manager::AlarmCompletion>>,
     alarm_delivery_watch: Vec<(BinderId, std::sync::Arc<crate::alarm_manager::AlarmCompletion>)>,
 }
@@ -1154,6 +1159,9 @@ impl ServiceHost {
             picker: None,
             shared_storage: None,
             battery: None,
+            wifi: None,
+            status_strip: None,
+            status_strip_timezone: std::sync::Arc::new(std::sync::Mutex::new(None)),
             pending_alarm_completion: None,
             alarm_delivery_watch: Vec::new(),
         }
@@ -2912,6 +2920,134 @@ impl ServiceHost {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>> {
         self.battery.clone()
+    }
+
+    pub fn set_wifi_state(
+        &mut self,
+        state: Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>>,
+    ) {
+        self.wifi = state;
+        self.refresh_status_strip();
+    }
+
+    #[must_use]
+    pub fn wifi_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>> {
+        self.wifi.clone()
+    }
+
+    pub fn set_status_strip_timezone(&mut self, timezone: Option<String>) {
+        *self
+            .status_strip_timezone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timezone;
+        self.refresh_status_strip();
+    }
+
+    fn ensure_status_strip(
+        &mut self,
+    ) -> std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>> {
+        self.status_strip
+            .get_or_insert_with(|| {
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::status_strip::StatusStripState::default(),
+                ))
+            })
+            .clone()
+    }
+
+    #[must_use]
+    pub fn status_strip_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>> {
+        self.status_strip.clone()
+    }
+
+    /// Refresh the strip snapshot from the session's scripted time, battery,
+    /// Wi-Fi and notification state.
+    pub fn refresh_status_strip(&mut self) {
+        let strip = self.ensure_status_strip();
+        let offset_ms = self
+            .guest_clock_offset_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let timezone = self
+            .status_strip_timezone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (battery_level, battery_charging) = self
+            .battery
+            .as_ref()
+            .map(|battery| {
+                let battery = battery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (battery.level.clamp(0, 100), battery.charging)
+            })
+            .unwrap_or((100, false));
+        let (wifi_enabled, wifi_connected) = self
+            .wifi
+            .as_ref()
+            .map(|wifi| {
+                let wifi = wifi
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (wifi.enabled, wifi.is_associated())
+            })
+            .unwrap_or((false, false));
+        let mut strip = strip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        strip.offset_ms = offset_ms;
+        strip.timezone = timezone;
+        strip.battery_level = battery_level;
+        strip.battery_charging = battery_charging;
+        strip.wifi_enabled = wifi_enabled;
+        strip.wifi_connected = wifi_connected;
+    }
+
+    /// Turn the opt-in status bar strip on or off; off removes it from the
+    /// compositor so capture is pixel-identical with no strip work.
+    pub fn set_status_strip_enabled(&mut self, enabled: bool) {
+        let strip = self.ensure_status_strip();
+        self.refresh_status_strip();
+        strip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enabled = enabled;
+        let compositor = self.compositor.get();
+        if let Some(compositor) = &compositor {
+            compositor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_status_strip(enabled.then(|| strip.clone()));
+        }
+        if enabled {
+            if let (Some(wms), Some(compositor)) = (&self.wms, &compositor) {
+                wms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refresh_bound_layer_placements(compositor);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn status_strip_snapshot(&mut self) -> serde_json::Value {
+        self.refresh_status_strip();
+        let chrome = self
+            .wms
+            .as_ref()
+            .and_then(|wms| {
+                wms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .status_bar_chrome()
+            });
+        let strip = self.ensure_status_strip();
+        let strip = strip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        strip.snapshot(crate::status_strip::host_now_ms(), chrome)
     }
 
     /// The state behind the `connectivity` service that is answering right now.
