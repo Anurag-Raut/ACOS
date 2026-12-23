@@ -118,6 +118,10 @@ pub const PING_TRANSACTION: u32 = 0x5F50_4E47;
 /// `asInterface` for the native AIDL backends (`android.gui.*`, which have no
 /// `acos-aidl` table) asks for it before dispatching any interface call.
 pub const INTERFACE_TRANSACTION: u32 = 0x5F4E_5446;
+/// Sui/Shizuku `BRIDGE_TRANSACTION_CODE` (`B_PACK_CHARS('_','S','U','I')`).
+/// The provider probes the ActivityManager binder for a hooked process and
+/// ignores the result on a stock image.
+pub const SUI_BRIDGE_TRANSACTION: u32 = 0x5F53_5549;
 /// The tag of the primary (launched) app process. Every session has it; a
 /// second process gets 1..=[`MAX_PROCESS_TAG`].
 pub const TAG_PRIMARY: u32 = 0;
@@ -723,6 +727,7 @@ mod tests {
     fn special_transaction_codes_match_ibinder_b_pack_chars() {
         assert_eq!(PING_TRANSACTION, pack_chars(*b"_PNG"));
         assert_eq!(INTERFACE_TRANSACTION, pack_chars(*b"_NTF"));
+        assert_eq!(SUI_BRIDGE_TRANSACTION, pack_chars(*b"_SUI"));
     }
 
     #[test]

@@ -89,6 +89,11 @@
 //! * `getAllProviders` lists the visible providers (`gps`, `network`, `fused`,
 //!   `passive`); `getProviders(criteria, enabledOnly)` answers an empty list
 //!   without a location permission (`LocationManagerService.java:697-700`).
+//! * `getProviderProperties` answers the static `ProviderProperties` of the
+//!   provider (`GnssLocationProvider`, `FusedLocationProvider`,
+//!   `PassiveLocationProvider`; network requires network, low power, coarse
+//!   accuracy) and throws `IllegalArgumentException` for an unknown provider
+//!   (`LocationManagerService.java:1215`).
 //! * `reverseGeocode`/`forwardGeocode` with no geocoder provider answer
 //!   `callback.onError(null)` (`LocationManagerService.java:1380-1410`) and
 //!   `isGeocodeAvailable` answers `false`. That is the framework's own
@@ -196,6 +201,8 @@ pub mod codes {
     pub const GET_ALL_PROVIDERS: u32 = 37;
     /// `List<String> getProviders(Criteria, boolean)`.
     pub const GET_PROVIDERS: u32 = 38;
+    /// `ProviderProperties getProviderProperties(String)`.
+    pub const GET_PROVIDER_PROPERTIES: u32 = 40;
     /// `boolean isProviderEnabledForUser(String, int)`.
     pub const IS_PROVIDER_ENABLED_FOR_USER: u32 = 47;
     /// `boolean isLocationEnabledForUser(int)`.
@@ -272,6 +279,79 @@ pub mod mask {
 
 /// The four providers an API-34 phone publishes.
 pub const PROVIDERS: [&str; 4] = ["gps", "network", "fused", "passive"];
+
+const POWER_USAGE_LOW: i32 = 1;
+const POWER_USAGE_HIGH: i32 = 3;
+const ACCURACY_FINE: i32 = 1;
+const ACCURACY_COARSE: i32 = 2;
+
+struct ProviderProperties {
+    has_network_requirement: bool,
+    has_satellite_requirement: bool,
+    has_cell_requirement: bool,
+    has_monetary_cost: bool,
+    has_altitude_support: bool,
+    has_speed_support: bool,
+    has_bearing_support: bool,
+    power_usage: i32,
+    accuracy: i32,
+}
+
+fn provider_properties(provider: &str) -> Option<ProviderProperties> {
+    let base = ProviderProperties {
+        has_network_requirement: false,
+        has_satellite_requirement: false,
+        has_cell_requirement: false,
+        has_monetary_cost: false,
+        has_altitude_support: false,
+        has_speed_support: false,
+        has_bearing_support: false,
+        power_usage: POWER_USAGE_HIGH,
+        accuracy: ACCURACY_COARSE,
+    };
+    match provider {
+        "gps" => Some(ProviderProperties {
+            has_satellite_requirement: true,
+            has_altitude_support: true,
+            has_speed_support: true,
+            has_bearing_support: true,
+            accuracy: ACCURACY_FINE,
+            ..base
+        }),
+        "network" => Some(ProviderProperties {
+            has_network_requirement: true,
+            power_usage: POWER_USAGE_LOW,
+            ..base
+        }),
+        "fused" => Some(ProviderProperties {
+            has_altitude_support: true,
+            has_speed_support: true,
+            has_bearing_support: true,
+            power_usage: POWER_USAGE_LOW,
+            accuracy: ACCURACY_FINE,
+            ..base
+        }),
+        "passive" => Some(ProviderProperties {
+            power_usage: POWER_USAGE_LOW,
+            accuracy: ACCURACY_FINE,
+            ..base
+        }),
+        _ => None,
+    }
+}
+
+fn write_provider_properties(parcel: &mut Parcel, properties: &ProviderProperties) {
+    parcel.write_int32(1);
+    parcel.write_int32(i32::from(properties.has_network_requirement));
+    parcel.write_int32(i32::from(properties.has_satellite_requirement));
+    parcel.write_int32(i32::from(properties.has_cell_requirement));
+    parcel.write_int32(i32::from(properties.has_monetary_cost));
+    parcel.write_int32(i32::from(properties.has_altitude_support));
+    parcel.write_int32(i32::from(properties.has_speed_support));
+    parcel.write_int32(i32::from(properties.has_bearing_support));
+    parcel.write_int32(properties.power_usage);
+    parcel.write_int32(properties.accuracy);
+}
 
 /// The stock Android emulator default fix at the Googleplex.
 pub const DEFAULT_LATITUDE: f64 = 37.4220;
@@ -1705,8 +1785,9 @@ impl LocationService {
     }
 
     /// The off node's answer: the framework's disabled-device truth. A phone
-    /// with location off still answers the enabled-status queries false while
-    /// every provider data call stays `UNSUPPORTED_ANDROID_API`.
+    /// with location off still answers the enabled-status queries false and
+    /// the static provider metadata (`getProviderProperties`); every provider
+    /// data call stays `UNSUPPORTED_ANDROID_API`.
     fn off_transact(code: u32, data: &mut Parcel, reply: &mut Parcel) -> Result<bool> {
         match code {
             codes::IS_GEOCODE_AVAILABLE => {
@@ -1729,6 +1810,18 @@ impl LocationService {
                 let _user = data.read_int32()?;
                 write_no_exception(reply);
                 reply.write_int32(0);
+                Ok(true)
+            }
+            codes::GET_PROVIDER_PROPERTIES => {
+                let provider = data.read_string16()?.unwrap_or_else(|| "null".to_string());
+                let Some(properties) = provider_properties(&provider) else {
+                    return Err(ServiceError::android(
+                        EX_ILLEGAL_ARGUMENT,
+                        format!("provider \"{provider}\" does not exist"),
+                    ));
+                };
+                write_no_exception(reply);
+                write_provider_properties(reply, &properties);
                 Ok(true)
             }
             _ => Err(ServiceError::UnsupportedAndroidApi {
@@ -2328,6 +2421,16 @@ impl ServiceObject for LocationService {
                 };
                 write_no_exception(reply);
                 reply.write_string16_array(Some(&names))?;
+            }
+            codes::GET_PROVIDER_PROPERTIES => {
+                let provider = data.read_string16()?.unwrap_or_else(|| "null".to_string());
+                let Some(properties) = provider_properties(&provider) else {
+                    return Err(self.illegal_argument(format!(
+                        "provider \"{provider}\" does not exist"
+                    )));
+                };
+                write_no_exception(reply);
+                write_provider_properties(reply, &properties);
             }
             // boolean isProviderEnabledForUser(String, int)
             codes::IS_PROVIDER_ENABLED_FOR_USER => {

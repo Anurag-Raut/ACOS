@@ -1,0 +1,58 @@
+# W-CALLS item 4: `startActivity` flags and `START_FLAG_ONLY_IF_NEEDED`.
+#
+# `startActivityIfNeeded` for the caller's own component passes
+# `START_FLAG_ONLY_IF_NEEDED` in `startFlags`; AOSP answers
+# `START_RETURN_INTENT_TO_CALLER` (1), so `startActivityIfNeeded` returns false
+# and no new instance launches. A start carrying the four URI grant flags
+# (`0xc3`, KeePassDX's real word) launches `DetailActivity` with those flags
+# and the content URI intact.
+version: 1
+name: wcalls-start-activity
+description: >-
+  Press both start buttons: only-if-needed on the caller's own activity returns
+  false without launching; a detail start with URI grant flags reaches
+  DetailActivity with flags=0xc3 and its data URI.
+app: fixtures/build/apps/start-flags-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.startflags/.MainActivity
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {exact: idle}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: only_if_needed}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "ACOSPROBE only-if-needed started=false"}
+  - assert_log:
+      tag: AcosStartFlags
+      since_previous_step: true
+      patterns:
+        - '^ACOSPROBE only-if-needed started=false$'
+  - assert_no_crash: {}
+  - tap:
+      selector: {id: start_detail}
+  - wait_for:
+      selector: {id: detail_status}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: detail_status}
+      text: {exact: "ACOSPROBE detail flags=0xc3 data=content://dev.acos.fixtures.startflags/doc"}
+  - assert_log:
+      tag: AcosStartFlags
+      since_previous_step: true
+      patterns:
+        - '^ACOSPROBE detail flags=0xc3 data=content://dev\.acos\.fixtures\.startflags/doc$'
+  - assert_no_crash: {}

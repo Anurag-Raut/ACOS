@@ -241,11 +241,11 @@ fn launch_cases() -> Vec<Case> {
                 Value::TypedObject(Parcelable::ordered(
                     "android.window.SizeConfigurationBuckets",
                     vec![
-                        Value::Byte(0x0f),
-                        Value::IntArray(Some(vec![])),
-                        Value::IntArray(Some(vec![])),
-                        Value::IntArray(Some(vec![])),
-                        Value::IntArray(Some(vec![])),
+                        Value::Byte(0),
+                        Value::IntArray(None),
+                        Value::IntArray(None),
+                        Value::IntArray(None),
+                        Value::IntArray(None),
                     ],
                 )),
             ],

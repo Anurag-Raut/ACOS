@@ -2,7 +2,8 @@
 
 use acos_binder_peer::{
     frame_from_parcel, import_parcel, peer_node, Frame, Peer, F_HELLO, F_REF, F_REQ, F_RSP,
-    F_TXN, F_UNREF, JAVA_TAG, NODE_TAG, PROTOCOL_VERSION, REF_RELEASE, TF_ONE_WAY,
+    F_TXN, F_UNREF, JAVA_TAG, NODE_TAG, PROTOCOL_VERSION, REF_RELEASE, SUI_BRIDGE_TRANSACTION,
+    TF_ONE_WAY,
 };
 use acos_parcel::{BinderId, Parcel};
 use acos_services::codec;
@@ -179,6 +180,65 @@ fn unknown_code_is_a_structured_error_and_a_json_line() {
     assert_eq!(json["descriptor"], "android.app.IActivityManager");
     assert_eq!(json["code"], 4_000_000u64);
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn sui_bridge_probe_on_activity_manager_gets_an_empty_reply() {
+    let mut peer = Peer::new();
+    let activity = peer
+        .host()
+        .binder_for_descriptor("android.app.IActivityManager")
+        .expect("activity service");
+    let mut data = Parcel::new();
+    data.write_interface_token("android.app.IActivityManager")
+        .unwrap();
+    let req = Frame {
+        ty: F_REQ,
+        seq: 11,
+        code: SUI_BRIDGE_TRANSACTION,
+        flags: 0,
+        target: NODE_TAG | activity.0,
+        data: data.marshall(),
+        offs: vec![],
+        fds: vec![],
+        sender_pid: 0,
+        sender_euid: 0,
+    };
+    let out = peer.handle(req);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].ty, F_RSP);
+    assert!(
+        out[0].data.is_empty(),
+        "stock AMS leaves the probe reply untouched"
+    );
+    assert!(
+        peer.unsupported.is_empty(),
+        "the probe is not an unsupported call"
+    );
+
+    let package = peer
+        .host()
+        .binder_for_descriptor("android.content.pm.IPackageManager")
+        .expect("package service");
+    let mut data = Parcel::new();
+    data.write_interface_token("android.content.pm.IPackageManager")
+        .unwrap();
+    let req = Frame {
+        ty: F_REQ,
+        seq: 12,
+        code: SUI_BRIDGE_TRANSACTION,
+        flags: 0,
+        target: NODE_TAG | package.0,
+        data: data.marshall(),
+        offs: vec![],
+        fds: vec![],
+        sender_pid: 0,
+        sender_euid: 0,
+    };
+    let (mut reply, _) = read_reply(&mut peer, req);
+    assert_eq!(exception_code(&reply), -7);
+    assert_eq!(peer.unsupported.len(), 1);
+    assert_eq!(peer.unsupported[0].code, SUI_BRIDGE_TRANSACTION);
 }
 
 #[test]

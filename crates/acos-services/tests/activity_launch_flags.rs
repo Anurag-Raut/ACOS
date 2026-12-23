@@ -7,7 +7,8 @@ use acos_aidl::lookup_by_name;
 use acos_parcel::BinderId;
 use acos_services::ams::{
     dispatch_with_caller, AmsState, DataAuthority, DataPattern, DeclaredComponent, Filter,
-    IntentFacts, LaunchOrigin, OpenUrlDelivery, PackageRecord, START_SUCCESS,
+    IntentFacts, LaunchOrigin, OpenUrlDelivery, PackageRecord, START_RETURN_INTENT_TO_CALLER,
+    START_SUCCESS,
 };
 use acos_services::atms::{
     ActivityLifecycle, AtmsInterface, AtmsService, AtmsState, ClientTransactionItem,
@@ -803,7 +804,7 @@ fn guest_clear_top_miss_creates_and_unmodelled_hit_refuses_before_mutation() {
 
 #[test]
 fn guest_unknown_flag_bit_refused_before_mutation() {
-    for flag in [NO_ANIMATION, i32::MIN, NEW_CLEAR | 1] {
+    for flag in [NO_ANIMATION, i32::MIN, NEW_CLEAR | 0x4] {
         let mut ams = flags_ams();
         let err = atm_start_activity_wire(&mut ams, &component_intent(MAIN, flag), 0)
             .expect_err("unknown bit must fail");
@@ -861,8 +862,8 @@ fn a_refused_start_does_not_adopt_its_caller() {
     let before = snapshot();
     assert_eq!(before.0.len(), 1, "STANDARD waits for its guest token");
     for (flags, start_flags) in [
-        (NEW_CLEAR | 1, 0),
-        (NEW_CLEAR | 1, ONLY_IF_NEEDED),
+        (NEW_CLEAR | 0x4, 0),
+        (NEW_CLEAR | 0x4, ONLY_IF_NEEDED),
         (NEW_CLEAR, 2),
         (CLEAR_TASK, NEW_TASK | ONLY_IF_NEEDED),
     ] {
@@ -893,51 +894,84 @@ fn only_if_needed_starts_a_component_other_than_the_caller() {
     assert_eq!(state.ams.pending_launches[0].intent.flags, NEW_CLEAR);
 }
 
-/// "Not needed" (`START_RETURN_INTENT_TO_CALLER`) is not modelled: refuse it.
+/// "Not needed": when the caller component is the started component, AOSP
+/// returns `START_RETURN_INTENT_TO_CALLER` (1) and does not launch.
 #[test]
-fn only_if_needed_for_the_callers_own_component_is_refused() {
+fn only_if_needed_for_the_callers_own_component_returns_intent_to_caller() {
     let session = Session::new();
     for flags in [0, NEW_CLEAR] {
-        let err = session
+        let sent = session
             .start_with(ROOT, MAIN, flags, ONLY_IF_NEEDED)
-            .expect_err("the caller's own component");
-        assert!(err.contains("START_FLAG_ONLY_IF_NEEDED"), "{err}");
+            .expect("the caller's own component is already there");
+        assert!(sent.is_empty(), "{sent:?}");
         let state = session.state.lock().unwrap();
         assert!(state.ams.pending_launches.is_empty());
         assert_eq!(state.ams.tasks[0].activities, vec![ROOT], "nothing is cleared");
+        assert!(state.ams.new_intents.is_empty());
     }
+    // Negative twin: an unhonoured startFlags bit is still refused.
+    assert!(
+        session
+            .start_with(ROOT, MAIN, 0, ONLY_IF_NEEDED | 2)
+            .expect_err("an unhonoured startFlags bit")
+            .contains("startFlags 0x3")
+    );
 
     // An unknown caller counts as the front task's top activity.
     let mut ams = flags_ams();
     guest_start(&mut ams, MAIN, 0);
     let _ = ams.take_pending_launches();
-    let err = ams
-        .start_activity(&component_intent(MAIN, 0), ONLY_IF_NEEDED, 0, -1)
-        .expect_err("the top activity's own component");
-    assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API);
+    assert_eq!(
+        ams.start_activity(&component_intent(MAIN, 0), ONLY_IF_NEEDED, 0, -1)
+            .expect("the top activity's own component"),
+        START_RETURN_INTENT_TO_CALLER
+    );
     assert_eq!(ams.activities.len(), 1);
-    ams.start_activity(&component_intent(STANDARD, 0), ONLY_IF_NEEDED, 0, -1)
-        .expect("another component");
+    assert!(ams.pending_launches.is_empty());
+    assert_eq!(
+        ams.start_activity(&component_intent(STANDARD, 0), ONLY_IF_NEEDED, 0, -1)
+            .expect("another component"),
+        START_SUCCESS
+    );
+    assert_eq!(ams.activities.len(), 2);
 }
 
-/// The same bit in the `Intent` is `FLAG_GRANT_READ_URI_PERMISSION`. ACOS does
-/// not model the grant, so it is refused with or without `startFlags`.
+/// The four `Intent.FLAG_GRANT_*_URI_PERMISSION` bits are carried on the
+/// launched intent (`0xc3` is KeePassDX's real grant word); they are not a
+/// second `startFlags` word.
 #[test]
-fn intent_grant_read_uri_is_refused_and_not_taken_for_only_if_needed() {
-    let base = component_intent(MAIN, NEW_CLEAR | 1);
-    let with_data = IntentFacts {
-        data: Some("content://dev.acos.flags.files/deck".into()),
-        ..base.clone()
-    };
-    for (intent, start_flags) in [(&base, 0), (&with_data, 0), (&with_data, ONLY_IF_NEEDED)] {
+fn intent_uri_grant_flags_are_accepted_and_recorded() {
+    const GRANT: i32 = 0xc3;
+    for grant in [0x1, 0x2, 0x40, 0x80, GRANT] {
         let mut ams = flags_ams();
-        let err = atm_start_activity_wire(&mut ams, intent, start_flags)
-            .expect_err("a URI grant is not modelled");
-        assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API);
-        assert!(err.to_string().contains("0x10008001"), "{err}");
-        assert!(ams.activities.is_empty());
-        assert!(ams.pending_launches.is_empty());
+        let intent = component_intent(MAIN, NEW_CLEAR | grant);
+        let reply = atm_start_activity_wire(&mut ams, &intent, 0)
+            .expect("URI grant flags are accepted")
+            .expect("startActivity handled");
+        assert_eq!(reply.reply, vec![Value::Int(START_SUCCESS)], "{grant:#x}");
+        assert_eq!(ams.pending_launches.len(), 1, "{grant:#x}");
+        assert_eq!(ams.pending_launches[0].intent.flags, NEW_CLEAR | grant);
     }
+    // `ONLY_IF_NEEDED` in `startFlags` with the read-grant bit in `Intent`
+    // still means the caller's own component: no launch, code 1.
+    let mut ams = flags_ams();
+    guest_start(&mut ams, MAIN, 0);
+    let _ = ams.take_pending_launches();
+    assert_eq!(
+        ams.start_activity(&component_intent(MAIN, NEW_CLEAR | 0x1), ONLY_IF_NEEDED, 0, -1)
+            .expect("grant read with only-if-needed"),
+        START_RETURN_INTENT_TO_CALLER
+    );
+    assert!(ams.pending_launches.is_empty());
+
+    // Negative twin: grant bits do not excuse an unhonoured intent flag.
+    let mut ams = flags_ams();
+    let err = atm_start_activity_wire(&mut ams, &component_intent(MAIN, NEW_CLEAR | GRANT | 0x4), 0)
+        .expect_err("an unhonoured intent flag");
+    assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API);
+    assert!(err.to_string().contains("0x100080c7"), "{err}");
+    assert!(ams.activities.is_empty());
+    assert!(ams.pending_launches.is_empty());
 }
 
 #[test]
