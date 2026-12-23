@@ -8689,6 +8689,16 @@ impl SettleTiming {
     }
 }
 
+fn mark_frame_blocked(settle: &mut serde_json::Value, reason: &str) {
+    if let Some(map) = settle.as_object_mut() {
+        map.insert("frame_bound".into(), serde_json::json!(false));
+        map.insert("frame_block".into(), serde_json::json!(reason));
+        map.insert("settled".into(), serde_json::json!(false));
+        map.insert("bound".into(), serde_json::json!("timeout"));
+        map.insert("reason".into(), serde_json::json!(reason));
+    }
+}
+
 /// The newest probe sample plus the C1 generation it is bound to.
 struct Settled {
     probe: ProbeSample,
@@ -13721,14 +13731,7 @@ fn interactive_serve(
                     }
                 });
                 if let Some(reason) = block {
-                    if let Some(map) = settle_json.as_object_mut() {
-                        map.insert("frame_bound".into(), serde_json::json!(false));
-                        map.insert("frame_block".into(), serde_json::json!(reason));
-                        if strict_event {
-                            map.insert("settled".into(), serde_json::json!(false));
-                            map.insert("bound".into(), serde_json::json!("timeout"));
-                        }
-                    }
+                    mark_frame_blocked(&mut settle_json, reason);
                 }
                 if !want_pixels {
                     // Metadata-only frame identity: no buffer clone, no PNG

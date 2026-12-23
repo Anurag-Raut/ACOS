@@ -312,6 +312,21 @@ impl Scene {
 }
 
 #[test]
+fn a_failed_frame_check_is_never_settled_in_fast_observe() {
+    let mut settle = serde_json::json!({
+        "mode": "fast",
+        "settled": true,
+        "bound": "probe-fresh",
+    });
+    mark_frame_blocked(&mut settle, WINDOW_UNDRAWN);
+    assert_eq!(settle["settled"], serde_json::json!(false));
+    assert_eq!(settle["bound"], serde_json::json!("timeout"));
+    assert_eq!(settle["frame_bound"], serde_json::json!(false));
+    assert_eq!(settle["frame_block"], serde_json::json!(WINDOW_UNDRAWN));
+    assert_eq!(settle["reason"], serde_json::json!(WINDOW_UNDRAWN));
+}
+
+#[test]
 fn a_new_window_below_an_overlay_needs_its_own_frame() {
     for mode in BOTH {
         let mut s = Scene::new();

@@ -661,9 +661,10 @@ Both tree verbs accept P1's `settle` argument:
   wait for the frame rule of §8.6.1.
 
 When the frame rule is not met for the returned tree (a fast tree, or a strict
-timeout), `settle` also has `frame_bound: false` and `frame_block` with one of
-the reasons of §8.6.1. A tree-only reply then has no `buffer_generation` or
-`frame_number`: no stored frame shows that tree.
+timeout), `settle` reports `settled: false`, `bound: "timeout"`, `reason`,
+`frame_bound: false` and `frame_block` with one of the reasons of §8.6.1. A
+tree-only reply then has no `buffer_generation` or `frame_number`: no stored
+frame shows that tree.
 
 A strict tree request uses the event rule from §8.6.1: it waits for a fresh
 settled sample after request entry (`bound:"strict-event"`,
