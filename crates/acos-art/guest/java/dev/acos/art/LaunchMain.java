@@ -5078,6 +5078,13 @@ public final class LaunchMain {
         j.append("ACOSPROBE {\"seq\":").append(seq)
                 .append(",\"time\":").append(System.currentTimeMillis())
                 .append(",\"cause\":\"").append(cause).append('"');
+        String activityName = "";
+        try {
+            Object resumedNow = resumedActivity(sThread);
+            if (resumedNow != null) activityName = resumedNow.getClass().getName();
+        } catch (Throwable ignored) {
+        }
+        j.append(",\"activity\":\"").append(jesc(activityName)).append('"');
         if (sControlSession != null && !sControlSession.isEmpty()) {
             j.append(",\"session\":\"").append(jesc(sControlSession)).append('"');
         }

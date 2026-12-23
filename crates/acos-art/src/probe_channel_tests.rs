@@ -189,6 +189,7 @@ fn the_launch_guest_duplicates_its_protocol_streams_after_the_fork_and_before_ap
 
 fn identity_sample(seq: u64, session: &str, tag: u32, generation: u64) -> ProbeSample {
     ProbeSample {
+        activity: None,
         seq,
         tree: serde_json::json!({"nodes": []}),
         at_ms: 1,
