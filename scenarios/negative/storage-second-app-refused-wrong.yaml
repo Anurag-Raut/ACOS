@@ -35,20 +35,17 @@ steps:
       activity: dev.acos.fixtures.storageprobe/.MainActivity
       clear_state: true
   - wait_for:
-      selector: {id: manager_state}
-      text: {exact: "manager=false"}
+      selector: {id: manager_state, text: {exact: "manager=false"}}
       timeout_ms: 20000
   - tap:
       selector: {id: btn_second}
   - wait_for:
-      selector: {id: status}
-      text: {contains: "second uri=content://media/external/images/media/"}
+      selector: {id: status, text: {contains: "second uri=content://media/external/images/media/"}}
       timeout_ms: 30000
   - tap:
       selector: {id: btn_probe_other}
   - wait_for:
-      selector: {id: status}
-      text: {contains: "other manager="}
+      selector: {id: status, text: {contains: "other manager="}}
       timeout_ms: 30000
   - assert_text:
       selector: {id: status}

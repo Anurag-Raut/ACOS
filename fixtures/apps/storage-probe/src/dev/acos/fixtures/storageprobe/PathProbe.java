@@ -80,7 +80,7 @@ final class PathProbe {
     }
 
     private static String shell(String... command) throws Exception {
-        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        Process process = new ProcessBuilder(command).redirectError(new File("/dev/null")).start();
         StringBuilder text = new StringBuilder();
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
@@ -175,6 +175,7 @@ final class PathProbe {
         step("downloads", () -> list(root + "/Download"));
         step("pictures", () -> list(root + "/Pictures"));
         step("in_root", () -> create(root + "/manager.txt", "x"));
+        new File(root, "manager.txt").delete();
         step("text_delete", () -> {
             Os.remove(text);
             return "ok";

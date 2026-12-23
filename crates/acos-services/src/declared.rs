@@ -877,7 +877,9 @@ impl AppOpsService {
             .map(|store| store.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let store = guard.as_deref();
         if let Some(store) = store {
-            if !caller_may_act_for(uid, store) || !package_valid_for_uid(store, uid, package) {
+            let may_ask = caller_may_act_for(uid, store)
+                || may_manage_modes(acos_parcel::calling_uid(), store);
+            if !may_ask || !package_valid_for_uid(store, uid, package) {
                 return MODE_ERRORED;
             }
         }

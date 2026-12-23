@@ -39,24 +39,21 @@ steps:
       clear_state: true
 
   - wait_for:
-      selector: {id: manager_state}
-      text: {exact: "manager=false"}
+      selector: {id: manager_state, text: {exact: "manager=false"}}
       timeout_ms: 20000
 
   - tap:
       selector: {id: btn_second}
 
   - wait_for:
-      selector: {id: status}
-      text: {contains: "second uri=content://media/external/images/media/"}
+      selector: {id: status, text: {contains: "second uri=content://media/external/images/media/"}}
       timeout_ms: 30000
 
   - tap:
       selector: {id: btn_probe_other}
 
   - wait_for:
-      selector: {id: status}
-      text: {exact: "other manager=false query=0 read=error:FileNotFoundException"}
+      selector: {id: status, text: {exact: "other manager=false query=0 read=error:FileNotFoundException"}}
       timeout_ms: 30000
 
   - service_ctl:
@@ -70,8 +67,7 @@ steps:
       selector: {id: btn_probe_other}
 
   - wait_for:
-      selector: {id: status}
-      text: {exact: "other manager=true query=1 read=ok:14"}
+      selector: {id: status, text: {exact: "other manager=true query=1 read=ok:14"}}
       timeout_ms: 30000
 
   - service_ctl:
@@ -85,8 +81,7 @@ steps:
       selector: {id: btn_probe_other}
 
   - wait_for:
-      selector: {id: status}
-      text: {exact: "other manager=false query=0 read=error:FileNotFoundException"}
+      selector: {id: status, text: {exact: "other manager=false query=0 read=error:FileNotFoundException"}}
       timeout_ms: 30000
 
   - assert_log:

@@ -26,6 +26,7 @@ pub const TYPE_SUBTITLE: i64 = 5;
 /// `MediaStore.MIME_TYPE_UNKNOWN`.
 pub const MIME_UNKNOWN: &str = "application/octet-stream";
 
+const EACCES: i32 = rustix::io::Errno::ACCESS.raw_os_error();
 const EIO: i32 = rustix::io::Errno::IO.raw_os_error();
 const INVALID: i32 = 22;
 
@@ -85,31 +86,125 @@ impl Collection {
     }
 }
 
-/// One sort key of a query.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Order {
-    /// The column name.
-    pub column: String,
-    /// Whether the order is descending.
-    pub descending: bool,
-}
-
-/// The query arguments of a MediaStore query.
+/// The SQL parts of a MediaStore query, as the app wrote them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryOptions {
     /// SQL selection without the collection filter.
     pub selection: Option<String>,
     /// Selection arguments.
     pub selection_args: Vec<String>,
-    /// Order by columns.
-    pub order: Vec<Order>,
+    /// `GROUP BY` expression.
+    pub group_by: Option<String>,
+    /// `HAVING` expression.
+    pub having: Option<String>,
+    /// `ORDER BY` expression.
+    pub sort: Option<String>,
     /// Maximum rows, `None` for no limit.
     pub limit: Option<i64>,
     /// Row offset.
     pub offset: Option<i64>,
-    /// Include pending rows of other apps.
-    pub include_pending: bool,
 }
+
+/// Every column of `MediaStore` for files. ACOS does not extract media metadata,
+/// so a column that only the content of a file can answer is `NULL`, as for a
+/// file that the scanner has not read yet.
+pub const COLUMNS: [&str; 95] = [
+    "_id",
+    "_data",
+    "_display_name",
+    "_size",
+    "mime_type",
+    "media_type",
+    "relative_path",
+    "owner_package_name",
+    "date_added",
+    "date_modified",
+    "is_pending",
+    "title",
+    "volume_name",
+    "bucket_id",
+    "bucket_display_name",
+    "is_download",
+    "is_trashed",
+    "is_favorite",
+    "is_drm",
+    "is_music",
+    "is_podcast",
+    "is_ringtone",
+    "is_alarm",
+    "is_notification",
+    "is_audiobook",
+    "is_recording",
+    "_user_id",
+    "datetaken",
+    "date_expires",
+    "width",
+    "height",
+    "resolution",
+    "group_id",
+    "document_id",
+    "instance_id",
+    "original_document_id",
+    "orientation",
+    "generation_added",
+    "generation_modified",
+    "xmp",
+    "cd_track_number",
+    "album",
+    "artist",
+    "composer",
+    "genre",
+    "year",
+    "duration",
+    "num_tracks",
+    "writer",
+    "album_artist",
+    "disc_number",
+    "compilation",
+    "bitrate",
+    "capture_framerate",
+    "storage_id",
+    "format",
+    "parent",
+    "_modifier",
+    "_transcode_status",
+    "_video_codec_type",
+    "redacted_uri_id",
+    "_special_format",
+    "picasa_id",
+    "isprivate",
+    "latitude",
+    "longitude",
+    "mini_thumb_magic",
+    "description",
+    "exposure_time",
+    "f_number",
+    "iso",
+    "scene_capture_type",
+    "title_key",
+    "bookmark",
+    "artist_id",
+    "artist_key",
+    "album_id",
+    "album_key",
+    "track",
+    "genre_id",
+    "genre_key",
+    "title_resource_uri",
+    "tags",
+    "category",
+    "language",
+    "color_standard",
+    "color_transfer",
+    "color_range",
+    "name",
+    "_count",
+    "number_of_albums",
+    "number_of_tracks",
+    "numsongs",
+    "minyear",
+    "maxyear",
+];
 
 /// An error of the shared-storage state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +268,88 @@ pub struct Row {
     pub size: i64,
     /// `is_pending`.
     pub pending: bool,
+}
+
+/// `String.hashCode`, which `MediaProvider` uses for a bucket id.
+fn java_hash(text: &str) -> i32 {
+    text.encode_utf16()
+        .fold(0i32, |hash, unit| hash.wrapping_mul(31).wrapping_add(i32::from(unit)))
+}
+
+impl Row {
+    /// The value of a [`COLUMNS`] entry. The `is_*` columns follow
+    /// `AbstractMediaProvider.computeAudioTypeValuesFromData`: the directory
+    /// decides, and audio in no special directory is music.
+    #[must_use]
+    pub fn column(&self, column: &str) -> SqlValue {
+        let top = self.rel.split('/').next().unwrap_or("");
+        let audio_in = |directory: &str| {
+            if self.media_type != TYPE_AUDIO {
+                return SqlValue::Null;
+            }
+            SqlValue::Integer(i64::from(top.eq_ignore_ascii_case(directory)))
+        };
+        let parent = self.rel.rsplit_once('/').map(|(parent, _)| parent);
+        match column {
+            "_id" => SqlValue::Integer(self.id),
+            "_data" => SqlValue::Text(data_path(&self.rel)),
+            "_display_name" => SqlValue::Text(self.display_name.clone()),
+            "_size" => SqlValue::Integer(self.size),
+            "mime_type" => SqlValue::Text(self.mime_type.clone()),
+            "media_type" => SqlValue::Integer(self.media_type),
+            "relative_path" => SqlValue::Text(self.relative_path.clone()),
+            "owner_package_name" => {
+                self.owner.clone().map_or(SqlValue::Null, SqlValue::Text)
+            }
+            "date_added" => SqlValue::Integer(self.date_added),
+            "date_modified" => SqlValue::Integer(self.date_modified),
+            "is_pending" => SqlValue::Integer(i64::from(self.pending)),
+            "title" => SqlValue::Text(
+                self.display_name
+                    .rsplit_once('.')
+                    .map_or(self.display_name.as_str(), |(stem, _)| stem)
+                    .to_string(),
+            ),
+            "volume_name" => SqlValue::Text("external_primary".into()),
+            "bucket_id" => {
+                let path = parent.map_or_else(|| GUEST_ROOT.to_string(), data_path);
+                SqlValue::Integer(i64::from(java_hash(&path.to_lowercase())))
+            }
+            "bucket_display_name" => {
+                let name = parent.map_or("0", |parent| parent.rsplit('/').next().unwrap_or(""));
+                SqlValue::Text(name.to_string())
+            }
+            "is_download" => SqlValue::Integer(i64::from(is_download(&self.rel))),
+            "is_music" => {
+                let special = [
+                    "Ringtones",
+                    "Notifications",
+                    "Alarms",
+                    "Podcasts",
+                    "Audiobooks",
+                    "Recordings",
+                ];
+                if self.media_type != TYPE_AUDIO {
+                    return SqlValue::Null;
+                }
+                let music = !special.iter().any(|name| top.eq_ignore_ascii_case(name));
+                SqlValue::Integer(i64::from(music))
+            }
+            "is_podcast" => audio_in("Podcasts"),
+            "is_ringtone" => audio_in("Ringtones"),
+            "is_alarm" => audio_in("Alarms"),
+            "is_notification" => audio_in("Notifications"),
+            "is_audiobook" => audio_in("Audiobooks"),
+            "is_recording" => audio_in("Recordings"),
+            "is_trashed" | "is_favorite" | "is_drm" | "_user_id" => SqlValue::Integer(0),
+            _ => SqlValue::Null,
+        }
+    }
+}
+
+fn is_download(rel: &str) -> bool {
+    rel.get(..9)
+        .is_some_and(|head| head.eq_ignore_ascii_case("download/"))
 }
 
 const ROW_COLUMNS: &str = "_id, rel, owner_package_name, media_type, mime_type, \
@@ -334,7 +511,8 @@ pub fn mime_of_name(rel: &str) -> Option<&'static str> {
         "srt" => Some("application/x-subrip"),
         "vtt" => Some("text/vtt"),
         "ssa" | "ass" => Some("text/x-ssa"),
-        "txt" | "log" | "md" => Some("text/plain"),
+        "md" => Some("text/markdown"),
+        "txt" | "log" => Some("text/plain"),
         "html" | "htm" => Some("text/html"),
         "xml" => Some("text/xml"),
         "json" => Some("application/json"),
@@ -353,7 +531,7 @@ fn collection_for(row: &Row) -> &'static str {
         TYPE_AUDIO => "audio",
         TYPE_VIDEO => "video",
         _ => {
-            if row.rel.to_ascii_lowercase().starts_with("download/") {
+            if is_download(&row.rel) {
                 "downloads"
             } else {
                 "file"
@@ -563,7 +741,7 @@ impl SharedStorage {
                     TYPE_IMAGE => "images",
                     TYPE_AUDIO => "audio",
                     TYPE_VIDEO => "video",
-                    _ if rel.to_ascii_lowercase().starts_with("download/") => "downloads",
+                    _ if is_download(rel) => "downloads",
                     _ => "file",
                 };
                 (collection, None)
@@ -586,6 +764,8 @@ impl SharedStorage {
 
     /// Every row of the index.
     pub fn all_rows(&mut self) -> StorageResult<Vec<Row>> {
+        self.volume()
+            .map_err(|code| StorageError::new(code, "shared storage is not open"))?;
         let sql = format!("SELECT {ROW_COLUMNS} FROM files ORDER BY _id");
         let result = self
             .database()
@@ -613,72 +793,19 @@ impl SharedStorage {
         rows.retain(|row| {
             let in_collection = match collection {
                 Collection::Files => true,
-                Collection::Downloads => row.rel.to_ascii_lowercase().starts_with("download/"),
+                Collection::Downloads => is_download(&row.rel),
                 other => row.media_type == other.media_type(),
             };
             if !in_collection || id.is_some_and(|wanted| wanted != row.id) {
                 return false;
             }
-            if row.pending && !caller.owns(row.owner.as_deref()) && !options.include_pending {
-                return false;
-            }
-            if caller.all_files || caller.owns(row.owner.as_deref()) {
-                return true;
-            }
-            let readable = if row.media_type == 0 {
-                caller.read_external || caller.legacy
-            } else {
-                let type_read = match row.media_type {
-                    TYPE_IMAGE => caller.images,
-                    TYPE_AUDIO => caller.audio,
-                    TYPE_VIDEO => caller.video,
-                    _ => false,
-                };
-                if caller.target_sdk < 33 {
-                    caller.read_external
-                } else {
-                    type_read
-                }
-            };
-            readable || caller.bypass(false)
+            let owner = row.owner.as_deref();
+            (!row.pending || caller.owns(owner)) && caller.can_read(owner, row.media_type)
         });
-        let selection = options
-            .selection
-            .as_deref()
-            .map(str::trim)
-            .filter(|selection| !selection.is_empty());
-        if let Some(selection) = selection {
-            let expression = selection_expression(selection, &options.selection_args)?;
-            let test = SelectionTest::parse(&expression, &options.selection_args)?;
-            rows.retain(|row| test.matches(row));
+        if options == &QueryOptions::default() {
+            return Ok(rows);
         }
-        for order in options.order.iter().rev() {
-            let mut failed = None;
-            rows.sort_by(|left, right| match compare_order(left, right, &order.column) {
-                Ok(ordering) => {
-                    if order.descending {
-                        ordering.reverse()
-                    } else {
-                        ordering
-                    }
-                }
-                Err(error) => {
-                    failed = Some(error);
-                    std::cmp::Ordering::Equal
-                }
-            });
-            if let Some(error) = failed {
-                return Err(error);
-            }
-        }
-        let offset = options.offset.unwrap_or(0).max(0) as usize;
-        let limit = options.limit.unwrap_or(-1);
-        let rows = rows.into_iter().skip(offset).take(if limit < 0 {
-            usize::MAX
-        } else {
-            limit as usize
-        });
-        Ok(rows.collect())
+        select(rows, options)
     }
 
     /// Add a row from MediaStore insert values.
@@ -710,6 +837,31 @@ impl SharedStorage {
         Ok(id)
     }
 
+    /// The rows that a change reaches: only the ones the caller may write. An
+    /// item URI of another app's file is a `SecurityException`.
+    fn writable_rows(
+        &mut self,
+        caller: &StorageCaller,
+        collection: Collection,
+        id: Option<i64>,
+        options: &QueryOptions,
+    ) -> StorageResult<Vec<Row>> {
+        let mut rows = self.query_rows(caller, collection, id, options)?;
+        let found = rows.len();
+        rows.retain(|row| caller.can_write(row.owner.as_deref()));
+        if let (Some(id), true) = (id, rows.len() < found) {
+            return Err(StorageError::new(
+                EACCES,
+                format!(
+                    "{} has no access to content://media/external/{}/media/{id}",
+                    caller.package,
+                    collection.segment()
+                ),
+            ));
+        }
+        Ok(rows)
+    }
+
     /// Update rows from MediaStore update values.
     pub fn update_rows(
         &mut self,
@@ -719,12 +871,9 @@ impl SharedStorage {
         options: &QueryOptions,
         values: &Values,
     ) -> StorageResult<usize> {
-        let rows = self.query_rows(caller, collection, id, options)?;
+        let rows = self.writable_rows(caller, collection, id, options)?;
         let mut changed = 0;
         for row in rows {
-            if !caller.all_files && !caller.owns(row.owner.as_deref()) {
-                return Err(StorageError::new(13, "Permission denial"));
-            }
             if let Some(pending) = values.get("is_pending") {
                 self.set_pending(row.id, parse_bool(pending))?;
             }
@@ -740,7 +889,7 @@ impl SharedStorage {
                         let old_parent = relative_path(&row.rel);
                         let new_parent = relative_path(&new_rel);
                         if old_parent != new_parent {
-                            return Err(StorageError::new(13, "Permission denial"));
+                            return Err(StorageError::invalid("Invalid display name"));
                         }
                     }
                     let _ = self.move_file(&row.rel, &new_rel);
@@ -780,12 +929,9 @@ impl SharedStorage {
         id: Option<i64>,
         options: &QueryOptions,
     ) -> StorageResult<usize> {
-        let rows = self.query_rows(caller, collection, id, options)?;
+        let rows = self.writable_rows(caller, collection, id, options)?;
         let mut deleted = 0;
         for row in rows {
-            if !caller.all_files && !caller.owns(row.owner.as_deref()) {
-                return Err(StorageError::new(13, "Permission denial"));
-            }
             self.notify_row(&row.rel, NOTIFY_DELETE);
             let _ = self.remove_file(&row.rel);
             self.drop_row_at(&row.rel)
@@ -793,6 +939,32 @@ impl SharedStorage {
             deleted += 1;
         }
         Ok(deleted)
+    }
+
+    /// `MediaStore.scanFile`: index a file that the caller may see, and refresh
+    /// the row of a known file. `None` for a missing or hidden file.
+    pub fn scan_file(&mut self, caller: &StorageCaller, rel: &str) -> StorageResult<Option<Row>> {
+        let fail = |code| StorageError::new(code, "cannot scan the file");
+        self.volume().map_err(fail)?;
+        let rel = &self.stored_name(rel).map_err(fail)?;
+        if self.file_facts(rel).is_none() {
+            return Ok(None);
+        }
+        if self.row_at(rel).map_err(fail)?.is_none() {
+            // An unknown file has no owner, so only a caller that sees every file
+            // may learn that it exists.
+            if !caller.bypass(false) {
+                return Ok(None);
+            }
+            let mime = mime_of_name(rel).unwrap_or(MIME_UNKNOWN);
+            self.add_file_row(rel, mime, None).map_err(fail)?;
+            self.notify_row(rel, NOTIFY_INSERT);
+        } else {
+            self.refresh_row(rel);
+        }
+        Ok(self.row_at(rel).map_err(fail)?.filter(|row| {
+            caller.can_read(row.owner.as_deref(), row.media_type)
+        }))
     }
 
     fn set_pending(&mut self, id: i64, pending: bool) -> StorageResult<()> {
@@ -840,16 +1012,19 @@ impl SharedStorage {
                 Collection::Downloads | Collection::Files => "Download/".into(),
             });
         let relative = relative.trim_matches('/');
-        let rel = if relative.is_empty() {
-            name
-        } else {
-            format!("{relative}/{name}")
-        };
         let mime = values
             .get("mime_type")
             .cloned()
-            .or_else(|| mime_of_name(&rel).map(str::to_string))
+            .or_else(|| mime_of_name(&name).map(str::to_string))
             .unwrap_or_else(|| MIME_UNKNOWN.into());
+        // `FileUtils.splitFileName`: a name whose extension does not say the MIME
+        // type gets the extension of the MIME type.
+        let name = match extension_of_mime(&mime) {
+            Some(extension) if mime_of_name(&name) != Some(mime.as_str()) => {
+                format!("{name}.{extension}")
+            }
+            _ => name,
+        };
         let media_type = media_type_of(&mime);
         let fits = match collection {
             Collection::Images => media_type == TYPE_IMAGE,
@@ -857,469 +1032,131 @@ impl SharedStorage {
             Collection::Video => media_type == TYPE_VIDEO,
             Collection::Downloads | Collection::Files => true,
         };
-        if !fits && !caller.all_files {
-            return Err(StorageError::new(1, "MIME type does not match collection"));
+        if !fits {
+            return Err(StorageError::invalid(format!(
+                "MIME type {mime} cannot be inserted into content://media/external/{}/media; \
+                 expected MIME type under {}/*",
+                collection.segment(),
+                collection.segment().trim_end_matches('s')
+            )));
         }
-        if !caller.all_files && !caller.legacy {
-            let top = rel.split('/').next().unwrap_or("");
-            let allowed = match collection {
-                Collection::Downloads | Collection::Files => {
-                    top.eq_ignore_ascii_case("Download") || top.eq_ignore_ascii_case("Documents")
-                }
-                Collection::Images => {
-                    top.eq_ignore_ascii_case("Pictures") || top.eq_ignore_ascii_case("DCIM")
-                }
-                Collection::Audio => top.eq_ignore_ascii_case("Music"),
-                Collection::Video => {
-                    top.eq_ignore_ascii_case("Movies") || top.eq_ignore_ascii_case("DCIM")
-                }
+        let allowed: &[&str] = match (collection, media_type) {
+            (Collection::Downloads, _) => &["Download"],
+            (_, TYPE_IMAGE) => &["DCIM", "Pictures"],
+            (_, TYPE_VIDEO) => &["DCIM", "Movies", "Pictures"],
+            (_, TYPE_AUDIO) => &[
+                "Alarms",
+                "Audiobooks",
+                "Music",
+                "Notifications",
+                "Podcasts",
+                "Recordings",
+                "Ringtones",
+            ],
+            _ => &["Download", "Documents"],
+        };
+        let top = relative.split('/').next().unwrap_or("");
+        let in_shared = collection == Collection::Files
+            && ["Download", "Documents"].iter().any(|name| name.eq_ignore_ascii_case(top));
+        if !caller.bypass(true)
+            && !in_shared
+            && !allowed.iter().any(|name| name.eq_ignore_ascii_case(top))
+        {
+            return Err(StorageError::invalid(format!(
+                "Primary directory {top} not allowed for \
+                 content://media/external/{}/media; allowed directories are [{}]",
+                collection.segment(),
+                allowed.join(", ")
+            )));
+        }
+        self.unique_path(relative, &name)
+    }
+
+    /// `FileUtils.buildUniqueFile`: `name.ext`, then `name (1).ext` and so on.
+    fn unique_path(&mut self, relative: &str, name: &str) -> StorageResult<String> {
+        self.volume()
+            .map_err(|code| StorageError::new(code, "shared storage is not open"))?;
+        let (stem, extension) = name
+            .rsplit_once('.')
+            .map_or((name, String::new()), |(stem, ext)| (stem, format!(".{ext}")));
+        for number in 0..32 {
+            let rel = if number == 0 {
+                format!("{relative}/{name}")
+            } else {
+                format!("{relative}/{stem} ({number}){extension}")
             };
-            if !allowed {
-                return Err(StorageError::new(13, "Permission denial"));
+            let taken = self.file_facts(&rel).is_some()
+                || self.row_at(&rel).map_err(|code| StorageError::new(code, "index"))?.is_some();
+            if !taken {
+                return Ok(rel);
             }
         }
-        Ok(rel)
+        Err(StorageError::new(
+            INVALID,
+            format!("Failed to build unique file: {relative}/{name}"),
+        ))
     }
+}
+
+/// The preferred extension of a MIME type whose file names the scanner checks.
+fn extension_of_mime(mime: &str) -> Option<&'static str> {
+    [
+        "jpg", "png", "gif", "webp", "bmp", "heic", "dng", "mp4", "3gp", "mkv", "webm", "avi",
+        "mov", "mp3", "m4a", "aac", "wav", "ogg", "flac", "opus", "amr", "mid", "m3u", "srt",
+        "vtt", "txt", "md", "html", "xml", "json", "pdf", "zip", "apk",
+    ]
+    .into_iter()
+    .find(|extension| mime_of_name(&format!("x.{extension}")) == Some(mime))
+}
+
+/// Run the SQL of the app on a database that holds only the rows it may see.
+/// The app writes free SQL, so the real index must not be in reach.
+fn select(rows: Vec<Row>, options: &QueryOptions) -> StorageResult<Vec<Row>> {
+    let sql_error = |error: acos_sqlite::EngineError| StorageError::invalid(error.message);
+    let view = Database::open(":memory:", false, true).map_err(sql_error)?;
+    let columns = COLUMNS.map(|column| format!("\"{column}\"")).join(", ");
+    view.execute(&format!("CREATE TABLE files ({columns})"), &[], false)
+        .map_err(sql_error)?;
+    let insert = format!(
+        "INSERT INTO files VALUES ({})",
+        vec!["?"; COLUMNS.len()].join(", ")
+    );
+    for row in &rows {
+        view.execute(&insert, &COLUMNS.map(|column| row.column(column)), false)
+            .map_err(sql_error)?;
+    }
+    let part = |keyword: &str, text: &Option<String>| match text.as_deref().map(str::trim) {
+        Some(text) if !text.is_empty() => format!(" {keyword} {text}"),
+        _ => String::new(),
+    };
+    let mut sql = String::from("SELECT _id FROM files");
+    if let Some(selection) = options.selection.as_deref().filter(|text| !text.trim().is_empty()) {
+        sql.push_str(&format!(" WHERE ({selection})"));
+    }
+    sql.push_str(&part("GROUP BY", &options.group_by));
+    sql.push_str(&part("HAVING", &options.having));
+    sql.push_str(&part("ORDER BY", &options.sort));
+    if options.limit.is_some() || options.offset.is_some() {
+        sql.push_str(&format!(
+            " LIMIT {} OFFSET {}",
+            options.limit.unwrap_or(-1),
+            options.offset.unwrap_or(0)
+        ));
+    }
+    let binds: Vec<SqlValue> = options
+        .selection_args
+        .iter()
+        .map(|arg| SqlValue::Text(arg.clone()))
+        .collect();
+    let ids = view.query_all(&sql, &binds, None).map_err(sql_error)?;
+    let mut rows: BTreeMap<i64, Row> = rows.into_iter().map(|row| (row.id, row)).collect();
+    Ok(ids
+        .rows
+        .iter()
+        .filter_map(|id| rows.remove(&id.first().map_or(0, integer)))
+        .collect())
 }
 
 fn parse_bool(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-}
-
-fn compare_order(left: &Row, right: &Row, column: &str) -> StorageResult<std::cmp::Ordering> {
-    let ordering = match column {
-        "_id" => left.id.cmp(&right.id),
-        "_display_name" => left.display_name.cmp(&right.display_name),
-        "mime_type" => left.mime_type.cmp(&right.mime_type),
-        "media_type" => left.media_type.cmp(&right.media_type),
-        "relative_path" => left.relative_path.cmp(&right.relative_path),
-        "_data" => left.rel.cmp(&right.rel),
-        "date_added" => left.date_added.cmp(&right.date_added),
-        "date_modified" => left.date_modified.cmp(&right.date_modified),
-        "_size" => left.size.cmp(&right.size),
-        "is_pending" => left.pending.cmp(&right.pending),
-        "owner_package_name" => left.owner.cmp(&right.owner),
-        other => {
-            return Err(StorageError::invalid(format!(
-                "Unsupported sort column: {other}"
-            )))
-        }
-    };
-    Ok(ordering)
-}
-
-fn selection_expression(selection: &str, args: &[String]) -> StorageResult<String> {
-    let mut out = String::new();
-    let mut chars = selection.chars().peekable();
-    let mut index = 0usize;
-    while let Some(character) = chars.next() {
-        if character == '\'' {
-            out.push(character);
-            while let Some(inner) = chars.next() {
-                out.push(inner);
-                if inner == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        out.push(chars.next().unwrap_or('\''));
-                    } else {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if character == '?' {
-            if index >= args.len() {
-                return Err(StorageError::invalid("Selection arguments do not match"));
-            }
-            let literal = format!("'{}'", args[index].replace('\'', "''"));
-            out.push_str(&literal);
-            index += 1;
-            continue;
-        }
-        out.push(character);
-    }
-    Ok(out)
-}
-
-enum SelectionTest {
-    True,
-    Compare {
-        column: String,
-        operator: CompareOp,
-        value: String,
-    },
-    And(Box<SelectionTest>, Box<SelectionTest>),
-    Or(Box<SelectionTest>, Box<SelectionTest>),
-    Not(Box<SelectionTest>),
-    IsNull { column: String, negated: bool },
-    In { column: String, values: Vec<String>, negated: bool },
-    Like { column: String, pattern: String, negated: bool },
-}
-
-#[derive(Clone, Copy)]
-enum CompareOp {
-    Eq,
-    NotEq,
-    Lt,
-    LtEq,
-    Gt,
-    GtEq,
-}
-
-impl SelectionTest {
-    fn parse(input: &str, _args: &[String]) -> StorageResult<Self> {
-        let mut parser = Parser {
-            chars: input.chars().collect(),
-            pos: 0,
-        };
-        let test = parser.parse_or()?;
-        parser.skip_space();
-        if parser.pos < parser.chars.len() {
-            return Err(StorageError::invalid("Unsupported selection expression"));
-        }
-        Ok(test)
-    }
-
-    fn matches(&self, row: &Row) -> bool {
-        match self {
-            Self::True => true,
-            Self::And(left, right) => left.matches(row) && right.matches(row),
-            Self::Or(left, right) => left.matches(row) || right.matches(row),
-            Self::Not(inner) => !inner.matches(row),
-            Self::IsNull { column, negated } => {
-                let Some(value) = column_value(row, column) else {
-                    return *negated;
-                };
-                value.is_none() != *negated
-            }
-            Self::In {
-                column,
-                values,
-                negated,
-            } => {
-                let Some(value) = column_value(row, column) else {
-                    return false;
-                };
-                let found = values.iter().any(|candidate| {
-                    value.as_deref() == Some(candidate.as_str())
-                        || value
-                            .as_deref()
-                            .and_then(|text| text.parse::<i64>().ok())
-                            .is_some_and(|number| candidate.parse::<i64>().ok() == Some(number))
-                });
-                found != *negated
-            }
-            Self::Like {
-                column,
-                pattern,
-                negated,
-            } => {
-                let Some(Some(value)) = column_value(row, column) else {
-                    return false;
-                };
-                let found = like_matches(&value.to_ascii_lowercase(), &pattern.to_ascii_lowercase());
-                found != *negated
-            }
-            Self::Compare {
-                column,
-                operator,
-                value,
-            } => {
-                let Some(Some(actual)) = column_value(row, column) else {
-                    return false;
-                };
-                let ordering = match (actual.parse::<i64>(), value.parse::<i64>()) {
-                    (Ok(left), Ok(right)) => left.cmp(&right),
-                    _ => actual.cmp(value),
-                };
-                match operator {
-                    CompareOp::Eq => ordering == std::cmp::Ordering::Equal,
-                    CompareOp::NotEq => ordering != std::cmp::Ordering::Equal,
-                    CompareOp::Lt => ordering == std::cmp::Ordering::Less,
-                    CompareOp::LtEq => ordering != std::cmp::Ordering::Greater,
-                    CompareOp::Gt => ordering == std::cmp::Ordering::Greater,
-                    CompareOp::GtEq => ordering != std::cmp::Ordering::Less,
-                }
-            }
-        }
-    }
-}
-
-fn column_value(row: &Row, column: &str) -> Option<Option<String>> {
-    let column = column.trim().trim_matches('`').trim_matches('"');
-    let value = match column {
-        "_id" => Some(row.id.to_string()),
-        "rel" | "_data" => Some(data_path(&row.rel)),
-        "owner_package_name" => row.owner.clone(),
-        "media_type" => Some(row.media_type.to_string()),
-        "mime_type" => Some(row.mime_type.clone()),
-        "_display_name" | "display_name" => Some(row.display_name.clone()),
-        "relative_path" => Some(row.relative_path.clone()),
-        "date_added" => Some(row.date_added.to_string()),
-        "date_modified" => Some(row.date_modified.to_string()),
-        "_size" | "size" => Some(row.size.to_string()),
-        "is_pending" => Some(i64::from(row.pending).to_string()),
-        _ => return None,
-    };
-    Some(value)
-}
-
-fn like_matches(value: &str, pattern: &str) -> bool {
-    let value: Vec<char> = value.chars().collect();
-    let pattern: Vec<char> = pattern.chars().collect();
-    let (mut v, mut p) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while v < value.len() {
-        if p < pattern.len() && (pattern[p] == '_' || pattern[p] == value[v]) {
-            v += 1;
-            p += 1;
-        } else if p < pattern.len() && pattern[p] == '%' {
-            star = Some(p);
-            p += 1;
-            mark = v;
-        } else if let Some(star_pos) = star {
-            p = star_pos + 1;
-            mark += 1;
-            v = mark;
-        } else {
-            return false;
-        }
-    }
-    while p < pattern.len() && pattern[p] == '%' {
-        p += 1;
-    }
-    p == pattern.len()
-}
-
-struct Parser {
-    chars: Vec<char>,
-    pos: usize,
-}
-
-impl Parser {
-    fn skip_space(&mut self) {
-        while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<char> {
-        self.skip_space();
-        self.chars.get(self.pos).copied()
-    }
-
-    fn eat(&mut self, text: &str) -> bool {
-        self.skip_space();
-        let lower: String = self.chars[self.pos..]
-            .iter()
-            .take(text.len())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if lower == text.to_ascii_lowercase() {
-            self.pos += text.chars().count();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn parse_or(&mut self) -> StorageResult<SelectionTest> {
-        let mut left = self.parse_and()?;
-        while self.eat("OR") {
-            let right = self.parse_and()?;
-            left = SelectionTest::Or(Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn parse_and(&mut self) -> StorageResult<SelectionTest> {
-        let mut left = self.parse_not()?;
-        while self.eat("AND") {
-            let right = self.parse_not()?;
-            left = SelectionTest::And(Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn parse_not(&mut self) -> StorageResult<SelectionTest> {
-        if self.eat("NOT") {
-            return Ok(SelectionTest::Not(Box::new(self.parse_not()?)));
-        }
-        if self.peek() == Some('(') {
-            self.pos += 1;
-            let inner = self.parse_or()?;
-            if self.peek() != Some(')') {
-                return Err(StorageError::invalid("Unclosed selection group"));
-            }
-            self.pos += 1;
-            return Ok(inner);
-        }
-        self.parse_comparison()
-    }
-
-    fn parse_identifier(&mut self) -> StorageResult<String> {
-        self.skip_space();
-        let start = self.pos;
-        while self.pos < self.chars.len() {
-            let character = self.chars[self.pos];
-            if character.is_alphanumeric() || character == '_' || character == '.' {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        if start == self.pos {
-            return Err(StorageError::invalid("Expected a column name"));
-        }
-        let identifier: String = self.chars[start..self.pos].iter().collect();
-        if !is_known_column(&identifier) {
-            return Err(StorageError::invalid(format!(
-                "Unsupported selection column: {identifier}"
-            )));
-        }
-        Ok(identifier)
-    }
-
-    fn parse_literal(&mut self) -> StorageResult<String> {
-        self.skip_space();
-        let Some(first) = self.chars.get(self.pos).copied() else {
-            return Err(StorageError::invalid("Expected a value"));
-        };
-        if first == '\'' {
-            self.pos += 1;
-            let mut out = String::new();
-            while self.pos < self.chars.len() {
-                let character = self.chars[self.pos];
-                self.pos += 1;
-                if character == '\'' {
-                    if self.chars.get(self.pos) == Some(&'\'') {
-                        out.push('\'');
-                        self.pos += 1;
-                    } else {
-                        return Ok(out);
-                    }
-                } else {
-                    out.push(character);
-                }
-            }
-            return Err(StorageError::invalid("Unclosed string"));
-        }
-        let start = self.pos;
-        while self.pos < self.chars.len() {
-            let character = self.chars[self.pos];
-            if character.is_alphanumeric() || character == '-' || character == '.' {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        if start == self.pos {
-            return Err(StorageError::invalid("Expected a value"));
-        }
-        Ok(self.chars[start..self.pos].iter().collect())
-    }
-
-    fn parse_comparison(&mut self) -> StorageResult<SelectionTest> {
-        self.skip_space();
-        if self.chars.get(self.pos) == Some(&'1')
-            && !self
-                .chars
-                .get(self.pos + 1)
-                .is_some_and(|character| character.is_alphanumeric() || *character == '_')
-        {
-            self.pos += 1;
-            return Ok(SelectionTest::True);
-        }
-        let column = self.parse_identifier()?;
-        self.skip_space();
-        if self.eat("IS") {
-            let negated = self.eat("NOT");
-            if !self.eat("NULL") {
-                return Err(StorageError::invalid("Expected NULL"));
-            }
-            return Ok(SelectionTest::IsNull { column, negated });
-        }
-        let mut negated = false;
-        if self.eat("NOT") {
-            negated = true;
-        }
-        if self.eat("IN") {
-            return self.parse_in(column, negated);
-        }
-        if self.eat("LIKE") {
-            let pattern = self.parse_literal()?;
-            return Ok(SelectionTest::Like {
-                column,
-                pattern,
-                negated,
-            });
-        }
-        if negated {
-            return Err(StorageError::invalid("Expected IN or LIKE"));
-        }
-        let operator = if self.eat("!=") || self.eat("<>") {
-            CompareOp::NotEq
-        } else if self.eat(">=") {
-            CompareOp::GtEq
-        } else if self.eat("<=") {
-            CompareOp::LtEq
-        } else if self.eat("=") {
-            CompareOp::Eq
-        } else if self.eat(">") {
-            CompareOp::Gt
-        } else if self.eat("<") {
-            CompareOp::Lt
-        } else {
-            return Err(StorageError::invalid("Unsupported selection operator"));
-        };
-        let value = self.parse_literal()?;
-        Ok(SelectionTest::Compare {
-            column,
-            operator,
-            value,
-        })
-    }
-
-    fn parse_in(&mut self, column: String, negated: bool) -> StorageResult<SelectionTest> {
-        if self.peek() != Some('(') {
-            return Err(StorageError::invalid("Expected ("));
-        }
-        self.pos += 1;
-        let mut values = Vec::new();
-        loop {
-            if self.peek() == Some(')') {
-                self.pos += 1;
-                break;
-            }
-            values.push(self.parse_literal()?);
-            if self.peek() == Some(',') {
-                self.pos += 1;
-            }
-        }
-        Ok(SelectionTest::In {
-            column,
-            values,
-            negated,
-        })
-    }
-}
-
-fn is_known_column(column: &str) -> bool {
-    matches!(
-        column,
-        "_id"
-            | "rel"
-            | "_data"
-            | "owner_package_name"
-            | "media_type"
-            | "mime_type"
-            | "_display_name"
-            | "display_name"
-            | "relative_path"
-            | "date_added"
-            | "date_modified"
-            | "_size"
-            | "size"
-            | "is_pending"
-    )
 }

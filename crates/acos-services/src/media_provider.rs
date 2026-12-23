@@ -16,9 +16,11 @@ use crate::parcelable;
 use crate::permissions::PermissionStore;
 use crate::picker_provider::CONTENT_PROVIDER_DESCRIPTOR;
 use crate::shared_storage::{
-    self as shared_storage, Collection, Order, QueryOptions, Row, SharedStorage, StorageCaller,
-    StorageError, Values,
+    self as shared_storage, Collection, QueryOptions, Row, SharedStorage, StorageCaller,
+    StorageError, Values, COLUMNS,
 };
+use acos_sqlite::SqlValue;
+
 use crate::value::{Bundle, DynamicValue, Value};
 
 /// Provider authority.
@@ -44,6 +46,9 @@ mod tx {
     pub const OPEN_ASSET_FILE: u32 = 15;
     pub const CALL: u32 = 21;
     pub const GET_STREAM_TYPES: u32 = 22;
+    pub const OPEN_TYPED_ASSET_FILE: u32 = 23;
+    pub const CANONICALIZE: u32 = 25;
+    pub const UNCANONICALIZE: u32 = 26;
 }
 
 const DEFAULT_COLUMNS: [&str; 11] = [
@@ -58,31 +63,6 @@ const DEFAULT_COLUMNS: [&str; 11] = [
     "date_added",
     "date_modified",
     "is_pending",
-];
-
-const ALL_COLUMNS: [&str; 22] = [
-    "_id",
-    "_data",
-    "_display_name",
-    "_size",
-    "mime_type",
-    "media_type",
-    "relative_path",
-    "owner_package_name",
-    "date_added",
-    "date_modified",
-    "is_pending",
-    "title",
-    "volume_name",
-    "width",
-    "height",
-    "duration",
-    "orientation",
-    "is_trashed",
-    "is_favorite",
-    "document_id",
-    "flags",
-    "primary_directory",
 ];
 
 /// In-process `IContentProvider` for `content://media`.
@@ -173,7 +153,7 @@ impl MediaProviderService {
         for row in &rows {
             let mut cells = Vec::with_capacity(width);
             for column in &columns {
-                cells.push(row_field(row, column, collection));
+                cells.push(row_field(row, column));
             }
             out.push(cells);
         }
@@ -345,60 +325,24 @@ impl MediaProviderService {
                     return Ok(Bundle::new());
                 }
                 let caller = self.caller();
-                let mut shared = self
-                    .shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut row;
-                {
-                    let rows = shared
-                        .query_rows(
-                            &caller,
-                            Collection::Files,
-                            None,
-                            &QueryOptions {
-                                selection: Some("rel = ?".into()),
-                                selection_args: vec![rel.clone()],
-                                ..QueryOptions::default()
-                            },
-                        )
-                        .map_err(storage_error)?;
-                    row = rows.into_iter().next();
-                }
-                if row.is_none() {
-                    if shared.file_facts(&rel).is_none() {
-                        drop(shared);
-                        return Ok(Bundle::new());
-                    }
-                    let mime = shared_storage::mime_of_name(&rel).unwrap_or(shared_storage::MIME_UNKNOWN);
-                    let id = shared
-                        .add_file_row(&rel, mime, Some(&caller.package))
-                        .map_err(|code| storage_error(StorageError::new(code, "scan_file failed")))?;
-                    shared.notify_row(&rel, crate::shared_storage::NOTIFY_INSERT);
-                    let _ = id;
-                    let rows = shared
-                        .query_rows(
-                            &caller,
-                            Collection::Files,
-                            None,
-                            &QueryOptions {
-                                selection: Some("rel = ?".into()),
-                                selection_args: vec![rel.clone()],
-                                ..QueryOptions::default()
-                            },
-                        )
-                        .map_err(storage_error)?;
-                    row = rows.into_iter().next();
-                }
-                drop(shared);
+                let row = {
+                    let mut shared = self
+                        .shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    shared.scan_file(&caller, &rel).map_err(storage_error)?
+                };
                 self.flush_notifications();
                 let mut reply = Bundle::new();
                 if let Some(row) = row {
-                    let collection = collection_for_row(&row);
-                    let uri = item_uri(collection, row.id);
-                    reply.put("uri", Value::Str(Some(uri.clone())));
-                    reply.put("android:query-arg-resolved-file", Value::Str(Some(uri.clone())));
-                    reply.put("resolved_file", Value::Str(Some(uri)));
+                    // `Intent.EXTRA_STREAM`, which `MediaStore.scanFile` reads.
+                    reply.put(
+                        "android.intent.extra.STREAM",
+                        Value::NamedParcelable(uri_parcelable(&item_uri(
+                            collection_for_row(&row),
+                            row.id,
+                        ))),
+                    );
                 }
                 Ok(reply)
             }
@@ -481,10 +425,25 @@ impl ServiceObject for MediaProviderService {
                 }
                 Ok(true)
             }
-            tx::OPEN_FILE | tx::OPEN_ASSET_FILE => {
+            tx::OPEN_FILE | tx::OPEN_ASSET_FILE | tx::OPEN_TYPED_ASSET_FILE => {
                 let _attr = parcelable::read_payload("android.content.AttributionSource", data)?;
                 let uri = read_uri(data, "openFile")?;
-                let mode = data.read_string16()?.unwrap_or_else(|| "r".into());
+                let text = data.read_string16()?;
+                let mode = if code == tx::OPEN_TYPED_ASSET_FILE {
+                    // `EXTRA_SIZE` asks for a thumbnail; ACOS sends the file and
+                    // `ContentResolver.loadThumbnail` scales it.
+                    let _options = parcelable::read_bundle(data)?;
+                    let mime = self.get_type(&uri)?;
+                    if !mime_matches(text.as_deref().unwrap_or("*/*"), &mime) {
+                        reply.reset();
+                        reply.write_int32(DB_EX_FILE_NOT_FOUND);
+                        reply.write_string16(&format!("Can't open {uri} as type {mime}"))?;
+                        return Ok(true);
+                    }
+                    "r".to_string()
+                } else {
+                    text.unwrap_or_else(|| "r".into())
+                };
                 let _signal = data.read_strong_binder()?;
                 let fd = match self.open_file(&uri, &mode) {
                     Ok(fd) => fd,
@@ -500,11 +459,19 @@ impl ServiceObject for MediaProviderService {
                 write_no_exception(reply);
                 reply.write_int32(1);
                 write_pfd(reply, &fd)?;
-                if code == tx::OPEN_ASSET_FILE {
+                if code != tx::OPEN_FILE {
                     reply.write_int64(0);
                     reply.write_int64(ASSET_UNKNOWN_LENGTH);
                     reply.write_int32(0);
                 }
+                Ok(true)
+            }
+            tx::CANONICALIZE | tx::UNCANONICALIZE => {
+                let _attr = parcelable::read_payload("android.content.AttributionSource", data)?;
+                let uri = read_uri(data, "canonicalize")?;
+                reply.reset();
+                write_no_exception(reply);
+                write_uri_payload(reply, &uri)?;
                 Ok(true)
             }
             tx::INSERT => {
@@ -568,6 +535,9 @@ impl ServiceObject for MediaProviderService {
 }
 
 fn storage_error(error: StorageError) -> ServiceError {
+    if error.code == rustix::io::Errno::ACCESS.raw_os_error() {
+        return ServiceError::android(crate::exception::EX_SECURITY, error.message);
+    }
     ServiceError::BadRequest {
         interface: CONTENT_PROVIDER_DESCRIPTOR.into(),
         method: "query".into(),
@@ -589,14 +559,15 @@ fn write_pfd(reply: &mut Parcel, fd: &ParcelFd) -> Result<()> {
     Ok(())
 }
 
-fn write_uri_payload(parcel: &mut Parcel, uri: &str) -> Result<()> {
-    parcelable::write_payload(
-        parcel,
-        &crate::value::Parcelable::ordered(
-            "android.net.Uri",
-            vec![Value::Int(1), Value::Str8(Some(uri.to_string()))],
-        ),
+fn uri_parcelable(uri: &str) -> crate::value::Parcelable {
+    crate::value::Parcelable::ordered(
+        "android.net.Uri",
+        vec![Value::Int(1), Value::Str8(Some(uri.to_string()))],
     )
+}
+
+fn write_uri_payload(parcel: &mut Parcel, uri: &str) -> Result<()> {
+    parcelable::write_payload(parcel, &uri_parcelable(uri))
 }
 
 fn read_uri(parcel: &mut Parcel, method: &str) -> Result<String> {
@@ -740,12 +711,11 @@ fn projection_columns(projection: Option<&[String]>) -> Result<Vec<String>> {
     let mut columns = Vec::with_capacity(projection.len());
     for column in projection {
         let column = column.trim();
-        if !ALL_COLUMNS.contains(&column) {
-            return Err(ServiceError::BadRequest {
-                interface: CONTENT_PROVIDER_DESCRIPTOR.into(),
-                method: "query".into(),
-                detail: format!("no such column: {column}"),
-            });
+        if !COLUMNS.contains(&column) {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                format!("Invalid column {column}"),
+            ));
         }
         columns.push(column.to_string());
     }
@@ -781,37 +751,24 @@ fn parse_query_options(bundle: Option<&Bundle>) -> Result<QueryOptions> {
         }
         None => Vec::new(),
     };
-    let mut order = Vec::new();
-    if let Some(sort) = bundle
-        .get("android:query-arg-sql-sort-order")
-        .and_then(Value::as_str)
+    let text = |key: &str| bundle.get(key).and_then(Value::as_str).map(str::to_string);
+    let mut sort = text("android:query-arg-sql-sort-order");
+    if let (None, Some(Value::StringArray(Some(columns)))) =
+        (&sort, bundle.get("android:query-arg-sort-columns"))
     {
-        for part in sort.split(',') {
-            let mut words = part.split_whitespace();
-            let Some(column) = words.next() else {
-                continue;
-            };
-            let descending = words
-                .next()
-                .is_some_and(|direction| direction.eq_ignore_ascii_case("DESC"));
-            order.push(Order {
-                column: column.to_string(),
-                descending,
-            });
-        }
-    } else if let Some(Value::StringArray(Some(columns))) =
-        bundle.get("android:query-arg-sort-columns")
-    {
-        let descending = bundle
+        let direction = match bundle
             .get("android:query-arg-sort-direction")
             .and_then(Value::as_int)
-            == Some(1);
-        for column in columns.iter().flatten() {
-            order.push(Order {
-                column: column.clone(),
-                descending,
-            });
-        }
+        {
+            Some(1) => " DESC",
+            _ => "",
+        };
+        let columns: Vec<String> = columns
+            .iter()
+            .flatten()
+            .map(|column| format!("{column}{direction}"))
+            .collect();
+        sort = Some(columns.join(", "));
     }
     let limit = bundle
         .get("android:query-arg-sql-limit")
@@ -820,14 +777,14 @@ fn parse_query_options(bundle: Option<&Bundle>) -> Result<QueryOptions> {
     let offset = bundle
         .get("android:query-arg-offset")
         .and_then(value_as_i64);
-    let include_pending = false;
     Ok(QueryOptions {
         selection,
         selection_args,
-        order,
+        group_by: text("android:query-arg-sql-group-by"),
+        having: text("android:query-arg-sql-having"),
+        sort,
         limit,
         offset,
-        include_pending,
     })
 }
 
@@ -840,36 +797,13 @@ fn value_as_i64(value: &Value) -> Option<i64> {
     }
 }
 
-fn row_field(row: &Row, column: &str, collection: Collection) -> Field {
-    match column {
-        "_id" => Field::Long(row.id),
-        "_data" => Field::text(format!("/storage/emulated/0/{}", row.rel)),
-        "_display_name" => Field::text(row.display_name.clone()),
-        "_size" => Field::Long(row.size),
-        "mime_type" => Field::text(row.mime_type.clone()),
-        "media_type" => Field::Long(row.media_type),
-        "relative_path" => Field::text(row.relative_path.clone()),
-        "owner_package_name" => match &row.owner {
-            Some(owner) => Field::text(owner.clone()),
-            None => Field::Null,
-        },
-        "date_added" => Field::Long(row.date_added),
-        "date_modified" => Field::Long(row.date_modified),
-        "is_pending" => Field::Long(i64::from(row.pending)),
-        "title" => Field::text(
-            row.display_name
-                .rsplit_once('.')
-                .map_or(row.display_name.clone(), |(stem, _)| stem.to_string()),
-        ),
-        "volume_name" => Field::text("external_primary"),
-        "width" | "height" | "duration" | "orientation" => Field::Null,
-        "is_trashed" | "is_favorite" | "flags" => Field::Long(0),
-        "document_id" => Field::text(format!("{}:{}", collection.segment(), row.id)),
-        "primary_directory" => {
-            let top = row.rel.split('/').next().unwrap_or("");
-            Field::text(top.to_ascii_lowercase())
-        }
-        _ => Field::Null,
+fn row_field(row: &Row, column: &str) -> Field {
+    match row.column(column) {
+        SqlValue::Null => Field::Null,
+        SqlValue::Integer(value) => Field::Long(value),
+        SqlValue::Real(value) => Field::Double(value),
+        SqlValue::Text(value) => Field::text(value),
+        SqlValue::Blob(value) => Field::Blob(value),
     }
 }
 

@@ -22,8 +22,8 @@ mod paths;
 mod tests;
 
 pub use index::{
-    media_type_of, mime_of_name, Collection, Order, QueryOptions, Row, StorageError, StorageResult,
-    Values, MIME_UNKNOWN, TYPE_AUDIO, TYPE_IMAGE, TYPE_VIDEO,
+    media_type_of, mime_of_name, Collection, QueryOptions, Row, StorageError, StorageResult,
+    Values, COLUMNS, MIME_UNKNOWN, TYPE_AUDIO, TYPE_IMAGE, TYPE_VIDEO,
 };
 pub use mounts::SharedMounts;
 pub use paths::{relative, OpenedFile, PathStat};
@@ -133,7 +133,7 @@ impl StorageCaller {
     }
 
     /// `shouldBypassFuseRestrictions`.
-    fn bypass(&self, write: bool) -> bool {
+    pub(crate) fn bypass(&self, write: bool) -> bool {
         self.all_files
             || (self.legacy && (self.write_external || (!write && self.read_external)))
     }
@@ -142,12 +142,14 @@ impl StorageCaller {
     /// permission by media type.
     fn reads_type(&self, media_type: i64) -> bool {
         if self.target_sdk < 33 {
-            return self.read_external && (1..=3).contains(&media_type);
+            return self.read_external && (1..=5).contains(&media_type);
         }
         match media_type {
             index::TYPE_IMAGE => self.images,
             index::TYPE_AUDIO => self.audio,
             index::TYPE_VIDEO => self.video,
+            index::TYPE_PLAYLIST => self.audio,
+            index::TYPE_SUBTITLE => self.audio || self.video,
             _ => false,
         }
     }

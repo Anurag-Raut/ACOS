@@ -31,16 +31,14 @@ steps:
       clear_state: true
 
   - wait_for:
-      selector: {id: manager_state}
-      text: {exact: "manager=false"}
+      selector: {id: manager_state, text: {exact: "manager=false"}}
       timeout_ms: 20000
 
   - tap:
       selector: {id: btn_paths_own}
 
   - wait_for:
-      selector: {id: status}
-      text: {contains: "own root="}
+      selector: {id: status, text: {contains: "own root="}}
       timeout_ms: 30000
 
   - assert_text:

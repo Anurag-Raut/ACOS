@@ -28,14 +28,12 @@ steps:
       activity: dev.acos.fixtures.storageprobe/.MainActivity
       clear_state: true
   - wait_for:
-      selector: {id: manager_state}
-      text: {exact: "manager=false"}
+      selector: {id: manager_state, text: {exact: "manager=false"}}
       timeout_ms: 20000
   - tap:
       selector: {id: btn_roundtrip}
   - wait_for:
-      selector: {id: status}
-      text: {contains: "roundtrip query=1"}
+      selector: {id: status, text: {contains: "roundtrip query=1"}}
       timeout_ms: 30000
   - assert_text:
       selector: {id: status}

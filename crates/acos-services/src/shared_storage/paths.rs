@@ -499,7 +499,7 @@ impl SharedStorage {
         rustix::fs::unlinkat(&parent, name.as_str(), AtFlags::REMOVEDIR).map_err(errno)
     }
 
-    /// `deleteFileForFuse`: `ENOENT` for a file that the caller cannot see.
+    /// `deleteFileForFuse`: `ENOENT` for a file that the caller may not delete.
     pub fn unlink(&mut self, caller: &StorageCaller, rel: &str) -> Result<(), i32> {
         let rel = &self.stored_name(rel)?;
         let path = parts(rel);
@@ -516,11 +516,7 @@ impl SharedStorage {
             let row = self.row_at(rel)?.ok_or(ENOENT)?;
             let owner = row.owner.as_deref();
             if !caller.can_write(owner) {
-                return Err(if caller.can_read(owner, row.media_type) {
-                    EPERM
-                } else {
-                    ENOENT
-                });
+                return Err(ENOENT);
             }
         }
         self.remove_file(rel)

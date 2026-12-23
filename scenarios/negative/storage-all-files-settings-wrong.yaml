@@ -37,14 +37,12 @@ steps:
       activity: dev.acos.fixtures.storageprobe/.MainActivity
       clear_state: true
   - wait_for:
-      selector: {id: manager_state}
-      text: {exact: "manager=false"}
+      selector: {id: manager_state, text: {exact: "manager=false"}}
       timeout_ms: 20000
   - tap:
       selector: {id: btn_request_all_files}
   - wait_for:
-      selector: {id: settings_title}
-      text: {exact: "All files access"}
+      selector: {id: settings_title, text: {exact: "All files access"}}
       timeout_ms: 30000
   - tap:
       selector: {id: settings_all_files_switch}
@@ -54,20 +52,17 @@ steps:
   - tap:
       selector: {id: settings_back}
   - wait_for:
-      selector: {id: manager_state}
-      text: {exact: "manager=true"}
+      selector: {id: manager_state, text: {exact: "manager=true"}}
       timeout_ms: 30000
   - tap:
       selector: {id: btn_second}
   - wait_for:
-      selector: {id: status}
-      text: {contains: "second uri=content://media/external/images/media/"}
+      selector: {id: status, text: {contains: "second uri=content://media/external/images/media/"}}
       timeout_ms: 30000
   - tap:
       selector: {id: btn_probe_other}
   - wait_for:
-      selector: {id: status}
-      text: {exact: "other manager=true query=1 read=ok:14"}
+      selector: {id: status, text: {exact: "other manager=true query=1 read=ok:14"}}
       timeout_ms: 30000
   - assert_text:
       selector: {id: status}

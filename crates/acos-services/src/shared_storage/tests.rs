@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use acos_parcel::BinderId;
 use rustix::fs::OFlags;
 
-use super::index::{Collection, Order, QueryOptions, Values, TYPE_IMAGE};
+use super::index::{Collection, QueryOptions, Values, TYPE_IMAGE};
 use super::paths::relative;
 use super::{SharedStorage, StorageCaller};
 
@@ -130,7 +130,17 @@ fn media_store_insert_then_open_creates_the_file_and_refreshes_the_row() {
             .insert_row(&owner, Collection::Downloads, &values)
             .unwrap();
     }
-    assert_eq!(open(&volume, &owner, "Download/report.txt").unwrap(), 5);
+    assert_eq!(
+        open(&volume, &owner, "Download/report.txt").map(|_| ()),
+        Err(17),
+        "a path create on a row without a file is EEXIST, as in insertFileIfNecessaryForFuse"
+    );
+    {
+        let flags = rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CREATE;
+        let file = volume.lock().unwrap().open_row("Download/report.txt", flags).unwrap();
+        std::io::Write::write_all(&mut std::fs::File::from(file), b"hello").unwrap();
+        volume.lock().unwrap().refresh_row("Download/report.txt");
+    }
     {
         let mut state = volume.lock().unwrap();
         let rows = state
@@ -250,14 +260,8 @@ fn media_store_insert_query_update_delete_and_observer() {
             .query_rows(&owner, Collection::Images, None, &QueryOptions::default())
             .unwrap()[0]
             .pending);
-        let mut visible = QueryOptions::default();
-        visible.include_pending = true;
         assert_eq!(
             state.query_rows(&other, Collection::Images, None, &QueryOptions::default()).unwrap().len(),
-            0
-        );
-        assert_eq!(
-            state.query_rows(&other, Collection::Images, None, &visible).unwrap().len(),
             0
         );
 
@@ -293,10 +297,7 @@ fn query_selection_sort_and_unsupported_column_errors() {
     let options = QueryOptions {
         selection: Some("_display_name = ?".into()),
         selection_args: vec!["a.jpg".into()],
-        order: vec![Order {
-            column: "_display_name".into(),
-            descending: false,
-        }],
+        sort: Some("_display_name".into()),
         ..QueryOptions::default()
     };
     let rows = state
@@ -306,10 +307,7 @@ fn query_selection_sort_and_unsupported_column_errors() {
     assert_eq!(rows[0].display_name, "a.jpg");
 
     let bad_order = QueryOptions {
-        order: vec![Order {
-            column: "secret".into(),
-            descending: false,
-        }],
+        sort: Some("secret".into()),
         ..QueryOptions::default()
     };
     assert!(state
