@@ -212,6 +212,8 @@ fn mount(dir: &Path, view_root: &Path, package: &str) -> io::Result<OwnedFd> {
     // `exec` ends this thread. Nothing uses the mount between the bind below and
     // the first request of the guest.
     std::thread::spawn(move || fuse::serve_setup(&server, &name, ids));
+    // The kernel keeps the answer, so a later `stat` of the root is no request.
+    std::fs::metadata(&volume)?;
     let target = volume.join("Android/data").join(package);
     let none = CString::new("none")?;
     mount_at(&c_path(&own)?, &target, &none, libc::MS_BIND, "")?;
