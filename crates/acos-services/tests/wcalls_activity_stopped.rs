@@ -296,6 +296,134 @@ fn saved_state_survives_process_death_and_reaches_the_relaunched_activity() {
 }
 
 #[test]
+fn result_for_a_dead_caller_relaunches_it_with_saved_state() {
+    let mut atms = seeded();
+    let mut intent_a = IntentFacts::explicit(PACKAGE_A, ACTIVITY_A);
+    intent_a.action = Some("android.intent.action.MAIN".into());
+    assert_eq!(
+        atms.ams.start_activity(&intent_a, 0, 0, 0).expect("start A"),
+        START_SUCCESS
+    );
+    assert_eq!(
+        atms.ams.adopt_launch_token(TOKEN_A).expect("adopt A").1,
+        ACTIVITY_A
+    );
+    atms.ensure_activity(TOKEN_A, ACTIVITY_A);
+    atms.activity_resumed(TOKEN_A, true).expect("resume A");
+
+    let intent_b = IntentFacts::explicit(PACKAGE_B, ACTIVITY_B);
+    assert_eq!(
+        atms.ams.start_activity(&intent_b, 0, 0, 0).expect("start B"),
+        START_SUCCESS
+    );
+    let (app_b, activity_b) = installed(PACKAGE_B, ACTIVITY_B);
+    assert!(
+        atms.take_launch_for_process(1, PACKAGE_B, &app_b, &activity_b, BinderId(TOKEN_B))
+            .expect("encode B")
+            .is_some(),
+        "B's launch is delivered to its spawned process"
+    );
+    atms.activity_resumed(TOKEN_B, true).expect("resume B");
+    atms.activity_paused(TOKEN_A).expect("pause A");
+    atms.activity_stopped(TOKEN_A, None).expect("stop A");
+    atms.activity_paused(TOKEN_B).expect("pause B");
+
+    let state = state_bundle(1);
+    let mut persistent = Bundle::default();
+    persistent.put("persist", Value::Int(3));
+    let arc = Arc::new(Mutex::new(atms));
+    let service_state = Arc::clone(&arc);
+    let mut service = AtmsService::new(
+        AtmsInterface::ClientController,
+        service_state,
+        Wiring::default(),
+    );
+    dispatch_stop(
+        &mut service,
+        TOKEN_B,
+        Some(state.clone()),
+        Some(persistent.clone()),
+        Some("B"),
+    );
+    drop(service);
+    let mut atms = Arc::try_unwrap(arc)
+        .unwrap_or_else(|_| panic!("unique state"))
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let (app_a, activity_a2) = installed(PACKAGE_A, ACTIVITY_A2);
+    let intent_a2 = IntentFacts::explicit(PACKAGE_A, ACTIVITY_A2);
+    // `Activity.startActivity` passes the caller's own token and request code
+    // `-1`; the host records that route on the launched activity.
+    assert_eq!(
+        atms.ams
+            .start_activity_origin_tagged(
+                &intent_a2,
+                0,
+                TOKEN_B,
+                -1,
+                None,
+                LaunchOrigin::Guest,
+                Some(1),
+            )
+            .expect("start A2"),
+        START_SUCCESS
+    );
+    assert!(
+        atms.take_launch_for_process(0, PACKAGE_A, &app_a, &activity_a2, BinderId(TOKEN_A2))
+            .expect("encode A2")
+            .is_some(),
+        "A2's launch is delivered to the primary process"
+    );
+    atms.activity_resumed(TOKEN_A2, true).expect("resume A2");
+    let a2 = atms
+        .activities
+        .iter()
+        .find(|a| a.token == TOKEN_A2)
+        .expect("A2 record");
+    assert_eq!(a2.result_to, TOKEN_B);
+    assert_eq!(a2.request_code, -1);
+
+    atms.process_died(1);
+    atms.finish_activity(TOKEN_A2, 0, None).expect("finish A2");
+    assert!(
+        atms.ams
+            .pending_launches
+            .iter()
+            .all(|launch| launch.token != TOKEN_B),
+        "a result route defers the caller's relaunch until A2 is destroyed"
+    );
+    atms.activity_destroyed(TOKEN_A2).expect("destroy A2");
+
+    let launches: Vec<_> = atms
+        .ams
+        .pending_launches
+        .iter()
+        .filter(|launch| launch.token == TOKEN_B)
+        .collect();
+    assert_eq!(
+        launches.len(),
+        1,
+        "the dead caller is relaunched exactly once with its result pending"
+    );
+    assert_eq!(launches[0].package, PACKAGE_B);
+    assert_eq!(launches[0].class, ACTIVITY_B);
+    assert_eq!(launches[0].state, Some(state));
+    assert_eq!(launches[0].persistent_state, Some(persistent));
+    assert!(atms.ams.spawn_requests.iter().any(|request| {
+        request.package == PACKAGE_B && request.reason == "relaunchActivity"
+    }));
+    assert!(
+        atms.activities
+            .iter()
+            .find(|a| a.token == TOKEN_A2)
+            .expect("A2 record")
+            .result_delivered,
+        "the dropped direct delivery does not repeat on destroy"
+    );
+}
+
+#[test]
 fn late_stop_unknown_token_and_resumed_activity_keep_no_saved_state() {
     let mut atms = seeded();
     atms.ensure_activity(TOKEN_A, ACTIVITY_A);

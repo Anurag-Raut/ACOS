@@ -33,26 +33,26 @@ steps:
       timeout_ms: 5000
   - tap:
       selector: {id: only_if_needed}
-  - assert_text:
-      selector: {id: status}
-      text: {exact: "ACOSPROBE only-if-needed started=false"}
   - assert_log:
       tag: AcosStartFlags
       since_previous_step: true
       patterns:
         - '^ACOSPROBE only-if-needed started=false$'
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "ACOSPROBE only-if-needed started=false"}
   - assert_no_crash: {}
   - tap:
       selector: {id: start_detail}
+  - assert_log:
+      tag: AcosStartFlags
+      since_previous_step: true
+      patterns:
+        - '^ACOSPROBE detail flags=0xc3 data=content://dev\.acos\.fixtures\.startflags/doc$'
   - wait_for:
       selector: {id: detail_status}
       timeout_ms: 10000
   - assert_text:
       selector: {id: detail_status}
       text: {exact: "ACOSPROBE detail flags=0xc3 data=content://dev.acos.fixtures.startflags/doc"}
-  - assert_log:
-      tag: AcosStartFlags
-      since_previous_step: true
-      patterns:
-        - '^ACOSPROBE detail flags=0xc3 data=content://dev\.acos\.fixtures\.startflags/doc$'
   - assert_no_crash: {}

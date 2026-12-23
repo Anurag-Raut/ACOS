@@ -2972,6 +2972,16 @@ impl AtmsState {
                     "result for token={caller:#x} belongs to process {tag}, which is not attached"
                 ),
             );
+            // A result to a caller whose process died is stock's relaunch case:
+            // the activity comes back with its saved instance state instead of
+            // the result being dropped. Mark it delivered so activityDestroyed's
+            // second call cannot queue a duplicate launch.
+            if tag != PRIMARY_PROCESS_TAG && self.ams.launch_facts_for(caller).is_some() {
+                self.relaunch_dead_activity(caller);
+                if let Some(record) = self.activities.get_mut(index) {
+                    record.result_delivered = true;
+                }
+            }
             return;
         }
         let data_intent = match data {
