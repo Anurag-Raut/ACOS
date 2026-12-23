@@ -13,6 +13,10 @@ pub const MEDIA_FIRST_USE_AUTO: &str = "first media.session transaction";
 /// first authenticated `acos.keystore` transaction.
 pub const KEYSTORE_FIRST_USE_AUTO: &str = "first security.keystore transaction";
 
+/// The exact `auto` reason recorded when `net.wifi` attaches on its first
+/// `wifi` or `servicediscovery` service lookup.
+pub const WIFI_FIRST_USE_AUTO: &str = "first wifi service lookup";
+
 pub fn dangerous_permission_reason(manifest: &Manifest) -> Option<String> {
     let declared_dangerous: Vec<&str> = manifest
         .permissions

@@ -505,6 +505,8 @@ pub enum FirstUseHookOutcome {
 type FirstUseHook =
     Box<dyn Fn(&mut ServiceHost, u32, &Parcel) -> FirstUseHookOutcome + Send + Sync>;
 
+type ServiceLookupHook = Box<dyn Fn(&mut ServiceHost) -> crate::error::Result<()> + Send + Sync>;
+
 /// `(sender binder, code, fill-in) -> evidence` for one `IIntentSender.send`.
 ///
 /// The delivery is `AmsState::send_pending_intent_with_fill_in`, which owns the
@@ -686,6 +688,7 @@ pub struct ServiceHost {
     /// manager tombstone's hook). The hook sees the request before normal
     /// dispatch and may attach a module; it never consumes the request.
     first_use_hooks: HashMap<u64, FirstUseHook>,
+    service_lookup_hooks: HashMap<String, ServiceLookupHook>,
 
     /// `ServiceManager` names a shipped module may provide later: AOSP's VINTF
     /// declaration (`isDeclared`), which is what lets `waitForService` wait for a
@@ -1095,6 +1098,7 @@ impl ServiceHost {
             aux: HashMap::new(),
             dynamic: HashMap::new(),
             first_use_hooks: HashMap::new(),
+            service_lookup_hooks: HashMap::new(),
 
             declared: Vec::new(),
             notifications: Vec::new(),
@@ -1321,6 +1325,23 @@ impl ServiceHost {
     #[must_use]
     pub fn has_first_use_hook(&self, binder: BinderId) -> bool {
         self.first_use_hooks.contains_key(&binder.0)
+    }
+
+    pub fn set_service_lookup_hook(
+        &mut self,
+        name: &str,
+        hook: impl Fn(&mut ServiceHost) -> crate::error::Result<()> + Send + Sync + 'static,
+    ) {
+        self.service_lookup_hooks.insert(name.to_string(), Box::new(hook));
+    }
+
+    pub fn clear_service_lookup_hook(&mut self, name: &str) {
+        self.service_lookup_hooks.remove(name);
+    }
+
+    #[must_use]
+    pub fn has_service_lookup_hook(&self, name: &str) -> bool {
+        self.service_lookup_hooks.contains_key(name)
     }
 
     /// Drop any dynamic node registered under `descriptor` (there is at most one
@@ -3178,6 +3199,11 @@ impl ServiceHost {
     /// `acos-aidl` table, so they are registered with
     /// [`ServiceHost::register_dynamic`] rather than a factory.
     pub fn check_service(&mut self, name: &str) -> Result<Option<BinderId>> {
+        if !self.names.contains_key(name) {
+            if let Some(hook) = self.service_lookup_hooks.remove(name) {
+                hook(self)?;
+            }
+        }
         let Some(descriptor) = self.names.get(name).copied() else {
             return Ok(None);
         };
