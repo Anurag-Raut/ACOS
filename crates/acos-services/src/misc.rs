@@ -74,6 +74,21 @@ pub struct A11yWindow {
     /// interaction is in progress).
     pub active: bool,
     pub flags: i32,
+    /// `AccessibilityWindowInfo.getTitle()`, from the reported attributes.
+    pub title: Option<String>,
+    /// `AccessibilityWindowInfo.getLocales()`, from the reported attributes.
+    pub locales: Option<String>,
+}
+
+/// One `AccessibilityWindowAttributes` reported for a window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A11yWindowAttributes {
+    /// Accessibility window id the attributes apply to.
+    pub window_id: i32,
+    /// `AccessibilityWindowAttributes.getWindowTitle()`.
+    pub title: Option<String>,
+    /// `LocaleList` string representation.
+    pub locales: Option<String>,
 }
 
 /// One interaction request relayed to an app's
@@ -213,6 +228,8 @@ pub struct A11yState {
     pub window_ids: Vec<(u64, i32)>,
     /// Next accessibility window id (1-based, never reused).
     pub next_window_id: i32,
+    /// Window attributes reported for known windows.
+    pub window_attributes: Vec<A11yWindowAttributes>,
     /// Interaction requests relayed to an app connection (bounded).
     pub interactions: Vec<A11yInteraction>,
     /// The bound service's `<accessibility-service>` meta-data
@@ -394,6 +411,7 @@ impl A11yState {
             input: None,
             window_ids: Vec::new(),
             next_window_id: 1,
+            window_attributes: Vec::new(),
             interactions: Vec::new(),
             service_config: None,
             windows_changed: Vec::new(),
@@ -1031,6 +1049,11 @@ impl A11yState {
             let id = self.window_id_for(window);
             let record = self.connections.iter().find(|c| c.window == window);
             let is_focused = focused == Some(window);
+            let attributes = self
+                .window_attributes
+                .iter()
+                .rev()
+                .find(|attributes| attributes.window_id == id);
             out.push(A11yWindow {
                 id,
                 window,
@@ -1042,6 +1065,8 @@ impl A11yState {
                 focused: is_focused,
                 active: is_focused,
                 flags,
+                title: attributes.and_then(|attributes| attributes.title.clone()),
+                locales: attributes.and_then(|attributes| attributes.locales.clone()),
             });
         }
         out
@@ -1147,6 +1172,11 @@ impl A11yState {
                 .unwrap_or(0);
             let record = self.connections.iter().find(|c| c.window == window);
             let is_focused = focused == Some(window);
+            let attributes = self
+                .window_attributes
+                .iter()
+                .rev()
+                .find(|attributes| attributes.window_id == id);
             out.push(A11yWindow {
                 id,
                 window,
@@ -1158,6 +1188,8 @@ impl A11yState {
                 focused: is_focused,
                 active: is_focused,
                 flags,
+                title: attributes.and_then(|attributes| attributes.title.clone()),
+                locales: attributes.and_then(|attributes| attributes.locales.clone()),
             });
         }
         out
@@ -1728,6 +1760,42 @@ impl ServiceObject for A11yService {
                 reply: vec![Value::Long(0)],
                 deliveries: Vec::new(),
             }),
+            "setAccessibilityWindowAttributes" => {
+                let window_id = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                if state
+                    .window_ids
+                    .iter()
+                    .any(|(_, id)| *id == window_id)
+                {
+                    let attributes = args
+                        .get(3)
+                        .and_then(Value::as_parcelable)
+                        .filter(|parcelable| parcelable.class().is_some())
+                        .map(|parcelable| A11yWindowAttributes {
+                            window_id,
+                            title: parcelable
+                                .field(0)
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            locales: parcelable
+                                .field(1)
+                                .and_then(Value::as_parcelable)
+                                .and_then(|locales| locales.field(0))
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                        });
+                    state
+                        .window_attributes
+                        .retain(|attributes| attributes.window_id != window_id);
+                    if let Some(attributes) = attributes {
+                        state.window_attributes.push(attributes);
+                    }
+                }
+                Ok(CallResult {
+                    reply: Vec::new(),
+                    deliveries: Vec::new(),
+                })
+            }
             "getFocusStrokeWidth" => Ok(CallResult {
                 reply: vec![Value::Int(0)],
                 deliveries: Vec::new(),
@@ -2121,7 +2189,7 @@ impl ServiceObject for AutofillService {
                 }
                 Vec::new()
             }
-            "finishSession" | "cancelSession" => Vec::new(),
+            "finishSession" | "cancelSession" | "setHasCallback" => Vec::new(),
             "isServiceEnabled" | "isServiceSupported" | "isFieldClassificationEnabled" => {
                 // All three are `oneway` on the wire and carry an
                 // `IResultReceiver` as their last argument: the answer is the
