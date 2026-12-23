@@ -17,6 +17,7 @@ acos-dex = { path = "../acos-dex" }
 acos-netd-ctl = { path = "../acos-netd-ctl" }
 acos-parcel = { path = "../acos-parcel" }
 acos-protocol = { path = "../acos-protocol" }
+acos-sqlite = { path = "../acos-sqlite" }
 acos-sfgeom = { path = "../acos-sfgeom" }
 acos-shm = { path = "../acos-shm" }
 acos-wm = { path = "../acos-wm" }

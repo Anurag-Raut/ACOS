@@ -94,6 +94,7 @@ pub mod registry;
 pub mod sensors; // MODSENS: native sensorservice (SensorManager/SensorEventConnection)
 pub mod service_bind; // MPROC8: host-side ActiveServices for a guest bindService
 pub mod service_start;
+pub mod shared_storage;
 pub mod surface_client;
 pub mod trace;
 // ADR-0031: the `webviewupdate` peer (`IWebViewUpdateService`).
