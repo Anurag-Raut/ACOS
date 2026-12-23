@@ -322,7 +322,7 @@ for app in counter tree-cap widget-gallery todo-list multi-activity two-activity
            notif-perm-probe permissioncontroller perm-probe systemui \
            launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
            theme-probe theme-config-probe emu-config-probe prefs-seed storage-probe storage-second \
-           picker-probe; do
+           storage-bench picker-probe; do
     build_apk "$app"
 done
 
