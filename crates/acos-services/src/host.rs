@@ -3993,6 +3993,89 @@ impl ServiceHost {
         atms.open_url(url, package, mime_type, flags)
     }
 
+    /// `am start` into the running session.
+    pub fn start_activity_from_shell(
+        &mut self,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<std::result::Result<crate::ams::ShellStartOutcome, crate::ams::ShellStartError>>
+    {
+        self.atms_service()?.start_activity_from_shell(intent)
+    }
+
+    /// `am broadcast`: send `intent` as the adb shell uid. Returns the matched and
+    /// queued receiver counts and one line per receiver the checks skipped.
+    pub fn broadcast_from_shell(
+        &mut self,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<(i32, i32, Vec<String>)> {
+        let before = self.atms_service()?.broadcast_skips_since(0).len();
+        let sender = crate::ams::BroadcastSender {
+            uid: crate::ams::SHELL_UID,
+            package: "com.android.shell".into(),
+        };
+        let outcome = self.broadcast_from(&sender, intent)?;
+        let skipped = self.atms_service()?.broadcast_skips_since(before);
+        Ok((outcome.matched, outcome.queued, skipped))
+    }
+
+    /// `dumpsys activity`'s facts: the live activities of every task, front first.
+    pub fn activity_stack(&mut self) -> Result<Vec<(i32, Vec<(String, String)>)>> {
+        Ok(self.atms_service()?.activity_stack())
+    }
+
+    /// `settings get|put|delete|list` on the session's settings provider state.
+    /// `Ok(None)` is an unset key. A put bumps the generation the framework's
+    /// settings cache checks; content observers are not notified.
+    pub fn shell_settings(
+        &mut self,
+        verb: &str,
+        namespace: &str,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<Option<String>> {
+        let refused = |detail: String| ServiceError::BadRequest {
+            interface: "settings".into(),
+            method: verb.to_string(),
+            detail,
+        };
+        let namespace = match namespace {
+            "global" => crate::provider::Namespace::Global,
+            "secure" => crate::provider::Namespace::Secure,
+            "system" => crate::provider::Namespace::System,
+            other => return Err(refused(format!("unknown namespace {other:?}"))),
+        };
+        let settings = self
+            .settings()
+            .ok_or_else(|| ServiceError::Internal("no settings provider state".into()))?;
+        let mut settings = settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (verb, value) {
+            ("get", _) => Ok(settings.get(namespace, key)),
+            ("list", _) => Ok(Some(
+                settings
+                    .map(namespace)
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}\n"))
+                    .collect(),
+            )),
+            ("put", Some(value)) => {
+                settings.put(namespace, key, value);
+                Ok(None)
+            }
+            _ => Err(refused("use get, put or list".into())),
+        }
+    }
+
+    fn atms_service(&mut self) -> Result<&mut crate::atms::AtmsService> {
+        self.ensure("android.app.IActivityTaskManager")?
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<crate::atms::AtmsService>())
+            .ok_or_else(|| {
+                ServiceError::Internal("activity task service is not an AtmsService".into())
+            })
+    }
+
     /// Whether the package manager binds `package` to `uid`.
     ///
     /// Prefers the installed record when present; otherwise accepts an exact

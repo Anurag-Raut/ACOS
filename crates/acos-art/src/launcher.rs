@@ -709,6 +709,7 @@ mod tests {
             tag: tag.into(),
             message: msg.into(),
             ts_ms: 0,
+            pid: 0,
         }
     }
 

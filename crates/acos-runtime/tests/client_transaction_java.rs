@@ -336,6 +336,7 @@ fn case_launch_intent_extras() -> Parcelable {
         action: Some("dev.acos.fixtures.launchextras.ACTION".to_string()),
         data: Some("acos://launch/extras?source=scenario".to_string()),
         extras,
+        ..Default::default()
     };
     ctx::launch_intent(
         "dev.acos.fixtures.launchextras",

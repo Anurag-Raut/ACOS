@@ -1984,12 +1984,15 @@ impl ArtSession {
             services,
             intent,
             None,
+            None,
             app_files,
         )
     }
 
     /// METRO5: [`Self::start_with_apks_and_session`] plus the React Native
-    /// `debug_http_host` the launcher writes before the guest boots.
+    /// `debug_http_host` the launcher writes before the guest boots, and the
+    /// app data of an earlier guest to start on (`reuse_data`; the caller keeps
+    /// owning it).
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_apks_session_and_rn(
         apk: &Path,
@@ -2005,6 +2008,7 @@ impl ArtSession {
         services: &[serde_json::Value],
         intent: &acos_protocol::LaunchIntent,
         rn_debug_http_host: Option<&str>,
+        reuse_data: Option<&Path>,
         app_files: &[acos_protocol::AppFile],
     ) -> Result<ArtSession, BackendError> {
         let start = zygote.map(|host| ZygoteStart {
@@ -2026,7 +2030,7 @@ impl ArtSession {
             services,
             intent,
             rn_debug_http_host,
-            None,
+            reuse_data,
             app_files,
         )
     }
@@ -3719,6 +3723,39 @@ impl ArtSession {
     /// back to the last bound frame when the screen has not changed since the
     /// last capture).
     #[allow(dead_code)]
+    /// The log entries after the first `since` of this guest and the guest's entry
+    /// count. A guest that ended is answered from its final log dump.
+    pub(crate) fn log_batch(
+        &mut self,
+        since: u64,
+    ) -> Result<(Vec<acos_art::LogEntry>, u64), BackendError> {
+        if self.closed || self.liveness().is_some() {
+            let dump = self.artifacts.join("art-frames").join("logd-final.jsonl");
+            let text = std::fs::read_to_string(dump).unwrap_or_default();
+            let mut total = since;
+            let mut entries = Vec::new();
+            for line in text.lines() {
+                let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                let seq = row["seq"].as_u64().unwrap_or(0);
+                if seq > since {
+                    total = total.max(seq);
+                    entries.extend(serde_json::from_value(row).ok());
+                }
+            }
+            return Ok((entries, total));
+        }
+        let mut reply = self.command(serde_json::json!({"cmd": "logs", "since": since}))?;
+        let total = reply["total"].as_u64().unwrap_or(since);
+        serde_json::from_value(reply["entries"].take())
+            .map(|entries| (entries, total))
+            .map_err(|error| BackendError::Error {
+                code: ErrorCode::Internal,
+                detail: format!("the guest log reply does not parse: {error}"),
+            })
+    }
+
     pub(crate) fn screenshot_png_bytes(&mut self) -> Result<Vec<u8>, BackendError> {
         match self.capture_frame() {
             Ok(captured) => std::fs::read(&captured.path).map_err(|error| {
@@ -6461,6 +6498,15 @@ impl ArtSession {
         self.session_data.as_ref().map(SessionData::path)
     }
 
+    /// Hand the app data to the caller, so closing this guest keeps it.
+    pub(crate) fn take_app_data(&mut self) -> Option<SessionData> {
+        self.session_data.take()
+    }
+
+    pub(crate) fn set_app_data(&mut self, data: SessionData) {
+        self.session_data = Some(data);
+    }
+
     pub fn task_finished(&self) -> bool {
         self.cached.as_ref().is_some_and(|frame| frame.gone) || self.input_finished_the_task()
     }
@@ -7652,6 +7698,7 @@ impl DeferredArtSession {
                 &cfg.services,
                 &cfg.intent,
                 cfg.rn_debug_http_host.as_deref(),
+                None,
                 &cfg.app_files,
             )?;
             if let Ok(mut meta) = self.meta.lock() {
