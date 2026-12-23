@@ -57,7 +57,7 @@ fn replay_lifecycle_summary_order() {
     };
     let teardown = || {
         tx(vec![
-            ClientTransactionItem::PauseActivity { finished: false },
+            ClientTransactionItem::PauseActivity { finished: false, user_leaving: true },
             ClientTransactionItem::StopActivity { show_window: false },
             ClientTransactionItem::DestroyActivity { finished: true },
         ])

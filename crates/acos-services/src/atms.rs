@@ -117,6 +117,8 @@ pub enum ClientTransactionItem {
     PauseActivity {
         /// `finished`.
         finished: bool,
+        /// `mUserLeaving`: `onUserLeaveHint` runs in the paused activity.
+        user_leaving: bool,
     },
     /// `StopActivityItem`.
     StopActivity {
@@ -164,8 +166,11 @@ impl ClientTransactionItem {
         match self {
             // `PauseActivityItem(mFinished, mUserLeaving, mConfigChanges,
             // mDontReport, mAutoEnteringPip)`.
-            Self::PauseActivity { finished } => Some(crate::client_transaction::pause_item(
-                *finished, false, 0, false, false,
+            Self::PauseActivity {
+                finished,
+                user_leaving,
+            } => Some(crate::client_transaction::pause_item(
+                *finished, *user_leaving, 0, false, false,
             )),
             // `StopActivityItem(configChanges)`.
             Self::StopActivity { .. } => Some(crate::client_transaction::stop_item(0)),
@@ -2310,6 +2315,10 @@ impl AtmsState {
     /// before the record moves, and the app's callbacks are the evidence.
     fn top_of_task(&mut self, token: u64) {
         let tag = self.activity_tag(token);
+        let user_leaving = self
+            .ams
+            .launch_facts_for(token)
+            .map_or(true, |facts| facts.intent.flags & crate::ams::NO_USER_ACTION == 0);
         let losers: Vec<(u32, u64)> = self
             .tops
             .iter()
@@ -2338,7 +2347,10 @@ impl AtmsState {
                 self.queue_lifecycle(
                     other_tag,
                     other_token,
-                    ClientTransactionItem::PauseActivity { finished: false },
+                    ClientTransactionItem::PauseActivity {
+                        finished: false,
+                        user_leaving,
+                    },
                 );
             }
             if matches!(
@@ -2427,7 +2439,10 @@ impl AtmsState {
                 self.queue_lifecycle(
                     tag,
                     token,
-                    ClientTransactionItem::PauseActivity { finished: true },
+                    ClientTransactionItem::PauseActivity {
+                        finished: true,
+                        user_leaving: false,
+                    },
                 );
             }
             self.queue_lifecycle(
@@ -3529,7 +3544,10 @@ impl AtmsState {
                 self.queue_lifecycle(
                     process_tag_of(top),
                     top,
-                    ClientTransactionItem::PauseActivity { finished: true },
+                    ClientTransactionItem::PauseActivity {
+                        finished: true,
+                        user_leaving: false,
+                    },
                 );
             }
             if let Some(next) = next {

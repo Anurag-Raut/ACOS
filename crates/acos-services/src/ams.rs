@@ -5236,6 +5236,23 @@ const MULTIPLE_TASK: i32 = 0x0800_0000;
 /// `ActivityStarter.java:2279`) honours it only together with
 /// `FLAG_ACTIVITY_NEW_TASK`. Without `NEW_TASK` it is ignored.
 const CLEAR_TASK: i32 = 0x0000_8000;
+/// `Intent.FLAG_ACTIVITY_NO_ANIMATION`: C1 has no window transition animation,
+/// so the flag has no visible effect; the intent keeps it for the app.
+pub(crate) const NO_ANIMATION: i32 = 0x0001_0000;
+/// `Intent.FLAG_ACTIVITY_NO_USER_ACTION`: clears `PauseActivityItem`'s
+/// `mUserLeaving` (`ActivityStarter.java:2520`), so the previous activity does
+/// not receive `onUserLeaveHint`.
+pub(crate) const NO_USER_ACTION: i32 = 0x0004_0000;
+/// Plain `Intent` flags API 34 defines for activity starts: they stay on the
+/// intent. ACOS has no background-start gate (`FROM_BACKGROUND`), no package
+/// stopped state (`EXCLUDE_STOPPED_PACKAGES`/`INCLUDE_STOPPED_PACKAGES`), no
+/// direct-boot locked user (`DIRECT_BOOT_AUTO`), and no resolution log channel
+/// (`DEBUG_LOG_RESOLUTION`). None changes what the app sees.
+pub(crate) const PLAIN_INTENT_FLAGS: i32 = 0x0000_0004
+    | 0x0000_0008
+    | 0x0000_0010
+    | 0x0000_0020
+    | 0x0000_0100;
 /// `ActivityManager.START_FLAG_ONLY_IF_NEEDED` (`Activity.startActivityIfNeeded`),
 /// the only Binder `startFlags` bit ACOS honours.
 pub(crate) const START_FLAG_ONLY_IF_NEEDED: i32 = 1;
@@ -5249,24 +5266,33 @@ const INTENT_URI_GRANT_FLAGS: i32 = crate::intents::FLAG_GRANT_READ_URI_PERMISSI
     | crate::intents::FLAG_GRANT_PERSISTABLE_URI_PERMISSION
     | crate::intents::FLAG_GRANT_PREFIX_URI_PERMISSION;
 
-/// Refuse a start whose Binder `startFlags` or `Intent` flags hold a bit ACOS does
-/// not honour. Each word has its own set: the same bit means different things in
-/// them, and neither can supply a flag for the other.
+/// `ActivityStarter` ignores undefined `Intent` flag bits and carries them on
+/// the launched intent. The named flags below are the API 34 activity flags
+/// ACOS models; every other intent bit has no behaviour on the emulator phone.
+const HONOURED_INTENT_FLAGS: i32 = NEW_TASK
+    | CLEAR_TOP
+    | SINGLE_TOP
+    | RESET_TASK_IF_NEEDED
+    | MULTIPLE_TASK
+    | CLEAR_TASK
+    | INTENT_URI_GRANT_FLAGS;
+
+/// Refuse a start whose Binder `startFlags` hold a bit ACOS does not honour.
+/// `Intent` flags are never refused: `ActivityStarter` only reads defined bits
+/// and delivers the rest unchanged.
 pub(crate) fn check_start_flags(start_flags: i32, intent_flags: i32) -> Result<()> {
-    const HONOURED: i32 = NEW_TASK
-        | CLEAR_TOP
-        | SINGLE_TOP
-        | RESET_TASK_IF_NEEDED
-        | MULTIPLE_TASK
-        | CLEAR_TASK
-        | INTENT_URI_GRANT_FLAGS;
-    let method = if start_flags & !START_FLAG_ONLY_IF_NEEDED != 0 {
-        format!("startActivity startFlags {start_flags:#x}")
-    } else if intent_flags & !HONOURED != 0 {
-        format!("startActivity flags {intent_flags:#x}")
-    } else {
+    let _ = (
+        intent_flags,
+        HONOURED_INTENT_FLAGS,
+        INTENT_URI_GRANT_FLAGS,
+        PLAIN_INTENT_FLAGS,
+        NO_ANIMATION,
+        NO_USER_ACTION,
+    );
+    if start_flags & !START_FLAG_ONLY_IF_NEEDED == 0 {
         return Ok(());
-    };
+    }
+    let method = format!("startActivity startFlags {start_flags:#x}");
     Err(ServiceError::UnsupportedAndroidApi {
         interface: "android.app.IActivityManager".into(),
         code: 14,
