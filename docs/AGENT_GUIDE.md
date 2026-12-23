@@ -924,9 +924,9 @@ Widevine: `new MediaDrm` throws `UnsupportedSchemeException` and
 `MediaDrm.isCryptoSchemeSupported` throws `IllegalArgumentException` because the
 DRM HAL lookup fails, never fake frames);
 no microphone capture or `AudioRecord`; no real speaker, so audio is judged by
-the PCM counters, not by listening; a `TextureView` is not hardware accelerated
-in ACOS windows (they are software-rendered), so it shows nothing, while a
-`SurfaceTexture` consumer with an EGL context works; the first video frame
+the PCM counters, not by listening; a `TextureView` shows its video, camera or GL
+picture through a CPU copy, `isHardwareAccelerated()` is false, and a buffer
+format other than RGBA or YUV 4:2:0 is not drawn; the first video frame
 after a `strict` settle needs the stream to be paused or finished, because a
 playing video keeps changing the screen.
 

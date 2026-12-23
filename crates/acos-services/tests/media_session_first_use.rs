@@ -14,7 +14,7 @@ use acos_services::module::{
 };
 use acos_services::modules::media_session::{
     MediaSessionModule, CONTROLLER_DESCRIPTOR, MANAGER_DESCRIPTOR, MANAGER_NAME, MODULE_ID,
-    ROUTER_DESCRIPTOR, ROUTER_NAME, SESSION_DESCRIPTOR,
+    SESSION_DESCRIPTOR,
 };
 use acos_services::{parcelable, Bundle, CallResult, ServiceError, ServiceHost, ServiceObject, Value};
 use serde_json::{json, Value as JsonValue};
@@ -128,14 +128,6 @@ fn manager_of(session: &mut SessionModules) -> BinderId {
         .expect("media_session binder")
 }
 
-fn router_of(session: &mut SessionModules) -> BinderId {
-    session
-        .host_mut()
-        .check_service(ROUTER_NAME)
-        .expect("lookup")
-        .expect("media_router binder")
-}
-
 fn create_session_on(host: &mut ServiceHost, manager: BinderId, callback: BinderId, tag: &str) -> BinderId {
     let mut reply = transact(host, manager, 1, create_request(callback, tag));
     let session = reply
@@ -195,13 +187,11 @@ fn first_valid_create_session_attaches_scripted_and_forwards_once() {
     set_process_identity(music_uid, PID);
     bind_packages(session.host_mut(), &[(music_uid, "dev.acos.fixtures.music")]);
     let manager = manager_of(&mut session);
-    let router = router_of(&mut session);
     let dynamic_before = session.host().dynamic_objects();
     assert_eq!(
         session.host().descriptor_of(manager),
         Some(MANAGER_DESCRIPTOR)
     );
-    assert_eq!(session.host().descriptor_of(router), Some(ROUTER_DESCRIPTOR));
     assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
     assert!(session.host().has_first_use_hook(manager));
 
@@ -239,10 +229,9 @@ fn first_valid_create_session_attaches_scripted_and_forwards_once() {
     assert_eq!(
         session.host().dynamic_objects(),
         dynamic_before + 2,
-        "the manager and router tombstones are replaced in place; only the returned session and controller are new nodes"
+        "the manager tombstone is replaced in place; only the returned session and controller are new nodes"
     );
     assert_eq!(manager_of(&mut session), manager, "the manager binder handle is stable");
-    assert_eq!(router_of(&mut session), router, "the router binder handle is stable");
     assert!(!session.host().has_first_use_hook(manager));
     assert_eq!(
         session.host().held_refs(callback),
@@ -488,10 +477,6 @@ fn failed_first_use_rolls_back_partial_state_and_keeps_structured_error() {
         .expect("test module is valid");
     registry.install_tombstones(&mut host);
     let manager = manager_of_host(&mut host);
-    let router = host
-        .check_service(ROUTER_NAME)
-        .expect("lookup")
-        .expect("router");
     let dynamic_before = host.dynamic_objects();
     assert!(host.has_first_use_hook(manager));
 
@@ -508,11 +493,6 @@ fn failed_first_use_rolls_back_partial_state_and_keeps_structured_error() {
     assert_eq!(host.dynamic_objects(), dynamic_before, "partial nodes rolled back");
     assert!(host.check_service("media_failure_leak").unwrap().is_none());
     assert_eq!(manager_of_host(&mut host), manager);
-    assert_eq!(
-        host.check_service(ROUTER_NAME).unwrap(),
-        Some(router),
-        "router binder handle is restored"
-    );
     assert_eq!(host.descriptor_of(manager), Some(MANAGER_DESCRIPTOR));
     assert!(!host.has_first_use_hook(manager), "one attempt only");
     assert_eq!(registry.profile(MODULE_ID), Some(Profile::Off));
@@ -536,11 +516,6 @@ fn failed_first_use_rolls_back_partial_state_and_keeps_structured_error() {
         "{error:?}"
     );
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    let error = transact_err(&mut host, router, 1, token(ROUTER_DESCRIPTOR));
-    assert!(
-        matches!(error, ServiceError::ModuleUnavailable { module: MODULE_ID, .. }),
-        "{error:?}"
-    );
 }
 
 #[test]
@@ -550,7 +525,6 @@ fn explicit_off_twin_stays_unsupported_with_no_hook_or_attach() {
         .attach(&[ModuleSpec::new(MODULE_ID, Profile::Off)])
         .expect("explicit off attaches");
     let manager = manager_of(&mut session);
-    let router = router_of(&mut session);
     let dynamic_before = session.host().dynamic_objects();
     assert!(!session.host().has_first_use_hook(manager));
     assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
@@ -576,7 +550,6 @@ fn explicit_off_twin_stays_unsupported_with_no_hook_or_attach() {
     );
     assert_eq!(session.host().dynamic_objects(), dynamic_before);
     assert_eq!(manager_of(&mut session), manager);
-    assert_eq!(router_of(&mut session), router);
     assert_eq!(session.registry().profile(MODULE_ID), Some(Profile::Off));
     let rows = session.registry().verdict_modules();
     let row = module_row(&rows, MODULE_ID);
@@ -621,7 +594,7 @@ fn unrelated_and_malformed_transactions_keep_the_hook_off() {
 
     // Code 1 carrying the wrong interface token.
     let mut wrong_token = {
-        let mut data = token(ROUTER_DESCRIPTOR);
+        let mut data = token("android.media.IMediaRouterService");
         data.write_string16("dev.acos.fixtures.mediaprobe").unwrap();
         data.write_strong_binder(guest(101));
         data.write_string16("wrong").unwrap();
@@ -811,11 +784,9 @@ fn explicit_detach_is_respected_before_and_after_first_use() {
 
     let mut after = start_default();
     let manager_after = manager_of(&mut after);
-    let router_after = router_of(&mut after);
     let created = create_session_on(after.host_mut(), manager_after, guest(122), "auto");
     after.detach_live(MODULE_ID).expect("detach after auto attach");
     assert_eq!(manager_of(&mut after), manager_after);
-    assert_eq!(router_of(&mut after), router_after);
     assert_eq!(
         after.host().descriptor_of(manager_after),
         Some(MANAGER_DESCRIPTOR)
@@ -963,10 +934,6 @@ static FAILING_MANIFEST: ModuleManifest = ModuleManifest {
             name: MANAGER_NAME,
             descriptor: MANAGER_DESCRIPTOR,
         },
-        ServiceProvide {
-            name: ROUTER_NAME,
-            descriptor: ROUTER_DESCRIPTOR,
-        },
     ],
     replaces: &[],
     features: &[],
@@ -1008,7 +975,6 @@ impl Module for FailingMediaSession {
         self.attempts.fetch_add(1, Ordering::SeqCst);
         // Register nodes first so a rollback must remove/restore them.
         host.register_dynamic_named(MANAGER_NAME, MANAGER_DESCRIPTOR, Box::new(FailingNode));
-        host.register_dynamic_named(ROUTER_NAME, ROUTER_DESCRIPTOR, Box::new(FailingNode));
         host.register_dynamic_named(
             "media_failure_leak",
             "android.test.IFailureLeak",

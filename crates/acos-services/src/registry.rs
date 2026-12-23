@@ -62,6 +62,7 @@ pub const NAMES: &[(&str, &str)] = &[
         "com.android.internal.textservice.ITextServicesManager",
     ),
     ("audio", "android.media.IAudioService"),
+    ("media_router", "android.media.IMediaRouterService"),
     ("graphicsstats", "android.view.IGraphicsStats"),
     ("network_management", "android.os.INetworkManagementService"),
     ("game", "android.app.IGameManagerService"),
@@ -660,6 +661,16 @@ pub fn install_with_handles_and_insets(
             ))) as Box<dyn ServiceObject>
         },
     );
+    host.register("media_router", "android.media.IMediaRouterService", {
+        let packages = Arc::clone(&pms_shared);
+        let router_audio = Arc::clone(&audio);
+        move |_w| {
+            Box::new(crate::misc::MediaRouterService::new(
+                Arc::clone(&packages),
+                Arc::clone(&router_audio),
+            )) as Box<dyn ServiceObject>
+        }
+    });
     host.register("audio", "android.media.IAudioService", {
         let audio_permissions = Arc::clone(&permissions);
         move |_w| {

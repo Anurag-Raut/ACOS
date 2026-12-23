@@ -1391,14 +1391,6 @@ pub const TOMBSTONES: &[Tombstone] = &[
         evidence: "base/media/java/android/media/session/MediaSessionManager.java:124-133 stores the proxy from MediaFrameworkPlatformInitializer.getMediaSessionServiceRegisterer().get() without transacting (plus MEDIA_COMMUNICATION_SERVICE), so a throwing binder cannot break getSystemService; null makes every later call an NPE",
     },
     Tombstone {
-        name: "media_router",
-        descriptor: "android.media.IMediaRouterService",
-        module: "media.session",
-        reason: "no media-router service",
-        reaction: AospReaction::Tombstone,
-        evidence: "base/media/java/android/media/MediaRouter.java:140-150 builds the proxy from ServiceManager.getService(MEDIA_ROUTER_SERVICE) and Static.startMonitoringRoutes -> rebindAsUser (:443-456) calls registerClientAsUser inside `try/catch (RemoteException)`, so a tombstone is caught and logged while a null binder is an NPE thrown out of getSystemService(MEDIA_ROUTER_SERVICE)",
-    },
-    Tombstone {
         name: "search",
         descriptor: "android.app.ISearchManager",
         module: "system.search",

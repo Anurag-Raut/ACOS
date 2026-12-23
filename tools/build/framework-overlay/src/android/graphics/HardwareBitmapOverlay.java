@@ -5,7 +5,7 @@ import java.util.Map;
 import java.util.WeakHashMap;
 
 public final class HardwareBitmapOverlay {
-    public static final String VERSION = "acos-framework-overlay/v2";
+    public static final String VERSION = "acos-framework-overlay/v3";
 
     private static final Map<Bitmap, Bitmap> COPIES =
             Collections.synchronizedMap(new WeakHashMap<Bitmap, Bitmap>());

@@ -8255,7 +8255,10 @@ public final class LaunchMain {
                 "register_android_media_ToneGenerator",
                 "register_android_media_audio_common_AidlConversion",
         };
-        String[] graphics = {"register_android_graphics_classes"};
+        String[] graphics = {
+                "register_android_graphics_classes",
+                "register_android_graphics_SurfaceTexture",
+                "register_android_view_TextureView"};
         StringBuilder missing = new StringBuilder();
         for (String n : names) {
             int rc;
@@ -8275,6 +8278,13 @@ public final class LaunchMain {
             }
             if (rc != 1) missing.append(' ').append(n).append('=').append(rc);
         }
+        int textureView;
+        try {
+            textureView = RenderNat.registerTextureView();
+        } catch (Throwable t) {
+            textureView = -1;
+        }
+        if (textureView < 0) missing.append(" TextureViewOverlay=").append(textureView);
         // GLSPIKE4: android.opengl.EGL14/GLES20 natives, ONLY when a guest GLES
         // provider was selected (`ACOS_GUEST_GLES`, property `acos.guest.gles`
         // from crates/acos-art/src/gles.rs). Default OFF is inert by
@@ -8288,9 +8298,7 @@ public final class LaunchMain {
             for (String n : new String[] {
                     "register_android_opengl_jni_EGL14",
                     "register_android_opengl_jni_EGL15",
-                    "register_android_opengl_jni_GLES20",
-                    "register_android_graphics_SurfaceTexture",
-                    "register_android_view_TextureView"}) {
+                    "register_android_opengl_jni_GLES20"}) {
                 int rc;
                 try {
                     rc = RenderNat.register(n);

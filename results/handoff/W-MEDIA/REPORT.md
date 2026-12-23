@@ -13,7 +13,7 @@ Branch: `v0110/media-first-use`, merged with `v0110/integration` at `aec711df2`.
 | `IAudioService.setMode` | pass live, with the module attached and with it off |
 | Volume keys with `media.session` off | pass live |
 | Cost when unused | no measurable difference (table below) |
-| Known limits | effects, microphone, TextureView video, `media_router` |
+| Known limits | effects, microphone, `MediaRouter2`, VLC sound |
 
 ## Design
 
@@ -95,7 +95,7 @@ The three failures also occur on `aec711df2`:
 - `shared_mount::a_dead_server_is_an_error_and_leaves_nothing` expects other words from the host `ls` command.
 - `webview_socket::default_host_dir_is_the_short_runtime_session_directory` fails when the test shell sets a private WebView broker socket, as this one did.
 
-Not run: the full workspace tests, the workability matrix, and playback in VLC, NewPipe or Plain.
+Not run: the full workspace tests, the workability matrix, and playback in NewPipe or Plain. The follow-up section has the VLC result.
 
 ## Contract changes
 
@@ -121,12 +121,72 @@ The view sends `t:"key"` down/up frames from its toolbar buttons. `page.rs` maps
 | Volume up | 24 | same | same | Raises `STREAM_MUSIC` by 1, unmutes, clamps, queues broadcast | same; app logged `VOLUME_EVENT stream=3 val=10` and `VOL stream=3 cur=10` |
 | Power | 26 | `PhoneWindowManager` (system policy, not `PhoneWindow`) | None in ACOS; no display power policy | Delivered as a normal input key event; guest acknowledged `handled=false`; no screen off/wake is claimed | live session probe returned `accepted=true`, guest `handled=false`; view tooltip says “Send KEYCODE_POWER key event” |
 
+## Follow-up: binder handles, MediaRouter, TextureView
+
+| Item | Cause | Result |
+|---|---|---|
+| `<aux binder is not a service>` | the guest driver never freed a handle; at 512 it answered with handle 0, the service manager | 0 of 30 Element Classic runs |
+| `MediaRouter` | `IMediaRouterService` was refused by a decision | VLC opens and plays a video |
+| `TextureView` | the stock class works only on a hardware canvas | the video is drawn |
+
+### Binder handles
+
+This was not a race. The handle table of the guest driver had 512 places and never freed one. A full table returned handle 0, so `addClient` went to `IServiceManager`. The app fills the table because its two activities start each other about 200 times.
+
+The driver now counts strong references, weak references and buffers. It frees the entry at zero, uses the lowest free number again, and lets the table grow. A binder object that names nothing fails the transaction. Reply buffers were also never freed, and they are now.
+
+- `driver_test.c` checks 38 to 41 hold 1500 binders. They fail on the integration driver and on the v0.10.0 driver, and pass now. So the defect is old.
+- Element Classic, 30 runs: the error 0 times, a full table 0 times. Before: 3 of 4, 4 of 12 and 2 of 12 runs.
+- All 30 runs still stop for the activity loop: 29 before the first live frame, 1 with a `NullPointerException`.
+- v0.10.0 stops earlier in all 12 runs, so the error cannot be seen live there.
+
+### MediaRouter
+
+`MediaRouterService` in AOSP gives the route state only to a client with `CONFIGURE_WIFI_DISPLAY`. For each other app `getState` returns null, not an empty state. The app builds the speaker route itself. `core` now has this service, and `docs/MEDIA_PLAN.md` has the new decision.
+
+VLC then stopped at four more calls, which are now real:
+
+- `ISession.setQueue`, `resetQueue` and `getQueue`. The queue is kept as the app wrote it.
+- Artwork in shared memory. The controller gets the same file descriptor.
+- `MediaSession.Token` in the notification of `startForeground`.
+- `isBluetoothA2dpOn` in `core`, for a Session with `media.playback` off.
+
+VLC 3.7 (API 34, target 36) plays a 25 fps test clip in real time: 56, 134, 212 and 290 frames at 3 second steps, and the clock in the picture agrees. The test grants `MANAGE_EXTERNAL_STORAGE` with `system.permissions`, because VLC needs all-files access for a `file:` path.
+
+### TextureView
+
+`TextureView.draw` does nothing on a software canvas. It does not make its `SurfaceTexture`, so the player never gets a surface. The framework overlay (now v3) does these steps on the software canvas with a CPU copy of the newest buffer. It adds no GPU path, EGL context or process. `docs/internals/decisions.md` has the details.
+
+- **The sysroot must be built again.** Run `tools/fetch/art-sysroot.sh`. With the older overlay a `TextureView` stays empty. The live runs here used a private sysroot.
+- `media-textureview-real` checks the listener, the window pixels, `getBitmap`, a new transform, and a second view on the same texture. It fails with the old overlay.
+- Negative twins: `media-textureview-pixels-wrong` and `media-textureview-wrong`.
+- Cost: 3.7 ms for a 1920x1080 YUV frame, measured for the conversion loop on the Host. A view that is not a `TextureView` has no cost for each frame.
+- A phone returns `LAYER_TYPE_HARDWARE` from `getLayerType()`. ACOS returns `LAYER_TYPE_NONE` in a software window.
+
+### Tests
+
+Six crates (`acos-services`, `acos-binder-peer`, `acos-protocol`, `acos-aidl`, `acos-art`, `acos-mcp`) ran in full. The first run gave 2557 passed and 13 failed. Ten of the 13 came from this test setup: private environment variables, an older `acos` binary, run folders of stopped Sessions, and one busy file. They pass in a clean repeat. Three failures remain, and this branch does not cause them:
+
+- `sysui4_result_ordering` expects the old text of `PauseActivity`.
+- `rn_session` sends `testID` to `acos_action`, which the tool schema refuses. This branch does not change `acos-mcp`.
+- `flutter_session` needs `flutter-hello.apk`, which was not built here.
+
+Live on the final build: 18 positive media scenarios, `hw-bitmap-draw` and `camera-preview` pass. The 9 negative media scenarios fail with `ASSERTION_FAILED`, as they must.
+
+Changed assertions:
+
+- `media_session_first_use.rs` and `media_session_module.rs` no longer expect a refusal from `media_router`, because it is now a `core` service.
+- `parcelable.rs` expected a refusal for a `Bitmap` in shared memory. It now expects a round trip.
+- `shared_mount.rs` checks the error and the status, not the words of the Host `ls`.
+
 ## What remains
 
-- **VLC playback.** VLC starts, but a video opens `MediaRouter`, and `IMediaRouterService.registerClientAsUser` is refused by a documented decision. Each app that creates a `MediaRouter` meets this refusal. Proposed fix: accept codes 1, 2, 7 and 8, and return an empty state for code 4.
-- **Element Classic.** The crash is now `IAppTask.getTaskInfo` (code 2). Some runs crash earlier in `IInputMethodManager.addClient` with `<aux binder is not a service>`. Both also occur on `aec711df2`: the second one in 4 of 12 runs there and in 2 of 12 runs here.
-- **TextureView video** decodes, but it is not drawn. A Surface shows the picture.
+- **VLC sound.** The picture plays, but VLC gives no samples to its `AudioTrack`. Its writer thread waits on an empty queue inside `libvlc`. The cause is not found.
+- **VLC, second video while the first one plays.** VLC then starts its decoder again and again. The cause is not found.
+- **Element Classic** starts `MainActivity` and `OnboardingActivity` in an endless loop, and stops before the first live frame. This belongs to the `v0110/start-flags` branch.
+- **`MediaRouter2`** and the volume of a global route are refused by name.
 - **Effects and the microphone** are refused by name.
+- **A stopped Session can hang.** Six Session Controllers of VLC Sessions did not exit fully after a stop signal or a destroy. A last thread (`acos-live-view`, `shared-storage` or the main program) waited in the kernel for an answer of the shared storage mount, which the same process serves. An abort of the FUSE connection (`/sys/fs/fuse/connections/<n>/abort`) ended all six. The cause is not found. It belongs to the shared storage work.
 
 ## Risks
 

@@ -4,7 +4,7 @@ description: >-
   media-playback-probe with media.session off (default tombstone): hardware
   volume down/up keys adjust STREAM_MUSIC through ISessionManager without
   attaching media.session, broadcast VOLUME_CHANGED_ACTION to the app receiver,
-  and keep the app alive.
+  and keep the app alive. MediaRouter reports the built-in speaker as the only route.
 app: fixtures/build/apps/media-playback-probe.apk
 engine: art
 fallback: forbid
@@ -36,6 +36,9 @@ steps:
       selector: {text: {exact: "Audio"}}
   - wait_for:
       selector: {text: {contains: "AUDIO mode=0 music=false fixed=false vol=10 min=0 max=15 mute=false"}}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {text: {contains: "ROUTER routes=1 default=true playback=0 vol=10/15"}}
       timeout_ms: 20000
 
   - key:

@@ -462,7 +462,7 @@ fn a_stub_records_but_does_not_drive_and_unknown_things_are_refused() {
 }
 
 #[test]
-fn unmodelled_calls_and_the_router_are_structured_unsupported() {
+fn unmodelled_calls_are_structured_unsupported() {
     let (mut host, mut registry) = start();
     let manager = host.check_service("media_session").unwrap().unwrap();
     // getSessions (2), dispatchMediaKeyEvent (5), addSessionsListener (10)
@@ -473,14 +473,6 @@ fn unmodelled_calls_and_the_router_are_structured_unsupported() {
             "code {code}: {error:?}"
         );
     }
-    let router = host.check_service("media_router").unwrap().unwrap();
-    let error = transact_err(
-        &mut host,
-        router,
-        1,
-        token("android.media.IMediaRouterService"),
-    );
-    assert!(matches!(error, ServiceError::UnsupportedAndroidApi { .. }), "{error:?}");
     let state = registry
         .control(&mut host, MODULE, "sessions", &json!({}))
         .unwrap();
@@ -1116,4 +1108,194 @@ fn shared_launch_pending_intent_stays_held_until_last_session_releases() {
         host.take_released_binders().contains(&shared),
         "destroying the last owner must release the shared launch PendingIntent"
     );
+}
+
+fn queue_item(title: &str, id: i64) -> Vec<u8> {
+    let mut item = Parcel::new();
+    item.write_string16("media-id").unwrap();
+    item.write_int32(1);
+    item.write_string8(title).unwrap();
+    for _ in 0..2 {
+        item.write_int32(1);
+        item.write_string8_opt(None).unwrap();
+    }
+    item.write_string16_opt(None).unwrap();
+    item.write_string16("android.net.Uri$StringUri").unwrap();
+    item.write_int32(1);
+    item.write_string8("content://media/external/audio/1").unwrap();
+    parcelable::write_bundle(&mut item, None).unwrap();
+    item.write_string16_opt(None).unwrap();
+    item.write_int64(id);
+    item.marshall()
+}
+
+fn tokenless(host: &mut ServiceHost, binder: BinderId, mut data: Parcel) -> Parcel {
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    host.transact(binder, 1, &mut data, &mut reply, 0)
+        .unwrap_or_else(|error| panic!("list transaction: {error}"));
+    reply.set_data_position(0);
+    reply
+}
+
+/// `ParcelableListBinder.send` of `items`, split after `split` items.
+fn set_queue(host: &mut ServiceHost, session: BinderId, items: &[Vec<u8>], split: usize) -> BinderId {
+    let mut reply = transact(host, session, 12, token(SESSION));
+    let receiver = reply.read_strong_binder().unwrap().expect("list binder");
+    let parts: Vec<&[Vec<u8>]> = if split < items.len() {
+        vec![&items[..split], &items[split..]]
+    } else {
+        vec![items]
+    };
+    let last = parts.len() - 1;
+    for (index, part) in parts.into_iter().enumerate() {
+        let mut data = Parcel::new();
+        if index == 0 {
+            data.write_int32(items.len() as i32);
+        }
+        for item in part {
+            data.write_int32(1);
+            data.write_string16("android.media.session.MediaSession$QueueItem").unwrap();
+            data.write_raw_bytes(item);
+        }
+        if index < last {
+            data.write_int32(0);
+        }
+        let reply = tokenless(host, receiver, data);
+        assert_eq!(reply.data_size(), 0, "ParcelableListBinder writes no reply");
+    }
+    receiver
+}
+
+#[test]
+fn a_play_queue_reaches_a_controller_unchanged_in_one_or_more_parts() {
+    let (mut host, mut registry) = start();
+    let session = create_session(&mut host, guest(41), "acos-music").session;
+    let controller = controller_of(&mut host, session);
+    for (count, title) in [(0usize, "a"), (3, "a"), (400, "a long title that fills the slice")] {
+        let items: Vec<Vec<u8>> = (0..count)
+            .map(|index| queue_item(&format!("{title} {index}"), index as i64))
+            .collect();
+        let receiver = set_queue(&mut host, session, &items, 2);
+        assert_eq!(host.descriptor_of(receiver), None, "the list binder ends with its list");
+        let mut reply = transact(&mut host, controller, 34, token(CONTROLLER));
+        assert_eq!(reply.read_int32().unwrap(), 1, "queue present");
+        assert_eq!(reply.read_int32().unwrap(), count as i32);
+        if count == 0 {
+            assert_eq!(reply.data_position(), reply.data_size());
+            continue;
+        }
+        assert_eq!(
+            reply.read_string16().unwrap().as_deref(),
+            Some("android.media.session.MediaSession$QueueItem")
+        );
+        let mut index = 0;
+        let mut retriever = None;
+        while index < count {
+            if reply.read_int32().unwrap() == 0 {
+                let binder = *retriever
+                    .get_or_insert_with(|| reply.read_strong_binder().unwrap().expect("retriever"));
+                let mut request = Parcel::new();
+                request.write_int32(index as i32);
+                reply = tokenless(&mut host, binder, request);
+                assert_eq!(reply.read_int32().unwrap(), 0, "no exception");
+                continue;
+            }
+            let start = reply.data_position();
+            let end = start + items[index].len();
+            assert_eq!(reply.marshall()[start..end], items[index][..], "item {index}");
+            reply.set_data_position(end);
+            index += 1;
+        }
+        assert_eq!(retriever.is_some(), count == 400, "only the long queue needs the retriever");
+        let state = registry.control(&mut host, MODULE, "sessions", &json!({})).unwrap();
+        assert_eq!(state["sessions"][0]["queue"]["size"], count);
+        assert_eq!(state["sessions"][0]["queue"]["titles"][1], format!("{title} 1"));
+    }
+    transact(&mut host, session, 11, token(SESSION));
+    let mut reply = transact(&mut host, controller, 34, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 0, "resetQueue clears the queue");
+}
+
+#[test]
+fn a_queue_the_host_cannot_read_is_refused_and_not_invented() {
+    let (mut host, _registry) = start();
+    let session = create_session(&mut host, guest(41), "acos-music").session;
+    let controller = controller_of(&mut host, session);
+    let mut broken = queue_item("cut", 1);
+    broken.truncate(24);
+    set_queue(&mut host, session, &[broken], 9);
+    let error = transact_err(&mut host, controller, 34, token(CONTROLLER));
+    assert!(matches!(error, ServiceError::UnsupportedAndroidApi { .. }), "{error:?}");
+}
+
+/// Android puts the pixels of an artwork larger than 12 KiB in shared memory, so
+/// the metadata holds a file descriptor that a controller must receive too.
+#[test]
+fn album_art_in_shared_memory_reaches_a_controller() {
+    let (mut host, mut registry) = start();
+    let created = create_session_with_info(&mut host, guest(41), "acos-music", None);
+    let controller = controller_of(&mut host, created.session);
+    let mut data = token(CONTROLLER);
+    data.write_string16("com.other.app").unwrap();
+    data.write_strong_binder(guest(77));
+    transact(&mut host, controller, 3, data);
+    host.take_deliveries();
+
+    let pixels: Vec<u8> = (0..64 * 64 * 4).map(|byte| (byte % 251) as u8).collect();
+    let art = Parcelable::ordered(
+        "android.graphics.Bitmap",
+        vec![
+            PV::Int(0),
+            PV::Int(4),
+            PV::Int(1),
+            PV::ByteArray(None),
+            PV::Int(64),
+            PV::Int(64),
+            PV::Int(256),
+            PV::Int(420),
+            PV::Int(1),
+            PV::ByteArray(Some(pixels)),
+            PV::Int(0),
+        ],
+    );
+    let mut bundle = Bundle::new();
+    bundle.put("android.media.metadata.ART", PV::Parcelable(art.clone()));
+    bundle.put("android.media.metadata.TITLE", PV::Str(Some("So What".into())));
+    let metadata = Parcelable::ordered(
+        "android.media.MediaMetadata",
+        vec![PV::Bundle(Some(bundle)), PV::Int(1_048_576)],
+    );
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    parcelable::write_payload(&mut data, &metadata).unwrap();
+    data.write_int64(1);
+    data.write_string16_opt(None).unwrap();
+    transact(&mut host, created.session, 9, data);
+
+    let assert_art = |parcel: &mut Parcel| {
+        assert_eq!(parcel.read_int32().unwrap(), 1, "metadata present");
+        let back = parcelable::read_payload("android.media.MediaMetadata", parcel).unwrap();
+        let PV::Bundle(Some(bundle)) = &back.fields().expect("ordered")[0] else {
+            panic!("metadata without a bundle: {back:?}");
+        };
+        assert_eq!(
+            bundle.get("android.media.metadata.ART"),
+            Some(&PV::Parcelable(art.clone()))
+        );
+    };
+    for _ in 0..2 {
+        assert_art(&mut transact(&mut host, controller, 32, token(CONTROLLER)));
+    }
+    let delivery = host.take_deliveries().remove(0);
+    assert_eq!(delivery.code, 4);
+    let mut data = delivery.data;
+    data.set_data_position(0);
+    data.enforce_interface("android.media.session.ISessionControllerCallback").unwrap();
+    assert_art(&mut data);
+
+    let state = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .unwrap();
+    assert_eq!(state["sessions"][0]["metadata"]["TITLE"], "So What");
 }

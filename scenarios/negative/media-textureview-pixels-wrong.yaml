@@ -1,0 +1,51 @@
+version: 1
+name: media-textureview-pixels-wrong
+description: >-
+  Negative control for media-textureview-real: a half size transform leaves the
+  right side of the TextureView empty, so asking for the video pixels there must
+  fail with ASSERTION_FAILED.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: media.playback
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "TextureView"}}
+  - wait_for:
+      selector: {text: {contains: "TEXTUREVIEW completion"}}
+      timeout_ms: 60000
+  - tap:
+      selector: {text: {exact: "TextureView"}}
+  - wait_for:
+      selector: {text: {contains: "TEXTUREVIEW half"}}
+      timeout_ms: 10000
+  - assert_region:
+      x: 160
+      y: 1882
+      w: 120
+      h: 256
+      min_distinct_colors: 6
