@@ -8,6 +8,9 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
+import android.webkit.ServiceWorkerClient;
+import android.webkit.ServiceWorkerController;
+import android.webkit.ServiceWorkerWebSettings;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebMessage;
@@ -955,6 +958,49 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
+
+    private void runServiceWorker() {
+        LinearLayout root = statusRoot();
+        setContentView(root);
+        try {
+            ServiceWorkerController one = ServiceWorkerController.getInstance();
+            ServiceWorkerController two = ServiceWorkerController.getInstance();
+            append("sw getInstance=" + (one != null) + " singleton=" + (one == two));
+            ServiceWorkerWebSettings settings = one.getServiceWorkerWebSettings();
+            append("sw settings=" + (settings != null));
+            int defaultCache = settings.getCacheMode();
+            boolean defaultContent = settings.getAllowContentAccess();
+            boolean defaultFile = settings.getAllowFileAccess();
+            boolean defaultBlock = settings.getBlockNetworkLoads();
+            settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+            settings.setAllowContentAccess(false);
+            settings.setAllowFileAccess(false);
+            settings.setBlockNetworkLoads(true);
+            append("sw settings cache=" + settings.getCacheMode()
+                    + " content=" + settings.getAllowContentAccess()
+                    + " file=" + settings.getAllowFileAccess()
+                    + " block=" + settings.getBlockNetworkLoads());
+            one.setServiceWorkerClient(new ServiceWorkerClient() {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebResourceRequest request) {
+                    return null;
+                }
+            });
+            append("sw client set");
+            one.setServiceWorkerClient(null);
+            append("sw client cleared");
+            settings.setCacheMode(defaultCache);
+            settings.setAllowContentAccess(defaultContent);
+            settings.setAllowFileAccess(defaultFile);
+            settings.setBlockNetworkLoads(defaultBlock);
+            append("sw defaults cache=" + defaultCache + " content=" + defaultContent
+                    + " file=" + defaultFile + " block=" + defaultBlock);
+            append("sw done");
+        } catch (Throwable t) {
+            append("sw FAILED: " + t.getClass().getName() + ": " + t.getMessage());
+        }
+    }
+
     private void runHybrid() {
         final LinearLayout root = statusRoot();
         final String origin = "https://localhost";
@@ -1260,6 +1306,10 @@ public class MainActivity extends Activity {
         }
         if (getIntent() != null && "anim".equals(getIntent().getStringExtra("arm"))) {
             runAnimation();
+            return;
+        }
+        if (getIntent() != null && "sw".equals(getIntent().getStringExtra("arm"))) {
+            runServiceWorker();
             return;
         }
         if (getIntent() != null && "cache".equals(getIntent().getStringExtra("arm"))) {

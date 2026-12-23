@@ -934,6 +934,7 @@ def main() -> int:
                 "        core.attach(p0, p1);\n"
                 "        return new WebViewChromium(core);",
             "getCookieManager()": "        return cookieManager();",
+            "getServiceWorkerController()": "        return serviceWorkerController();",
             "getStatics()": "        return statics();",
             "getWebViewDatabase(Landroid/content/Context;)": "        return mDatabase;",
             "getWebViewClassLoader()":
@@ -946,6 +947,7 @@ def main() -> int:
             "    private final android.webkit.WebViewDelegate mDelegate;\n"
             "    private AcosWebViewTransport.Transport mTransport;\n"
             "    private AcosCookieManager mCookieManager;\n"
+            "    private AcosServiceWorkerController mServiceWorkerController;\n"
             "    private AcosStatics mStatics;\n"
             "    private final AcosWebViewDatabase mDatabase = new AcosWebViewDatabase();\n\n"
             "    WebViewChromiumFactoryProvider(android.webkit.WebViewDelegate delegate) {\n"
@@ -967,6 +969,12 @@ def main() -> int:
             "            mCookieManager = new AcosCookieManager(this);\n"
             "        }\n"
             "        return mCookieManager;\n"
+            "    }\n\n"
+            "    synchronized AcosServiceWorkerController serviceWorkerController() {\n"
+            "        if (mServiceWorkerController == null) {\n"
+            "            mServiceWorkerController = new AcosServiceWorkerController();\n"
+            "        }\n"
+            "        return mServiceWorkerController;\n"
             "    }\n\n"
             "    synchronized AcosStatics statics() {\n"
             "        if (mStatics == null) {\n"
