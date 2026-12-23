@@ -20,7 +20,7 @@ fn find_aapt2() -> Option<PathBuf> {
             roots.push(PathBuf::from(v));
         }
     }
-    roots.push(PathBuf::from("/home/user/Android/Sdk"));
+    roots.push(PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Android/Sdk"));
     for root in roots {
         let bt = root.join("build-tools");
         let Ok(entries) = std::fs::read_dir(&bt) else {
@@ -53,8 +53,8 @@ fn fixture_apks() -> Vec<PathBuf> {
         apks.extend(v);
     }
     // Read-only legacy APKs. Never written to.
-    let legacy = Path::new("/home/user/Work/android-container/helper/build");
-    if let Ok(entries) = std::fs::read_dir(legacy) {
+    let legacy = std::env::var_os("ACOS_LEGACY_APK_DIR").map(PathBuf::from);
+    if let Some(Ok(entries)) = legacy.map(std::fs::read_dir) {
         let mut v: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "apk"))

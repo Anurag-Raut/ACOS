@@ -44,7 +44,7 @@ fn which(name: &str) -> Option<PathBuf> {
 fn android_jar() -> PathBuf {
     let sdk = std::env::var("ANDROID_HOME")
         .or_else(|_| std::env::var("ANDROID_SDK_ROOT"))
-        .unwrap_or_else(|_| "/home/user/Android/Sdk".to_string());
+        .unwrap_or_else(|_| format!("{}/Android/Sdk", std::env::var("HOME").unwrap_or_default()));
     PathBuf::from(format!("{sdk}/platforms/android-34/android.jar"))
 }
 
@@ -57,7 +57,7 @@ fn compile_case() -> Option<(PathBuf, PathBuf)> {
     let javac = which("javac")?;
     let sdk = std::env::var("ANDROID_HOME")
         .or_else(|_| std::env::var("ANDROID_SDK_ROOT"))
-        .unwrap_or_else(|_| "/home/user/Android/Sdk".to_string());
+        .unwrap_or_else(|_| format!("{}/Android/Sdk", std::env::var("HOME").unwrap_or_default()));
     let d8 = PathBuf::from(format!("{sdk}/build-tools/35.0.0/d8"));
     let android_jar = android_jar();
     if !d8.is_file() || !android_jar.is_file() {

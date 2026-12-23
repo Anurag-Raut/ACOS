@@ -11,7 +11,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-NDK="${ANDROID_NDK_HOME:-${ANDROID_HOME:-/home/user/Android/Sdk}/ndk/27.1.12297006}"
+NDK="${ANDROID_NDK_HOME:-${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/27.1.12297006}"
 CLANG="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang"
 SRC="$ROOT/fixtures/jni/acos_jni_slots.c"
 OUT="$ROOT/fixtures/build/jni/x86_64"

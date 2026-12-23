@@ -270,7 +270,7 @@ def content_desc_nodes(env: dict, needle: str) -> list[dict]:
     The *name* an agent reads is the platform's accessible name: a node's text,
     else its content description. A React Native `TextInput` is the awkward case
     -- its `text` is the placeholder it draws -- so the field is only reachable
-    by its explicit `content_desc` ("Search Japanese dictionary"). This helper
+    by its explicit `content_desc` ("Search the dictionary"). This helper
     reads that field so the smoke can tap by the value the tree reports instead
     of hard-coding a label.
     """
@@ -1096,8 +1096,8 @@ def main() -> int:
     )
     ap.add_argument(
         "--search-content-desc",
-        default="Search Japanese dictionary",
-        help="refapp-search mode: the field's content description, as read from "
+        help="refapp-search mode: the field's content description (default: the "
+        "private label file), as read from "
         "the tree (the RN TextInput's text is its placeholder, so this is the "
         "explicit selector)",
     )
@@ -1120,6 +1120,15 @@ def main() -> int:
         help="full mode: path to classes.dex for acos_run_dex",
     )
     args = ap.parse_args()
+    labels = {}
+    if args.mode.startswith("refapp"):
+        refapp_dir = os.environ.get("ACOS_REFAPP_DIR") or Path(__file__).resolve().parents[2] / ".cache/refapp"
+        path = Path(refapp_dir) / "refapp-labels.json"
+        if not path.is_file():
+            print(f"mcp_smoke: --mode {args.mode} needs the private {path}", file=sys.stderr)
+            return 2
+        labels = json.loads(path.read_text())
+        args.search_content_desc = args.search_content_desc or labels["search_field"]
 
     mcp_bin = Path(args.mcp_bin).resolve()
     apk = Path(args.apk).resolve()
@@ -1300,7 +1309,7 @@ def main() -> int:
             )
             tap_text = args.tap_text or "Increment"
         else:
-            real = [t for t in texts0 if t and t.lower() not in {"refapp"}]
+            real = [t for t in texts0 if t and t.lower() != labels["app_name"].lower()]
             check(
                 "observe_tree refapp",
                 tree0.get("status") == "pass" and len(real) >= 5,
@@ -1313,19 +1322,15 @@ def main() -> int:
             # tree reports (RN pressables carry their whole name in
             # `content_desc`, see docs/AGENT_GUIDE.md "what a `tap` selector
             # resolves to").
-            ctas = ["Set up RefApp", "Skip", "Continue", "Open RefApp", "Turn on lookup mode"]
-            tab_expect = {
-                "Analytics": "Study activity",
-                "Settings": "Screen lookup",
-                "Home": "Recently looked up",
-            }
+            ctas = labels["onboarding"]
+            tab_expect = labels["tabs"]
             for _ in range(8):
                 names = named_texts(tree0)
                 # Home is proven only when no onboarding control is left: an
                 # onboarding page can carry the tab words ("Screen lookup", ...),
                 # so the tab names alone do not mean the app reached Home.
                 onboarding_left = any(
-                    control in names for control in ("Skip", "Set up RefApp", "Open RefApp")
+                    control in names for control in labels["onboarding_only"]
                 )
                 if (
                     not onboarding_left
@@ -1361,7 +1366,7 @@ def main() -> int:
             )
             # A tab that is not the current one, so the tap has to navigate.
             tap_text = args.tap_text or next(
-                (tab for tab in ("Analytics", "Settings", "Home") if tab in present),
+                (tab for tab in labels["tab_order"] if tab in present),
                 present[0],
             )
 
@@ -1503,7 +1508,7 @@ def main() -> int:
             # query, or a list that never arrives, still fails.
             # The proof of typing is the TREE, never the reply echo: the search
             # field's own text holds the query, and the results mount later.
-            result_markers = ("results", "通う", "歌謡")
+            result_markers = tuple(labels["search_results"])
 
             def field_has_query(env):
                 return any(

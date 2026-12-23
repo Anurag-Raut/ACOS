@@ -50,3 +50,4 @@ A small set of root files remain at repo root because tooling or tests reference
 - [`../EXPERIMENTS.md`](../EXPERIMENTS.md) — Experiment log.
 - [`../COMPATIBILITY.md`](../COMPATIBILITY.md) — Compatibility ledger (read by `acos-mcp`).
 - [`../STATUS.md`](../STATUS.md) — Historical milestone status log (checked by `tools/verify/status-check.sh`).
+- [`../LICENSE`](../LICENSE), [`../NOTICE`](../NOTICE), [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) — Project licence, attribution, and third-party components.

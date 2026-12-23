@@ -1551,17 +1551,17 @@ mod tests {
             "com.refapp",
             vec![with_content_desc(
                 rn_search_field(true),
-                "Search Japanese dictionary",
+                "Search the dictionary",
             )],
         );
         let desc = Selector {
-            content_desc: Some(TextMatch::exact("Search Japanese dictionary")),
+            content_desc: Some(TextMatch::exact("Search the dictionary")),
             ..Selector::default()
         };
         assert_eq!(tree.find_all(&desc).len(), 1);
         assert_eq!(tree.find_input_candidates(&desc).len(), 1);
         assert!(tree
-            .find_input_target(&Selector::by_text("Search Japanese dictionary"))
+            .find_input_target(&Selector::by_text("Search the dictionary"))
             .is_none());
     }
 

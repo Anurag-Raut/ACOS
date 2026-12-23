@@ -873,7 +873,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
             "Tap in the held session. Identify the target by `id` (a node whose `resource_id` \
              equals it, or its bare local name after `/`, exactly what `acos_observe_tree` \
              exposes), by `content_desc` (a node's accessibility label — what a React Native \
-             pressable carries its whole name in, e.g. \"Search Japanese dictionary\"), by \
+             pressable carries its whole name in, e.g. \"Search the dictionary\"), by \
              `text` (the platform's *accessible name*: the node's text, else its content \
              description among nodes the user can see), by a React Native `testID` (resolves \
              to the nearest clickable ancestor), or by a point `x`,`y` (both required). \

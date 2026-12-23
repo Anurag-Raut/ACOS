@@ -13,7 +13,7 @@ it; every "missing" claim cites the code that proves the gap. The first slice (O
   `AccessibilityService` can own `TYPE_ACCESSIBILITY_OVERLAY` windows today: the window token,
   the permission rule, layer 31, touch routing by point, `getWindows`/node reads inside one app,
   `takeScreenshot`, paced `dispatchGesture`, enable-set bind/unbind, and RefApp's real bubble
-  (`scenarios/refapp-bubble-overlay.yaml`, 28/28 steps, 10/10 runs in `results/handoff/REFAPPE2E`).
+  (`scenarios/private/refapp-bubble-overlay.yaml`, 28/28 steps, 10/10 runs in an internal record).
 - **What an agent still cannot verify** is the part that makes the overlay *useful*: the service
   reacting to **another app**. Five gaps, ordered by value (section 3):
   1. app accessibility events never reach `onAccessibilityEvent` (only `TYPE_WINDOWS_CHANGED`
@@ -39,7 +39,7 @@ it; every "missing" claim cites the code that proves the gap. The first slice (O
 | Capability | State | Evidence |
 |---|---|---|
 | Module, `real` profile, hot attach, `enable`/`disable`/`list_events`/`status` ops | done | `crates/acos-services/src/modules/accessibility.rs`; `docs/MODULES.md` row |
-| Enable by settings write; bind/unbind follows the **enable set** (AOSP `SettingsObserver` -> `bindServices`) | done | `a11y_bind.rs` `sync_enabled_services` (:1845), `plan_unbind` (:1763); `tests/refappboot2_a11y_settings.rs`; `results/handoff/REFAPPBOOT2` |
+| Enable by settings write; bind/unbind follows the **enable set** (AOSP `SettingsObserver` -> `bindServices`) | done | `a11y_bind.rs` `sync_enabled_services` (:1845), `plan_unbind` (:1763); `tests/refappboot2_a11y_settings.rs`; an internal record |
 | System-initiated bind: `scheduleCreateService` + `scheduleBindService` -> `publishService` -> `IAccessibilityServiceClient.init(connection, id, windowToken)` | done | `a11y_bind.rs` `plan_bind` (:219), `init_delivery` (:369); `tests/moda11y2_bind.rs` |
 | Capabilities and flags read from the service's own `<accessibility-service>` XML (resource table -> zip entry -> binary XML) | done | `a11y_config.rs`; `tests/moda11y6_gate.rs` |
 | Overlay window token registered at bind, released at unbind | done | `misc.rs` (:508 overlay-token comment), `acos-wm/src/wms.rs` `overlay_tokens` (:258) |
@@ -54,7 +54,7 @@ it; every "missing" claim cites the code that proves the gap. The first slice (O
 | `performGlobalAction` HOME / RECENTS / NOTIFICATIONS / others | structured refusal (`ModuleRejected`), by design | `a11y_bind.rs` (`performGlobalAction` arm); `modules/accessibility.rs:294-321` |
 | Capability prompt that offers `accessibility.enable` when an app opens `ACCESSIBILITY_SETTINGS` | done | `capability_prompts.rs:646`; fixture `fixtures/apps/settings` |
 | Fixture with service, overlay, screenshot, gestures, windows | done (one app, one process) | `fixtures/apps/a11y-probe`; `scenarios/a11y-probe.yaml`, `a11y-screenshot-wrap.yaml` |
-| RefApp bubble end to end: switch -> manifest receiver -> bubble windows -> tap -> screenshot -> OCR input -> lookup overlay window | done | `scenarios/refapp-bubble-overlay.yaml`, `results/handoff/REFAPPE2E`, `REFAPPBOOT2` |
+| RefApp bubble end to end: switch -> manifest receiver -> bubble windows -> tap -> screenshot -> OCR input -> lookup overlay window | done | `scenarios/private/refapp-bubble-overlay.yaml`, an internal record, `REFAPPBOOT2` |
 
 ## 3. What is missing, exactly
 
@@ -65,7 +65,7 @@ it; every "missing" claim cites the code that proves the gap. The first slice (O
 | G3 | **One bound service.** `bound_service: Option<_>`; `plan_bind` binds `enabled_services[0]` and returns; a second enabled service stays in `status.enabled_services` with no bind and no explanation. | `a11y_bind.rs:219-236`, `misc.rs:191` | Silent half-truth. At minimum it must be reported; real devices bind several. |
 | G4 | **No delivery diagnostics.** `list_events` shows events the apps sent, not whether a service received them or why not (`eventTypes` mask, `packageNames`, no capability, not bound). | `modules/accessibility.rs` ops; `A11yState::event_counts` | Agents debugging "my overlay never reacted" cannot tell app-side from system-side. |
 | G5 | **Stale docs.** Manifest summary and module header say "service binding not yet"; `global_action` op text says "performed through the session's input path" but always refuses; `docs/AGENT_GUIDE.md` has no accessibility section. | `modules/accessibility.rs:84`, `:294-321`; `docs/MODULES.md:13` | Agents read these. Wrong docs make a working feature look absent (AGENTS: rewrite in place). |
-| G6 | Not gaps, but unverified assumptions to measure in OV1: the "overlay layer takes input a moment after it is added" wait (`scenarios/refapp-bubble-overlay.yaml`, `wait: 2500`); `FLAG_WATCH_OUTSIDE_TOUCH`/`ACTION_OUTSIDE` delivery (not modelled in `layers.rs`); a host `swipe` that starts on the bubble (A11YPACE concluded "not feasible" only for `dispatchGesture` from RefApp's own service). | `input_dispatch.rs:985`; `results/handoff/A11YPACE/README.md` §5.1 | Decide whether they are bugs, flakes or non-features before building on them. |
+| G6 | Not gaps, but unverified assumptions to measure in OV1: the "overlay layer takes input a moment after it is added" wait (`scenarios/private/refapp-bubble-overlay.yaml`, `wait: 2500`); `FLAG_WATCH_OUTSIDE_TOUCH`/`ACTION_OUTSIDE` delivery (not modelled in `layers.rs`); a host `swipe` that starts on the bubble (A11YPACE concluded "not feasible" only for `dispatchGesture` from RefApp's own service). | `input_dispatch.rs:985`; `results/handoff/A11YPACE/README.md` §5.1 | Decide whether they are bugs, flakes or non-features before building on them. |
 
 Out of scope on purpose: `TYPE_APPLICATION_OVERLAY` (`SYSTEM_ALERT_WINDOW`, layer 11) is a different
 feature and token model; magnification overlays (32); `TYPE_ACCESSIBILITY_MAGNIFICATION_OVERLAY`.
@@ -93,27 +93,26 @@ ACOS follows the **behaviour** of this chain inside one Session Controller inste
 `system_server`: `acos-wm::WmsState` is WMS, `A11yState` + `a11y_bind.rs` is AMS-a11y, deliveries
 travel on the existing `system -> app` queue.
 
-## 5. What RefApp actually uses (read-only, `~/Projects/refapp` `dev`, summarised)
+## 5. What RefApp actually uses (summary)
 
-Never modified; no code is copied here.
+RefApp is the maintainers' private reference app.
 
-- **Service config** (`app/src/main/res/xml/accessibility_service_config.xml`): events
+- **Service config**: events
   `typeWindowStateChanged | typeNotificationStateChanged`, `feedbackGeneric`, 100 ms notification
   timeout, flags `flagDefault | flagRetrieveInteractiveWindows | flagIncludeNotImportantViews`,
   `canRetrieveWindowContent`, `canTakeScreenshot`. No `canPerformGestures`, no `packageNames`.
   Manifest: `BIND_ACCESSIBILITY_SERVICE`, exported service with the standard action + meta-data;
-  a manifest receiver for `FLOATING_BUTTON_CHANGED`; the lookup triggers go to a receiver the
+  a manifest receiver for its on/off switch; the lookup triggers go to a receiver the
   service registers itself at runtime.
-- **Overlay windows** (`trigger/FloatingTriggerButton.kt`, `ui/overlay/OverlayWindowController.kt`),
-  all `TYPE_ACCESSIBILITY_OVERLAY` added with the service's own window manager:
+- **Overlay windows**, all `TYPE_ACCESSIBILITY_OVERLAY` added with the service's own window manager:
   the **bubble** (small, not focusable, not touch-modal, draggable, fades when idle); a **remove
   target** (hidden, `FLAG_NOT_TOUCHABLE` until a drag starts); the full-screen **lookup sheet**
   (opaque, focusable so the keyboard works, keep-screen-on, asks for hardware acceleration).
 - **What it reads from other apps**: a screenshot (`takeScreenshot`, for OCR), then
   `service.windows` -> each `window.root` -> text, bounds, visibility, password/hint flags, and
-  `refreshWithExtraData` for per-character rectangles (`ocr/AccessibilityText.kt`); falls back to
+  `refreshWithExtraData` for per-character rectangles; falls back to
   `rootInActiveWindow`. It treats its own package's windows as non-obscuring.
-- **Events it acts on** (`RefAppAccessibilityService.kt` `onAccessibilityEvent`): window-state events
+- **Events it acts on**: window-state events
   (package, class name, `isFullScreen`) to track the foreground app and to end a lookup when another
   app takes the screen; notification-state events (the posted `Notification`'s category, call type,
   full-screen intent) to dismiss on calls and alarms.
@@ -287,14 +286,8 @@ deliveries, cross-process relay with a large tree, `status` field shape, `module
 
 ### 9.4 Optional RefApp run (do not run in the spec task)
 
-The cached APK `.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk` is pinned by the
-existing scenarios and is older than the current `dev` tip. To refresh without touching
-`~/Projects/refapp` (procedure of `results/refapp/G1.md` §1.2): `git clone --branch dev
---single-branch /home/user/Projects/refapp .cache/refapp/src-<sha>` (a clone reads the source, never
-writes it), `npm ci`, copy the gitignored assets **from** the read-only tree into the clone, set the
-daemon heap in the clone's `gradle.properties` only, then
-`tools/guarded.sh --mem 12G --time 1500 -- ./gradlew assembleRelease -PreactNativeArchitectures=x86_64
---max-workers=4 --no-daemon`. New RefApp scenarios, kept thin: `refapp-bubble-drag` (host `swipe`
+The cached APK `.cache/refapp/pinned-release.apk` is pinned by the existing scenarios.
+New RefApp scenarios, kept thin: `refapp-bubble-drag` (host `swipe`
 from the bubble to the remove target, assert the bubble leaves) and
 `refapp-bubble-foreground` (RefApp as `extra_apks` service app, `a11y-target` in front, assert
 `RefAppA11y` log lines "Accessibility pass: N text nodes" and the foreground-change dismissal).
@@ -396,9 +389,9 @@ slices, OV3 the only uncertain one); **L** if OV3 requires binder-peer changes.
 
 ## 13. Repro and verification (local only)
 
-- Existing evidence: `scenarios/refapp-bubble-overlay.yaml`, `scenarios/a11y-probe.yaml` under
+- Existing evidence: `scenarios/private/refapp-bubble-overlay.yaml`, `scenarios/a11y-probe.yaml` under
   `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh --mem 10G --time 700` (see
-  `results/handoff/REFAPPBOOT2/README.md` §6 for the exact command).
+  an internal record §6 for the exact command).
 - After editing this doc: `cargo test -p acos-mcp --test documentation_args`,
   `tools/verify/check-layout.sh`.
 

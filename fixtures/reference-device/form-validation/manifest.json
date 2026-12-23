@@ -270,7 +270,7 @@
       "snapshot_text": "snapshot-09-tap:-id-:-name.txt",
       "logcat": "logcat-09-tap:-id-:-name.txt",
       "pid": "8516",
-      "screenshot_bytes": 101814,
+      "screenshot_bytes": 103448,
       "kind": "tap",
       "scenario_step": {
         "tap": {
@@ -383,7 +383,7 @@
       "snapshot_text": "snapshot-14-tap:-id-:-email.txt",
       "logcat": "logcat-14-tap:-id-:-email.txt",
       "pid": "8516",
-      "screenshot_bytes": 109357,
+      "screenshot_bytes": 106080,
       "kind": "tap",
       "scenario_step": {
         "tap": {

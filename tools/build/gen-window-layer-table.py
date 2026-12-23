@@ -15,6 +15,10 @@ import argparse
 import re
 import sys
 from pathlib import Path
+import subprocess
+
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[2] / "tools/dev/main-root.sh")], text=True).strip())
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -106,7 +110,7 @@ def sublayer_rows(policy: Path) -> tuple[list[tuple[int, list[str], str]], int]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--aosp-root", default="/home/user/acos/.cache/aosp")
+    ap.add_argument("--aosp-root", default=str(MAIN_ROOT / ".cache/aosp"))
     ap.add_argument("--out", default=str(ROOT / "docs/WINDOW_LAYERS.md"))
     ap.add_argument("--tag", default="android-14.0.0_r75")
     args = ap.parse_args()

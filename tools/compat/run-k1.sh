@@ -18,18 +18,19 @@
 #   tools/compat/run-k1.sh --limit 5 --batch 1   # smoke
 #
 # Env:
-#   ACOS_K1_CORPUS  corpus dir (default /home/user/acos/.cache/corpus/k1)
-#   ACOS_K1_RUN     run dir    (default /home/user/acos/.cache/k1/runs)
-#   ACOS_BIN        acos binary  (default /home/user/acos/.cache/k1/bin/acos)
-#   ACOS_ART_BIN    acos-art    (default /home/user/acos/.cache/k1/bin/acos-art)
+#   ACOS_K1_CORPUS  corpus dir (default <main checkout>/.cache/corpus/k1)
+#   ACOS_K1_RUN     run dir    (default <main checkout>/.cache/k1/runs)
+#   ACOS_BIN        acos binary  (default <main checkout>/.cache/k1/bin/acos)
+#   ACOS_ART_BIN    acos-art    (default <main checkout>/.cache/k1/bin/acos-art)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-CORPUS="${ACOS_K1_CORPUS:-/home/user/acos/.cache/corpus/k1}"
-RUN="${ACOS_K1_RUN:-/home/user/acos/.cache/k1/runs}"
-export ACOS_BIN="${ACOS_BIN:-/home/user/acos/.cache/k1/bin/acos}"
-export ACOS_ART_BIN="${ACOS_ART_BIN:-/home/user/acos/.cache/k1/bin/acos-art}"
-export ACOS_FONT_DIR="${ACOS_FONT_DIR:-/home/user/acos/.cache/boot/android-34/fonts}"
+MAIN_ROOT="$(bash "$ROOT/tools/dev/main-root.sh")"
+CORPUS="${ACOS_K1_CORPUS:-$MAIN_ROOT/.cache/corpus/k1}"
+RUN="${ACOS_K1_RUN:-$MAIN_ROOT/.cache/k1/runs}"
+export ACOS_BIN="${ACOS_BIN:-$MAIN_ROOT/.cache/k1/bin/acos}"
+export ACOS_ART_BIN="${ACOS_ART_BIN:-$MAIN_ROOT/.cache/k1/bin/acos-art}"
+export ACOS_FONT_DIR="${ACOS_FONT_DIR:-$MAIN_ROOT/.cache/boot/android-34/fonts}"
 unset ACOS_BOOT_DIR
 
 FIRST_FRAME_TIMEOUT=20

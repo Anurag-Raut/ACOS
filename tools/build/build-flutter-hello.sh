@@ -35,7 +35,7 @@ if [ -z "${ACOS_GUARDED:-}" ]; then
         env ACOS_GUARDED=1 "$0" "$@"
 fi
 
-SDK="${ANDROID_HOME:-/home/user/Android/Sdk}"
+SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
 BUILD_TOOLS_VERSION="${BUILD_TOOLS_VERSION:-35.0.0}"
 BT="$SDK/build-tools/$BUILD_TOOLS_VERSION"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"

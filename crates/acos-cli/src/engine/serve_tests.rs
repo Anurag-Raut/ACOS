@@ -192,7 +192,7 @@
     #[test]
     fn live_selectors_prefer_id_then_content_desc_then_text() {
         let (selector, describe) = args_selector(&json!({
-            "id": "search", "content_desc": "Search Japanese dictionary", "text": "kayou"
+            "id": "search", "content_desc": "Search the dictionary", "text": "kayou"
         }))
         .unwrap()
         .expect("a selector");
@@ -200,17 +200,17 @@
         assert_eq!(describe, json!({"id": "search"}));
 
         let (selector, describe) =
-            args_selector(&json!({"content_desc": "Search Japanese dictionary", "text": "x"}))
+            args_selector(&json!({"content_desc": "Search the dictionary", "text": "x"}))
                 .unwrap()
                 .expect("a selector");
         assert!(selector.id.is_none() && selector.text.is_none());
         assert_eq!(
             selector.content_desc.and_then(|t| t.exact).as_deref(),
-            Some("Search Japanese dictionary")
+            Some("Search the dictionary")
         );
         assert_eq!(
             describe,
-            json!({"content_desc": "Search Japanese dictionary"})
+            json!({"content_desc": "Search the dictionary"})
         );
 
         let (selector, describe) =

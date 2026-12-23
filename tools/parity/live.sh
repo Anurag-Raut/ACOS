@@ -17,7 +17,8 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="${ACOS_BIN:-$ROOT/target/release/acos}"
-SERIAL="${ACOS_DEVICE:-PHONE_SERIAL}"
+SERIAL="${ACOS_DEVICE:-}"
+[ -n "$SERIAL" ] || { echo "parity-live: ACOS_DEVICE is not set to an adb serial; SKIPPED (no false pass)" >&2; exit 3; }
 APK="${1:-$ROOT/fixtures/build/apps/counter.apk}"
 OUT="${ACOS_PARITY_OUT:-$ROOT/results/parity/live-$(date +%Y%m%d-%H%M%S)}"
 KEEP=()

@@ -7,7 +7,7 @@
   with a thin Rust layer.
 - **Time-box:** ~1 h. **Status:** complete for questions 1–5 below.
 - **Cost:** zero downloads, zero sudo, zero mounts, zero emulator/container start. The
-  host repo `/home/user/Work/android-container` was not written to.
+  host repo `/home/user/legacy-acvm` was not written to.
 - **Artefacts:** this directory (`research/framework-dex/`): `dexclosure.py` (the analysis
   script), `data/` (raw tool output), `REPORT.md`. Extracted binary artefacts were placed in
   `/tmp/acos-framework-dex/` (outside the repo) per instruction.
@@ -407,7 +407,7 @@ grep -nE 'IGraphicsStats|requestBufferForProcess' $S/android/graphics/HardwareRe
 
 Final verification:
 ```bash
-git -C /home/user/Work/android-container status --short   # → empty (exit 0)
+git -C /home/user/legacy-acvm status --short   # → empty (exit 0)
 du -sh /tmp/acos-framework-dex
 ```
 

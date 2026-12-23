@@ -15,6 +15,9 @@
 # the versioned binary, so ACOS runs from any directory with no checkout.
 #
 # Nothing here needs root, downloads anything, or touches the source tree.
+#
+# The prefix contains files extracted from Google's Android SDK system image.
+# They are covered by the Android SDK terms: do not redistribute the prefix.
 set -euo pipefail
 
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -68,6 +71,9 @@ Layout (under <prefix>/share/acos/<version>/):
 
 Mutable state (data, sessions, sockets, build caches, the shared boot image)
 is created on demand under the same root: <prefix>/share/acos/<version>/.cache/.
+
+Do not redistribute the prefix: it contains files extracted from Google's Android
+SDK system image, which the Android SDK terms cover (see docs/INSTALL.md).
 
 Uninstall: rm -rf <prefix>/share/acos/<version> <prefix>/bin/acos <prefix>/bin/acos-mcp
 (and <prefix>/share/acos if no other version is left).
@@ -378,7 +384,7 @@ install_pasta() {
     cat >"$doc_dir/SOURCE.md" <<EOF
 # pasta — third-party binary licence and corresponding source notice
 
-This ACOS installation ships the unmodified upstream \`pasta\` static binary at
+This ACOS installation contains the unmodified upstream \`pasta\` static binary at
 \`$PASTA_REL\` for the optional \`network:real\` module (ADR-0030). \`pasta\` is a
 separate standalone executable invoked by \`acos-netd\` and is never linked into
 any ACOS binary (ACOS itself is licensed under Apache-2.0).
@@ -412,19 +418,20 @@ make -C pasta-src static VERSION=$PASTA_TAG
   installed alongside this notice at \`$PASTA_DOC_REL/BSD-3-Clause.txt\` when
   present (upstream \`LICENSES/BSD-3-Clause.txt\`).
 
-## Corresponding Source and GPL-2.0 Section 3 Written Offer
+## Corresponding source
 
 The complete, unmodified corresponding source code for this \`pasta\` binary is
-publicly available from upstream Git at $PASTA_URL (tag \`$PASTA_TAG\`, commit
-\`$PASTA_COMMIT\`).
+publicly available from the upstream passt project:
 
-In accordance with Section 3(b) of the GNU General Public License, version 2,
-for at least three (3) years from the date you received this binary, you may
-also obtain a complete machine-readable copy of the corresponding source code
-for this exact \`pasta\` build (tag \`$PASTA_TAG\`, commit \`$PASTA_COMMIT\`) at no
-charge beyond the cost of physically performing source distribution by
-requesting it from the distributor of this ACOS installation (or the ACOS
-project maintainers).
+- **Repository:** $PASTA_URL
+- **Tag:** \`$PASTA_TAG\`
+- **Commit:** \`$PASTA_COMMIT\`
+
+The ACOS project does not distribute \`pasta\` binaries. The installer copied this
+file from the machine that ran it. This notice is not a written offer from the
+ACOS project or its contributors. If you redistribute this binary, you must meet
+the source conditions in section 3 of the GNU General Public License, version 2,
+for example by including the source code from the commit above.
 EOF
     chmod 0644 "$doc_dir/SOURCE.md"
     printf 'pasta: %s (%s bytes, version %s, sha256 %s) -> %s\n' \

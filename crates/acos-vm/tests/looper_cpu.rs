@@ -31,7 +31,7 @@ fn sdk_dir() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("ANDROID_HOME") {
         return Some(PathBuf::from(home));
     }
-    let sdk = PathBuf::from("/home/user/Android/Sdk");
+    let sdk = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Android/Sdk");
     sdk.is_dir().then_some(sdk)
 }
 

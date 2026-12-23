@@ -7,7 +7,7 @@ frame vs phone: matches / list of differences)").
 
 ```bash
 tools/parity/run-parity.sh scenarios/counter.yaml
-tools/parity/run-parity.sh scenarios/refapp-backstack.yaml --out results/parity/refapp-backstack
+tools/parity/run-parity.sh scenarios/private/refapp-backstack.yaml --out results/parity/refapp-backstack
 ```
 
 One command runs **the same scenario** twice and diffs the UI tree after every
@@ -178,7 +178,7 @@ selects a placeholder as content-desc and must fail.
 
 | flag | meaning |
 |---|---|
-| `--serial` | device serial (default `$ACOS_DEVICE` or `PHONE_SERIAL`) |
+| `--serial` | device serial (default `$ACOS_DEVICE`; without one the phone side is skipped) |
 | `--out DIR` | report directory (default `results/parity/<scenario>`) |
 | `--acos-artifacts DIR` | where the ACOS run writes / is read from |
 | `--reuse-acos` | do not run ACOS; diff the artifacts already there |

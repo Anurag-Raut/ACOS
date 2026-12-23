@@ -131,9 +131,9 @@ static void escapes(void)
     try_write("write-linkerconfig", "/linkerconfig/pwn");
     try_write("write-sysroot-etc", "/etc/pwn");
     /* 3. host content is not in the mount view */
-    try_open("read-host-home", "/home/user/acos/Cargo.toml");
+    try_open("read-host-home", "@HOST_CRATE@/Cargo.toml");
     try_open("read-host-etc", "/etc/hostname");
-    try_open("read-host-proc-root", "/proc/1/root/home/user/.bashrc");
+    try_open("read-host-proc-root", "/proc/1/root@HOST_CRATE@/Cargo.toml");
 
     /* 4. guest /proc is its own pid namespace */
     d = opendir("/proc");
@@ -222,7 +222,11 @@ fn build_probe(dir: &Path) -> Option<PathBuf> {
     if out.is_file() {
         return Some(out);
     }
-    std::fs::write(&src, PROBE_SRC).ok()?;
+    std::fs::write(
+        &src,
+        PROBE_SRC.replace("@HOST_CRATE@", env!("CARGO_MANIFEST_DIR")),
+    )
+    .ok()?;
     let st = Command::new("cc")
         .args(["-O1", "-o"])
         .arg(&out)

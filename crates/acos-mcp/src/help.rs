@@ -208,7 +208,7 @@ pub fn mcp_topic(infos: &[ToolInfo]) -> String {
          `acos_verify`, which uses the same channel family and does work.\n\
          * **Find a control by `content_desc`.** `acos_observe_tree` returns every node with \
          `text` *and* `content_desc`; an icon button usually has an empty `text` and its name in \
-         `content_desc` (for example `\"Search Japanese dictionary\"`). Select by it in a scenario \
+         `content_desc` (for example `\"Search the dictionary\"`). Select by it in a scenario \
          with `selector: {content_desc: {contains: Search}}`, and tap by handing the label to \
          `acos_tap {\"text\": ...}` (text or content-desc) or by computing the centre of the node's \
          `bounds` and tapping `x`/`y`. Never guess a coordinate from a screenshot: PNG space is \

@@ -1,6 +1,6 @@
 # AOSP source reference for agents (read-only)
 
-Local sparse checkouts of Google's open-source Android at tag android-14.0.0_r75 (approx. 73 MB), in `/home/user/acos/.cache/aosp/` (gitignored; recreate with `tools/fetch/fetch-aosp-reference.sh`).
+Local sparse checkouts of Google's open-source Android at tag android-14.0.0_r75 (approx. 73 MB), in `<main checkout>/.cache/aosp/` (gitignored; recreate with `tools/fetch/fetch-aosp-reference.sh`).
 Use them to understand behaviour and wire formats BEFORE guessing or disassembling. Do not copy source into the repo; the compiled binaries from the API-34 system image stay the thing we run. The tag is close to, not identical to, the image build: verify against the image when it matters (ELF build ID, disassembly).
 
 | Dir | Contents | Use for |

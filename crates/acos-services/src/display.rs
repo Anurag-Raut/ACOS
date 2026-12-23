@@ -29,7 +29,7 @@ pub struct DisplayOverride {
 }
 
 impl DisplayOverride {
-    /// The moto g35 (PHONE_SERIAL) under test: 1080x2400 @ 400 dpi, 108 px
+    /// The moto g35 under test: 1080x2400 @ 400 dpi, 108 px
     /// status bar, gesture navigation.
     #[must_use]
     pub const fn phone() -> Self {

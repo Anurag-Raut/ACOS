@@ -14,6 +14,10 @@ import os
 import statistics
 import sys
 from pathlib import Path
+import subprocess
+
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[2] / "tools/dev/main-root.sh")], text=True).strip())
 
 HERE = Path(__file__).resolve().parent
 # Default: tools/bench/ -> the repo root. ACOS_PROBE_REPO overrides (a worktree run).
@@ -24,7 +28,7 @@ sys.path.insert(0, str(REPO / "tools/art-runtime"))
 import agent_loop  # noqa: E402
 import d2_warm  # noqa: E402
 
-COUNTER = Path("/home/user/acos/fixtures/build/apps/counter.apk")
+COUNTER = MAIN_ROOT / "fixtures/build/apps/counter.apk"
 MARK_KEYS = ("first-traversal-skipped", "first-traversal-drew",
              "visibility-redelivered", "activity-not-ready")
 

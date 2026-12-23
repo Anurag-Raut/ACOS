@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Stops a commit that adds private data or a secret. Never skip it with --no-verify.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+python3 tools/verify/check-private.py --staged
+if command -v gitleaks >/dev/null 2>&1; then
+    gitleaks git --staged --redact --no-banner --log-level error --verbose .
+else
+    echo "pre-commit: WARNING: secrets were not checked: gitleaks is not installed" >&2
+fi

@@ -28,19 +28,6 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The gitignored x86_64 release RefApp APK. It is never committed; override
-/// with `ACOS_REFAPP_APK` or drop the build at the default path.
-fn refapp_apk() -> Option<PathBuf> {
-    let apk = std::env::var_os("ACOS_REFAPP_APK")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            // The worktree's .cache/refapp symlink (see the common brief's test
-            // env setup); `ACOS_REFAPP_APK` overrides it.
-            workspace().join(".cache/refapp/refapp-dev-current-x86_64-release.apk")
-        });
-    apk.is_file().then_some(apk)
-}
-
 fn scratch(name: &str) -> PathBuf {
     let dir = workspace().join(".cache/cli-rel3c-capped").join(name);
     let _ = std::fs::remove_dir_all(&dir);
@@ -76,11 +63,11 @@ fn live_verify(scenario: &str, apk: &Path, artifacts: &Path) -> (Value, usize, P
 #[test]
 #[ignore = "boots a real ART guest; run under tools/guard/guarded.sh + run-exclusive.sh"]
 fn a_capped_live_verify_reply_keeps_the_outcome_and_provenance() {
-    let Some(apk) = acos_test_support::require_some(refapp_apk(), "a_capped_live_verify_reply_keeps_the_outcome_and_provenance", "no RefApp x86_64 release APK (set ACOS_REFAPP_APK)") else {
+    let Some(apk) = acos_test_support::refapp_file("current-release.apk", "a_capped_live_verify_reply_keeps_the_outcome_and_provenance") else {
         return;
     };
     let artifacts = scratch("pass");
-    let (reply, bytes, artifacts) = live_verify("refapp-home.yaml", &apk, &artifacts);
+    let (reply, bytes, artifacts) = live_verify("private/refapp-home.yaml", &apk, &artifacts);
 
     // The reply really went through the cap (the point of the test).
     assert_eq!(
@@ -165,11 +152,11 @@ fn a_capped_live_verify_reply_keeps_the_outcome_and_provenance() {
 #[test]
 #[ignore = "boots a real ART guest; run under tools/guard/guarded.sh + run-exclusive.sh"]
 fn a_capped_live_failing_verify_reply_names_the_failing_step() {
-    let Some(apk) = acos_test_support::require_some(refapp_apk(), "a_capped_live_failing_verify_reply_names_the_failing_step", "no RefApp x86_64 release APK (set ACOS_REFAPP_APK)") else {
+    let Some(apk) = acos_test_support::refapp_file("current-release.apk", "a_capped_live_failing_verify_reply_names_the_failing_step") else {
         return;
     };
     let artifacts = scratch("neg");
-    let (reply, bytes, artifacts) = live_verify("negative/refapp-home-wrong.yaml", &apk, &artifacts);
+    let (reply, bytes, artifacts) = live_verify("private/negative/refapp-home-wrong.yaml", &apk, &artifacts);
 
     assert!(
         bytes <= 20 * 1024,

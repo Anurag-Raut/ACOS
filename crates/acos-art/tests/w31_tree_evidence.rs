@@ -115,16 +115,12 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
 }
 
-/// The real run's artifacts, when this checkout has them.
-fn artifacts_dir() -> Option<PathBuf> {
-    let dir = repo_root().join("results/art-runtime/evidence/W31-artifacts/refapp-release-evidence");
-    (dir.join("steps").is_dir() && dir.join("tree").is_dir()).then_some(dir)
-}
-
 #[test]
 fn saved_wait_for_and_assert_text_trees_contain_the_matched_node() {
-    let Some(dir) = artifacts_dir() else {
-        acos_test_support::require_prereq(false, "saved_wait_for_and_assert_text_trees_contain_the_matched_node", "W31 tree-evidence check skipped: no artifacts at results/art-runtime/evidence/W31-artifacts/refapp-release-evidence (the synthetic cases below still run)");
+    let Some(dir) = acos_test_support::private_path(
+        repo_root().join("results/art-runtime/evidence/W31-artifacts/refapp-release-evidence"),
+        "saved_wait_for_and_assert_text_trees_contain_the_matched_node",
+    ) else {
         return;
     };
     let text = "Recently looked up";

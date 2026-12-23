@@ -26,7 +26,7 @@ set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/home/user/Android/Sdk}}"
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 ADB="$SDK/platform-tools/adb"
 DEXDUMP="$SDK/build-tools/${BUILD_TOOLS_VERSION:-35.0.0}/dexdump"
 SERIAL="${ACOS_ORACLE_SERIAL:-emulator-5554}"

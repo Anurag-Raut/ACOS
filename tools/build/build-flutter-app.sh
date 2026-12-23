@@ -18,7 +18,7 @@
 #   ACOS_ANDROIDX_JAR   path to a prebuilt AndroidX closure (defaults to
 #                       .cache/flutter-1/androidx.jar; generated on demand by
 #                       tools/build/flutter_androidx.py)
-#   ANDROID_HOME        Android SDK root (default /home/user/Android/Sdk)
+#   ANDROID_HOME        Android SDK root (default $HOME/Android/Sdk)
 #   BUILD_TOOLS_VERSION (default 35.0.0)
 #   APP_ABI             x86_64 (default) | arm64
 set -euo pipefail
@@ -43,7 +43,7 @@ case "$APP_ABI" in
     *) die "unknown APP_ABI: $APP_ABI" ;;
 esac
 
-SDK_HOME="${ANDROID_HOME:-/home/user/Android/Sdk}"
+SDK_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
 BT="$SDK_HOME/build-tools/${BUILD_TOOLS_VERSION:-35.0.0}"
 ANDROID_JAR="$SDK_HOME/platforms/android-34/android.jar"
 AAPT2="$BT/aapt2"; D8="$BT/d8"; ZIPALIGN="$BT/zipalign"; APKSIGNER="$BT/apksigner"

@@ -43,11 +43,12 @@ ACOS="${ACOS:-$WT/.cache/target/release/acos}"
 ACOS_ART="${ACOS_ART:-$WT/.cache/target/release/acos-art}"
 APK="$WT/fixtures/build/apps/keystore-probe.apk"
 PKG=dev.acos.fixtures.keystoreprobe
+MAIN_ROOT="$(bash "$WT/tools/dev/main-root.sh")"
 if [ -z "${ACOS_FONT_DIR:-}" ]; then
     if [ -d "$WT/.cache/boot/android-34/fonts" ]; then
         export ACOS_FONT_DIR="$WT/.cache/boot/android-34/fonts"
-    elif [ -d /home/user/acos/.cache/boot/android-34/fonts ]; then
-        export ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts
+    elif [ -d "$MAIN_ROOT/.cache/boot/android-34/fonts" ]; then
+        export ACOS_FONT_DIR="$MAIN_ROOT"/.cache/boot/android-34/fonts
     fi
 fi
 unset ACOS_BOOT_DIR

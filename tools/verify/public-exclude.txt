@@ -1,0 +1,55 @@
+# Tracked files that do not belong in the public source snapshot (gitignore syntax).
+#
+#   list them:   git ls-files -ci -X tools/verify/public-exclude.txt
+#   list public: comm -23 <(git ls-files | sort) <(git ls-files -ci -X tools/verify/public-exclude.txt | sort)
+#
+# tools/verify/check-private.py does not scan these paths and scans every other
+# tracked file. `!` lines are kept because code, tests or tools read them.
+
+# Scenarios that need an APK that is not published.
+/scenarios/private/
+
+# Frozen pre-ART designs and dated planning notes; nothing reads them.
+/legacy/
+
+# Dated experiment log; nothing reads it.
+/EXPERIMENTS.md
+
+# Dated planning note; nothing reads it.
+/docs/OWNER_DIRECTION_2026-11-18.md
+
+# Dated task reports and gate output. Keep only what code,
+# tests or tools read, and the per-release metrics.
+/results/**
+!/results/**/
+!/results/README.md
+!/results/aidl/**
+!/results/metrics/**
+!/results/res/**
+!/results/wm/**
+!/results/render/corpus/**
+!/results/parity/w193a/**
+!/results/oracle/dexprogs-nondeterminism.txt
+!/results/bench/BASELINE.json
+!/results/bench/schema/**
+!/results/art-runtime/evidence/P5/p5_loop.py
+!/results/art-runtime/evidence/P7/p7.py
+!/results/art-runtime/evidence/P11/p11_measure.py
+
+# Feasibility spikes: logs, probes and third-party binaries.
+# Keep only the inputs that code, tests or tools read.
+/research/**
+!/research/**/
+!/research/ambient-state/**
+!/research/b2/**
+!/research/dynamic-trace/**
+!/research/framework-dex/**
+!/research/service-layer/**
+!/research/render-fidelity/**
+!/research/spike-net/probe.c
+!/research/spike-net/artifacts/passt-build.txt
+!/research/spike-wv/provider/**
+!/research/art-feasibility/a-dalvikvm/bootclasspath.txt
+!/research/art-feasibility/h-view/scripts/compare.py
+!/research/zygote-proto/shim/z2fork.c
+!/research/zygote-proto/z3/java/**
