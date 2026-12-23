@@ -5,9 +5,16 @@
     android:layout_height="match_parent"
     android:padding="24dp">
 
+    <View
+        android:id="@id/shade_scrim"
+        android:layout_width="match_parent"
+        android:layout_height="100dp"
+        android:layout_gravity="bottom" />
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:layout_marginBottom="100dp"
         android:orientation="vertical">
 
         <LinearLayout
@@ -41,9 +48,11 @@
             android:text="@string/shade_empty" />
 
         <ScrollView
+            android:id="@id/shade_scroll"
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_weight="1">
+            android:layout_weight="1"
+            android:fillViewport="true">
 
             <LinearLayout
                 android:id="@id/shade_rows"

@@ -4,6 +4,8 @@
     <item type="id" name="shade_title"/>
     <item type="id" name="shade_empty"/>
     <item type="id" name="shade_clear_all"/>
+    <item type="id" name="shade_scrim"/>
+    <item type="id" name="shade_scroll"/>
     <item type="id" name="shade_rows"/>
     <item type="id" name="shade_row_content"/>
     <item type="id" name="shade_reply_box"/>

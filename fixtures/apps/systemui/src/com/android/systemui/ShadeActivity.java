@@ -48,6 +48,7 @@ public class ShadeActivity extends Activity {
     private static final int MAX_ROWS = 12;
     private static final int MAX_ACTIONS = 4;
     private static final int SWIPE_DISTANCE_PX = 120;
+    private static final int CLOSE_SWIPE_DISTANCE_PX = 120;
 
     private static final int[] ROW_IDS = {
             R.id.shade_row_0, R.id.shade_row_1, R.id.shade_row_2, R.id.shade_row_3,
@@ -82,6 +83,10 @@ public class ShadeActivity extends Activity {
     };
 
     private String[] keys = new String[0];
+    private boolean closing;
+    private float closeDownX;
+    private float closeDownY;
+    private boolean closeSwipeCandidate;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -94,8 +99,14 @@ public class ShadeActivity extends Activity {
         Log.i(TAG, "shade created rows=" + keys.length + " keys=" + join(keys));
 
         setContentView(R.layout.shade);
+        View root = findViewById(R.id.shade_root);
+        View scrim = findViewById(R.id.shade_scrim);
         View clearAll = findViewById(R.id.shade_clear_all);
         View rowsContainer = findViewById(R.id.shade_rows);
+        root.setOnClickListener(v -> close("outside"));
+        scrim.setOnClickListener(v -> close("outside"));
+        rowsContainer.setClickable(true);
+        rowsContainer.setOnClickListener(v -> close("outside"));
         if (keys.length == 0) {
             findViewById(R.id.shade_empty).setVisibility(View.VISIBLE);
             clearAll.setVisibility(View.GONE);
@@ -106,6 +117,65 @@ public class ShadeActivity extends Activity {
         for (int i = 0; i < keys.length && i < MAX_ROWS; i++) {
             rows.addView(buildRow(i, keys[i], at(titles, i), at(texts, i), at(actions, i)));
         }
+    }
+
+    @Override
+    public void onBackPressed() {
+        close("back");
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                closeDownX = event.getRawX();
+                closeDownY = event.getRawY();
+                closeSwipeCandidate = !insideScroll(closeDownX, closeDownY) || !scrollCanScrollDown();
+                break;
+            case MotionEvent.ACTION_UP:
+                if (closeSwipeCandidate) {
+                    float dx = event.getRawX() - closeDownX;
+                    float dy = event.getRawY() - closeDownY;
+                    if (-dy >= CLOSE_SWIPE_DISTANCE_PX && Math.abs(dy) > Math.abs(dx)) {
+                        closeSwipeCandidate = false;
+                        close("swipe_up");
+                        return true;
+                    }
+                }
+                closeSwipeCandidate = false;
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                closeSwipeCandidate = false;
+                break;
+            default:
+                break;
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
+    private boolean insideScroll(float x, float y) {
+        View scroll = findViewById(R.id.shade_scroll);
+        if (scroll == null) {
+            return false;
+        }
+        int[] location = new int[2];
+        scroll.getLocationOnScreen(location);
+        return x >= location[0] && x < location[0] + scroll.getWidth()
+                && y >= location[1] && y < location[1] + scroll.getHeight();
+    }
+
+    private boolean scrollCanScrollDown() {
+        View scroll = findViewById(R.id.shade_scroll);
+        return scroll != null && scroll.canScrollVertically(1);
+    }
+
+    private void close(String reason) {
+        if (closing) {
+            return;
+        }
+        closing = true;
+        Log.i(TAG, "closed reason=" + reason);
+        finish();
     }
 
     /** Build one row: apply the stock content view, bind action ids and swipe/tap handling. */
@@ -346,6 +416,7 @@ public class ShadeActivity extends Activity {
     }
 
     private void finishWith(Intent result) {
+        closing = true;
         setResult(RESULT_OK, result);
         finish();
     }

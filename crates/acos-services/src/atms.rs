@@ -2195,6 +2195,7 @@ impl AtmsState {
     /// before the record moves, and the app's callbacks are the evidence.
     fn top_of_task(&mut self, token: u64) {
         let tag = self.activity_tag(token);
+        let shade_overlay = self.is_shade_overlay(token);
         let losers: Vec<(u32, u64)> = self
             .tops
             .iter()
@@ -2213,6 +2214,11 @@ impl AtmsState {
             };
             if record.finished {
                 self.tops.remove(&other_tag);
+                continue;
+            }
+            if shade_overlay {
+                self.tops.remove(&other_tag);
+                self.previous_top = Some((other_tag, other_token));
                 continue;
             }
             // `resumed` is the flag the app's own `activityResumed` set; a
@@ -2256,6 +2262,15 @@ impl AtmsState {
             .find(|a| a.token == token)
             .map(|_| process_tag_of(token))
             .unwrap_or_else(|| process_tag_of(token))
+    }
+
+    /// Whether `token` is the notification shade overlay rather than a
+    /// full-screen activity.
+    fn is_shade_overlay(&self, token: u64) -> bool {
+        self.activity_component(token).is_some_and(|(package, class)| {
+            package == crate::modules::notifications::SHADE_PACKAGE
+                && class == crate::modules::notifications::SHADE_ACTIVITY
+        })
     }
 
     /// Queue the lifecycle items a start left behind: the teardown of the
@@ -2385,8 +2400,14 @@ impl AtmsState {
         if !alive {
             return;
         }
+        let already_resumed = self.is_shade_overlay(finished)
+            && self.activities.iter().any(|a| {
+                a.token == next && (a.resumed || a.lifecycle == ActivityLifecycle::Resumed)
+            });
         self.withdraw_pending_pause_stop(next_tag, next);
-        self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
+        if !already_resumed {
+            self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
+        }
         self.tops.insert(next_tag, next);
         self.publish_top(next_tag);
         // MPROC5c: the finished process just went to the background, so its idle

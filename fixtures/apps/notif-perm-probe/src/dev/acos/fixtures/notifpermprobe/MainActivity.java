@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.graphics.drawable.Icon;
 import android.os.Bundle;
 import android.util.Log;
+import android.widget.Button;
 import android.widget.TextView;
 
 /**
@@ -46,6 +47,11 @@ public class MainActivity extends Activity {
 
     private TextView enabledView;
     private TextView postedView;
+    private TextView stateView;
+    private int resumeCount;
+    private int pauseCount;
+    private int stopCount;
+    private boolean focused;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -60,6 +66,22 @@ public class MainActivity extends Activity {
         setContentView(R.layout.main);
         enabledView = (TextView) findViewById(R.id.enabled);
         postedView = (TextView) findViewById(R.id.posted);
+        stateView = (TextView) findViewById(R.id.state);
+        updateState();
+        Button expand = (Button) findViewById(R.id.expand);
+        expand.setOnClickListener(v -> {
+            try {
+                Object service = getSystemService("statusbar");
+                if (service == null) {
+                    Log.i(TAG, "expand unavailable");
+                    return;
+                }
+                service.getClass().getMethod("expandNotificationsPanel").invoke(service);
+                Log.i(TAG, "expand requested");
+            } catch (Throwable error) {
+                Log.i(TAG, "expand failed " + error);
+            }
+        });
         NotificationManager notifications = getSystemService(NotificationManager.class);
 
         // 1. The channel (`createNotificationChannels`, a ParceledListSlice).
@@ -111,6 +133,45 @@ public class MainActivity extends Activity {
         boolean enabledAfter = notifications.areNotificationsEnabled();
         Log.i(TAG, "areNotificationsEnabled after notify=" + enabledAfter);
         showEnabled(enabledAfter);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        resumeCount++;
+        updateState();
+        Log.i(TAG, "onResume");
+    }
+
+    @Override
+    protected void onPause() {
+        pauseCount++;
+        updateState();
+        Log.i(TAG, "onPause");
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        stopCount++;
+        updateState();
+        Log.i(TAG, "onStop");
+        super.onStop();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        focused = hasFocus;
+        updateState();
+        Log.i(TAG, "focus=" + hasFocus);
+    }
+
+    private void updateState() {
+        if (stateView != null) {
+            stateView.setText("resume=" + resumeCount + " pause=" + pauseCount
+                    + " stop=" + stopCount + " focus=" + focused);
+        }
     }
 
     private void showEnabled(boolean enabled) {

@@ -967,6 +967,15 @@ impl Module for NotificationsModule {
                     shade_result_fires(&sink_store, facts)
                 }));
         }
+        if let (Some(atms), Some(statusbar)) = (host.atms(), host.statusbar_state()) {
+            let hook_store = Arc::clone(&store);
+            statusbar
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_expand_hook(Some(Arc::new(move || {
+                    open_shade_at(&atms, &hook_store).map(|_| ())
+                })));
+        }
         self.configured = Some(json!({
             "package": config.string("package"),
             "target_sdk": config.get("target_sdk"),
@@ -999,6 +1008,12 @@ impl Module for NotificationsModule {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .system_ui_result_sink
                 .clear();
+        }
+        if let Some(statusbar) = host.statusbar_state() {
+            statusbar
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_expand_hook(None);
         }
         self.store = None;
         self.fire = None;
@@ -1232,6 +1247,13 @@ fn open_shade(host: &mut ServiceHost, store: &Arc<Mutex<NotificationStore>>) -> 
                 .into(),
         });
     };
+    open_shade_at(&atms, store)
+}
+
+fn open_shade_at(
+    atms: &Arc<Mutex<crate::atms::AtmsState>>,
+    store: &Arc<Mutex<NotificationStore>>,
+) -> Result<Value> {
     let (keys, titles, texts, actions, payloads) = {
         let store = store
             .lock()

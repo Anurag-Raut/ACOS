@@ -8502,6 +8502,26 @@ enum SettleEnd {
     Unsupported(serde_json::Value),
 }
 
+/// Whether a swipe starts in the display's top gesture edge and pulls down far
+/// enough to open the notification shade.
+fn is_shade_pull_down(display: &acos_wm::DisplaySpec, from: (f32, f32), to: (f32, f32)) -> bool {
+    let frame = display.frame;
+    let mut edge = display.bars.mandatory_system_gestures_top.height().max(0);
+    let status = display.bars.status_bar;
+    if status.top == frame.top && status.width() == frame.width() {
+        edge = edge.max(status.height());
+    }
+    let edge = edge.min(frame.height());
+    let dy = to.1 - from.1;
+    let dx = to.0 - from.0;
+    from.0 >= frame.left as f32
+        && from.0 <= frame.right as f32
+        && from.1 >= frame.top as f32
+        && from.1 <= (frame.top + edge) as f32
+        && dy >= 120.0
+        && dy > dx.abs()
+}
+
 /// Wait until the newest C1 frame and the newest in-guest tree sample describe
 /// the same, settled UI state.
 ///
@@ -14731,6 +14751,10 @@ fn interactive_serve(
                     }
                 }
                 let is_home_key = cmd == "key" && key_code == Some(3);
+                let shade_pull = cmd == "swipe" && {
+                    let wms = live.wms.lock().unwrap_or_else(|error| error.into_inner());
+                    is_shade_pull_down(&wms.wm.display, swipe_from, swipe_to)
+                };
                 let mut no_focused_editor = false;
                 let injected = if is_home_key {
                     match control.submit(
@@ -14772,6 +14796,64 @@ fn interactive_serve(
                                 seqs: Vec::new(),
                                 acks: Vec::new(),
                             })
+                        }
+                    }
+                } else if shade_pull {
+                    match control.submit(
+                        serde_json::json!({
+                            "cmd": "services",
+                            "op": "ctl",
+                            "id": "system.notifications",
+                            "ctl_op": "open_shade",
+                            "args": null,
+                        }),
+                        Duration::from_secs(10),
+                    ) {
+                        None => {
+                            let reply = serde_json::json!({
+                                "ok": false,
+                                "cmd": cmd,
+                                "code": "SERVICE_CONTROL_TIMEOUT",
+                                "error": "the peer thread did not answer open_shade within 10 s",
+                            });
+                            protocol_write(&reply);
+                            evidence.push(reply);
+                            continue;
+                        }
+                        Some(ServiceControlReply {
+                            reply: shade_reply,
+                            ..
+                        }) => {
+                            if shade_reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                Ok(acos_services::window_session::input_dispatch::InjectedGesture {
+                                    token: acos_parcel::BinderId(0),
+                                    seqs: Vec::new(),
+                                    acks: Vec::new(),
+                                })
+                            } else if shade_reply.get("code").and_then(|v| v.as_str())
+                                == Some("SERVICE_MODULE_REJECTED")
+                            {
+                                live.input
+                                    .swipe(swipe_from, swipe_to, swipe_duration, ack_wait)
+                            } else {
+                                let code = shade_reply
+                                    .get("code")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("SHADE_UNAVAILABLE");
+                                let error = shade_reply
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("the notification shade did not open");
+                                let reply = serde_json::json!({
+                                    "ok": false,
+                                    "cmd": cmd,
+                                    "code": code,
+                                    "error": error,
+                                });
+                                protocol_write(&reply);
+                                evidence.push(reply);
+                                continue;
+                            }
                         }
                     }
                 } else {
@@ -17347,6 +17429,10 @@ fn recents_key_reply(cmd: &str, key_code: i32) -> Option<serde_json::Value> {
 #[cfg(test)]
 #[path = "recents_key_tests.rs"]
 mod recents_key_tests;
+
+#[cfg(test)]
+#[path = "shade_gesture_tests.rs"]
+mod shade_gesture_tests;
 
 #[cfg(test)]
 #[path = "wait_for_alarm_completion_tests.rs"]

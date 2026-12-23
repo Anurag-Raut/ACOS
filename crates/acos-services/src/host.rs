@@ -747,6 +747,9 @@ pub struct ServiceHost {
     /// a text toast from `NotificationManagerService` in the system process;
     /// ACOS has one process, so the runtime renders the recorded request.
     notification: Option<std::sync::Arc<std::sync::Mutex<crate::declared::NotificationState>>>,
+    /// The `IStatusBarService` state, so a module can install the system-UI
+    /// action behind `expandNotificationsPanel`.
+    statusbar: Option<std::sync::Arc<std::sync::Mutex<crate::declared::StatusBarState>>>,
     /// The accessibility module's state, when a session installed it. The
     /// dispatcher needs it for the two system -> app steps that are not an
     /// `IAccessibilityManager` call: capturing the app thread from
@@ -1125,6 +1128,7 @@ impl ServiceHost {
             seq: AtomicU64::new(1),
             constructions: 0,
             notification: None,
+            statusbar: None,
             a11y: None,
             connectivity: None,
             a11y_connection: None,
@@ -2986,6 +2990,23 @@ impl ServiceHost {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::declared::NotificationState>>> {
         self.notification.as_ref().map(std::sync::Arc::clone)
+    }
+
+    /// Register the `IStatusBarService` state (called by
+    /// [`crate::registry::install`]).
+    pub fn set_statusbar_state(
+        &mut self,
+        state: std::sync::Arc<std::sync::Mutex<crate::declared::StatusBarState>>,
+    ) {
+        self.statusbar = Some(state);
+    }
+
+    /// The `IStatusBarService` state, when the standard set is installed.
+    #[must_use]
+    pub fn statusbar_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::declared::StatusBarState>>> {
+        self.statusbar.as_ref().map(std::sync::Arc::clone)
     }
 
     /// Publish the session's `PendingIntent` delivery path (called by

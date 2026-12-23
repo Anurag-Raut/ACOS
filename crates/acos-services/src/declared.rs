@@ -2378,12 +2378,33 @@ impl ServiceObject for NotificationService {
 // ---------------------------------------------------------------------------
 
 /// `IStatusBarService` state: panels/IME/icon transactions are recorded no-ops.
-#[derive(Debug, Default)]
 pub struct StatusBarState {
     /// Method names of the recorded calls, in order.
     pub calls: Vec<String>,
     /// `setImeWindowStatus` visibility values.
     pub ime_status: Vec<(BinderId, i32)>,
+    /// SYSUI2: the system-UI action behind `expandNotificationsPanel`.
+    expand_hook: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+}
+
+impl std::fmt::Debug for StatusBarState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatusBarState")
+            .field("calls", &self.calls)
+            .field("ime_status", &self.ime_status)
+            .field("has_expand_hook", &self.expand_hook.is_some())
+            .finish()
+    }
+}
+
+impl Default for StatusBarState {
+    fn default() -> Self {
+        Self {
+            calls: Vec::new(),
+            ime_status: Vec::new(),
+            expand_hook: None,
+        }
+    }
 }
 
 impl StatusBarState {
@@ -2391,6 +2412,17 @@ impl StatusBarState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Install or clear the hook `expandNotificationsPanel` runs.
+    pub fn set_expand_hook(&mut self, hook: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>) {
+        self.expand_hook = hook;
+    }
+
+    /// The installed expand hook, if any.
+    #[must_use]
+    pub fn expand_hook(&self) -> Option<Arc<dyn Fn() -> Result<()> + Send + Sync>> {
+        self.expand_hook.clone()
     }
 }
 
@@ -2413,8 +2445,18 @@ impl ServiceObject for StatusBarService {
             return Err(unsupported(interface, method));
         }
         let reply = match method.name.as_str() {
-            "expandNotificationsPanel"
-            | "collapsePanels"
+            "expandNotificationsPanel" => {
+                let hook = {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.calls.push(method.name.clone());
+                    state.expand_hook()
+                };
+                if let Some(hook) = hook {
+                    hook()?;
+                }
+                Vec::new()
+            }
+            "collapsePanels"
             | "togglePanel"
             | "expandSettingsPanel"
             | "setIcon"
