@@ -2479,6 +2479,23 @@ pub(crate) fn launch_session(
             return Ok(result);
         }
     }
+    if webview_gate.is_some() {
+        if let Err(error) = acos_webview::EngineCache::default_cache().ensure() {
+            let message = error.to_string();
+            let result = webview_engine_unavailable_result(opts, &package, &message);
+            write_session_exit(&out, &result, None, None, None, None);
+            if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_some() {
+                protocol_write(&serde_json::json!({
+                    "ok": false,
+                    "cmd": "ready",
+                    "code": "WEBVIEW_ENGINE_UNAVAILABLE",
+                    "retryable": true,
+                    "error": message,
+                }));
+            }
+            return Ok(result);
+        }
+    }
     install_session_panic_hook(&out);
 
     crate::Props::for_launch()?.write(&root.data.join(crate::props::PROPS_FILE))?;
@@ -5465,13 +5482,16 @@ fn write_session_exit(
     native_crash_path: Option<&Path>,
     kept_run_dir: Option<&Path>,
 ) {
-    let disk_full = result.code.as_deref() == Some("HOST_DISK_FULL");
+    let retryable = matches!(
+        result.code.as_deref(),
+        Some("HOST_DISK_FULL" | "WEBVIEW_ENGINE_UNAVAILABLE")
+    );
     let doc = serde_json::json!({
         "utc_ms": host_ms(),
         "route": "launch",
         "outcome": result.outcome,
         "code": result.code,
-        "retryable": disk_full,
+        "retryable": retryable,
         "guest_exit": result.guest_exit,
         "guest_signal": result.guest_signal,
         "wall_ms": result.wall_ms,
@@ -6078,6 +6098,50 @@ fn disk_full_result(opts: &LaunchOpts, package: &str, free: u64, min: u64) -> La
              written (retryable=true)",
             min / 1024 / 1024
         )],
+        abi: None,
+        system_apk: None,
+        marker: None,
+    }
+}
+
+fn webview_engine_unavailable_result(
+    opts: &LaunchOpts,
+    package: &str,
+    message: &str,
+) -> LaunchResult {
+    LaunchResult {
+        outcome: Outcome::Unsupported,
+        code: Some("WEBVIEW_ENGINE_UNAVAILABLE".to_string()),
+        boot_image: None,
+        apk: opts.apk.display().to_string(),
+        package: package.to_string(),
+        until: opts.until.clone(),
+        application_created: false,
+        activity_launched: false,
+        guest_exit: None,
+        guest_signal: None,
+        wall_ms: 0,
+        activity: None,
+        activity_target: None,
+        timeout_ms: None,
+        application_marker: None,
+        activity_marker: None,
+        looper_trace: Vec::new(),
+        bind_application: BindDelivery {
+            request_bytes: None,
+            delivered: false,
+            app_thread_wire: None,
+            code: acos_binder_peer::peer::BIND_APPLICATION_CODE,
+        },
+        service_calls: Vec::new(),
+        unsupported: Vec::new(),
+        stdout: String::new(),
+        stderr: String::new(),
+        logs: Vec::new(),
+        heap: Some(crate::props::effective_heap_json()),
+        extra_packages: None,
+        processes: None,
+        notes: vec![format!("WEBVIEW_ENGINE_UNAVAILABLE: {message}")],
         abi: None,
         system_apk: None,
         marker: None,

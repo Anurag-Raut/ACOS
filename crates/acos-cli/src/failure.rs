@@ -64,6 +64,7 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         // never a pass; `details.apk_abis`/`host_abi`/`libs_sample` say why.
         "UNSUPPORTED_ABI" => ErrorCode::UnsupportedAbi,
         "SYSTEM_APK_MISSING" => ErrorCode::SystemApkMissing,
+        "WEBVIEW_ENGINE_UNAVAILABLE" => ErrorCode::WebViewEngineUnavailable,
         "UNSUPPORTED_CONFIGURATION" => ErrorCode::UnsupportedConfiguration,
         "NO_TEXT" => ErrorCode::NoText,
         "INPUT_UNAVAILABLE" => ErrorCode::UnsupportedBackend,
@@ -1088,12 +1089,14 @@ mod tests {
             // guest death.
             ("UNSUPPORTED_ABI", ErrorCode::UnsupportedAbi),
             ("SYSTEM_APK_MISSING", ErrorCode::SystemApkMissing),
+            ("WEBVIEW_ENGINE_UNAVAILABLE", ErrorCode::WebViewEngineUnavailable),
             ("UNSUPPORTED_CONFIGURATION", ErrorCode::UnsupportedConfiguration),
         ] {
             assert_eq!(map_art_code(code), expected, "{code}");
             assert!(is_known_art_code(code), "{code} must be registered");
         }
         assert!(ErrorCode::HostDiskFull.retryable());
+        assert!(ErrorCode::WebViewEngineUnavailable.retryable());
         assert!(!ErrorCode::HostPanic.retryable());
         assert!(!ErrorCode::GuestExited.retryable());
         assert!(!is_known_art_code("SOMETHING_NEW"));

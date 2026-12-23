@@ -1792,6 +1792,24 @@ pub fn insets_mode_from_env() -> &'static str {
     }
 }
 
+fn services_request_webview_real(services: &[serde_json::Value]) -> bool {
+    let mut specs = acos_services::module::ModuleSpec::parse_list(
+        &serde_json::Value::Array(services.to_vec()),
+    )
+    .unwrap_or_default();
+    if specs.is_empty() {
+        if let Ok(raw) = std::env::var("ACOS_ART_SERVICES") {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                specs = acos_services::module::ModuleSpec::parse_list(&value).unwrap_or_default();
+            }
+        }
+    }
+    specs.iter().any(|spec| {
+        spec.id == acos_services::modules::webview::MODULE_ID
+            && spec.profile == acos_services::module::Profile::Real
+    })
+}
+
 fn services_request_network_real(services: &[serde_json::Value]) -> bool {
     let mut specs = acos_services::module::ModuleSpec::parse_list(
         &serde_json::Value::Array(services.to_vec()),
@@ -2128,6 +2146,22 @@ impl ArtSession {
                 hint: Some(ErrorCode::HostMemoryLow.hint().to_string()),
                 details: Some(denied.details()),
             });
+        }
+        if services_request_webview_real(services)
+            && acos_art::webview_socket::gate_enabled()
+        {
+            let cache = acos_webview::EngineCache::default_cache();
+            if let Err(error) = cache.ensure() {
+                return Err(BackendError::Protocol {
+                    code: ErrorCode::WebViewEngineUnavailable,
+                    detail: error.to_string(),
+                    hint: Some(ErrorCode::WebViewEngineUnavailable.hint().to_string()),
+                    details: Some(serde_json::json!({
+                        "cache": cache.root().display().to_string(),
+                        "fetch_command": "acos doctor --fetch-webview",
+                    })),
+                });
+            }
         }
         let binary = resolve_binary()?;
         let out = artifacts.join("art-frames");
@@ -2502,7 +2536,9 @@ impl ArtSession {
                     match reader.read_line(&mut line) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            if forward_stages && line.contains(": stage ") {
+                            if (forward_stages && line.contains(": stage "))
+                                || line.starts_with("acos-webview: engine download")
+                            {
                                 eprint!("{line}");
                             }
                             if let Some(file) = file.as_mut() {

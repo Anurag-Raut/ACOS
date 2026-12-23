@@ -91,6 +91,7 @@ dependencies = [
  "acos-test-support",
  "acos-verify",
  "acos-vm",
+ "acos-webview",
  "acos-wm",
  "assert_cmd",
  "clap",

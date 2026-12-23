@@ -173,14 +173,18 @@ fn user_id() -> u32 {
 ///
 /// `$ACOS_WEBVIEW_GATE=0` disables the gate entirely (the measurement's control
 /// arm; with it off a WebView fails exactly as it did before this module).
+pub fn gate_enabled() -> bool {
+    !matches!(
+        std::env::var("ACOS_WEBVIEW_GATE").as_deref(),
+        Ok("0") | Ok("off") | Ok("false")
+    )
+}
+
 pub fn start_gate(
     session_dir: &Path,
     run_root: &Path,
 ) -> Result<Option<acos_webview::Gate>, Error> {
-    if matches!(
-        std::env::var("ACOS_WEBVIEW_GATE").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    ) {
+    if !gate_enabled() {
         return Ok(None);
     }
     let session_id = session_dir

@@ -49,8 +49,18 @@ release asset.
 ### `chrome-headless-shell` (only for `webview: real`)
 
 ACOS does not include Chrome. When a Session first uses `webview: real`,
-`acos-webview` runs `curl` to download the pinned Chrome for Testing build. The
-download is about 122 MiB and does not ask for confirmation:
+`acos-webview` runs `curl` to download the pinned Chrome for Testing build
+before the guest starts and shows progress on stderr (about 122 MiB; it does
+not ask for confirmation). To fetch and verify it early, run:
+
+```bash
+acos doctor --fetch-webview
+```
+
+The first launch waits for the download. If the download or checksum check
+fails, the launch refuses before any guest starts with
+`WEBVIEW_ENGINE_UNAVAILABLE` (retryable); the error names the URL and the
+reason.
 
 | Item | Value |
 | --- | --- |
@@ -65,7 +75,8 @@ accept them, do not attach `webview: real`; the module is `off` by default. The
 WebView engine tests, which run only with `ACOS_WEBVIEW_TEST=1`, can start the
 same download. To prevent the download, put the verified zip at
 `<cache>/engine/chrome-headless-shell-linux64.zip` first. Do not redistribute the
-browser or its cache.
+browser or its cache. `acos doctor` reports the engine cache as `webview_engine`
+(`ok`, or `warn` with the fetch command when missing).
 
 ## Install
 
