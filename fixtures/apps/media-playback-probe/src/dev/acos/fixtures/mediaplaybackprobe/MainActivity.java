@@ -20,6 +20,7 @@ import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaPlayer;
+import android.media.SoundPool;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -110,7 +111,7 @@ public final class MainActivity extends Activity {
                 button("PlayVid", v -> playAv("video-only.mp4", "PLAYVID"))));
         root.addView(buttonRow(
                 button("SurfTex", v -> playSurfaceTexture()),
-                button("Ping2", v -> log("PING2 alive"))));
+                button("SoundPool", v -> playSoundPool())));
 
         videoHost = new FrameLayout(this);
         surfaceView = new SurfaceView(this);
@@ -1034,6 +1035,23 @@ public final class MainActivity extends Activity {
             mp.prepareAsync();
         } catch (Throwable t) {
             log(tag + " err=" + errOf(t));
+        }
+    }
+
+    /** Loads a short WAV into a SoundPool, plays it once and logs the stream id. */
+    private void playSoundPool() {
+        try {
+            SoundPool pool = new SoundPool.Builder().setMaxStreams(2).build();
+            pool.setOnLoadCompleteListener((p, id, loadStatus) -> {
+                int stream = loadStatus == 0 ? p.play(id, 1f, 1f, 1, 0, 1f) : 0;
+                mainHandler.postDelayed(() -> {
+                    p.release();
+                    log("SOUNDPOOL load=" + loadStatus + " playing=" + (stream != 0));
+                }, 500);
+            });
+            log("SOUNDPOOL sample=" + pool.load(asset("sample.wav").getAbsolutePath(), 1));
+        } catch (Throwable t) {
+            log("SOUNDPOOL err=" + errOf(t));
         }
     }
 

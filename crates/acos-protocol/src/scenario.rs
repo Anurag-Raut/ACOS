@@ -3225,7 +3225,15 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                             ctl.op.as_str(),
                             "set_theme" | "rotate" | "set_locale" | "set_density"
                         ));
-                if ctl.op != "attach" && !ctl.module.trim().is_empty() && !session_control {
+                // `media.playback` attaches itself on the first media call, so a
+                // step may drive it without naming it; while it is still off the
+                // runtime refuses the op.
+                let attaches_on_first_use = ctl.module == "media.playback";
+                if ctl.op != "attach"
+                    && !ctl.module.trim().is_empty()
+                    && !session_control
+                    && !attaches_on_first_use
+                {
                     let attached_at_launch = scenario
                         .services
                         .iter()

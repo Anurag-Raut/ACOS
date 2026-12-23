@@ -1,0 +1,61 @@
+version: 1
+name: media-first-use-audio-track
+description: >-
+  AudioTrack with default modules: the first audio call attaches media.playback
+  as real, the PCM reaches the null sink, and a volume key pressed before the
+  attach keeps its effect after it.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+  - key:
+      key: volume_down
+  - tap:
+      selector: {text: {exact: "TrackStream"}}
+  - wait_for:
+      selector: {text: {regex: "TRACK_STREAM state=1 minBuf=[1-9][0-9]* written=4800 head=[1-9][0-9]* active=true after=false"}}
+      timeout_ms: 60000
+  - tap:
+      selector: {text: {exact: "Volume"}}
+  - wait_for:
+      selector: {text: {regex: "VOL stream=3 cur=9 "}}
+      timeout_ms: 60000
+  - key:
+      key: volume_down
+  - tap:
+      selector: {text: {exact: "Volume"}}
+  - wait_for:
+      selector: {text: {regex: "VOL stream=3 cur=8 "}}
+      timeout_ms: 60000
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          profile: real
+          has_audio_frames: true
+          has_non_silent_audio: true
+  - assert_no_crash: {}

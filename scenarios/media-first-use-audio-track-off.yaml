@@ -1,0 +1,46 @@
+version: 1
+name: media-first-use-audio-track-off
+description: >-
+  Twin of media-first-use-audio-track with an explicit off: AudioTrack is refused
+  and the volume keys still work.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: media.playback
+    profile: "off"
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+  - key:
+      key: volume_down
+  - tap:
+      selector: {text: {exact: "TrackStream"}}
+  - wait_for:
+      selector: {text: {regex: "TRACK_STREAM err="}}
+      timeout_ms: 60000
+  - tap:
+      selector: {text: {exact: "Volume"}}
+  - wait_for:
+      selector: {text: {regex: "VOL stream=3 cur=9 "}}
+      timeout_ms: 60000
+  - assert_no_crash: {}
