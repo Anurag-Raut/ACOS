@@ -1,0 +1,87 @@
+version: 1
+name: media-textureview-real
+description: >-
+  A MediaPlayer plays an H.264 MP4 on a TextureView in a software window. The
+  listener gets its SurfaceTexture and the frame updates, the picture is in the
+  composited window and in TextureView.getBitmap, a new transform makes the picture of
+  the finished video smaller, and a second view shows it from the same texture.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "TextureView"}}
+  - wait_for:
+      selector: {text: {contains: "TEXTUREVIEW completion"}}
+      timeout_ms: 60000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "TEXTUREVIEW available 256x256"}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "TEXTUREVIEW completion updated=true bitmap=256x256 colors=true"}
+  - assert_region:
+      x: 24
+      y: 1882
+      w: 128
+      h: 256
+      min_distinct_colors: 6
+  - assert_region:
+      x: 152
+      y: 1882
+      w: 128
+      h: 256
+      min_distinct_colors: 6
+  - tap:
+      selector: {text: {exact: "TextureView"}}
+  - wait_for:
+      selector: {text: {contains: "TEXTUREVIEW half"}}
+      timeout_ms: 10000
+  - assert_region:
+      x: 24
+      y: 1882
+      w: 128
+      h: 128
+      min_distinct_colors: 6
+  - assert_region:
+      x: 160
+      y: 1882
+      w: 120
+      h: 256
+      max_distinct_colors: 1
+  - tap:
+      selector: {text: {exact: "TextureView"}}
+  - wait_for:
+      selector: {text: {contains: "TEXTUREVIEW moved"}}
+      timeout_ms: 10000
+  - assert_region:
+      x: 160
+      y: 1882
+      w: 120
+      h: 256
+      min_distinct_colors: 6
+  - assert_no_crash: {}

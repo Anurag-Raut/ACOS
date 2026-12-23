@@ -199,7 +199,7 @@ if [ ! -d "$OUT/system/framework" ] || [ -z "$(ls -A "$OUT/system/framework" 2>/
 fi
 [ -d "$OUT/system/usr/keychars" ] || log "warning: the image has no /system/usr/keychars (guest text input will stay unavailable)"
 [ -f "$OUT/system/framework/framework.jar" ] || die "no framework.jar: /system extraction failed"
-log "applying HARDWARE bitmap software-draw framework overlay"
+log "applying the software-window framework overlay (HARDWARE bitmaps, TextureView)"
 overlay_rc=0
 "$ROOT/tools/build/build-framework-overlay.sh" --sysroot "$OUT" --work "$WORK/framework-overlay" \
     || overlay_rc=$?

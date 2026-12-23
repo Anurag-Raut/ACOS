@@ -60,6 +60,7 @@ public final class MainActivity extends Activity {
     private volatile Surface videoSurface;
     private FrameLayout videoHost;
     private TextureView textureView;
+    private MediaPlayer texturePlayer;
     private VideoView videoView;
     private MediaPlayer player;
     private SoundPool pool;
@@ -107,7 +108,15 @@ public final class MainActivity extends Activity {
                 button("PlayAV", v -> playAv("sample.mp4", "PLAYAV")),
                 button("VideoView", v -> playVideoView())));
         root.addView(buttonRow(
-                button("TextureView", v -> playTexture()),
+                button("TextureView", v -> {
+                    if (textureView == null) {
+                        playTexture();
+                    } else if (textureView.getTransform(null).isIdentity()) {
+                        shrinkTexture();
+                    } else {
+                        moveTexture();
+                    }
+                }),
                 button("Drm", v -> probeDrm())));
         root.addView(buttonRow(
                 button("PlayWav", v -> playAv("sample.wav", "PLAYWAV")),
@@ -1099,16 +1108,86 @@ public final class MainActivity extends Activity {
         });
     }
 
+    /** Play a video on a TextureView and compare the end picture with getBitmap. */
     private void playTexture() {
         mainHandler.post(() -> {
             try {
+                surfaceView.setVisibility(View.GONE);
                 textureView = new TextureView(this);
+                textureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+                    private int updates;
+
+                    @Override
+                    public void onSurfaceTextureAvailable(SurfaceTexture texture, int w, int h) {
+                        log("TEXTUREVIEW available " + w + "x" + h);
+                        try {
+                            playOnTexture(new Surface(texture), () -> updates);
+                        } catch (Throwable t) {
+                            log("TEXTUREVIEW err=" + errOf(t));
+                        }
+                    }
+
+                    @Override
+                    public void onSurfaceTextureSizeChanged(SurfaceTexture texture, int w, int h) {
+                    }
+
+                    @Override
+                    public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
+                        return false;
+                    }
+
+                    @Override
+                    public void onSurfaceTextureUpdated(SurfaceTexture texture) {
+                        updates++;
+                    }
+                });
                 videoHost.addView(textureView, new FrameLayout.LayoutParams(256, 256));
                 log("TEXTUREVIEW attached hw=" + textureView.isHardwareAccelerated());
             } catch (Throwable t) {
                 log("TEXTUREVIEW err=" + errOf(t));
             }
         });
+    }
+
+    private void playOnTexture(Surface surface, java.util.function.IntSupplier updates)
+            throws java.io.IOException {
+        MediaPlayer mp = new MediaPlayer();
+        texturePlayer = mp;
+        mp.setDataSource(asset("video-only.mp4").getAbsolutePath());
+        mp.setSurface(surface);
+        mp.setOnErrorListener((m, what, extra) -> {
+            log("TEXTUREVIEW error what=" + what + " extra=" + extra);
+            return true;
+        });
+        mp.setOnCompletionListener(m -> mainHandler.postDelayed(() -> {
+            android.graphics.Bitmap copy = textureView.getBitmap();
+            java.util.Set<Integer> colors = new java.util.HashSet<>();
+            for (int x = 0; x < copy.getWidth(); x += 4) {
+                colors.add(copy.getPixel(x, copy.getHeight() / 2));
+            }
+            log("TEXTUREVIEW completion updated=" + (updates.getAsInt() >= 3)
+                    + " bitmap=" + copy.getWidth() + "x" + copy.getHeight()
+                    + " colors=" + (colors.size() >= 6));
+        }, 200));
+        mp.prepare();
+        mp.start();
+    }
+
+    private void shrinkTexture() {
+        android.graphics.Matrix half = new android.graphics.Matrix();
+        half.setScale(0.5f, 0.5f);
+        textureView.setTransform(half);
+        log("TEXTUREVIEW half");
+    }
+
+    /** Give the SurfaceTexture of the finished video to a new view, as video lists do. */
+    private void moveTexture() {
+        SurfaceTexture texture = textureView.getSurfaceTexture();
+        videoHost.removeView(textureView);
+        textureView = new TextureView(this);
+        textureView.setSurfaceTexture(texture);
+        videoHost.addView(textureView, new FrameLayout.LayoutParams(256, 256));
+        log("TEXTUREVIEW moved");
     }
 
     private void playSurfaceTexture() {
