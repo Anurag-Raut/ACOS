@@ -1,6 +1,7 @@
 package dev.acos.fixtures.insetsprobe;
 
 import android.app.Activity;
+import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Rect;
 import android.os.Bundle;
@@ -48,7 +49,16 @@ public class MainActivity extends Activity {
         // Explicit edge-to-edge on the API-34 image (targetSdk 35 enforces it
         // on Android 15, but ACOS runs the 14 image).
         getWindow().setDecorFitsSystemWindows(false);
+        // The edge-to-edge transparent bar model AndroidX EdgeToEdge applies
+        // on API 29+: transparent navigation bar with contrast enforced. The
+        // DecorView draws the navigation-bar contrast scrim over the app
+        // unless the native source suppresses it (`FLAG_SUPPRESS_SCRIM`).
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        getWindow().setStatusBarContrastEnforced(false);
+        getWindow().setNavigationBarContrastEnforced(true);
         setContentView(R.layout.main);
+        findViewById(android.R.id.content).setBackgroundColor(Color.rgb(239, 237, 241));
         status = (TextView) findViewById(R.id.status);
         nav = (TextView) findViewById(R.id.nav);
         systemBars = (TextView) findViewById(R.id.system_bars);
