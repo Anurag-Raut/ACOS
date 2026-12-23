@@ -1,7 +1,7 @@
 # REL3P — ACOS parcelable writers vs the AOSP wire format (FINAL REPORT)
 
 Track: **REL3P** (ACOS v0.3.0, "parcel String8 defect"). Branch `rel3p`,
-branched from `7507f9d1`. Date 2026-11-16.
+branched from `3f605e8b`. Date 2026-11-16.
 
 ## 1. Status: DONE
 
@@ -18,9 +18,9 @@ evidence (§4.2), not as passing.
 
 | sha | line |
 |---|---|
-| `ffa115bf` | REL3P: String8 arrays in the parcelable writers (getPackageInfo 0x100024c0 desync) |
-| `99316ab4` | REL3P: parse the APK v2/v3 signers sequence, so GET_SIGNATURES has certs |
-| `16a727ae` | REL3P: pms-parcel ART fixture, scenario, and the parcelable audit |
+| `5ff72435` | REL3P: String8 arrays in the parcelable writers (getPackageInfo 0x100024c0 desync) |
+| `29db271a` | REL3P: parse the APK v2/v3 signers sequence, so GET_SIGNATURES has certs |
+| `0d556f20` | REL3P: pms-parcel ART fixture, scenario, and the parcelable audit |
 
 Branch HEAD after the final commit (`results/handoff/REL3P/REPORT.md`):
 see `git log -1 --oneline`.
@@ -92,7 +92,7 @@ Nothing blocks REL3P. The orchestrator's merge order is free.
 
 ## 5. Decisions for the orchestrator
 
-1. **The APK signing-block fix (`99316ab4`) is a second, independent release
+1. **The APK signing-block fix (`29db271a`) is a second, independent release
    defect**: `GET_SIGNATURES` and `WebViewFactory.verifyPackageInfo` need the
    APK's certificate, and every APK `tools/build-apps.sh` produces silently
    produced zero certificates. It is small, tested against `apksigner`'s own

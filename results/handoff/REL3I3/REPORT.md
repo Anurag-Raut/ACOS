@@ -1,7 +1,7 @@
 # REL3I3 (v0.3.0 / v0.4.0 seam) — the delivery wake, and a dialog Back that can be acked
 
-Branch `rel3i3` off `rel3i2` (`1b8cd743`, which contains the `rel-030` merge
-`491b937c` / `7168439c`). Worktree `.t3/worktrees/acos/t3-2f0977d6-8a0d91192c03988c`.
+Branch `rel3i3` off `rel3i2` (`b89eecbc`, which contains the `rel-030` merge
+`36a30ac0` / `85937f42`). Worktree `.t3/worktrees/acos/t3-2f0977d6-8a0d91192c03988c`.
 Every ART run through `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh`;
 builds in `$WT/.cache/rel3i3-target` (`CARGO_PROFILE_DEV_DEBUG=0`,
 `CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_INCREMENTAL=0`); private
@@ -44,7 +44,7 @@ second late — longer than any step budget — so the app kept `ImeUp`.
   so a no-op show/hide wakes nobody.
 * `acos_binder_peer`: `IdleWake { Frame, Deadline, Wake }` and
   `wait_for_idle(fd, wake_fd, deadline)` — copied in name, shape and policy from
-  `modules:crates/acos-binder-peer/src/peer.rs` (MODLOC2 `fae90ebc`) so the
+  `modules:crates/acos-binder-peer/src/peer.rs` (MODLOC2 `67d9cb36`) so the
   rel-030→modules merge is a no-op here; plus `Peer::next_timed_deadline` (this
   branch has no timed module, so its only deadline is a delivery the peer already
   holds — the `modules` branch extends the second half).

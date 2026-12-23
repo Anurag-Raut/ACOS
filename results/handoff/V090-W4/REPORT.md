@@ -4,10 +4,10 @@
 
 | Item | Result |
 |---|---|
-| Branch | `v090/w4-fast-tap` (merged `origin/release/0.9.0` at `736c187f4`) |
-| Cause | `64e4da05c` (release 0.8.0) is the only first-parent merge between `c5baf3c9d` and `v0.8.1` that changed `LaunchMain.java`; it added the per-probe occlusion pass (`OcclusionWalk`, `LayoutIndex`, cover `ArrayList`s, per-node `Rect`/`int[]`/`Outline` allocations and reflection arg-array allocations). |
+| Branch | `v090/w4-fast-tap` (merged `origin/release/0.9.0` at `f6c2d14bb`) |
+| Cause | `189ad572f` (release 0.8.0) is the only first-parent merge between `d9cfb12d3` and `v0.8.1` that changed `LaunchMain.java`; it added the per-probe occlusion pass (`OcclusionWalk`, `LayoutIndex`, cover `ArrayList`s, per-node `Rect`/`int[]`/`Outline` allocations and reflection arg-array allocations). |
 | Fix | Reuse a single `OcclusionWalk` across probes; pool `LayoutIndex`, `boolean[] occluded`, per-depth cover lists, cover rects, scratch `Rect`/`Outline`/child-start/int arrays and reflection arg arrays; reuse `loc`/`screen`/visible-rect scratch in `appendViewJson`. Occlusion logic, draw order, cover merging and emitted JSON are unchanged. |
-| Counter fast after 20 strict taps | Fixed median **24.95 ms** (rep medians 33.45, 24.95, 24.70; release, 3 reps) vs old `c5baf3c9d` median 29.05 ms (50.05, 24.95, 29.05) and EFF-A v0.8.1 baseline ~49.7 ms. |
+| Counter fast after 20 strict taps | Fixed median **24.95 ms** (rep medians 33.45, 24.95, 24.70; release, 3 reps) vs old `d9cfb12d3` median 29.05 ms (50.05, 24.95, 29.05) and EFF-A v0.8.1 baseline ~49.7 ms. |
 | Form fast tap | Fixed median **26.65 ms** (26.65, 26.75, 26.50) vs old 26.55 ms (26.55, 26.50, 27.00) — unchanged within noise. |
 | Strict taps | Fixed median **478.40 ms** (478.40, 475.35, 479.05) vs old 478.65 ms (478.65, 479.35, 476.55) — not slower. |
 | Covered-screens scenarios | All 8 covered-screens positives pass; all 6 negatives fail with their expected codes (`ELEMENT_OFFSCREEN` / `ASSERTION_FAILED`), including RefApp and RN arms. `counter`, `text-clear`, `theme-backstack` pass. |
@@ -16,7 +16,7 @@
 
 ## Cause confirmation
 
-- `git log --oneline --first-parent c5baf3c9d..v0.8.1 -- crates/acos-art/guest/java/dev/acos/art/LaunchMain.java` returns only `64e4da05c` (release 0.8.0); `git diff --stat c5baf3c9d 29491ee10 -- LaunchMain.java` is empty, and `29491ee10..64e4da05c` changes 1165 lines. `OcclusionWalk` first appears in `64e4da05c`.
+- `git log --oneline --first-parent d9cfb12d3..v0.8.1 -- crates/acos-art/guest/java/dev/acos/art/LaunchMain.java` returns only `189ad572f` (release 0.8.0); `git diff --stat d9cfb12d3 2a4a6da39 -- LaunchMain.java` is empty, and `2a4a6da39..64e4da05c` changes 1165 lines. `OcclusionWalk` first appears in `189ad572f`.
 - EFF-A's probe (`tap_strict_first.py`, 20 strict then 12 fast, `verbose:true`) reproduced the v0.8.1 slow fast-tap pattern in an old-binary rep (all 12 fast taps `fc=35/36`, wall p50 50.05 ms). Host load makes the transient intermittent (old reps 50.05 / 24.95 / 29.05 ms); the fixed binary's first rep still had the first 3 fast taps miss a frame under host load (rep median 33.45), while reps 2 and 3 were clean (24.95, 24.70 ms).
 - The 20 strict taps themselves are unchanged: fixed strict p50 475–479 ms vs old 477–479 ms.
 

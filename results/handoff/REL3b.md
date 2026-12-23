@@ -1,6 +1,6 @@
 # REL3b — the rest of the agent-friction set (F5, F6, F10, F11, F12)
 
-Branch `rel3b-agent-friction` (from `main` = c517a76). Worktree
+Branch `rel3b-agent-friction` (from `main` = 5988add). Worktree
 `/home/user/.paseo/worktrees/3oxa6xao/s3ab`, target dir `.cache/s3ab-target`.
 REL3a owns the engine problems (session tools → ART by default, `acos_verify`
 `engine` arg/schema, unique session ids, ABI gate); nothing in

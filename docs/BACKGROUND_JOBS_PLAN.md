@@ -13,7 +13,7 @@ Status: owner decisions D1-D6 recorded in section 9 (2026-12-01); slices J1a-J10
 >
 > **v0.10.0 update.** `system.jobs` still never shifts the guest clock. The separate opt-in `system.time`
 > module can. RTC alarm due times then follow the shifted guest clock; job times stay on the Host clock.
-Measured 2026-12-01 on `origin/main` f33c86aae, real ART (`acos verify --engine art`, API 34 x86_64).
+Measured 2026-12-01 on `origin/main` 2974cbce7, real ART (`acos verify --engine art`, API 34 x86_64).
 Probe sources (`jobs-probe`, `wm-probe`) stay untracked in the spec worktree; slice J2 commits the framework-only one.
 
 ## 1. Summary
@@ -391,5 +391,5 @@ acos verify --apk .cache/apks/jobs-probe.apk --engine art --artifacts .cache/out
 grep -E 'AcosJobsProbe|AcosWmProbe|WM-' .cache/out/*/logs/logcat.txt
 ```
 
-The `acos` binary was the one built from `origin/main` f33c86aae in the sibling worktree. The probes and
+The `acos` binary was the one built from `origin/main` 2974cbce7 in the sibling worktree. The probes and
 the Gradle-cache jars are local scratch under `.cache/`; only this document is committed.

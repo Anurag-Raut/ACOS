@@ -14,4 +14,4 @@
 | Verified tasks / GiB-minute | 62.84 | 2.54 | tasks/GiB-min | ACOS | -96.0 % | better |
 | Warm launch -> launcher-frame change (frame only, not gated) | 288.4 | 286.1 | ms | -- | -- | REFERENCE (not gated) |
 
-ACOS side: `results/bench/merge040d/acos-gate-doc.json` (relgate2, commit 169bfa5e, 2026-11-16T11:39:48+00:00). Emulator side: `results/bench/emubench-2026-11-18.json` (2026-11-18T07:05:09Z, phases n1-cold, n1-warm, n1-warm-tree, n2, n4).
+ACOS side: `results/bench/merge040d/acos-gate-doc.json` (relgate2, commit ea1bf366, 2026-11-16T11:39:48+00:00). Emulator side: `results/bench/emubench-2026-11-18.json` (2026-11-18T07:05:09Z, phases n1-cold, n1-warm, n1-warm-tree, n2, n4).

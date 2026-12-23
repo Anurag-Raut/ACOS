@@ -1,7 +1,7 @@
 # ABIGATE — the ART path refuses a wrong-ABI APK *before* the guest
 
 **Worktree:** `/home/user/.paseo/worktrees/3oxa6xao/k5`
-**Branch:** `abi-gate` (from `rel3-int` = `19db6b8`, the v0.2.0 release candidate).
+**Branch:** `abi-gate` (from `rel3-int` = `eef9815`, the v0.2.0 release candidate).
 Not pushed, not merged. **Track:** ABIGATE (release blocker, small).
 
 ---

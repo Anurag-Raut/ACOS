@@ -3,14 +3,14 @@
 ## 1. The reply the test reads
 ```
 $ git log --oneline -8 -- crates/acos-cli/tests/native_launch.rs
-432e8c09 Audit round 2 fixes: GLES resource budgets and GLSL step budget, private MCP session root, bounded caches, host-guard wall check, honest fixture gates, STATUS provenance notes
-27c725e1 Native: AssetManager mObject fix, Java-level NDK round trip (asset, bitmap, surface frame), MCP confined-child native sessions
-fbf7e4f1 APK native code under acos launch --native: System.loadLibrary bridge, native-hello and hostile fixtures, MCP native option
+d7bc778e Audit round 2 fixes: GLES resource budgets and GLSL step budget, private MCP session root, bounded caches, host-guard wall check, honest fixture gates, STATUS provenance notes
+996ef4ee Native: AssetManager mObject fix, Java-level NDK round trip (asset, bitmap, surface frame), MCP confined-child native sessions
+9338a852 APK native code under acos launch --native: System.loadLibrary bridge, native-hello and hostile fixtures, MCP native option
 
 $ git log --oneline -3 -- crates/acos-cli/src/launch.rs
-2ee3e3ad Merge branch 'rel3b' (provenance + strict inputs + review fixes) into rel-030
-87cb6908 REL3B: verdict provenance + validated inputs (scenario/APK identity, closed tool schemas, one engine vocabulary)
-73a2dbdd REL3F: one front door — acos guide, session list text, positional session ids, human selectors, stream contract
+5878b856 Merge branch 'rel3b' (provenance + strict inputs + review fixes) into rel-030
+1ae9ac89 REL3B: verdict provenance + validated inputs (scenario/APK identity, closed tool schemas, one engine vocabulary)
+ce8af7b4 REL3F: one front door — acos guide, session list text, positional session ids, human selectors, stream contract
 ```
 The ladder builder (`ladder_json`) and the test are older than the regression; neither changed in the window that broke it.
 
@@ -22,7 +22,7 @@ $ git log -S"pub fn enforce_cap_pretty" --oneline -- crates/acos-protocol/src/re
 41566095 REL3C: one compact, capped reply rule for MCP and CLI JSON
 
 $ git show --stat 41566095 | head -6
-commit 41566095745a8ae300b7c5273d82df9ea6ce90b9
+commit 15c85577583b5d3fabf613388e28ccfbbc5ac6c7
 Author: Example User <user@example.com>
 Date:   Mon Nov 16 08:15:32 2026 +0530
 

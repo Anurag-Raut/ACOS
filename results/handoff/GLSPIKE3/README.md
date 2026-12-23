@@ -1,6 +1,6 @@
 # GLSPIKE3 — why ANGLE ends in `EGL_NOT_INITIALIZED` without ever mapping the staged ICD
 
-Branch `glspike3` from `glspike2` (`f5a0de79`). Worktree
+Branch `glspike3` from `glspike2` (`7366aff2`). Worktree
 `.t3/worktrees/acos/t3-8c04f655-c7948af7d2b7cf6d`, 2026-11-18. Private
 `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET` under `.cache/glspike3-run`,
 `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`, every ART run through
@@ -51,7 +51,7 @@ gralloc mapper (HIDL/AIDL) is *behind* that wall, not at it: with no
 
 ## 2. The arm, reproduced on this branch
 
-Fresh release build from `f5a0de79`, freshly built fixtures, shared sysroot
+Fresh release build from `7366aff2`, freshly built fixtures, shared sysroot
 provider `<sysroot>/gles/angle-swiftshader/` (installed by GLSPIKE2 §8, bytes
 verified by the launcher: `gles: provider=angle-swiftshader tag=angle
 vulkan=pastel … staged 41657856 bytes`, `gl-arm/launcher.stderr.log:18`).
@@ -266,7 +266,7 @@ stand-in: weeks; or days for the documented image deviation that drops
 ### 5.1 Unchanged
 
 * **No provider, props or gles code was touched by this spike** (`git diff
-  --stat f5a0de79..HEAD -- crates/` is empty), so the flag-off path is
+  --stat 7366aff2..HEAD -- crates/` is empty), so the flag-off path is
   byte-identical by construction.
 * `cargo test -p acos-art --lib` (release, shared lock):
   `test result: ok. 195 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out`.
@@ -286,9 +286,9 @@ results/handoff/GLSPIKE3/off-a11y-probe/verdict.json   pass   15/15
 **Not reproduced.** The relevant difference from GLSPIKE2's run is the fixture
 build: mine came from a full `tools/build-apps.sh` on this branch, and the
 APKs' theme/resource state is therefore rebuilt, not inherited. It was **not**
-checked against the modules commit `45a1feab` (out of the time box); the exact
+checked against the modules commit `2306c090` (out of the time box); the exact
 command is in §8.4. Note also that GLSPIKE2's own "pre-existing" claim rested on
-`2bfdab62` *without* rebuilt fixtures — the same confound.
+`41c1bd9d` *without* rebuilt fixtures — the same confound.
 
 ### 5.3 Fixture trap worth knowing (this cost one cycle)
 
@@ -337,7 +337,7 @@ tools/art-runtime/run-exclusive.sh --task GLSPIKE3 -- \
 #    and the maps delta after eglInitialize / eglCreateContext — that answers
 #    "which backend, and is the ICD mapped the moment Vulkan is asked for".
 # 4. the modules check GLSPIKE2 left open:
-git checkout 45a1feab && tools/build-apps.sh && <run counter + a11y-probe as in §1>
+git checkout 2306c090 && tools/build-apps.sh && <run counter + a11y-probe as in §1>
 ```
 
 ## 9. How far it got, and what is missing (sized)

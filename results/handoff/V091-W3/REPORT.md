@@ -4,7 +4,7 @@
 
 | Item | Result |
 |---|---|
-| Branch | `v091/w3-deferred`, based on `origin/release/0.9.1` at `9228e7070` |
+| Branch | `v091/w3-deferred`, based on `origin/release/0.9.1` at `ef92b81eb` |
 | 1. `remove_task` | Removes task/activities first, clears result links, clears `tops`, marks records finished, queues top-down `DestroyActivity{finished:true}`, then one `ResumeActivity` for the new top even in the same process. Unit tests and guest positive/negative scenarios pass. |
 | 2. Battery off extras | Six stock zero extras added to the no-battery and missing-battery intents; battery tests updated. Kept `plugged=0` because AOSP has no battery-less AC-online default (evidence below). |
 | 3. WebView zoom controls | Both `setBuiltInZoomControls` and `setDisplayZoomControls` refuse only the effective state `builtInZoomControls && displayZoomControls`; provider Java, generator, host settings path and scenarios updated. |
@@ -96,7 +96,7 @@
 
 ## Review fix A
 
-Branch `v091/fix-a` (from `origin/release/0.9.1` `b4577c649`).
+Branch `v091/fix-a` (from `origin/release/0.9.1` `993cea1d5`).
 
 | Item | Result |
 |---|---|
@@ -274,7 +274,7 @@ An earlier full run (`fix3-compat-full`) transiently reported Joplin `crash` wit
 
 ## Review fix round 4 (F)
 
-Branch `v091/fix4-f` from `origin/release/0.9.1` (`ddb42d88e`).
+Branch `v091/fix4-f` from `origin/release/0.9.1` (`066819437`).
 
 | Item | Result |
 |---|---|
@@ -383,7 +383,7 @@ No app became `WEBVIEW_UNVERIFIED`; broker PID 454369 killed by PID after the ru
 
 ## Review fix round 6 (J)
 
-Branch `v091/fix6-j` from `origin/release/0.9.1` (`950dd7741afd84913bc8b76a04c297dce4dd3a03`). Findings addressed: REVIEW6_ASTRA H1/H2 and REVIEW6_OPUS N6-1/N6-2/N6-3. File set: `tools/compat/run-app-set.py`, `tools/compat/test_run_app_set.py` only.
+Branch `v091/fix6-j` from `origin/release/0.9.1` (`f4197cc8f30722955cd7da03da02274e9193e86a`). Findings addressed: REVIEW6_ASTRA H1/H2 and REVIEW6_OPUS N6-1/N6-2/N6-3. File set: `tools/compat/run-app-set.py`, `tools/compat/test_run_app_set.py` only.
 
 ### What changed
 - **Candidates (H2):** `is_webview_node` uses the simple class name (after the last `.` or `$`) and requires it to end with `WebView`. `com.example.webview.LoadingIndicator`, `com.app.WebViewProgressBar` and `RNCWebViewWrapper` are not candidates; `android.webkit.WebView`, `RNCWebView`, `AcosWebView` and `Outer$SettingsWebView` are. Innermost visible candidates containing no visible candidate descendant are checked.
@@ -395,7 +395,7 @@ Branch `v091/fix6-j` from `origin/release/0.9.1` (`950dd7741afd84913bc8b76a04c29
 ### Unit tests
 Command: `python3 -I tools/compat/test_run_app_set.py` -> **Ran 61 tests, OK (0 failures)**.
 
-Regression tests added (each fails against `950dd7741` `run-app-set.py`; old script run against the same 61 tests: **Ran 61 tests, FAILED (failures=12, errors=1)**):
+Regression tests added (each fails against `f4197cc8f` `run-app-set.py`; old script run against the same 61 tests: **Ran 61 tests, FAILED (failures=12, errors=1)**):
 - H1/N6-1: FrameLayout with ImageView child; FrameLayout with invisible child; second WebView with painted text; snackbar container; card container; app-bar container. All over blank WebViews and all `degraded / BLANK_WEBVIEW` (or `WEBVIEW_UNVERIFIED`).
 - H2: native child classes with package substrings (`com.example.webview.LoadingIndicator`, `com.app.WebViewProgressBar`); RNC wrapper with native loading child; simple-class candidate classification.
 - N6-2: FAB shadow halo beside page text; 50×50 masked overlay with 12 px halo where exposed remains 79% without dilation but drops below 75% with 8 px dilation. Both `degraded`.
@@ -428,7 +428,7 @@ No app became `WEBVIEW_UNVERIFIED`; Joplin remains `works` (tree 31 nodes, no We
 
 ## Review fix round 6 (J2)
 
-Branch `v091/fix6-j2`, from `origin/v091/fix6-j` (`e72db9821`).
+Branch `v091/fix6-j2`, from `origin/v091/fix6-j` (`6b1083fbc`).
 
 | Item | Result |
 |---|---|
@@ -484,7 +484,7 @@ Branch `v091/fix6-j2`, from `origin/v091/fix6-j` (`e72db9821`).
 
 ## Review fix round 8 (M)
 
-Branch `v091/fix8-m`, from `origin/release/0.9.1` (`8ab3508ad`).
+Branch `v091/fix8-m`, from `origin/release/0.9.1` (`512dd26d5`).
 
 | Item | Result |
 |---|---|
@@ -515,7 +515,7 @@ Branch `v091/fix8-m`, from `origin/release/0.9.1` (`8ab3508ad`).
 
 ## Review fix round 9 (P)
 
-Branch `v091/fix9-p`, from `origin/release/0.9.1` (`712bdcf01`). File set: `tools/compat/**`.
+Branch `v091/fix9-p`, from `origin/release/0.9.1` (`97357ffd0`). File set: `tools/compat/**`.
 
 | Item | Result |
 |---|---|
@@ -552,13 +552,13 @@ No app changed verdict; Joplin stayed `works`.
 
 ## Review fix round 10 (R)
 
-Branch `v091/fix10-r`, from `origin/release/0.9.1` (`cc765e0b2`). File set: `tools/compat/**`. Findings: A9-1 (`REVIEW9_ASTRA.md`), plus lead-added N9-2/N9-4/N9-5 (`REVIEW9_OPUS.md`).
+Branch `v091/fix10-r`, from `origin/release/0.9.1` (`42fbb4e10`). File set: `tools/compat/**`. Findings: A9-1 (`REVIEW9_ASTRA.md`), plus lead-added N9-2/N9-4/N9-5 (`REVIEW9_OPUS.md`).
 
 | Item | Result |
 |---|---|
 | A9-1 masks | Mask rect is `other ± 24 px` (`WEBVIEW_INSET_MAX_PX = 24`); a non-ancestor, non-owned node masks the host when its dilated rect intersects the host's clipped rect. Exposure gates stay 25% whole-host and 50% per text box. |
 | A9-1 edge ink | `pixel_region_stats` counts exposed pixels having an exposed 4-neighbour (left/right/up/down) whose luminance differs by >= 48, with luminance `(299*R + 587*G + 114*B) // 1000` (0-255). `_box_has_ink` requires >= 8 edge pixels and >= 0.5% of exposed pixels; text-box colour-count rule was deleted. Whole-page gate keeps >= 3 colours and >= 1% non-dominant plus the same sharp-edge helper. |
-| A9-1 probes | Added exact moved-Link 12 px ramp (`[20,110][90,138]` and clipped x=85) and 1080x744 touching-AppBarLayout 20-row gradient (plus 12-row and no-gradient checks). All return `BLANK_WEBVIEW`; base `cc765e0b2` returned `works` for the full probes. |
+| A9-1 probes | Added exact moved-Link 12 px ramp (`[20,110][90,138]` and clipped x=85) and 1080x744 touching-AppBarLayout 20-row gradient (plus 12-row and no-gradient checks). All return `BLANK_WEBVIEW`; base `42fbb4e10` returned `works` for the full probes. |
 | N9-2 probes | Added X1 (Link 5 px left of FAB), X1b (text line 40% under FAB), X11 (1080x2400 toolbar+WebView+FAB with full-width paragraph boxes; tails 20/24, 24/24, 20/32, 14/16). All are degraded, none `works`; base returned `works` for X1, X1b and X11 (24/24). No extra 4 px mask-edge rule was needed. |
 | N9-4 fixes | Owned virtual text nodes with missing/zero-area bounds, boxes with no intersection with the host visible rect, off-screen boxes, and boxes < 50% exposed are skipped (not `ambiguous`); host still needs one qualifying inked box or returns `WEBVIEW_UNVERIFIED`. Added X8 (empty/missing bounds), X9 (box under FAB), X10 (text above clipped host visible rect), all now `works`; base returned `WEBVIEW_UNVERIFIED`. |
 | N9-5 fix | `chromium_error_page` checks all owned virtual nodes of a visible host regardless of their own `visible`/`occluded` flags. Added X4 (invisible and occluded error node); returns `CHROMIUM_ERROR_PAGE`. |

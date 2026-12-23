@@ -1,6 +1,6 @@
 # ACOS bench baseline -- 2026-11-17T07:46:29+00:00
 
-Command: `tools/bench/acos-bench.sh --reps 2` (branch `perf4`, commit `0a088f6739aa`).
+Command: `tools/bench/acos-bench.sh --reps 2` (branch `perf4`, commit `2e5516fce177`).
 
 Mode `full`; `ACOS_STRICT_SETTLE=default`; `animations=on`; binary sha256 `d9246fd6b3af4a51`.
 

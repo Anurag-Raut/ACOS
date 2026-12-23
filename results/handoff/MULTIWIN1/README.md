@@ -1,6 +1,6 @@
 # MULTIWIN1 / MULTIWIN1b (v0.4.1) — plan done, slice 1 NOT built
 
-Branch `multiwin1b` (base `multiwin1` 880a88598). Deliverable: `docs/MULTIWINDOW_PLAN.md`.
+Branch `multiwin1b` (base `multiwin1` 791f7bab0). Deliverable: `docs/MULTIWINDOW_PLAN.md`.
 
 ## Result
 * (a) Plan finished: AOSP model from the r75 cache, what apps assert, ACOS seams (incl. §3.5, new),

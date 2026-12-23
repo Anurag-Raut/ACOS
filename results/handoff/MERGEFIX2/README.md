@@ -1,13 +1,13 @@
 # MERGEFIX2 — the two v0.4.0 seams that must not be duplicated, and the scripts that ate evidence
 
-Branch `mergefix2` from `merge040a` (`a819fd5c`), 2026-11-18. This file is a **resume**: the first
+Branch `mergefix2` from `merge040a` (`9f8f9497`), 2026-11-18. This file is a **resume**: the first
 pass was paused by a host power-off at `c8e47fb1`; every number below was re-measured on the final
-tip after the `sysui4` merge (`e826740b`), in this worktree, under the shared ART lock.
+tip after the `sysui4` merge (`801310a1`), in this worktree, under the shared ART lock.
 
 ```
-a819fd5c MERGE040A  (base: four module tracks merged, refapp first tap REGRESSED)
-03589a01 MERGEFIX2  one launch, one delivering side (origin + process), build-fixtures.sh
-4abc415a Merge branch 'sysui4' into mergefix2     (AOSP result ordering + its tests)
+9f8f9497 MERGE040A  (base: four module tracks merged, refapp first tap REGRESSED)
+fdab4563 MERGEFIX2  one launch, one delivering side (origin + process), build-fixtures.sh
+9813a534 Merge branch 'sysui4' into mergefix2     (AOSP result ordering + its tests)
 <final>  MERGEFIX2: evidence, the pre-granted A/B arm, the regenerated dexprog reference
 ```
 
@@ -24,7 +24,7 @@ scenario) are the exact commands.
 | Item | State |
 |---|---|
 | 1. refapp `*` first tap never settles after sysui3a | **DONE** — the exact sysui3a change is named (§1), the fix is one selector + one enum field, pinned by `crates/acos-services/tests/launch_origin.rs` (4 tests) |
-| 2. `git merge sysui4` (AOSP result ordering + tests) | **DONE** — `4abc415a`, no conflict needed a hand decision (see §2), one implementation per seam |
+| 2. `git merge sysui4` (AOSP result ordering + tests) | **DONE** — `9813a534`, no conflict needed a hand decision (see §2), one implementation per seam |
 | 3. `sysui1-permission-pregranted` | **PASS**, and the arm that changed it is measured: it is the merge040a lineage, **not** sysui4 and **not** this fix (§3) |
 | 4. `tools/build-fixtures.sh` deleting tracked expectations | **DONE** — staging dir + publish-only-on-success (§4); 28/28 programs now build, including `28_sqlite_basic` |
 | `cargo test -p acos-art -p acos-verify -p acos-services -p acos-wm -p acos-runtime -p acos-cli` | **PASS** (§5) |
@@ -60,14 +60,14 @@ re-rendered every frame, so the strict settle could never bind: `settle.bound: "
 
 | tree | `refapp-backstack` | React roots | evidence |
 |---|---|---|---|
-| base `45a1feab` | pass | 1 | `MERGE040A/base45a1feab/refapp-backstack/` |
-| +a11ypace `6954ded3` | pass | 1 | `MERGE040A/bisect-6954ded3/refapp-backstack/` |
-| +sysui3a `8e367c28` | **fail** (timeout) | **2** | `MERGE040A/bisect-8e367c28/refapp-backstack/` |
-| MERGE040A tip `623aaea4` | fail | 2 | `MERGE040A/corpus3/refapp-backstack/` |
+| base `2306c090` | pass | 1 | `MERGE040A/base45a1feab/refapp-backstack/` |
+| +a11ypace `9bd38f07` | pass | 1 | `MERGE040A/bisect-6954ded3/refapp-backstack/` |
+| +sysui3a `7601c415` | **fail** (timeout) | **2** | `MERGE040A/bisect-8e367c28/refapp-backstack/` |
+| MERGE040A tip `c8ec5078` | fail | 2 | `MERGE040A/corpus3/refapp-backstack/` |
 | **this tip** | **pass** | **1** | `runs/refapp-backstack/` |
 
 (`grep -c 'ReactNativeJS: Running "RefApp"'
- MERGE040A/bisect-{6954ded3,8e367c28}/refapp-backstack/art/logs/logcat.txt` → `1`, `2`;
+ MERGE040A/bisect-{9bd38f07,7601c415}/refapp-backstack/art/logs/logcat.txt` → `1`, `2`;
  this tip's three refapp runs → `1`, `1`, `1`.)
 
 ### 1.2 The fix (root cause, for the whole class)
@@ -110,7 +110,7 @@ the pin and the ART behaviour are the same fact.
 
 ## 2. `sysui4` merged: the result delivery is AOSP's
 
-`4abc415a` merges `e826740b` (`SYSUI4`). The seams that both sides touched:
+`9813a534` merges `801310a1` (`SYSUI4`). The seams that both sides touched:
 
 * `crates/acos-services/src/atms.rs` — SYSUI4 replaces "superseded pause/stop withdrawn,
   `notifyAppResumed`, stop-for-resumed ignored" ordering rules. MERGEFIX2 touched the same file only
@@ -144,17 +144,17 @@ one 2 s scenario run, same private runtime dir) and ran the identical scenario:
 
 | arm (source) | `sysui1-permission-pregranted` | logcat | evidence |
 |---|---|---|---|
-| `e826740b` sysui4 on sysui3a's own branch (SYSUI4's tip) | **fail** | ends at `requesting code=7` | `SYSUI4/pregranted/` (that track's run) |
-| `8e367c28` merge040a 3/4 (+sysui3a, **before** sysui4 and before the fix) | **pass** | `result request=7 n=2 m=2` | `runs/armC/` |
-| `a819fd5c` merge040a tip (no sysui4, no fix) | **pass** | `result …` | `runs/armB/` |
-| merge040a **+ sysui4**, MERGEFIX2's src change reverted (`git revert 03589a01`) | **pass** | `result …` | `runs/armA/` |
+| `801310a1` sysui4 on sysui3a's own branch (SYSUI4's tip) | **fail** | ends at `requesting code=7` | `SYSUI4/pregranted/` (that track's run) |
+| `7601c415` merge040a 3/4 (+sysui3a, **before** sysui4 and before the fix) | **pass** | `result request=7 n=2 m=2` | `runs/armC/` |
+| `9f8f9497` merge040a tip (no sysui4, no fix) | **pass** | `result …` | `runs/armB/` |
+| merge040a **+ sysui4**, MERGEFIX2's src change reverted (`git revert fdab4563`) | **pass** | `result …` | `runs/armA/` |
 | same arm with the §1 selector reverted only | **pass** | `result …` | (see §1 note) |
 | same arm with REL3I3's delivery wake also removed from `launch.rs` | **pass** | `result …` | `runs/armE/` |
 | **this tip** | **pass** | `result …` | `runs/sysui1-permission-pregranted/` |
 
 So the pre-granted arm stops failing as soon as sysui3a's content is merged **into the modules
-lineage** (`8e367c28`), and it passes with or without sysui4's ordering work and with or without this
-brief's launch fix. The remaining delta between the failing tree and `8e367c28` is the whole
+lineage** (`7601c415`), and it passes with or without sysui4's ordering work and with or without this
+brief's launch fix. The remaining delta between the failing tree and `7601c415` is the whole
 modules lineage (139 files: MERGEFIX, merge030's launch/session wake, a11ypace, wvfair) plus the
 two kept-both resolutions of MERGE040A §1.3/§1.4; the two single-change probes above (the launch
 selector, the delivery wake) do **not** reproduce it, so naming the one hunk needs a bisect over that
@@ -171,7 +171,7 @@ first, then looped over the programs; `28_sqlite_basic`'s `javac` failed (no `an
 classpath) and the script aborted with **every** `fixtures/expected/dexprogs/*` already gone (the
 MERGE040A and every-worktree "run `git checkout -- fixtures/expected`" workaround).
 
-After (`03589a01`):
+After (`fdab4563`):
 
 * the references are generated into `fixtures/build/expected-staging` and copied over **only after
   every program compiled, ran and dexed** — a failure anywhere leaves the tracked files untouched;
@@ -260,9 +260,9 @@ results/handoff/MERGEFIX2/
   runs/refapp-bubble-overlay-wait/   the wait arm: screenshot served, then the RenderThread crash
   runs/armA/                merge040a+sysui4 with MERGEFIX2's src change reverted: refapp-backstack
                             fails again (2 React roots), pre-granted still passes (§3)
-  runs/armB/                merge040a tip a819fd5c (no sysui4, no fix): pre-granted passes
-  runs/armC/                8e367c28 (merge040a 3/4, +sysui3a): pre-granted passes
-  runs/armE/                8e367c28 with REL3I3's delivery wake removed: pre-granted passes
+  runs/armB/                merge040a tip 9f8f9497 (no sysui4, no fix): pre-granted passes
+  runs/armC/                7601c415 (merge040a 3/4, +sysui3a): pre-granted passes
+  runs/armE/                7601c415 with REL3I3's delivery wake removed: pre-granted passes
   runs/refapp-selector-reverted/  the tip with only the §1 selector reverted: refapp-backstack
                             times out at the first tap (`settle.bound: "timeout"`, reason `queue`)
   refapp-bubble-overlay-wait.yaml    the copy used by the wait arm (NOT the tracked scenario)

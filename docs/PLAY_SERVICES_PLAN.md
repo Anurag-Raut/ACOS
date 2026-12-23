@@ -19,7 +19,7 @@ shipped or enabled by default, verified before activation, and labelled
 (an attached `webview` still uses the Host network) and never shares a Session with `gms: scripted`. Evidence for G1-G4 and the
 opt-in microG slices is in `results/handoff/V0100/REPORT.md`.
 Roadmap item: Tier 2 #5 (`docs/ROADMAP.md`).
-Baseline measured 2026-12-01 on `origin/main` f33c86aae, real ART (`acos verify --engine art`).
+Baseline measured 2026-12-01 on `origin/main` 2974cbce7, real ART (`acos verify --engine art`).
 
 ## 1. Summary
 
@@ -366,7 +366,7 @@ Decisions (options; effective default marked first):
   `12/12` with zero label occurrences. Scripted FCM scenarios remain unchanged:
   `total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 false_pass=0
   expectation_mismatch=0`.
-- **Exact measured costs (MG8, isolated container tier, binaries built from `5f2fe951d`, not the
+- **Exact measured costs (MG8, isolated container tier, binaries built from `98d19d1b1`, not the
   final v0.10.0 runtime).** `12/12` container batches passed
   with `300/300` valid samples (`30` reps = `30` Sessions / `120` warm updates per active arm
   at `c=1`; `30` reps = `150` pooled Sessions / `600` pooled warm updates per active arm at

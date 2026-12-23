@@ -1,6 +1,6 @@
 # CLEANUP-CANARY: why `guest_cannot_overwrite_boot_art_or_the_classpath` was red
 
-Base: origin/main 68d3d5b3a. Test: `crates/acos-art/tests/cleanup.rs`
+Base: origin/main 13245bebb. Test: `crates/acos-art/tests/cleanup.rs`
 (`guest_cannot_overwrite_boot_art_or_the_classpath`, the S4 canary).
 
 ## Verdict

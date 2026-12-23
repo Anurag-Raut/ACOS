@@ -1,6 +1,6 @@
 # SYSUI3A — finishing SYSUI2: the shade tap, the settle contract, the pre-granted arm
 
-Branch `sysui3a` (from `sysui2`, `2f8d2141`), 2026-11-17. All ART runs are private
+Branch `sysui3a` (from `sysui2`, `f72a639c`), 2026-11-17. All ART runs are private
 (`ACOS_RUNTIME_DIR=$PWD/.cache/rt-sysui3a`, `ACOS_SESSION_SOCKET=$PWD/.cache/sysui3a-session.sock`,
 `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`, `ACOS_ART_BIN=$PWD/.cache/sysui3a-target/release/acos-art`) and
 every one went through `tools/art-runtime/run-exclusive.sh --task SYSUI3A` + `tools/guarded.sh`.

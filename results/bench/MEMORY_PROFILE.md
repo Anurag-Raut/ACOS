@@ -1,6 +1,6 @@
 # Memory profile of a booted ACOS session (and the shared-boot fix)
 
-Run: `run-2026-11-10-201637.json` (commit `ced0d70` + this task's changes),
+Run: `run-2026-11-10-201637.json` (commit `9997a6d` + this task's changes),
 `release`, N=1..20 (`sessions-shared`), 5 fresh processes per N, host 32 threads
 / 60 GiB, kernel 7.2.11-arch1-1, rustc 1.90.0. Fixture
 `fixtures/build/apps/hello-views.apk`, corelib `real` (Android 14 boot
@@ -70,7 +70,7 @@ shared today.
 
 ## 3. Before / after (same harness, `sessions` metric, fresh process per N)
 
-Before: `run-2026-11-10-193539.json`, commit `ced0d70` (unmodified boot path).
+Before: `run-2026-11-10-193539.json`, commit `9997a6d` (unmodified boot path).
 After: `run-2026-11-10-201637.json`, same commit + this task.
 
 | Metric | Before | After | Verdict |

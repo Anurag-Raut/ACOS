@@ -6,7 +6,7 @@
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/nav-order` from `origin/release/0.10.0` (`1bf2e253a`) |
+| Branch | `v0100/nav-order` from `origin/release/0.10.0` (`23e250b6b`) |
 | Unit tests | `81 passed; 0 failed; 0 ignored` (`cargo test -p acos-webview --lib`) |
 | New unit tests | 6 ordered-delivery tests in `crates/acos-webview/src/cdp.rs` |
 | Engine test | `lifecycle_identity` passed on pinned engine (`1 passed; 0 failed`) |
@@ -46,7 +46,7 @@
 | Item | Value |
 |---|---|
 | Branch | `v0100/battery-events` |
-| Base | `1bf2e253a` (`origin/release/0.10.0`) |
+| Base | `23e250b6b` (`origin/release/0.10.0`) |
 | Scope | Prove real ART receiver callbacks for `system.battery` transitions; correct the jobs plan |
 | Files | `fixtures/apps/jobs-probe/src/dev/acos/fixtures/jobsprobe/MainActivity.java`, `fixtures/apps/jobs-probe/res/layout/main.xml`, `scenarios/battery-transitions.yaml`, `scenarios/negative/battery-transitions-wrong.yaml`, `docs/BACKGROUND_JOBS_PLAN.md` |
 | Behavior | No scheduler, battery module, or power behavior changed |
@@ -96,7 +96,7 @@ Observed `AcosJobsProbe` transition logcat lines from `battery-transitions`: `AC
 | Item | Value |
 |---|---|
 | Branch | `v0100/battery-parity` |
-| Base | `b836c57e3` (`origin/v0100/battery-events`) |
+| Base | `66eeb8140` (`origin/v0100/battery-events`) |
 | Scope | Replace the single 15% threshold with AOSP `BatteryService` low state, sent-low flag, hysteresis, and plug behavior |
 | Levels | Warning `20`, close bump `5`, close level `25` |
 | Files | `crates/acos-services/src/modules/battery.rs`, `crates/acos-services/src/modules/jobs.rs`, `crates/acos-services/tests/battery_module.rs`, `scenarios/battery-transitions.yaml`, `scenarios/negative/battery-transitions-wrong.yaml`, `docs/BACKGROUND_JOBS_PLAN.md`, `docs/MODULES.md`, `results/handoff/V0100/REPORT.md` |
@@ -150,7 +150,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/s4-contract` from `origin/release/0.10.0` (`0cc274637`) |
+| Branch | `v0100/s4-contract` from `origin/release/0.10.0` (`23679f822`) |
 | S4 defaults | **A / A / A** recorded as the lead's default pending owner confirmation |
 | Files changed | `docs/PLAY_SERVICES_PLAN.md`, `docs/internals/decisions.md`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
 | Absence suite | `gms-absent` pass: 33 assertions, 17 probes, 1 `info_only` prompt |
@@ -304,7 +304,7 @@ with trigger `gms_probed`.
 | Item | Value |
 |---|---|
 | Branch | `v0100/broadcast-identity` |
-| Base | `0cc274637` (`release/0.10.0`) |
+| Base | `23679f822` (`release/0.10.0`) |
 | Scope | Authenticated broadcast sender plumbing, PendingIntent creator validation, protected-action gate, sticky sender storage |
 | Files | `crates/acos-runtime/src/ams_java.rs`, `crates/acos-services/src/{ams.rs,ams_tests.rs,atms.rs,host.rs,pending_intent.rs,permissions.rs,registry.rs}`, `crates/acos-services/tests/{modnotif4_notifications.rs,procuid_pending_intent.rs}` |
 | Policy boundary | Receiver permission, export, and flag policy stays P1b |
@@ -372,11 +372,11 @@ Selected real-ART scenarios (`fidelity=art-reference`, report `.cache/verify/wor
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/nav-owner` from `8c13ced5a` |
+| Branch | `v0100/nav-owner` from `0c731f50e` |
 | Unit tests | `103 passed; 0 failed; 0 ignored` (`cargo test -p acos-webview --lib`) |
 | New unit tests | 22 navigation unit tests in `crates/acos-webview/src/view.rs` |
 | Heavy engine test | `20 passed; 1 failed` (`cargo test --release -p acos-webview --test wv_fix_b`) |
-| Pre-existing failure | `closing_popup_during_adoption_with_no_cache_never_returns_internal` fails on base `8c13ced5a` too: release builds omit its `#[cfg(debug_assertions)]` gate in `server.rs` |
+| Pre-existing failure | `closing_popup_during_adoption_with_no_cache_never_returns_internal` fails on base `0c731f50e` too: release builds omit its `#[cfg(debug_assertions)]` gate in `server.rs` |
 | Layout check | `check-layout: ok` |
 
 ### Changes
@@ -414,7 +414,7 @@ Selected real-ART scenarios (`fidelity=art-reference`, report `.cache/verify/wor
 
 - `source tools/dev/agent-env.sh && export CARGO_TARGET_DIR="$PWD/.cache/target" && tools/guard/guarded.sh --mem 12G --time 1800 -- cargo test -p acos-webview --lib` → `103 passed; 0 failed; 0 ignored`.
 - `source tools/dev/agent-env.sh && export CARGO_TARGET_DIR="$PWD/.cache/target" && ACOS_WEBVIEW_TEST=1 tools/art-runtime/run-exclusive.sh --task v0100-wv -- tools/guard/guarded.sh --mem 12G --time 1800 -- cargo test --release -p acos-webview --test wv_fix_b` → `20 passed; 1 failed; 0 ignored`. The failing test is `closing_popup_during_adoption_with_no_cache_never_returns_internal`.
-- Base reproduction: a clean detached worktree at `8c13ced5a` ran the same release test command for `closing_popup_during_adoption_with_no_cache_never_returns_internal` and produced the same `popup close during adoption must return NO_VIEW` panic. The test relies on `ACOS_WEBVIEW_TEST_RELEASE_GATE`, which `crates/acos-webview/src/server.rs` compiles only under `cfg(debug_assertions)`.
+- Base reproduction: a clean detached worktree at `0c731f50e` ran the same release test command for `closing_popup_during_adoption_with_no_cache_never_returns_internal` and produced the same `popup close during adoption must return NO_VIEW` panic. The test relies on `ACOS_WEBVIEW_TEST_RELEASE_GATE`, which `crates/acos-webview/src/server.rs` compiles only under `cfg(debug_assertions)`.
 - Targeted heavy controls pass in release: `explicit_load_after_create_wins_over_initial_url` and `explicit_load_starts_promptly_behind_stalled_initial_page`.
 - `tools/verify/check-layout.sh` → `check-layout: ok`.
 
@@ -430,7 +430,7 @@ Selected real-ART scenarios (`fidelity=art-reference`, report `.cache/verify/wor
 | Item | Value |
 |---|---|
 | Branch | `v0100/broadcast-policy` |
-| Base | `4328dc8ed` (merge of P1a into `release/0.10.0`) |
+| Base | `ba5bd6bfc` (merge of P1a into `release/0.10.0`) |
 | Scope | Manifest and dynamic receiver policy checks and actual queued delivery counts |
 | Files | `crates/acos-apk/src/manifest.rs`, `crates/acos-apk/tests/w31_manifest_flags.rs`, `crates/acos-services/src/{ams.rs,ams_tests.rs,atms.rs,host.rs,permissions.rs}`, `crates/acos-services/src/{modules/auto_attach.rs,pms.rs,service_bind.rs,service_start.rs}`, `crates/acos-services/tests/{launch_origin.rs,multiwindow_module.rs,sysui1_permission_dialog.rs,tier1_deeplinks_picker.rs,w35_start_activity.rs}` |
 | Policy boundary | Complete BroadcastQueue, AppOps, firewall, cold-start behavior, and the ordered-broadcast limitation stay out of scope |
@@ -514,7 +514,7 @@ The target 34 registration test confirmed the cached framework protected-broadca
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/nav-terminal` from `origin/release/0.10.0` (`5bb4dd2d8`, W2 merged) |
+| Branch | `v0100/nav-terminal` from `origin/release/0.10.0` (`288b5f449`, W2 merged) |
 | Scope | Navigation terminal paths, `NAVIGATION_ABORTED` wire code, provider abort suppression, stock failed-navigation callbacks |
 | Files changed | `crates/acos-webview/src/{view.rs,wire.rs}`, `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`, `scenarios/webview-files-disabled.yaml`, `scenarios/negative/webview-files-disabled-served.yaml` |
 | Unit tests | `111 passed; 0 failed; 0 ignored` (`cargo test -p acos-webview --lib`) |
@@ -568,7 +568,7 @@ Added unit tests (8):
 
 Updated unit tests (3): `no_loader_reply_aborts_quietly_on_unrelated_evidence_and_deadline` removes fragment evidence; `typed_same_document_fragment_waits_for_start_reply_and_event` removes the positive `fragment_before_start` order; `same_document_requires_exact_url_and_ignores_history_typed_start` requires old history events not to bind and then completes on the own typed start and exact event.
 
-Heavy regression coverage: W5 `equal_url_overlap_isolates_callers` failed before `5bd23d0d9` with `NAVIGATION_ABORTED: ... net::ERR_ABORTED` and passed after the `Page.stopLoading` fix.
+Heavy regression coverage: W5 `equal_url_overlap_isolates_callers` failed before `b8e5ee6f0` with `NAVIGATION_ABORTED: ... net::ERR_ABORTED` and passed after the `Page.stopLoading` fix.
 
 ### Verification
 
@@ -605,7 +605,7 @@ W6 details:
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/nav-wire` from `origin/release/0.10.0` (`1bf2e253a`) |
+| Branch | `v0100/nav-wire` from `origin/release/0.10.0` (`23e250b6b`) |
 | Scope | Heavy wire tests only. No runtime or provider changes. |
 | Files changed | `crates/acos-webview/tests/wv_fix_b.rs`, `crates/acos-webview/tests/wv_provider.rs` (history only), `tools/verify/test-prereq-optouts.txt` |
 | Tests added | 12 heavy engine tests: 11 in `wv_fix_b`, 1 in `wv_provider` |
@@ -661,7 +661,7 @@ file changed.
 
 | Item | Current result |
 |---|---|
-| Branch / base | `v0100/nav-app` from `origin/release/0.10.0` (`8c13ced5a`) |
+| Branch / base | `v0100/nav-app` from `origin/release/0.10.0` (`0c731f50e`) |
 | Fixture | `webview-probe` opt-in `arm=nav` and `nav.html` asset |
 | Positive scenario | `scenario:webview-nav` — **FAIL** at step 4 (`nav finish#3`) with `ASSERTION_FAILED`; waiting on W3 |
 | Negative twin | `scenario:negative/webview-nav-wrong` — **FAIL(pinned)** with expected `ASSERTION_FAILED`; actual finish title is `acos nav route` |
@@ -697,7 +697,7 @@ file changed.
 
 | Item | Result |
 |---|---|
-| Branch / base | `v0100/popup` from `origin/v0100/integration-web` (`5e24e279c`) |
+| Branch / base | `v0100/popup` from `origin/v0100/integration-web` (`3430f16f3`) |
 | Files changed | `crates/acos-webview/src/view.rs`, `crates/acos-webview/tests/wv_provider.rs` |
 | Production change | `PopupCorrelator` uses a 500 ms per-opener quarantine on unmatched blank target cancel, expiry and eviction; sticky ambiguity on queued and arriving opens and blank targets; lazy expiry before pairing including flush; capped opener table with conservative overflow deadline and no silent eviction |
 | Unit tests | 4 new tests plus 2 updated blank cancel/expiry expectations with post-deadline recovery; 23 popup tests and 115 library tests pass |
@@ -754,7 +754,7 @@ The six old-behavior failures were `popup_cancel_quarantines_late_and_reverse_or
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/gms-package` from `ffed53503` |
+| Branch | `v0100/gms-package` from `95ed72039` |
 | Scope | Add the optional hot in-process `gms` module (G1): `fcm` config, `stub`/`scripted` profiles, synthetic unsigned `com.google.android.gms` package lifecycle, SEND isolation, and `status`/report details |
 | New files | `crates/acos-services/src/modules/gms.rs`, `crates/acos-services/tests/gms_module.rs` |
 | Unit tests | `5 passed; 0 failed; 0 ignored; 472 filtered out` (`cargo test -p acos-services --lib modules::gms`) |
@@ -837,7 +837,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/gms-bind` from `d9bfe17d7` |
+| Branch | `v0100/gms-bind` from `a0049bc71` |
 | Scope | Host-owned synthetic GMS REGISTER bind path and module-owned dynamic `android.os.IMessenger` node |
 | Files changed | `crates/acos-services/src/{ams.rs,host.rs,service_bind.rs,service_start.rs,modules/gms.rs}`, `crates/acos-services/tests/gms_module.rs` |
 | New tests | 9 integration tests in `gms_module` (23 total in the file) |
@@ -906,7 +906,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/location-default` from `origin/release/0.10.0` (`cea4a6289`) |
+| Branch | `v0100/location-default` from `origin/release/0.10.0` (`ecf763f80`) |
 | Default fix | Every provider (`gps`, `network`, `fused`, `passive`) starts at Googleplex `37.4220,-122.0841`, accuracy `4.0` |
 | Override / no-fix | `config.initial` sets a custom fix; `config.initial: "none"` or `null` starts with no fix |
 | Listener delivery | New `ILocationListener` registrations receive provider state and the cached fix |
@@ -966,7 +966,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/gms-token` from `cea4a6289` |
+| Branch | `v0100/gms-token` from `ecf763f80` |
 | Scope | Scripted GMS `IMessenger` token RPC (`what=1`), `set_token`, framework-only FCM probe, positive/negative ART scenarios |
 | Files changed | `crates/acos-services/src/modules/gms.rs`, `crates/acos-services/tests/gms_module.rs`, `docs/MODULES.md`, `tools/build/build-apps.sh`, `fixtures/apps/gms-fcm-probe/`, `scenarios/gms-fcm-token.yaml`, `scenarios/negative/gms-fcm-token-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
 | New tests | 1 lib unit test, 11 integration tests in `gms_module` (34 total in the file) |
@@ -1040,7 +1040,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/emu-netspeed` from `origin/release/0.10.0` (`0283733c2`) |
+| Branch | `v0100/emu-netspeed` from `origin/release/0.10.0` (`062e9adc0`) |
 | Rust tests | netd/netd-ctl `4 + 0 + 1 + 11 + 1 + 17 passed`; services `2 + 5 passed`; MCP `1 + 4 + 14 + 4 passed`; CLI `13 passed, 1 pre-existing ignored`; 0 failed |
 | New test functions | 2 (`speed_caps_are_per_session_and_compose_with_delay`, `speed_caps_downlink_and_uplink_then_clears`); 4 existing tests extended (net_ctl parser/ranges, net_ctl_parity, network_module detached ops, cli_parity) |
 | Scenarios | Final release pair `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 false_pass=0 expectation_mismatch=0`; positive `PASS`, negative `FAIL(pinned)` / `ASSERTION_FAILED` |
@@ -1102,7 +1102,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/emu-clipboard` from `origin/release/0.10.0` (`629501fab`) |
+| Branch | `v0100/emu-clipboard` from `origin/release/0.10.0` (`ca49be0a6`) |
 | Rust tests | services `478 lib + 7 clipboard_wire + 5 clipboard_controls + 42 module_kit + 2 modules_doc passed`; MCP `1 docs + 14 guide + 4 documentation_args passed`; 0 failed |
 | New test functions | 7 (`the_clip_writer_matches_the_framework_text_layout`, `the_clip_writer_round_trips_html_and_uri_shapes`, and 5 `clipboard_controls_*` tests); existing clipboard wire tests extended for `text`/`html`/`uri` facts |
 | Scenarios | Final release pair `total=2 passed=1 pinned_failed=1 failed=0 skipped=0 false_pass=0 expectation_mismatch=0`; positive `PASS`, negative `FAIL(pinned)` / `ASSERTION_FAILED` |
@@ -1162,7 +1162,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/emu-config` from `origin/release/0.10.0` (`0283733c2`) |
+| Branch | `v0100/emu-config` from `origin/release/0.10.0` (`062e9adc0`) |
 | Scope | Live `ui` controls for rotation, locale, and density on real ART, with scenario steps `set_locale`, `set_density`, `rotate`, and `service_ctl` |
 | Files changed | `crates/acos-wm/src/{display,wms}.rs`, `crates/acos-services/src/wms.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-art/src/launch.rs`, `crates/acos-cli/src/engine/art.rs`, `crates/acos-protocol/src/scenario.rs`, `crates/acos-mcp/src/{descriptors,help}.rs`, `fixtures/apps/emu-config-probe/`, `tools/build/build-apps.sh`, `scenarios/emu-config-probe.yaml`, `scenarios/negative/emu-config-stale-wrong.yaml`, `docs/{AGENT_GUIDE,AGENT_API}.md`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
 | New tests | 3 Rust unit tests (`acos-wm` merged configuration/locale/density, `acos-services` WMS live state, `acos-protocol` `ui` scenario allowlist) plus real-ART pass/negative scenario pair |
@@ -1225,7 +1225,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/gms-push` from `origin/release/0.10.0` (`0283733c2`) |
+| Branch | `v0100/gms-push` from `origin/release/0.10.0` (`062e9adc0`) |
 | Scope | Scripted GMS data-only `push`, pending `what=2` ack tracking, protected receiver fixture proof, four ART scenarios |
 | Files changed | `crates/acos-services/src/{ams.rs,ams_tests.rs,atms.rs,host.rs,modules/gms.rs}`, `crates/acos-services/tests/gms_module.rs`, `docs/MODULES.md`, `fixtures/apps/gms-fcm-probe/`, `scenarios/gms-fcm-push.yaml`, `scenarios/negative/{gms-fcm-push-wrong,gms-fcm-protected-wrong,gms-fcm-off}.yaml`, `results/handoff/V0100/REPORT.md` |
 | New tests | 1 lib unit test, 11 integration tests in `gms_module` (45 total in the file) |
@@ -1307,7 +1307,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/emu-time` from `0283733c22bede75f85ddaae9ed7ec486423fb54`; merged `origin/release/0.10.0` at `62318f1a4` |
+| Branch | `v0100/emu-time` from `062e9adc019be92ec0350b00962e8471743e6647`; merged `origin/release/0.10.0` at `e32a0fab4` |
 | Scope | `system.time` module: per-session time zone and `CLOCK_REALTIME` offset on ART, exposed through `acos_service_ctl`, `acos session ctl`, scenario `service_ctl`, and scenario `set_time` |
 | Files changed | `crates/acos-services/src/modules/time.rs` (new), `crates/acos-services/src/{host,module,registry,alarm_manager}.rs`, `crates/acos-services/tests/{time_module.rs,module_kit.rs}`, `crates/acos-protocol/src/{lib,scenario}.rs`, `crates/acos-art/src/{launch,lib,probe_line_tests,backsettle_tests}.rs`, `crates/acos-art/shim/{artshim.c,render_shim.c}`, `crates/acos-art/guest/java/dev/acos/art/{LaunchMain,RenderNat}.java`, `crates/acos-cli/src/{engine/art,failure}.rs`, `fixtures/apps/time-probe/`, `tools/build/build-apps.sh`, `scenarios/emu-time.yaml`, `scenarios/negative/emu-time-wrong.yaml`, `docs/{MODULES,AGENT_GUIDE,AGENT_API}.md`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
 | New tests | 13: 3 protocol unit tests, 1 alarm unit test, 7 `time_module` integration tests, 1 `module_kit` conformance row, 1 ART probe ack test |
@@ -1340,7 +1340,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - `fixtures/apps/time-probe/` and `tools/build/build-apps.sh`: Added a probe app and build hook. The probe reports `TimeZone.getDefault()`, local formatted date, `auto_time`/`auto_time_zone`, dynamic receiver counts and order, clock jump count, and Java/native clock agreement including monotonic stability.
 - `scenarios/emu-time.yaml` and `scenarios/negative/emu-time-wrong.yaml`: Added the positive scenario and pinned-fail negative twin. The positive proves initial `tz=GMT`/`auto_tz=1 auto_t=1`/no receivers, then `set_time` to `2035-06-15T12:34:56Z` in `Asia/Tokyo` delivers `TZ,TIME`, sets `auto_tz=0 auto_t=0`, and shows `2035-06-15 21:34`. Then `service_ctl set_time {timestamp_ms: 2209086245000}` delivers a second `TIME` and shows `2040-01-02 12:04`; Java, native realtime, and monotonic checks remain true. The negative changes only the final expected time zone and fails `ASSERTION_FAILED`.
 - `docs/MODULES.md`, `docs/AGENT_GUIDE.md`, `docs/AGENT_API.md`, and `docs/explorer/explorer.html`: Regenerated module docs and documented `system.time`, `set_time`, `service_ctl`, broadcast behavior, settings, realtime-only scope, and vDSO/direct-syscall limits. Updated the explorer module count and glossary.
-- Merge resolution (`origin/release/0.10.0` at `62318f1a4`): Kept both EMU-A `Locale`/`Density` and EMU-C `Time` arms in `crates/acos-cli/src/engine/art.rs`. Combined locale, density, and time documentation; kept both detailed notes and left only `set_network`/`set_permission` unsupported on ART. Regenerated `docs/MODULES.md` for gms push and `system.time`. Merged `docs/explorer/explorer.html` JSON with EMU-A/clipboard text plus `system.time` and zero literal `</script>` inside app-data. Preserved all release report sections and appended this EMU-C section.
+- Merge resolution (`origin/release/0.10.0` at `e32a0fab4`): Kept both EMU-A `Locale`/`Density` and EMU-C `Time` arms in `crates/acos-cli/src/engine/art.rs`. Combined locale, density, and time documentation; kept both detailed notes and left only `set_network`/`set_permission` unsupported on ART. Regenerated `docs/MODULES.md` for gms push and `system.time`. Merged `docs/explorer/explorer.html` JSON with EMU-A/clipboard text plus `system.time` and zero literal `</script>` inside app-data. Preserved all release report sections and appended this EMU-C section.
 
 ### Tests Added
 
@@ -1420,7 +1420,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/gms-evidence` from `origin/release/0.10.0` (`62318f1a4`), merged with `origin/release/0.10.0` at `8b0ad34ea` (EMU-C and docs) |
+| Branch | `v0100/gms-evidence` from `origin/release/0.10.0` (`e32a0fab4`), merged with `origin/release/0.10.0` at `488648404` (EMU-C and docs) |
 | Scope | Label-aware `gms` fidelity notes, no absence claim for attached synthetic `gms`, informational `gms_probed` prompt with `none_required`, G4 guide/plan/decision/explorer docs |
 | Files changed | `crates/acos-cli/src/verify.rs`, `crates/acos-services/src/capability_prompts.rs`, `docs/AGENT_GUIDE.md`, `docs/PLAY_SERVICES_PLAN.md`, `docs/internals/decisions.md`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
 | New tests | 6: 5 CLI unit tests in `verify::gms_evidence_tests`, 1 services lib test in `capability_prompts::tests`; existing `gms_probes_are_recognised_counted_and_prompt_once` assertions strengthened |
@@ -1441,7 +1441,7 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 - `docs/AGENT_GUIDE.md`: Added the `Google Play services / scripted FCM (gms)` section with controls, permission boundary without cold start, unconfigured-token behavior, queued vs acknowledged vs app-observed evidence, unsupported legacy/real-SDK list, FIS/real-SDK limits, and the boundary that protected delivery and synthetic binds are scripted test-double behavior only. Updated the `gms_probed` explanation and limits bullet.
 - `docs/PLAY_SERVICES_PLAN.md`: Updated status and evidence text for implemented G1-G4, marked earlier pre-S1 gaps as baseline, documented scripted gms status and limits, and updated the S7 dependency wording.
 - `docs/internals/decisions.md`: Updated the Play Services FCM contract bullet to the implemented `off`/`stub`/`scripted` state, exact labels, `spoofed_signature:false`, scripted-only boundary, and unsupported RPC/real-service limits.
-- `docs/explorer/explorer.html`: Merged `origin/release/0.10.0` (`8b0ad34ea`) changes with G4 edits at concept level. Updated ServiceHost summary/how/repo refs, modular and honest-boundary concepts, on-demand prompt note, `gms_probed` glossary entry, ADR-0029 summary/rationale, and kept `system.time` count/docs from the merged release. Explorer JSON parsed, inline script syntax checked, and all 399 repo references (176 unique files) exist.
+- `docs/explorer/explorer.html`: Merged `origin/release/0.10.0` (`488648404`) changes with G4 edits at concept level. Updated ServiceHost summary/how/repo refs, modular and honest-boundary concepts, on-demand prompt note, `gms_probed` glossary entry, ADR-0029 summary/rationale, and kept `system.time` count/docs from the merged release. Explorer JSON parsed, inline script syntax checked, and all 399 repo references (176 unique files) exist.
 - `docs/MODULES.md`: Regenerated with `gen-modules-docs`; output was identical to the merged file (no module manifest change in G4).
 
 ### Tests Added
@@ -1501,13 +1501,13 @@ Selected real-ART scenarios (`fidelity=art-reference`):
 
 ## S
 
-Branch `v0100/finish-s` from `09753e4996b45979a237d0b94471efa75b03f348` (`origin/release/0.10.0`). Scope: `tools/compat/{apps.tsv,run-app-set.py,test_run_app_set.py}` and this report section. No Android runtime, Rust service, or generated doc code changed.
+Branch `v0100/finish-s` from `654d072fd21c2de538832b1429177d0bc77955e4` (`origin/release/0.10.0`). Scope: `tools/compat/{apps.tsv,run-app-set.py,test_run_app_set.py}` and this report section. No Android runtime, Rust service, or generated doc code changed.
 
 ### Summary
 
 | Item | Value |
 |---|---|
-| Base SHA | `09753e4996b45979a237d0b94471efa75b03f348` |
+| Base SHA | `654d072fd21c2de538832b1429177d0bc77955e4` |
 | Archived inputs | `$HOME/acos-evidence/v0100/sweep/{sweep.json,apps.tsv,uncommitted.diff,compat-run/132572}` (preserved read-only) |
 | Published output | `$HOME/acos-evidence/v0100/sweep/S-baseline.json` (`sha256: 95272833b91548142e85260892da213b1d8529bcf5315036d44b8cb0ca3e8f9c`, recorded in `S-baseline.sha256`) |
 | App counts (unchanged) | 50 total, 50 unique SHA-256 (`works: 22`, `degraded: 1`, `launched: 1`, `crash: 26`) |
@@ -1566,7 +1566,7 @@ Crash `failure_class` distribution (26 crashes): `java.lang.UnsupportedOperation
 | Item | Value |
 |---|---|
 | Branch | `v0100/finish-h` |
-| Base | `b90bef2abfa08235f8c830b7cafbc7c2b5480ea4` (`origin/release/0.10.0`) |
+| Base | `0f1897b5ce8cc4da093e8d1136682b150c3c9676` (`origin/release/0.10.0`) |
 | Target | KDE Connect 1.37.6 (`a92205901130f86ca66aaad1d01efe410f2b866282125a560ae2ea224c05df54`) |
 | Files | `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `fixtures/apps/compat-calls-probe/src/dev/acos/fixtures/compatcalls/MainActivity.java`, `scenarios/shared-prefs-main-handler.yaml`, `scenarios/negative/shared-prefs-main-handler-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
 | AOSP ref | `base/core/java/android/app/ActivityThread.java:8581-8582` (`sMainThreadHandler = thread.getHandler()` when null), `base/core/java/android/app/SharedPreferencesImpl.java:633-652` |
@@ -1608,13 +1608,13 @@ All three post-fix runs logged `ACOSLAUNCH MARK main-thread-handler initialized`
 
 ## P
 
-Branch `v0100/finish-p` from `b90bef2abfa08235f8c830b7cafbc7c2b5480ea4` (`origin/release/0.10.0`). Scope: `crates/acos-services/src/pms.rs`, `crates/acos-services/tests/instant_app_query.rs`, and this report section. No docs, generated files, or unrelated `IPackageManager` methods changed.
+Branch `v0100/finish-p` from `0f1897b5ce8cc4da093e8d1136682b150c3c9676` (`origin/release/0.10.0`). Scope: `crates/acos-services/src/pms.rs`, `crates/acos-services/tests/instant_app_query.rs`, and this report section. No docs, generated files, or unrelated `IPackageManager` methods changed.
 
 ### Summary
 
 | Item | Value |
 |---|---|
-| Base SHA | `b90bef2abfa08235f8c830b7cafbc7c2b5480ea4` |
+| Base SHA | `0f1897b5ce8cc4da093e8d1136682b150c3c9676` |
 | Change | Handle `IPackageManager.isInstantApp` (code 146, `(String, int) -> boolean`) in `PmsService::call` |
 | Validation | Reject wrong arity/types and any `userId != 0` (`USER_SYSTEM`) with `ServiceError::BadRequest` (`EX_ILLEGAL_ARGUMENT`) |
 | Answer | Return `false` for own, unknown, and null package names in user `0` (no ephemeral installs exist) |
@@ -1627,7 +1627,7 @@ Branch `v0100/finish-p` from `b90bef2abfa08235f8c830b7cafbc7c2b5480ea4` (`origin
 ## V
 
 - **Branch:** `v0100/finish-v`
-- **Base SHA:** `b90bef2abfa08235f8c830b7cafbc7c2b5480ea4` (`origin/release/0.10.0`)
+- **Base SHA:** `0f1897b5ce8cc4da093e8d1136682b150c3c9676` (`origin/release/0.10.0`)
 - **Scope:** Return absent (`null`) for `vibrator_manager` when `feedback.vibrator` is `off` instead of publishing a throwing tombstone binder.
 
 ### Changes
@@ -1727,7 +1727,7 @@ Note: `acos-services --lib` initially failed on 3 missing gitignored fixture APK
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-f` |
-| Base | `f9e14db97b6ddf9ce4eab1b50f414b6cabae5670` (`origin/release/0.10.0`) |
+| Base | `fc5b165c563fec02cfc31d54cb07a94c708679a5` (`origin/release/0.10.0`) |
 | Scope | `FLAG_ACTIVITY_CLEAR_TASK` (`0x0000_8000`) ignored without `NEW_TASK` and refused with `NEW_TASK`; `FLAG_ACTIVITY_CLEAR_TOP` (`0x0400_0000`) allows normal creation on miss and refuses unmodelled live hits before mutation |
 | Files changed | `crates/acos-services/src/ams.rs`, `crates/acos-services/tests/tier1_deeplinks_picker.rs`, `crates/acos-services/tests/activity_launch_flags.rs`, `results/handoff/V0100/REPORT.md` |
 | Unit / wire tests | `acos-services --lib`: `482 passed; 0 failed`; `activity_launch_flags`: `5 passed; 0 failed`; `tier1_deeplinks_picker`: `13 passed; 0 failed` |
@@ -1749,7 +1749,7 @@ Note: `acos-services --lib` initially failed on 3 missing gitignored fixture APK
 | Item | Value |
 |---|---|
 | Branch | `v0100/finish-i` |
-| Base | `f9e14db97b6ddf9ce4eab1b50f414b6cabae5670` (`origin/release/0.10.0`) |
+| Base | `fc5b165c563fec02cfc31d54cb07a94c708679a5` (`origin/release/0.10.0`) |
 | Scope | Bind a `ServiceObject` (`PackageInstallerService`) to the `IPackageInstaller` handle returned by `IPackageManager.getPackageInstaller`; handle `getMySessions` (8), `registerCallback` (10), and `unregisterCallback` (11) via `raw_transact` while keeping mutations unsupported |
 | Files | `crates/acos-services/src/pms.rs`, `crates/acos-services/src/registry.rs`, `crates/acos-services/tests/package_installer_callbacks.rs`, `results/handoff/V0100/REPORT.md` |
 
@@ -1801,7 +1801,7 @@ Notes:
 | Item | Value |
 |---|---|
 | Branch | `v0100/finish-a` |
-| Base | `f9e14db97b6ddf9ce4eab1b50f414b6cabae5670` (`origin/release/0.10.0`) |
+| Base | `fc5b165c563fec02cfc31d54cb07a94c708679a5` (`origin/release/0.10.0`) |
 | Scope | Add shared `PlayerIdCard` decoder, field validation, owner-scoped player tracking, and release handling across core `AudioService` and `media.playback` `AudioServiceNode` |
 | Files | `crates/acos-services/src/misc.rs`, `crates/acos-services/src/modules/media_playback.rs`, `crates/acos-services/tests/audio_player_tracking.rs`, `results/handoff/V0100/REPORT.md` |
 
@@ -1883,7 +1883,7 @@ Pre-fix F-Droid `art-frames/launch-failure.json:47` (before ACRA fallback): `E/A
 ## B · Initialize display bounds
 
 - **Branch:** `v0100/finish-b`
-- **Base SHA:** `f9e14db97b6ddf9ce4eab1b50f414b6cabae5670` (`origin/release/0.10.0`)
+- **Base SHA:** `fc5b165c563fec02cfc31d54cb07a94c708679a5` (`origin/release/0.10.0`)
 - **Changed files:**
   - `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`
   - `fixtures/apps/emu-config-probe/src/dev/acos/fixtures/emuconfigprobe/MainActivity.java`
@@ -1939,7 +1939,7 @@ Visual frame check (`live-frames/acos-c1-layer3-frame-76-g76-c3.png`, 1080×2400
 ## D · Disable dynamic shortcuts
 
 - **Branch:** `v0100/finish-d`
-- **Base SHA:** `53772c2b9a87afd9082d1353df8cfd21ec2747fe` (`origin/release/0.10.0`)
+- **Base SHA:** `df61599294a5d1b9f29124f724eaa246a422ee98` (`origin/release/0.10.0`)
 - **Changed files:**
   - `crates/acos-services/src/extras.rs`
   - `crates/acos-services/tests/disable_dynamic_shortcuts.rs`
@@ -1947,7 +1947,7 @@ Visual frame check (`live-frames/acos-c1-layer3-frame-76-g76-c3.png`, 1080×2400
 ## C · Resolve calling package
 
 - **Branch:** `v0100/finish-c`
-- **Base SHA:** `53772c2b9a87afd9082d1353df8cfd21ec2747fe` (`origin/release/0.10.0`)
+- **Base SHA:** `df61599294a5d1b9f29124f724eaa246a422ee98` (`origin/release/0.10.0`)
 - **Changed files:**
   - `crates/acos-services/src/atms.rs`
   - `crates/acos-services/tests/activity_calling_package.rs`
@@ -1981,7 +1981,7 @@ Following AOSP `ActivityClientController.java:696-706`, added `AtmsState::callin
 ## W0
 
 - Branch: `v0100/finish-w0`
-- Base: `53772c2b9a87afd9082d1353df8cfd21ec2747fe` (`origin/release/0.10.0`)
+- Base: `df61599294a5d1b9f29124f724eaa246a422ee98` (`origin/release/0.10.0`)
 - Scope: proof-only slice for per-Session WebView cache persistence, eviction, and isolation before W1.
 - Changed files:
   - `crates/acos-webview/tests/engine_cache_scope.rs`
@@ -2008,7 +2008,7 @@ Following AOSP `ActivityClientController.java:696-706`, added `AtmsState::callin
 ## J · Register AudioRecord JNI (`v0100/finish-j`)
 
 - **Branch:** `v0100/finish-j` (pushed to `origin/v0100/finish-j`, no PR)
-- **Base SHA:** `53772c2b9a87afd9082d1353df8cfd21ec2747fe` (`origin/release/0.10.0`)
+- **Base SHA:** `df61599294a5d1b9f29124f724eaa246a422ee98` (`origin/release/0.10.0`)
 - **Status:** **COMPLETE** — stock `register_android_media_AudioRecord` registered beside `register_android_media_AudioTrack`; lead approved updating both positive scenarios from `-1` to the verified stock API-34 return value `-2` (`AudioRecord.ERROR_BAD_VALUE`).
 - **Changed files:**
   - `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java` (+1 line: `"register_android_media_AudioRecord"` immediately before `"register_android_media_AudioTrack"`)
@@ -2129,7 +2129,7 @@ Post-fix `session-exit.json` shows `FileDatabaseSelectActivity` resumed with `Cr
 
 **Probe (`AudioRecord.getMinBufferSize(16000, CHANNEL_IN_MONO, ENCODING_PCM_16BIT)`):**
 
-- **Before (base `53772c2b9`, `.cache/verify/workability-20261220T142520Z.json`):**
+- **Before (base `df6159929`, `.cache/verify/workability-20261220T142520Z.json`):**
   - Default path: `E W2Probe: audiorecord FAIL java.lang.UnsatisfiedLinkError: No implementation found for int android.media.AudioRecord.native_get_min_buff_size(int, int, int)`
   - `media.playback:real` (exec): same `UnsatisfiedLinkError`
   - Boot/timing: `launch_step_ms=118`, `wait_step_ms=57`, `resources.wall_ms=20188` (log-assert wait timeout), `session-exit.wall_ms=20355`, `memory_mib=18` (`peak_rss_bytes=19447808`), `cgroup peak=57MiB`
@@ -2159,7 +2159,7 @@ Post-fix `session-exit.json` shows `FileDatabaseSelectActivity` resumed with `Cr
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-t0` |
-| Base | `2b4c64b0a40687f2c44839aada6497da0b8b5241` |
+| Base | `7b8ffd68edb1c972534a0736777fb3bfffd291e7` |
 | Scope | Diagnostic only; local scratch/disposable `LaunchMain.java` experiment, no source or test changes committed |
 | APK hashes | VLC `727693d59c4d678c046386812a103209a25423460c9d22e38e12460f12402ab6`; Gotify `26d9e6b4175586024545e5a18f57ecb4cc5acb9bae9a643c07110fc183871e6e` (same in all arms) |
 | Command-block arms | 3 fresh runs: baseline with diagnostic log, corrected disposable override, reverted base |
@@ -2232,7 +2232,7 @@ Exact `guest_crash_detail.causes` equality: archived `132572` == baseline == rev
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-t1` |
-| Base | `3d8ce4fbd4f80cdeff26153bed325a13443f06d0` |
+| Base | `1d53338300ab19c5a60e040c55056473e6f2d897` |
 | Scope | Activity `android:theme` data layer: AXML manifest parsing, launcher resolver fields, PMS `ActivityInfo.theme`; no launch-time theme application |
 | Changed files | `crates/acos-apk/src/manifest.rs`, `crates/acos-services/src/manifest_resolve.rs`, `crates/acos-services/src/pms.rs`, `crates/acos-services/src/ams_tests.rs`, `crates/acos-services/src/modules/gms.rs`, `crates/acos-services/tests/activity_themes.rs` |
 | Library tests | `acos-services --lib`: 484 passed, 0 failed; `acos-apk --lib`: 43 passed, 0 failed |
@@ -2280,7 +2280,7 @@ Exact `guest_crash_detail.causes` equality: archived `132572` == baseline == rev
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-t1` |
-| Base | `3d8ce4fbd4f80cdeff26153bed325a13443f06d0` |
+| Base | `1d53338300ab19c5a60e040c55056473e6f2d897` |
 | Scope | Activity `android:theme` data layer only (`manifest.rs`, `manifest_resolve.rs`, `pms.rs`, minimal `Component` literal updates, new test target); no `launch.rs`/`LaunchMain.java` change |
 | Changed files | `crates/acos-apk/src/manifest.rs`, `crates/acos-services/src/manifest_resolve.rs`, `crates/acos-services/src/pms.rs`, `crates/acos-services/src/ams_tests.rs`, `crates/acos-services/src/modules/gms.rs`, `crates/acos-services/tests/activity_themes.rs`, `results/handoff/V0100/REPORT.md` |
 | Commands and counts | `acos-services --lib`: 484 passed; `acos-apk --lib`: 43 passed; `activity_themes`: 2 passed; release build: exit 0 (`1m 07s`); `release_docs`: docs 1, documentation_args 4, guide 14, modules_doc 2 passed; `check-layout: ok`; `git diff --check` clean |
@@ -2326,7 +2326,7 @@ Exact `guest_crash_detail.causes` equality: archived `132572` == baseline == rev
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-w1` |
-| Base | `3d8ce4fbd4f80cdeff26153bed325a13443f06d0` (`origin/release/0.10.0`) |
+| Base | `1d53338300ab19c5a60e040c55056473e6f2d897` (`origin/release/0.10.0`) |
 | Scope | Broker wire op `view.clearCache` for one Session's `BrowserContext`; behavior tests and wire docs |
 | Changed files | `crates/acos-webview/src/broker.rs`, `crates/acos-webview/src/server.rs`, `crates/acos-webview/src/view.rs`, `crates/acos-webview/tests/engine_cache_scope.rs`, `results/handoff/WVB/WIRE.md`, `results/handoff/V0100/REPORT.md` |
 | Contract | `view.clearCache {view, includeDiskFiles:bool}` → `{view, includeDiskFiles, cleared:true}` |
@@ -2379,7 +2379,7 @@ Exact W1 command block run on `v0100/finish-w1` with private slice sockets, `CAR
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-x0` |
-| Base | `3d8ce4fbd4f80cdeff26153bed325a13443f06d0` |
+| Base | `1d53338300ab19c5a60e040c55056473e6f2d897` |
 | Scope | Diagnostic proof and fixture only; no mount, storage service, or Landlock product change before XR |
 | Changed files | `fixtures/apps/compat-calls-probe/src/dev/acos/fixtures/compatcalls/MainActivity.java`, `results/handoff/V0100/REPORT.md` |
 | Local diagnostic scenarios | `.cache/storage-baseline.yaml` (positive mismatch baseline), `.cache/storage-wrong.yaml` (wrong final assertion twin); untracked and not committed |
@@ -2478,7 +2478,7 @@ XR should review and approve this narrow direction before X1 changes product cod
 | Item | Value |
 |---|---|
 | Branch | `v0100/finish-u1` |
-| Base | `3d8ce4fbd4f80cdeff26153bed325a13443f06d0` |
+| Base | `1d53338300ab19c5a60e040c55056473e6f2d897` |
 | Head | This commit (report committed with the scoped work) |
 | Scope | `crates/acos-services/src/atms.rs`, `crates/acos-services/src/ams.rs`, new `crates/acos-services/tests/requested_orientation.rs`, `results/handoff/V0100/REPORT.md` |
 | Behavior and wire tests | `cargo test -p acos-services --test requested_orientation`: `18 passed; 0 failed; 0 ignored` |
@@ -2537,7 +2537,7 @@ Before evidence paths:
 
 ### U1 integration checks
 
-At `0b5fb4b64`, the release checkout supplied the missing fixture APKs, including a fresh build of `service-provider.apk`.
+At `a9ee3e5ff`, the release checkout supplied the missing fixture APKs, including a fresh build of `service-provider.apk`.
 The release profile passed all 484 service library tests, 18 requested orientation tests, two activity theme tests and one rotation resume test.
 The release build and all 21 documentation checks passed. The layout check passed. The audit found zero silent skips.
 These results cover service behavior. Open Camera and RunnerUp still require live rotation and replay.
@@ -2547,7 +2547,7 @@ These results cover service behavior. Open Camera and RunnerUp still require liv
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-w2` |
-| Base | `8094a321bf41b79b372315230db830132077712c` (`origin/release/0.10.0`) |
+| Base | `a0079ce468365d209aa8cd309ace6dc182ac00f0` (`origin/release/0.10.0`) |
 | Scope | Provider `clearCache(boolean)` mapping and ordered engine calls; wire tests for the provider-facing W1 contract |
 | Changed files | `tools/build/gen-webview-provider.py`, `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`, `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromium.java`, `crates/acos-webview/tests/wv_provider.rs`, `results/handoff/V0100/REPORT.md` |
 | Acceptance | Generator `--check`, provider APK build, `release_build`, `release_engine --test wv_provider`, `release_docs`, `git diff --check` all passed |
@@ -2607,7 +2607,7 @@ Exact W2 command block run on `v0100/finish-w2` with private slice sockets, `CAR
 | Item | Value |
 |---|---|
 | Branch | `v0100/finish-u2` |
-| Base | `8094a321bf41b79b372315230db830132077712c` |
+| Base | `a0079ce468365d209aa8cd309ace6dc182ac00f0` |
 | Head | This commit (report committed with the scoped work) |
 | Scope | `crates/acos-art/src/launch.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-art/src/probe_channel_tests.rs`, mechanical new-field literals in `probe_line_tests.rs`, `backsettle_tests.rs`, and `network_join_tests.rs`, fixture `proc-b` layout/activity, `scenarios/orientation-secondary.yaml`, `scenarios/negative/orientation-secondary-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
 | Named behavior tests | `cargo test -p acos-art --lib probe_channel`: `10 passed; 0 failed; 0 ignored` (exit 0) |
@@ -2677,7 +2677,7 @@ Exact W2 command block run on `v0100/finish-w2` with private slice sockets, `CAR
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-w` |
-| Base | `cdf37d866bf1874e39a2f4716458eac5254497ec` (`origin/v0100/finish-w2`) |
+| Base | `3eebf427ed6f4029be517f0c27279d828e3f8421` (`origin/v0100/finish-w2`) |
 | Scope | WebView probe cache arm, fixture-local W0 counted-resource host server, positive cache scenario and wrong-count negative twin |
 | Changed files | `fixtures/apps/webview-probe/src/dev/acos/fixtures/webview/MainActivity.java`, `fixtures/apps/webview-probe/devserver/react-native/cli.js`, `fixtures/apps/webview-probe/devserver/metro/README.md`, `scenarios/webview-cache.yaml`, `scenarios/negative/webview-cache-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
 | Acceptance | Provider build, `release_build`, probe build, scenario pair, `engine_cache_scope`, Tuta replay with pinned checks, layout check and `git diff --check` all passed |
@@ -2741,7 +2741,7 @@ Exact W command block was run on `v0100/finish-w` with `ACOS_ART_SLOTS=2`, `ACOS
 ### W integration checks
 
 The first two runs failed before the first frame. The broker reported a build mismatch between the client and broker.
-At `3e6fb89b9`, rebuilding both together resolved the mismatch. The positive scenario passed. The wrong count produced `ASSERTION_FAILED`.
+At `703884ebf`, rebuilding both together resolved the mismatch. The positive scenario passed. The wrong count produced `ASSERTION_FAILED`.
 The engine tests cover concurrent contexts. Verification with two live ART Sessions remains open.
 
 ## X1 · Bind a private emulated volume under Landlock (`v0100/finish-x1`)
@@ -2749,7 +2749,7 @@ The engine tests cover concurrent contexts. Verification with two live ART Sessi
 | Item | Value |
 |---|---|
 | Branch | `v0100/finish-x1` |
-| Base | `8094a321bf41b79b372315230db830132077712c` |
+| Base | `a0079ce468365d209aa8cd309ace6dc182ac00f0` |
 | Head | This commit (report committed with the scoped work) |
 | Scope files | `crates/acos-art/src/session_data.rs`, `crates/acos-art/src/lib.rs`, `crates/acos-art/src/landlock.rs`, `crates/acos-services/src/extras.rs`, `results/handoff/V0100/REPORT.md` |
 | Behavior | Private Session storage sibling; package-scoped read-only view at `/storage/emulated/0`; writable `files` and `cache`; narrowly scoped per-run Landlock plan; honest volume state and `mkdirs`/`fixupAppDir`; fail-closed rollback |
@@ -2838,7 +2838,7 @@ No release metric table update. The fixture and Plain figures above are single d
 |---|---|
 | Slice | X |
 | Branch | `v0100/finish-x` |
-| Base | `770b5397f3316cb8c0f8ee6f15bda25acaa5368c` |
+| Base | `3b4c09a034d4881249284279f571fb9732754b4d` |
 | Head | This commit (report committed with the scoped work) |
 | Changed files | `fixtures/apps/compat-calls-probe/src/dev/acos/fixtures/compatcalls/MainActivity.java`, `scenarios/external-app-files.yaml`, `scenarios/negative/external-app-files-wrong.yaml`, `docs/AGENT_GUIDE.md`, `COMPATIBILITY.md`, `results/handoff/V0100/REPORT.md` |
 | Scope | Storage probe, scenario pair, and support documentation only; no runtime, mount, service, or Landlock change |
@@ -2916,7 +2916,7 @@ After (final release build; positive scenario `logs/logcat.txt`):
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-w-live` |
-| Base | `215650228ab4742b49f6467ab1699bd51995b46e` |
+| Base | `f33b33e59adc8836bf956accd00a95f53a6e5bff` |
 | Scope | Two simultaneous real ART Sessions through one `acos serve` and one private WebView broker; `clearCache(false)` then `clearCache(true)` in Session A while Session B stays warm |
 | Changed files | `fixtures/apps/webview-probe/src/dev/acos/fixtures/webview/MainActivity.java`, `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`, `crates/acos-cli/tests/webview_cache_sessions.rs`, `results/handoff/V0100/REPORT.md` |
 | Acceptance | Fresh provider and probe builds, fresh release binaries, ignored pair test with `--ignored --nocapture --test-threads=1`, scenario pair rerun, layout check and `git diff --check` all passed |
@@ -2989,7 +2989,7 @@ The first three attempts failed in test setup, not in WebView behavior. Their lo
 | Item | Value |
 |---|---|
 | Branch | `v0100/finish-x1z-r2` |
-| Base | `fca1cbbcf0d6a174db3154fbc22df2f73e1367f4` |
+| Base | `8439b4543bafedebccc498e0ee72058fd55b3d4b` |
 | Head | This commit (report committed with the scoped work) |
 | Recovery input | `.cache/v0100/recovery/x1z-wip.patch` (2040 lines) applied cleanly on BASE; final diff 1602 insertions, 102 deletions across 4 source files |
 | Scope files | `crates/acos-art/src/lib.rs`, `crates/acos-art/src/zygote_prod.rs`, `crates/acos-cli/src/engine/zygote_host.rs`, `research/zygote-proto/shim/z2fork.c`, `results/handoff/V0100/REPORT.md` |
@@ -3026,7 +3026,7 @@ The first three attempts failed in test setup, not in WebView behavior. Their lo
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mi` |
-| Base | `fca1cbbcf0d6a174db3154fbc22df2f73e1367f4` |
+| Base | `8439b4543bafedebccc498e0ee72058fd55b3d4b` |
 | Scope | Parser, container-isolation validation, manifest validation, sample aggregation and report schema for `--tier modules`; live collection deferred to MI2 |
 | Changed files | `tools/bench/run-metrics.py`, `tools/bench/test_run_metrics.py`, `results/handoff/V0100/REPORT.md` |
 | Acceptance | `test_run_metrics.py` 33 passed; `test_metrics_truth.py` 4 passed; `bash -n tools/bench/isolated/run.sh` passed; invalid arm rejected with `invalid choice`; `check-layout: ok`; `git diff --check` clean |
@@ -3037,7 +3037,7 @@ The first three attempts failed in test setup, not in WebView behavior. Their lo
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mg0` |
-| Base | `fca1cbbcf0d6a174db3154fbc22df2f73e1367f4` |
+| Base | `8439b4543bafedebccc498e0ee72058fd55b3d4b` |
 | Scope | Recover the archived trial patch in a private copy; publish only the pinned microG APK fetcher and its README entry |
 | Changed files | `tools/gms/fetch-microg.sh`, `tools/README.md`, `results/handoff/V0100/REPORT.md` |
 | Release | `v0.3.18.252432` |
@@ -3056,7 +3056,7 @@ The first three attempts failed in test setup, not in WebView behavior. Their lo
 |---|---|
 | Slice | U3 (restart r2) |
 | Branch | `v0100/finish-u3-r2` |
-| Base | `fca1cbbcf0d6a174db3154fbc22df2f73e1367f4` |
+| Base | `8439b4543bafedebccc498e0ee72058fd55b3d4b` |
 | Scope | Host drains app-originated orientation requests at startup and live use, shares WMS rotation and bounded-frame checks with CLI rotate, guest dispatches config once per live Activity, fixture activities handle and relaunch cases, named positive and negative scenarios |
 | Changed files | `crates/acos-art/src/launch.rs`, `crates/acos-art/src/probe_channel_tests.rs`, `crates/acos-art/src/probe_line_tests.rs`, `crates/acos-art/src/backsettle_tests.rs`, `crates/acos-art/src/network_join_tests.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `fixtures/apps/emu-config-probe/AndroidManifest.xml`, `fixtures/apps/emu-config-probe/res/layout/main.xml`, `fixtures/apps/emu-config-probe/res/layout/relaunch.xml`, `fixtures/apps/emu-config-probe/res/values/strings.xml`, `fixtures/apps/emu-config-probe/src/dev/acos/fixtures/emuconfigprobe/MainActivity.java`, `fixtures/apps/emu-config-probe/src/dev/acos/fixtures/emuconfigprobe/RelaunchActivity.java`, `scenarios/requested-orientation-rotate.yaml`, `scenarios/negative/requested-orientation-rotate-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
 | Named pair | `scenario:requested-orientation-rotate` PASS (`2774 ms`); `scenario:negative/requested-orientation-rotate-wrong` FAIL(pinned) with `ASSERTION_FAILED` (`3867 ms`) |
@@ -3132,7 +3132,7 @@ No release metric table update. The only timing recorded is the `0.25s` live Zyg
 | Item | Value |
 |---|---|
 | Branch | `v0100/finish-k0` |
-| Base | `d97db03ea88c81fe57e01ad1ac6de2c78bd8dd9b` (`origin/release/0.10.0`) |
+| Base | `77fc5a9e4c8d2c3ba78ad4e76ee448427ccb5350` (`origin/release/0.10.0`) |
 | Head | This commit (report committed with the scoped work) |
 | Scope files | `tools/keystore-k5b/run.sh`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/MainActivity.java`, `results/handoff/V0100/REPORT.md` |
 | Required tests | `keystore_module`: 5 passed, 0 failed; selected scenarios: `total=3 passed=2 pinned_failed=1 failed=0 false_pass=0 expectation_mismatch=0` (negative `ASSERTION_FAILED`); K5b phases: fidelity 45/45, xsession A 3/3 + B 8/8, explicit real 45/45, explicit off 2/2, inherited-on hazard 45/45, default off 2/2 |
@@ -3143,7 +3143,7 @@ No release metric table update. The only timing recorded is the `0.25s` live Zyg
 
 ### Summary
 
-The baseline K5b driver was broken because it still used the plain-DEX `acos-art run` vehicle. Commit `c1b2d18d7` removed `app-data` creation from `ArtRoot::new_run_dir`, and the plain-DEX launcher does not bind `/data/app-data`, so the probe provider install failed with `ProviderException: ACOS keystore: cannot create /data/app-data/dev.acos.fixtures.keystoreprobe/acos-keystore`. The driver now uses the real app path, `acos-art launch --apk fixtures/build/apps/keystore-probe.apk --until activity-resumed --service security.keystore:<real|off>`, with private per-phase data roots and the existing `run-exclusive.sh` + `guarded.sh` wrapper. The original baseline driver failure and manual baseline runs are preserved under `.cache/K0.RehuFM/before/`.
+The baseline K5b driver was broken because it still used the plain-DEX `acos-art run` vehicle. Commit `296acc2c8` removed `app-data` creation from `ArtRoot::new_run_dir`, and the plain-DEX launcher does not bind `/data/app-data`, so the probe provider install failed with `ProviderException: ACOS keystore: cannot create /data/app-data/dev.acos.fixtures.keystoreprobe/acos-keystore`. The driver now uses the real app path, `acos-art launch --apk fixtures/build/apps/keystore-probe.apk --until activity-resumed --service security.keystore:<real|off>`, with private per-phase data roots and the existing `run-exclusive.sh` + `guarded.sh` wrapper. The original baseline driver failure and manual baseline runs are preserved under `.cache/K0.RehuFM/before/`.
 
 The K5b condition table is re-established as 45 live fidelity checks (38 historical K5b/K5c checks + 4 existing checks + 3 new checks), 3 session-A checks, 8 cross-session B checks, and 2 default-off checks. Every check is required by name and count in `run.sh`; a missing, renamed, duplicate, truncated or extra check fails the phase. Historical counts are not treated as a current pass: the current driver reports 45/45, 3/3, 8/8 and 2/2 on the real app path.
 
@@ -3276,7 +3276,7 @@ All commands ran with `TMPDIR=/tmp`, `ACOS_ART_SLOTS=2`, private sockets, `sourc
 
 ### Before and after evidence
 
-- Before at base `fca1cbbcf0d6a174db3154fbc22df2f73e1367f4`: `test_run_metrics.py` had `4` tests (partial-baseline checks only); `test_metrics_truth.py` had `4` passing tests; `run-metrics.py` had no `modules` tier, no `--arm`, no manifest validation and no module report fields.
+- Before at base `8439b4543bafedebccc498e0ee72058fd55b3d4b`: `test_run_metrics.py` had `4` tests (partial-baseline checks only); `test_metrics_truth.py` had `4` passing tests; `run-metrics.py` had no `modules` tier, no `--arm`, no manifest validation and no module report fields.
 - After: `test_run_metrics.py` has `33` passing tests covering parser choices, invalid arm `invalid choice`, argument ranges, Host-mode rejection, manifest relative-path and hash validation, per-arm aggregation, required-sample completeness, first-use arm separation, PID/timing/verdict/label/concurrency/Host-cost rejection, identity/batch requirements and module publication refusal.
 - After: `test_metrics_truth.py` still passes `4/4`; `test-metrics-compare.py` still passes `65/65`; the guarded isolated dry run rejects `--arm invalid` with the exact `invalid choice` input error.
 
@@ -3290,7 +3290,7 @@ All commands ran with `TMPDIR=/tmp`, `ACOS_ART_SLOTS=2`, private sockets, `sourc
 
 - No release metric values, baselines, comparison thresholds or release publication behavior changed. The module report uses a separate schema and separate arm samples. Pure-Python test time is about `0.06 s`; the disposable `.cache/target` directory was removed after evidence collection.
 
-- Recovered the archived trial patch at its recorded base `8b0ad34ea80566121653dd3683623ae6f2cc3822` in a private disposable copy. `git apply --check` accepted `uncommitted.diff` (exit `0`). The raw patch, archive, status, probe and output were preserved outside Git under ignored `.cache/MG0-recovery/raw/`; the archived evidence source was not modified.
+- Recovered the archived trial patch at its recorded base `488648404f16df8f790470be637ec35c67265631` in a private disposable copy. `git apply --check` accepted `uncommitted.diff` (exit `0`). The raw patch, archive, status, probe and output were preserved outside Git under ignored `.cache/MG0-recovery/raw/`; the archived evidence source was not modified.
 - Ported only `tools/gms/fetch-microg.sh` from `new-files.tar` and added its README entry. All other reviewed hunks remain out of this branch: MG0B owns profile parsing, staging, schema/CLI/MCP, network rejection, LaunchMain metadata handling and gms tests; MG5 owns installed-pair identity and permission validation; MG6 owns scoped signature replies and status labels.
 - Copied the archived probe contents into ignored `.cache/` for MG1. Replaced the private SDK, `GMS_ROOT` and `PSL_JAR` fallbacks in the disposable `.cache/build-gms-fused.sh` with required `ANDROID_HOME`, `GMS_ROOT` and `PSL_JAR` values. No oracle or probe file is committed.
 - The fetcher pins the release tag, both asset names, package names, versionCode and versionName values, both APK SHA-256 digests, the release signer fingerprint and the LICENSE digest. It stages downloads in a sibling temporary directory and verifies signer, manifest package/version and SHA-256 for both APKs plus LICENSE before publishing files by atomic rename. On any check failure the existing cache is untouched.
@@ -3355,7 +3355,7 @@ The archived `LaunchMain.java` hunk replaces each bind-list `ProviderInfo.applic
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mi2` |
-| Base | `eb69065448cca3a87d782945870fb029aebc84f0` |
+| Base | `9e0b966cf2772437e45b0d9d0b0332381dcf687e` |
 | Scope | Live MI module workload sampler, manifest workload validation, sample validation, README workload contract and MA/MG8 test gate |
 | Changed files | `tools/bench/run-metrics.py`, `tools/bench/test_run_metrics.py`, `tools/README.md`, `results/handoff/V0100/REPORT.md` |
 | Acceptance | `test_run_metrics.py` 51 passed; `test_metrics_truth.py` 4 passed; `test-metrics-compare.py` 65 passed; `check-layout: ok`; `git diff --check` clean |
@@ -3386,7 +3386,7 @@ The archived `LaunchMain.java` hunk replaces each bind-list `ProviderInfo.applic
 
 ### Before and after evidence
 
-- Before at base `eb69065448cca3a87d782945870fb029aebc84f0`: `test_run_metrics.py` had `33` tests; `collect_module_samples` returned the explicit incomplete error `module workload sampling is not implemented`; there was no live Session cgroup sampler, PID start-time check, smaps capture, phase tagging, workload argv protocol or README workload contract.
+- Before at base `9e0b966cf2772437e45b0d9d0b0332381dcf687e`: `test_run_metrics.py` had `33` tests; `collect_module_samples` returned the explicit incomplete error `module workload sampling is not implemented`; there was no live Session cgroup sampler, PID start-time check, smaps capture, phase tagging, workload argv protocol or README workload contract.
 - After: `test_run_metrics.py` has `51` passing tests (`18` new). New tests cover manifest command hooks, missing-manifest runtime rejection, non-executable workloads, MI-only argv, missing PID, empty cgroups, recycled PID, duplicate PIDs (same and cross-Session), wrong cgroup membership, escaping cgroup paths, progress registration, smaps/CPU/wakeup capture, Host cost separation, cold/warm phase tagging, lifecycle peaks, negative timing, unpaired dispatch/callback IDs, retries, all-empty sample sets, absent modules, wrong labels, mode mismatch, mismatched arms and empty phase metrics.
 - After: `test_metrics_truth.py` still passes `4/4`; `test-metrics-compare.py` still passes `65/65`; layout and whitespace checks pass.
 
@@ -3431,7 +3431,7 @@ No production source or runtime change; only the K5b driver, the probe fixture, 
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mg2` |
-| Base | `4c05f1d64c20606332c67403d7b050a54ae7b94d` |
+| Base | `ad48e7cf940b30dc8b5b1666c6a0c1b90b9d87b8` |
 | Behavior tests | `9 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --test appops_checks`) |
 | Services lib tests | `485 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --lib`) |
 | Existing honesty test | `2 passed; 0 failed; 0 ignored` (`--test declared_honesty`) |
@@ -3489,7 +3489,7 @@ All builds and tests ran with private `ACOS_SESSION_SOCKET` and `ACOS_WEBVIEW_BR
 
 ### Before and after evidence
 
-Before at base `4c05f1d64c20606332c67403d7b050a54ae7b94d` (baseline `7` tests failed for the expected old behavior):
+Before at base `ad48e7cf940b30dc8b5b1666c6a0c1b90b9d87b8` (baseline `7` tests failed for the expected old behavior):
 
 - `grants_and_revocation_use_the_live_permission_store` failed with `left: 2 right: 0`: live `PermissionStore` grants were invisible because the service read an empty standalone list.
 - `coarse_fine_sensors_and_location_switches_use_real_grants` failed at `op 42 without grants` with `left: 0 right: 2`: op `41`/`42` were mapped to sensors and allowed; op `0`/`1` did not use real grants.
@@ -3523,7 +3523,7 @@ No release metric table update and no production performance claim. AppOps behav
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mg3` |
-| Base | `2f21d90e780bde35b7d108ddc3067be284780199` |
+| Base | `f162f41a6c9164424fdbc7d1df977ad519ea095f` |
 | Direct AppOps tests | `10 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --test appops_direct_notes`) |
 | MG2 AppOps tests | `9 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --test appops_checks`) |
 | Services lib tests | `485 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --lib`) |
@@ -3557,7 +3557,7 @@ All builds and tests used `source tools/dev/agent-env.sh`, `TMPDIR=/tmp`, privat
 
 ### Before and after evidence
 
-Before at base `2f21d90e780bde35b7d108ddc3067be284780199`, the baseline `6` appops tests failed for the expected missing behavior:
+Before at base `f162f41a6c9164424fdbc7d1df977ad519ea095f`, the baseline `6` appops tests failed for the expected missing behavior:
 
 - `sync_noted_app_op_round_trips_real_parcel_bytes` failed with `UnsupportedParcelable { class: "android.app.SyncNotedAppOp" }`.
 - `typed_sync_noted_app_op_reply_has_one_presence_marker` failed with `UnsupportedParcelable { class: "android.app.SyncNotedAppOp" }`.
@@ -3588,7 +3588,7 @@ No release metric table update and no production performance claim. `appops_dire
 ## K1 · Complete K5b software API fidelity
 
 | Branch | `v0100/finish-k1` |
-| Base | `173971d9e02d0b684f0ea38be95255066ae384b3` |
+| Base | `81b3ec5c41c5930e84cfe14cfd8eb894fc7b2853` |
 | Scope | Complete software AndroidKeyStore API fidelity in the guest JCA provider, fixture probe, K5b driver, named scenario pair, and this report |
 | Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` exit `0` (`1m05s`) |
 | Fixture APK | `fixtures/build/apps/keystore-probe.apk` built (`37267` bytes, sha256 `7a49dbbb9a4d5fbfb11d03571603cc8c0193eab56c23e1b3a5137ca889c55be6`) |
@@ -3647,7 +3647,7 @@ No release metric table update and no production performance claim. `appops_dire
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mg4` |
-| Base | `e114a4b69cbecc625501c5edd54e3f11f84b9edd` |
+| Base | `910b2ee0f1e1fd1bc3e7d884120141625030c424` |
 | Proxy AppOps tests | `10 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --test appops_proxy_notes`) |
 | MG3 direct AppOps tests | `10 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --test appops_direct_notes`) |
 | MG2 AppOps tests | `9 passed; 0 failed; 0 ignored` (`cargo test -p acos-services --test appops_checks`) |
@@ -3688,7 +3688,7 @@ All builds, tests and scenarios used `source tools/dev/agent-env.sh`, `TMPDIR=/t
 
 ### Before and after evidence
 
-Before at base `e114a4b69cbecc625501c5edd54e3f11f84b9edd`, all `10` baseline `appops_proxy_notes` tests failed for the expected missing behavior: proxy calls returned `UnsupportedAndroidApi`, and `AttributionSource` / `MessageSamplingConfig` parcelables were unsupported.
+Before at base `910b2ee0f1e1fd1bc3e7d884120141625030c424`, all `10` baseline `appops_proxy_notes` tests failed for the expected missing behavior: proxy calls returned `UnsupportedAndroidApi`, and `AttributionSource` / `MessageSamplingConfig` parcelables were unsupported.
 
 After:
 
@@ -3714,7 +3714,7 @@ No release metric table update and no production performance claim. `appops_prox
 ## K2 · Make K5b persistence atomic and fail closed
 
 | Branch | `v0100/finish-k2` |
-| Base | `f4cd48dd51ff499cad6e1f175bd3a025eae15008` |
+| Base | `e3e0002ac5086b03e9daf3e8770d54a490060542` |
 | Scope | Atomic, fail-closed software keystore persistence, fixture probe checks, K5b driver, named scenario pair, and this report |
 | Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` exit `0` (`18.46s` incremental) |
 | Fixture APK | `fixtures/build/apps/keystore-probe.apk` (`45459` bytes, sha256 `039308bee6fb3a0a74b8974859018fc4f7c0440f7591792ce96054bfd0c37456`) |
@@ -3768,7 +3768,7 @@ No release metric table update and no production performance claim. `appops_prox
 
 ## MEDIA · First-use auto-attach for `media.session` (`v0100/finish-media`)
 
-| Branch | `v0100/finish-media` from `2f21d90e780bde35b7d108ddc3067be284780199` (same base as the `release/0.10.0` finish line) |
+| Branch | `v0100/finish-media` from `f162f41a6c9164424fdbc7d1df977ad519ea095f` (same base as the `release/0.10.0` finish line) |
 | Behavior | First valid `ISessionManager.createSession` on a default detached handle attaches `media.session` as `scripted` once per Session; explicit `off`, `stub`, `scripted`, manual attach and explicit detach stay honored |
 | Auto label | `auto = "first media.session transaction"` in status and verdict rows |
 | New tests | `crates/acos-services/tests/media_session_first_use.rs`: `11 passed; 0 failed; 0 ignored` |
@@ -3856,7 +3856,7 @@ No release metric table update and no production performance claim. Raw replay o
 
 | Item | Result |
 |---|---|
-| Branch / base | `v0100/finish-mp` from `24da4ef44386b687cf4dc616be4ebfe484eefee7` |
+| Branch / base | `v0100/finish-mp` from `78e923f0f7ae898e38fdec3b4001f63da49475d1` |
 | Implementation | `media.session` now serves `getQueueTitle`, `getQueue` (null), `getExtras`, `getSessionInfo`, and `getLaunchPendingIntent` (null); `setQueueTitle` and `setExtras` store raw framework values and notify controller callbacks |
 | Module tests | `crates/acos-services/tests/media_session_module.rs`: `13 passed; 0 failed; 0 ignored` |
 | First-use tests | `crates/acos-services/tests/media_session_first_use.rs`: `11 passed; 0 failed; 0 ignored` |
@@ -3951,7 +3951,7 @@ Vinyl Music Player 1.11.0 (`e387f130f269d64334882bc71a4c8610124cf53f8312b91568b0
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mg0b` |
-| Base | `24da4ef44386b687cf4dc616be4ebfe484eefee7` |
+| Base | `78e923f0f7ae898e38fdec3b4001f63da49475d1` |
 | Scope | `Profile::Microg` parsing, validated module selection, launch staging resolution, closed scenario/MCP surfaces, provider `ApplicationInfo` metadata copy fix; activation fails closed until MG5/MG6 |
 | Behavior tests | `release_guard cargo test -p acos-services --test gms_module` → `52 passed; 0 failed; 0 ignored` (`45` before, `7` new tests) |
 | Protocol tests | `release_guard cargo test -p acos-protocol --lib` → `147 passed; 0 failed; 0 ignored` |
@@ -4022,7 +4022,7 @@ All build, test, generator and layout commands used `source tools/dev/agent-env.
 
 | Item | Result |
 |---|---|
-| Base | `37b7ad1c20e2108da9baa9c8cef7b624c5c3683c` (`origin/release/0.10.0`) |
+| Base | `8bf85c8026d1d7fb3fa251e5e8bd46639d81b70d` (`origin/release/0.10.0`) |
 | Branch | `v0100/finish-mp-verify` |
 | System fixtures | `permissioncontroller.apk` `16865` bytes (`566b77abb3d98d4b13d45cd49ebffb550054d9af2eb0dca8eab529c4365f8391`), `systemui.apk`, `launcher.apk`, `settings.apk`, `media-probe.apk` (`16787` bytes, `b4dd3134d278897b5f36b1380d9b20ed905d776210c4a56e7552005ec7e4f668`) |
 | Release build | Success (`1m 03s`) for `acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`; `acos` SHA-256 `b4af4c266be78c7f3adc33f6968c35ee5aee1d723821dee0919868d244b7f97b` |
@@ -4037,7 +4037,7 @@ All build, test, generator and layout commands used `source tools/dev/agent-env.
 ### Commands
 
 ```bash
-git checkout -B v0100/finish-mp-verify 37b7ad1c20e2108da9baa9c8cef7b624c5c3683c
+git checkout -B v0100/finish-mp-verify 8bf85c8026d1d7fb3fa251e5e8bd46639d81b70d
 ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh
 ln -sfn /home/user/acos/.cache/webview .cache/webview
 ACOS_APP_ONLY="permissioncontroller systemui launcher settings media-probe" \
@@ -4118,7 +4118,7 @@ The explicit live verification used one `run-exclusive.sh` + `guarded.sh` invoca
 |---|---|
 | Slice | U4 |
 | Branch | `v0100/finish-u4` |
-| Base | `24da4ef44386b687cf4dc616be4ebfe484eefee7` |
+| Base | `78e923f0f7ae898e38fdec3b4001f63da49475d1` |
 | Head | This commit (report committed with the scoped work) |
 | Changed files | `crates/acos-services/src/atms.rs`, `crates/acos-art/src/launch.rs`, `crates/acos-services/tests/requested_orientation.rs`, `fixtures/apps/proc-a` manifest/layout/strings/`ProcAActivity.java`, `fixtures/apps/proc-b` manifest/layout/strings/`ProcBActivity.java`, `scenarios/orientation-restore.yaml`, `scenarios/negative/orientation-restore-wrong.yaml`, `scenarios/orientation-secondary.yaml`, `results/handoff/V0100/REPORT.md` |
 | Named tests | `cargo test -p acos-services --test requested_orientation`: `21 passed; 0 failed; 0 ignored` (baseline before fix: `18 passed; 3 failed`) |
@@ -4177,7 +4177,7 @@ No release metric table update and no performance claim. Raw evidence remains lo
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mg5` |
-| Base | `78c5a1e42388c00a03728f7cd110942810c00090` |
+| Base | `16d428fa1bbfec4ffdb02677831121b3fa92884a` |
 | Scope | `gms.rs`, `pms.rs`, `permissions.rs`, `tests/gms_module.rs`, new `tests/microg_identity.rs`, regenerated `docs/MODULES.md` |
 | Behavior tests | `release_guard cargo test -p acos-services --test microg_identity` → `9 passed; 0 failed; 0 ignored` |
 | Existing module tests | `release_guard cargo test -p acos-services --test gms_module` → `52 passed; 0 failed; 0 ignored` |
@@ -4237,7 +4237,7 @@ All build, test, generator and layout commands used `source tools/dev/agent-env.
 |---|---|
 | Slice | T2 |
 | Branch | `v0100/finish-t2` |
-| Base | `246d84b91ad5101f56b1cc30ce80473db5384861` |
+| Base | `e68ca355637527fa5ad7f803f92316ae9b3124ff` |
 | Head | This commit (report committed with the scoped work) |
 | Changed files | `crates/acos-art/src/launch.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-art/src/activity_theme_tests.rs`, `crates/acos-art/src/network_join_tests.rs`, `fixtures/apps/theme-config-probe/AndroidManifest.xml`, `fixtures/apps/theme-config-probe/res/values/colors.xml`, `fixtures/apps/theme-config-probe/res/values/styles.xml`, `fixtures/apps/theme-config-probe/src/dev/acos/fixtures/themeconfigprobe/MainActivity.java`, `fixtures/apps/theme-config-probe/src/dev/acos/fixtures/themeconfigprobe/AlphaActivity.java`, `fixtures/apps/theme-config-probe/src/dev/acos/fixtures/themeconfigprobe/BetaActivity.java`, `scenarios/activity-theme-override.yaml`, `scenarios/negative/activity-theme-override-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
 | Targeted unit tests | `acos-art --lib activity_theme_tests`: `2 passed; 0 failed`; `secondary_command_joins_primary_network_only_when_network_is_real`: `1 passed; 0 failed` |
@@ -4299,7 +4299,7 @@ Raw run outputs, fixture APK, scenario artifacts, and session scratch are archiv
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mg6` |
-| Base | `78407d77001446bff979805bf14fffed1922b6d6` |
+| Base | `5c68059470dd918043d328130ef933d5abde3078` |
 | Scope | `pms.rs`, `modules/gms.rs`, `module.rs`, `tests/gms_module.rs`, `tests/microg_identity.rs`, new `tests/microg_signature_scope.rs` |
 | New behavior tests | `release_guard cargo test -p acos-services --test microg_signature_scope` → `5 passed; 0 failed; 0 ignored` |
 | Existing module tests | `release_guard cargo test -p acos-services --test gms_module` → `52 passed; 0 failed; 0 ignored` |
@@ -4362,7 +4362,7 @@ No release metric table or baseline changed. Scoped reply logic runs only on `ge
 |---|---|
 | Slice | K2A PASS |
 | Branch | `v0100/finish-k2a` |
-| Base | `988f0ec7d57a0406600505e8b807825da40954b7` |
+| Base | `7bfff4d574ffcd0e01a9c33f58e84f47bf53c975` |
 | Head | This commit (report committed with scoped work) |
 | Changed files | `crates/acos-services/Cargo.toml`, `crates/acos-services/src/modules/keystore.rs`, `crates/acos-services/tests/keystore_owner.rs`, `crates/acos-art/src/launch.rs`, `crates/acos-art/src/session_data.rs`, `results/handoff/V0100/REPORT.md` |
 | Owner tests | `cargo test -p acos-services --test keystore_owner`: `10 passed; 0 failed; 0 ignored` |
@@ -4425,7 +4425,7 @@ The new `keystore_owner.rs` target covers opt-in startup and lazy vault creation
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-u-fix` |
-| Base | `00a44f4e7ac14aa477f98bf259e15d407ac061a3` (`origin/release/0.10.0`) |
+| Base | `ea7d352aeb7114cc43c64c45079442308c846126` (`origin/release/0.10.0`) |
 | Scope | `crates/acos-services/src/atms.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-services/src/modules/location.rs`, `crates/acos-services/tests/requested_orientation.rs`, `crates/acos-services/tests/location_module.rs` |
 | Unit tests | `requested_orientation` → `23 passed; 0 failed; 0 ignored`; `location_module` → `13 passed; 0 failed; 0 ignored` |
 | Release build | `release_build` → exit 0 (`Finished release profile [optimized] target(s) in 23.78s`) |
@@ -4495,7 +4495,7 @@ No release metric table or baseline changed. Orientation resolution now uses the
 | Item | Result |
 |---|---|
 | Slice | U acceptance after corrective `U-fix`; branch `v0100/finish-u-fix` |
-| Base | `00a44f4e7ac14aa477f98bf259e15d407ac061a3` |
+| Base | `ea7d352aeb7114cc43c64c45079442308c846126` |
 | App pins | Open Camera 1.57 `4a9c6d8c98d536e8858bb15c15aa405124e4190a23fe641e6e53cbeb35a930d9`; RunnerUp 2.11.0.1 `aea035d36c59cb7c88ad88a42f507054125cd18b97b06e5ce0b4b82ecf771824` |
 | App result | Both `works` in compat sweep and explicit live runs with fresh state, real visible UI, and app UI taps |
 | Rotation scenarios | 3 positive pairs PASS and 3 negatives `FAIL(pinned)` `ASSERTION_FAILED`; `ok=True total=6 passed=3 pinned_failed=3 failed=0 false_pass=0` |
@@ -4513,7 +4513,7 @@ Dispatch: `v0.10.0` finish slice MG1 (r2), branch `v0100/finish-mg1-r2`.
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mg1-r2` |
-| Base | `00a44f4e7ac14aa477f98bf259e15d407ac061a3` (`origin/release/0.10.0`) |
+| Base | `ea7d352aeb7114cc43c64c45079442308c846126` (`origin/release/0.10.0`) |
 | Scope | `crates/acos-services/src/modules/gms.rs`, `crates/acos-services/src/pms.rs`, `crates/acos-services/src/permissions.rs`, `crates/acos-services/tests/microg_identity.rs` |
 | Service test batch | `release_guard cargo test -p acos-services --test microg_identity --test microg_signature_scope --test gms_module --test appops_checks --test appops_direct_notes --test appops_proxy_notes` → `99 passed; 0 failed; 0 ignored` |
 | New behavior tests | `4` added tests in `microg_identity.rs` (`13` total in that target) |
@@ -4580,8 +4580,8 @@ Dispatch: `v0.10.0` finish slice MG7 (fused location updates), branch `v0100/fin
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mg7` |
-| Base | `6afed5e52fad7a3a9aa69b5c4e42e27ab1173b54` (`origin/release/0.10.0`) |
-| Head (code) | `a90749c993f5b3ca7cddd5f6bfaed7b1559b20e2` |
+| Base | `385e8a59f5902d322697c732e71b1bdb1d0a5aaa` (`origin/release/0.10.0`) |
+| Head (code) | `0da10ac61281bb187910f843cb1344735d7787e8` |
 | Scope | `crates/acos-services/src/parcelable.rs`, `crates/acos-services/tests/parcelable.rs`, `results/handoff/V0100/REPORT.md` |
 | Parcelable tests | `cargo test -p acos-services --lib parcelable` → `3 passed`; `--test parcelable` → `18 passed` |
 | Service test batch | `microg_identity` `13`, `microg_signature_scope` `5`, `gms_module` `52` passed; `0 failed` |
@@ -4631,7 +4631,7 @@ No release metric table or baseline changed. The WorkSource codec adds fixed par
 |---|---|
 | Slice | K2B PASS |
 | Branch | `v0100/finish-k2b` |
-| Base | `69b3900c062e15b88ec9e9681a99eb98fe778eb6` |
+| Base | `90e8354cfa208cda4b824f76b47e650b3753a033` |
 | Head | This commit (report committed with scoped work) |
 | Changed files | `crates/acos-services/src/modules/keystore.rs`, `crates/acos-services/tests/keystore_owner.rs`, `crates/acos-art/guest/java/dev/acos/art/SoftwareKeyStore.java`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/MainActivity.java`, `scenarios/keystore-owner.yaml`, `scenarios/negative/keystore-owner-wrong.yaml`, `docs/MODULES.md`, `results/handoff/V0100/REPORT.md` |
 | Owner tests | `cargo test -p acos-services --test keystore_owner`: `15 passed; 0 failed; 0 ignored` |
@@ -4676,8 +4676,8 @@ Dispatch: `v0.10.0` finish slice MG7N (verify negative twins, isolation, and FCM
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mg7n` |
-| Base | `b2088e81609235f7f79eb96503fef04bd89be4c6` (`origin/release/0.10.0`) |
-| Head (code) | `b2088e81609235f7f79eb96503fef04bd89be4c6` (no product code change) |
+| Base | `ef321c046af3b9cc899eb63dbe35467665ec9e77` (`origin/release/0.10.0`) |
+| Head (code) | `ef321c046af3b9cc899eb63dbe35467665ec9e77` (no product code change) |
 | Scope | `results/handoff/V0100/REPORT.md` only; probe, YAML controls, and pair driver remain outside Git under `.cache/` and are archived |
 | Named behavior tests | `microg_identity` `13`, `microg_signature_scope` `5`, `gms_module` `52` passed; `0` failed |
 | Negative twins | `absent` `22/22`, `untrusted` `22/22`, `denied` `21/21`, `session-denied` `19/19`, `disabled` `21/21` passed |
@@ -4753,7 +4753,7 @@ Finish slice `MR-fix-rust`: resolve Astra 6.3 medium `MR-code` findings #1, #2 a
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mr-fix-rust` |
-| Base | `8919b0744f6f92bf386f62db51132c75ba46d99b` |
+| Base | `009ef591fcffe2aab33f09b5c0240b76b2cb0eca` |
 | Head | This commit (report committed with the scoped work) |
 | Scope | Findings #1, #2 and #8 only in `crates/acos-services`; no edits to `tools/bench/*`, keystore or `keystore-probe` |
 | Targeted integration tests | `105 passed; 0 failed` (`appops_checks` `9`, `appops_direct_notes` `10`, `appops_proxy_notes` `12`, `gms_module` `52`, `microg_identity` `17`, `microg_signature_scope` `5`) |
@@ -4802,7 +4802,7 @@ Dispatch: `v0.10.0` review fix slice SJ-fix-extras. It fixes Astra 6.3 medium `S
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-sj-fix-extras` |
-| Base | `8919b0744f6f92bf386f62db51132c75ba46d99b` (`origin/release/0.10.0`) |
+| Base | `009ef591fcffe2aab33f09b5c0240b76b2cb0eca` (`origin/release/0.10.0`) |
 | Changed files | `crates/acos-services/src/extras.rs`, `crates/acos-services/src/registry.rs`, `crates/acos-services/tests/disable_dynamic_shortcuts.rs` |
 | Finding #1 | Descriptor-relative storage walk with `rustix::fs`: `open`/`openat` `O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC`, `mkdirat`, `fstat` UID check, and `fchmod` on verified fd. No pathname create or chmod remains. |
 | Finding #2 | `StorageService` and `ShortcutService` receive live `Arc<Mutex<PmsState>>` from `registry.rs`. Storage and shortcut mutations authenticate `calling_uid()` through `PmsState::packages_for_uid` or user-0 root/system. |
@@ -4861,7 +4861,7 @@ No release metric table, baseline, module count or startup path changed. `Storag
 |---|---|
 | Slice | K2C PASS |
 | Branch | `v0100/finish-k2c` |
-| Base | `e2f4debecd71a39bbf45370b5909091e17b052a8` (`origin/release/0.10.0`) |
+| Base | `232aa919e6749bd5f2e604002615bc15b05015b4` (`origin/release/0.10.0`) |
 | Head | This commit (report committed with scoped work) |
 | Changed files | `Cargo.lock`, `crates/acos-services/Cargo.toml`, `crates/acos-services/src/modules/keystore.rs`, `crates/acos-services/tests/keystore_owner.rs`, `crates/acos-art/guest/java/dev/acos/art/SoftwareKeyStore.java`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`, `tools/keystore-k5b/run.sh`, `results/handoff/V0100/REPORT.md` |
 | Rust tests | `cargo test -p acos-services --test keystore_owner --test keystore_module`: `19 + 5 = 24 passed; 0 failed; 0 ignored` (owner tests grew from 15 to 19) |
@@ -4901,7 +4901,7 @@ tools/verify/check-layout.sh && git diff --check                # ok / exit 0
 
 ### Before and after evidence
 
-- **Before (base `e2f4deb`):** owner had lifecycle and metadata only; owner-backed `GuardCipher`/`GuardSignature`/`GuardMac` refused crypto with K2C `InvalidKeyException`; legacy scenarios `keystore-software`, `keystore-software-limits` and `keystore-atomic-write` expected guest-readable `entries.properties` backing and were expected to fail per K2B report.
+- **Before (base `232aa91`):** owner had lifecycle and metadata only; owner-backed `GuardCipher`/`GuardSignature`/`GuardMac` refused crypto with K2C `InvalidKeyException`; legacy scenarios `keystore-software`, `keystore-software-limits` and `keystore-atomic-write` expected guest-readable `entries.properties` backing and were expected to fail per K2B report.
 - **During K2C (first preserved failure):** the first owner-mode fidelity launch ran 53 passing checks, then failed at `fidelity.k1.cipher.rsa_oaep_import` (`BadPaddingException: RSA decryption failed`) because OAEP used MGF1 SHA-1 while Conscrypt uses the same digest as the OAEP digest (`SHA-256`). After aligning `rsa_mgf1_md` with the OAEP digest, fidelity reached `100/100`. The existing failure evidence is in `/tmp/opencode/k2c-fidelity-test2/launch.json` and the final raw launch is archived under `/home/user/acos-evidence/v0100/K2C/fidelity/`.
 - **After:** `fidelity` `100/100` with host vault mode `700`, record mode `600`, no group/world entries and no guest `app-data` backing; `xsession` A `3/3`, B `8/8`, A alive during B `yes`, copied app-data contains no keystore material, and B cannot reach A's host vault path; all four other K5b phases pass. All 7 named scenarios pass or pin-fail correctly: positive `keystore-owner`, `keystore-software`, `keystore-software-limits`, `keystore-atomic-write` PASS; negative twins fail with `ASSERTION_FAILED` (`log assertion did not hold`). Owner Rust tests grew from 15 to 19 and cover AES GCM/CBC/CTR/ECB, HMAC RFC 4231 vectors, RSA PKCS#1/OAEP/PKCS#1/PSS/NONE signatures, EC NONE/SHA-1/256/384/512 signatures, refusals, validity, cross-package/cross-PID binding, abort, stale generations, rotate/delete/overwrite cleanup, client death and no secret leakage.
 - **Owner memory:** `acos.keystore` is an in-process Binder service inside the Session Controller, not a separate daemon. The sampled `acos-art` launcher held `17,648 kB` RSS (`VmHWM 17,648 kB`, 7 threads) with one `bwrap` guest child; the sample is in `/home/user/acos-evidence/v0100/K2C/owner_memory.txt`.
@@ -4921,7 +4921,7 @@ tools/verify/check-layout.sh && git diff --check                # ok / exit 0
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mr-fix-bench` |
-| Base | `8919b0744f6f92bf386f62db51132c75ba46d99b` |
+| Base | `009ef591fcffe2aab33f09b5c0240b76b2cb0eca` |
 | Scope | Astra review findings `#3`, `#4`, `#5`, `#6` (blockers) and `#7`, `#9` (should-fix) in `tools/bench/run-metrics.py` and tests |
 | Files | `tools/bench/run-metrics.py`, `tools/bench/test_run_metrics.py`, `tools/README.md`, `results/handoff/V0100/REPORT.md` |
 | Unit tests | `python3 tools/bench/test_run_metrics.py`: `63 passed; 0 failed` (12 new tests) |
@@ -4966,7 +4966,7 @@ tools/verify/check-layout.sh && git diff --check                # ok / exit 0
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mr-fix-bench-r2` |
-| Base | `ceb3c21908de1d284454150b9e468ba97a6c6137` |
+| Base | `1ade968b56aa0f62a2d8d7f07f9fc80622968d14` |
 | Scope | Astra `MR-code` re-check blockers A and B and malformed-arm should-fix in `tools/bench/run-metrics.py` and tests |
 | Files | `tools/bench/run-metrics.py`, `tools/bench/test_run_metrics.py`, `tools/README.md`, `results/handoff/V0100/REPORT.md` |
 | Unit tests | `python3 tools/bench/test_run_metrics.py`: `71 passed; 0 failed` (8 new tests) |
@@ -5009,7 +5009,7 @@ tools/verify/check-layout.sh && git diff --check                # ok / exit 0
 |---|---|
 | Slice | K3 PASS |
 | Branch | `v0100/finish-k3` |
-| Base | `d64f9b10bd90756c7f1c6469f3da0cbe090b8f57` (`origin/release/0.10.0`) |
+| Base | `02d6d3999b72fa30205058b786a9ad189a7a5b05` (`origin/release/0.10.0`) |
 | Head | This commit (report committed with scoped work) |
 | Changed files | `crates/acos-services/src/modules/keystore.rs`, `crates/acos-services/tests/keystore_owner.rs`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`, `tools/keystore-k5b/run.sh`, `tools/keystore-k5b/summarise.py`, `scenarios/keystore-isolation.yaml`, `scenarios/negative/keystore-isolation-wrong.yaml`, `results/handoff/V0100/REPORT.md` |
 | Rust tests | `cargo test -p acos-services --test keystore_module --test keystore_owner`: `5 + 26 = 31 passed; 0 failed; 0 ignored` (owner tests grew from 19 to 26: 5 K3 behavior tests plus 2 child-process helper entries) |
@@ -5040,7 +5040,7 @@ tools/verify/check-layout.sh && git diff --check                # ok / exit 0
 
 ### K3 acceptance evidence
 
-| Case | Before (base `d64f9b1`) | After |
+| Case | Before (base `02d6d39`) | After |
 |---|---|---|
 | K0 fidelity matrix | K2C `100/100` | `fidelity` still `100/100`; exact 100-name allowlist unchanged |
 | Simultaneous Sessions | K2C xsession A `3/3`, B `8/8` | xsession A `3/3`, B `9/9`; B also refuses A's vault directory path; host `/home` absent; A vault removed after exit |
@@ -5085,13 +5085,13 @@ Dispatch: `v0.10.0` review fix slice SJ-fix-art. It resolves Astra 6.3 medium `S
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-sj-fix-art` |
-| Base | `36a4c8dcb7c2ba3478500465790a85d09a184ae5` (`origin/release/0.10.0`) |
+| Base | `e08a022dff1a8601d9fd85969e7903513f21898e` (`origin/release/0.10.0`) |
 | Head | This commit (report committed with the scoped work) |
 | Changed files | `crates/acos-art/src/zygote_prod.rs`, `crates/acos-art/src/launch.rs`, `crates/acos-art/src/session_data.rs`, `crates/acos-art/src/orientation_deferred_tests.rs`, `results/handoff/V0100/REPORT.md` |
 | Finding #4 | Zygote denial probe now passes derived sibling view paths and asserts exact per-denial errnos plus readable host sentinels and symlink target. |
 | Finding #6 | Deferred secondary orientation targets are reconciled on every drain; ready deferred work survives an empty new queue and stale/superseded generations are dropped. |
 | Finding #7 | Orphan `.storage`/`.keystore-vault` sweep skips live owners, removes dead-owner orphans immediately, keeps the 60 s age gate when no owner exists, and removes the dead owner only after all orphan siblings are gone. |
-| Finding #8 | Pre-T2 runtime `246d84b91` with the same `theme-config-probe.apk` (`c853f9817f9eed1eeb19aa141a2799a9c4d64e0f6905816f7cfcef05525d8659`) fails both theme scenarios identically to the current base. Scenario assertions were not edited. |
+| Finding #8 | Pre-T2 runtime `e68ca3556` with the same `theme-config-probe.apk` (`c853f9817f9eed1eeb19aa141a2799a9c4d64e0f6905816f7cfcef05525d8659`) fails both theme scenarios identically to the current base. Scenario assertions were not edited. |
 | Finding #9 | Measured U orientation restoration, T2 theme-environment byte delta, and X storage mount/disk cost. Raw evidence is under `/home/user/acos-evidence/v0100/SJ-fix-art/`. |
 | Unit tests | `release_guard cargo test -p acos-art --lib` → `319 passed; 0 failed; 1 ignored` |
 | Live Zygote child | `real_z2fork_child_mounts_only_its_package_and_landlock_denies_escape` → `1 passed; 0 failed` under real `z2fork.so` inside `bwrap` |
@@ -5130,7 +5130,7 @@ Dispatch: `v0.10.0` review fix slice SJ-fix-art. It resolves Astra 6.3 medium `S
 ### Finding #8 evidence (T2 theme attribution)
 
 - Current base run: `release_scenarios "scenario:theme-config-probe,scenario:theme-service-ctl"` produced `theme-config-probe` step 2 failure `expected ... "night=false mode=1 cb=1 ..."`, got `... cb=0 ...`; `theme-service-ctl` failed its final log assertion. Raw report and artifacts are archived under `/home/user/acos-evidence/v0100/SJ-fix-art/t2/theme-head-workability.json` and `.cache/verify/20261221T135216Z/`.
-- Pre-T2 runtime run: a temporary detached worktree at `246d84b91ad5101f56b1cc30ce80473db5384861` was built in release mode for `acos-cli` and `acos-art`, linked to the shared prerequisites, and given the same rebuilt `theme-config-probe.apk` (`c853f9817f9eed1eeb19aa141a2799a9c4d64e0f6905816f7cfcef05525d8659`). Both scenarios failed identically: `theme-config-probe` reported `cb=0` at step 2, and `theme-service-ctl` logged `onCreate night=false`, `onConfigurationChanged night=true cb=1`, `onConfigurationChanged night=false cb=2` against expected `cb=2` and `cb=3`. Raw JSON and logcat are under `/home/user/acos-evidence/v0100/SJ-fix-art/t2/pre-t2-*`.
+- Pre-T2 runtime run: a temporary detached worktree at `e68ca355637527fa5ad7f803f92316ae9b3124ff` was built in release mode for `acos-cli` and `acos-art`, linked to the shared prerequisites, and given the same rebuilt `theme-config-probe.apk` (`c853f9817f9eed1eeb19aa141a2799a9c4d64e0f6905816f7cfcef05525d8659`). Both scenarios failed identically: `theme-config-probe` reported `cb=0` at step 2, and `theme-service-ctl` logged `onCreate night=false`, `onConfigurationChanged night=true cb=1`, `onConfigurationChanged night=false cb=2` against expected `cb=2` and `cb=3`. Raw JSON and logcat are under `/home/user/acos-evidence/v0100/SJ-fix-art/t2/pre-t2-*`.
 - The temporary worktree was removed after the run. The theme scenario assertions remain unchanged.
 
 ### Finding #9 measurements
@@ -5198,7 +5198,7 @@ No release metric table, baseline, module count, or startup-path baseline change
 |---|---|
 | Slice | K4 PASS |
 | Branch | `v0100/finish-k4` |
-| Base | `0b32c1534d8be503efea9d3b44be979a864e78de` (`origin/release/0.10.0`) |
+| Base | `b369f90eede04b13147d8888b56c4118991c2dbc` (`origin/release/0.10.0`) |
 | Head | This commit (report committed with scoped work) |
 | Changed files | `crates/acos-services/src/module.rs`, `crates/acos-services/src/modules/auto_attach.rs`, `crates/acos-services/src/modules/keystore.rs`, `crates/acos-services/tests/keystore_module.rs`, `crates/acos-services/tests/keystore_owner.rs`, `crates/acos-art/src/launch.rs`, `crates/acos-art/src/lib.rs`, `crates/acos-art/src/panel_touch_tests.rs`, `crates/acos-art/src/zygote_prod.rs`, `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-art/guest/java/dev/acos/art/SoftwareKeyStore.java`, `research/zygote-proto/shim/z2fork.c`, `fixtures/apps/keystore-probe/src/dev/acos/fixtures/keystoreprobe/KeystoreProbe.java`, `scenarios/keystore-first-use.yaml`, `scenarios/negative/keystore-first-use-wrong.yaml`, `scenarios/keystore-off.yaml`, `scenarios/negative/security-keystore-off-wrong.yaml`, `tools/keystore-k5b/run.sh`, `docs/AGENT_GUIDE.md`, `docs/MODULES.md`, `docs/explorer/explorer.html`, `results/handoff/V0100/REPORT.md` |
 | Rust tests | `release_guard cargo test -p acos-services --test keystore_module`: `9 passed; 0 failed` (4 new K4 tests + 5 existing); `--test keystore_owner`: `26 passed; 0 failed`; `--test modules_doc`: `2 passed; 0 failed`; acos-art `resolve_keystore_env_handles_real_explicit_off_and_inherited`: `1 passed`; `zygote_session_launcher_publishes_keystore_mode_on_off_auto`: `1 passed` |
@@ -5271,7 +5271,7 @@ No release metric table, baseline, module count, or startup-path baseline change
 |---|---|
 | Slice | K5 PASS |
 | Branch | `v0100/finish-k5` |
-| Base | `a3c35939dc942da0cff48b234b7e98bf96407d6a` (`origin/release/0.10.0`) |
+| Base | `5e622f58184bea82ac3631df8c5a68df05b18ea1` (`origin/release/0.10.0`) |
 | Head | This commit (report committed with scoped work) |
 | Changed files | `results/handoff/V0100/REPORT.md` |
 | Proof scope | Evidence and report only; no Rust or Java product code changed |
@@ -5376,7 +5376,7 @@ No release metric table, baseline, module count, or startup-path baseline change
 
 ## KR-fix-media · Media auth, shared-UID first use, launch-intent refusal, cost measurements, explorer (`v0100/finish-kr-fix-media`)
 
-Base: `89611ef69897c537163832ee893500278dbc7c0d`. Branch: `v0100/finish-kr-fix-media`. This slice resolves Astra review findings #3, #2 (`module.rs`), #12, #8, and #13 (explorer).
+Base: `2e50fde132a8c58813fc598c29cf4d9abfc4df07`. Branch: `v0100/finish-kr-fix-media`. This slice resolves Astra review findings #3, #2 (`module.rs`), #12, #8, and #13 (explorer).
 
 | Item | Result |
 |---|---|
@@ -5442,7 +5442,7 @@ No release metrics table, baseline, module count, or startup path changed. Measu
 |---|---|
 | Slice | PASS for Finding A; Finding B documented residual |
 | Branch | `v0100/finish-sj-fix-peer` |
-| Base | `a3c35939dc942da0cff48b234b7e98bf96407d6a` (`origin/release/0.10.0` at dispatch) |
+| Base | `5e622f58184bea82ac3631df8c5a68df05b18ea1` (`origin/release/0.10.0` at dispatch) |
 | Head | This commit (report committed with scoped work) |
 | Changed files | `crates/acos-parcel/src/registry.rs`, `crates/acos-parcel/src/lib.rs`, `crates/acos-binder-peer/src/peer.rs`, `crates/acos-binder-peer/src/serve.rs`, `crates/acos-binder-peer/src/lib.rs`, `crates/acos-binder-peer/tests/authorized_processes.rs` (new), `crates/acos-art/src/launch.rs`, `crates/acos-art/src/lib.rs`, `crates/acos-art/src/network_join_tests.rs`, `crates/acos-art/src/zygote_prod.rs`, `research/zygote-proto/shim/z2fork.c`, `crates/acos-services/src/extras.rs`, `crates/acos-services/src/atms.rs`, `crates/acos-services/src/host.rs`, `crates/acos-services/tests/disable_dynamic_shortcuts.rs`, `crates/acos-services/tests/requested_orientation.rs`, `docs/internals/decisions.md`, `results/handoff/V0100/REPORT.md` |
 | Peer tests | `release_guard cargo test -p acos-binder-peer`: `84 passed; 0 failed; 0 ignored` across 9 test binaries; new `tests/authorized_processes.rs` has `3 passed; 0 failed` |
@@ -5475,7 +5475,7 @@ All heavy commands used the slice's guard wrappers, private sockets, and only th
 
 ### Finding A: before and after
 
-**Before (base `a3c35939dc942da0cff48b234b7e98bf96407d6a`):**
+**Before (base `5e622f58184bea82ac3631df8c5a68df05b18ea1`):**
 
 - The peer served every process over a shared socket path. Frame fields supplied `sender_euid`/`sender_pid`, and the guest supplied package and tag values.
 - `extras.rs` granted `caller_is_root_or_system` implicit authority for uid `0` and system uid `1000`; `caller_owns_package` had no verified nonzero uid gate. `disableShortcuts` accepted uid `0`.
@@ -5531,7 +5531,7 @@ No release metric table, baseline, module count, or startup-path baseline change
 
 ## KR-fix-keystore · Keystore owner auth, durability, OAEP, typed rotation, costs, activation (`v0100/finish-kr-fix-keystore`)
 
-Base: `3186b4abdebc6aca33bbd9ee9766537e4c789246` (contains `KR-fix-media` and the `module.rs` shared-UID first-use fix). Dispatch base: `89611ef69897c537163832ee893500278dbc7c0d`. Branch: `v0100/finish-kr-fix-keystore`. This slice resolves Astra KR findings #1, #2 (keystore owner), #4, #5, #6, #7, #8, #9, #10, and #11.
+Base: `3d6813f00d4f9aff5630d1140b5fe05a07ba9317` (contains `KR-fix-media` and the `module.rs` shared-UID first-use fix). Dispatch base: `2e50fde132a8c58813fc598c29cf4d9abfc4df07`. Branch: `v0100/finish-kr-fix-keystore`. This slice resolves Astra KR findings #1, #2 (keystore owner), #4, #5, #6, #7, #8, #9, #10, and #11.
 
 | Item | Result |
 |---|---|
@@ -5614,7 +5614,7 @@ No release metrics table, baseline, module count, or startup path changed. Measu
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-kr-fix-keystore-r2` |
-| Base | `cdf8548c8f231bc59cebd089be1f5db259451e6d` |
+| Base | `91db5ac59b5ecfc402e09ebc2b64edfbcc455d28` |
 | Keystore tests | `keystore_module` `10 passed; 0 failed; 0 ignored`; `keystore_owner` `34 passed; 0 failed; 0 ignored` |
 | Release build | `cargo build --release -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview` exit `0` (`1m 08s` initial, `7.18s` final incremental) |
 | Fixture APK | `fixtures/build/apps/keystore-probe.apk` `49555` bytes, sha256 `991532b0150da086c1bf122bba5128c842f7659ef3ea3449b150e2f7978d3277` |
@@ -5670,7 +5670,7 @@ No release metric table or performance baseline changed. No production performan
 | Item | Result |
 |---|---|
 | Slice | `SJ-fix-peer-r2` on branch `v0100/finish-sj-fix-peer-r2` |
-| Base | `c24c1bc6383dda69021dcb47f78962c70e9202c8` |
+| Base | `8db92db5e851ef0fb464c7f2eeab7adb2c7f4fbf` |
 | Scope | Close Astra SJ+XR final re-check Finding A for Host Zygote sessions |
 | Fix 1: listener placement | Host Zygote primary listener is `<session>/peer/peer.sock`; secondary `/dev/socket` cannot see it. Live smoke bind is `/sessions/0/peer/peer.sock -> /data/acos-launch.sock`. |
 | Fix 2: strict identity and PID binding | Strict `resolve_tag` rejects missing or non-positive `expected_pid`. Keeper-confirmed host PID is written to private `expected_pid`, acknowledged, then `binds` is published. Strict `Peer::caller_identity` uses only `verified_uid`; no ATMS fallback. |
@@ -5797,8 +5797,8 @@ No release metric table, baseline, module count, or startup-path baseline change
 
 | Item | Result |
 |---|---|
-| Branch / base | `v0100/finish-ma` at `5f2fe951d04403a42b1f5c4acbcbebf33472be94` |
-| Reference commit | `1441c20863b05f81aa84aa569c60e65e40a2fd09` |
+| Branch / base | `v0100/finish-ma` at `98d19d1b1ff52facde4ef314d165214e942e3be1` |
+| Reference commit | `07dad7acb4575f19ebf02b24138b4909483d97b6` |
 | Canonical batches | 4/4 PASS, in order: `media/c1`, `media/c5`, `keystore/c1`, `keystore/c5` |
 | Samples | 5/5 valid reps for each arm in each batch (100 valid module samples) |
 | Contract checks | `.complete==true`, `.isolation=="container"`, `.errors==[]`, `.off_work==0` for all four batches |
@@ -5935,7 +5935,7 @@ Raw JSON and stderr captures are at `/home/user/acos-evidence/v0100/MA/negative/
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mg8` |
-| Base | `50e28999330114b5b51bfd93f0a0961ac4e376c3` |
+| Base | `a732c01d162cb75e4c57a47c6c211ab4b7e0402f` |
 | Head | This commit (report only) |
 | Scope | 12 isolated container batches: 5 GMS arms, 30 fresh reps per arm at `c=1` and `c=5` |
 | Batch contract | All 12 batches PASS: `complete=true isolation=container errors=[] failures=[] off_work=0 egress_attempts=0 retries=0` |
@@ -6055,7 +6055,7 @@ Every batch has 25 valid samples (5 reps x 5 arms), and all 12 batches are archi
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-mg9` |
-| Base | `149597e0531a59e92c683cd19c7545e6f5e1bfa8` |
+| Base | `0a50b93c2f7e09968426c12c21ecde9ea77b98e4` |
 | Head | This commit (docs and report) |
 | Scope | Publish the exact opt-in microG contract, separate first-use disclosures, and explorer updates in release docs |
 | Docs-only change | Yes. No Rust, Java, runner, or fixture changes |
@@ -6116,9 +6116,9 @@ Following the Astra 6.3 (`medium`) `MR-docs` delta review (`.cache/v0100/reviews
 
 | Item | Result |
 |---|---|
-| Base | `df8ddf127f873a2c8d87bfd8aebabd009ea498e6` (`origin/release/0.10.0`) |
+| Base | `3b229fb223e8ae8a992586e2972e0f0ba74f752d` (`origin/release/0.10.0`) |
 | Branch | `v0100/finish-q-fix-media` |
-| Root cause | `KR-fix-media` (`8a3cb3206`) made `ISession.setLaunchPendingIntent` (code `7`) refuse every non-null `PendingIntent` with `UNSUPPORTED_ANDROID_API`. Q then failed Fossify Music Player 1.8.6 and Plain 3.3.25 at `PlaybackService.onCreate` / `MediaSession.setSessionActivity`. |
+| Root cause | `KR-fix-media` (`73f98612b`) made `ISession.setLaunchPendingIntent` (code `7`) refuse every non-null `PendingIntent` with `UNSUPPORTED_ANDROID_API`. Q then failed Fossify Music Player 1.8.6 and Plain 3.3.25 at `PlaybackService.onCreate` / `MediaSession.setSessionActivity`. |
 | Fix | Store the `IIntentSender` strong binder from a non-null launch `PendingIntent` with a host reference (`GuestRefs::hold`), replay it through `getLaunchPendingIntent`, clear/release on null, overwrite, `destroySession` and module detach, and reject malformed presence/binder payloads with `BadRequest`. |
 | Wire contract | AOSP API 34 `ISession.aidl` / `ISessionController.aidl`: nullable `PendingIntent` is one `int` presence marker plus `PendingIntent.writeToParcel` (one `writeStrongBinder`). `getLaunchPendingIntent` is `ISessionController` transaction code `8` in the AIDL/framework (code `37` is `getRatingType`); the fix uses code `8`. |
 | Before | Q: Fossify Music Player 1.8.6 `crash`/`APP_CRASHED` (`UnsupportedOperationException: android.media.session.ISession code 7 ... setLaunchPendingIntent cannot represent a non-null PendingIntent`); Plain 3.3.25 `crash`/`APP_CRASHED` with the same code `7` refusal. |
@@ -6197,7 +6197,7 @@ Raw logs and outputs: `/home/user/acos-evidence/v0100/Q-fix-media/logs/`, replay
 
 | Item | Result |
 |---|---|
-| Base | `976078975d8c4b7912d76ebb1b3f008212788208` (`origin/release/0.10.0`, includes `Q-fix-media` and all three review gates GO) |
+| Base | `dcc0db7e65011261c0414493f79166d856750c03` (`origin/release/0.10.0`, includes `Q-fix-media` and all three review gates GO) |
 | Branch | `v0100/finish-q-r2` |
 | Scope | 50-app integrated release replay with default services; **no product, fixture, runner, classifier, or threshold changes** |
 | Runner self-test | `python3 tools/compat/test_run_app_set.py`: `98 tests OK` |
@@ -6208,7 +6208,7 @@ Raw logs and outputs: `/home/user/acos-evidence/v0100/Q-fix-media/logs/`, replay
 | All 50 count | **37 works, 10 crash, 2 degraded, 1 launched** — **target 42/50 missed by 5** |
 | 49 public rows count | **36 works, 10 crash, 2 degraded, 1 launched** (private row is RefApp control, `works`) |
 | S-baseline / original sweep | 22 works, 26 crash, 1 degraded, 1 launched (public 49: 21 works) |
-| Q run-1 comparison (`ca408190a`, preserved untouched) | 34 works, 12 crash, 3 degraded, 1 launched (public 49: 33 works); Q-r2 adds 3 works (Plain 3.3.25, Fossify Music Player 1.8.6, OpenTracks v4.29.0) and loses 0; all 34 Q run-1 works remain `works` |
+| Q run-1 comparison (`b322a5660`, preserved untouched) | 34 works, 12 crash, 3 degraded, 1 launched (public 49: 33 works); Q-r2 adds 3 works (Plain 3.3.25, Fossify Music Player 1.8.6, OpenTracks v4.29.0) and loses 0; all 34 Q run-1 works remain `works` |
 | Promotions vs S-baseline | **15** (14 `crash`→`works`, 1 `degraded`→`works`); 1 baseline work restored vs Q run-1 (OpenTracks) |
 | Lost prior works | **0** vs S-baseline and **0** vs Q run-1 |
 | Mandatory 5 apps | **5/5 `works`** — Element X, Fossify Music Player 1.8.6, Open Camera, Wire, RunnerUp |
@@ -6300,13 +6300,13 @@ Special-cause notes: **Vinyl** still reaches `MusicService.onCreate` and fails l
 ### Target miss, release decision, and limitations
 
 - **Target miss:** raw default integrated replay is **37/50 works (74.0%)**, public **36/49 (73.5%)**, versus the aspirational **42/50 (84%)** target: **miss by 5**. There are 15 net promotions vs S-baseline and 0 lost prior works (Q run-1's 34 works all remain works; OpenTracks is restored). No classifier threshold, explicit service flag, fixture, or runner was altered. The remaining 13 non-working apps (10 crash, 2 degraded, 1 launched) still need a release decision; this slice does not treat the missing 42/50 target as a pass.
-- **Q run-1 before-evidence:** `/home/user/acos-evidence/v0100/Q/` stays preserved untouched (`34/50 works`, `4/5` mandatory due to the `setLaunchPendingIntent` regression on `ca408190a`). Q-r2 evidence is separate under `/home/user/acos-evidence/v0100/Q-r2/`.
+- **Q run-1 before-evidence:** `/home/user/acos-evidence/v0100/Q/` stays preserved untouched (`34/50 works`, `4/5` mandatory due to the `setLaunchPendingIntent` regression on `b322a5660`). Q-r2 evidence is separate under `/home/user/acos-evidence/v0100/Q-r2/`.
 - **Evidence handling:** 10 valid batches were persisted under `/home/user/acos-evidence/v0100/Q-r2/run/` with per-batch logs/manifests/JSON/`.ok` and scratch session artifacts copied under `run/compat-run/<pid>/`. The run used the worktree's real `.cache/compat-run` directory (no evidence symlink), so screenshot confinement was not triggered.
 - **No product changes:** only this report was committed on `v0100/finish-q-r2`. Raw sweep, logs, binaries, and scratch remain local outside Git. No performance claim is made beyond measured launch/first-frame fields. The worktree target `.cache/target` is cleaned after evidence collection.
 
 ## CW-1
 
-Branch `v0100/cw-runner-index` from `f0354c23177853845120f19fa09f5b51f160217d` (`origin/release/0.10.0`). Scope: `tools/compat/run-app-set.py`, `tools/compat/test_run_app_set.py` and this section. No Rust, guest or classifier code changed.
+Branch `v0100/cw-runner-index` from `576c8a4273d0c7c9fe3ef9cbfb8e3193003b790a` (`origin/release/0.10.0`). Scope: `tools/compat/run-app-set.py`, `tools/compat/test_run_app_set.py` and this section. No Rust, guest or classifier code changed.
 
 ### Summary
 
@@ -6364,7 +6364,7 @@ Raw evidence is outside Git in the lead archive, `v0100/CW-1/`.
 
 ## CW-5
 
-Branch `v0100/cw-audio-dispatchers` from `bfc8e15c5c672ed2f8ddb8c003ca201d53367713` (`origin/release/0.10.0`). Scope: `crates/acos-services/src/misc.rs`, the new `crates/acos-services/tests/audio_dispatchers.rs` and this section.
+Branch `v0100/cw-audio-dispatchers` from `56a3b62e0dc0e8bd41eab82963ad3027517b0895` (`origin/release/0.10.0`). Scope: `crates/acos-services/src/misc.rs`, the new `crates/acos-services/tests/audio_dispatchers.rs` and this section.
 
 ### Summary
 
@@ -6427,7 +6427,7 @@ Raw evidence is outside Git in the lead archive, `v0100/CW-5/`.
 
 | Item | Result |
 |---|---|
-| Base | `f0354c23177853845120f19fa09f5b51f160217d` |
+| Base | `576c8a4273d0c7c9fe3ef9cbfb8e3193003b790a` |
 | ReadYou 0.16.2 | `crash` → **`works`**. A live run past the notification dialog shows its own `Welcome` screen |
 | AnkiDroid 2.25.3 | `crash` → runner says `works`, but **do not count it**: the launched screen is LeakCanary's, not AnkiDroid's (see below) |
 | Vinyl Music Player 1.11.0 | still `crash`: the `appwidget` NPE is gone, the next cause is `NameNotFoundException: android` |
@@ -6480,7 +6480,7 @@ The replay used `tools/compat/run-app-set.py` with the pinned `apps.tsv`, `--tim
 
 ## CW-4 · Clear the task for `NEW_TASK | CLEAR_TASK` (`v0100/cw-clear-task`)
 
-BASE `f0354c23177853845120f19fa09f5b51f160217d`. Raw evidence: `/home/user/acos-evidence/v0100/CW-4/` (outside Git).
+BASE `576c8a4273d0c7c9fe3ef9cbfb8e3193003b790a`. Raw evidence: `/home/user/acos-evidence/v0100/CW-4/` (outside Git).
 
 | Item | Result |
 |---|---|
@@ -6548,7 +6548,7 @@ Protect the guest `ACOSLAUNCH`/`ACOSPROBE` streams from an app that calls `dup2(
 
 | Item | Result |
 |---|---|
-| Base / branch | `f0354c23177853845120f19fa09f5b51f160217d` / `v0100/cw-dup-stdio` |
+| Base / branch | `576c8a4273d0c7c9fe3ef9cbfb8e3193003b790a` / `v0100/cw-dup-stdio` |
 | VLC 3.7.2 | before `crash`/`NO_FRESH_FRAME`; after `works`, 2 taps OK, `guest_exit=0` |
 | `stdio-dup2-redirect` | before `NO_FRESH_FRAME`; after `pass`; negative twin `fail`/`ASSERTION_FAILED` |
 | Host Zygote (`ACOS_ART_ZYGOTE=on`) | `counter` `pass` before and after; the new pair moves from `NO_FRESH_FRAME` to its expected results |
@@ -6614,7 +6614,7 @@ Raw evidence stays outside Git in `~/acos-evidence/v0100/CW-2/`.
 
 ## CW-6 · Dead previous Activity, `@bool` manifest values, `startActivityIfNeeded` (`v0100/cw-finish-and-bool`)
 
-BASE `7288eab387f3b89f2e46c4a4af0f2755c6e21ce5`. Raw evidence: `/home/user/acos-evidence/v0100/CW-6/` (outside Git).
+BASE `ee215abfc1f7d15644b478e7ff0941a35c8dba23`. Raw evidence: `/home/user/acos-evidence/v0100/CW-6/` (outside Git).
 
 | Item | Result |
 |---|---|
@@ -6711,7 +6711,7 @@ ce2aee819627e33da873da03693c0c4aca4b629e5626571c5b94e97820aafeb1  acos-webview
 
 | Item | Result |
 |---|---|
-| Base | `60c5025af6a237692978f2479b5fa744d360e552` |
+| Base | `915abcb864f39b5bf414f5c7c45abe5a98d5af96` |
 | Review closed | Astra 6.3 `CW-WAVE2-ASTRA.md`: B1, B2, B3, S1, S2, S3 (plus N1 archive completeness) |
 | Changed files | 22 (19 modified + 2 new scenarios + `REPORT.md`) |
 | Replays (7 apps) | 6/6 target/control `works` (ReadYou, K-9 Mail, VLC, KeePassDX, Money Manager Ex, Jitsi Meet); AnkiDroid honestly `degraded`/`GUEST_EXITED` |
@@ -6769,7 +6769,7 @@ b05b179ded89a0c7ddd368046e2b7ed6ed22abe4ebca55d0fd3387c6882f6b6d  acos-netd
 
 | Item | Result |
 |---|---|
-| Base | `93a2ab3d048704b92d51054bbfe45648945ec4ed` |
+| Base | `f96f63d144b0e2dce575684d294f01ae10364fdb` |
 | Review closed | Astra 6.3 `CW-WAVE2-RECHECK-ASTRA.md`: **B4** (overlapping finishes resuming a retired predecessor) |
 | Changed files | `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `crates/acos-art/src/service_control_hot_attach_tests.rs`, `results/handoff/V0100/REPORT.md` |
 | Raw evidence | `/home/user/acos-evidence/v0100/CW-FIX-B4/` (outside Git) |
@@ -6811,8 +6811,8 @@ e00bb74f4fd84e53cfac643b2fa0a78b0d9b3bec3a90713d0ff3e57b164e508e  dex/classes.de
 
 | Item | Result |
 |---|---|
-| Base | `eb11a8a916dabb34df805b19c9c0a831d0cc49ba` |
-| Trigger | `Q-r3` sweep (`3b43b5f89`, archived untouched at `/home/user/acos-evidence/v0100/Q-r3/`) hit 41/50 works with 1 regression: **Markor 2026.10.0** (`works` → `crash/APP_CRASHED`, `IAppWidgetService` code 17 `notifyAppWidgetViewDataChanged` in `onPause` after `CW-3` registered `appwidget`) |
+| Base | `a59bd165e19932ac43b357517d32d14aa9c1a842` |
+| Trigger | `Q-r3` sweep (`c51a5d605`, archived untouched at `/home/user/acos-evidence/v0100/Q-r3/`) hit 41/50 works with 1 regression: **Markor 2026.10.0** (`works` → `crash/APP_CRASHED`, `IAppWidgetService` code 17 `notifyAppWidgetViewDataChanged` in `onPause` after `CW-3` registered `appwidget`) |
 | Changed files | `crates/acos-services/src/extras.rs`, `crates/acos-services/tests/cw3_absent_queries.rs`, `results/handoff/V0100/REPORT.md` |
 | Raw evidence | `/home/user/acos-evidence/v0100/Q-fix-appwidget/` (outside Git) |
 
@@ -6847,7 +6847,7 @@ b05b179ded89a0c7ddd368046e2b7ed6ed22abe4ebca55d0fd3387c6882f6b6d  acos-netd
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-q-r4` |
-| Base | `05381973f20deb7d5fe41b4c6efd3f99f4da2c88` (`origin/release/0.10.0`, includes `Q-fix-appwidget`) |
+| Base | `4b7e2797140ed9e06a28099c5ed3fdaaf66cecc2` (`origin/release/0.10.0`, includes `Q-fix-appwidget`) |
 | Changed files | `results/handoff/V0100/REPORT.md` only |
 | Raw evidence | `/home/user/acos-evidence/v0100/Q-r4/` (outside Git; prior `sweep/`, `Q/`, `Q-r2/`, `Q-r3/` untouched) |
 | Runner unit tests | `python3 tools/compat/test_run_app_set.py`: Ran 104 tests in 23.481s, OK (`Q-tests.log`) |
@@ -6876,7 +6876,7 @@ b05b179ded89a0c7ddd368046e2b7ed6ed22abe4ebca55d0fd3387c6882f6b6d  acos-netd
 ### Commands
 
 ```bash
-git fetch origin release/0.10.0 && git checkout -B v0100/finish-q-r4 05381973f20deb7d5fe41b4c6efd3f99f4da2c88
+git fetch origin release/0.10.0 && git checkout -B v0100/finish-q-r4 4b7e2797140ed9e06a28099c5ed3fdaaf66cecc2
 ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh
 ln -sfn /home/user/acos/.cache/webview .cache/webview
 source tools/dev/agent-env.sh
@@ -6931,7 +6931,7 @@ Freeze release candidate for ACOS v0.10.0 on branch `v0100/finish-r`.
 | Item | Result |
 |---|---|
 | Branch | `v0100/finish-r` |
-| Base | `91d10b5da3f609cd1a4dde751e24d0e716718184` (`origin/release/0.10.0`) |
+| Base | `1869423ce129c83169e31739a941299e1b685b98` (`origin/release/0.10.0`) |
 | Changed files | `Cargo.toml`, `Cargo.lock`, `tools/build/build-negative-apps.sh`, `STATUS.md`, `docs/explorer/explorer.html`, `docs/explorer/TODO.md`, `results/release/v0.10.0-NOTES.md` (new), `results/release/v0.10.0-TRACKER.md`, `results/handoff/V0100/REPORT.md` |
 | Scope | Version, negative fixture builder, release notes, tracker, status, explorer and this report only; no Rust/C/Java runtime changes |
 | Release build | `release_build` exit 0 (`Finished release profile [optimized] target(s) in 1m 10s`); existing warnings only (`release-build.log`) |
@@ -6947,7 +6947,7 @@ Freeze release candidate for ACOS v0.10.0 on branch `v0100/finish-r`.
 ### Commands
 
 ```bash
-git fetch origin release/0.10.0 && git checkout -B v0100/finish-r 91d10b5da3f609cd1a4dde751e24d0e716718184
+git fetch origin release/0.10.0 && git checkout -B v0100/finish-r 1869423ce129c83169e31739a941299e1b685b98
 ACOS_NO_GUARD_BUILD=1 bash tools/dev/link-worktree-prereqs.sh
 ln -sfn /home/user/acos/.cache/webview .cache/webview
 source /tmp/opencode/r-env.sh   # agent-env + CARGO_TARGET_DIR + sockets + finish_capacity/release_guard/release_build/release_docs
@@ -6991,7 +6991,7 @@ tools/verify/check-layout.sh
 - `results/release/v0.10.0-NOTES.md` covers WebView navigation/popups/cache, battery 20/25 thresholds, broadcast identity/policy, labelled scripted FCM, emulator controls, Q-r4 results (42/50 works = 84.0%; 41/49 public = 83.7%; 5/5 mandatory; 10/10 controls; 0 lost; Markor regression and `Q-fix-appwidget`; OpenTracks retry preservation; AnkiDroid honest `degraded`; remaining 8 non-works), orientation U1-U4/U-fix, themes T1-T2 and `@bool`, first-use `media.session`/`security.keystore` costs with the withdrawn shared-root `c=5` disclosure, Session-private storage X with no unrestricted shared storage claim, `gms: microg` contract and MG0B/MG1-MG9 costs, review gates, OSS-AUDIT as a separate preparation release, and L/M/G pending on the frozen SHA.
 - `results/release/v0.10.0-TRACKER.md` marks the completed slices, Wave 2 CW-1..CW-6/CW-FIX/CW-FIX-B4, Q-r3, `Q-fix-appwidget`, Q-r4, and R freeze; owner decisions Option B Wave 2, OSS-AUDIT separate prep release, and `net.wifi` off by default are preserved.
 - `STATUS.md` records the v0.10.0 release candidate facts. `docs/explorer/TODO.md` and `docs/explorer/explorer.html` state the v0.10.0 snapshot and feature coverage; the explorer keeps every `repo_refs`, flow source, and excerpt path valid on disk.
-- No release metrics baseline or isolated metrics result is claimed in R. L (lead regression), M (isolated metrics vs v0.9.1), and G (final review) remain pending on frozen SHA `91d10b5da3f609cd1a4dde751e24d0e716718184`.
+- No release metrics baseline or isolated metrics result is claimed in R. L (lead regression), M (isolated metrics vs v0.9.1), and G (final review) remain pending on frozen SHA `1869423ce129c83169e31739a941299e1b685b98`.
 
 ### Evidence archive
 
@@ -7001,9 +7001,9 @@ tools/verify/check-layout.sh
 
 | Item | Result |
 |---|---|
-| Base | `4b461416dad37298d37a0739f17d161addc8a053` |
+| Base | `2daff4f384aa33ee1590aa1ac45c735be7386c68` |
 | Trigger | `L` run 1 (preserved at `/home/user/acos-evidence/v0100/L/`) failed `acos-cli` `cr1fix_window_relayout`: `multiwindow-split` step 3 expected `"config changes=1"` at launch, observed `"idle"` |
-| Root cause | Commit `996b8141e` (slice B) added `applyDisplayBounds()` to `LaunchMain.displayConfiguration()` so `windowConfiguration` bounds are initialized before `Activity.onCreate()`, matching AOSP and eliminating the spurious launch-time `onConfigurationChanged` (`cb=1`). Three legacy `two-activity` scenarios still asserted the pre-slice-B spurious launch callback (`1` / `2` / `3` / `4` instead of `"idle"` / `1` / `2` / `3`) |
+| Root cause | Commit `d37917558` (slice B) added `applyDisplayBounds()` to `LaunchMain.displayConfiguration()` so `windowConfiguration` bounds are initialized before `Activity.onCreate()`, matching AOSP and eliminating the spurious launch-time `onConfigurationChanged` (`cb=1`). Three legacy `two-activity` scenarios still asserted the pre-slice-B spurious launch callback (`1` / `2` / `3` / `4` instead of `"idle"` / `1` / `2` / `3`) |
 | Changed files | `scenarios/multiwindow-split.yaml`, `scenarios/multiwindow-freeform.yaml`, `scenarios/w15-two-activity.yaml`, `results/handoff/V0100/REPORT.md` (zero runtime or fixture changes) |
 | Verification | `cargo test -p acos-cli --test cr1fix_window_relayout` `2 passed; 0 failed`; `acos verify --engine art` passed 5/5: `multiwindow-split`, `multiwindow-freeform`, `w15-two-activity`, `multiwindow-two-activity`, `initial-display-bounds` |
 | Raw evidence | `/home/user/acos-evidence/v0100/L-fix-initial-config/` (outside Git) |
@@ -7012,7 +7012,7 @@ tools/verify/check-layout.sh
 
 | Item | Result |
 |---|---|
-| Base | `7cbfe07e41af0d89b5fa661ec6ad8d940b8031c7` (`origin/release/0.10.0`) |
+| Base | `8ce603a7635e82e4b5343bde093f248969fe05df` (`origin/release/0.10.0`) |
 | Fix 1 | `WebViewChromiumCore.java`: added `runOnViewExecutor()` to drop/ignore tasks when `!mCreated` or the worker is shut down, and recreate the executor in `resetCancelledAdoption()` after `adoptTarget()` called `destroy()`. `webview-closed-popup` now `pass`; `negative/webview-closed-popup-crashed` now `FAIL(pinned)` with `ASSERTION_FAILED` |
 | Fix 2 | `crates/acos-webview/src/server.rs`: removed `#[cfg(debug_assertions)]` from the `ACOS_WEBVIEW_TEST_RELEASE_GATE` check. `wv_fix_b::closing_popup_during_adoption_with_no_cache_never_returns_internal` passes in release and debug |
 | Fix 3 | `tools/build/apk_append.py`: normalize added entry paths by dropping `.` segments (`arc == "."` or `./` becomes root-relative). `camerax-probe.apk` and `rn-hello.apk` have 0 `./` entries (`classes.dex` at root; RN has `classes.dex`, `classes2.dex`, `classes3.dex`) |
@@ -7048,7 +7048,7 @@ No PR was opened for this slice.
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/l-fix-peer-appops` from `origin/release/0.10.0` (`7cbfe07e41af0d89b5fa661ec6ad8d940b8031c7`) |
+| Branch | `v0100/l-fix-peer-appops` from `origin/release/0.10.0` (`8ce603a7635e82e4b5343bde093f248969fe05df`) |
 | Scope | Fix three regressions in `acos-netd`, `acos-art`, `acos-binder-peer`, and `acos-services` declared AppOps PID checks; strict PID auth and `CW-FIX-B4` finish handoff invariants preserved |
 | Changed files | `crates/acos-netd/src/main.rs`, `crates/acos-art/src/{launch.rs,lib.rs,session.rs,spike_net.rs,network_join_tests.rs}`, `crates/acos-binder-peer/native/{binder_driver.c,driver_test.c}`, `crates/acos-services/src/declared.rs`, `crates/acos-services/tests/appops_proxy_notes.rs`, `results/handoff/V0100/REPORT.md` |
 | Unit tests | `acos-netd` 17 passed; `acos-binder-peer` 89 passed; `acos-services` appops tests 33 passed (9 + 10 + 14); `acos-art --lib` 322 passed, 1 ignored |
@@ -7096,7 +7096,7 @@ Scenarios passed: `net-check`, `net-network-real`, `net-network-offline`, `net-s
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/l-fix-astra` from `origin/release/0.10.0` (`166fa102b2cb46628c4f5283cffdea643599707d`) |
+| Branch | `v0100/l-fix-astra` from `origin/release/0.10.0` (`98f5baccaddc6a01f273d0409c4b54167ebeadee`) |
 | Scope | Close 4 P1 + 3 P2 findings from `/home/user/acos/.cache/v0100/reviews/L-FIXES-ASTRA.md`; correct `## L-FIX-1` report claims |
 | Changed files | `crates/acos-art/src/{launch.rs,lib.rs,session.rs,spike_net.rs,network_join_tests.rs,relay_pid_tests.rs}`, `crates/acos-binder-peer/native/{binder_driver.c,driver_test.c}`, `crates/acos-netd/src/main.rs`, `crates/acos-services/src/declared.rs`, `crates/acos-services/tests/appops_proxy_notes.rs`, `fixtures/apps/webview-provider/src/com/android/webview/chromium/WebViewChromiumCore.java`, `fixtures/apps/webview-settings-probe/src/dev/acos/fixtures/webviewsettings/MainActivity.java`, `scenarios/webview-adopt-ready.yaml`, `tools/build/{apk_append.py,test_apk_append.py}`, `results/handoff/V0100/REPORT.md` |
 | Unit tests | `acos-netd` 20 passed; `acos-binder-peer` 89 passed; `acos-services` appops tests 33 passed (14 + 10 + 9); `acos-art --lib` 326 passed, 1 ignored; `test_apk_append.py` 3 passed |
@@ -7154,7 +7154,7 @@ Scenario evidence: 13 pass and 1 expected pinned fail across 14 runs (`net-check
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/g-fix-apk-hash` from `origin/release/0.10.0` (`d04598b0e83e31283b0a456f7eaadd95745926c2`) |
+| Branch | `v0100/g-fix-apk-hash` from `origin/release/0.10.0` (`78432d8676d816ca139f3ae2f5700d90fdb20881`) |
 | Scope | Regression R1: `InstalledPackage::from_opened` computed a full-file SHA-256 of every APK at each record build |
 | Fix | `InstalledPackage.file_sha256` is now `Option<[u8; 32]>`. It is `Some` only if the manifest package is `com.google.android.gms` or `com.android.vending` (`gms::is_microg_package`) |
 | Changed files | `crates/acos-services/src/pms.rs`, `crates/acos-services/tests/{microg_identity.rs,microg_signature_scope.rs}`, `results/handoff/V0100/REPORT.md` |
@@ -7187,7 +7187,7 @@ Scenario evidence: 13 pass and 1 expected pinned fail across 14 runs (`net-check
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/g-fix-emu-bcast` from `origin/release/0.10.0` (`d04598b0e83e31283b0a456f7eaadd95745926c2`) |
+| Branch | `v0100/g-fix-emu-bcast` from `origin/release/0.10.0` (`78432d8676d816ca139f3ae2f5700d90fdb20881`) |
 | Scope | S1–S6 and N8 of `G-REV-2-BROADCAST-FCM-EMU-OPUS.md`, all closed |
 | Unit tests | `acos-netd` 20 passed; `acos-services` 1485 passed, 2 ignored (123 groups); `acos-art --lib` 328 passed, 1 ignored; `acos-cli` failure tests 24 passed; `acos-mcp` docs, guide and argument tests 19 passed |
 | Failing-first proof | With each fix removed, the new or changed test for that finding fails for the expected reason (`red-netd.log`, `red-services.log`, `red-art.log`) |
@@ -7238,7 +7238,7 @@ Replace the matching text in `results/release/v0.10.0-NOTES.md`:
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/g-fix-webview` from `release/0.10.0` (`d04598b0e83e31283b0a456f7eaadd95745926c2`) |
+| Branch | `v0100/g-fix-webview` from `release/0.10.0` (`78432d8676d816ca139f3ae2f5700d90fdb20881`) |
 | Scope | Findings F1 to F7 of Opus review `G-REV-1`, and one older broker stall that the new teardown scenario exposed |
 | Changed areas | `crates/acos-webview` (`view.rs`, `server.rs`, `cdp.rs`, tests), WebView provider, `webview-probe` fixture, 2 scenarios with negative twins, test opt-out list, WebView notes |
 | Release build | `acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`: exit 0 |
@@ -7282,8 +7282,8 @@ Replace the matching text in `results/release/v0.10.0-NOTES.md`:
 
 | Item | Result |
 |---|---|
-| Branch | `v0100/finish-l-r3` from frozen `origin/release/0.10.0` (`f5dd92a7b77dd2898a4ce907f4d8961f8b0d718d`) |
-| Status | **BLOCKED** by `check:status` in Tier 0 and Tier 1: `STATUS.md` records HEAD `91d10b5da`, 15 commits behind `f5dd92a7b` (max 3). No product, fixture, runner, classifier, or scenario files changed |
+| Branch | `v0100/finish-l-r3` from frozen `origin/release/0.10.0` (`7a271c7d1a46c707773a82fc4c176d4021c30cba`) |
+| Status | **BLOCKED** by `check:status` in Tier 0 and Tier 1: `STATUS.md` records HEAD `1869423ce`, 15 commits behind `7a271c7d1` (max 3). No product, fixture, runner, classifier, or scenario files changed |
 | Changed files | `results/handoff/V0100/REPORT.md` only (this section) |
 | Release build | Pass (`acos-cli`, `acos-art`, `acos-mcp`, `acos-netd`, `acos-webview`) |
 | Fixture builds | Pass: `build-apps.sh`, `service-provider`, `build-negative-apps.sh`, `build-dogfood-apps.sh`, `build-camerax-probe.sh`, `build-rn-hello.sh` + `debug`, `build-fixtures.sh`, `fixtures/build-hostile-probe.sh`. `camerax-probe.apk`, `rn-hello.apk`, `rn-debug.apk` have 0 `./` entries |
@@ -7299,7 +7299,7 @@ Replace the matching text in `results/release/v0.10.0-NOTES.md`:
 | Full `scenario:*` sweep | `297 PASS`, `205 FAIL(pinned)`, `2 FAIL` (baseline-only non-default), `1 UNSUPPORTED` (declared), `0 skipped`, `0 false_pass`, `0 expectation_mismatch` |
 | Determinism | `webview-fair` 6/6 (sweep run 1 + rounds 2–6), `webview-pinch-clamp` 5/5 (sweep run 1 + rounds 2–5) |
 | Mandatory 7 apps | **7/7 `works`**: 5 mandatory apps + Markor + K-9 Mail, pinned SHA-256 matched |
-| Diff/layout hygiene | `git diff --check 1bf2e253a...HEAD` empty; `tools/verify/check-layout.sh` -> `check-layout: ok`; `git diff --check` empty |
+| Diff/layout hygiene | `git diff --check 23e250b6b...HEAD` empty; `tools/verify/check-layout.sh` -> `check-layout: ok`; `git diff --check` empty |
 | Raw evidence | `/home/user/acos-evidence/v0100/L-r3/` (outside Git; includes `verify/`, `mandatory7/`, logs, JSON reports, hashes) |
 
 ### Blocking failure (`check:status`, Tier 0 and Tier 1)
@@ -7307,10 +7307,10 @@ Replace the matching text in `results/release/v0.10.0-NOTES.md`:
 Both `tools/verify/workability.sh --tier 0/1 --profile release --no-build` runs fail the `check:status` item with:
 
 ```text
-status-check: FAIL: STATUS.md HEAD 91d10b5da is 15 commits behind git HEAD f5dd92a7b77dd2898a4ce907f4d8961f8b0d718d (max 3)
+status-check: FAIL: STATUS.md HEAD 1869423ce is 15 commits behind git HEAD 7a271c7d1a46c707773a82fc4c176d4021c30cba (max 3)
 ```
 
-`STATUS.md` still claims `HEAD 91d10b5da` (release candidate freeze), while the frozen integration SHA `f5dd92a7b` is 15 commits ahead. L-r2 passed because its branch was within the 3-commit allowance. Fixing this needs a `STATUS.md` update in a lead-owned slice; this gate slice is restricted to appending this report, so it did not edit `STATUS.md`. No other Tier 0/Tier 1 item failed.
+`STATUS.md` still claims `HEAD 1869423ce` (release candidate freeze), while the frozen integration SHA `7a271c7d1` is 15 commits ahead. L-r2 passed because its branch was within the 3-commit allowance. Fixing this needs a `STATUS.md` update in a lead-owned slice; this gate slice is restricted to appending this report, so it did not edit `STATUS.md`. No other Tier 0/Tier 1 item failed.
 
 ### Rust test prerequisite history (preserved)
 
@@ -7326,7 +7326,7 @@ The first runs ended rc=101 before the final pass. None of the failures is the k
 Commands:
 
 ```bash
-git grep -l -E '^steps[[:blank:]]*:' 0cc274637 -- 'scenarios/*.yaml' | sed -e 's|^0cc274637:scenarios/|scenario:|' -e 's|\.yaml$||' | sort > base
+git grep -l -E '^steps[[:blank:]]*:' 23679f822 -- 'scenarios/*.yaml' | sed -e 's|^23679f822:scenarios/|scenario:|' -e 's|\.yaml$||' | sort > base
 tools/verify/workability.sh --tier 2 --profile release --no-build --list --only 'scenario:*' | grep '^scenario:' | sort > candidate
 comm -23 base candidate > missing   # 0 lines
 ```
@@ -7404,15 +7404,15 @@ Stopped the `acos-webview` and `acos-netd` daemons bound to `v0100-finish-l-r3` 
 
 | Item | Result |
 |---|---|
-| Base | `f5dd92a7b77dd2898a4ce907f4d8961f8b0d718d` (final runtime) |
+| Base | `7a271c7d1a46c707773a82fc4c176d4021c30cba` (final runtime) |
 | Scope | Documents only: R1 to R5 and R9 corrected; R6, R7, A1 and A2 documented as known limits |
 | Final gates | L (r3) is recorded in the notes, the tracker and `STATUS.md`. M stays **pending** |
-| `check:status` | This slice updates the `STATUS.md` header to `f5dd92a7b`, which removes the cause of the L (r3) block. `tools/verify/status-check.sh` passes on this branch. Tier 0 and Tier 1 did not run again |
+| `check:status` | This slice updates the `STATUS.md` header to `7a271c7d1`, which removes the cause of the L (r3) block. `tools/verify/status-check.sh` passes on this branch. Tier 0 and Tier 1 did not run again |
 | Binary effect | `docs/AGENT_GUIDE.md` is embedded in `acos-mcp`, and `acos` links that crate. The build ID of `acos`, `acos-mcp` and `acos-webview` also contains the git SHA. These binaries change, but no runtime source changes |
 
 These statements in earlier sections of this report need a correction:
 
-- **`## R`:** `91d10b5da` is the base of the first freeze, not the final SHA. The final runtime is `f5dd92a7b`.
-- **`## Q-r4`:** The sweep ran at `05381973f`. OpenTracks failed 4 of 6 runs: batch-9 attempts 1 and 2 and two of three single-app replays.
-- **`## MA`, `## MG8`:** Both used the same binaries, built from `5f2fe951d`. The MG8 runner commit is `50e289993`; only documents changed between the two commits. The values `egress_attempts=0` and `retries=0` are constants in the workload script, not measurements.
+- **`## R`:** `1869423ce` is the base of the first freeze, not the final SHA. The final runtime is `7a271c7d1`.
+- **`## Q-r4`:** The sweep ran at `4b7e27971`. OpenTracks failed 4 of 6 runs: batch-9 attempts 1 and 2 and two of three single-app replays.
+- **`## MA`, `## MG8`:** Both used the same binaries, built from `98d19d1b1`. The MG8 runner commit is `a732c01d1`; only documents changed between the two commits. The values `egress_attempts=0` and `retries=0` are constants in the workload script, not measurements.
 - **Evidence:** The folders `Q`, `Q-r2`, `L-r2`, `CW-1`, `CW-3`, `CW-4`, `sweep`, `MP`, `MP-verify` and `MEDIA` are now `<name>.tar.zst` archives in the same place.

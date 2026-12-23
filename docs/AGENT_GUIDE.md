@@ -1421,7 +1421,7 @@ acos_launch {"apk": "...", "services": [{"id": "gms", "profile": "microg"}]}
 acos_services {"op": "attach", "id": "gms", "profile": "microg"}
 ```
 
-Isolated measurements (MG8, container tier, binaries built from `5f2fe951d`, not the final
+Isolated measurements (MG8, container tier, binaries built from `98d19d1b1`, not the final
 v0.10.0 runtime: `12/12` batches, `300/300` valid samples, `0` failures, `off_work=0`; timings pool all recorded Sessions:
 `N=30` Sessions / `120` warm ops at `c=1`, `N=150` pooled Sessions / `600` pooled warm ops at
 `c=5`):
@@ -1442,7 +1442,7 @@ phase covers batch 1 rep 5 per concurrency.
 
 The first-use auto-attach of `media.session` and `security.keystore` is independent of
 microG and of `gms`. Neither service attaches `gms`, and neither is a microG feature. Both
-are proven in their own isolated container batches (MA, binaries built from `5f2fe951d`,
+are proven in their own isolated container batches (MA, binaries built from `98d19d1b1`,
 not the final v0.10.0 runtime: `4/4` batches — `media/c1`,
 `media/c5`, `keystore/c1`, `keystore/c5` — `100/100` valid samples, `off_work=0`, `0`
 failures):

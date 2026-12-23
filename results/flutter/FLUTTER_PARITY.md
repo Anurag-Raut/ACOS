@@ -1,7 +1,7 @@
 # W130-A — the pointer packet reaches Dart, the tap increments the counter, and the frame matches the phone once the system bars are masked
 
 **Date:** 2026-11-11 (wave W130-A). **Base:** clean worktree of `HEAD`
-(`47e1c38`, the W128-A commit plus its gdb breakpoints). Built with
+(`d7e7a1e`, the W128-A commit plus its gdb breakpoints). Built with
 `CARGO_TARGET_DIR=.cache/target-w130a`, `CARGO_PROFILE_DEV_DEBUG=0`,
 `tools/guarded.sh`. **Not committed.** Engine offsets are for the pinned
 `.cache/flutter-1/lib-x86_64/libflutter.so` (Flutter 3.47 x86_64, `.symtab` +
@@ -244,7 +244,7 @@ gdb --batch -x tools/flutter-engine-gdb.py -ex run --args \
   --exact flutter_child_worker --nocapture
 ```
 
-## 6. Acceptance (W130-A worktree of `47e1c38`)
+## 6. Acceptance (W130-A worktree of `d7e7a1e`)
 
 | check | result |
 |---|---|
@@ -286,7 +286,7 @@ gdb --batch -x tools/flutter-engine-gdb.py -ex run --args \
 # W137-A — productisation, part 1: Flutter detection, the semantics decoder, and the pointer packet
 
 **Date:** 2026-11-11 (wave W137-A). **Base:** clean worktree of `HEAD`
-(`db844bd`, the W130-A commit). Built with `CARGO_TARGET_DIR=.cache/target-w137a`,
+(`bf66e5e`, the W130-A commit). Built with `CARGO_TARGET_DIR=.cache/target-w137a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `tools/guarded.sh`. **Not committed.**
 
 This wave starts turning the W128-A/W130-A **test harness** into a product
@@ -419,7 +419,7 @@ honestly, and the launch ladder does **not** claim a Flutter pass.
 
 # W141-A — productisation, part 2: `FlutterSession` lands; the product wiring does not
 
-**Date:** 2026-11-11 (wave W141-A). **Base:** HEAD `a202c87` (the W137-A
+**Date:** 2026-11-11 (wave W141-A). **Base:** HEAD `f95328b` (the W137-A
 commit). Built with `CARGO_TARGET_DIR=target`, `CARGO_PROFILE_DEV_DEBUG=0`.
 **Not committed.** This wave was time-boxed; the driver moved into the library
 and the semantics capture was wired, but the confined-child/CLI/MCP routing and
@@ -517,7 +517,7 @@ Flutter `pass` must not be reported until they land and are measured:
 # W149-A — the Flutter session runs on a dedicated worker thread; `launch → observe → tap` is a product path
 
 **Date:** 2026-11-11 (wave W149-A). **Base:** clean worktree of `HEAD`
-(`f1fa8c8`, the W142-A commit) at `.cache/wt-w149a`. Built with
+(`f27abc3`, the W142-A commit) at `.cache/wt-w149a`. Built with
 `CARGO_TARGET_DIR=.cache/target-w149a`, `CARGO_PROFILE_DEV_DEBUG=0`. **Not
 committed.** The W142-A wiring was missing from the commit (only
 `flutter_backend.rs` and the VM boxing changes landed); this wave rebuilt it and

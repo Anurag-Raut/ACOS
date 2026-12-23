@@ -1,6 +1,6 @@
 # W157-A — The RN legacy bridge runs on a real `acos-runtime` session, and a synthetic tap drives the Button to `count: 1`
 
-Worktree `.cache/wt-w157a` (detached HEAD `b845c69`, the W153-A commit) built with
+Worktree `.cache/wt-w157a` (detached HEAD `2365512`, the W153-A commit) built with
 `CARGO_TARGET_DIR=.cache/target-w157a`, `CARGO_PROFILE_DEV_DEBUG=0`,
 `CARGO_BUILD_JOBS=2`, through `tools/guarded.sh`. Changes are uncommitted; nothing
 was committed. Scratch worktree to be deleted.

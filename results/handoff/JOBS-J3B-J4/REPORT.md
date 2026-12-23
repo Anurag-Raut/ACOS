@@ -1,6 +1,6 @@
 # Background Jobs & Alarms — Slices J3b + J4 (`system.jobs` + PendingIntent Alarm Firing)
 
-- **Branch**: `feat/jobs-j3b-j4-alarms` (from `main` `d5a7138f7`)
+- **Branch**: `feat/jobs-j3b-j4-alarms` (from `main` `54e981440`)
 - **Plan**: `docs/BACKGROUND_JOBS_PLAN.md` (Slices J3b + J4)
 
 ## Summary of Changes

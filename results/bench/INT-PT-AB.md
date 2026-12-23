@@ -1,6 +1,6 @@
-# Integration A/B: int-pt (PHONE2 + TREE1) vs main 389429a — 2026-11-14
+# Integration A/B: int-pt (PHONE2 + TREE1) vs main e068c4d — 2026-11-14
 
-Interleaved, `acos-bench.sh --reps 1 --groups "a:latency:8G:300"`, `--exclusive`. Main arm = main 389429a
+Interleaved, `acos-bench.sh --reps 1 --groups "a:latency:8G:300"`, `--exclusive`. Main arm = main e068c4d
 binaries (`.cache/wt-abmain3`). Branch reps 4 (130824, 131753, 132024, 132602), main reps 3 (130536, 131755,
 132334; main rep 2 was killed by SIGTERM mid-run, rc=143, no output). Medians of per-rep p50s; gate +5 % and +2 ms.
 

@@ -1,4 +1,4 @@
-# HEAD gate: 70bc624
+# HEAD gate: ef0d36e
 
 Clean detached worktree of committed HEAD (`git worktree add --detach`). No source edits, no commits, no stash.
 Build env: `CARGO_TARGET_DIR=.cache/target-verify CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=2`, all runs via `tools/guarded.sh --mem 6G --time 3000`.

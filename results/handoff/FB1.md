@@ -1,9 +1,9 @@
 # FB1 — live-session typing and explicit `content_desc` selectors
 
 **Worktree:** `/home/user/.paseo/worktrees/3oxa6xao/s3ab`
-**Branch:** `fb1-live-input` (from `rn-tap-visibility` @ `5065e82`, merged `main` @ `74e4ee9` = v0.2.0)
+**Branch:** `fb1-live-input` (from `rn-tap-visibility` @ `26bb85d`, merged `main` @ `8cd4bf9` = v0.2.0)
 **Track:** FB1 (owner priority: agent feedback, items 2 and 3 of the subagent log + Triage)
-Not pushed, not merged. **Status: DONE** (commits `dce3b14`, `1f53bde`; see §4 and §6).
+Not pushed, not merged. **Status: DONE** (commits `94a9e4a`, `92ceb9c`; see §4 and §6).
 
 ---
 
@@ -65,7 +65,7 @@ say "match the content description".
   `acos_observe_tree` so an agent can see which field is a secret (`password:
   true`). The tree text is left as the platform reports it.
 * `serve.rs::focused_input_node` / `echo_decision` / `input_target` (final rule,
-  commit `1f53bde`, after the orchestrator's ruling):
+  commit `92ceb9c`, after the orchestrator's ruling):
   - `result.target.node` is the **visible focused node** the input went to, as the
     tree shows it. No other node is ever substituted.
   - The typed text is echoed (`target.text`) only when that focused node is **not** a
@@ -77,7 +77,7 @@ say "match the content description".
 * `mask: true` on `acos_text` forces masking. `mask` must be a boolean.
 * An earlier heuristic ("mask the single password node when nothing is focused")
   named an unrelated credential field as the target in the RefApp smoke. It was
-  removed. The superseded state is commit `dce3b14`.
+  removed. The superseded state is commit `94a9e4a`.
 
 ### 3.3 `content_desc` selectors on the live channel (+ no silent picks)
 
@@ -154,7 +154,7 @@ XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, `ACOS_ALLOWED_ROOTS=/home/user`,
 `ACOS_SESSION_DAEMON`, no engine argument. Transcripts:
 `.cache/fb1/mcp/{counter,refapp-search,refapp}.jsonl`.
 
-Results (final code, commit `1f53bde`, installed prefix at `.cache/fb1/prefix`, 0.2.0):
+Results (final code, commit `92ceb9c`, installed prefix at `.cache/fb1/prefix`, 0.2.0):
 
 * **counter** (`results/fb1-evidence/counter-smoke.jsonl`): `acos-mcp` from the
   scratch prefix, run from an outside directory: launch (ART, first_frame), observe
@@ -190,7 +190,7 @@ Results (final code, commit `1f53bde`, installed prefix at `.cache/fb1/prefix`, 
 
 ### C. The 15 gates and the RefApp 5+5 (final code)
 
-Final sweep on commit `1f53bde`, the installed prefix, `acos verify <scenario>
+Final sweep on commit `92ceb9c`, the installed prefix, `acos verify <scenario>
 --engine art`, in five short run-exclusive acquisitions (the first all-at-once sweep
 held the lock too long and was stopped; see §6). Evidence:
 `results/fb1-evidence/gates-summary.txt` and `sweep-final.sh`.
@@ -216,13 +216,13 @@ re-run on the final code in this pass (§6).
 `cargo test --release --offline -p acos-cli -p acos-art -p acos-mcp -p acos-verify
 -p acos-protocol --no-fail-fast`.
 
-Run on commit `1f53bde`, every crate in one command per crate (release, offline,
+Run on commit `92ceb9c`, every crate in one command per crate (release, offline,
 `run-exclusive.sh --task FB1 -- guarded.sh --mem 10G --time 540`). Logs:
 `results/fb1-evidence/cargo-test-<crate>.txt`.
 
 | crate | passed | failed | ignored |
 |---|---|---|---|
-| acos-cli | 187 | 0 | 5 (ART-guest tests, `#[ignore]` since base `5065e82`; not run here) |
+| acos-cli | 187 | 0 | 5 (ART-guest tests, `#[ignore]` since base `26bb85d`; not run here) |
 | acos-art | 168 | 0 | 0 |
 | acos-mcp | 95 | 0 | 0 |
 | acos-verify | 85 | 0 | 0 |
@@ -272,8 +272,8 @@ The new FB1 unit tests that pass: `focused_search_field_is_echoed_and_named_as_t
 
 ## 6. Remaining / notes
 
-**Done.** Commits on `fb1-live-input`: `3fc0628`, `9edec1e`, `19e06fc` (previous
-agent), `dce3b14` (reviewed draft; its masking heuristic is superseded), `1f53bde`
+**Done.** Commits on `fb1-live-input`: `d08683c`, `0d09431`, `78ebc0f` (previous
+agent), `94a9e4a` (reviewed draft; its masking heuristic is superseded), `92ceb9c`
 (final rule and smoke fixes). Not pushed, not merged, `main` not merged in.
 
 **Not covered / open:**
@@ -283,7 +283,7 @@ agent), `dce3b14` (reviewed draft; its masking heuristic is superseded), `1f53bd
   the same chunked sweep (`sweep-final.sh`, add a chunk).
 * The 5 `#[ignore]` ART-guest tests in acos-cli were not run in this track
   (`cargo test -- --ignored`, under `guarded.sh`).
-* `cargo fmt` drift: `serve.rs` already had 5 rustfmt diffs at base `5065e82`; this
+* `cargo fmt` drift: `serve.rs` already had 5 rustfmt diffs at base `26bb85d`; this
   track did not reformat the file (no churn).
 * `sweep-final.sh`'s `ok` column is wrong for failure rows (see §4C). Fix: compare
   the code column.
@@ -297,5 +297,5 @@ agent), `dce3b14` (reviewed draft; its masking heuristic is superseded), `1f53bd
 * Peak RAM during the ART runs: about 28 GiB used of 60 GiB, with 32 GiB available.
   Disk at 83% (`/`), under the 85% stop line.
 
-**Next action.** Orchestrator review of commits `dce3b14`..`1f53bde`, then the GR4
+**Next action.** Orchestrator review of commits `94a9e4a`..`92ceb9c`, then the GR4
 re-run, then the owner decides whether to merge `fb1-live-input` into `main`.

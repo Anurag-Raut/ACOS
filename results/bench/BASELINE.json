@@ -2,7 +2,7 @@
   "acos": "/home/user/acos/.cache/b2/target/release/acos",
   "binary_sha256": "c824013b2b043a0659bfffd6deb3ba4c0c8da300b0f048ba3319cb6e6d57647a",
   "branch": "bench-b2-rebaseline",
-  "commit": "49587033ac8450ffb0d333933ac96f32a89afe73",
+  "commit": "46dd26f958c9926b51edf1eaa899a1bde4258a0a",
   "commit_subject": "Merge branch 'bench-h6-baseline' (H6: one-command bench for all metrics with regression compare; pre-H2 Stage 1 baseline)",
   "env": {
     "ACOS_FONT_DIR": null,

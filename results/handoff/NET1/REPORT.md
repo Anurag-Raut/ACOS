@@ -1,6 +1,6 @@
 # NET1 — shared network relay, transport half (design B2): implementation report
 
-**Branch** `net1` (from `netshare` `1249d7d6`). **Status: PARTIAL** — the transport
+**Branch** `net1` (from `netshare` `cae2330f`). **Status: PARTIAL** — the transport
 is implemented, measured and proven end to end; the ART-session wiring and the
 `hostport` data path are not done (see §6 and §7).
 

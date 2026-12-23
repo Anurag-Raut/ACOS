@@ -4,8 +4,8 @@
 
 > **Lead re-run (normal shell, 2026-11-23):** `cargo test -p acos-art --test spike_net_boundary` with `ACOS_HOME=~/.local/share/acos/current` → **2 passed, 0 failed** (`guest_cannot_change_the_lan_drop_rules`, `boundary_failure_never_starts_the_guest`). Step 1 has no remaining open item.
 
-- **Branch / Commit**: `relgate6` from `origin/fix041` (`a84f915bbef5caf6402dbf9b8fca00273a4c383c` — `origin/modules` `36859df75` + `FIX041` fixes `cb1f4e435`, `209284a9a`, `47ba64855`, `a84f915bb`)
-- **Baseline**: `v0.4.0` tag (`8e020cee3b33e3663232b7341ec29ca99b2b2574`) in `/home/user/.t3/worktrees/acos/timing-base-8e020` (unmodified sources; release binaries built into its own `.cache/target/release/`)
+- **Branch / Commit**: `relgate6` from `origin/fix041` (`3f5ace8d66fe5361f476c3b5bbaae0984868be46` — `origin/modules` `b7a8ccfc7` + `FIX041` fixes `3fb58b794`, `5693a1256`, `5ec229666`, `3f5ace8d6`)
+- **Baseline**: `v0.4.0` tag (`fd452ed47471d629ad65369b65ce878368589899`) in `/home/user/.t3/worktrees/acos/timing-base-8e020` (unmodified sources; release binaries built into its own `.cache/target/release/`)
 - **Scope**: Re-run RELGATE5's two failing steps (Step 1: workspace release test suite; Step 7: interleaved A/B benchmark vs `v0.4.0`) with identical commands, baseline, thresholds, rep counts, and interleaving. Steps 0, 2–6, 8–9 were already green in RELGATE5 (`results/release/v0.4.1-gate/relgate5/README.md`) and were not re-run.
 - **Host / Environment**:
   - Host: `Linux arch 7.2.11-arch1-1 x86_64`, AMD Ryzen 9 9950X (32 hardware threads), `61,908 MiB` (`60.46 GiB`) RAM, 0 swap
@@ -18,7 +18,7 @@
 | Step | Check | Verdict | Key Finding | Evidence |
 |---|---|---|---|---|
 | **1** | Release workspace build + test suite (`cargo test --release --no-fail-fast --offline`) | **PASS (with 1 sandbox-only + 9 opt-in)** | **2971 passed, 0 genuine product/test failures**. `acos-services::mproc_pms` (RELGATE5 blocker) now **PASSES 9/9** (`773/773` in `acos-services`). Remaining 10 failures: 1 sandbox-only (`spike_net_boundary`, lead re-runs) + 9 documented opt-ins (all pass `7/7` and `59/59` when opted in). | `01-tests/` |
-| **7** | Interleaved 3-rep A/B `v0.4.0` (`8e020cee3`) vs `v0.4.1 fix041` (`a84f915bb`) | **PASS (`ab-compare.py` `rc=0`)** | **0 regressions under either gate.** RELGATE5 idle CPU regression is eliminated and improved by **53.8%–59.3%** vs `v0.4.0` (`cpu_idle_n5_pct` `2.42% → 0.99%`, `cpu_idle_n10_pct` `4.25% → 1.96%`). All memory metrics (incl. `m2_per_session_pss_n1`: `+0.14%`) and all strict/lattice latency metrics are `within-noise`. | `07-ab/` |
+| **7** | Interleaved 3-rep A/B `v0.4.0` (`fd452ed47`) vs `v0.4.1 fix041` (`3f5ace8d6`) | **PASS (`ab-compare.py` `rc=0`)** | **0 regressions under either gate.** RELGATE5 idle CPU regression is eliminated and improved by **53.8%–59.3%** vs `v0.4.0` (`cpu_idle_n5_pct` `2.42% → 0.99%`, `cpu_idle_n10_pct` `4.25% → 1.96%`). All memory metrics (incl. `m2_per_session_pss_n1`: `+0.14%`) and all strict/lattice latency metrics are `within-noise`. | `07-ab/` |
 
 ---
 
@@ -49,7 +49,7 @@ Prerequisites prepared before tests (matching RELGATE5 Step 0):
 | `04-test-acos-verify.log` | `acos-verify` | 171 | 0 | 0 | `rc=0` |
 | `05-test-acos-art.log` | `acos-art` | 263 | 1 | 1 | `spike_net_boundary` only (`NoNewPrivs: 1`) |
 | `06-test-acos-cli.log` | `acos-cli` | 315 | 1 | 15 | `sandbox_s8` opt-in only |
-| `07-test-acos-services.log` | `acos-services` | 773 | 0 | 2 | **`rc=0` (`mproc_pms` 9/9 PASS; fixed in `cb1f4e435`)** |
+| `07-test-acos-services.log` | `acos-services` | 773 | 0 | 2 | **`rc=0` (`mproc_pms` 9/9 PASS; fixed in `3fb58b794`)** |
 | `08-test-acos-mcp.log` | `acos-mcp` | 169 | 0 | 0 | `rc=0` |
 | `09-test-acos-jni.log` | `acos-jni` | 71 | 0 | 0 | `rc=0` |
 | `10-test-acos-webview.log` | `acos-webview` | 51 | 8 | 0 | 8 Chromium opt-ins only |
@@ -75,15 +75,15 @@ Prerequisites prepared before tests (matching RELGATE5 Step 0):
 
 | Arm | Source | Build command | Binary (`target/release/acos`) sha256 |
 |---|---|---|---|
-| **A (`v040`)** | tag `v0.4.0` (`8e020cee3`), `/home/user/.t3/worktrees/acos/timing-base-8e020` | `cargo build --release --offline -p acos-cli -p acos-art -p acos-webview -p acos-netd` (`V040_BUILD_RC=0`, `62 s`) | `2b78191f895035454bb6d7d59eb0f4a7bc457d429bd64c689368d83f74dbc78b` |
-| **B (`v041`)** | `origin/fix041` (`a84f915bb`), worktree `t3-30ef7cb0-4a8f6f576a950a8e` | `cargo build --release --workspace --offline` (`CARGO_RC=0`, `62 s`) | `76be852263dc869895b99c16bb5bd80ff59476ea1531ee2191a3dc7036c0a6eb` |
+| **A (`v040`)** | tag `v0.4.0` (`fd452ed47`), `/home/user/.t3/worktrees/acos/timing-base-8e020` | `cargo build --release --offline -p acos-cli -p acos-art -p acos-webview -p acos-netd` (`V040_BUILD_RC=0`, `62 s`) | `2b78191f895035454bb6d7d59eb0f4a7bc457d429bd64c689368d83f74dbc78b` |
+| **B (`v041`)** | `origin/fix041` (`3f5ace8d6`), worktree `t3-30ef7cb0-4a8f6f576a950a8e` | `cargo build --release --workspace --offline` (`CARGO_RC=0`, `62 s`) | `76be852263dc869895b99c16bb5bd80ff59476ea1531ee2191a3dc7036c0a6eb` |
 
 Interleaved per rep identically to RELGATE5 (`reps 1..3`: A `latency,cold`, A `memory`, B `latency,cold`, B `memory`; `--reps 20 --fast-reps 40 --p11-reps 3 --loops 0 --animations on`; each group under `tools/art-runtime/run-exclusive.sh --exclusive -- tools/guarded.sh`). Because `run-ab.sh` hit the outer 600 s tool-command limit during `rep=1 v041 latency,cold` (after `rep=1 v040` completed `ok=True`), `rep=1 v041` through `rep=3 v041` were executed via `07-ab/run-ab-step.sh` (identical per-group invocation, ~3–5 min per group). Note: an aborted `rep=1 v041` invocation's PIDs were cleaned up and scratch removed before running `run-ab-step.sh 1 v041 latency,cold`.
 
 ```bash
 python3 tools/bench/acos_bench.py --merge --run-dir results/release/v0.4.1-gate/relgate6/07-ab/run-v040 --acos /home/user/.t3/worktrees/acos/timing-base-8e020/.cache/target/release/acos --out results/release/v0.4.1-gate/relgate6/07-ab/v040.json --markdown results/release/v0.4.1-gate/relgate6/07-ab/v040.md --mode full
 python3 tools/bench/acos_bench.py --merge --run-dir results/release/v0.4.1-gate/relgate6/07-ab/run-v041 --acos "$PWD/.cache/target/release/acos" --out results/release/v0.4.1-gate/relgate6/07-ab/v041.json --markdown results/release/v0.4.1-gate/relgate6/07-ab/v041.md --mode full
-python3 tools/bench/ab-compare.py --a results/release/v0.4.1-gate/relgate6/07-ab/v040.json --b results/release/v0.4.1-gate/relgate6/07-ab/v041.json --label-a "v0.4.0 (8e020cee3)" --label-b "v0.4.1 fix041 (a84f915bb)" --json results/release/v0.4.1-gate/relgate6/07-ab/ab-compare.json > results/release/v0.4.1-gate/relgate6/07-ab/ab-compare.txt 2>&1
+python3 tools/bench/ab-compare.py --a results/release/v0.4.1-gate/relgate6/07-ab/v040.json --b results/release/v0.4.1-gate/relgate6/07-ab/v041.json --label-a "v0.4.0 (fd452ed47)" --label-b "v0.4.1 fix041 (3f5ace8d6)" --json results/release/v0.4.1-gate/relgate6/07-ab/ab-compare.json > results/release/v0.4.1-gate/relgate6/07-ab/ab-compare.txt 2>&1
 ```
 
 ### Host Gate & Noisy-Phase Audit

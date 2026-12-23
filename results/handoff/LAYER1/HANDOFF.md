@@ -1,6 +1,6 @@
 # LAYER1 — finish the window layer stack
 
-Branch `layer1` (from `layer0` = `6b00f943`). Owner decisions applied: the system
+Branch `layer1` (from `layer0` = `f5bb3b3c`). Owner decisions applied: the system
 band order is **transcribed from AOSP source** (O1/O2), multi-window pixels stay
 C1-only (D3), and the ROT9 handle pool is out of scope.
 

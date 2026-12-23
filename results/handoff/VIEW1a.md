@@ -1,7 +1,7 @@
 # VIEW1a handoff — live view, producer side (protocol v1)
 
 **Worktree:** `/home/user/acos/.cache/wt-view1`
-**Branch:** `live-view-1`, from `rel3-int` = `19db6b8` (v0.2.0 candidate). Not pushed, not merged.
+**Branch:** `live-view-1`, from `rel3-int` = `eef9815` (v0.2.0 candidate). Not pushed, not merged.
 **Track:** VIEW1a (live view phase 1, producer). Owner decision: ADR-0027.
 **Consumer track (VIEW1b, later):** `acos view`, built against `docs/LIVE_VIEW.md`.
 
@@ -120,7 +120,7 @@ Interleaved A/B, **3 reps per arm alternating**, `tools/bench/acos-bench.sh --re
 1 --groups "a:latency:8G:300"` per invocation (one lock acquisition each), viewer
 off in both arms.
 
-* **base arm** = rel3-int, built from a pristine `git archive 19db6b8` export
+* **base arm** = rel3-int, built from a pristine `git archive eef9815` export
   (`.cache/view1-base`, not a git worktree): `acos` sha `0fddb136…`, `acos-art`
   sha `f1b70d8f…` (no live-view code: `grep -c live_view|stream_socket
   crates/acos-art/src/launch.rs` = 0).

@@ -1,6 +1,6 @@
 # REL3H2 — review fixes for REL3H (false-pass class)
 
-Branch `rel3h2` (base `rel3h` @ `087f760b`), merged with `rel-030` @ `7168439c`.
+Branch `rel3h2` (base `rel3h` @ `e0ee1386`), merged with `rel-030` @ `85937f42`.
 Evidence in this directory.
 
 ## What the review found, and what changed
@@ -41,7 +41,7 @@ INPUT_NOT_HANDLED, reason: expect_handled}`).
 | 4 | finding 2: `INPUT_UNHANDLED` in step + provenance, CLI and MCP identical, `expect_handled` both ways, documented in the guide | PASS | `rel3h-unhandled-input/verdict.json`: step 1 `warnings: [INPUT_UNHANDLED]` **and** `provenance.warnings: [INPUT_UNHANDLED]`; `rel3h2-expect-handled-false`: `pass`, warnings `[]` on the `expect_handled: false` tap and on the `expect_handled: true` button; `rel3h2-expect-handled-true`: `fail` `INPUT_NOT_HANDLED` / `details.reason: expect_handled` / `handled: false` / `target` + `settle`; unit tests `executor::region_tests::rel3h2_*` (4); MCP serves the same executor, and `cargo test -p acos-mcp` is green (86 lib + 12 guide/docs + args/bounded/e2e) |
 | 5 | finding 3: unhandled swipe → `ELEMENT_NOT_FOUND` with that hint, never END_OF_LIST; two consumed unchanged gestures for END_OF_LIST; async-loading list not mistaken for an end; real end | PASS | scripted: `backend::tests::an_unconsumed_swipe_is_never_an_end_of_list`, `a_not_handled_delivery_alone_refuses_the_end_of_list`, `a_list_that_loads_after_the_first_unchanged_observation_is_not_an_end`, `a_real_end_of_list_is_reported_after_two_consumed_gestures` (+ `a_swipe_that_moves_nothing_ends_the_search` now expects attempt 2); ART: `scroll_until_whose_swipe_was_not_consumed_is_a_miss` and `scroll_until_stops_at_the_end_of_the_list` (`attempts[]` reason `end_of_list:`), `rel3s_swipe` end block (`unchanged_gestures: 2`, `gesture_consumed: true`, `2 <= attempts < 12`) |
 | 6 | finding 4: ART traversal with no settle record fails closed | PASS | `tree_settle_record` on `SessionBackend` + `scroll_until_no_settle_record` (unit-pinned shape); `cargo test -p acos-cli --bins` and the ART scroll tests exercise the record present case |
-| 7 | merge `rel-030` (`7168439c`), conflicts, regenerated schemas | PASS | merge commits `3716ff99` / `ab5ce434`; `UPDATE_SCHEMA=1 cargo test -p acos-protocol --test schemas` green; `END_OF_LIST`, `INPUT_NOT_HANDLED` and rel-030's `DAEMON_VERSION_MISMATCH` all present in the regenerated `envelope.json` |
+| 7 | merge `rel-030` (`85937f42`), conflicts, regenerated schemas | PASS | merge commits `32506de2` / `a37462b5`; `UPDATE_SCHEMA=1 cargo test -p acos-protocol --test schemas` green; `END_OF_LIST`, `INPUT_NOT_HANDLED` and rel-030's `DAEMON_VERSION_MISMATCH` all present in the regenerated `envelope.json` |
 | 8 | `cargo check --workspace --all-targets` + protocol/verify/mcp/cli/art tests | PASS | `cargo check --offline --workspace --all-targets` → `Finished` (0 errors); `-p acos-protocol` 93+3+7+8+9+2; `-p acos-verify` 112 lib + 37 scenarios; `-p acos-mcp` 86 lib + 12 guide/docs; `-p acos-cli --bins` 192; `-p acos-art --lib` 162 |
 
 ### Fail-before

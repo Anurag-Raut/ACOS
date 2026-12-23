@@ -1,9 +1,9 @@
 # W101-A — pipeline-generated render evidence (real `View.draw` → `RecordingCanvas` → `acos-render`)
 
-Originally a clean git worktree of HEAD `9c70fa4` (`.cache/wt-w101a`),
+Originally a clean git worktree of HEAD `382c86e` (`.cache/wt-w101a`),
 `CARGO_TARGET_DIR=.cache/target-w101a`, `CARGO_PROFILE_DEV_DEBUG=0`; refreshed for
-W104-A on HEAD `71cec4e` (`.cache/wt-w104a`, `CARGO_TARGET_DIR=.cache/target-w104a`).
-Refreshed for W122-A on HEAD `2398fa9` (`.cache/wt-w122a`,
+W104-A on HEAD `7f4e2b4` (`.cache/wt-w104a`, `CARGO_TARGET_DIR=.cache/target-w104a`).
+Refreshed for W122-A on HEAD `e2b8cd3` (`.cache/wt-w122a`,
 `CARGO_TARGET_DIR=.cache/target-w122a`).
 
 **Motivation (W94-A finding 12 / honesty #11).** The W66/W82/W90 corpus scenes
@@ -45,7 +45,7 @@ cargo test -p acos-vm --test render_views -- --nocapture
 `acos_render::diff` (same engine as `acos frame-diff`). Machine-readable:
 `results/render/corpus/corpus-pipeline-metrics.json`.
 
-### W104-A update (HEAD `71cec4e` worktree, `.cache/target-w104a`)
+### W104-A update (HEAD `7f4e2b4` worktree, `.cache/target-w104a`)
 
 | app | pipeline status | pipeline SSIM | hand-authored scene SSIM | provenance stamped |
 |---|---|---:|---:|---|
@@ -71,7 +71,7 @@ the real drawable (raising counter 0.0276 → 0.2964 and canvas-shapes
 0.8203 → 0.8631), but the remaining gap is window/`DecorView` composition, not
 natives.
 
-### W122-A update (HEAD `2398fa9` worktree, `.cache/target-w122a`)
+### W122-A update (HEAD `e2b8cd3` worktree, `.cache/target-w122a`)
 
 | app | pipeline status | pipeline SSIM | masked SSIM | hand-authored SSIM | provenance |
 |---|---|---:|---:|---:|---|
@@ -103,7 +103,7 @@ though `getText()` and `textColor` are set and the equal-geometry
 `canvas-shapes` status `TextView` does emit `nDrawText`. This is the dominant
 residual for counter and is unsolved.
 
-### W129-A update (HEAD `b7eb230` worktree, `.cache/wt-w129a`)
+### W129-A update (HEAD `341c7f3` worktree, `.cache/wt-w129a`)
 
 | app | pipeline status | pipeline SSIM | masked SSIM | hand-authored SSIM | provenance |
 |---|---|---:|---:|---:|---|
@@ -183,7 +183,7 @@ composition, (c) `EditText` `Application`, and (d) `IDisplayManager` reply for
 
 Nothing committed.
 
-## 7. W134-A update (HEAD `1041c21`, `.cache/wt-w134a`)
+## 7. W134-A update (HEAD `67f1589`, `.cache/wt-w134a`)
 
 W134-A landed the SettingsProvider side of the `EditText` blocker and a
 supporting image fix, but **did not** land the theme-bag fix, so the
@@ -234,7 +234,7 @@ tools/diff-dexprogs.sh --gc-stress --corelib real               -> 27 pass / 0 f
 
 Nothing committed.
 
-## W150-A refresh (HEAD `af4ab94`, worktree `.cache/wt-w150a-final`)
+## W150-A refresh (HEAD `25d976c`, worktree `.cache/wt-w150a-final`)
 
 The W147-A brief reported `counter` as "0.0143 vs 0.8765 in W138-A" and read a
 regression. It is a **metric-name collision**, not a regression: both numbers
@@ -284,7 +284,7 @@ All 14 API-34 `AnimatedVectorDrawable` natives are implemented (see
 implemented as a real structural comparison, because `AnimatorInflater` turns a
 non-morphable `pathData` pair into an `InflateException`.
 
-### W150-A final numbers on `main` @ `70bc624`
+### W150-A final numbers on `main` @ `ef0d36e`
 
 Re-run after the W150-A copy-back (only `gfx_vector.rs` + this harness differ
 from HEAD):

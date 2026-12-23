@@ -1,6 +1,6 @@
 # T-42 — core snapshot/restore (proof of concept): results
 
-Run on 2026-11-10, release profile, isolated git worktree at commit `0cdfacd`
+Run on 2026-11-10, release profile, isolated git worktree at commit `033a7a8`
 (HEAD) + this task's changes. Commands are given verbatim in §7.
 
 ## 1. Verdict
@@ -175,7 +175,7 @@ tools/diff-dexprogs.sh --corelib real
   test and the real regex subset still run in debug. `cargo test --release -p
   acos-vm --test snapshot` runs all 16.
 * The differential / measurement commands were first validated in an isolated
-  worktree (`.cache/wt-w19e`, commit `0cdfacd` + only this task's diff) because a
+  worktree (`.cache/wt-w19e`, commit `033a7a8` + only this task's diff) because a
   concurrent agent's `natives/fwk_surface.rs` did not compile in the shared tree.
   They were then re-run in the shared tree after it compiled again (snapshot
   tests 16/16 in debug; lib tests 83/83).

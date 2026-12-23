@@ -574,7 +574,7 @@ opt-in flag plus the ADR-0022 confinement layer; the default remains off.
 Status: accepted, narrows ADR-0002/ADR-0014 without rewriting them.
 
 - **One ABI-miss code.** `UNSUPPORTED_ABI` is the code for "the APK ships
-  native code, but none for this host's ABI". The CLI gate (commit f221a77)
+  native code, but none for this host's ABI". The CLI gate (commit 3f3b114)
   already did this; the daemon RN backend (`acos-runtime::RnSessionError`) and
   the Flutter session (`acos-jni::FlutterSessionError`) now report it too
   instead of `WRONG_ABI`. The MCP `launch` path is therefore consistent with

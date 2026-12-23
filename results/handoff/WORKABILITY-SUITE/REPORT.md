@@ -4,7 +4,7 @@
 
 | Item | Result |
 |---|---|
-| Branch | `feat/workability-suite` (from `main` `d6ed4a02a`) |
+| Branch | `feat/workability-suite` (from `main` `31c132eef`) |
 | Unified runner | `tools/verify/workability.sh` + `tools/verify/workability.py` |
 | Tiers | Tier 0 static (<60s, no ART), Tier 1 curated real ART, Tier 2 strict release gate |
 | Report contract | `acos.workability.v1` at `tools/verify/schemas/workability.schema.json` |

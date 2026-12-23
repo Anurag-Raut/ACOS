@@ -1,4 +1,4 @@
-# MPROC5 status (branch `mproc5`, base `mproc4` @ `5efe9869`)
+# MPROC5 status (branch `mproc5`, base `mproc4` @ `9a8d839b`)
 
 **Step 1 is implemented and unit-tested, and is NOT yet proven on real ART (the
 run did not happen before the one-hour checkpoint). Steps 2 (idle kill), 3
@@ -11,7 +11,7 @@ run did not happen before the one-hour checkpoint). Steps 2 (idle kill), 3
 | 3 driver death half | not started (`F_DEATH` → `BR_DEAD_BINDER`, `BC_DEAD_BINDER_DONE`, `F_RSP` → `BR_DEAD_REPLY`) |
 | 4 `scenarios/mproc3-two-process.yaml` | not written (a scenario for steps 1+2 that cannot pass would be a fake spec) |
 
-Commit: `08602a28` (one commit, branch `mproc5`).
+Commit: `8edfe01b` (one commit, branch `mproc5`).
 
 ## Step 1 — what exists now
 

@@ -1,7 +1,7 @@
 # ACOS — Benchmarks
 
 **Status:** methodology defined; **ACOS measurements exist**. The single
-authoritative V1 table is **§9.8** (W176-A rerun at committed HEAD `fd1a887`,
+authoritative V1 table is **§9.8** (W176-A rerun at committed HEAD `a39c610`,
 2026-11-11): **9 PASS / 2 FAIL (M5, M9), all 11 legacy-gated metrics
 measured**. §9.1 (W160-A) and §9.7 (W165-A) are the earlier tables and
 measurement notes and are retained as history; their M8/M10/M11 rows are stale.
@@ -179,7 +179,7 @@ hidden. Correctness and **zero false passes** gate every speed claim.
 
 Legacy values are reference only (`docs/reference/ACVM_INVENTORY.md` §2); they
 are one frozen host/image set and are not directly comparable across metric
-types. ACOS values: **measured in §9.1** (commit `2c682c7`, 2026-11-11, release;
+types. ACOS values: **measured in §9.1** (commit `67b3985`, 2026-11-11, release;
 see §9 for the current 4 PASS / 7 FAIL result). The table below is the frozen
 gate definition; §9.1 is the result.
 
@@ -257,7 +257,7 @@ measured p95/p50 spread, whichever is larger; exits non-zero on a regression).
 
 ### 8.1 Measured (rows may now be filled for these metrics only)
 
-Run `results/bench/run-2026-11-10-191849.json`, commit `fad5534`, `release`
+Run `results/bench/run-2026-11-10-191849.json`, commit `dc076d0`, `release`
 profile, 20 samples/metric (memory: 5 fresh processes per N), host 32 threads /
 60 GiB, kernel 7.2.11-arch1-1, rustc 1.90.0, loadavg1 3.01. Fidelity
 `native-runtime` — **not** ART-verified.
@@ -375,7 +375,7 @@ dependency in the message — it never returns a number.
 - This section is the only place ACOS results are recorded; §4's table stays
   empty on purpose (single authoritative table, §8.1).
 
-### 8.6 Interpreter hot-path wave w25a (2026-11-10, commit 40f075c)
+### 8.6 Interpreter hot-path wave w25a (2026-11-10, commit f1b0876)
 
 Profile: no `perf`/`samply` on the host, so the profile used the interpreter's
 own counters (`vmbench --ops`, which routes every instruction through the
@@ -435,7 +435,7 @@ not attempted — the general path still pays a frame push/pop per call, and the
 measurement budget was spent on the wins above. No change regressed a benchmark
 beyond its measured spread.
 
-Correctness for the wave (all on commit 40f075c + these changes):
+Correctness for the wave (all on commit f1b0876 + these changes):
 
 * `tests/fast_path_equivalence.rs`: 2/2 pass (fast path == general path, normal
   and GC stress).
@@ -453,12 +453,12 @@ Interpreter-metric rerun (`tools/bench/bench-acos.sh interpreter`,
 That metric's wall covers `Vm::new` (boot/native bring-up) as well as
 interpretation, so it is a startup + host-load measurement, not a per-instruction
 one; it stays better than the committed `baseline.json` p50 (22.823 / 22.663 /
-24.559 ms) but worse than the low-load `ced0d70` run. The `vmbench` table above
+24.559 ms) but worse than the low-load `9997a6d` run. The `vmbench` table above
 is the per-instruction evidence.
 
 ### 8.7 SessionPool: fast session creation, reset and concurrent throughput (2026-11-10, W25-C / T-44)
 
-Run `results/bench/run-2026-11-10-204202.json`, commit `40f075c`, `release`,
+Run `results/bench/run-2026-11-10-204202.json`, commit `f1b0876`, `release`,
 20 samples/metric, host 32 threads / 60 GiB. `sessions-pool`: `corelib real`,
 5 fresh child processes per `N`, 10 throughput rounds per child, workload
 `fixtures/build/dexprogs/02_int_arith` (`Main`). Fidelity `native-runtime` —
@@ -520,7 +520,7 @@ in-process pooling is for the agent's own trusted workloads. Defaults chosen:
 
 Target: the remaining weak spots left by §8.6 — `BenchStaticCall`/`BenchVirtualCall`
 (~3.9 s), `BenchFib` (580 ms), `BenchAlloc` (2.8 s) and `BenchGc` (624 ms) — without
-touching correctness. Base = HEAD `40f075c` + the §8.6 w25a changes (the committed
+touching correctness. Base = HEAD `f1b0876` + the §8.6 w25a changes (the committed
 baseline binary `.cache/vmbench-base-w28a`); "after" = base + the three kept changes
 below. Builds: `release`, own `CARGO_TARGET_DIR=.cache/target-w28a`,
 `CARGO_BUILD_JOBS=4`, every command under `tools/guard/guarded.sh` (ADR-0018).
@@ -595,13 +595,13 @@ Rejected / not kept (measured, then reverted):
   not attempted: the measurement budget went to the wins above and the
   `fast_op`/`fast_arith` match already covers the hot opcode families.
 
-Correctness for the wave (worktree at `40f075c` + these changes):
+Correctness for the wave (worktree at `f1b0876` + these changes):
 
 * `tests/fast_path_equivalence.rs`: 2/2 pass (fast path == general path, normal and
   GC stress) after the final `&elem`→`elem` clippy fix.
 * `tools/verify/diff-dexprogs.sh --corelib real`: **25 pass / 0 fail**; `--gc-stress`:
-  **25 pass / 0 fail** on the `40f075c` worktree. (`26_regex_matrix` is a fixture
-  added *after* `40f075c` in a later commit; the `40f075c` binary reports it
+  **25 pass / 0 fail** on the `f1b0876` worktree. (`26_regex_matrix` is a fixture
+  added *after* `f1b0876` in a later commit; the `f1b0876` binary reports it
   unsupported, so it is excluded from this wave's 25/25 — `diff-dexprogs` classifies
   it as "unsupported", not "fail".)
 * `cargo clippy --release -p acos-vm --all-targets -- -D warnings`: clean in the
@@ -609,7 +609,7 @@ Correctness for the wave (worktree at `40f075c` + these changes):
   `unnecessary_cast` in `natives/fwk_input.rs` (a file this wave does not touch).
 
 The changes were applied to the current main tree as localized patches (the main tree
-has since moved past `40f075c` with W33-A/W35-A work in `interp.rs`/`vm.rs`/`heap.rs`,
+has since moved past `f1b0876` with W33-A/W35-A work in `interp.rs`/`vm.rs`/`heap.rs`,
 so the patches were re-read and applied against the current text, never by
 overwriting whole files). Re-run on that tree:
 
@@ -817,7 +817,7 @@ re-running the framework boot. Ownership: `crates/acos-vm/src/snapshot.rs`,
 `crates/acos-runtime/src/session_pool.rs`, `crates/acos-cli/src/bench.rs`,
 `tools/bench/bench-acos.sh`.
 
-Run `results/bench/run-2026-11-11-001239.json` (commit `66e4232`, `dev`
+Run `results/bench/run-2026-11-11-001239.json` (commit `4687540`, `dev`
 profile, 20 samples/metric, host 32 threads / 60 GiB, `corelib real`,
 fixture `fixtures/build/apps/hello-views.apk`). New reproducible row:
 `tools/bench/bench-acos.sh --profile dev launch` (the `launch` metric is in the
@@ -897,7 +897,7 @@ per metric, `CARGO_TARGET_DIR` respected, no fixed sleeps in the timed path.
 ### 8.11 Allocation/GC gap vs `java -Xint` (w48a, 2026-11-11)
 
 Target: the `BenchGc` 4.4x / `BenchAlloc` 2.1x residual left by §8.9.1.
-A clean worktree of HEAD `515eeff` (`.cache/wt-w48a`, `CARGO_TARGET_DIR`
+A clean worktree of HEAD `ca5e527` (`.cache/wt-w48a`, `CARGO_TARGET_DIR`
 `.cache/target-w48a`, every command under `tools/guard/guarded.sh`) was profiled
 **first**. No `perf`/`samply` on the host, so the profile is a gperftools
 sampling profile (`LD_PRELOAD=/usr/lib/libprofiler.so`, 500 Hz,
@@ -950,7 +950,7 @@ dispatch-bound, and the only large lever left is running `new-array`/
 `new-instance` inside the IR tier (rejected above) or a bump/size-class object
 arena, both outside a semantics-preserving patch of this size.
 
-Correctness for the wave (worktree = HEAD `515eeff` + the kept change):
+Correctness for the wave (worktree = HEAD `ca5e527` + the kept change):
 
 * `tools/verify/diff-dexprogs.sh --corelib real`: **27 pass / 0 fail / 0 unsupported**;
   `--gc-stress`: **27 / 0 / 0**; `ACOS_EXEC=ir`: **27 / 0 / 0**; `ACOS_EXEC=ir`
@@ -988,7 +988,7 @@ IR quickening and the per-DEX resolution caches are re-seeded from the snapshot
 from the image falls back to the old relink path and records its own image; the
 **first** restore of a class set in a fresh process still pays that relink.
 
-Measurements (worktree of HEAD `145c6eb`, `dev` profile,
+Measurements (worktree of HEAD `aac0502`, `dev` profile,
 `CARGO_TARGET_DIR=.cache/target-w64a`, `tools/bench/bench-acos.sh --profile dev launch`,
 20 samples, host 32 threads / 60 GiB, loadavg ≈ 5–6 during the runs, corelib
 `real`, fixture `fixtures/build/apps/hello-views.apk`). "before" = the same
@@ -1133,17 +1133,17 @@ This is the authoritative ACOS measurement table. Every number below was
 produced by `tools/bench/bench-v1.sh --rounds 3` with a release build at
 `CARGO_TARGET_DIR=.cache/target-w160a`, under `tools/guard/guarded.sh`; raw per-round
 samples are in `results/bench/v1-2026-11-11-061354.json`. The binary was built
-from **committed `20663b3` (W152-A) plus the uncommitted W160-A working-tree
+from **committed `db7a169` (W152-A) plus the uncommitted W160-A working-tree
 patch** (source-recorded native regions), because W160-A is the change under
-test and this wave does not commit. The script's `commit` field is `b467193`
-(W158-A, HEAD when the run started); `main` advanced to `65856f2` (W159-A)
+test and this wave does not commit. The script's `commit` field is `215d33a`
+(W158-A, HEAD when the run started); `main` advanced to `38b6f10` (W159-A)
 while the run was in flight. Rows without a measurement are `NOT_MEASURED`
 with the reason; no estimate is present. **M3 now scores the default warm launch
 path** (`launch_default`, boot cache on); W148-A had to fall back to
 `ACOS_NO_BOOT_CACHE` because the restore path was broken, which W154-A fixed
 and W160-A keeps correct.
 
-> **Superseded for the V1 verdict by §9.8 (W176-A, committed HEAD `fd1a887`):
+> **Superseded for the V1 verdict by §9.8 (W176-A, committed HEAD `a39c610`):
 > 9 PASS / 2 FAIL (M5, M9), all 11 metrics measured.** The table below is the
 > W160-A run and is history; the tap-fix rows (M8/M10/M11) are re-measured in
 > §9.8.
@@ -1152,9 +1152,9 @@ and W160-A keeps correct.
 
 ```yaml
 date: 2026-11-11T06:13+05:30
-built_from: 20663b3 (W152-A) + W160-A working-tree patch (uncommitted)
-commit_field: b46719379e92a7f60917915997be2f2e6ad6711f (W158-A, run start)
-commit_at_run_head: 65856f2 (W159-A, advanced mid-run)
+built_from: db7a169 (W152-A) + W160-A working-tree patch (uncommitted)
+commit_field: 215d33ad1a3ac595ed47441d5953c0e3cc177b0b (W158-A, run start)
+commit_at_run_head: 38b6f10 (W159-A, advanced mid-run)
 host: {kernel: 7.2.11-arch1-1, nproc: 32, mem_total: 61908 MiB,
        mem_available_at_start: 35830 MiB, loadavg1: 1.99, loadavg5: 2.25,
        uptime: other agents building/running concurrently (W150-A/W156-A/W159-A)}
@@ -1315,8 +1315,8 @@ product routing is partial (W142-A).
 **Reproduce:**
 
 ```sh
-# release build from 20663b3 (W152-A) + the uncommitted W160-A patch
-# (main advanced to b467193/65856f2 while the run was in flight)
+# release build from db7a169 (W152-A) + the uncommitted W160-A patch
+# (main advanced to 215d33a/65856f2 while the run was in flight)
 CARGO_TARGET_DIR=$PWD/.cache/target-w160a CARGO_PROFILE_DEV_DEBUG=0 \
   CARGO_BUILD_JOBS=2 cargo build --release -p acos-cli -p acos-mcp \
   -p acos-vm --example vmbench -p acos-render --example bench_render
@@ -1395,13 +1395,13 @@ promoted on a measurement type, engine state or scope the data does not support.
 
 ---
 
-### 9.8 V1 rerun at committed HEAD `fd1a887` (2026-11-11, W176-A)
+### 9.8 V1 rerun at committed HEAD `a39c610` (2026-11-11, W176-A)
 
 At committed HEAD the tap fix landed (W161-A) and the post-tap repaint
 invalidation was added (W167-A), so the M8/M10/M11 rows were re-measured. The
 build is a clean worktree of committed HEAD, with one recorded exception below.
 
-**Build-record exception (honesty):** committed HEAD `fd1a887` does **not**
+**Build-record exception (honesty):** committed HEAD `a39c610` does **not**
 build standalone: `crates/acos-mcp/src/session_backend.rs` (committed) calls
 `acos_runtime::private_root::ensure_private_root`, but
 `crates/acos-runtime/src/private_root.rs` is an **untracked W172-A in-flight
@@ -1410,14 +1410,14 @@ file** and the `pub mod private_root;` declaration in
 was made from HEAD plus exactly those two W172-A pieces (private_root.rs
 sha256 `12f4a0c0841563d6888725144b5c23bf5f9d3778b2a4c8179039b057b9f94ba4`, and
 one `pub mod private_root;` line). No other uncommitted patch is in the binary.
-HEAD stayed `fd1a887` for the whole run; no other agent's work was committed
+HEAD stayed `a39c610` for the whole run; no other agent's work was committed
 during it.
 
 **Method record**
 
 ```yaml
 date: 2026-11-11T07:15+05:30
-built_from: fd1a887 (committed HEAD, W165-A) + W172-A minimal uncommitted pieces
+built_from: a39c610 (committed HEAD, W165-A) + W172-A minimal uncommitted pieces
            (private_root.rs + one lib.rs module declaration) — see exception
 host: {kernel: 7.2.11-arch1-1, nproc: 32, mem_total: 61908 MiB,
        mem_available_at_start: 36294 MiB, loadavg1: 0.86, loadavg5: 2.14,
@@ -1516,7 +1516,7 @@ Findings:
 
 All ACOS-native rows are `native-runtime`; none is ART-verified.
 
-**Reproduce** (from a clean worktree of `fd1a887`, after adding the W172-A
+**Reproduce** (from a clean worktree of `a39c610`, after adding the W172-A
 `private_root.rs` + `pub mod private_root;` needed to compile):
 
 ```sh
@@ -1543,7 +1543,7 @@ This writes `results/bench/v1-2026-11-11-071510.json`; the table above is
 ### 9.9 Screenshot daemon latency + concurrent-launch memory (W183-A)
 
 The two §9.8 FAILs are re-examined with a **clean worktree of committed HEAD
-`4f5b3fd` plus only the W183-A patch** (no other wave's in-flight file). M5 is
+`33a765c` plus only the W183-A patch** (no other wave's in-flight file). M5 is
 fixed; M9 is measured and its allocator levers are quantified and rejected.
 
 **Method.** `CARGO_TARGET_DIR=.cache/target-w183a`,
@@ -1553,7 +1553,7 @@ fixed; M9 is measured and its allocator levers are quantified and rejected.
 `launch counter --keep`, then each sample is a **separate**
 `acos observe --screenshot <path> --session s_cli --json` process timed wall;
 n=25. The A/B ran in one host window: old = `.cache/target-w176a/release/acos`
-(the §9.8 binary, `fd1a887` + W172-A), new = W183-A. M9 uses the
+(the §9.8 binary, `a39c610` + W172-A), new = W183-A. M9 uses the
 `concurrent_observe` method: N separate `acos observe --apk counter --tree`
 processes, per-PID peak PSS from `/proc/<pid>/smaps_rollup` (peak of 20 ms
 samples), p50.
@@ -1575,10 +1575,10 @@ A bare daemon `observe` (no `--screenshot`) is p50 **1.81 ms** under W183-A vs
    `listener.set_nonblocking(true)` and `thread::sleep(50 ms)` on `WouldBlock`,
    so every new CLI connection waited up to a full poll interval before it was
    accepted. Replaced with `libc::poll(POLLIN, 50 ms)`, which wakes on the
-   connection; the idle-check cadence is unchanged. This floor is `319d51e`
+   connection; the idle-check cadence is unchanged. This floor is `d612359`
    and is *the whole* of §9.1's `50.08 ms` row.
 2. **~50 ms PNG encode.** The daemon screenshot path was only made real by
-   W159-A (`65856f2`, "daemon screenshot honoured"); §9.1 predates it and never
+   W159-A (`38b6f10`, "daemon screenshot honoured"); §9.1 predates it and never
    wrote the PNG. It encoded the 10.4 MB IDAT with a bit-by-bit `Crc32`
    (8 branchy iterations/byte) and a per-byte-modulo `Adler32`. Both are now the
    standard byte-at-a-time CRC-32 table and zlib's 5552-byte-batched Adler-32.
@@ -1587,7 +1587,7 @@ A bare daemon `observe` (no `--screenshot`) is p50 **1.81 ms** under W183-A vs
    is a pure compute fix.
 
 The regression origin is therefore W159-A's daemon encode on top of the
-pre-existing `319d51e` accept sleep — **not** W167-A's repaint and not noise.
+pre-existing `d612359` accept sleep — **not** W167-A's repaint and not noise.
 The target (≤60 ms p50, ≥20 samples) is met: 25.61 ms p50, n=25.
 
 #### 9.9.2 M9 — concurrent per-session peak PSS (no change; levers quantified)
@@ -1622,7 +1622,7 @@ No safe, meaningful reduction was found in this window; the structural fix
 remains the zygote-like template (`results/bench/MEMORY_PROFILE.md` §5).
 M9 stays **FAIL** (input-level independence is still not proven), unchanged.
 
-#### 9.9.3 Acceptance gates (clean worktree of `4f5b3fd` + W183-A only)
+#### 9.9.3 Acceptance gates (clean worktree of `33a765c` + W183-A only)
 
 | gate | result |
 |---|---|
@@ -1643,7 +1643,7 @@ known-answer unit test). No other tracked file. The emitted PNG is unchanged.
 ## 10. W12 — per-session cost of the real interactive ART session (2026-11-11)
 
 First measurement of **Option A's actual per-session cost** (stock `ViewRootImpl` /
-`Choreographer` / BLAST / HWUI on the ACOS C1 + `IWindowSession`), on commit `da9e9aa`
+`Choreographer` / BLAST / HWUI on the ACOS C1 + `IWindowSession`), on commit `1d1b38b`
 with the W10 BLAST-pool workaround (`DEFAULT_MAX_ACQUIRED_BUFFERS = 24`, no env override).
 Harness and full report: `results/art-runtime/W12.md`; raw run:
 `results/bench/W12-session-memory.json`. One rep per (mode, N); host 61.9 GiB, 32 threads,
@@ -1916,7 +1916,7 @@ date: 2026-11-12T03:00:16Z -> 2026-11-12T03:05:03Z (one full run: 20 latency sam
       5 memory reps for each of N=1/5/10/20, suite 3 expressible tasks)
 engine: art                       # every row is `acos verify --engine art`
 profile: release                  # debug/unknown refused before any guest starts (exit 5)
-git_head: c183d34fd666f57743ed821a7a5cfb97c461cf33   # HEAD advanced after the run (other agents); the binary sha256 identifies the build
+git_head: 7eeed32e67cac0fe9b0cdd17498e56225cbad10f   # HEAD advanced after the run (other agents); the binary sha256 identifies the build
 git_dirty: true, 119 files, git status --porcelain sha256 5fa7b3b0bc1cebf3
 binaries: {acos: ab69923f0b800f32455107f1022e01bb82f4426c4f0d77b2c71e8f0e94eb0991,
            acos-art: c08214f8abe72a76c41f90fbc37da898fcbcbc6bc369408478d4337c383acd25}
@@ -1975,7 +1975,7 @@ the 5 % noise floor (`SCOPE_MISMATCH`).
 | W52 `suite-W52-r4.json` | 10 | 3 | 66 / 66 | **62.84** | 45.45–98.60 | 58.00 / 64.72 / 66.46, 13.459 % | 11/11, 11/11 | 0 | **NOT_COMPARABLE** (numeric CI low 45.45 > 25.62) |
 
 W52 method record: release binaries built at git HEAD
-`5b722ac7badc3adb65e0fbc29bf7269bb37c2ea9` (05:04:07Z), `acos` sha256
+`3029a9c1796c2bdf4ef4b3172148b5e3314a9dc0` (05:04:07Z), `acos` sha256
 `2fb5813bc123655958a1795f5b21f17488a3d6117a6c59cca9799d77fd5f537f`, `acos-art` sha256
 `75d7b448ae431e855d5fd945926e4ffd57852cfc3be3871d7b4986d3b38acffb`; host gate at start
 loadavg1 2.46, MemAvailable 41.87 GiB; 05:30:13Z–05:30:53Z; per-round denominator mean
@@ -2036,7 +2036,7 @@ record with no flakes. Full detail: `results/art-runtime/W52.md`.
   and a quiet host.
 
 **Previous run (kept for history):** W33, `results/bench/d2-20261112T012430Z.json`
-(2026-11-12T01:24:30Z -> 01:44:46Z, git HEAD `ae42670`, binaries `e8d01639…`/`9861d313…`):
+(2026-11-12T01:24:30Z -> 01:44:46Z, git HEAD `4dc1d18`, binaries `e8d01639…`/`9861d313…`):
 **1 PASS (M3 258.0 ms), 4 NOT_COMPARABLE (M2, M5, M7, M10), 6 NOT_MEASURED (M1, M4, M6,
 M8, M9, M11), 0 false passes**, N=10 35/50 and N=20 44/100 (the pre-W37 compiler storm).
 W37's interim re-runs (`d2-20261112T021829Z-w37`, `d2-20261112T022353Z-w37`) measured only
@@ -2079,8 +2079,8 @@ date: 2026-11-12T05:58:10Z -> 2026-11-12T06:18:34Z (M1 5 reps, M2 9 attempts / 7
       M5 n=20, M6 n=10, M7 n=20, each rep its own run-exclusive.sh acquisition)
 engine: art                       # held `acos serve --engine art` session, one ART guest per session
 profile: release                  # a non-release binary path is refused (exit 2) before any guest
-git_head: bab06c6 (detached worktree .cache/w57-wt at build time;
-          the shared tree's HEAD advanced to fc47593 during the run)
+git_head: cc8678f (detached worktree .cache/w57-wt at build time;
+          the shared tree's HEAD advanced to 6504df0 during the run)
 binaries: {acos: c0ea1e7536515388e6d2efd381318341a646a75429afdda6d560f617d69bd5cb,
            acos-art: 74ac8711a6ba59d7e560059c2fefd11d5e01f98b40daeb48b80174903e35f8aa}
 build: CARGO_TARGET_DIR=.cache/w57-target, release, from a clean detached worktree of
@@ -2256,7 +2256,7 @@ Two deliberate differences from the P6 emulator run (`results/art-runtime/P6.md`
 ### 13.4 Side-by-side
 
 ACOS column: the last release gate (`results/release/v0.3.0-gate/timing/02-ab/`,
-RELGATE2, v0.3.0 RC `169bfa5e`, 2026-11-16, n=60 strict samples per latency row;
+RELGATE2, v0.3.0 RC `ea1bf366`, 2026-11-16, n=60 strict samples per latency row;
 M11 from §12 W52 at N=10). Emulator column: this run, median of ≥5 reps (n as
 stated). "Better" names the side that wins the metric.
 

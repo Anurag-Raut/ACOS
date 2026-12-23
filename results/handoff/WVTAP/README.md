@@ -1,7 +1,7 @@
 # WVTAP — one input routing rule (touch by point, keys by focus)
 
-Branch `wvtap`, resumed from the WIP commit `fb989d3a` ("paused for host
-power-off", base merge040a `a819fd5c`). Worktree
+Branch `wvtap`, resumed from the WIP commit `aaffa445` ("paused for host
+power-off", base merge040a `9f8f9497`). Worktree
 `/home/user/acos/.cache/wt-wvtap`. Private `ACOS_RUNTIME_DIR`
 (`.cache/rt-wvtap`) + `ACOS_SESSION_SOCKET`, `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`,
 every ART run through `tools/art-runtime/run-exclusive.sh --task WVTAP` +

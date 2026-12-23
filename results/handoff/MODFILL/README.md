@@ -1,7 +1,7 @@
 # MODFILL — clipboard + autofill proofs, `net.wifi`, `media.session`
 
 Branch `modfillc` (continuation of `modfillb`, which died on a rate limit after
-`ab401c966`). Everything below is measured **on this tree**; the evidence is in
+`32e63e3d0`). Everything below is measured **on this tree**; the evidence is in
 `evidence/<scenario>/` (`verdict.json` = the verdict and every step) and the
 command is in §6.
 
@@ -9,7 +9,7 @@ command is in §6.
 
 | # | change | kind |
 |---|---|---|
-| 1 | `core` clipboard serves `ClipData` calls raw on ART (`serves_raw`, `read_clip_shape`) — `modfill-clipboard` (from `ab401c966`, re-run here) | core fix |
+| 1 | `core` clipboard serves `ClipData` calls raw on ART (`serves_raw`, `read_clip_shape`) — `modfill-clipboard` (from `32e63e3d0`, re-run here) | core fix |
 | 2 | `net.wifi` module (`modules/wifi.rs`): `off`/`stub`/`scripted`, hot | new module |
 | 3 | `media.session` module (`modules/media_session.rs`): `off`/`stub`/`scripted`, hot | new module |
 | 4 | **Root cause fixed:** `PmsService::set_package_from_apk_as` rebuilt the package table with a fresh `FeatureTable`, so every feature a module turns on at attach (`android.hardware.wifi`, `.telephony`, `.bluetooth`, …) was **withdrawn when the session installed the launched APK** (modules attach first). `hasSystemFeature` disagreed with the attached set and `WifiManager` (factory gated on `FEATURE_WIFI`) was `null` although `net.wifi` was attached. The table now survives the replacement. Test: `wifi_module::a_module_feature_survives_the_launched_apk_install` — fails without the one-line fix, passes with it | core fix |

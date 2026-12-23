@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FB1 final acceptance (on commit 1f53bde's installed prefix): the 15 gates and the
+# FB1 final acceptance (on commit 92ceb9c's installed prefix): the 15 gates and the
 # 5 owner RefApp flows + 5 negatives. One process, one run-exclusive acquisition.
 set -uo pipefail
 WT=/home/user/.paseo/worktrees/3oxa6xao/s3ab

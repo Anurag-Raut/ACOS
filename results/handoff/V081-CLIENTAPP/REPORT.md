@@ -5,7 +5,7 @@
 | Item | Result |
 |---|---|
 | Branch | `feat/v081-clientapp` |
-| Base | `64e4da05c` (`main`) |
+| Base | `189ad572f` (`main`) |
 | P1 | Secondary ART processes join the primary relay netns through a token-authenticated `Request::Join` |
 | P2 | `acos_launch` applies `display` to ART sessions; plain `WIDTHxHEIGHT` is accepted with default insets |
 | Real ART P1 allow | `perm-dialog-network-real` passed (14/14 steps, includes rendered dialog pixel assertion) |

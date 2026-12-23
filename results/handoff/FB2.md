@@ -1,7 +1,7 @@
 # FB2 — placeholder is not a pass; a screenshot through the observe verbs
 
-**Branch:** `fb2-shot-placeholder` (off `screenshot-compress` `9bc91c2`, merged
-`main` `74e4ee9` = v0.2.0).
+**Branch:** `fb2-shot-placeholder` (off `screenshot-compress` `ba39bff`, merged
+`main` `8cd4bf9` = v0.2.0).
 **Worktree:** `/home/user/.paseo/worktrees/3oxa6xao/gr4`.
 **Target:** `.cache/gr4-target` (release).
 **Feedback:** `ACOS_AGENT_FEEDBACK.md`, subagent entry 1 items 4 and 5, entry 2

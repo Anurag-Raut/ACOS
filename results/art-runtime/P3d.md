@@ -1,6 +1,6 @@
 # P3d — the M7 tree: pixel-free, and fast when asked
 
-Worktree `perf-p3b-tree`, base `6f70cf5` (includes P1). Time box 60 min,
+Worktree `perf-p3b-tree`, base `1ee4085` (includes P1). Time box 60 min,
 started 2026-11-12T15:50Z. P3b.md already exists (the older `render-app`
 delivery), so this report is P3d.
 
@@ -9,7 +9,7 @@ delivery), so this report is P3d.
 One fresh `acos_observe_tree` on a held `acos serve` ART session
 (counter.apk, release, n=30, 2 warm-ups discarded):
 
-| mode | before (P3, `ecf7fa2`) | after p50 | after p95 | min / max | good |
+| mode | before (P3, `27cad85`) | after p50 | after p95 | min / max | good |
 |---|---:|---:|---:|---:|---:|
 | **strict** (default, unchanged rule) | **186.42 ms** | **151.31 ms** | **151.70 ms** | 151.04 / 151.94 | 30/30 |
 | **fast** (new, opt-in, labelled) | — (tree was always strict) | **0.20 ms** | **0.22 ms** | 0.20 / 0.25 | 30/30 |

@@ -14,4 +14,4 @@
 | Verified tasks / GiB-minute | 62.84 | 2.54 | tasks/GiB-min | ACOS | -96.0 % | better |
 | Warm launch -> launcher-frame change (frame only, not gated) | 287.0 | 286.1 | ms | -- | -- | REFERENCE (not gated) |
 
-ACOS side: `/home/user/.t3/worktrees/acos/t3-f4bcc4d4-5c49b0ef4f83b639/results/release/v0.4.0-gate/relgate4/06-emubench/acos-rc-gate.json` (relgate4, commit ee32548d, 2026-11-20T07:22:16+00:00). Emulator side: `/home/user/.t3/worktrees/acos/t3-f4bcc4d4-5c49b0ef4f83b639/results/release/v0.4.0-gate/relgate4/06-emubench/emubench-relgate4.json` (2026-11-20T07:24:35Z, phases n1-cold, n1-warm, n1-warm-tree, n2, n4).
+ACOS side: `/home/user/.t3/worktrees/acos/t3-f4bcc4d4-5c49b0ef4f83b639/results/release/v0.4.0-gate/relgate4/06-emubench/acos-rc-gate.json` (relgate4, commit 45524f0f, 2026-11-20T07:22:16+00:00). Emulator side: `/home/user/.t3/worktrees/acos/t3-f4bcc4d4-5c49b0ef4f83b639/results/release/v0.4.0-gate/relgate4/06-emubench/emubench-relgate4.json` (2026-11-20T07:24:35Z, phases n1-cold, n1-warm, n1-warm-tree, n2, n4).

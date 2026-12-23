@@ -1,6 +1,6 @@
 # WV3 — wall map (WebView track, guest side, session 3)
 
-Branch `wv3` (from `wv2` @ 6937d181). Every row is a run whose logcat line is
+Branch `wv3` (from `wv2` @ d8b46019). Every row is a run whose logcat line is
 quoted; evidence is under `results/handoff/WV3/evidence/`. Two ART runs in one
 private runtime dir (`$WT/.cache/wv3-run`), each one acquisition of the shared
 lock, neither a benchmark.

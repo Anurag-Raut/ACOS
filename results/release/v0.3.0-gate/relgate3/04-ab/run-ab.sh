@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# RELGATE3 timing half: interleaved A/B (v0.2.2 tag vs v0.3.0 RC c7962f71) with the release
+# RELGATE3 timing half: interleaved A/B (v0.2.2 tag vs v0.3.0 RC 8d10a291) with the release
 # bench, ADR-0028 lattice gate.
 #
 # Per rep: A latency+cold, A memory, B latency+cold, B memory -- one lock

@@ -1,6 +1,6 @@
 # LHFLAKE — launch_hang's 5 s bound was timing cold-cache work
 
-Branch `test-launch-hang-cold` (from `main` cb5bd04). Test-only change: no product
+Branch `test-launch-hang-cold` (from `main` 9affc93). Test-only change: no product
 code, no behaviour change.
 
 ## The problem

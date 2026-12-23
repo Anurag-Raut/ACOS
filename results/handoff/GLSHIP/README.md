@@ -1,6 +1,6 @@
 # GLSHIP — software GL ships ON by default: the unused cost is zero, the wall is the window renderer
 
-Branch `glship` from `glspike4` (`ffb485af`), 2026-11-18. Private
+Branch `glship` from `glspike4` (`c8c42ebd`), 2026-11-18. Private
 `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET` per run (`.cache/gsr-<arm>`),
 `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`, every ART run through
 `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh` (shared slots; the

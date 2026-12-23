@@ -1,6 +1,6 @@
 # W70-A — renderer effects: colour glyphs, elevation shadows, blur sigma, bitmap shaders
 
-**Worktree:** clean git worktree of `f7f7d93` (`.cache/w70a`), `CARGO_TARGET_DIR=.cache/target-w70a`,
+**Worktree:** clean git worktree of `5ec736b` (`.cache/w70a`), `CARGO_TARGET_DIR=.cache/target-w70a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, all builds via `tools/guarded.sh`. Patch applied back to
 `main` with `git apply --check` (clean). Nothing committed.
 

@@ -1,7 +1,7 @@
 # HYG1 handoff — test isolation in `acos-art`, and the `writeValue` wire layout in `parcelable.rs`
 
 **Status: see the last section.** Worktree `/home/user/.paseo/worktrees/3oxa6xao/s3ab`, branch
-`hyg1-tests-parcel` off `main` `863def1`. `compat-net1-connectivity` untouched.
+`hyg1-tests-parcel` off `main` `79f996a`. `compat-net1-connectivity` untouched.
 Scratch: `.cache/hyg1/`, target dir `.cache/s3ab-target/`.
 
 ---

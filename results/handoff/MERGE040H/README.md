@@ -1,6 +1,6 @@
 # MERGE040H — modfillc merged onto origin/modules (NETREAL), wifi feature/service consistency
 
-* `git merge modfillc` into `origin/modules` (16ba6a6e7): clean, no conflicts; `docs/MODULES.md` regenerated (`gen-modules-docs`), schemas unchanged (`UPDATE_SCHEMA=1`).
+* `git merge modfillc` into `origin/modules` (6c86f4253): clean, no conflicts; `docs/MODULES.md` regenerated (`gen-modules-docs`), schemas unchanged (`UPDATE_SCHEMA=1`).
 * Consistency fix: the `network` module no longer publishes `android.hardware.wifi` (`features: &[]`); only `net.wifi` (the `wifi` service owner) does. With `network` alone there is no Wi-Fi feature and `WifiManager` is null, as on a phone without Wi-Fi; a declared feature now always has its service. Tombstone evidence text updated (`module.rs`). Test: `wifi_network_gate::the_wifi_feature_is_published_only_by_the_module_that_serves_wifi` (fails before: owners were `[network, net.wifi]`).
 * New combined arm `scenarios/modfill-wifi-network-real.yaml` (`network:real` + `net.wifi:scripted`): READY `feature=true service=present`, default-network caps `wifi=true validated=true`, DhcpInfo non-zero (the session's own lease). PASS.
 * Scenarios on ART with pinned pasta (`acos doctor`: `[ok] pasta 2026_10_02.cba3570`, via ACOS_NET_PASTA): all PASS: net-check, net-network-real, net-https-proof, net-network-offline, modfill-clipboard/autofill/wifi/media, modfill-wifi-network-real, tail-vibrator/telephony/bluetooth, location-probe, sensors-scripted, refapp-bubble-overlay, counter.

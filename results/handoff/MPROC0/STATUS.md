@@ -1,6 +1,6 @@
 # MPROC0 status (run 1, branch `mproc0`)
 
-Commit: `e4460d4b` — MPROC0 step 1: PMS holds N installed packages; intent
+Commit: `8420cfff` — MPROC0 step 1: PMS holds N installed packages; intent
 queries match across them. Design: `results/handoff/MPROC0/DESIGN.md`.
 
 ## Done and verified

@@ -18,7 +18,7 @@ level**, **ABI** and **date**. `verified` on *decode* is not `verified` on
 *execute*. The legacy ACVM results are **not** ACOS results and are not recorded
 here.
 
-> **As of 2026-11-10 (HEAD `9426b5b` + working tree): static DEX/APK analysis is
+> **As of 2026-11-10 (HEAD `01d2639` + working tree): static DEX/APK analysis is
 > verified; the 25 console `dexprogs` execute on the real Android 14 core library
 > (`art-reference`); framework boot reaches `bindApplication` + a real
 > `ClientTransaction`; Activity callbacks, frames, UI tree and input are still

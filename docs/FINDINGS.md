@@ -88,7 +88,7 @@ sequences match the SDK `dexdump -d` on all three committed fixture DEX files:
 the prebuilt `target/debug/examples/dexdump`
 (`DEXDUMP_BIN=… bash crates/acos-dex/tests/diff_dexdump.sh`) →
 `files=3 methods=380 instructions=4253 mismatches=0`. Also asserted by the
-commit message of `5945a57`.
+commit message of `7abfb23`.
 
 **Design impact.** The DEX decoder is trustworthy at instruction level for the
 fixture corpus. Boot-classpath coverage is env-gated
@@ -242,7 +242,7 @@ All 20 console programs run on the real core-oj/core-libart/core-icu4j bytecode 
 During the parallel W9/W10 waves a debug `acos run-dex .../01_hello/classes.dex --main Main` was found after ~2.8 h with 45 GB RSS (host 62 GB, no swap, ~91% used). It was killed manually; no crash. There was no host-side memory or time ceiling in the VM (only the guest ACOS_HEAP_MAX). Actions: temporary watchdog (kills acos processes >8 GB or when MemAvailable <9 GB, log in /tmp/acos-ramguard.log), W12 to find the root cause and add VM-side limits and tools/guard/guarded.sh. Policy recorded in DECISIONS.md ADR-0018.
 
 **Root cause (W12, 2026-11-10).** A semantic regression from the vm-perf merge
-(`2563a86`). The rewrite of `crates/acos-vm/src/interp.rs::run_batch` omitted
+(`bdc5d83`). The rewrite of `crates/acos-vm/src/interp.rs::run_batch` omitted
 `ThreadStatus::Parked` from its scheduler-yield condition, and `interp::run`
 unconditionally set the current thread back to `Runnable` on its periodic
 pre-emption (`next_yield`). A looper thread parked in

@@ -1,6 +1,6 @@
 # BINDERCB — long-lived host→guest callbacks (status: PARTIAL, root cause narrowed)
 
-Branch `bindercb` from `modtail` (`4adef5f0`). Worktree env per BRIEF_COMMON_0316
+Branch `bindercb` from `modtail` (`690a9865`). Worktree env per BRIEF_COMMON_0316
 (private `ACOS_RUNTIME_DIR=/run/user/1000/bindercb`, private
 `ACOS_SESSION_SOCKET`), every ART run under `tools/art-runtime/run-exclusive.sh
 --task BINDERCB` + `tools/guarded.sh`.

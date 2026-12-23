@@ -1,6 +1,6 @@
-# MAIN-RED-SCENARIOS: four scenarios red on origin/main 68d3d5b3a
+# MAIN-RED-SCENARIOS: four scenarios red on origin/main 13245bebb
 
-Base `origin/main` 68d3d5b3a, branch `fix/main-red-scenarios`. Every run is real ART
+Base `origin/main` 13245bebb, branch `fix/main-red-scenarios`. Every run is real ART
 (`acos verify --engine art`) through `run-exclusive.sh` + `guarded.sh --mem 12G`.
 Fixtures built with `tools/build/build-apps.sh`; the RefApp APK is the prebuilt
 `.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk` (`~/Projects/refapp` untouched).
@@ -38,14 +38,14 @@ acos-netd`; unit tests in `spike_net`), `tools/verify/run-matrix.sh` builds `-p 
 `docs/DEV_WORKFLOW.md` says so. Negative check: `ACOS_NETD_BIN=/nonexistent-acos-dir/acos-netd`
 now fails with that message instead of exit 127.
 
-## refapp-bubble-overlay / refapp-word-lookup: regression from 0fc7526ee (0.6.2)
+## refapp-bubble-overlay / refapp-word-lookup: regression from 26e80b43f (0.6.2)
 
 Bisect (first-parent merges, then the PR's own commits; old commits built with
 `--cap-lints warn` because the current rustc denies a lint in `acos-native-loader`):
-`6ef012fc7`, `5279c706b`, `d20e01582`, `c632248e6` PASS; `0fc7526ee`, `3c9542ee7`, `51be65b68`,
-`12c157155`, `3b44db2ff`, `0f6c3a11f`, `d5a7138f7`, `4072dad5d` CRASH with the same signature. First
-bad commit `0fc7526ee` "fix(0.6.2): startup compatibility, crash diagnostics, sandbox hygiene, and
-MCP ergonomics". Commits before `5279c706b` cannot run against the current shared image state
+`69ca0616b`, `59a71bf91`, `17313b7e6`, `59b7ef16c` PASS; `26e80b43f`, `95347d45c`, `44d22b374`,
+`378a4eff3`, `381f01cc0`, `24946b05b`, `54e981440`, `f82c2c2a8` CRASH with the same signature. First
+bad commit `26e80b43f` "fix(0.6.2): startup compatibility, crash diagnostics, sandbox hygiene, and
+MCP ergonomics". Commits before `59a71bf91` cannot run against the current shared image state
 (`derive_classpath` linker error), so the window is 0.6.1 to 0.6.2.
 
 Two items of that commit interact:

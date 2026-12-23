@@ -1,6 +1,6 @@
 # NETSHARE — one shared network relay for every ACOS session
 
-Branch `netshare` (from `t3/spike-net-session-2-gate`, HEAD bf0420b1). Design note +
+Branch `netshare` (from `t3/spike-net-session-2-gate`, HEAD 083af324). Design note +
 measured prototypes; **no product code was changed**. Evidence in `raw/`, prototype
 sources in `proto/`.
 

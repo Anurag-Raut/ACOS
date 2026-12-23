@@ -5,7 +5,7 @@ the W57 harness verdict behaviour are untouched (`tools/tests/test-d2-warm.sh`:
 **15 passed, 0 failed** after this work). This file is the measurement half of
 D-M2 (code inventory: D-M2b, in parallel).
 
-* **Commit measured:** `30a693d987a01b7f301be7f68f6bdc3e7af0e8ad` (HEAD, main checkout)
+* **Commit measured:** `5202e50739a3ad3b474d6cffd6eae9ed1b2162fd` (HEAD, main checkout)
 * **Build:** `CARGO_TARGET_DIR=.cache/dm2-target cargo build --release -p acos-cli -p acos-art`
   (58.6 s, release, `[profile.release] debug = 1`)
 * **`acos` sha256:** `3d496c47d19ae1ceea70b6358e706a90159c8d1ccf01867835acd4b9bab32c2f`
@@ -388,11 +388,11 @@ launcher 7.47 + daemon 10.18 = **114.67** (cgroup 114.64).
   the same buffers gives 106.2, leaving **~1.3 MiB/session for the daemon** in
   W57's build. Ours is **~10 MiB/session**. That is the entire gap (and a bit
   more, offset by session-level variance): roughly **8.5 MiB/session more
-  daemon retention at `30a693d` than at W57's `bab06c6`**. Two independent
+  daemon retention at `5202e50` than at W57's `cc8678f`**. Two independent
   candidates cannot be separated without W57's smaps: the daemon retention
   grew, and/or the region space ran ~2 MiB/session larger here.
 * **The number to carry forward: ~113–115 MiB/session** at N=5/N=10 on
-  `30a693d`, with a measured spread of 0.9 % between our N=5 reps and 0.5 %
+  `5202e50`, with a measured spread of 0.9 % between our N=5 reps and 0.5 %
   between our N=10 reps. 107.5 remains the published W57 row; it is ~5–6 MiB
   below this build, and the difference has a measured address (daemon
   retention), not a definitional one.

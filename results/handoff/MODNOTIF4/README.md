@@ -1,6 +1,6 @@
 # MODNOTIF4 — the notification module and the PendingIntent senders (items 1-3)
 
-Branch `modnotif4` from `modnotif3` (`a8a7c633`), 2026-11-16. Scope per the brief
+Branch `modnotif4` from `modnotif3` (`f0f4255a`), 2026-11-16. Scope per the brief
 and the orchestrator's decision (a): build items 1-3 for real, and assert the
 tap arm at the delivery seam rather than fake a second system-originated launch.
 

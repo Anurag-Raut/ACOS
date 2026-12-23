@@ -1,7 +1,7 @@
-# Integration A/B: int-sh (S3AB + S3PERF2 + HYG1) vs main 570834c — 2026-11-14
+# Integration A/B: int-sh (S3AB + S3PERF2 + HYG1) vs main 0cf5a38 — 2026-11-14
 
 Interleaved, 5 reps per arm, `acos-bench.sh --reps 1 --groups "a:latency:8G:300"`, both arms `--exclusive`
-under the 2-slot lock. Main arm = main 570834c binaries (`.cache/wt-abmain3`). Medians of per-rep p50s;
+under the 2-slot lock. Main arm = main 0cf5a38 binaries (`.cache/wt-abmain3`). Medians of per-rep p50s;
 gate = +5 % and +2 ms.
 
 | metric | main | int-sh | Δ |

@@ -1,6 +1,6 @@
 # MOD1 — the session API (ADR-0029 item 4) and the AOSP re-decisions
 
-Branch `mod1` (created from `mod0` = bb7e920e), 2026-11-16. Implementation only.
+Branch `mod1` (created from `mod0` = 04deb97c), 2026-11-16. Implementation only.
 
 ## What landed
 

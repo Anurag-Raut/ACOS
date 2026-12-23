@@ -8,7 +8,7 @@
 (`crates/acos-jni/tests/data/flutter-probe.dex`, source
 `tests/java/dev/acos/fixtures/flutterhello/FlutterProbe.java`).
 
-Work was done in a clean worktree of `HEAD` (be834a3) with
+Work was done in a clean worktree of `HEAD` (edc38d9) with
 `CARGO_TARGET_DIR=.cache/target-w93a`, then applied to the working tree after
 `git apply --check`.
 

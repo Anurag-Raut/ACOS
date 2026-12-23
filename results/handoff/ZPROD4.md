@@ -1,6 +1,6 @@
 # ZPROD4 handoff — main merge, dead-keeper restart, latency A/B status
 
-Branch `zygote-prod-1`, merge of `main` `389429a` (`7c715ad`), then ZPROD4
+Branch `zygote-prod-1`, merge of `main` `e068c4d` (`3705136`), then ZPROD4
 commits. Design `docs/decisions/2026-11-14-zygote-prod.md`; `EXPERIMENTS.md`
 E2.18 (same number, per the increment's convention).
 

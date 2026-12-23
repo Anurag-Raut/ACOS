@@ -1,13 +1,13 @@
 # S3PERF handoff — the readiness gate is off the ready path (S3PERF2)
 
-**Status: PARTIAL at the 60-minute checkpoint.** Implementation committed (`2c6c64f`), unit tests
+**Status: PARTIAL at the 60-minute checkpoint.** Implementation committed (`9d047d0`), unit tests
 green, per-launch probe clean (ready path main-identical, `draw_skip` evidence present). The
 interleaved A/B (3 reps/arm), the crate-test sweep, the gate sweep and the N=10 reliability smoke
 were still running / not started when the time box expired: the host had 5–7 ART-lock waiters and
 every acquisition queued 4–8 min. Nothing below this line is a claim about the fix's latency: it is
 the E2.16 root-cause record this attempt built on (see `EXPERIMENTS.md` E2.17 for the new state).
 
-## S3PERF2 — what changed (commit `2c6c64f`, branch `fix-s3ab-perf`)
+## S3PERF2 — what changed (commit `9d047d0`, branch `fix-s3ab-perf`)
 
 Binaries: fix `acos` sha256 `f53c87712fc9efeafb3b3db6e7a50e7caad24d1bde459e84b503b97a9572a769`,
 `acos-art` `bf59ef19015cbca534e1627c0a08d7fcb91067d26485225b33751a06dc4e2cd5`; main arm `acos`
@@ -57,7 +57,7 @@ under `--mem 20G --time 590`.
 
 # S3PERF (E2.16, previous attempt) — why the S3AB readiness hardening costs a frame (root cause + measured candidate)
 
-**Date:** 2026-11-14 ~15:40 UTC. **Branch:** `fix-s3ab-perf` off `int-s3ab` (`d1541ea`).
+**Date:** 2026-11-14 ~15:40 UTC. **Branch:** `fix-s3ab-perf` off `int-s3ab` (`a2d35ca`).
 **State:** **root cause named with evidence; two fix candidates measured; no product change
 committed yet** (candidate A is preserved as a patch, not applied — it does not meet the ±5 %
 bar). Gates/crate tests not run for a product change because there is none on the branch.
@@ -78,7 +78,7 @@ guest's own `ACOSLAUNCH MARK` lines teed through `ACOSLAUNCH_GUEST_STDOUT_FILE`)
 
 | binary | launches | took the skip path | reason | p50 launch |
 |---|---:|---:|---|---:|
-| main `3e11d9c` (`5a2ea97d…`) | 8 measured | **0** (no gate) | – | 315.5 ms |
+| main `d934273` (`5a2ea97d…`) | 8 measured | **0** (no gate) | – | 315.5 ms |
 | `int-s3ab` (`d54249d9…`) | 8 measured | **7** | `traversal:view_not_visible` | 325.0 ms |
 | candidate A (§3) | 10 measured | **6** | `traversal:view_not_visible app_visible=true` | 317.7 ms |
 

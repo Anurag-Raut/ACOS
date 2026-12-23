@@ -1,6 +1,6 @@
 # Hill-climbing baseline for v0.7.0 preparation
 
-**December 14, 2026** · Runtime `c9650886d`, release build, API 34 x86_64.
+**December 14, 2026** · Runtime `12cec5260`, release build, API 34 x86_64.
 The working tree included the new grader. No runtime patch was under evaluation.
 Use the [runner instructions](../../../tools/README.md#hill-climbing-with-the-art-task-suite)
 to repeat a comparison on the same Host.

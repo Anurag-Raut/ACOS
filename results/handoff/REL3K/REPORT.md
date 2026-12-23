@@ -1,11 +1,11 @@
 # REL3K (ACOS v0.3.0) — Back navigation on real ART, merged onto rel-030
 
 Branch `rel3k`, worktree `.cache/wt` of the orchestrator (`t3-713e1712`).
-Base `art-back-1` (`15c6a111`), merged with `rel-030` (`2022d89c`).
+Base `art-back-1` (`c56e73c7`), merged with `rel-030` (`68e70b3d`).
 
 ## 1. What shipped
 
-### 1.1 ROT8b's WIP edit, finished (commit `361470bb`)
+### 1.1 ROT8b's WIP edit, finished (commit `5abf822b`)
 
 `AtmsState::task_finished_proof` is now **positive** instead of negative:
 
@@ -41,7 +41,7 @@ Fail-before log: `results/handoff/REL3K/rot8b-fail-before.log`
 (`FAILED. 5 passed; 2 failed` with the old predicate restored; the file also
 contains the pass run in the same target).
 
-### 1.2 Merge of `rel-030` (commit `332d2c5a`)
+### 1.2 Merge of `rel-030` (commit `99fc038f`)
 
 Textual merge was conflict-free. Integration fixes that the merge exposed
 (each one a real defect on `rel-030`, none weakening a test):
@@ -163,7 +163,7 @@ The pre-fix full-suite log is committed as
   and the compact-tree contract, chosen to keep rel-030's stated intent (agent
   reply paging, typing needs focus/password). All are covered by existing tests
   that were red on `rel-030`.
-* The merge is a normal merge commit (`332d2c5a`); nothing was rebased.
+* The merge is a normal merge commit (`99fc038f`); nothing was rebased.
 
 ## 6. Resources
 

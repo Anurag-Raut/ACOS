@@ -81,9 +81,9 @@ is not a claim of V1 capability.
 
 | Crate | State | What is actually there | Evidence |
 |---|---|---|---|
-| `acos-dex` | **committed (5945a57) + verified decoder; in progress** | DEX 035–039 parse, full Dalvik opcode decode, structural verifier, disassembler, `hiddenapi` parser (uncommitted), env-gated boot-classpath test (uncommitted) | `crates/acos-dex/`; `tests/diff_dexdump.sh` → 380 methods / 4,253 instructions / 0 mismatches (`docs/FINDINGS.md` F-0004) |
-| `acos-apk` | **committed (5945a57) + verified** | ZIP, binary `AndroidManifest.xml` (AXML), `resources.arsc`, signing-scheme detection, ABI/native/asset inventory; `aapt2` differential test | `crates/acos-apk/`; `tests/differential_aapt2.rs` |
-| `acos-cli` | **committed (5945a57) + verified** | `acos inspect <apk> --json` with the JSON envelope (`ok/status/backend/fidelity/request_id/…`) | `crates/acos-cli/`; `tests/cli.rs`; live run of the prebuilt binary produced a correct static report |
+| `acos-dex` | **committed (7abfb23) + verified decoder; in progress** | DEX 035–039 parse, full Dalvik opcode decode, structural verifier, disassembler, `hiddenapi` parser (uncommitted), env-gated boot-classpath test (uncommitted) | `crates/acos-dex/`; `tests/diff_dexdump.sh` → 380 methods / 4,253 instructions / 0 mismatches (`docs/FINDINGS.md` F-0004) |
+| `acos-apk` | **committed (7abfb23) + verified** | ZIP, binary `AndroidManifest.xml` (AXML), `resources.arsc`, signing-scheme detection, ABI/native/asset inventory; `aapt2` differential test | `crates/acos-apk/`; `tests/differential_aapt2.rs` |
+| `acos-cli` | **committed (7abfb23) + verified** | `acos inspect <apk> --json` with the JSON envelope (`ok/status/backend/fidelity/request_id/…`) | `crates/acos-cli/`; `tests/cli.rs`; live run of the prebuilt binary produced a correct static report |
 | `acos-vm` | **in progress** (untracked) | DEX interpreter, handle/arena heap, precise mark-sweep GC, class model, **temporary core-library built-ins** (bootstrap only, ADR-0007), cooperative threads. ~8.5k LOC; **0 `#[test]` at time of writing** | `crates/acos-vm/` |
 | `acos-native-loader` | **in progress** (untracked) | ELF (`.so`) reader and dynamic-info scaffolding; incomplete (`lib.rs`/`build.rs` referenced by `Cargo.toml` not yet present) | `crates/acos-native-loader/` |
 | `acos-render` | **in progress** (untracked) | Placeholder `lib.rs`; dependencies declared (`tiny-skia`, `rustybuzz`, `ttf-parser`, `unicode-bidi`, `png`, `jpeg-decoder`, `image-webp`, `roxmltree`, `xxhash-rust`, `sha2`) | `crates/acos-render/` |

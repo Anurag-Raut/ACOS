@@ -152,9 +152,9 @@ system package in the image, like `com.android.webview` on a phone):**
 
 | sha | what |
 |---|---|
-| `2d2c6cfe` | session 1: wall map, host gate numbers, probe app |
-| `1214c8f1` | session 1: exact PNG frame sizes in the risk table |
-| `6601a1f6` | session 2: `ACOS_SPIKE_WV` flag + `webviewupdate` peer (walls 2–3 pass, wall 4 reached) |
+| `ea09301d` | session 1: wall map, host gate numbers, probe app |
+| `678091b3` | session 1: exact PNG frame sizes in the risk table |
+| `10f7a42b` | session 2: `ACOS_SPIKE_WV` flag + `webviewupdate` peer (walls 2–3 pass, wall 4 reached) |
 
 ## 7. Smallest next actions
 

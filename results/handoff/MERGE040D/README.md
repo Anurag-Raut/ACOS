@@ -1,17 +1,17 @@
 # MERGE040D — glship + gpuspike + wvkill + emubench into `modules`, then three follow-ups
 
-Branch `merge040d` from `modules` @ `aaf518bf8` (MERGE040C). One commit per track,
+Branch `merge040d` from `modules` @ `4499fced4` (MERGE040C). One commit per track,
 then one commit per follow-up. Conflict table + intent first, then the three
 follow-ups, then the verification.
 
 ```
-c15f38b3d MERGE040D(1/4) glship   f0e15daa   (merge, 1 resolved conflict)
-4455ad6d5 MERGE040D(2/4) gpuspike 31dfa9f8   (merge, 3 resolved conflicts)
-993086d59 MERGE040D(3/4) wvkill   d90b47e61  (merge, auto; = wvscope 81693fbf + WVKILL)
-7c7586760 MERGE040D(4/4) emubench 7eca4825   (merge, auto)
-7c5022e41 MERGE040D(a)  the GL provider contract is its own crate
-da34e235e MERGE040D(b)  warm launch measured at one observation boundary
-45e88c92e MERGE040D(c)  the install row compares (ACOS "APK ready")   <- HEAD
+8186e17c4 MERGE040D(1/4) glship   9be25e83   (merge, 1 resolved conflict)
+ef05126c6 MERGE040D(2/4) gpuspike c21de60b   (merge, 3 resolved conflicts)
+2a0004e66 MERGE040D(3/4) wvkill   6b1e81886  (merge, auto; = wvscope 20445bb9 + WVKILL)
+697bd0aeb MERGE040D(4/4) emubench aad3c325   (merge, auto)
+a65f71a07 MERGE040D(a)  the GL provider contract is its own crate
+bb82a3489 MERGE040D(b)  warm launch measured at one observation boundary
+7b61499c0 MERGE040D(c)  the install row compares (ACOS "APK ready")   <- HEAD
 ```
 
 `cargo check --workspace --all-targets`: green after every step
@@ -24,10 +24,10 @@ Checked every commit's tree in `modules..<branch>` (not just the tip), largest
 
 | branch | commits | largest added blob |
 |---|---:|---|
-| glship `f0e15daa` | 8 | 0.94 MB `results/handoff/GLSPIKE2/…/launcher.stderr.log` |
-| gpuspike `31dfa9f8` | 11 | 0.94 MB (same file, shared history) |
-| wvkill `d90b47e61` | 2 | 0.11 MB `results/handoff/WVSCOPE/evidence/cargo-test-3crates.log` |
-| emubench `7eca4825` | 5 | 0.46 MB `EXPERIMENTS.md` |
+| glship `9be25e83` | 8 | 0.94 MB `results/handoff/GLSPIKE2/…/launcher.stderr.log` |
+| gpuspike `c21de60b` | 11 | 0.94 MB (same file, shared history) |
+| wvkill `6b1e81886` | 2 | 0.11 MB `results/handoff/WVSCOPE/evidence/cargo-test-3crates.log` |
+| emubench `aad3c325` | 5 | 0.46 MB `EXPERIMENTS.md` |
 
 The 10.41 MB `results/native-loader/inventory/refapp-after.json` that appears in
 every tree is **already in `modules`** and unchanged by these branches, so
@@ -85,7 +85,7 @@ Seam grep after the merge (`crates/acos-art/src/gles.rs`): one each of
 
 ### 2.3 wvkill — no conflict (auto-merge)
 
-d90b47e61 = wvscope `81693fbf` + the engine-SIGKILL fix, on top of wvtail which
+6b1e81886 = wvscope `20445bb9` + the engine-SIGKILL fix, on top of wvtail which
 `modules` already carries (MERGE040C), so the chain applies linearly. Merged
 whole (wvscope included), per the orchestrator's instruction.
 
@@ -175,7 +175,7 @@ DEX/classpath prep; every rung inside the window is a substage delta.
 | 3 | `cargo test -p acos-services -p acos-webview` | **739 passed**, 0 failed (97 targets) | `02-…log` |
 | 4 | `cargo test -p acos-cli -p acos-mcp` | **480 passed**, 0 failed (46 targets) | `03-…log` |
 | 5 | `ACOS_WEBVIEW_TEST=1` `engine_session_end` + `broker_scope` + `broker_build` | 4/4 passed (the WVKILL fix and the scope/build guards) | `04-…log` |
-| 6 | `tools/check-tree-clean.sh` | clean (0 tracked changes) | run at `45e88c92e` |
+| 6 | `tools/check-tree-clean.sh` | clean (0 tracked changes) | run at `7b61499c0` |
 | 7 | gles-software ×3 (default provider) | 3/3 pass, false_pass 0 | `05-matrix-gles-webview.json` |
 | 8 | webview-probe ×3, webview-fair ×3 | 6/6 pass, false_pass 0, **0 engine restarts** in `broker.log` | `06-matrix-webview.json` |
 | 9 | counter, form-validation, a11y-probe, a11y-screenshot-wrap, back-layers, refapp-backstack, mproc3-two-process, sysui1-shade | 8/8 pass | `07-matrix-named.json` |
@@ -197,7 +197,7 @@ passes):
 
 1. webview-probe/fair failed `GUEST_EXITED` until `acos-webview` was built in the
    same tree — the stale-binary arm was actually the WVSCOPE build-id guard
-   saying `BUILD_MISMATCH: client build …7c5022e… != broker build …45e88c9…`.
+   saying `BUILD_MISMATCH: client build …a65f71a… != broker build …7b61499…`.
    Rebuilt all four binaries at HEAD; 6/6 pass afterwards. (Good sign for
    WVSCOPE, and no engine restart in `broker.log`.)
 2. `.cache/webview` (the pinned `chrome-headless-shell`) was missing from this

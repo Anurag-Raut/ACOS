@@ -1,7 +1,7 @@
 # REFAPPBOOT — process bootstrap fidelity + the RefApp bubble
 
-Branch `refappboot`, from `modules` @ `58824da3` (MODA11Y7), merged with `modules`
-@ `7c4317ab` (NET5 + PIFILLIN). Worktree
+Branch `refappboot`, from `modules` @ `9fbc46e5` (MODA11Y7), merged with `modules`
+@ `0b1dc333` (NET5 + PIFILLIN). Worktree
 `.t3/worktrees/acos/t3-20565a87-eeec9c328e189326`, 2026-11-16.
 
 ## Status
@@ -171,7 +171,7 @@ which is an environment artifact, not a code failure.
 
 `cargo test -p acos-protocol` → `schemas_are_up_to_date` fails with
 `["artifacts-validation.json", "envelope.json", "protocol-error.json",
-"verdict.json"]` stale; pre-existing on `modules` @ `7c4317ab` (this branch changes
+"verdict.json"]` stale; pre-existing on `modules` @ `0b1dc333` (this branch changes
 no protocol struct), left alone to avoid colliding with other tracks.
 
 ## 5. Repro

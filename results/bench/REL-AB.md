@@ -1,7 +1,7 @@
-# Release A/B: rel1c-release (REL1a + REL1b + REL1c) vs main cb5bd04 — 2026-11-14
+# Release A/B: rel1c-release (REL1a + REL1b + REL1c) vs main 9affc93 — 2026-11-14
 
 Interleaved, `acos-bench.sh --reps 1 --groups "a:latency:8G:300"`, `--exclusive`, 2 reps per arm. Main arm built in
-place (`.cache/wt-abmain3` at cb5bd04). Branch 145230/150025, main 145003/145628. Medians of per-rep p50s; gate +5 %
+place (`.cache/wt-abmain3` at 9affc93). Branch 145230/150025, main 145003/145628. Medians of per-rep p50s; gate +5 %
 and +2 ms.
 
 | metric | main | release | Δ |
@@ -22,10 +22,10 @@ No regression. Release rep 2 had one fail-closed launch (`m4-fast-13`: `NO_FRESH
 `draw_skip=traversal:view_not_visible`, 1 of ~80 launches) — the S3 view-not-visible class (results/bench/S3.md),
 labelled, never a pass; not attributable to path resolution or the memory admission check.
 
-Correctness (`.cache/int/verify-rel.out` on rel+main 1ead474, `verify-rel2.out` on rel+main cb5bd04): acos-protocol 64,
+Correctness (`.cache/int/verify-rel.out` on rel+main 08b8096, `verify-rel2.out` on rel+main 9affc93): acos-protocol 64,
 acos-apk 39, acos-wm 80, acos-cli 173, acos-services 331, acos-verify 80, acos-mcp 79 (after the test helper honours
 ACOS_BIN/CARGO_TARGET_DIR), acos-art 167 pass; 15 gates (10 pass + 5 designed failures with their codes), 5 RefApp flows
-pass + 5 negatives ASSERTION_FAILED, GR4 4 + 4. acos-vm 1 and acos-runtime 6 failures are identical on main cb5bd04
+pass + 5 negatives ASSERTION_FAILED, GR4 4 + 4. acos-vm 1 and acos-runtime 6 failures are identical on main 9affc93
 (frozen legacy Rust VM crates; queued LEGACYVM). 0 false passes.
 
 Installed-preview checks (~/.local, 2026-11-14): `acos doctor` healthy; `acos verify scenarios/refapp-home.yaml --engine

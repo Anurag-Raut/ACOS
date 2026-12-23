@@ -167,7 +167,7 @@ cargo test -p acos-jni --test rn_bridge -- --nocapture
 | `cargo check --workspace --all-targets` | **clean** |
 | `tools/diff-dexprogs.sh --corelib real` | **27 pass / 0 fail / 0 unsupported** |
 
-All checks were run in a clean worktree of `6d4b389` with
+All checks were run in a clean worktree of `bb25529` with
 `CARGO_TARGET_DIR=.cache/target-w88a CARGO_PROFILE_DEV_DEBUG=0`; the patch was
 `git apply`-ed back into the main checkout (uncommitted).
 

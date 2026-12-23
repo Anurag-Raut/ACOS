@@ -1,6 +1,6 @@
 # ZPROD3 handoff — engine wiring for the production zygote (`ACOS_ART_ZYGOTE=on`)
 
-Branch `zygote-prod-1`, base `e4cca7b` (ZPROD2). Design
+Branch `zygote-prod-1`, base `9f4b1d7` (ZPROD2). Design
 `docs/decisions/2026-11-14-zygote-prod.md` §2–§6. `EXPERIMENTS.md` §E2.18.
 Orchestrator decision: this track is **wiring + reply fields + the flag-off/flag-on counter gate
 pair**; ZYGOTE_DEAD *restart + new epoch + refork* is ZPROD4, F3 (per-child cgroup memory) deferred.

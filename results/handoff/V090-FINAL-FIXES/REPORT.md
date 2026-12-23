@@ -15,7 +15,7 @@
 | 9 | Added `batteryproperties` tombstone/off-node documentation; regenerated `docs/MODULES.md`; documented generators/accessibility auto-attach, 32-module count, fresh input-target resolution and `NO_FRESH_TREE` fallback | `cargo test -p acos-mcp --test docs --test guide --test documentation_args`; `cargo test -p acos-services --test modules_doc` (2 passed) |
 | 10 | Overlay script detects an already-patched input regardless of paths, copies when `IN_JAR != OUT_JAR`, stages beside output with `mktemp` and `mv -f` | `tools/build/test_framework_overlay.py` |
 | 12 | `infiniteAnimators` records only repeat count `< 0`; `appendViewJson` initializes null `occluded` | `cargo test -p acos-art --lib -- --test-threads=1` |
-| 4a / 11 | Already fixed by lead in `21283c968`; not modified | `tools/verify/check-layout.sh` passed |
+| 4a / 11 | Already fixed by lead in `22979d870`; not modified | `tools/verify/check-layout.sh` passed |
 
 ## Item detail
 
@@ -126,7 +126,7 @@ The Joplin `INTERNAL` row is a probe-freshness timeout during launch/observe; it
 ## Caveats
 
 - No new code comments were added in the edited code.
-- Item 11 and item 4a were already fixed by the lead in `21283c968` and were not touched.
+- Item 11 and item 4a were already fixed by the lead in `22979d870` and were not touched.
 - The zygote INTERNET limitation under a persistent Host Zygote is documented and intentionally not overridden per app.
 - `USB` mapping follows the image DEX rather than AOSP r75; `isModeChangeSupported` is absent in the image.
 - `.cache/target` is removed after the final push; no binaries, generated captures or run output were committed.

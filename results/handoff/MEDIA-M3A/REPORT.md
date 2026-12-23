@@ -1,6 +1,6 @@
 # Media Slice M3a — Feasibility Spike Report: In-process Stock APEX Codec2 & Extractor Bridge
 
-- **Branch**: `spike/media-m3a-swcodec-bridge` (from `4845327c6`)
+- **Branch**: `spike/media-m3a-swcodec-bridge` (from `6ff3aabea`)
 - **Decision**: **GO** for `M4` / `M5` in-process stock APEX Codec2 + Extractor adapter (`libacos_media.so`, zero `/dev/hwbinder`, zero extra per-session daemons)
 - **Prerequisite / blocker fixes surfaced empirically for `M3b` & `M4`**:
   1. Fix `crates/acos-art/shim/artshim.c::sb_fmt` format specifier width/flags parsing (`%#x`, etc.) — caused `SIGSEGV` (`fault_addr=0xd2001800` in thread `CodecLooper`) when `CCodec` logged `ignoring local param %s (%#x) as it is already %s`.

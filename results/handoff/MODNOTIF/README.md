@@ -1,6 +1,6 @@
 # MODNOTIF — BLOCKED (architectural): no host-rendered window class in ACOS
 
-Branch `modnotif` (from `modules` = d5170146), 2026-11-16. **No feature code was
+Branch `modnotif` (from `modules` = 4e4ad4bd), 2026-11-16. **No feature code was
 written**: both required deliverables need an architecture ACOS does not have,
 and the brief says to stop and report instead of inventing it. This file is the
 evidence and the two options; `aosp-permission-contract.txt`, `acos-seams.txt`

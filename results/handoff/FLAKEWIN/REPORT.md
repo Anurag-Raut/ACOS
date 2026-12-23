@@ -1,6 +1,6 @@
 # FLAKEWIN — the v0.3.0 launch flake (`Adding window failed`)
 
-Track: FLAKEWIN (branch `flakewin` off `rel-030` = `0e3719bf`).
+Track: FLAKEWIN (branch `flakewin` off `rel-030` = `6a9d8d64`).
 Scope: `addToDisplayAsUser` fails at launch with
 `RuntimeException: Adding window failed`, the guest exits 1 after resume
 (`GUEST_EXIT_AFTER_RESUME`) and the same launch passes on a re-run.

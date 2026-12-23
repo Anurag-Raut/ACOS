@@ -1,6 +1,6 @@
 # MODA11Y7 — `dispatchGesture`, `takeScreenshot`, the RefApp bubble
 
-Branch `moda11y7` (from `modules` @ `c7514d0d` = MODA11Y6), 2026-11-16.
+Branch `moda11y7` (from `modules` @ `5d931982` = MODA11Y6), 2026-11-16.
 Worktree `.t3/worktrees/acos/t3-9106ddc7-1cc8e54c830c1b27`.
 
 ## Status

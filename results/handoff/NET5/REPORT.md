@@ -1,7 +1,7 @@
 # NET5 — the network as a v0.4.0 module, on one control path
 
-**Branch** `net5` (from `modules` `db0b858c`, merged `net4` `3d75c3a2` and
-`modules` `46831a9e`). **Status: PARTIAL** — the module, the single control path
+**Branch** `net5` (from `modules` `2fab40a0`, merged `net4` `470e64a6` and
+`modules` `7ef6198c`). **Status: PARTIAL** — the module, the single control path
 and the two app-level arms are proven on ART; one app-level proof (offline →
 online mid-session) reproduces a bug and is handed over as a finding, and the
 relay's attach budget is met at N=1 (+39 ms) and 1 ms over at N=5 (+101 ms,
@@ -22,9 +22,9 @@ indicative).
 
 ## 1. The merge
 
-`modules` `db0b858c` (the module framework, one control path, the deadline-driven
-peer idle turn) + `net4` `3d75c3a2` (relay B2, host-port, `acos_net`, the boot
-image cache key) + later `modules` `46831a9e` (MODLOC3). Eleven files conflicted;
+`modules` `2fab40a0` (the module framework, one control path, the deadline-driven
+peer idle turn) + `net4` `470e64a6` (relay B2, host-port, `acos_net`, the boot
+image cache key) + later `modules` `7ef6198c` (MODLOC3). Eleven files conflicted;
 both sides were kept:
 
 * `ArtSession::start_with_session` — NET4's five-argument convenience wrapper

@@ -1,6 +1,6 @@
 # MODA11Y2 — the accessibility module's system → app bind (step 1 of 4)
 
-Branch `moda11y2` (from `moda11y` = 4c2a1111), 2026-11-16.
+Branch `moda11y2` (from `moda11y` = 40e0d9f0), 2026-11-16.
 Worktree `.t3/worktrees/acos/t3-f9587ae1-3f15c4b68f82fc39`.
 
 ## Status

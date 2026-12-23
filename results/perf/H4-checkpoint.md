@@ -1,6 +1,6 @@
 # H4 checkpoint — idle CPU/wakeups (paused for owner rendering research)
 
-- **Date / commit:** 2026-11-13, worktree `3oxa6xao/h4`, branch `perf-h4-idle-cpu` off `main 11b917c`. WIP commit: see `git log -1` (this checkpoint).
+- **Date / commit:** 2026-11-13, worktree `3oxa6xao/h4`, branch `perf-h4-idle-cpu` off `main f87818e`. WIP commit: see `git log -1` (this checkpoint).
 - **Status:** implementation done and builds; idle profile before/after measured. Latency A/B, gates, EXPERIMENTS/Leaderboard/Backlog and `results/bench/H4.md` are still to do after resume.
 
 ## Measured so far (60 s idle windows, real ART, same host)

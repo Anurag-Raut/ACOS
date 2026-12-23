@@ -119,7 +119,7 @@ subject.
 
 ## E1.1 — acos-dex disassembly differential vs the official `dexdump` — MEASURED
 
-- **Date / commit:** 2026-11-10; `5945a57` (Wave 1).
+- **Date / commit:** 2026-11-10; `7abfb23` (Wave 1).
 - **Question / goal:** does the Rust DEX decoder produce the same instruction
   stream as the reference tool, so the VM can trust it?
 - **Method:** `crates/acos-dex/tests/diff_dexdump.sh` compares per-method
@@ -141,7 +141,7 @@ subject.
 
 ## E1.2 — acos-apk manifest/AXML differential vs `aapt2` — MEASURED
 
-- **Date / commit:** 2026-11-10; `5945a57`.
+- **Date / commit:** 2026-11-10; `7abfb23`.
 - **Question / goal:** does the Rust APK/manifest model agree with the SDK?
 - **Method:** `cargo test -p acos-apk --test differential_aapt2` compares the
   ACOS manifest model against `aapt2 dump badging` and the AXML DOM against
@@ -160,7 +160,7 @@ subject.
 
 ## E1.3 — R-API: real Android framework DEX feasibility spike — READ-ONLY / MEASURED
 
-- **Date / commit:** 2026-11-10; `1da205f` (research).
+- **Date / commit:** 2026-11-10; `f3877bf` (research).
 - **Question / goal:** can ACOS execute the *real* Android 14 framework instead
   of reimplementing it, and how big is the native work-list?
 - **Method:** extracted the boot-classpath jars unprivileged from the installed
@@ -218,7 +218,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 
 ## E2.1 — M1: the real Android 14 core library on the Rust VM — MEASURED
 
-- **Date / commit:** 2026-11-10; through `ced0d70`/`40f075c`.
+- **Date / commit:** 2026-11-10; through `9997a6d`/`f1b0876`.
 - **Question / goal:** execute the real boot-classpath bytecode for the console
   tier and match the ART oracle.
 - **Method:** `tools/verify/diff-dexprogs.sh --corelib real` (normal and
@@ -237,7 +237,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 
 ## E2.2 — M2: `bindApplication` delivered, no lifecycle callback — MEASURED (partial)
 
-- **Date / commit:** 2026-11-10; `40f075c` + working tree.
+- **Date / commit:** 2026-11-10; `f1b0876` + working tree.
 - **Question / goal:** reach `Application.onCreate`/`Activity.onCreate` on the
   real framework.
 - **Method:** `cargo run -p acos-runtime --example lifecycle_probe` and
@@ -259,7 +259,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 
 ## E2.3 — Snapshot/restore proof of concept — MEASURED
 
-- **Date / commit:** 2026-11-10; commit `0cdfacd` + task changes.
+- **Date / commit:** 2026-11-10; commit `033a7a8` + task changes.
 - **Question / goal:** does a VM snapshot restore into a fresh VM with identical
   behaviour (ADR-0010 gate 2)?
 - **Method:** `cargo test --release -p acos-vm --test snapshot`.
@@ -278,7 +278,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 
 ## E2.4 — V1 benchmark harness + first measured rows — MEASURED
 
-- **Date / commit:** 2026-11-10; `7f7b729`…`ced0d70`.
+- **Date / commit:** 2026-11-10; `23a9d0e`…`9997a6d`.
 - **Question / goal:** measure every metric the harness can support vs the
   legacy ACVM baseline.
 - **Method:** `tools/bench/bench-acos.sh` (`>=20` samples, p50/p95), artifacts under
@@ -297,7 +297,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 
 ## E2.5 — Interpreter performance vs `java -Xint` — MEASURED (targets missed)
 
-- **Date / commit:** 2026-11-10; `2563a86` (perf merge).
+- **Date / commit:** 2026-11-10; `bdc5d83` (perf merge).
 - **Question / goal:** close the interpreter gap (ADR-0013 step 1) and hit the
   ≥4×/≥5× speedup targets.
 - **Method:** `tools/bench/bench-vm.sh`, 10 reps, host OpenJDK 17; `crates/acos-vm/PERF.md`.
@@ -310,13 +310,13 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 - **Fidelity / evidence:** `jvm-reference`; `crates/acos-vm/PERF.md`,
   `results/vm/bench-2026-11-10-160048.json`.
 - **Regression / false pass:** fast-dispatch path equal to general path
-  (`35846b8`/`3c6d3a5`).
+  (`a82eb64`/`c867739`).
 - **Conclusion / next:** compact pre-decoded ops, zeroing-free frames, and a
   hash-backed `HashMap` corelib.
 
 ## E2.6 — ART oracle captures + render text parity — MEASURED
 
-- **Date / commit:** 2026-11-10; `ced0d70`/`40f075c`.
+- **Date / commit:** 2026-11-10; `9997a6d`/`f1b0876`.
 - **Question / goal:** authoritative references and text fidelity.
 - **Method:** `tools/oracle/*` (emulator, capture, `compare-jvm-art`);
   `cargo test -p acos-render`.
@@ -335,7 +335,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 
 ## E2.7 — GL1: session lifetime vs. `PR_SET_PDEATHSIG`, and bounded destruction — MEASURED
 
-- **Date / commit:** 2026-11-12; branch `refapp-gl1-lifetime` off `main` `bf70bb7`.
+- **Date / commit:** 2026-11-12; branch `refapp-gl1-lifetime` off `main` `c8d0a8c`.
 - **Question / goal:** (a) must a kept ART session survive the client connection that launched it, without
   losing the "no orphan when the daemon is SIGKILLed" guarantee? (b) can explicit destruction be
   deterministic and fast for an app whose threads never exit (RN/Hermes), instead of waiting on them?
@@ -371,7 +371,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 viewBox defect and an insets defect — MEASURED (two defects open)
 
 - **Date / commit:** 2026-11-12; GR1 worktree `refapp-gr1-rn-art` (GR1 commits 1–4),
-  engine base `bf70bb7`.
+  engine base `c8d0a8c`.
 - **Question / goal:** G1 (§3.1–3.2) concluded that a React Native ≥0.82 APK can
   never reach real ART and needs a rewritten RN driver. Is that true of the
   *engine* or only of the *route*?
@@ -448,7 +448,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 
 ## E2.8 — Exec-path early heap release: one post-first-frame ART collection — MEASURED
 
-- **Date / commit:** 2026-11-12; `d1a541e` + the Z7 worktree changes (`zygote-z7-lifetime`).
+- **Date / commit:** 2026-11-12; `a3b3362` + the Z7 worktree changes (`zygote-z7-lifetime`).
 - **Question / goal:** the Z6 review found the zygote's memory win only appears after ART's
   +10 s post-fork footprint schedule; can the *exec path itself* (today's production path) be given
   its own cheap heap release, and how much whole-system memory and verified-task throughput does
@@ -488,7 +488,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 
 ## E5.1 — K2/R4: guest crash evidence carries the cause chain and stack — MEASURED (accepted)
 
-- **Date / commit:** 2026-11-12 `6a08341`.
+- **Date / commit:** 2026-11-12 `c1e5d8e`.
 - **Agent / bottleneck:** K2; the K1 corpus had 9 apps whose first failing call
   was hidden behind a framework wrapper (`Unable to create application …`).
 - **Baseline:** K1 `guest_crash` was one line, host-truncated at 600 chars; no
@@ -512,7 +512,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 
 ## E5.2 — K2/R1: publish the services Android always publishes — MEASURED (accepted)
 
-- **Date / commit:** 2026-11-12 `cdc1a69` (+`11fabb7`, `c389090`).
+- **Date / commit:** 2026-11-12 `1633728` (+`6341823`, `7030b2c`).
 - **Agent / bottleneck:** K2; R1 was K1's largest wall (13/42 apps), a null
   where Android never returns one.
 - **Baseline:** K1 first frame 5/42; 13 apps died on
@@ -534,7 +534,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 - **Fidelity / evidence:** `results/compat/K2.md` §3,
   `.cache/k2/runs-final2/`, `results/compat/k2-results.json`.
 - **Result:** accepted. **Trade-offs/regression:** publishing JobScheduler and
-  Shortcut exposed missing `JobInfo`/`ShortcutInfo` payload codecs; `11fabb7`
+  Shortcut exposed missing `JobInfo`/`ShortcutInfo` payload codecs; `6341823`
   consumes those list arguments opaquely and the platform answer (success) is
   returned. Feeder and Aegis were restored (Aegis now full pass).
   **Follow-up:** real filesystem provisioning for
@@ -542,7 +542,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 
 ## E5.3 — K2/R2: notification channel parcels and get-channel queries — MEASURED (accepted)
 
-- **Date / commit:** 2026-11-12 `3484c3b`, correction `e3d0c47`, dispatch fallback `fab6f64`.
+- **Date / commit:** 2026-11-12 `e839443`, correction `c13706f`, dispatch fallback `2477099`.
 - **Agent / bottleneck:** K2; 6/42 apps (14 %) were rejected at
   `INotificationManager.createNotificationChannels`.
 - **Baseline:** `IllegalArgumentException: bad request for …createNotificationChannels`
@@ -566,7 +566,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 
 ## E5.4 — K2/R3: answer the read-only AMS/PMS/ATMS/connectivity queries — MEASURED (accepted)
 
-- **Date / commit:** 2026-11-12 `35374c2`.
+- **Date / commit:** 2026-11-12 `6409b06`.
 - **Agent / bottleneck:** K2; 7/42 apps blocked on a read-only transaction the
   tables knew but no handler answered.
 - **Baseline:** 7 first-failing `UNSUPPORTED_ANDROID_API` transactions
@@ -590,7 +590,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 
 ## E5.5 — K3b: an unknown package is a null PMS reply, not a parcel exception — MEASURED (accepted)
 
-- **Date / commit:** 2026-11-13 `9df9e71`, `e4910f1` (branch `compat-k3-walls`, off `main` `1013832`).
+- **Date / commit:** 2026-11-13 `b02a40c`, `2b94d6b` (branch `compat-k3-walls`, off `main` `1013832`).
 - **Agent / bottleneck:** K3; K2's PMS error-class wall (`org.videolan.vlc`,
   `org.fdroid.fdroid`): ACOS answered `getPackageInfo`/`getApplicationInfo` for
   an uninstalled package with a parcel exception, so the app's own
@@ -623,7 +623,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 
 ## E5.6 — K3c: deliver the app's own providers through the framework (measured, OFF by default) — MEASURED (seam; blocked by two named gaps)
 
-- **Date / commit:** 2026-11-13 `40ffc61`, `6803a68`.
+- **Date / commit:** 2026-11-13 `c12a50c`, `01363cc`.
 - **Agent / bottleneck:** K3; K2 §6's "missing app providers": the bind request
   carried an empty `ProviderInfoList`, so `ActivityThread.installContentProviders`
   never ran and no `<provider>` of the APK existed.
@@ -689,7 +689,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 ## E13.2 — RefApp past onboarding on real ART: the press runs, and the tree lies about the
 screen — MEASURED (false pass found; one layout wall open)
 
-- **Date / commit:** 2026-11-13; GR2 worktree `refapp-gr2-onboarding` (off `main` `5b8189b`, GR1
+- **Date / commit:** 2026-11-13; GR2 worktree `refapp-gr2-onboarding` (off `main` `26b7abb`, GR1
   merged). Engine unchanged.
 - **Question / goal:** GR1 §7 item 1 said the onboarding press is delivered and `handled` but the
   screen never advances, suspecting `RefAppAppInfo.setOnboardingStep` (a `SharedPreferences` write),
@@ -748,7 +748,7 @@ screen — MEASURED (false pass found; one layout wall open)
 
 ## E2.10 — H2: the post-first-frame ART collection as the exec-path product default — MEASURED (accepted)
 
-- **Date / commit:** 2026-11-13; `54b9c33` on `perf-h2-early-gc` (off `main` `1f21ea7`, includes Z7).
+- **Date / commit:** 2026-11-13; `ce896ad` on `perf-h2-early-gc` (off `main` `55b5588`, includes Z7).
 - **Question / goal:** Z7 measured the exec-path early release behind an off-by-default seam. Does
   making it the product default (one `VMRuntime.requestConcurrentGC()` after the first live frame,
   no `System.gc()`, no trim) keep the memory/throughput win without hurting the first agent action,
@@ -814,7 +814,7 @@ screen — MEASURED (false pass found; one layout wall open)
   timed-out settle step as `TIMEOUT` (agent observe still returns the latest
   tree); `p11-progress-timeout` is the non-pass negative control and
   `p12-progress-anim-off` passes 6/6.
-- **Finding (review rebase, `main` 1f21ea7):** with P11's event pixel guard on,
+- **Finding (review rebase, `main` 55b5588):** with P11's event pixel guard on,
   only **4 of the 7 core gates pass**; `w54`, `w42` and `form-validation` fail
   as `TIMEOUT` at a tap that changes no pixels (first focus into an EditText
   with no IME/cursor change). This was latent because `verify` used to accept a
@@ -864,7 +864,7 @@ screen — MEASURED (false pass found; one layout wall open)
   `tools/bench/acos-bench.sh`, `tools/bench/acos_bench.py`,
   `results/bench/BASELINE.json`, `results/bench/baseline-20261112T200322Z.{json,md}`,
   raw per-phase samples in `results/bench/run-20261112T200322Z/`,
-  `results/bench/H6.md`. Measured build: `32a0708fcca3` (pre-H2), release
+  `results/bench/H6.md`. Measured build: `049eb53ffc2f` (pre-H2), release
   `acos` sha256 `5d42c4f0…`, `ACOS_STRICT_SETTLE` at the tree default (event).
 - **Benchmark method + environment + host load:** 3 interleaved repetitions;
   each ART phase is its own `run-exclusive.sh --task H6` +
@@ -904,7 +904,7 @@ screen — MEASURED (false pass found; one layout wall open)
 ## E13.3 — RefApp launch stability (W6) instrumented; the +1080 px offset did not reproduce and the
 real failure is a post-first-frame SIGSEGV — MEASURED (partial: one half reproduced, one not)
 
-- **Date / commit:** 2026-11-13; R2 worktree `render-r2-refapp-layout` (off `main` `2f9bf4a`).
+- **Date / commit:** 2026-11-13; R2 worktree `render-r2-refapp-layout` (off `main` `727e803`).
   Diagnostic only: an env-gated guest geometry trace plus its forwarding.
 - **Question / goal:** GR2 §4 W6 — in 2 of 6 launches the welcome screen lays out one display width
   off (`+1080 px`, so the button reads "Set up" and the highlighted `<Text>` spans vanish) or paints
@@ -953,7 +953,7 @@ real failure is a post-first-frame SIGSEGV — MEASURED (partial: one half repro
 PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a real pass)
 
 - **Date / commit:** 2026-11-13; worktree `/home/user/.paseo/worktrees/3oxa6xao/v1`, branch
-  `verify-v1-visibility` (off `main` `2f9bf4a`, GR2 merged). Engine unchanged (ART guest probe +
+  `verify-v1-visibility` (off `main` `727e803`, GR2 merged). Engine unchanged (ART guest probe +
   host selector semantics only).
 - **Question / goal:** GR2 W4 proved a false pass: the RefApp pager keeps the Analytics page
   warm-mounted at `x=1080..2160` and every node there reported `visible: true`, so
@@ -1062,7 +1062,7 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
 - **Bottleneck investigated:** the whole Stage-1 metric set was last measured on a build *before* H2's
   early-GC default and P12's settle/verify changes; the stored baseline could not gate regressions on
   the shipped tree, and the leaderboard mixed builds.
-- **Baseline (p50/p95, pre-H2 `32a0708`, `results/bench/baseline-pre-h2.json`):** M3 406 ms, M4
+- **Baseline (p50/p95, pre-H2 `049eb53`, `results/bench/baseline-pre-h2.json`):** M3 406 ms, M4
   309/175, M5 24.3, M6 342/210, M7 41.1/0.44, M8 956/44.3 (counter) and 948/45.0 (form), tap ack 5,
   teardown 12, M1 98.9 MiB, M2 97.3/98.0/97.7 MiB cgroup (Pss 213/108/94), idle CPU 0.61/2.44/4.47 %,
   wakeups 34/90/161 s⁻¹, loop 1438.0 ms/task with 280.5 (N=1)/664.0 (N=5) tasks/GiB-min, 0 false passes.
@@ -1168,7 +1168,7 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
 
 ## E13.6 — Native-crash evidence on the product path: a signal death now names its fault address, `si_code`, thread and library frame — PASS (diagnosability); the RefApp 1/10 SIGSEGV did not recur in 40 launches
 
-- **Date / commit:** 2026-11-13; R3 worktree `fix-r3-refapp-segv` (off `main` `b551dfa`).
+- **Date / commit:** 2026-11-13; R3 worktree `fix-r3-refapp-segv` (off `main` `842c653`).
 - **Question / goal:** `results/render/R2.md` §2 lost 1 in 10 RefApp launches to `SIGSEGV`
   (`GUEST_KILLED_BY_SIGNAL`, no OOM) with no stack; `GR2.md` saw the same shape as a white screen.
   Make a native guest crash diagnosable on the product path (fault address, `si_code`, faulting
@@ -1225,7 +1225,7 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
 ## E2.13 — H17: N=10 concurrent reset/relaunch reliability — two shared-input races (fixed) — MEASURED
 
 - **Experiment ID / name:** H17 — concurrent reset/relaunch at N=10 in the P5 agent loop.
-- **Responsible agent:** H17 (worktree `fix-h17-n10-reset`, off main `84fc8bc`).
+- **Responsible agent:** H17 (worktree `fix-h17-n10-reset`, off main `38b256b`).
 - **Bottleneck investigated:** with 10 sessions under one `acos serve`, the P5 verified loop lost tasks
   with `steps.reset.error = GUEST_EXITED` and follow-on `tap`/`observe` `INTERNAL` (B2/E3.2–E3.3:
   14–50/50 verified, 0 false passes). The idle 10-session memory phase was clean, so the fault was in
@@ -1300,7 +1300,7 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
 
 ## E2.12 — H13: a per-serve ASLR shared boot image (`ACOS_ART_BOOT_IMAGE`) — MEASURED (memory pass; not default: cold-start cost)
 
-- **Date / commit:** 2026-11-13; branch `mem-h13-shared-image` off `main` `f9f6ffa`;
+- **Date / commit:** 2026-11-13; branch `mem-h13-shared-image` off `main` `589725a`;
   worktree `/home/user/.paseo/worktrees/3oxa6xao/h13`. Host: Ryzen 9 9950X, 62 GiB,
   load recorded per arm (`results/vm/H13.md`).
 - **Question / hypothesis.** B3 proved a shared, file-backed uncompressed boot
@@ -1430,7 +1430,7 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
 ## E5.8 — K3d: manifest `<meta-data>` becomes the `PackageItemInfo.metaData` Bundle, gated on `GET_META_DATA` — MEASURED (accepted)
 
 - **Date / commit:** 2026-11-13; K4 worktree branch `compat-k4-metadata` (off
-  `main` `5d211a6`).
+  `main` `3e2cf74`).
 - **Agent / bottleneck:** K4; K3's E5.6 follow-up 1. With provider delivery on,
   `io.element.android.x` died in `SentryInitProvider` (`DSN is required`) and
   `org.billthefarmer.editor`/`com.libreweatherrn` died in
@@ -1574,7 +1574,7 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
 ## E5.10 — K5: signature-block caps/signer semantics, app-uid fidelity, explicit service failures, opt-in keystore — PARTIAL (final tree measured 2×42 vs main; parity except one Flutter rung, one main-side gate red)
 
 - **Date / commit:** 2026-11-13; branch `compat-k5-keystore`, off `main` after the
-  K4 merge and `origin/main` `5cae694` (merge `8ef1b5e`).
+  K4 merge and `origin/main` `b6b502e` (merge `22887d2`).
 - **Why this entry is PARTIAL:** the hour was spent on the advisor's fix-first
   list. The final-tree 42-app corpus (2 runs), the gate matrix and the full
   per-crate test set were **not** run before the checkpoint bound, so no funnel
@@ -1670,27 +1670,27 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
   regression vs flake; the RedReader ART decode. Commit is a checkpoint, not an
   accepted K5.
 
-### E5.10b — K5 on the final merged tree (`ed2ff4d` = K5 + main `d7dc8e2`), 2026-11-14
+### E5.10b — K5 on the final merged tree (`8abc23d` = K5 + main `e4066d6`), 2026-11-14
 
-Reference arm: a `d7dc8e2` binary built in `.cache/k5-main-target` (the shared
+Reference arm: a `e4066d6` binary built in `.cache/k5-main-target` (the shared
 `target/release/acos` predates the density fix and was not used). All runs under
 `run-exclusive.sh` + `guarded.sh`.
 
-1. **Branch reattachment.** The worktree was detached at `6d0fcf5` while the
-   branch still pointed at pre-amend `4918d26`, so no fast-forward was possible;
-   reattached with a merge (`ed2ff4d`). Tree identical to `6d0fcf5` except the
+1. **Branch reattachment.** The worktree was detached at `57d5b6b` while the
+   branch still pointed at pre-amend `120a507`, so no fast-forward was possible;
+   reattached with a merge (`8abc23d`). Tree identical to `57d5b6b` except the
    `results/aidl/*` text files (newer branch numbers kept). No reset, no force.
 2. **Joplin 3×3 A/B — NOT a K5 regression.** K5 3/3 and main 3/3 SIGABRT
    (exit 134) with the same logd signature: RN `RNCNetInfo` host-object call →
    `IConnectivityManager code 42 (requestNetwork)` unsupported →
    `JniException`/`JavascriptException` → abort on `mqt_v_js`. The connectivity
-   service came from main's `a98e839` (T-38/T-39); K4's tree rung predates it.
+   service came from main's `70e0459` (T-38/T-39); K4's tree rung predates it.
    Evidence `.cache/k5/jab/{branch,main}-{1,2,3}/`. Nothing was changed for it.
 3. **Gates 34 on the final tree:** 24 pass, 9 fail with the expected code,
    **0 false passes**, but **`w7-insets-report` fails** (`status=128` expected,
-   `status=0` got). Main `d7dc8e2` fails it identically, and the K5 gate run on
-   `49e554c` passed it, so the regression is inside `5cae694..d7dc8e2` (density
-   `0e569b5` is the prime suspect) — a main-side defect, reported not hidden.
+   `status=0` got). Main `e4066d6` fails it identically, and the K5 gate run on
+   `b5acd1d` passed it, so the regression is inside `b6b502e..d7dc8e2` (density
+   `8e54710` is the prime suspect) — a main-side defect, reported not hidden.
    `w7-insets-carve-negative` now fails at the same wrong step, so its expected
    failure is no longer the intended assertion. Artifacts
    `.cache/k5/final/gates*`.
@@ -1715,7 +1715,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 ## E13.5 — W7: report the system-bar insets instead of carving the app window — PASS as an opt-in model; default stays `carve` (one strict gate changes by 1/255)
 
 - **Date / commit:** 2026-11-13; worktree `/home/user/.paseo/worktrees/3oxa6xao/w7`, branch
-  `wm-w7-insets` (off `main` `52def4f`). Real ART guest; no phone; all runs under the host-wide
+  `wm-w7-insets` (off `main` `1191da7`). Real ART guest; no phone; all runs under the host-wide
   `run-exclusive.sh` lock and `guarded.sh --mem 8G`.
 - **Question / goal:** GR1 E13.1(b) measured RefApp's footer 60 px (24 dp) low on ACOS: the WMS shim
   handed the app an already-carved window (`DecorView [0,108][1080,2400]`) and a real `InsetsState`
@@ -1792,7 +1792,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 ## E3.4 — S3: Stage 3 scale — agent loop at N=1…30, K1 compat and RefApp at concurrency — MEASURED (2 reset defects found)
 
 - **Experiment ID / name:** S3 — Stage 3 real-agent scale and compatibility (plan §7).
-- **Responsible agent:** S3 (worktree `scale-s3-n20`, off `main` `15849a5`); product code untouched.
+- **Responsible agent:** S3 (worktree `scale-s3-n20`, off `main` `7bc6633`); product code untouched.
 - **Bottleneck investigated:** the loop metrics stopped at N=10 (E3.2/E3.3) and H17 fixed N=10
   reliability at 10 sessions. Stage 3 asks whether the *verified* loop, the 42-APK compat ladder and
   RefApp hold at N=20/N=30 and at N=5/N=10 concurrency, and what the ceiling is. Two questions are
@@ -1912,7 +1912,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 ## E3.5 — S3c: the bench memory sampler's churn undercount — FIXED, metric corrected (PASS on the tool, off/on GiB-min ratio re-explained)
 
 - **Experiment ID / name:** S3c — trustworthy tasks/GiB-min for the agent loop (plan §7, backlog `S3c`).
-- **Responsible agent:** S3c (worktree `s3c`, branch `bench-s3c-sampler`, off `main` `5cae694`);
+- **Responsible agent:** S3c (worktree `s3c`, branch `bench-s3c-sampler`, off `main` `b6b502e`);
   metric tooling only — no product code touched.
 - **Bottleneck investigated:** E3.4 §1.2 could not quote the off-arm GiB-min at all. `WarmSampler`
   (d2_warm) re-walked `/proc` for guest cgroups once a second, so guests living < 1 s (every
@@ -1974,7 +1974,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 
 - **Experiment ID / name:** B4 — a broken launch can never be reported as a fast/good number (H17 follow-up, backlog `H17b`).
 - **Responsible agent:** B4 (worktree `.paseo/worktrees/3oxa6xao/b4`, branch `bench-b4-harness` off `main`
-  `ac65027`). Tooling only; no product code touched.
+  `142851b`). Tooling only; no product code touched.
 - **Bottleneck investigated:** `acos_bench.py`'s M6 loop ignored the initial `launch()` result, so an
   `APK_IO`/launch failure surfaced as 20 fast `SESSION_NOT_FOUND` reset refusals (~0.009 ms) and the
   phase still returned `ok=True`. The same “record the number, ignore the verdict” pattern existed in
@@ -2027,7 +2027,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 ## E13.7 — GR3: RefApp flows past Home on real ART (tabs, Settings, search/word, lesson gate) + the animating-screen/probe wake — PASS on the flows, the animation wall is honest and owner-decided
 
 - **Date / commit:** 2026-11-13; worktree `/home/user/.paseo/worktrees/3oxa6xao/gr3`, branch
-  `refapp-gr3-flows`, off `main` `10778f9`.
+  `refapp-gr3-flows`, off `main` `f6a81c4`.
 - **Question / goal:** GR1/GR2/E13.4 reached Home and Analytics. What is reachable next in the
   owner's app, can scenarios assert real state there, and what is the lowest ACOS layer behind the
   failures? (Orchestrator priority: the welcome screen never strictly settles; name what animates,
@@ -2095,7 +2095,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 ## E13.8 — G3d/G3c: the RefApp launch SIGSEGV is libc's GWP-ASan backtrace chase walking off the stack, and the launch's first frame is now the app's content frame — PASS (root cause named, 40/40 launches, 0 thin first frames) ; re-verified 2026-11-14: 30/30 launches, 0 SIGSEGV, 0 one-node frame, 9/30 labelled placeholder
 
 - **Date / commit:** 2026-11-13; worktree `/home/user/.paseo/worktrees/3oxa6xao/g3cd`, branch
-  `fix-g3cd-refapp-launch`, off `main` `11b917c` (branch head recorded in `results/refapp/G3cd.md`).
+  `fix-g3cd-refapp-launch`, off `main` `f87818e` (branch head recorded in `results/refapp/G3cd.md`).
   Same read-only RefApp APK as GR1/GR2/GR3/R3 (sha256 `e04c7ffc…`). RefApp source/APK untouched.
 - **Question / goal:** name and fix the root cause of RefApp's rare launch `SIGSEGV` (~1 in 6–10:
   `SEGV_ACCERR`, thread 2 `com.refapp`, libc frame — R2a/G3d), and make the launch's first frame
@@ -2160,7 +2160,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   (`ACOS_ART_GWP_ASAN=on` restores it for a debugging run, an explicit `GWP_ASAN_*` value is forwarded
   verbatim, `libc` reproduces the pre-fix lottery). The launch frame now comes from the app's content
   or says it is a placeholder.
-- **Re-verification 2026-11-14 (independent repeat on `32baa78`, same source, fresh binaries and logs):**
+- **Re-verification 2026-11-14 (independent repeat on `16a6ce9`, same source, fresh binaries and logs):**
   `acos-cli` 147/147, `acos-services` 302/302, `acos-verify` 66/66 green; `acos-art` 127 passed +
   1 failed in a single-process run — `sandbox_s5::allocator_bomb_…`, which loses the pid budget to the
   parallel `fork_bomb` test (48 `/bin/sh: fork: retry` lines in the window) and then sees the
@@ -2188,7 +2188,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 ## E13.9 — GR4: RefApp past the merged five after the density fix — a RN modal dismissed by Close *and* Android Back, a persisted Settings choice, a confirmation modal whose Cancel changes nothing, and a Back out of a page pushed on the *Analytics* stack — PASS 34/34 runs, 0 false passes
 
 - **Date / commit:** 2026-11-14; worktree `/home/user/.paseo/worktrees/3oxa6xao/gr4`, branch
-  `refapp-gr4-screens`, off `main` `d7dc8e2` (density fix `00804dc` included). APK read-only
+  `refapp-gr4-screens`, off `main` `e4066d6` (density fix `c683e59` included). APK read-only
   `refapp-dev-f344272-x86_64-release-unsigned.apk` (sha256 `e04c7ffc…`). Reported in
   `results/refapp/GR4.md`; evidence `results/refapp/evidence/GR4/`.
 - **Question / goal:** extend verified RefApp coverage past the five merged flows, with
@@ -2207,7 +2207,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   33, `search` 22, `lesson` 28 steps) and their five twins still fail `ASSERTION_FAILED` (5/5).
   **26 accepted runs, 0 false passes** (the six superseded `refapp-kanji` v1 runs are excluded), every
   session `outcome=ok`/`guest_exit=0`, guest cgroup peak 236–429 MiB. R2a/G3d did not recur
-  (0/40 launches since `d7dc8e2`).
+  (0/40 launches since `e4066d6`).
 - **What each new claim proves:** a RN `Modal` (`DialogShell`) is dismissed by the **Close** action
   **and by Android Back** (`onRequestClose` — the handoff's open risk 2 is answered: works, not a
   wall); a second Settings page's radio choice really persists through the RTK bridge — the hub
@@ -2254,7 +2254,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 ## E13.12 — G3F1: the launch's first frame is an **event**, not a traversal count — 30/30 launches bind RefApp's content frame (0 placeholders, 0 crashes), and a prelaunch guest death now keeps its evidence and is classified — PASS
 
 - **Date / commit:** 2026-11-14; worktree `/home/user/.t3/worktrees/acos/t3-d41b3b08-5ea0b20149a5a9a9`,
-  branch `g3f1-first-frame`, off `main` `1f8d76b`. APK read-only
+  branch `g3f1-first-frame`, off `main` `8c1941c`. APK read-only
   `.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk` (the one the five flows use).
   Evidence: `.cache/g3f1/loop/` (30 reps), `.cache/g3f1/suite/` (gates + flows + negatives),
   `.cache/g3f1/test-*.log`; handoff `results/handoff/G3F1.md`.
@@ -2345,9 +2345,9 @@ semantics vs AOSP, uid escape analysis) before any merge.
 ## E2.14 — H15: M6 reset profiled — 117 ms of the strict bind is a framework animator run, and the 25 % target is not reachable without a strict-rule change — MEASURED (partial: −3.9 % fast, −0.6 % strict)
 
 - **Experiment ID / name:** H15 — cut M6 reset (`strict` 333–342 ms / `fast` 210 ms p50); reset is 24 % of the agent loop with animations on and ~48 % with them off.
-- **Responsible agent:** H15 (worktree `3oxa6xao/h15`, branch `perf-h15-reset`, off `main` `1ce336b`).
+- **Responsible agent:** H15 (worktree `3oxa6xao/h15`, branch `perf-h15-reset`, off `main` `b9a91e4`).
 - **Bottleneck investigated:** where a reset's 341 ms actually goes, phase by phase, with the pre-existing `DM6_RESET_TRACE` (engine split), `ACOS_ART_INPUT_TRACE` (launcher stages + the guest's own `ACOSLAUNCH MARK` chain with host receipt times) and two new trace-only instruments (the guest's `in_touch_mode` probe field; `P10_PROBE_ANIM_TRACE=1` names the ANIMATION-queue callbacks via `AnimationHandler`'s callback list).
-- **Baseline (p50/p95, main `1ce336b`, low load):** M6 strict **343.1 / 358.6 ms**, M6 fast **211.1 / 226.4 ms** (3 reps × 8 resets, load1 0.71–2.43); under load1 2.9–7.7 the same strict arm measured 344–392 ms. Loop: N=1 1437.6 ms/task, N=5 1441.0; animations off 490.8 / 518.3; verified rate 1.000, 0 false passes.
+- **Baseline (p50/p95, main `b9a91e4`, low load):** M6 strict **343.1 / 358.6 ms**, M6 fast **211.1 / 226.4 ms** (3 reps × 8 resets, load1 0.71–2.43); under load1 2.9–7.7 the same strict arm measured 344–392 ms. Loop: N=1 1437.6 ms/task, N=5 1441.0; animations off 490.8 / 518.3; verified rate 1.000, 0 false passes.
 - **Hypothesis + proposed solution:** the reset is dominated by per-phase fixed costs that can be overlapped or skipped (D-M6 had blamed a 150 ms quiet window, a 60 ms PNG encode, a 200 ms guest sleep and a 50 ms stop poll — all of which have since been removed, so the split had to be re-measured). Candidate wins: overlap the old guest's teardown with the new launcher's setup; stop re-probing per-launch host constants; tighten the strict bind.
 - **Result — the split (strict, animations on, rep-median):** stop **13 ms**; relaunch **185–188 ms** = bwrap+cgroup+`execve`+ART boot to first Java line **77**, `AndroidRuntime` **3**, overlays/binder-looper/attach **9**, `Application.onCreate` **46**, `LAUNCH_ACTIVITY`+first traversal/frame **18**, live probe+first sample **15**, ready line **~18**; strict frame bind **142 ms** = a framework animator run that keeps drawing **117 ms** (7 × 16.7 ms frames) + the 24 ms confirmation window (+30–41 ms including sample quantisation). `13 + 186 + 142 = 341`, observed 341 — nothing unaccounted.
 - **Finding 1 — the 117 ms is a real animator run, and it draws nothing.** `AnimationHandler$1` pumps `RippleAnimationSession` ValueAnimators (80 ms enter, 450/7000 ms exit) and a `Button` `StateListAnimator` on every fresh Activity in touch mode (`in_touch_mode true`, no input). Each frame increments the guest's `draw_seq`, so the strict rule ("the same draw stayed newest for 24 ms") waits the run out. Four PNGs captured inside the window are **byte-identical** to the frame 1 s later (`sha 629611df…`, 9 545 882 bytes) — the picture never changes. With `animations: off` the same bind is **50 ms**. So the strict rule as written measures redraw cadence, not visible change.
@@ -2364,10 +2364,10 @@ semantics vs AOSP, uid escape analysis) before any merge.
 ## E2.16 — H4: an idle session now wakes only on events — 98 % fewer wakeups and 72 % less idle CPU — MEASURED (accepted)
 
 - **Experiment ID / name:** H4 — per-session periodic timers/wakeups on the idle path (B2 measured 161.7 wakeups/s and 5.28 % of one core at N=10, 0.53 %/session).
-- **Responsible agent:** H4 (worktree `3oxa6xao/h4`, branch `perf-h4-idle-cpu`, off `main` `11b917c` + T1 merge `4737bb7`).
+- **Responsible agent:** H4 (worktree `3oxa6xao/h4`, branch `perf-h4-idle-cpu`, off `main` `f87818e` + T1 merge `030f7d5`).
 - **Bottleneck investigated:** S3/B2 attribution of the idle wakeup budget per session: `acos` serve 50 ms `poll` (20 s⁻¹), `acos-art` launcher ~77 s⁻¹ (7 × ~20 s⁻¹ timers + 2 × 9.6 s⁻¹), guest binder loopers 2 × 50 s⁻¹ (20 ms `pthread_cond_timedwait`), the 250 ms probe fallback (8 s⁻¹), guest main probe samples 4 s⁻¹.
 - **Hypothesis + proposed solution:** every one of those is a *polled* timeout whose condition is also signalled (socket readability, child exit, transaction broadcast, view-dirty probe events), so the timeouts are only liveness bounds and can be replaced by event waits with a long bound. Replace them: event-driven serve/launch idle loops, untimed binder-looper `pthread_cond_wait`, probe fallback 250 ms → 5 s, serve `poll` 50 ms → ≤ 1 s.
-- **Implementation + commits:** `6c3b01a` (`LaunchMain.java` probe fallback 5 s; `launch.rs` `ServeEvent` loop + `waitid(WNOWAIT)` child watch + 1 s peer timeout; `logd.rs` 1 s; `binder_driver.c` untimed looper wait; `serve.rs` ≤ 1 s idle poll), plus the **required** `launch.rs` fix in the final commit: `wait_for_event_settled` never advanced `last_requested_seq` when a probe sample arrived, so the host stopped asking and the 5 s fallback turned that into a deterministic `w42-back-frame` strict `TIMEOUT`. The fix records the arriving sequence and resets `last_wake`, keeping G3b's 50 ms probe floor. `watchdog.rs` names the RSS sampler thread (attribution only).
+- **Implementation + commits:** `8b3eb0c` (`LaunchMain.java` probe fallback 5 s; `launch.rs` `ServeEvent` loop + `waitid(WNOWAIT)` child watch + 1 s peer timeout; `logd.rs` 1 s; `binder_driver.c` untimed looper wait; `serve.rs` ≤ 1 s idle poll), plus the **required** `launch.rs` fix in the final commit: `wait_for_event_settled` never advanced `last_requested_seq` when a probe sample arrived, so the host stopped asking and the 5 s fallback turned that into a deterministic `w42-back-frame` strict `TIMEOUT`. The fix records the arriving sequence and resets `last_wake`, keeping G3b's 50 ms probe floor. `watchdog.rs` names the RSS sampler thread (attribution only).
 - **Benchmark method + environment + host load:** real ART, release, AMD Ryzen 9 9950X (32 threads, 61 908 MiB), `tools/bench/acos-bench.sh --groups "a:memory,latency:16G:620"`, **interleaved base/fixed arms** (base rep1, fixed rep1, base rep2, fixed rep2, base rep3, fixed rep3), 3 reps × N=1/5/10 over a 60 s idle window (`memory` phase) plus latency (3 reps × 8 samples) and an N=1 agent-loop arm. Every acquisition under `run-exclusive.sh --task H4` + `guarded.sh`. load1: base 0.80/0.68/1.11, fixed 0.78/0.74/0.69 (memory phases; loop 1.07–2.48); `MemAvailable` 46.5–47.1 GiB; no rep flagged noisy. Base binaries `acos 7fb5e560…` / `acos-art 568658342b…`; fixed `acos 740d8e54…` / `acos-art 71c1f10f…` (the same source as `df1d6088…`, which is the same release build under a different cargo feature unification; the whole fixed arm ran on one binary and `w42-back-frame` proves it carries the probe fix).
 - **Before/after (idle, p50 of 3 interleaved reps; per-rep p50s in `results/bench/H4.md`):** wakeups/s **34.06 / 90.22 / 160.52 → 1.21 / 2.06 / 3.08** at N=1/5/10 (**−96.4 / −97.7 / −98.1 %**); idle CPU **0.614 / 2.543 / 4.915 % → 0.166 / 0.743 / 1.394 %** of one core (**−73.0 / −70.8 / −71.6 %**), i.e. **0.491 → 0.139 %** per session at N=10 (−71.7 %). Every row is reproduced in all three reps with disjoint rep ranges. Memory is unchanged (M1 66.49 → 65.82 MiB, −1.0 %; M2 N=10 66.27 → 64.83 MiB, −2.2 %; both inside noise).
 - **Latency A/B (same interleaved window, 3 reps × 8 samples, animations on):** M4 strict 309.29 → 309.25 (−0.0 %), M4 fast 174.06 → 159.33 (−8.5 %), M5 24.69 → 24.40 (−1.2 %), M6 strict 322.81 → 325.99 (**+1.0 %**), M6 fast 190.83 → 189.90 (−0.5 %), M7 strict 41.12 → 41.20 (+0.2 %), M8 counter strict 952.90 → 950.53 (−0.2 %), M8 form strict 944.65 → 945.76 (+0.1 %), M8 fast +0.3…+0.6 %, tap ack 5 ms (tie), teardown 11 ms (tie). Largest regression **+1.0 %**, inside the ±5 % threshold and inside the overlapping rep ranges. Agent loop N=1: **1422.02 → 1406.18 ms/task (−1.1 %)**, 0.661 → 0.669 tasks/s, page-cache 278.95 → 284.61 tasks/GiB-min (+2.0 %), anon+shmem 910.77 → 890.91 (−2.2 %, noise), **verified rate 1.000 in all 6 cohorts (21/21 tasks each), 0 false passes**.
@@ -2378,7 +2378,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 
 ## E2.17 — ZPROD1: a persistent zygote and a reset that forks **one** child — MEASURED (mechanism; throughput pending P2)
 
-- **Date / commit:** 2026-11-14; branch `zygote-prod-1` (off `main` `863def1`).
+- **Date / commit:** 2026-11-14; branch `zygote-prod-1` (off `main` `79f996a`).
 - **Question / goal:** Z7 measured the zygote arms at 30.0/30.1 tasks/min vs the exec arms'
   39.0/39.1 and named the cause: the prototype's reset restarted the **whole cohort**, re-paying the
   zygote's pre-fork core every round; Z7 §7 item 2 explicitly left "a product zygote that forks a
@@ -2417,7 +2417,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 
 ## E2.18 — ZPROD2/ZPROD3/ZPROD3b: the persistent zygote's host half, its engine wiring and the flag-on probe path — MEASURED (unit/gateway level + real-ART gates, flag off and on)
 
-- **Date / commit:** 2026-11-14; branch `zygote-prod-1` (merge of `main` `0c0b322`, then the step-1
+- **Date / commit:** 2026-11-14; branch `zygote-prod-1` (merge of `main` `6e98d35`, then the step-1
   commit). Design `docs/decisions/2026-11-14-zygote-prod.md`. (E2.17 was claimed by ZPROD1's
   mechanism section in this file; E2.18 is used here to leave E2.17 free for S3PERF on the other
   branch.)
@@ -2505,7 +2505,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   two negatives fail; no zygote artifact is created (all `out/*/zygote` files predate the off run).
   Not measured: flag ON vs OFF latency (lock queue); no number claimed. Evidence
   `.cache/zprod3b/on.log`, `off.log`, `cli.log`, `art.log` and `results/handoff/ZPROD3b.md`.
-- **ZPROD4 (same number, same branch; merge of `main` `389429a` first): the first product-path
+- **ZPROD4 (same number, same branch; merge of `main` `e068c4d` first): the first product-path
   latency measurement + a dead keeper that restarts.** Merge kept both behaviours: the S3b
   one-bounded-retry relaunch loop now wraps `start_inner` (so it covers the exec path exactly as
   `main` and the zygote arm when the flag is on; `ZygoteStart` gained a manual `Clone` so a retry
@@ -2624,7 +2624,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   and **loses reset** (+72 %: `reset` = kill the old child, keep the epoch, re-fork through the
   launcher's contract) and **teardown** (+295 ms: `acos_destroy` kills the child's process group
   and reaps it). Both regressions are named follow-ups, not corrected here.
-- **ZPROD6 (same number, same branch; merge of `main` `cb5bd04` first, both sides of the
+- **ZPROD6 (same number, same branch; merge of `main` `9affc93` first, both sides of the
   `acos-art` `Error` enum kept): the reset and teardown regressions are located and FIXED —
   both were one 300 ms lifecycle grace spent on a process that has no lifecycle.** The task
   named `refork through the launcher's contract` (reset) and `kill-by-group + reap` (teardown)
@@ -2756,7 +2756,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 ## E13.10 — SE1: an opt-in per-step `expect_change` closes GR4's vacuous-flow gap (a no-op tap can no longer pass) — PASS (ADR-0026 decision 2 shipped; 0 false passes)
 
 **Date:** 2026-11-14. **Commit:** the SE1 commit on branch `settle-se1-expect-change`
-(base `main` `3e11d9c`). **Responsible agent:** SE1 (worktree `3oxa6xao/gr4`,
+(base `main` `d934273`). **Responsible agent:** SE1 (worktree `3oxa6xao/gr4`,
 `.cache/gr4-target`, one ART-lock acquisition per batch).
 
 - **Question / goal:** ADR-0026 decision 2: keep the P12 rule (a step whose
@@ -2830,11 +2830,11 @@ semantics vs AOSP, uid escape analysis) before any merge.
 ## E13.11 — W7b: `report` insets default, the red w7 gate, and the w42 one-row re-bless — PASS (gates, RefApp, crate tests; 0 false passes)
 
 - **Date / branch:** 2026-11-14; worktree `/home/user/.paseo/worktrees/3oxa6xao/g3cd`,
-  branch `fix-w7b-insets` (off `main` `3e11d9c`). Real ART guest; all runs under
+  branch `fix-w7b-insets` (off `main` `d934273`). Real ART guest; all runs under
   `tools/art-runtime/run-exclusive.sh --task W7B` + `guarded.sh`; scratch `.cache/w7b`.
 - **Question / goal:** `scenarios/w7-insets-report.yaml` was red on main at
-  `status=128` (got `status=0`). Bisect the delta from 5cae694 (density fix
-  `0e569b5`, B4, S3c) to the exact hunk and name the root cause; then ADR-0026
+  `status=128` (got `status=0`). Bisect the delta from b6b502e (density fix
+  `8e54710`, B4, S3c) to the exact hunk and name the root cause; then ADR-0026
   decision 6: default the app-window inset model to `report`, keep `carve`
   selectable, re-bless w42's one AA row with a pixel-diff proof.
 - **Bisect (targeted A/B on the same binary):**
@@ -2842,7 +2842,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
     gate failure (`.cache/w7b/gates/w7-insets-report.json`).
   - `ACOS_WM_INSETS=report`: probe passes, `status=128`, decor `[0,0][1080,2400]`.
   - `ACOS_WM_INSETS=report` + `ACOSLAUNCH_APP_FLAGS=0x10808044` (the exact
-    pre-`0e569b5` ApplicationInfo flag set, i.e. no
+    pre-`8e54710` ApplicationInfo flag set, i.e. no
     `FLAG_SUPPORTS_SCREEN_DENSITIES`): **also passes**. The density hunk does
     not change the insets read; B4/S3c are bench-only by file scope. **Root
     cause: the scenario required `report` but nothing selected it, and the build
@@ -2901,7 +2901,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 ## E2.15 — H13b: `shared-fixed` boot image is the default and cached on disk — MEASURED (accepted by ADR-0026 §4; H13C closed the serve-path and memory/loop rows)
 
 - **Date / commit:** 2026-11-14; branch `perf-h13b-shared-image` off `main`
-  `3e11d9c`; worktree `/home/user/.paseo/worktrees/3oxa6xao/h4`. Host: Ryzen 9
+  `d934273`; worktree `/home/user/.paseo/worktrees/3oxa6xao/h4`. Host: Ryzen 9
   9950X, 62 GiB (load1 7.89 → 5.66 during the A/B; recorded in
   `results/bench/H13b.md`). Binaries: `acos-art 03e9832c…`, `acos 9905ccbf…`.
 - **Question.** ADR-0026 §4 makes the shared uncompressed image the default and
@@ -2965,12 +2965,12 @@ semantics vs AOSP, uid escape analysis) before any merge.
   (checksum, file named) both rebuild; two concurrent builders produce exactly
   one build (`Built` + `Hit`); a failed/empty build is a structured error and
   leaves no entry; pruning keeps 2 entries.
-- **H13C follow-up (serve path + memory/loop rows, same branch `0676c6f`).**
+- **H13C follow-up (serve path + memory/loop rows, same branch `ece581e`).**
   The handoff's "`acos serve` dies `GUEST_EXITED` 134 on both arms" was the probe
   fixture, not the serve path: `fixtures/build/apps/acos-counter.apk` is a 47 MB
   **Flutter** app that SIGABRTs in its `1.raster` thread (`__android_log_assert`
   through `/data/shim/libartshim.so`, logcat `tid 19 name 1.raster >>> …
-  dalvikvm64 <<<`) on main `3e11d9c` **and** on this branch, while the plain
+  dalvikvm64 <<<`) on main `d934273` **and** on this branch, while the plain
   `counter.apk` — the fixture every scenario and `acos_bench.py` uses — serves
   and launches `first_frame` on both arms. A second probe mistake set
   `XDG_RUNTIME_DIR` to a private dir, which breaks `systemd-run --user --scope`
@@ -2999,7 +2999,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 
 ## E13.14 — PHONE-REF-1: real-device reference (moto g35, API 35) vs ACOS — MEASURED: fixtures match step-for-step, RefApp blocked by a build mismatch, rotation unsupported
 
-- **Date / commit:** 2026-11-14, base `3e11d9c` on `main` (branch `phone-ref-1`; `main` moved to `863def1` mid-track, not merged here)
+- **Date / commit:** 2026-11-14, base `d934273` on `main` (branch `phone-ref-1`; `main` moved to `79f996a` mid-track, not merged here)
 - **Question / goal:** the owner connected a real phone. Does an agent running the same scenario observe the same thing on the phone as on ACOS — texts, resource ids, enabled/checked state, dialogs, log order, screen identity — and how many of the differences are ACOS bugs?
 - **Method:** new `tools/phone/replay_scenario.py` replays a scenario YAML on the phone through `agent-device` (selector resolved against the accessibility snapshot, action dispatched at the resolved node, screenshot + tree per step) and emits the same per-step observation JSON as a normalizer over `acos verify --artifacts DIR`; `tools/phone/compare_observations.py` diffs the two. Phone work under `flock .cache/phone.lock`; only `com.refapp` + `dev.acos.fixtures.*`; `pm clear` only; phone left on its home screen. ACOS runs through `art-runtime/run-exclusive.sh` with `guarded.sh --mem 10G --time 600`.
 - **Inputs:** phone `motorola/manila_g/manila:15/VUOA35.116-151/a43dc2:user/release-keys`, API 35, 1080x2400 @400 dpi, arm64. ACOS scenario display 1080x2400 @420 dpi, API 34, x86_64. RefApp: phone `versionCode 12 / versionName 0.1.0` installed 2026-11-12 20:07 IST vs ACOS `refapp-dev-f344272-x86_64-release-unsigned.apk` sha256 `e04c7ffc…` from refapp `f344272` (2026-11-12 21:12 IST) — **different builds**. Fixtures identical both sides (`form-validation` sha256 `d8c277d7…`, `todo-list` `1d94c4c9…`, `hello-views` `25d06157…`, `multi-activity` `986dbb18…`).
@@ -3011,7 +3011,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 
 ## E13.15 — PHONE2: arm64 RefApp `f344272` on the real phone vs ACOS — MEASURED: 6/9 RefApp flows match step-for-step, a text field's accessible name is an ACOS-only affordance (false-pass class), the Anki branch is device state
 
-- **Date / commit:** 2026-11-14, base `int-nhp` = `f6c418d` (`main` + NET1 + H13B + PHONE-REF-1) on branch `phone-ref-2`. Closes PHONE-REF-1's blocker (E13.14).
+- **Date / commit:** 2026-11-14, base `int-nhp` = `a510693` (`main` + NET1 + H13B + PHONE-REF-1) on branch `phone-ref-2`. Closes PHONE-REF-1's blocker (E13.14).
 - **Question / goal:** PHONE-REF-1 could not compare RefApp on the phone because the phone ran a different build than ACOS tests. Build RefApp `dev` `f344272` for arm64 exactly as ACOS's x86_64 build was made, install it, and re-run every RefApp scenario on both sides. Does an agent observe the same screen, texts and element states on a real phone as on ACOS?
 - **Method:** build in the existing clone `/home/user/acos/.cache/refapp/src-dev` (at `f344272`; `/home/user/Projects/refapp` never written), `./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --max-workers=4 --no-daemon` under `guarded.sh --mem 12G --time 1500`, signed with a fresh debug keystore (`apksigner` v3). Phone side: `tools/phone/replay_scenario.py` per scenario under `flock .cache/phone.lock`, `pm clear com.refapp` per run. ACOS side: the same 9 positive scenarios + 9 negatives through `art-runtime/run-exclusive.sh --task PHONE2 -- guarded.sh --mem 10G --time 600 -- acos verify … --engine art --artifacts`, normalized with `replay_scenario.py --source acos` and diffed with `compare_observations.py`.
 - **Inputs:** phone `motorola/manila_g/manila:15/VUOA35.116-151/a43dc2:user/release-keys`, API 35, 1080x2400 @400 dpi, arm64. ACOS scenario display 1080x2400 @400 dpi, API 34, x86_64. **RefApp is now the same build on both sides:** arm64 APK sha256 `e0d491cf…` (112,483,404 B, versionCode 12 / versionName 0.1.0), unsigned `130678ce…`; with `assets/index.android.bundle` sha256 `3c5428ea05ac2e9a90ccfef42a3c47e850656fd4744b0febaadde747d6d2300b` in the arm64 APK, a rebuilt x86_64 APK, **and** ACOS's x86_64 APK `e04c7ffc…` — the JS is byte-identical, so both sides execute the same app code.
@@ -3035,11 +3035,11 @@ semantics vs AOSP, uid escape analysis) before any merge.
 
 ## E5.10 — NET1: `IConnectivityManager` callbacks (the RN NetInfo wall) — MEASURED (Joplin 3/3, gates pending)
 
-**Question.** `main` (`3e11d9c`) aborts every React Native app at launch:
+**Question.** `main` (`d934273`) aborts every React Native app at launch:
 `RNCNetInfo` → `IConnectivityManager` code 42 `requestNetwork` →
 `UnsupportedOperationException` → `JniException` → SIGABRT on the JS thread
 (3/3, identical logd, `results/compat/K5.md`). The connectivity state machine
-that `a98e839` (T-38/T-39) added answered queries only. Can ACOS serve the
+that `70e0459` (T-38/T-39) added answered queries only. Can ACOS serve the
 `NetworkCallback` protocol AOSP serves, without inventing a network it cannot
 back?
 
@@ -3108,7 +3108,7 @@ app-side NetInfo state had not been run on the connectivity tree. Do they hold,
 and does answering `getActiveNetwork`/`getNetworkCapabilities` non-null move any
 gate?
 
-**Setup.** Branch `compat-net1-connectivity` at `e5eeba3`, binaries built from it
+**Setup.** Branch `compat-net1-connectivity` at `3a89ef8`, binaries built from it
 in `.cache/s3ab-target/release`, every ART run under
 `run-exclusive.sh --task NET1B` + `guarded.sh --mem 8–10G`. Gate/RefApp runner
 copied from the int reference (`run_suite.sh`) with paths retargeted. Host was
@@ -3160,7 +3160,7 @@ rung?
 
 **Setup.** K1 corpus (42 real apps) through `tools/compat/k1-run.py`, both arms
 in the same acquisition per app, branch (`compat-net1-connectivity` @
-`e5eeba3`, `.cache/s3ab-target/release`) then main (`3e11d9c`, read-only
+`3a89ef8`, `.cache/s3ab-target/release`) then main (`d934273`, read-only
 `.cache/wt-abmain/.cache/ab-target/release`), one `serve --engine art` per app
 per arm. Runs `.cache/net1b/corpus/r1/<arm>/<pkg>`, driver
 `.cache/net1b/corpus.sh`, table `.cache/net1b/rung.py`.
@@ -3197,7 +3197,7 @@ stopped at the window close to release the shared ART queue) — see
 `results/compat/NET1.md` §7.5.
 ## E2.19 — S3ab: the S3 reset/relaunch defects — S3b class A fixed, class B mitigated (retry proven to fire), S3a hardened without a reproduction
 
-**Date:** 2026-11-14. **Branch:** `fix-s3ab-reset` off `main` `6301c06`. **Binary:** `acos` sha256
+**Date:** 2026-11-14. **Branch:** `fix-s3ab-reset` off `main` `80ed2b7`. **Binary:** `acos` sha256
 `6a758637203350e9b981aa8c0caf6fb9145193a8b9c4ceac59917b05471dfd98`.
 **Report:** `results/bench/S3ab.md`; evidence `results/bench/S3ab-evidence/`.
 
@@ -3251,8 +3251,8 @@ S3a is **hardened, unproven end-to-end**.
 
 ## E2.20 — S3PERF: the S3AB readiness gate fires on every normal launch and costs one frame (M4 fast +9 %, M4 strict +5 %) — ROOT CAUSE MEASURED, NOT FIXED
 
-**Date:** 2026-11-14. **Branch:** `fix-s3ab-perf` off `int-s3ab` (`d1541ea`). **Binaries:** main
-`3e11d9c` sha256 `5a2ea97d…`, `int-s3ab` / candidate A `d54249d9…`. **Report:**
+**Date:** 2026-11-14. **Branch:** `fix-s3ab-perf` off `int-s3ab` (`a2d35ca`). **Binaries:** main
+`d934273` sha256 `5a2ea97d…`, `int-s3ab` / candidate A `d54249d9…`. **Report:**
 `results/handoff/S3PERF.md`; evidence `results/bench/S3PERF-evidence/`; probe
 `tools/bench/s3perf_probe.py`.
 
@@ -3296,7 +3296,7 @@ implemented and A/B'd next. Do not re-try `ADD_FLAG_APP_VISIBLE` (regresses T03)
 
 ## E2.21 — S3PERF2: the readiness gate moves off the ready path (guest publishes skip evidence, the no-frame path bounds it) — ACCEPTED (probe main-identical; interleaved A/B 3 reps: M4 strict −0.2 %, M4 fast −8.7 %, M6 strict +0.8 %, M8 strict −0.3 %; integration verify in results/bench/INT-SH-AB.md)
 
-**Date:** 2026-11-14. **Branch:** `fix-s3ab-perf` off `int-s3ab` (`d1541ea`), commit `2c6c64f`.
+**Date:** 2026-11-14. **Branch:** `fix-s3ab-perf` off `int-s3ab` (`a2d35ca`), commit `9d047d0`.
 **Binaries:** fix `acos` sha256 `f53c8771…`, `acos-art` `bf59ef19…`; main arm `acos`
 `5a2ea97d…` (unchanged from E2.16). **Report:** `results/handoff/S3PERF.md`; evidence
 `results/bench/S3PERF-evidence/` (`probe-main.json`, `probe-fix.json`, `probe-fix2.json`,
@@ -3305,7 +3305,7 @@ implemented and A/B'd next. Do not re-try `ADD_FLAG_APP_VISIBLE` (regresses T03)
 **Decision implemented (orchestrator-approved):** `int-s3ab`'s draw-evidence *gate* on
 readiness is replaced by draw-skip *evidence*:
 
-* **Guest (`LaunchMain.awaitFirstTraversal`)** — readiness is main `3e11d9c`'s rule byte for
+* **Guest (`LaunchMain.awaitFirstTraversal`)** — readiness is main `d934273`'s rule byte for
   byte: if the first traversal already exists, report ready immediately; otherwise wait for the
   next `OnDraw`. No `requestLayout()`/`invalidate()`, no `dispatchAppVisibility(true)` replay
   (the replay is deleted, not disabled). The skipped draw is published as
@@ -3327,7 +3327,7 @@ readiness is replaced by draw-skip *evidence*:
 
 | binary | measured | took the skip path | marker `draw_skip` | forced redraws | ready path | p50 launch |
 |---|---:|---:|---:|---:|---|---:|
-| main `3e11d9c` | 8 | 0 (no gate; no evidence field) | – | 0 | main | 315.5 ms |
+| main `d934273` | 8 | 0 (no gate; no evidence field) | – | 0 | main | 315.5 ms |
 | `int-s3ab` (`d54249d9…`) | 8 | 7 | n/a | 8 | forced-traversal | 325.0 ms |
 | **this fix** (`f53c8771…`) | 10 | 5 | **10/10** (`none` or `traversal:view_not_visible`) | **0** | **main-identical** | **315.5 ms** |
 
@@ -3371,42 +3371,42 @@ headline) and **anon+shmem** (label-matched with M1/M2).
 | M3 cold start | **411 ms (page cache evicted)** | main `4958703` (H2+P12) | B2, E3.2 | 2026-11-13 | pre-H2 406 ms — tie; P12 event settle already in the pre-H2 build's path |
 | M4 warm launch | **strict 336 ms / fast 203 ms** (clean reps 324 / 175) | main `4958703` | B2, E3.2 | 2026-11-13 | pre-H2 309/175; rep 2 ran at load1 6–11, clean rep ties 175 ms |
 | M5 screenshot | **24.9 ms** | main `4958703` | B2, E3.2 | 2026-11-13 | pre-H2 24.3 (tie) |
-| M6 reset | **strict 341.1 ms / fast 202.9 ms** (H15 low-load window: 24 resets/arm, 3 reps, load1 0.71–2.43); strict 333 ms on main `4958703` (B2) is the same arm at a different load | `perf-h15-reset` (H15 cgroup-probe cache) off main `1ce336b` | H15, E2.14 | 2026-11-13 | vs main `1ce336b` interleaved: strict 343.1 → 341.1 (−0.6 %, noise), fast mixed across 4 windows (pooled 96/arm **211.1 → 208.2**, p95 231.0 → 213.3; −8…−16 ms in three windows, tie in one). 42 % of the strict reset is the frame bind and 117 ms of it a framework animator run that draws identical pixels (E2.14 §Finding 1) — the 25 % target is not reachable without a strict-rule change |
+| M6 reset | **strict 341.1 ms / fast 202.9 ms** (H15 low-load window: 24 resets/arm, 3 reps, load1 0.71–2.43); strict 333 ms on main `4958703` (B2) is the same arm at a different load | `perf-h15-reset` (H15 cgroup-probe cache) off main `b9a91e4` | H15, E2.14 | 2026-11-13 | vs main `b9a91e4` interleaved: strict 343.1 → 341.1 (−0.6 %, noise), fast mixed across 4 windows (pooled 96/arm **211.1 → 208.2**, p95 231.0 → 213.3; −8…−16 ms in three windows, tie in one). 42 % of the strict reset is the frame bind and 117 ms of it a framework animator run that draws identical pixels (E2.14 §Finding 1) — the 25 % target is not reachable without a strict-rule change |
 | M7 UI tree | **strict 41.1 ms / fast 0.48 ms** | main `4958703` | B2, E3.2 | 2026-11-13 | pre-H2 41.1/0.44 — tie |
 | M8 tap → settled (animations on) | **counter 956 ms strict / 56.1 ms fast (clean-rep 44.3); form 944.7 / 45.5 ms** | main `4958703` | B2, E3.2 | 2026-11-13 | pre-H2 956/44.3/948/45.0 — tie; the ~0.9 s framework press animator is unchanged |
 | M8 tap → settled (animations off) | **counter 131 ms strict (124–132); form 113 ms (110–154)** (7.34× / 8.35×) | main `4958703`, `--animations off` | H14, E3.3 | 2026-11-13 | P12 switch; `first_change_ms` 55–56 ms unchanged, the animator is what disappears |
 | Tap acknowledgement | **5 ms** | main `4958703` | B2, E3.2 | 2026-11-13 | tie (P1) |
 | M1 idle memory, 1 app | **66.5 MiB cgroup anon+shmem** (ΣPss 210 MiB) | main `4958703` (H2 on) | B2, E3.2 | 2026-11-13 | pre-H2 98.9 MiB — **−32.8 %** (H2 early GC) |
 | Memory / extra session | **64.96 / 65.22 / 65.59 MiB cgroup anon+shmem** at N=1/5/10; ΣPss 195.4 / 76.8 / 62.6 MiB | main `4958703` (H2 on) | B2, E3.2 | 2026-11-13 | pre-H2 97.3/98.0/97.7 cgroup and 213/108/94 Pss — **−33 %** anon+shmem, −29/−33 % ΣPss at N=5/N=10 |
-| Memory / extra session, opt-in shared boot image (H13) | **65.5 (N=1) / 66.9 (N=5) / 64.4 (N=10) MiB cgroup anon+shmem, lz4 + H2**; best opt-in shared image **56.7 / 55.2 / 54.1** (`shared-aslr`, N=5/10 median of 2 cohorts; `shared-fixed` 54.3/53.6/53.0) | `mem-h13-shared-image` off `f9f6ffa` | H13, E2.12 | 2026-11-13 | H2 on; shared image −8.7 / −11.6 / −10.3 MiB/session vs lz4, +3.6 s first launch. Pre-H2 H6 row: 97.3/98.0/97.7 |
-| Idle CPU / wakeups | **0.166 / 0.743 / 1.394 %** of one core at N=1/5/10 (**0.139 %**/session at N=10); **1.21 / 2.06 / 3.08** wakeups/s | `perf-h4-idle-cpu` (H4) off `4737bb7` | H4, E2.16 | 2026-11-14 | interleaved 3-rep A/B vs `4737bb7`: wakeups **−96.4/−97.7/−98.1 %**, CPU **−73.0/−70.8/−71.6 %**; latency unchanged (worst +1.0 %, loop −1.1 %), 0 false passes. Supersedes the B2 row (0.647/2.77/5.28 %, 34.1/90.8/161.7 wakeups/s, main `4958703`) |
-| Boot-image cold start (default `shared-fixed`) | **3.58 s once per machine** (`session_start_ms` 3 817 ms including the boot it replaces), then **153–161 ms** with `cache: hit` on every later serve; lz4 median 173 ms in the same interleaved window | `perf-h13b-shared-image` off `main` `3e11d9c` | H13b, E2.15 | 2026-11-14 | ADR-0026 §4 default; H13's +3.6 s per serve was the only blocker and is now per machine |
-| Memory / extra session, default shared boot image (H13b/H13C) | **53.95 / 53.45 / 53.55 MiB cgroup anon+shmem** at N=1/5/10 (lz4 64.85 / 65.35 / 65.89 in the same interleaved window; ΣPss 54.37 vs 61.09 at N=10); M1 idle 55.53 vs 66.41 | `perf-h13b-shared-image` `0676c6f` off `main` `3e11d9c` | H13C (E2.15) | 2026-11-14 | **−10.9 / −11.9 / −12.3 MiB/session** vs lz4, cached image at ~0 per serve; N=10 loop latency 1431.2 → 1413.9 ms/task (tie) |
+| Memory / extra session, opt-in shared boot image (H13) | **65.5 (N=1) / 66.9 (N=5) / 64.4 (N=10) MiB cgroup anon+shmem, lz4 + H2**; best opt-in shared image **56.7 / 55.2 / 54.1** (`shared-aslr`, N=5/10 median of 2 cohorts; `shared-fixed` 54.3/53.6/53.0) | `mem-h13-shared-image` off `589725a` | H13, E2.12 | 2026-11-13 | H2 on; shared image −8.7 / −11.6 / −10.3 MiB/session vs lz4, +3.6 s first launch. Pre-H2 H6 row: 97.3/98.0/97.7 |
+| Idle CPU / wakeups | **0.166 / 0.743 / 1.394 %** of one core at N=1/5/10 (**0.139 %**/session at N=10); **1.21 / 2.06 / 3.08** wakeups/s | `perf-h4-idle-cpu` (H4) off `030f7d5` | H4, E2.16 | 2026-11-14 | interleaved 3-rep A/B vs `030f7d5`: wakeups **−96.4/−97.7/−98.1 %**, CPU **−73.0/−70.8/−71.6 %**; latency unchanged (worst +1.0 %, loop −1.1 %), 0 false passes. Supersedes the B2 row (0.647/2.77/5.28 %, 34.1/90.8/161.7 wakeups/s, main `4958703`) |
+| Boot-image cold start (default `shared-fixed`) | **3.58 s once per machine** (`session_start_ms` 3 817 ms including the boot it replaces), then **153–161 ms** with `cache: hit` on every later serve; lz4 median 173 ms in the same interleaved window | `perf-h13b-shared-image` off `main` `d934273` | H13b, E2.15 | 2026-11-14 | ADR-0026 §4 default; H13's +3.6 s per serve was the only blocker and is now per machine |
+| Memory / extra session, default shared boot image (H13b/H13C) | **53.95 / 53.45 / 53.55 MiB cgroup anon+shmem** at N=1/5/10 (lz4 64.85 / 65.35 / 65.89 in the same interleaved window; ΣPss 54.37 vs 61.09 at N=10); M1 idle 55.53 vs 66.41 | `perf-h13b-shared-image` `ece581e` off `main` `d934273` | H13C (E2.15) | 2026-11-14 | **−10.9 / −11.9 / −12.3 MiB/session** vs lz4, cached image at ~0 per serve; N=10 loop latency 1431.2 → 1413.9 ms/task (tie) |
 | Idle CPU / wakeups | **0.647 / 2.77 / 5.28 %** of one core at N=1/5/10 (0.647/0.554/0.528 per session); **34.1 / 90.8 / 161.7** wakeups/s | main `4958703` | B2, E3.2 | 2026-11-13 | pre-H2 0.61/2.44/4.47 % — within the 21–38 % load-derived bands; wakeups unchanged |
 | Teardown | **12 ms** (`teardown_ms`, lifecycle) | main `4958703` | B2, E3.2 | 2026-11-13 | tie with GL1 12 ms (−33…−40 % vs 18–20) |
-| Agent loop (animations on) | **1421.9 ms/task; 0.658 tasks/s, 281.6 (page cache) / 891.7 (anon+shmem) tasks/GiB-min at N=1; 1424.6 ms, 2.699 tasks/s, 681.3 / 846.6 at N=5** (H15 binary, 3 reps, verified 1.000); main `4958703` measured 1437.6 / 1441.0 ms in the same H15 window | `perf-h15-reset` (H15) off main `1ce336b`; B2 row for main `4958703` | H15, E2.14 (B2, E3.2) | 2026-11-13 | H15 vs its own interleaved base: **−1.1 % latency at N=1 and N=5**; 0 false passes, verified rate 1.000 |
+| Agent loop (animations on) | **1421.9 ms/task; 0.658 tasks/s, 281.6 (page cache) / 891.7 (anon+shmem) tasks/GiB-min at N=1; 1424.6 ms, 2.699 tasks/s, 681.3 / 846.6 at N=5** (H15 binary, 3 reps, verified 1.000); main `4958703` measured 1437.6 / 1441.0 ms in the same H15 window | `perf-h15-reset` (H15) off main `b9a91e4`; B2 row for main `4958703` | H15, E2.14 (B2, E3.2) | 2026-11-13 | H15 vs its own interleaved base: **−1.1 % latency at N=1 and N=5**; 0 false passes, verified rate 1.000 |
 | Agent loop (animations off, functional-check mode) | **507–523 ms/task, 1.79 tasks/s, 5239 tasks/GiB-min (anon+shmem) at N=1; 537 ms / 6.28 / 3942 at N=5; 530 ms / 10.22 / 3798 at N=10**; H15 re-measured 490.8 (base) / 501.7 (H15 binary) at N=1 and 518.3 / 516.9 at N=5 | main `4958703`, `--animations off` | H14, E3.3 (H15, E2.14) | 2026-11-13 | 2.71–2.84× latency; the 5.8×/5.0×/8.7× anon+shmem tasks/GiB-min ratios at N=1/5/10 were the S3c denominator bias — corrected (E3.5) the *latency* ratio 2.76–2.79× holds and the cohort GiB-min ratio tracks throughput (1.23–1.30× at N=20); loop becomes reset-bound (48 %); not a default change. H15's Δ is inside noise (±5 % threshold, overlapping rep ranges) |
 | False passes | **0** — P11 0/105, scenarios 0/12 (negative control = honest `timeout`), loop 0; verified 63/63 (N=1) and 75/75 (N=5) | main `4958703` | B2, E3.2 | 2026-11-13 | H6's 1-in-75 strict-assert flake (H16) did not reproduce |
-| Agent loop N=10 reliability | **100 %: 600/600 verified, 30 × 20 first; 60 × 10 after (both animations on)** with `TasksMax=8192`, 0 false passes, **0 unrecovered failures, 1 class-B retry (recovered, first failure preserved)**; before S3ab: 428/450 (95.1 %) for H17 and 599/600 (1 class-B exit 1) | `fix-s3ab-reset` off main `6301c06`, 10/20 sessions / one serve, `tools/bench/s3ab_repro.py` 1-task reps | S3ab, E2.15 | 2026-11-14 | S3b class A was the 512-task scope (vsync thread `EAGAIN`), fixed in `tools/guard/guarded.sh`; class B is a malformed `addToDisplayAsUser` reply and is **mitigated** (one bounded, evidence-preserving retry), root cause open; S3a did not occur in 3 000 resets |
+| Agent loop N=10 reliability | **100 %: 600/600 verified, 30 × 20 first; 60 × 10 after (both animations on)** with `TasksMax=8192`, 0 false passes, **0 unrecovered failures, 1 class-B retry (recovered, first failure preserved)**; before S3ab: 428/450 (95.1 %) for H17 and 599/600 (1 class-B exit 1) | `fix-s3ab-reset` off main `80ed2b7`, 10/20 sessions / one serve, `tools/bench/s3ab_repro.py` 1-task reps | S3ab, E2.15 | 2026-11-14 | S3b class A was the 512-task scope (vsync thread `EAGAIN`), fixed in `tools/guard/guarded.sh`; class B is a malformed `addToDisplayAsUser` reply and is **mitigated** (one bounded, evidence-preserving retry), root cause open; S3a did not occur in 3 000 resets |
 | Agent loop N=20 reliability | **100 %: 600/600 verified on and 600/600 off**, 0 false passes, **1 class-B retry (recovered)** on the on arm, none off; **600/600 at N=40 on** (class-A stress) | same branch, same harness | S3ab, E2.15 | 2026-11-14 | S3's 298/300 N=20 and its 1/100 reset defects: class A fixed in the harness, class B retried once with the first failure kept; no 60 s `NO_LIVE_FRAME` in 3 000 resets |
 | Compat first-frame rate (K1 corpus, real ART, N=1) | **17/42 (40.5 %)**; tree/screenshot 16/42 (38.1 %); tap 9/42 (21.4 %); `onCreate` completed **20/42** (47.6 %); first frame p50 **808 ms** / p90 **1269 ms** (K3 12/42, tap 7/42, 16/42, 647/1050 ms). Same binary with app providers off: 14/42 first frame, tap 8/42, 18/42, p50 546/p90 1043 ms — ON is >= OFF at every rung with zero per-app regressions, so ON is the default | K4 `compat-k4-metadata` (E5.8 K3d metadata+sourceDir, E5.9 K3e binder-driver refill) | K4/K3d–K3e, E5.8–E5.9 | 2026-11-13 |
-| Compat first-frame rate after K5 (K1 corpus, real ART, N=1) | **15/42 first frame, 15/42 tree, 9/42 tap, 20/42 `onCreate` completed on the final tree (`ed2ff4d`), 2 rounds, identical in both** — vs main `d7dc8e2` 15/15/9 with 21 `onCreate`; per-app rungs identical between rounds; the only delta is `chat.fluffy.fluffychat` (`onCreate` entered vs completed), unresolved and not K5-attributable. First-frame p50/p90 612–626 / 1422–1428 ms | `compat-k5-keystore` (E5.10b) | K5/E5.10 | 2026-11-14 | **not accepted: security/fidelity review pending; one main-side gate red (`w7-insets-report`, fails on `d7dc8e2` too)** |
-| Agent loop at N=20 | **1460.4 ms/task p50 / 1501.8 p90; 7.41 verified tasks/s; 471.9 (page cache) / 603.0 (anon+shmem) tasks/GiB-min; 73 MiB anon+shmem and 53 MiB ΣPss per session; 21.2 % of one core; 298/300 verified, 0 false passes** | `scale-s3-n20` off main `15849a5` (H2+P12+H17), 20 sessions / one serve, 3 reps, animations on | S3, E3.4 | 2026-11-13 | latency +1.6 % vs N=1 and throughput 11.4×; the 2 losses are the new reset defects S3a/S3b. ‡ The **anon+shmem GiB-min is corrected (S3c/E3.5)**: 427–474 tasks/GiB-min (before 603–768), 66.7–68.1 MiB/session; at 65.6 MiB/session the per-busy-session rate stays 641 |
+| Compat first-frame rate after K5 (K1 corpus, real ART, N=1) | **15/42 first frame, 15/42 tree, 9/42 tap, 20/42 `onCreate` completed on the final tree (`8abc23d`), 2 rounds, identical in both** — vs main `e4066d6` 15/15/9 with 21 `onCreate`; per-app rungs identical between rounds; the only delta is `chat.fluffy.fluffychat` (`onCreate` entered vs completed), unresolved and not K5-attributable. First-frame p50/p90 612–626 / 1422–1428 ms | `compat-k5-keystore` (E5.10b) | K5/E5.10 | 2026-11-14 | **not accepted: security/fidelity review pending; one main-side gate red (`w7-insets-report`, fails on `e4066d6` too)** |
+| Agent loop at N=20 | **1460.4 ms/task p50 / 1501.8 p90; 7.41 verified tasks/s; 471.9 (page cache) / 603.0 (anon+shmem) tasks/GiB-min; 73 MiB anon+shmem and 53 MiB ΣPss per session; 21.2 % of one core; 298/300 verified, 0 false passes** | `scale-s3-n20` off main `7bc6633` (H2+P12+H17), 20 sessions / one serve, 3 reps, animations on | S3, E3.4 | 2026-11-13 | latency +1.6 % vs N=1 and throughput 11.4×; the 2 losses are the new reset defects S3a/S3b. ‡ The **anon+shmem GiB-min is corrected (S3c/E3.5)**: 427–474 tasks/GiB-min (before 603–768), 66.7–68.1 MiB/session; at 65.6 MiB/session the per-busy-session rate stays 641 |
 | Agent loop at N=20 (animations off, functional-check mode) | **543.8 ms/task p50 / 575.3 p90; 10.49 verified tasks/s; 711.7 / 1414.2 † tasks/GiB-min; 65 MiB/session anon+shmem; 300/300 verified, 0 false passes** | same branch, `--animations off` | S3, E3.4 | 2026-11-13 | 2.7× the on-arm throughput. † The old denominator undercounted guests (S3c): corrected N=20 value **553.5–557.0 tasks/GiB-min** (before 1182–1226) and **66.5–68.9 MiB anon+shmem / 53.1–57.0 MiB ΣPss per session** with 0 zero readings (before 2.7–43.8 / 0.0–55.0); E3.5, `results/bench/S3c.md` |
 | Scale ceiling (verified loop, largest N probed) | **N=30: 600/600 verified (100 %), 0 false passes**; p50 1534–1541 ms on, 5.78–6.79 tasks/s; **job cgroup peak 2.34–2.67 GiB (≈4 % of 61.9 GiB), host used 23–24 %**, no oom_kill | same branch, 24G guarded arm, 4 reps (3 on / 1 off), load1 5.1–13.0 | S3, E3.4 | 2026-11-13 | N=20 used < 50 % of RAM so N=30 was probed and passed; the ceiling is ≥ N=30 and is set by latency stability under external load, not memory. Reset defects S3a/S3b are stochastic (seen at N=10/20, not in this 600) |
-| Compat first-frame rate at concurrency (K1 corpus, 42 APKs) | **N=5: 13/42 (13/13 tree); N=10: 13/42 (13/13 tree), p50 593–603 ms / p90 1152–1199 ms** — same rung as N=1 (12–13/42, p50 647 / p90 1050); **no app lost vs N=1**, failure class only `GUEST_EXITED` | `scale-s3-n20` off main `15849a5`, real ART, `settle:fast`, 25 s first-frame budget, 2 runs per N | S3, E3.4 | 2026-11-13 | per-app walls, not concurrency: `com.libreweatherrn` (known K3 flicker) framed in every run; `org.wikipedia` flickers (2 of 4 N=10 runs, 0 N=5) at its app-level `exit 10` wall |
-| RefApp at N=10 (RN 0.86.3 / Fabric / Hermes, real ART) | **10/10 first frame, 10/10 tree (243 nodes), p50 1431–1441 ms / p90 1.48–1.50 s; 185–192 MiB anon+shmem and 175–182 MiB ΣPss per session; 47 % of one core; 0 native crashes in 16 exits over 2 reps** | `scale-s3-n20` off main `15849a5`, fast settle (welcome screen never strictly settles; GR3), 2 reps at N=1/5/10 | S3, E3.4 | 2026-11-13 | the per-session footprint is flat from N=1 (187–194 MiB) to N=10; first frame precedes the RN content by up to ~2 s (immediate tree = 8 nodes, +2 s = 243) |
+| Compat first-frame rate at concurrency (K1 corpus, 42 APKs) | **N=5: 13/42 (13/13 tree); N=10: 13/42 (13/13 tree), p50 593–603 ms / p90 1152–1199 ms** — same rung as N=1 (12–13/42, p50 647 / p90 1050); **no app lost vs N=1**, failure class only `GUEST_EXITED` | `scale-s3-n20` off main `7bc6633`, real ART, `settle:fast`, 25 s first-frame budget, 2 runs per N | S3, E3.4 | 2026-11-13 | per-app walls, not concurrency: `com.libreweatherrn` (known K3 flicker) framed in every run; `org.wikipedia` flickers (2 of 4 N=10 runs, 0 N=5) at its app-level `exit 10` wall |
+| RefApp at N=10 (RN 0.86.3 / Fabric / Hermes, real ART) | **10/10 first frame, 10/10 tree (243 nodes), p50 1431–1441 ms / p90 1.48–1.50 s; 185–192 MiB anon+shmem and 175–182 MiB ΣPss per session; 47 % of one core; 0 native crashes in 16 exits over 2 reps** | `scale-s3-n20` off main `7bc6633`, fast settle (welcome screen never strictly settles; GR3), 2 reps at N=1/5/10 | S3, E3.4 | 2026-11-13 | the per-session footprint is flat from N=1 (187–194 MiB) to N=10; first frame precedes the RN content by up to ~2 s (immediate tree = 8 nodes, +2 s = 243) |
 | Agent loop N=10 (Z7 method, fresh launch/task) | 45.0 tasks/GiB-min main; **67.7 with exec-path early GC** (seam, off by default → H2); 103.6 zygote+early GC (research, trusted only) | Z7 `zygote-z7-lifetime` | Z7, E2.8 | 2026-11-12 | post-H6 (current main) |
-| Agent loop N=10/N=5, H2 default-on | **85.9 tasks/GiB-min** (off 55.7, +54.2 %) / **135.6** (off 98.8, +37.2 %); 1-min interleaved reps, 0 false passes | `perf-h2-early-gc` `54b9c33` | H2, E2.10 | 2026-11-13 | post-H6 (current main) |
-| Early-GC memory saving per session | **28.2–30.6 MiB ΣPss** at N=5/N=10 (27.1–32.5 %); 28.9–30.4 MiB at N=1 | H2 default `54b9c33` | H2, E2.10 | 2026-11-13 | post-H6 (current main) |
+| Agent loop N=10/N=5, H2 default-on | **85.9 tasks/GiB-min** (off 55.7, +54.2 %) / **135.6** (off 98.8, +37.2 %); 1-min interleaved reps, 0 false passes | `perf-h2-early-gc` `ce896ad` | H2, E2.10 | 2026-11-13 | post-H6 (current main) |
+| Early-GC memory saving per session | **28.2–30.6 MiB ΣPss** at N=5/N=10 (27.1–32.5 %); 28.9–30.4 MiB at N=1 | H2 default `ce896ad` | H2, E2.10 | 2026-11-13 | post-H6 (current main) |
 | RefApp-vs-device footer delta | **0 px** (`report`, phone geometry nav 80); `report` nav 60 = +20 px; GR1 `carve` = +60 px | `wm-w7-insets` | W7, E13.5 | 2026-11-13 | first model that reproduces the device footer |
 | RefApp-vs-device SSIM | **0.87960** (`report`, nav 80) vs 0.84854 GR1 / 0.74518 recomputed before | `wm-w7-insets` | W7, E13.5 | 2026-11-13 | >16/255 pixels 14.56 % → 7.20 % |
 | False passes | **0**, class closed at the root: selectors/asserts/taps match user-visible nodes only; off-screen-only match = `ELEMENT_OFFSCREEN` | `verify-v1-visibility` | V1, E13.4 | 2026-11-13 | V1 (current main) |
-| RefApp flows passing (real ART) | **15/15: refapp-home, refapp-tabs, refapp-settings, refapp-search, refapp-lesson 3/3 each**, 5/5 negatives `ASSERTION_FAILED`; launches **40/40, 0 crash, 0 thin first frames** (default config) | branch `fix-g3cd-refapp-launch` (off `main` `11b917c`) | E13.8, G3cd | 2026-11-13 | supersedes the GR3 row (E13.7): the tab loss was the GWP-ASan launch SIGSEGV, now named and removed; the launch frame is the app's content frame or a labelled placeholder |
+| RefApp flows passing (real ART) | **15/15: refapp-home, refapp-tabs, refapp-settings, refapp-search, refapp-lesson 3/3 each**, 5/5 negatives `ASSERTION_FAILED`; launches **40/40, 0 crash, 0 thin first frames** (default config) | branch `fix-g3cd-refapp-launch` (off `main` `f87818e`) | E13.8, G3cd | 2026-11-13 | supersedes the GR3 row (E13.7): the tab loss was the GWP-ASan launch SIGSEGV, now named and removed; the launch frame is the app's content frame or a labelled placeholder |
 
 ## E9.1 — T1: workspace test health — PASS for the hang and the stale goldens; 5 real failures remain and are filed
 
-**Date:** 2026-11-13. **Commit:** the T1 commit on this branch (base `c47bebb`).
+**Date:** 2026-11-13. **Commit:** the T1 commit on this branch (base `53455c5`).
 **Hypothesis (T1):** the frozen-VM integration failures are all stale goldens
 (PMS `app.flags`, framework bool) and `render_views` is an unrelated slow test.
 **Method:** one guarded invocation per test binary
@@ -3453,7 +3453,7 @@ any verify/assertion or mark a real failure `#[ignore]`.
 ## E13.16 — SE2: `settle: content` gives the forever-animating screen a verification answer (ADR-0026 decision 3; RefApp G3e) — PASS
 
 **Date:** 2026-11-14. **Branch:** `settle-se2-content-stable` (worktree
-`3oxa6xao/k5`, base `main` `0c0b322`). **Responsible agent:** SE2. One ART-lock
+`3oxa6xao/k5`, base `main` `6e98d35`). **Responsible agent:** SE2. One ART-lock
 acquisition per batch; APK read-only `e04c7ffc…`; scratch `.cache/se2`.
 
 - **Question / goal:** ADR-0026 decision 3, verbatim: *"Forever-animating
@@ -3581,7 +3581,7 @@ acquisition per batch; APK read-only `e04c7ffc…`; scratch `.cache/se2`.
 ### E13.16b — SE2b: read-only review said DO-NOT-MERGE; every finding fixed (same number, review pass)
 
 **Date:** 2026-11-14. **Branch:** `settle-se2-content-stable`, worktree
-`3oxa6xao/s3ab` (HEAD base `7837894`, commits `4ecaea8`, `cd8b644`, `…`).
+`3oxa6xao/s3ab` (HEAD base `7837894`, commits `6570d0b`, `1baf62e`, `…`).
 **Responsible agent:** SE2b. This is the *same* experiment, not a new one: a
 read-only review of the SE2 landing above rejected it (9 findings), and this
 pass fixes each one with a test that fails before it and passes after. The
@@ -3731,7 +3731,7 @@ that same staleness.
 ### E13.16c — SE2c: a fresh re-check said MERGE-WITH-FIXES — every finding fixed (same number, second review pass)
 
 **Date / commit:** 2026-11-14, branch `settle-se2-content-stable` on top of the
-`main` `c517a76` merge (HEAD before this pass `04292df`); worktree
+`main` `5988add` merge (HEAD before this pass `24ad968`); worktree
 `t3-d41b3b08-5ea0b20149a5a9a9`; scratch `.cache/se2c`. A *fresh* read-only
 review of the landed SE2b tree (Opus, no memory of the first review) returned
 **MERGE-WITH-FIXES** with one HIGH, one MEDIUM and one LOW.
@@ -3803,7 +3803,7 @@ review of the landed SE2b tree (Opus, no memory of the first review) returned
 
 ## E9.2 — HYG1: an order-dependent S5 refusal test, and the `writeValue` length word that `VAL_MAP` was missing — PASS (all suites, gates and RefApp flows as expected)
 
-- **Date / commit:** 2026-11-14; branch `hyg1-tests-parcel` off `main` `863def1`
+- **Date / commit:** 2026-11-14; branch `hyg1-tests-parcel` off `main` `79f996a`
   (worktree `/home/user/.paseo/worktrees/3oxa6xao/s3ab`). Reported in
   `results/handoff/HYG1.md`.
 - **Question / goal:** (1) make `acos-art`'s
@@ -3911,11 +3911,11 @@ denominator is now the per-task **boot/relaunch transient**, not steady state.
 | H8 | Faster PNG (SIMD deflate) / region screenshots | M5 | 24 → 10–15 ms | medium | medium | low | backlog (5.5 % of the animations-off loop, 2 % on) |
 | H3 | Warm exec pool | M3/M4 | −73 ms launch | — | — | +idle memory | **declined by owner 2026-11-12** |
 | K3a | K2 next walls: AndroidKeyStore shim, GL/BLAST natives, WebView provider classification | compat first-frame | +3–5 apps | high (K1/K2 evidence) | medium | medium | **classified (K3, E5.7): all three need a real backend (weeks); no shim, no fake pass** |
-| K5 | K3a continuation: app-uid fidelity + software keystore + location/trust/restrictions read paths + real signing certs | compat first frame | +2–3 apps | high (targeted smokes) | medium | medium | **PARTIAL (E5.10b, final tree `ed2ff4d`): 2×42 corpus — K5 20/15/15/9 vs main 21/15/15/9; per-app rungs identical between rounds; only `fluffychat` differs by one `onCreate` rung (unresolved, not K5-attributable); joplin SIGABRT is 3/3 on main too (connectivity code 42, main `a98e839`), NOT a K5 regression; gates 24 pass + 9 expected-fail + `w7-insets-report` red on main too (density `0e569b5` suspect); uid 10192 measured. Security review pending** |
+| K5 | K3a continuation: app-uid fidelity + software keystore + location/trust/restrictions read paths + real signing certs | compat first frame | +2–3 apps | high (targeted smokes) | medium | medium | **PARTIAL (E5.10b, final tree `8abc23d`): 2×42 corpus — K5 20/15/15/9 vs main 21/15/15/9; per-app rungs identical between rounds; only `fluffychat` differs by one `onCreate` rung (unresolved, not K5-attributable); joplin SIGABRT is 3/3 on main too (connectivity code 42, main `70e0459`), NOT a K5 regression; gates 24 pass + 9 expected-fail + `w7-insets-report` red on main too (density `8e54710` suspect); uid 10192 measured. Security review pending** |
 | K5b | **Software keystore security/correctness fix list (advisor Q1):** `KeyInfo` software security level; honour/reject purposes, modes, padding, validity, randomized-encryption; import `ProtectionParameter`; explicit attestation refusal; propagate persistence failures; generated RSA/EC certificate chains; key-file retention policy + 0600; reset/restart/crash/SIGKILL/concurrent-session/identical-alias tests; label evidence "software-keystore compatibility" only | keystore compat | element/dot.gallery without lying about security | high | medium | medium | **open (K5b). Not implemented this hour; provider is default-off** |
 | K5c | **RedReader `PackageInfo.signatures` ART decode:** Rust framing passes the real `PackageInfo.CREATOR` in the VM and the reply bytes are byte-exact, but the ART guest still raises `OPENSSL_internal:DECODE_ERROR`. Test: replay the captured reply through the guest transport, compare the received byte range to `.cache/k5/pmsreply.bin`; check >2 KiB peer-pipe delivery | compat first frame | redreader onCreate | high | low | low | **open (E5.10). Smallest next action: instrument the guest's received `PackageInfo` byte range against the captured reply** |
-| K3b | K2 PMS error class (`NameNotFoundException`) and `checkService` null for unknown names | compat | +2 apps (vlc, fdroid) | high | low | low | **accepted `9df9e71` (E5.5): both leave the wall; vlc → `ConstraintLayout` inflate (R2), fdroid → `getSystemAvailableFeatures`** |
-| K3c | K2 app provider delivery (androidx.startup/WorkManager `InitializationProvider`) | compat | +element, feeders | medium | high | medium | **implemented + measured `40ffc61` (E5.6), OFF by default (`ACOS_ART_APP_PROVIDERS=on`); blocked by K3d/K3e** |
+| K3b | K2 PMS error class (`NameNotFoundException`) and `checkService` null for unknown names | compat | +2 apps (vlc, fdroid) | high | low | low | **accepted `b02a40c` (E5.5): both leave the wall; vlc → `ConstraintLayout` inflate (R2), fdroid → `getSystemAvailableFeatures`** |
+| K3c | K2 app provider delivery (androidx.startup/WorkManager `InitializationProvider`) | compat | +element, feeders | medium | high | medium | **implemented + measured `c12a50c` (E5.6), OFF by default (`ACOS_ART_APP_PROVIDERS=on`); blocked by K3d/K3e** |
 | K3d | manifest `<meta-data>` → `Bundle` in every `PackageItemInfo` reply under `GET_META_DATA`, plus the guest-openable `sourceDir` | compat | +editor full ladder, +joplin/unitto/antennapod/streetcomplete first frame; unblocks K3c | high (K3 measured the failure) | medium | low | **accepted K4 (E5.8): parsed in `acos-apk` (`parseMetaData` transcription), carried on the typed PMS records, gated on `0x80`, plus `sourceDir` = `/data/app/<name>.apk`; K3c delivery is now the default** |
 | K3e | app-published `IContentProvider` binder in `publishContentProviders` fails to marshal (`BinderProxy.transactNative` "Unknown error", joplin) | compat | unblocks K3c for joplin | medium | medium | medium | **accepted K4 (E5.9): not a marshal bug — the userspace driver cut a `BR_*` command at libbinder's 256-byte read buffer (`*** BAD COMMAND`); `flush_pend` now copies whole commands only. joplin: no start rung → first frame 1269 ms + tree + screenshot** |
 | T1 | **Legacy frozen-VM test health (mostly done, E9.1):** the 15 failure reports were three shared wire bugs (SurfaceControl body read short by 40 bytes; KCM native payload format; `render_views` non-reentrant mutex double-lock in `pp_can_morph`) plus two stale goldens (PMS `app.flags=0x3000_0046`; framework bool true `0xFFFF_FFFF`). Fixed; `acos-runtime` 119/2/4, `acos-vm` 210/1, `acos-framework-natives` 40/0. `render_views` now 10.2 s with a 180 s HostGuard. Remaining real failures split into T1a–T1e | test-suite health | `cargo test --workspace` green; no hang | high | done | low | **done 2026-11-13 (E9.1)**; remaining real failures T1a–T1e |
@@ -4026,7 +4026,7 @@ M6 fast 187.91 → 188.71 (+0.4 %), M8 tap strict counter 961.72 → 957.63 (−
 
 ### E13.13 / ROT3 — the rotate protocol exists end to end in code; `input.rotate` stays unsupported until a live run proves it (PARTIAL, 60-minute checkpoint)
 
-Branch `art-rotate-1`, `main` merged into it (`0c0b322`, EXPERIMENTS.md both sides kept).
+Branch `art-rotate-1`, `main` merged into it (`6e98d35`, EXPERIMENTS.md both sides kept).
 Landed this pass: the WMS display rotation, the host `rotate` command and the guest
 `ROTATE <quarters>` framework path. Deliberately **not** landed: the engine/CLI wiring.
 
@@ -4053,7 +4053,7 @@ may `input.rotate` be flipped.
 
 ### E13.13 / ROT4 — rotate works end to end on ART: the relaunch rung is named and fixed, `input.rotate` is supported, gate + negative are 3/3 (COMPLETE)
 
-Branch `art-rotate-1`, `main` merged at `9225a01`. This pass answers ROT3's open question, fixes
+Branch `art-rotate-1`, `main` merged at `7fda1d6`. This pass answers ROT3's open question, fixes
 the rung it could not name, and flips `input.rotate` only after the end-to-end proof below.
 
 **1. The guest diagnostics are forwarded (ROT3's smallest next action).** In the interactive
@@ -4143,7 +4143,7 @@ that `DisplaySpec::rotated` models, which is what the gate pins.
 ## K5b — AndroidKeyStore fidelity and the JCA provider-fallback trap (2026-11-14)
 
 **Branch/tree:** `compat-k5-keystore` after the `--no-ff` merge of `main`
-`3e11d9c` (`43554b0`). Runs under `tools/art-runtime/run-exclusive.sh --task K5B`
+`d934273` (`24e56b5`). Runs under `tools/art-runtime/run-exclusive.sh --task K5B`
 + `tools/guard/guarded.sh`; driver `tools/keystore-k5b/run.sh`.
 
 **Question.** Can a *provider-level* guard enforce AndroidKeyStore key
@@ -4310,7 +4310,7 @@ smallest follow-up.
 
 ## E9.3 — ARTGC: bounded artifacts without losing evidence — PASS (retention, `gc`, and every gate/RefApp/GR4 code unchanged)
 
-- **Date / commit:** 2026-11-15; branch `artgc-retention` off `main` `389429a`
+- **Date / commit:** 2026-11-15; branch `artgc-retention` off `main` `e068c4d`
   (worktree `/home/user/.paseo/worktrees/3oxa6xao/k5`). Report:
   `results/handoff/ARTGC.md`.
 - **Question / goal:** every `acos verify` run wrote 0.5–2 GB of artifacts — one
@@ -4397,7 +4397,7 @@ smallest follow-up.
 ### E2.18 — ZPROD7: the forked child's log stream (CHECKPOINT: shim fixed + pinned by test, gate gap still open)
 
 - **Date / branch:** 2026-11-14; worktree `/home/user/.paseo/worktrees/3oxa6xao/g3cd`, branch
-  `zygote-prod-1` (first `git merge --no-edit main` = `92e09bf`; both sides of every conflict kept:
+  `zygote-prod-1` (first `git merge --no-edit main` = `897812f`; both sides of every conflict kept:
   `acos-art::Error::{Zygote, InvalidGuestUid}`, `ErrorCode::{ZygoteDead, HostMemoryLow}`).
   All ART runs under `tools/art-runtime/run-exclusive.sh --task ZPROD7`; scratch `.cache/zprod7`.
   Checkpoint (the owner reprioritised the queue mid-increment): GOAL 2 (F11 `shared-fixed`) and the
@@ -4444,7 +4444,7 @@ smallest follow-up.
   gate was touched; the two new ON-arm failures are reported, not explained away.
 ### E13.13 / ROT5 — landscape bars follow the reference device's `DisplayPolicy`, not a blind quarter turn; the residual is one named inset and one named key-delivery rung
 
-Branch `art-rotate-1`, `main` (`cb5bd04`) merged in. This pass answers ROT4 §6.1 (the stale
+Branch `art-rotate-1`, `main` (`9affc93`) merged in. This pass answers ROT4 §6.1 (the stale
 landscape baseline) with the oracle instead of a re-bless, and names the two remaining
 failures. Nothing here is a re-bless from a measurement: every geometry number is derived
 from the *reference device's own dump*.
@@ -4474,8 +4474,8 @@ callback) and re-run `v1-recreate`; (3) then the RefApp flows.
 
 ### E13.13 / ROT6 — the landscape 63 px is `configInsets` and it now reaches the guest; `back` is **not** a focus problem (PARTIAL)
 
-Branch `art-rotate-1`, `main` (`c517a76`) merged in (`b11ee68`), two commits: `af8970b`
-(the inset), `7d5b00b` (baselines + the partial finish path).
+Branch `art-rotate-1`, `main` (`5988add`) merged in (`866c76c`), two commits: `c48574a`
+(the inset), `9e9c741` (baselines + the partial finish path).
 
 **1. GAP 1 is closed, from the oracle, without hard-coded bounds.** `DisplayPolicy` keeps two
 inset sets per rotation and ACOS only ever delivered the first:
@@ -4554,7 +4554,7 @@ Host: peak guest cgroup 432 MiB, MemAvailable never below 29 GiB (49 % of 60 GiB
 ## E9.4 — SHOTZ: a screenshot is a compressed lossless PNG (10.4 MB → ~80 KB, M5 −51 %), and an MCP image reply is a bounded preview — PASS (image bytes −99.2 %, gates and RefApp as expected, 0 false passes)
 
 - **Date / commit:** 2026-11-14/15; branch `screenshot-compress` off `rel3-int`
-  `19db6b8` (worktree `/home/user/.paseo/worktrees/3oxa6xao/gr4`). Report:
+  `eef9815` (worktree `/home/user/.paseo/worktrees/3oxa6xao/gr4`). Report:
   `results/handoff/SHOTZ.md`. ADR-0027 #6.
 - **Question / goal:** ARTGC showed every capture PNG is exactly 10 371 258 B
   (zlib *stored* blocks, filter 0 — a 9.9 MB raw buffer in a PNG wrapper), so M5
@@ -4571,7 +4571,7 @@ Host: peak guest cgroup 432 MiB, MemAvailable never below 29 GiB (49 % of 60 GiB
 - **Inputs:** API-34 image `$WT/.cache/boot/android-34` (symlink to the shared
   boot cache), RefApp APK
   `/home/user/acos/.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk`,
-  binaries from `$WT/.cache/gr4-target/release`; base arm = `19db6b8` built in a
+  binaries from `$WT/.cache/gr4-target/release`; base arm = `eef9815` built in a
   linked worktree at `$WT/.cache/shotz-base` (`.cache/base-target`). Every ART
   run and every crate test under
   `/home/user/acos/tools/art-runtime/run-exclusive.sh --task SHOTZ --
@@ -4627,9 +4627,9 @@ Host: peak guest cgroup 432 MiB, MemAvailable never below 29 GiB (49 % of 60 GiB
     `p11-progress-timeout` — TIMEOUT). 5 RefApp flows pass and their 5 wrong
     twins fail ASSERTION_FAILED. **0 false passes.**
   - *A/B* (interleaved, `--reps 1 --groups "a:latency:8G:300"`, 3 reps per arm,
-    alternating, base = `19db6b8` built in a linked worktree):
+    alternating, base = `eef9815` built in a linked worktree):
 
-| metric | base (rel3-int 19db6b8) | fix | Δ |
+| metric | base (rel3-int eef9815) | fix | Δ |
 |---|---:|---:|---:|
 | M4 launch strict | 305.90 ms | 305.73 ms | -0.1 % (-0.17 ms) |
 | M4 launch fast | 155.21 ms | 155.82 ms | +0.4 % (+0.61 ms) |
@@ -4681,7 +4681,7 @@ nothing in this change is on the tap path).
 
 ## E13.17 — LAYER1: the window layer table from AOSP source, policy-routed taps, window-tagged trees — PASS (overlay stack, dialog gates; A/B prepared, not run)
 
-- **Date / commit:** 2026-11-16 `layer1` (from `layer0` `6b00f943`)
+- **Date / commit:** 2026-11-16 `layer1` (from `layer0` `f5bb3b3c`)
 - **Question / goal:** finish the v0.4.0 window layer stack: replace LAYER0's
   derived system-band order with the image's own numeric table, make the
   ART/`verify` path use that stack (tree order, focus, tap routing), and tag the
@@ -4773,7 +4773,7 @@ nothing in this change is on the tap path).
   permission module wants one.
 ## E13.17 — NETSHARE: one shared relay instead of one pasta per session — MEASURED (design note, no product code)
 
-- **Date / commit:** 2026-11-16, branch `netshare` from `t3/spike-net-session-2-gate` (bf0420b1)
+- **Date / commit:** 2026-11-16, branch `netshare` from `t3/spike-net-session-2-gate` (083af324)
 - **Question / goal:** ADR-0030 amendment 2 (owner) asks for ONE network relay for every
   session instead of one `pasta` per session (~28 MiB each). Which shape keeps per-session
   online/offline + latency controls, keeps the host-loopback/LAN boundary, and costs ~0
@@ -4824,7 +4824,7 @@ nothing in this change is on the tap path).
 
 ## E13.18 — NET1: the shared network relay (design B2) as a real supervisor, transport proven end to end — MEASURED (transport; ART wiring and host-port path open)
 
-- **Date / commit:** 2026-11-16, branch `net1` (from `netshare` `1249d7d6`).
+- **Date / commit:** 2026-11-16, branch `net1` (from `netshare` `cae2330f`).
 - **Question / goal:** does B2 (one relay netns + one `pasta` per host, one netns +
   veth per session, ADR-0030 amendment 3) work as a product-shaped supervisor — real
   relay netns, real `pasta`, real per-session netns — with the LAN/host-loopback
@@ -4957,7 +4957,7 @@ nothing in this change is on the tap path).
   Evidence: `results/handoff/NET3/REPORT.md`, `run/`.
 ## E-A11Y2 — what kept `takeScreenshot` from reaching the app, and what a gesture stream needs — MEASURED
 
-- **Date / commit:** 2026-11-16, `a11ynative2` (from `a11ynative` @ `511a74f0`; `modules` @ `bcc5f8db` merged).
+- **Date / commit:** 2026-11-16, `a11ynative2` (from `a11ynative` @ `c9987865`; `modules` @ `db8271d9` merged).
 - **Question / goal:** A11YNATIVE proved `dispatchGesture` but the app's `TakeScreenshotCallback` never ran, the swipe did not scroll, and a label's case was unexplained.
 - **Method:** decode the image's own bytecode (`framework/classes{1,3,4}.dex` via `cargo run -p acos-dex --example dexdump`, sparse-switch payload read out of the dex bytes for `Parcel.isLengthPrefixed`), then live ART runs of `scenarios/a11y-probe.yaml` (`--engine art`, 15 steps, private runtime dir + private sysroot hardlink copy) with `ACOS_TRACE_FILE` keeping every host transaction.
 - **Result:** the guest threw `-Bundle length is not aligned by 4: 1313098818` on every `sendResult` (`art-frames/unsupported.jsonl` `REVERSE_DELIVERY_EXCEPTION`). Three stacked host wire bugs: a `Bundle` magic with the two 16-bit halves swapped (`0x4e444c42`), `Parcel.writeValue` tags off by one class (`0/1/2` instead of `VAL_INTEGER 1`/`VAL_LONG 6`/`VAL_PARCELABLE 4`) with `VAL_PARCELABLE` not length-prefixed, and the AIDL typed-object **presence word** missing before the `Bundle`. The swipe produced only 2 guest `GestureStep`s because the ART guest's `DisplayInfo` reply left `supportedModes` empty and `DisplayInfo.getRefreshRate()` then answers `0`, so `calculateGestureSampleTimeMs` became `(int)(1000/0f) = Integer.MAX_VALUE` and the stroke had no sampled `MOVE`s.
@@ -4967,7 +4967,7 @@ nothing in this change is on the tap path).
 - **Conclusion / next:** remaining items are walls/design, not wire formats — (a) an app-side pixel read needs a GPU/EGL shim (options in the README §4), (b) a paced gesture producer (per-event publish at `event_time`, `onPerformGestureResult` after the last event) needs the module's delivery queue to be reachable from that thread.
 ## E14.1 — BENCHFIX: the A/B gate runs again, and it says one thing regressed (M8 form fast +3.6 ms) — MEASURED
 
-- **Date / commit:** 2026-11-16, `benchfix` (base rel-030 `b8c30224`); harness commit `b545b1e4`.
+- **Date / commit:** 2026-11-16, `benchfix` (base rel-030 `516d0154`); harness commit `b0774bc0`.
   Arm A tag `v0.2.2` (`ce14b888`, binary sha256 `50537b60…`), arm B rel-030 HEAD
   (binary sha256 `7f16d333…`).
 - **Question / goal:** ADR-0028's gate could not run on main or rel-030
@@ -5013,7 +5013,7 @@ nothing in this change is on the tap path).
   path (REL3C/REL3F reply work on the submit tap) before v0.3.0 is claimed green.
 ## E9.5 — ROT7: the server half of `Activity.onBackPressed` (a `back` now destroys the Activity), and the "task finished" screen that does not exist yet — PARTIAL (the framework path is proven end to end; the strict settle still cannot bind the step)
 
-- **Date / commit:** 2026-11-15, branch `art-back-1` off `int-021` `52beccf`.
+- **Date / commit:** 2026-11-15, branch `art-back-1` off `int-021` `42f9cce`.
   Report: `results/handoff/ROT7.md`.
 - **Question / goal:** make `back` on real ART reach the framework's real back
   path — `IActivityClientController.onBackPressed` → `finish` → previous Activity
@@ -5092,7 +5092,7 @@ nothing in this change is on the tap path).
 
 ## E9.6 — ROT8: a `back` that finishes the last window binds on STATE (`window-gone`), and Back from B resumes A before B stops — PASS (acceptance in `results/handoff/ROT7.md` §ROT8)
 
-- **Branch/worktree:** `art-back-1` (`.cache/wt-rot7`), commits after `99a65f1`.
+- **Branch/worktree:** `art-back-1` (`.cache/wt-rot7`), commits after `1c825d0`.
   Report: `results/handoff/ROT7.md` §ROT8.
 - **Hypothesis:** the `back` step failed only because the strict settle needs a
   guest draw and a destroyed last window draws nothing. Orchestrator decision
@@ -5134,9 +5134,9 @@ nothing in this change is on the tap path).
 
 ## E9.7 — REL3K: Back on real ART is complete and merged onto rel-030 — PASS (acceptance in `results/handoff/REL3K/REPORT.md`)
 
-- **Date / branch:** 2026-11-16, `rel3k` = `art-back-1` (`15c6a111`) + the
-  finished ROT8b WIP (`361470bb`) merged with `rel-030` (`2022d89c`, merge
-  `332d2c5a`). Report: `results/handoff/REL3K/REPORT.md`.
+- **Date / branch:** 2026-11-16, `rel3k` = `art-back-1` (`c56e73c7`) + the
+  finished ROT8b WIP (`5abf822b`) merged with `rel-030` (`68e70b3d`, merge
+  `99fc038f`). Report: `results/handoff/REL3K/REPORT.md`.
 - **Question:** can Back ship? Every Back case must be a real observation on
   ART: B→A in AOSP order, root Back finishes the task with an honest verdict,
   no stale frame, an app-handled Back stays on screen, a `finish()`+`start`
@@ -5321,7 +5321,7 @@ so a non-clickable listener runs.
 
 ## E2.24 — FLAKEWIN: the launch `Adding window failed` flake is the binder driver's unlocked transaction-buffer allocator — MEASURED (defect proven; end-to-end flake not re-observed)
 
-- **Date / commit:** 2026-11-16, branch `flakewin` off `rel-030` `0e3719bf` (fix commit `a8bf0f42`).
+- **Date / commit:** 2026-11-16, branch `flakewin` off `rel-030` `6a9d8d64` (fix commit `0d49c3ca`).
 - **Question / goal:** the v0.3.0 candidate's launch flake — guest
   `LOOPER_THREW: java.lang.RuntimeException: Adding window failed` →
   `GUEST_EXIT_AFTER_RESUME` at launch, passing on re-run. What did
@@ -5407,7 +5407,7 @@ so a non-clickable listener runs.
   step is an `assert_log` (log-stream read only: no PROBE, no input, no capture,
   nothing that could wake the looper on the app's behalf) requiring
   `ui-drain latency_ms=<0..999>` and `pulse.draw ... since_invalidate_ms=<0..999>`.
-- **Result — rel-030 (5a912d4b):** PASS, 11/11 steps; the reported defect is
+- **Result — rel-030 (dfe80541):** PASS, 11/11 steps; the reported defect is
   **not present**. Guest log
   (`results/handoff/LOOPERWAKE/after/logs/logcat.txt`): `bg-post t=1714502` →
   `ui-drain latency_ms=1 t=1714503` (1 ms), `bg-invalidate t=1714753` →
@@ -5442,7 +5442,7 @@ so a non-clickable listener runs.
 
 ## E15.1 / PARITY1 — per-step UI-tree parity harness (ACOS ART vs the phone) — MEASURED (harness + 5 scenarios; phone detached, recorded captures used)
 
-- **Date / commit:** 2026-11-18, branch `parity1` (base `modules` = `aaf518bf8`).
+- **Date / commit:** 2026-11-18, branch `parity1` (base `modules` = `4499fced4`).
 - **Question / goal:** v0.5.0 needs a harness that runs **the same ACOS scenario**
   on ACOS ART and on the moto g35 and diffs the UI trees after every step
   (matches / list of differences per step), with an expected-difference allowlist.
@@ -5489,7 +5489,7 @@ so a non-clickable listener runs.
 
 ## EMUBENCH — can ACOS beat the stock Android emulator on every tracked metric? — MEASURED (better on 10 of 11 comparable rows; warm launch is a tie, flagged)
 
-- **Date / commit:** 2026-11-18; branch `emubench` from `modules` (473859c2) +
+- **Date / commit:** 2026-11-18; branch `emubench` from `modules` (4cfc3ca8) +
   this commit. Owner direction 2026-11-18 §2 (the emulator is a tracked
   baseline); ADR-0015 relaxed for this benchmark only (N=1/2/4, ≤2048 MiB guest
   each, under the 90 % RAM ceiling, always shut down).
@@ -5510,7 +5510,7 @@ so a non-clickable listener runs.
 - **Inputs:** `fixtures/build/apps/counter.apk`,
   `form-validation.apk`; AVDs `emb-1…4` (API 34 google_apis x86_64, 2048 MiB,
   4 vCPU, `swiftshader_indirect`, 1080×2400 @ 420 dpi); ACOS side = the
-  RELGATE2 v0.3.0 RC (`169bfa5e`, 2026-11-16) gate numbers + §12 W52 M11.
+  RELGATE2 v0.3.0 RC (`ea1bf366`, 2026-11-16) gate numbers + §12 W52 M11.
 - **Result:** every row ≥5 reps (cold 5 boots, warm 5, tap/tree/shot 10, reset 5,
   snapshot 5, N phases 5 reps × 3 tasks/instance). Emulator medians: cold boot
   12.7 s → first app frame 13.6 s; snapshot warm boot 1.07 s; warm launch
@@ -5541,7 +5541,7 @@ so a non-clickable listener runs.
 
 ## E15.2 / PARITYFIX — F1 (RN accessible names) and F2 (rotation clip) from the PARITY1 findings — F2 FIXED, F1 = INVALID PHONE EVIDENCE (live phone re-run still open; phone detached)
 
-- **Date / commit:** 2026-11-18, branch `parityfix` (`parity1` 4a9cf841 + `modules` 11ea5019).
+- **Date / commit:** 2026-11-18, branch `parityfix` (`parity1` fcb03e46 + `modules` 380d5b84).
 - **Question / goal:** PARITY1 reported (F1) an ACOS false pass - `content_desc "Personal access token"` on an RN token field that the phone's tree does not carry (refapp-backstack 13/15, refapp-lesson 19/20/23) - and (F2) `visible_bounds` clipped to the pre-rotation display after `rotate`. Find the one place each comes from and fix it.
 - **Method:** read the tree builder (`LaunchMain.appendViewJson`), the RN 0.81.4 sources (`BaseViewManager`, `ReactAccessibilityDelegate`) and the AOSP TextView/View accessibility code; measured the recorded phone captures; fixture + scenario + negative twin; before/after runs of the rotation scenario; regenerated the five parity reports.
 - **Result F2:** `displayBounds()` cached the first `DisplayMetrics` for the process; it now reads the live session display (`PANEL_W`x`PANEL_H`). `tools/tests/test-tree-display-clip.py --need-landscape` on `rot1-rotate`: 3/7 trees consistent before (trees 5/6/8, 8 nodes each, DecorView visible `[0,0,1080,1080]`), 7/7 after; counter parity report 24 -> 0 unexpected.

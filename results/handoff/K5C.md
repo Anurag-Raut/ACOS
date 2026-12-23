@@ -1,7 +1,7 @@
 # K5C handoff — opaque AndroidKeyStore keys + AOSP refusals, cross-session green
 
 **Status:** goal 1 PASS, goal 2 PASS, goal 3 PASS, goal 4 PARTIAL (crate tests +
-gate matrix not completed: host ART lock saturated). Checkpoint commit `d1a35b7`
+gate matrix not completed: host ART lock saturated). Checkpoint commit `98b09c8`
 on `compat-k5-keystore`; docs commit on top.
 
 **Tree:** `/home/user/.paseo/worktrees/3oxa6xao/k5`, branch `compat-k5-keystore`,

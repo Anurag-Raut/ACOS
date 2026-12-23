@@ -1,7 +1,7 @@
 # RELGATE1 — v0.3.0 release gate, CORRECTNESS half
 
 Worktree `/home/user/.t3/worktrees/acos/t3-9fde79f7-5b90a224f291fea1`, detached at
-**f162b2d9** ("Merge branch 'testflake' into rel-030", version 0.3.0). Run
+**7ab60488** ("Merge branch 'testflake' into rel-030", version 0.3.0). Run
 2026-11-16 09:07–10:0xZ. No code was changed; this directory is evidence only
 (committed on branch `relgate1`).
 
@@ -78,7 +78,7 @@ Failures, re-run alone and classified:
 | test | first | alone | classification |
 |------|-------|-------|----------------|
 | `rel3s_scenario::scroll_until_stops_at_the_end_of_the_list`, `swipe_reveals_an_offscreen_row_and_scroll_until_taps_a_deep_row`, `scroll_until_whose_swipe_was_not_consumed_is_a_miss` | missing `scroll-list.apk`; `ACOS_ART_BIN=…/.cache/rel3s2-target/release/acos-art is not a file` | `03-ignored-envfixed.log`: all 3 pass | **known env**: the fixture was absent from the `cp -al` copy (built with `ACOS_APP_ONLY=scroll-list tools/build-apps.sh`), and `art_bin()` only looks in `.cache/{rel3h,rel3s,rel3s2}-target` unless `ACOS_ART_BIN` is exported — test brittleness w.r.t. `CARGO_TARGET_DIR`, not a product path |
-| `gl1_kept_session::a_kept_session_survives_the_launching_client` | `03-ignored-batch.log` (`rel3s`…) → `03-failures-gl1-alone.log` | fails alone, deterministically, at line 168 | **pre-existing**: it writes `session observe --screenshot <test root>/kept.png`, and FB2c (e82bf0be, 2026-11-15) confined `screenshot` to the session's artifacts dir → `INVALID_ARGUMENT`. The test (df97fdfb, 2026-11-12) predates that commit and was never updated. Reproduced on the **v0.2.2 binary** (`03-failures-gl1-baseline022.log`) |
+| `gl1_kept_session::a_kept_session_survives_the_launching_client` | `03-ignored-batch.log` (`rel3s`…) → `03-failures-gl1-alone.log` | fails alone, deterministically, at line 168 | **pre-existing**: it writes `session observe --screenshot <test root>/kept.png`, and FB2c (a2709c42, 2026-11-15) confined `screenshot` to the session's artifacts dir → `INVALID_ARGUMENT`. The test (e08d97c8, 2026-11-12) predates that commit and was never updated. Reproduced on the **v0.2.2 binary** (`03-failures-gl1-baseline022.log`) |
 | `gl1_kept_session::a_sigkilled_daemon_takes_its_guests_with_it` | same | fails alone at line 392 (`guest … is still running after the daemon died`; the guests *are* gone in 0–3 ms, the extra assertion re-checks pids captured before the kill) | **pre-existing**: identical failure on the v0.2.2 binary (`03-failures-gl1-baseline022.log`, same 3 guests, `guests gone 0 ms`) |
 
 ## 3. Every scenario in `scenarios/` on ART
@@ -101,7 +101,7 @@ The 17 that did not, each re-run alone (`04-scenarios-rerun.log`) and then compa
 against the **v0.2.2 release binary** with the same scenarios and APKs
 (`04-scenarios-baseline022.log`, `04-scenarios-baseline022-table.md`):
 
-| scenario | declared | RC f162b2d9 | v0.2.2 baseline | classification |
+| scenario | declared | RC 7ab60488 | v0.2.2 baseline | classification |
 |---|---|---|---|---|
 | `refapp-lesson` | pass | timeout at the final `wait_for` (43 s) | **pass** (14 s) | **F1** (only row that differs from the baseline) |
 | `hello-views`, `multi-activity` | pass | timeout `no-draw-after-action` at `back` | same timeout | pre-existing |

@@ -1,8 +1,8 @@
 # MODTAIL2 — the modules/modtail merge, the Bluetooth proof, and generic
 # process initializers (v0.4.0)
 
-Branch `modtail2` = `modules` @ `e1b9e3b9` (MOD0+MOD1+LAYER0/1+MODSENS) with
-`modtail` @ `4adef5f0` merged in, then the four follow-ups. Worktree
+Branch `modtail2` = `modules` @ `1e0839ae` (MOD0+MOD1+LAYER0/1+MODSENS) with
+`modtail` @ `690a9865` merged in, then the four follow-ups. Worktree
 `t3-57df215b`. All ART runs under `run-exclusive` + `guarded`, private
 `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET` under the worktree.
 

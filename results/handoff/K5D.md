@@ -1,7 +1,7 @@
 # K5D handoff — two K5 review findings fixed; keystore suite green on the fixed tree
 
 **Status:** F1 PASS, F2 PASS, F4 PASS, all three acceptance gates PASS.
-Branch `compat-k5-keystore` (base `3215be3`).
+Branch `compat-k5-keystore` (base `10d632f`).
 
 **Tree:** `/home/user/.paseo/worktrees/3oxa6xao/s3ab`, target
 `WT/.cache/s3ab-target` (release `acos`/`acos-art` rebuilt).

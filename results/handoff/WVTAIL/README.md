@@ -1,6 +1,6 @@
 # WVTAIL — the tap tail, and the `NO_VIEW` that was an engine restart
 
-Branch `wvtail`, from `wvtap` (`0faabef0`). The code change is `241d2c74`; the
+Branch `wvtail`, from `wvtap` (`f713d064`). The code change is `fdc83ab8`; the
 branch tip adds the evidence, `WIRE.md`'s `ENGINE_RESTARTED` + input-ack
 contract, the ADR-0031 settlement note in `DECISIONS.md` and the cargo-test log.
 Private `ACOS_RUNTIME_DIR` +

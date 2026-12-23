@@ -2,7 +2,7 @@
 
 **Status:** one cut implemented, measured and gated; items 2–4 analysed but not
 landed (explained in §4/§5); the residual is now attributable by mapping. Clean
-worktree of committed HEAD (`992f3a9`), `CARGO_TARGET_DIR=.cache/target-w146a`,
+worktree of committed HEAD (`bb29a4f`), `CARGO_TARGET_DIR=.cache/target-w146a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `tools/guarded.sh`, release build, real corelib,
 fixture `fixtures/build/apps/counter.apk`, warm on-disk boot cache. No commit.
 Patch: `results/perf/RSS_W146A.patch` (`git apply --check` against HEAD is
@@ -35,7 +35,7 @@ interpreter is the insertion arm (`Some(Box::new(vc))`).
 
 ### Measured (warm, p50 of 5 release runs)
 
-| metric | before (HEAD `992f3a9`) | W146-A | Δ |
+| metric | before (HEAD `bb29a4f`) | W146-A | Δ |
 |---|---:|---:|---:|
 | steady `RssAnon` (smaps rollup in `ACOS_PROFILE`) | **384.6 MiB** | **371.1 MiB** | **−13.5 MiB (−3.5 %)** |
 | peak `VmHWM` (`vm_rss_peak_bytes`) | **479.2 MiB** | **465.7 MiB** | **−13.5 MiB (−2.8 %)** |
@@ -56,7 +56,7 @@ are resident in the same place they were before. Raw profiles:
 
 The win is **13.5 MiB > 5 MiB**, so it is kept.
 
-## 2. Acceptance evidence (clean worktree `992f3a9` + W146-A, release)
+## 2. Acceptance evidence (clean worktree `bb29a4f` + W146-A, release)
 
 | gate | result |
 |---|---|

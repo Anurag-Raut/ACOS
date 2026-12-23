@@ -1,6 +1,6 @@
 # NET4 — the network module's boot cost, its MCP surface, and one session-naming rule
 
-**Branch** `net4` (from `net3` `5a273439`). **Status: DONE with two measured residuals
+**Branch** `net4` (from `net3` `8625a73c`). **Status: DONE with two measured residuals
 (§7).** The relay arm's session boot is no longer 4.7–12.6 s: the cause was *not* the
 relay, it was the shared boot-image cache being thrashed between worktrees, and it is
 fixed at the root (a content-identity cache key + last-use pruning). `acos_net` is

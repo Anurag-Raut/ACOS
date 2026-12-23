@@ -1,6 +1,6 @@
 # NET3 — the shared relay, finished: host ports, the N=5 flake, supervisor identity, guest cgroup
 
-**Branch** `net3` (from `net2` `d645d25e`). **Status: PARTIAL** — every acceptance
+**Branch** `net3` (from `net2` `db70baf4`). **Status: PARTIAL** — every acceptance
 criterion has a passing proof except the two that are only partly mine: the
 `acos_net` verb is proven through a live `acos serve` daemon but is **not
 advertised over MCP** (MOD1's descriptor surface), and the relay arm's session

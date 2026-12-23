@@ -7,7 +7,7 @@ the implementer: timed A/Bs are batched by the bench owner.
 
 | arm | build | binary |
 |---|---|---|
-| A (base) | `main` / `layer0` commit `6b00f943` | `<checkout>/target/release/acos` |
+| A (base) | `main` / `layer0` commit `f5bb3b3c` | `<checkout>/target/release/acos` |
 | B (stack) | `layer1` HEAD | `<layer1-worktree>/.cache/layer1-target/release/acos` |
 
 Both must be `--release` builds of the commit their `--*-test-dir` names; the

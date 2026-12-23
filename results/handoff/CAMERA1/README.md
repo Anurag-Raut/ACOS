@@ -1,6 +1,6 @@
 # CAMERA2 (v0.4.1) — Slice 1 Evidence Bundle
 
-Branch: `camera2` (based on `14c38cc7e`, which merged `origin/main` `v0.4.0` with earlier `camera1c` WIP).
+Branch: `camera2` (based on `ba1565192`, which merged `origin/main` `v0.4.0` with earlier `camera1c` WIP).
 Design plan & Slice 2 architectural options: [`docs/CAMERA_PLAN.md`](../../../docs/CAMERA_PLAN.md).
 
 ## Summary of Results

@@ -198,7 +198,7 @@ the critical path for this fixture. Nothing in `acos-gles` was changed.
 
 # W103-A — vsync delivery: crash diagnosis + native `AChoreographer` path
 
-**Date:** 2026-11-11 (wave W103-A). **Base:** `HEAD` = `ba69fab` (the W99-A
+**Date:** 2026-11-11 (wave W103-A). **Base:** `HEAD` = `35d3b60` (the W99-A
 commit). Built in a clean worktree (`.cache/wt-w103a`) with
 `CARGO_TARGET_DIR=.cache/target-w103a`, `CARGO_PROFILE_DEV_DEBUG=0`. Not
 committed.
@@ -312,7 +312,7 @@ The Java bridge from §1 remains wired as the fallback for engines where the
 native path is unavailable; the harness delivers on the 60 Hz cadence whenever
 `deliverVsync` reports a pending cookie.
 
-## 4. Acceptance (W103-A, worktree of `ba69fab`)
+## 4. Acceptance (W103-A, worktree of `35d3b60`)
 
 | check | result |
 |---|---|
@@ -349,8 +349,8 @@ issue could be recorded.
 # W108-A — real `AChoreographer` delivery via the caller's `ALooper`; next blocker
 
 **Date:** 2026-11-11 (wave W108-A). **Base:** clean worktree of `HEAD` =
-`791f14d` (W102-A boot-cache commit; the W103-A Flutter work is its parent
-`415809c`). Built with `CARGO_TARGET_DIR=.cache/target-w108a`,
+`05a3e9b` (W102-A boot-cache commit; the W103-A Flutter work is its parent
+`7953511`). Built with `CARGO_TARGET_DIR=.cache/target-w108a`,
 `CARGO_PROFILE_DEV_DEBUG=0`. Not committed.
 
 ## 1. Engine symbol/dwarf facts (offline, no source needed)
@@ -441,8 +441,8 @@ blockers.
 | `cargo test -p acos-jni --test flutter_hello` | **pass** (2/2) |
 | `cargo clippy -p acos-jni -p acos-native-loader --all-targets --no-deps -- -D warnings` | **clean** |
 | `cargo check -p acos-jni -p acos-native-loader --all-targets` | **clean** |
-| `cargo check --workspace --all-targets` | **fails in `acos-runtime`** — 9 errors, all references to uncommitted W102-A boot-cache symbols (`BinderTransport::seed_binder`, `acos_vm::snapshot::boot_dir_fingerprint`, `Vm::reseed_after_restore`, `ServiceHost::import/export_binder_layout`, `seed_attached_process`, …) that are absent at `791f14d`. Pre-existing, unrelated to W108-A (my diff touches only `acos-native-loader` and `acos-jni`). |
-| `tools/diff-dexprogs.sh --corelib real` | not run — needs a release `acos-cli`; blocked by the same incomplete `acos-runtime` at `791f14d` |
+| `cargo check --workspace --all-targets` | **fails in `acos-runtime`** — 9 errors, all references to uncommitted W102-A boot-cache symbols (`BinderTransport::seed_binder`, `acos_vm::snapshot::boot_dir_fingerprint`, `Vm::reseed_after_restore`, `ServiceHost::import/export_binder_layout`, `seed_attached_process`, …) that are absent at `05a3e9b`. Pre-existing, unrelated to W108-A (my diff touches only `acos-native-loader` and `acos-jni`). |
+| `tools/diff-dexprogs.sh --corelib real` | not run — needs a release `acos-cli`; blocked by the same incomplete `acos-runtime` at `05a3e9b` |
 | confined flutter run | `confined:true`, `error:null`, exit 0 |
 | native `AChoreographer` callback | queued + delivered **asynchronously** from the caller's `ALooper` (proven by trace) |
 | Dart `onBeginFrame` / `onDrawFrame` / pointer | **still never run** (see §3) |
@@ -466,7 +466,7 @@ blockers.
 # W113-A — where the primary frame task stops (looper/timerfd/clock evidence)
 
 **Date:** 2026-11-11 (wave W113-A). **Base:** clean worktree of `HEAD`
-(`71cec4e`, the commit the W108-A work sits on). Built with
+(`7f4e2b4`, the commit the W108-A work sits on). Built with
 `CARGO_TARGET_DIR=.cache/target-w113a`, `CARGO_PROFILE_DEV_DEBUG=0`; applied
 back with `git apply --check`. Not committed. The wave is **diagnostic**: no
 frame was produced, and the changes shipped are an *inert-by-default* trace
@@ -590,7 +590,7 @@ the secondary-callback machinery, this is plausibly part of the same defect.
 The trace is therefore committed **off** (`const TRACE: bool = false`) and this
 is recorded as a real finding for the next wave.
 
-## 5. Acceptance (W113-A worktree of `71cec4e`)
+## 5. Acceptance (W113-A worktree of `7f4e2b4`)
 
 | check | result |
 |---|---|
@@ -645,7 +645,7 @@ loop instead of re-deriving it.
 # W117-A — bionic pthread attrs + ALooper wake semantics; primary frame task still not popped
 
 **Date:** 2026-11-11 (wave W117-A). **Base:** clean worktree of `HEAD`
-(`5c6f434`, "Persist linked BootImage…" — the W113-A commit `4f72f9c` is its
+(`148a4ae`, "Persist linked BootImage…" — the W113-A commit `cf8fee2` is its
 parent). Built with `CARGO_TARGET_DIR=.cache/target-w117a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `tools/guarded.sh`; applied back with
 `git apply --check`. Not committed.
@@ -772,7 +772,7 @@ i.e. the trace distorts timing enough to stall the engine.
   waiter vptr at `ScheduleSecondaryCallback` entry (vs. after construction)
   remains the decisive next instrument.
 
-## 5. Acceptance (W117-A worktree of `5c6f434`)
+## 5. Acceptance (W117-A worktree of `148a4ae`)
 
 | check | result |
 |---|---|
@@ -803,7 +803,7 @@ i.e. the trace distorts timing enough to stall the engine.
 # W119-A — the primary frame task has never been posted: `Animator::RequestFrame` dies in `Semaphore::TryWait` (engine-side observation at last)
 
 **Date:** 2026-11-11 (wave W119-A). **Base:** clean worktree of `HEAD`
-(`ee2d88a`, the W117-A commit). Built with `CARGO_TARGET_DIR=.cache/target-w119a`,
+(`93ed4d4`, the W117-A commit). Built with `CARGO_TARGET_DIR=.cache/target-w119a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `tools/guarded.sh`. Not committed. Offsets are for
 the pinned engine in `.cache/flutter-1/lib-x86_64/libflutter.so`
 (Flutter 3.47 x86_64, build id `fe9fabe9…`, with DWARF).
@@ -998,7 +998,7 @@ any W119-A run).
   `w119a-timerfd-queue.log`, `w119a-task-post.log`, `w119a-messageloop-post.log`,
   `w119a-task-invocations.log`, `w119a-vsync-chain.log`, `w119a-semaphore.log`.
 
-## 6. Acceptance (W119-A worktree of `ee2d88a`)
+## 6. Acceptance (W119-A worktree of `93ed4d4`)
 
 | check | result |
 |---|---|
@@ -1012,14 +1012,14 @@ any W119-A run).
 Worktree-only instrumentation (all inert for the product path): the
 `W119A_BASE` publish in the harness child and `tools/flutter-engine-gdb.py`.
 Nothing in `acos-native-loader` changed in this wave, so clippy/check/test
-results are the W117-A baseline re-verified on `ee2d88a`.
+results are the W117-A baseline re-verified on `93ed4d4`.
 
 ---
 
 # W128-A — **the first frame is presented** (1080×2400, Skia software rasteriser)
 
 **Date:** 2026-11-11 (wave W128-A). **Base:** clean worktree of `HEAD`
-(`b7eb230`, W122-A). Full write-up: `results/flutter/W128A.md`. Not committed.
+(`341c7f3`, W122-A). Full write-up: `results/flutter/W128A.md`. Not committed.
 
 W126-A's next step ("trace `PlatformViewAndroid::SurfaceCreated` → EGL; maybe
 the engine is not in software mode") was two levels too high: the surface chain
@@ -1049,7 +1049,7 @@ PNGs into the repo (Landlock `EACCES`, so `written:false` silently), and
 stride. Frames are now written to the child's scratch and published by the
 parent.
 
-Acceptance on `b7eb230`: `cargo test -p acos-jni` pass (incl. `flutter_hello`
+Acceptance on `341c7f3`: `cargo test -p acos-jni` pass (incl. `flutter_hello`
 2/2), clippy `-D warnings --no-deps` clean, `cargo check --workspace
 --all-targets` clean, `diff-dexprogs --corelib real` 27/27, 41 engine
 breakpoints byte-verified.

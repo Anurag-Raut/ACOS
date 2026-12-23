@@ -5,7 +5,7 @@ No `results/refapp/GR4.md`, no `EXPERIMENTS.md` E13.10 entry, no Backlog rows ye
 
 - Worktree: `/home/user/.paseo/worktrees/3oxa6xao/gr4`
 - Branch: `refapp-gr4-screens` (off `main` `4151225` at task start). It was fast-forwarded
-  to `d7dc8e2` when the density fix landed; there are **no branch commits** and the 8 new
+  to `e4066d6` when the density fix landed; there are **no branch commits** and the 8 new
   scenario files are **untracked**.
 - APK: `/home/user/acos/.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk`
   (the same APK the merged `refapp-*` flows use; GR3 sha256 `e04c7ffc…`).
@@ -44,9 +44,9 @@ report. No fixes in `crates/`.
 | Anki cards settings page | **Not drafted** | Reachable blocked state (`Install Anki to add cards.`, `Allow Anki access to choose study decks.`), but it is another “not installed” page rather than a new interaction class. Good optional 5th if more coverage is wanted. |
 | WaniKani invalid-token Save | **Not drafted** | Would hit the network/API and could turn a data failure into a misleading wall. Kept out. |
 
-**Density fix:** the orchestrator said the SVG sizing fix landed on main (`00804dc`, then
-`d7dc8e2`). `git merge --no-edit origin/main` was run and fast-forwarded the branch to
-`d7dc8e2`; `acos-cli`/`acos-art` were rebuilt (9.4 s incremental, binary timestamps
+**Density fix:** the orchestrator said the SVG sizing fix landed on main (`c683e59`, then
+`e4066d6`). `git merge --no-edit origin/main` was run and fast-forwarded the branch to
+`e4066d6`; `acos-cli`/`acos-art` were rebuilt (9.4 s incremental, binary timestamps
 09:44). **No scenario ran to completion after that merge**, so there are no post-fix
 pixels and no size observations yet. Do not judge SVG/icon sizes from any pre-merge
 capture; those artifacts were also deleted when `.cache/gr4/suite` was cleared before the
@@ -99,7 +99,7 @@ Run status is explicitly separated into **pre-merge** and **post-merge**.
 4. **Wrong twins must fail with `ASSERTION_FAILED` specifically.** Each twin deliberately
    selects a node that exists and asserts wrong text on it (not a missing selector, which
    would be `ELEMENT_NOT_FOUND`).
-5. **Pre-merge results are stale** relative to `d7dc8e2`. They are useful as a behavioural
+5. **Pre-merge results are stale** relative to `e4066d6`. They are useful as a behavioural
    sanity check only; the acceptance run must be post-merge.
 
 ---
@@ -159,7 +159,7 @@ Run everything from `/home/user/.paseo/worktrees/3oxa6xao/gr4`.
 1. **Sanity-check the tree and toolchain.**
    ```bash
    git status --short            # expect exactly the 8 untracked scenario files
-   git log --oneline -1          # expect d7dc8e2 (density fix included)
+   git log --oneline -1          # expect e4066d6 (density fix included)
    ls .cache/gr4-target/release/acos .cache/gr4-target/release/acos-art
    ```
    If the binary is missing, rebuild:
@@ -213,7 +213,7 @@ Run everything from `/home/user/.paseo/worktrees/3oxa6xao/gr4`.
    `GUEST_EXITED`, never a pass); negatives must fail `ASSERTION_FAILED`.
 
 6. **Judge pixels now that the density fix is in.** The orchestrator explicitly cleared
-   SVG/icon-size judgement after `d7dc8e2`; do not file the still-unmatched Moto G35 exact
+   SVG/icon-size judgement after `e4066d6`; do not file the still-unmatched Moto G35 exact
    pixel parity as a wall. Capture evidence PNGs from
    `.cache/gr4/suite/art-pos-*/frames/` (downscale, do not commit floods) into
    `results/refapp/evidence/GR4/`.
@@ -261,6 +261,6 @@ Run everything from `/home/user/.paseo/worktrees/3oxa6xao/gr4`.
    `ELEMENT_OFFSCREEN` refusal; the GR3 data walls (AnkiDroid absent, no WaniKani token)
    remain unchanged. If the density fix changes a layout assertion, judge it as a rendering
    issue now, but do not file the Moto G35 exact-parity gap.
-7. **Branch state:** `refapp-gr4-screens` currently equals `origin/main` `d7dc8e2` (the merge
+7. **Branch state:** `refapp-gr4-screens` currently equals `origin/main` `e4066d6` (the merge
    was a fast-forward); the 8 scenarios are the only local changes. A fresh engineer can
    commit them directly without reconstructing anything.

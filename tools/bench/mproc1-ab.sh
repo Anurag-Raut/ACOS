@@ -9,7 +9,7 @@
 # Question it answers: does the multi-package / multi-process work cost a
 # single-app session anything? Two arms:
 #
-#   A  `mproc0` (4d793e73) — multi-package PMS, no launch plumbing, no capture
+#   A  `mproc0` (792f490f) — multi-package PMS, no launch plumbing, no capture
 #      target, no ClipData codec, one guest process (the pre-MPRO1 behaviour).
 #   B  `mproc1` (this branch) — everything in A plus `extra_apks`, the intent
 #      capture target and the ClipData codec.

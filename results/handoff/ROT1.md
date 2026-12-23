@@ -1,4 +1,4 @@
-# ROT1 — rotate on the ART backend (branch `art-rotate-1`, base main `1f8d76b`)
+# ROT1 — rotate on the ART backend (branch `art-rotate-1`, base main `8c1941c`)
 
 Status: **PARTIAL**, stopped at the 60-minute rule. Landed: the rotation geometry model and
 the AOSP relaunch decision, both unit-tested in `acos-wm`. Not landed: the protocol command,
@@ -219,7 +219,7 @@ exactly `PROBE`. `SessionMain` is the `acos-art session` guest (`session.rs`). S
 
 ---
 
-# ROT3 section (branch `art-rotate-1`, `main` `0c0b322` merged in)
+# ROT3 section (branch `art-rotate-1`, `main` `6e98d35` merged in)
 
 Status: **PARTIAL**, stopped at the 60-minute rule with code landed and no live proof.
 `input.rotate` still answers `UNSUPPORTED_BACKEND`/`input.rotate`.
@@ -291,7 +291,7 @@ instance captured at launch (a relaunch replaces it).
 
 ---
 
-# ROT4 section (branch `art-rotate-1`, `main` merged at `9225a01`)
+# ROT4 section (branch `art-rotate-1`, `main` merged at `7fda1d6`)
 
 Status: **ROTATE WORKS END TO END ON ART.** `input.rotate` is supported (capability
 `"rotate"` in the engine's supported list), `scenarios/rot1-rotate.yaml` is 3/3 pass and
@@ -394,7 +394,7 @@ display the dispatcher maps into; the rotate step's traversal refreshes `window_
 
 ---
 
-# ROT5 section (branch `art-rotate-1`, `main` `cb5bd04` merged in)
+# ROT5 section (branch `art-rotate-1`, `main` `9affc93` merged in)
 
 Status: **landscape geometry is now the reference device's** (not a re-bless), `rot1-rotate`
 3/3 + its negative 3/3, all 15 gates exactly as expected. Three of the four ROT4 leftovers are
@@ -502,11 +502,11 @@ action: do that, then re-run `v1-recreate` and `counter.yaml`'s tail (`assert_no
 2. Window focus on `addToDisplay` after a relaunch → `v1-recreate` `back`.
 3. Re-run the 5 RefApp flows + 5 negatives and the interleaved A/B on the finished branch.
 
-# ROT6 section (branch `art-rotate-1`, `main` `c517a76` merged in)
+# ROT6 section (branch `art-rotate-1`, `main` `5988add` merged in)
 
 Status: **GAP 1 fixed and verified against the oracle; GAP 2's stated mechanism disproved and
 replaced with a measured one — the fix is half-landed and `back` still times out.** Merge was
-clean (`b11ee68`, no `EXPERIMENTS.md` conflict), commits `af8970b` + `7d5b00b`.
+clean (`866c76c`, no `EXPERIMENTS.md` conflict), commits `c48574a` + `9e9c741`.
 
 ## 1. GAP 1 — the landscape 63 px, delivered as `configInsets`
 

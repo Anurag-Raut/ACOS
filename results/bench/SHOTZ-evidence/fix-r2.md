@@ -1,6 +1,6 @@
 # ACOS bench baseline -- 2026-11-14T18:36:54+00:00
 
-Command: `tools/bench/acos-bench.sh --reps 1` (branch `screenshot-compress`, commit `638a0afb3c7c`).
+Command: `tools/bench/acos-bench.sh --reps 1` (branch `screenshot-compress`, commit `75cb083bd592`).
 
 Mode `full`; `ACOS_STRICT_SETTLE=default`; `animations=on`; binary sha256 `b53f4d77e7839b6e`.
 

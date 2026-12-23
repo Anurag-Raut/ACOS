@@ -1,7 +1,7 @@
 # MULTIWIN3 (v0.4.1) — Slice 1 Implementation & Evidence (`MULTIWIN2`)
 
-- **Branch**: `multiwin3` (base `80cc10e83` = `docs/MULTIWINDOW_PLAN.md` merged with `v0.4.0`).
-- **Implementation commit**: `2f91c2c0b` (`multiwin3: slice 1 multiwindow module, ServiceHost guest-command outbox, and ART split probe`).
+- **Branch**: `multiwin3` (base `c8ebd7cff` = `docs/MULTIWINDOW_PLAN.md` merged with `v0.4.0`).
+- **Implementation commit**: `f43137b24` (`multiwin3: slice 1 multiwindow module, ServiceHost guest-command outbox, and ART split probe`).
 - **Compositor changes**: None (C1 unchanged).
 - **ADR amendment**: `DECISIONS.md` ADR-0029 amendment (2026-11-18, MULTIWIN3) records **Option A — `ServiceHost` guest-command outbox** as the reusable module→guest control seam.
 

@@ -1,10 +1,10 @@
 # REL3H — unhandled input settles, `scroll_until` knows the end of the list
 
-Branch `rel3h` (base `rel-030` at `064f568d`: REL3A + fixes, REL3E, REL3S, REL3K merged).
+Branch `rel3h` (base `rel-030` at `09a34fa1`: REL3A + fixes, REL3E, REL3S, REL3K merged).
 Last semantic item of v0.3.0. Evidence in this directory.
 
 **Merge note.** `rel-030` advanced while this branch was being written (now
-`e4fb2424`, +PERF3/REL3D/REL3K2, 115 files). The only overlap with this branch is
+`d6d35897`, +PERF3/REL3D/REL3K2, 115 files). The only overlap with this branch is
 `crates/acos-protocol/src/error.rs` (REL3K2 added `DAEMON_VERSION_MISMATCH` in
 the *harness* section; `END_OF_LIST` is added in the *assertions* section) and
 therefore the four generated `crates/acos-protocol/schema/*.json` files, which
@@ -12,7 +12,7 @@ both branches regenerated. Merge those by hand and re-run
 `UPDATE_SCHEMA=1 cargo test -p acos-protocol --test schemas`. `launch.rs`,
 `acos-verify/src/backend.rs`, `acos-cli/src/engine/mod.rs`, the tests, the
 scenarios and the docs are untouched by the new `rel-030` commits. The
-fail-before citations below name `064f568d` (this branch's base), not the moving
+fail-before citations below name `09a34fa1` (this branch's base), not the moving
 branch name.
 
 ## What was wrong
@@ -115,21 +115,21 @@ New scenarios: `scenarios/rel3h-unhandled-input.yaml` (pass) and
 
 ### Fail-before (why each test could not pass on `rel-030`)
 
-* `git show 064f568d:crates/acos-cli/tests/rel3e_handled.rs` asserts the label tap
+* `git show 09a34fa1:crates/acos-cli/tests/rel3e_handled.rs` asserts the label tap
   is `status: timeout` / `error.code: TIMEOUT` (line 228-229 there). The same tap
   on this branch is `status: pass` with `settle.reason: unhandled_input`; the
   test now asserts the new contract and adds the `expect_change: true` twin.
-* `git show 064f568d:crates/acos-cli/tests/rel3s_swipe.rs` asserts a miss is
+* `git show 09a34fa1:crates/acos-cli/tests/rel3s_swipe.rs` asserts a miss is
   `ELEMENT_NOT_FOUND` with `attempts == max_attempts` (lines 375-380 there).
   `END_OF_LIST` did not exist as a code, and no loop compared trees, so
   `scroll_until_stops_at_the_end_of_the_list` (and the live block) could not
   pass.
-* `git show 064f568d:scenarios/rel3a-content-settle.yaml | grep '^engine:'`
+* `git show 09a34fa1:scenarios/rel3a-content-settle.yaml | grep '^engine:'`
   → `engine: native-preferred`; running it emitted
   `SCENARIO_ENGINE_MISMATCH` (REL3A's own verdict, warning list non-empty).
 * The new unit tests reference `every_event_acked_unhandled` /
   `ErrorCode::EndOfList` / the shared miss builders, i.e. behaviour that did not
-  exist before (they cannot compile against `064f568d`).
+  exist before (they cannot compile against `09a34fa1`).
 
 ## Test commands actually run
 
@@ -198,7 +198,7 @@ strict capture times out, which is the same non-pass the REL3A fix produced);
    after a gesture that moved nothing. A list that keeps redrawing without moving
    (a counter in the header) would not stop early — the search then ends with
    `ELEMENT_NOT_FOUND` after its attempts, which is still honest.
-4. **Merge work for the orchestrator:** `rel-030` is now `e4fb2424`; resolve the
+4. **Merge work for the orchestrator:** `rel-030` is now `d6d35897`; resolve the
    additive `error.rs` conflict and regenerate the four protocol schemas
    (`UPDATE_SCHEMA=1 cargo test -p acos-protocol --test schemas`), otherwise the
    schema test fails on the merged tree.

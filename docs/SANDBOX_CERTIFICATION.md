@@ -24,7 +24,7 @@ Start/end stamps for the S7 work: see §6.
 **CERTIFIED-WITH-LIMITS (re-audit 2026-11-12, §8.6).** The S7 window-session
 `sizeCompatScale` defect is fixed, the gate-1 audit was repeated across
 `acos-services` / `acos-parcel` / `acos-binder-peer` and the remaining
-guest-sized allocations were bounded (`bebe650`; `gate1_bounds` 3/3 green), and
+guest-sized allocations were bounded (`5cb3174`; `gate1_bounds` 3/3 green), and
 the live hostile fixture exercises forged probes, a forged forest, probe spam,
 hostile layer/geometry counts and the `sizeCompatScale` bomb. Every §5 gate is
 met with evidence. The limits are explicit in §8.7: guest-asserted tree /
@@ -236,7 +236,7 @@ Chosen path: **A with stricter pass semantics** (B optional, C deferred, D as co
 - Tree, lifecycle markers, resource ids, launch outcome lines, input `handled` acks and guest logs are **guest-asserted**; they are labelled so in results and may be used for navigation (finding tap targets) but never alone justify a pass on an untrusted-APK run.
 - A pass for an untrusted APK needs host-controlled evidence that independently satisfies the assertion: C1 pixels (reference/region match, OCR with uncertainty), host-injected input, host-observed binder transactions. "Pixels changed" never substitutes for "expected text appeared". Tree-only assertions on untrusted runs return an insufficient-evidence result (fail closed).
 - A per-run nonce is an accident tripwire only; it is not a security boundary (the app shares the probe's process).
-- Stale text above: the sizeCompatScale cap landed in e55b3ec.
+- Stale text above: the sizeCompatScale cap landed in 812a207.
 - Planned work (S8, after W15/W16 free `engine/art.rs`): provenance field on every evidence item (host-observed | guest-asserted), fail-closed rules for untrusted runs, a pixel/region assertion, live hostile fixture (forged probe/marker lines, hostile parcels), then re-certify. Untrusted APKs stay disabled until all section 5 gates pass. **Implemented in S8 — see §8.** At S8 time the product path was not certified and only the labelled test override (`ACOS_ALLOW_UNTRUSTED_FOR_TESTS=1`) could run the hostile fixture; **superseded by §8.8**, which allows an explicit opt-in without any env var.
 
 ## 8. S8 — verdict-integrity implementation (2026-11-11)
@@ -349,8 +349,8 @@ are carried as the declared limits in §8.7.
 
 ### 8.6 Re-audit 2026-11-12 (W44, final)
 
-Audit basis: current tree at `6a12285` (W44 report) + `bebe650` (gate-1 bounds)
-and `22f82ed` (W42 layer teardown), not the S7/S8 snapshots. First W44 pass
+Audit basis: current tree at `a89bc91` (W44 report) + `5cb3174` (gate-1 bounds)
+and `08a2457` (W42 layer teardown), not the S7/S8 snapshots. First W44 pass
 started `date -u` **2026-11-12T03:31:44Z** and found two unbounded allocations;
 the follow-up pass started **2026-11-12T04:04:18Z**, rebuilt
 `.cache/w44-target/release/{acos,acos-art}` and re-ran the gate audit, §6 and

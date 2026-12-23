@@ -1,16 +1,16 @@
 # MERGE3A — `rel3a-fixes` (settle semantics) merged into the v0.3.0 line
 
-**Status: DONE.** Branch `rel-030-3a`, merge commit `ca5a232e`, base `rel-030`
-at `c295190c`. Both intents are preserved: REL3A's scoped content settle and
+**Status: DONE.** Branch `rel-030-3a`, merge commit `6e990182`, base `rel-030`
+at `081f38f4`. Both intents are preserved: REL3A's scoped content settle and
 REL3E's input `handled`/`target`/`input` block live in the same step record, and
 the steps REL3BIT/REL3S2 added go through REL3A's rule.
 
-At commit time `rel-030` was still at `c295190c`, so it can be **fast-forwarded**
-to `rel-030-3a`. The brief named `2022d89c` as the line's head; it had already
-moved to `8cc9d8c0` (rel3k) before this work started and to `c295190c` (rel3s2,
+At commit time `rel-030` was still at `081f38f4`, so it can be **fast-forwarded**
+to `rel-030-3a`. The brief named `68e70b3d` as the line's head; it had already
+moved to `70e829fa` (rel3k) before this work started and to `081f38f4` (rel3s2,
 ART swipe/scroll + scenario steps) while it ran. The merge was re-cut twice so
 the branch always sits on the line's current head; the earlier attempt
-(`a617c2b9`, base `8cc9d8c0`, fully verified) is kept on branch
+(`a617c2b9`, base `70e829fa`, fully verified) is kept on branch
 `merge3a-a617c2b9` in case the orchestrator prefers that base.
 
 ## Conflict resolution (4 textual, 2 semantic)
@@ -44,7 +44,7 @@ Semantic (auto-merged, but the result did not compile / did not pass):
 Nothing was weakened, no test was ignored to make it pass, and no behaviour was
 dropped from either side.
 
-## Verification on `ca5a232e` (base `c295190c`)
+## Verification on `6e990182` (base `081f38f4`)
 
 All commands with `CARGO_TARGET_DIR=$WT/.cache/merge3a-target`
 (`CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0`),
@@ -83,8 +83,8 @@ the timeout.)
 
 ## For the orchestrator
 
-1. **Fast-forward `rel-030` to `rel-030-3a` (`ca5a232e`)** if it is still at
-   `c295190c`; otherwise merge `rel-030-3a` (do not re-cut: the branch already
+1. **Fast-forward `rel-030` to `rel-030-3a` (`6e990182`)** if it is still at
+   `081f38f4`; otherwise merge `rel-030-3a` (do not re-cut: the branch already
    holds rel3k and rel3s2).
 2. **Expected, not a regression:** the three `rel3a-content-*.yaml` scenarios
    declare the legacy `engine: native-preferred`, so REL3B's new

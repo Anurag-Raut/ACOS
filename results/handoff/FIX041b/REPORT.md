@@ -1,8 +1,8 @@
 # FIX041b — Idle-CPU Regression Root Cause, Fix, and Verification
 
-**Branch / commit:** `fix041` (`47ba64855` + this report)
-**Baseline:** `v0.4.0` (`8e020cee3`, `/home/user/.t3/worktrees/acos/timing-base-8e020`)
-**Regression source:** `209284a9a` (from `origin/fix041`, atop `v0.4.1` RC / `launcher2` `0f930c5af`)
+**Branch / commit:** `fix041` (`5ec229666` + this report)
+**Baseline:** `v0.4.0` (`fd452ed47`, `/home/user/.t3/worktrees/acos/timing-base-8e020`)
+**Regression source:** `5693a1256` (from `origin/fix041`, atop `v0.4.1` RC / `launcher2` `aa7f5c74d`)
 
 ---
 
@@ -10,17 +10,17 @@
 
 Per-thread idle profiling over a 20.02 s window (10 s post-launch, N=5 idle `counter.apk` sessions under debug builds) confirmed the regression was caused by `LaunchMain.startTopFinishWatcher` (`crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, thread `"acos-top-finish-watcher"`):
 
-1. **Pre-v0.4.1 (`8e020cee3`):** `startTopFinishWatcher` polled at 10 ms intervals for a bounded **120 s deadline** (`deadline = System.currentTimeMillis() + 120_000L`), scanning only the single launch token. In `tools/bench/acos_bench.py --phase memory`, each N stage takes ~70 s (10 s settle + 60 s measurement), so earlier sessions' watchers expired during the N=5 (70–140 s) and N=10 (140–210 s) windows.
-2. **v0.4.1 (`0f930c5af` `LAUNCHER2`):** Changed `startTopFinishWatcher` to an **infinite `while (true)` loop** polling every **10 ms** over `sThread.mActivities.entrySet()` with reflective `getMethod("isDestroyed").invoke(activity)` for every live activity. Each idle guest session pinned one polling thread forever (~100 wakeups/s per session, ~+0.10–0.30% of a core per session depending on debug vs release).
+1. **Pre-v0.4.1 (`fd452ed47`):** `startTopFinishWatcher` polled at 10 ms intervals for a bounded **120 s deadline** (`deadline = System.currentTimeMillis() + 120_000L`), scanning only the single launch token. In `tools/bench/acos_bench.py --phase memory`, each N stage takes ~70 s (10 s settle + 60 s measurement), so earlier sessions' watchers expired during the N=5 (70–140 s) and N=10 (140–210 s) windows.
+2. **v0.4.1 (`aa7f5c74d` `LAUNCHER2`):** Changed `startTopFinishWatcher` to an **infinite `while (true)` loop** polling every **10 ms** over `sThread.mActivities.entrySet()` with reflective `getMethod("isDestroyed").invoke(activity)` for every live activity. Each idle guest session pinned one polling thread forever (~100 wakeups/s per session, ~+0.10–0.30% of a core per session depending on debug vs release).
 3. **Why `wakeups_idle_n*_per_s` looked flat in RELGATE5 (`3.11 -> 3.12`):** `acos_bench.py`'s `tree_snapshot()` reads `/proc/<pid>/status` `voluntary_ctxt_switches`, which in Linux only counts context switches of the **process thread-group leader** (not worker threads such as `acos-top-finish-watcher`), whereas `/proc/<pid>/stat` `utime + stime` sums CPU ticks across **all threads** in the process.
 
 ### Per-Thread Idle Profile (N=5, 20.0 s window, 10 s after launch, debug builds)
 
 | Run | Process tree CPU % | Process-leader wakeups/s | `acos-top-finish` threads | `acos-top-finish` ticks / CPU % | `acos-top-finish` worker vctxt (/s) | Other active threads |
 |---|---:|---:|---:|---:|---:|---|
-| `v0.4.0` (`8e020cee3`, 120 s watcher) | 2.848% | 1.998 | 5 | 29 ticks / 1.449% | 9,919 (495.5/s) | `acos-mem-watchd` 0.949% |
-| Pre-fix `origin/fix041` (`209284a9a`, infinite watcher) | 3.197% | 2.098 | 5 | 32 ticks / 1.599% | 9,913 (495.2/s) | `acos-mem-watchd` 1.049%, `ixtures.counter` 0.150% |
-| **Post-fix `FIX041b` (`47ba64855`)** | **1.748%** | 2.248 | **0** | **0 ticks / 0.000%** | **0 (0.0/s)** | `acos-mem-watchd` 1.049%, `acos-result-wat` 0.250%, `ixtures.counter` 0.050% |
+| `v0.4.0` (`fd452ed47`, 120 s watcher) | 2.848% | 1.998 | 5 | 29 ticks / 1.449% | 9,919 (495.5/s) | `acos-mem-watchd` 0.949% |
+| Pre-fix `origin/fix041` (`5693a1256`, infinite watcher) | 3.197% | 2.098 | 5 | 32 ticks / 1.599% | 9,913 (495.2/s) | `acos-mem-watchd` 1.049%, `ixtures.counter` 0.150% |
+| **Post-fix `FIX041b` (`5ec229666`)** | **1.748%** | 2.248 | **0** | **0 ticks / 0.000%** | **0 (0.0/s)** | `acos-mem-watchd` 1.049%, `acos-result-wat` 0.250%, `ixtures.counter` 0.050% |
 
 ---
 
@@ -85,8 +85,8 @@ Run serialized under `tools/art-runtime/run-exclusive.sh --task FIX041b`:
 ## 4. Interleaved Idle-CPU A/B vs `v0.4.0` (3 reps)
 
 Executed with `tools/bench/acos_bench.py --phase memory --animations on` under `tools/art-runtime/run-exclusive.sh --task FIX041b-ab --exclusive -- tools/guarded.sh --mem 16G --time 500`, interleaved per rep (`rep 1..3: v040 then fix041b`), using debug binaries:
-- **Arm A (`v0.4.0` `8e020cee3`):** `/home/user/.t3/worktrees/acos/timing-base-8e020/.cache/target/debug/acos` (`sha256: 1d18556ee6f80d8f...`, `ACOS_ROOT=/home/user/.t3/worktrees/acos/timing-base-8e020`)
-- **Arm B (`FIX041b` `47ba64855`):** `.cache/target/debug/acos` (`sha256: 56011828387e9d47...`, `ACOS_ROOT=<worktree>`)
+- **Arm A (`v0.4.0` `fd452ed47`):** `/home/user/.t3/worktrees/acos/timing-base-8e020/.cache/target/debug/acos` (`sha256: 1d18556ee6f80d8f...`, `ACOS_ROOT=/home/user/.t3/worktrees/acos/timing-base-8e020`)
+- **Arm B (`FIX041b` `5ec229666`):** `.cache/target/debug/acos` (`sha256: 56011828387e9d47...`, `ACOS_ROOT=<worktree>`)
 
 All 6 phases passed (`ok=True`, 0 noisy phases; host `loadavg1` `0.22–0.53`, `MemAvailable` `50.3–51.3 GiB`).
 

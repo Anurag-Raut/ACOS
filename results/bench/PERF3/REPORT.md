@@ -1,7 +1,7 @@
 # PERF3 — the v0.3.0 M8 form-fast latency regression: root cause, fix, A/B
 
-Branch `perf3` from `rel-030` HEAD `9d339cc7` (the BENCHFIX-measured rel-030 is
-`b8c30224`; the extra commits after it are docs, the live-view feature and the
+Branch `perf3` from `rel-030` HEAD `a4536d15` (the BENCHFIX-measured rel-030 is
+`516d0154`; the extra commits after it are docs, the live-view feature and the
 REL3B/REL3E/REL3P merges). Host: AMD Ryzen 9 9950X, load 2–9 during these runs
 (other agents' builds; every ART acquisition was `run-exclusive --exclusive`).
 Raw bench JSON is kept under `run-v022/` and `run-fix/`, the merged documents are
@@ -64,7 +64,7 @@ removed and no test was weakened. `crates/acos-protocol/src/reply.rs` has two
 new tests for the cache (reuse, and sequence-collision preservation), alongside
 the existing REL3C tests.
 
-Also on the branch (required to build/test rel-030 at `9d339cc7`, which had a
+Also on the branch (required to build/test rel-030 at `a4536d15`, which had a
 merge defect): pass `args` to the 5-argument `tool_result` at the invalid-argument
 call site, and accept `full`/`cursor` on `acos_verify`/`acos_observe` so the
 REL3C paging test and the CLI's own paged observe are valid. This mirrors the

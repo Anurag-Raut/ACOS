@@ -1,7 +1,7 @@
-# Integration A/B: int-kg (K5 keystore + G3F1 first-frame wait) vs main 18a5329 — 2026-11-14
+# Integration A/B: int-kg (K5 keystore + G3F1 first-frame wait) vs main 7a7d6f2 — 2026-11-14
 
 Interleaved, `acos-bench.sh --reps 1 --groups "a:latency:8G:300"`, `--exclusive`, 3 reps per arm, all rc=0, ok=true.
-Main arm = main 18a5329 built in place (`.cache/wt-abmain3`, `cargo clean -p acos-art -p acos-cli` + rebuild;
+Main arm = main 7a7d6f2 built in place (`.cache/wt-abmain3`, `cargo clean -p acos-art -p acos-cli` + rebuild;
 `strings` shows only wt-abmain3 compile paths). Branch reps 134502/135014/135659, main 134122/134746/135332.
 Medians of per-rep p50s; gate +5 % and +2 ms.
 
@@ -32,6 +32,6 @@ acos-verify 70 pass; acos-art 162/163 — `launch_hang::guest_exits_before_miles
 timing bound (5 s) under load, see the flake note below. 15 gates (10 pass, 5 designed failures with their codes),
 5 RefApp flows pass, 5 negatives ASSERTION_FAILED, GR4 4 pass + 4 negatives ASSERTION_FAILED. 0 false passes.
 
-Flake note: `launch_hang::guest_exits_before_milestone…` 5 runs per arm right after the A/B — main 18a5329:
+Flake note: `launch_hang::guest_exits_before_milestone…` 5 runs per arm right after the A/B — main 7a7d6f2:
 7.18 s FAIL, then 4×0.25 s; int-kg: 4.26 s, then 4×0.26–0.29 s. The slow first run after a build exists on main
 too (cold launch-guest build/cache path); not attributable to this branch. Queued as LHFLAKE.

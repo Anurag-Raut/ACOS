@@ -1,6 +1,6 @@
 # GATEFIX — v0.3.0 release blocker, correctness side
 
-Branch `gatefix` from `rel-030` (`5a912d4b`). Findings fixed: **F1** (content
+Branch `gatefix` from `rel-030` (`dfe80541`). Findings fixed: **F1** (content
 settle published `PLACEHOLDER_CONTENT` on a quiet host), **F2** (the matrix
 taxonomy had no class for `ELEMENT_OFFSCREEN`) and **F3** (the default matrix set
 referenced `finish-start.apk`, which a stale `fixtures/build` could miss).

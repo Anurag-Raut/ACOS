@@ -1,12 +1,12 @@
 # H13C task 1: `acos-counter.apk` (the 47 MB Flutter fixture) aborts in serve mode on BOTH arms
 
 Probe: `acos serve --engine art` + `acos launch fixtures/build/apps/acos-counter.apk --engine art --keep`
-with the real `XDG_RUNTIME_DIR=/run/user/1000`. Main binaries (main 3e11d9c) and
+with the real `XDG_RUNTIME_DIR=/run/user/1000`. Main binaries (main d934273) and
 branch binaries fail identically (`GUEST_EXITED`, child exit 134). The plain
 counter fixture `counter.apk` -- the one every scenario and tools/bench/acos_bench.py
 uses -- passes on both. No scenario uses acos-counter.apk (`grep -rl flutter scenarios/` is empty).
 
-## main 3e11d9c binaries (`flutter-main`)
+## main d934273 binaries (`flutter-main`)
 
 ```json
 {

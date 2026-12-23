@@ -1,7 +1,7 @@
 # LAUNCHEXTRAS — the launch `Intent` (action, data URI, typed extras) reaches `getIntent()`
 
-Branch `launchextras` (base `scenhyg` @ `8b3afbdd`), resumed from the WIP commit
-`6c69d69a` (host power-off). Worktree
+Branch `launchextras` (base `scenhyg` @ `f7e3ff9c`), resumed from the WIP commit
+`7a7797c6` (host power-off). Worktree
 `/home/user/.t3/worktrees/acos/t3-2d2bb735-60949492e8cb8af5`; target
 `.cache/launchextras-target`; private `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET`
 (`.cache/rt-lx`), `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`,
@@ -18,7 +18,7 @@ already delivered) stays refused, **by name**.
 
 ## 1. What was already in the WIP commit, and what this resume added
 
-The WIP commit `6c69d69a` had the whole feature at the wire level (protocol
+The WIP commit `7a7797c6` had the whole feature at the wire level (protocol
 `ExtraValue`/`LaunchIntent`, the Intent/Uri codec, `acos-art`/CLI/MCP plumbing,
 the scenarios, the real-Java differential and the golden). It was **not
 verified end to end, and it was wrong on one axis**:

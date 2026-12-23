@@ -1,6 +1,6 @@
 # MODLOC3 — `location` on the core-publishes / module-fills pattern
 
-Branch `modloc3`, created from `modules` @ `db0b858c` (MODLOC2). Implementation
+Branch `modloc3`, created from `modules` @ `2fab40a0` (MODLOC2). Implementation
 only; the orchestrator reviews and merges. Private `ACOS_RUNTIME_DIR` +
 `ACOS_SESSION_SOCKET` (`.cache/runtime-modloc3`, 80 chars deep on purpose), every
 ART run through `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh`, builds

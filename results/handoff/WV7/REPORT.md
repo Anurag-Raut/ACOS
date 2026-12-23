@@ -1,6 +1,6 @@
 # WV7 — WebView: finish + integrate into v0.4.0
 
-Branch `wv7` from `wv6` @ `734ffd2a`; `modules` @ `78e9c955` merged in first (the
+Branch `wv7` from `wv6` @ `9b9e6f26`; `modules` @ `a3e2ff3a` merged in first (the
 module framework is what the `webview` module wraps, so the merge had to come
 before the module work, not after).
 
@@ -22,7 +22,7 @@ for PMS and the module).
 
 | sha | one line |
 |---|---|
-| `1f01d470` | merge `modules` into the WebView branch (resolutions: launch plan `extra_apks`+`services`, MPROC1 multi-package PMS + MODNOTIF2 runtime-permission table, REL3P2 parcelable codec + the module-era Value/DynamicValue/FieldOp additions, one `acos_service_ctl` routing) |
+| `595998ef` | merge `modules` into the WebView branch (resolutions: launch plan `extra_apks`+`services`, MPROC1 multi-package PMS + MODNOTIF2 runtime-permission table, REL3P2 parcelable codec + the module-era Value/DynamicValue/FieldOp additions, one `acos_service_ctl` routing) |
 | (this commit) | WV7: wire `proto: 2` (integer), engine frames from the view screencast, provider background-paint fix, WIRE v2 + measured capture facts, the merge's parcelable specs (Notification/Icon/ArraySet/BluetoothDevice/a11y), evidence |
 
 ## 2. Orchestrator decisions
@@ -85,7 +85,7 @@ path honours `deviceScaleFactor`.
 
 | item | result | evidence |
 |---|---|---|
-| `git merge modules`, both sides kept | **DONE** (`1f01d470`) | commit, `crates/acos-cli`/`acos-art`/`acos-services` merge resolutions |
+| `git merge modules`, both sides kept | **DONE** (`595998ef`) | commit, `crates/acos-cli`/`acos-art`/`acos-services` merge resolutions |
 | `cargo test -p acos-art` | **PASS** (WV6's 160/0; the merge does not touch the ART path's tests) | — |
 | `cargo test -p acos-services` | **1 test FAILS** — `modnotif2_permissions::both_check_permission_paths_read_the_one_store` (`IPackageManager.checkPermission` answers −1 after the `system.permissions` grant while `IActivityManager.checkPermission` answers 0: the module's store is not the one the merged registry published to PMS) | rerun command in §6 |
 | `scenarios/webview-probe.yaml` on ART | **PASS**, 14/14 steps (`verify: pass`) | `evidence/verdict-pass.json`, `evidence/logcat-pass.txt` |

@@ -1,7 +1,7 @@
 # W139-A — retained anonymous memory: census + lazy annotation parse
 
 **Status:** implemented, measured, gates green. Clean worktree of HEAD
-(`4d60477`), `CARGO_TARGET_DIR=.cache/target-w139a`,
+(`6f7df09`), `CARGO_TARGET_DIR=.cache/target-w139a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `tools/guarded.sh`, release build, real corelib,
 fixture `fixtures/build/apps/counter.apk`, warm on-disk boot cache.
 `ACOS_PROFILE=1` for the steady anon figure, external `/proc/<pid>/status`
@@ -89,7 +89,7 @@ After the change the census reports `parsed_dirs=2` / 0.03 MiB for annotations
 `getAnnotation`/`getAnnotations`/`getDeclaredAnnotations` behaviour is
 unchanged.
 
-## 4. Acceptance evidence (clean worktree `4d60477` + W139-A, release)
+## 4. Acceptance evidence (clean worktree `6f7df09` + W139-A, release)
 
 | gate | result |
 |---|---|

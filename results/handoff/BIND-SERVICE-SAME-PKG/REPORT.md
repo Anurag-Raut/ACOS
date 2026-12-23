@@ -1,6 +1,6 @@
 # BIND-SERVICE-SAME-PKG: same-package & implicit `bindService` -> `onServiceConnected`
 
-Branch `fix/same-package-bind-service` (based on `origin/main` `d5a7138f7`). Resolves the follow-up discovered by GMS-ABSENT (`results/handoff/GMS-ABSENT/REPORT.md`): same-package `bindService` in `gms-probe` returned `true` without ever delivering `onServiceConnected`.
+Branch `fix/same-package-bind-service` (based on `origin/main` `54e981440`). Resolves the follow-up discovered by GMS-ABSENT (`results/handoff/GMS-ABSENT/REPORT.md`): same-package `bindService` in `gms-probe` returned `true` without ever delivering `onServiceConnected`.
 
 ## Root cause
 

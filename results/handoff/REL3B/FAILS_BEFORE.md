@@ -4,10 +4,10 @@ Every test below was run in a scratch worktree created with `git worktree add`
 under this worktree's `.cache/`, then the worktrees and their target directory
 were removed. No `git stash` was used.
 
-## 1. The original REL3B tests, at the pre-REL3B baseline (`09bcdfea`)
+## 1. The original REL3B tests, at the pre-REL3B baseline (`d18d4498`)
 
-Scratch worktree `.cache/wt-fails-before-base` at commit `09bcdfea`, with the
-REL3B test files copied in from `9521f6ed`:
+Scratch worktree `.cache/wt-fails-before-base` at commit `d18d4498`, with the
+REL3B test files copied in from `d3ed4053`:
 
 | copied file | run | result |
 |---|---|---|
@@ -15,13 +15,13 @@ REL3B test files copied in from `9521f6ed`:
 | `crates/acos-protocol/tests/scenarios.rs` | `cargo test -p acos-protocol --test scenarios` | **does not compile**: `error[E0599]: no variant or associated item named Art/RustVm found for enum acos_protocol::Engine` (the one-word engine vocabulary does not exist yet) |
 | `crates/acos-verify/tests/scenarios.rs`, `crates/acos-cli/tests/verify.rs`, `crates/acos-cli/tests/negative_verify.rs` | same `cargo test --no-run` invocation | same class: the provenance module (`acos_protocol::provenance`), `RunOptions.engine`, the closed-schema `args` module and `DEFAULT_VERIFY_ENGINE_NAME` are all absent at the baseline |
 
-The point of the exercise is the direction of the delta: at `09bcdfea` the tests
+The point of the exercise is the direction of the delta: at `d18d4498` the tests
 that REL3B added cannot even build, so they are measuring new behaviour, not
 restating old behaviour.
 
-## 2. The review's three schema findings, at REL3B HEAD (`9521f6ed`)
+## 2. The review's three schema findings, at REL3B HEAD (`d3ed4053`)
 
-Scratch worktree `.cache/wt-fails-before-rel3b` at `9521f6ed` (production code
+Scratch worktree `.cache/wt-fails-before-rel3b` at `d3ed4053` (production code
 present, fixes absent), with this branch's
 `crates/acos-mcp/tests/documentation_args.rs` copied in:
 
@@ -109,7 +109,7 @@ the tree ever reported a scenario/engine disagreement.
   relative `app:` from the link target's directory.
   A standalone copy of
   `a_relative_app_resolves_against_the_scenario_path_as_written` run in the
-  `9521f6ed` worktree fails there, exactly as the regression predicts:
+  `d3ed4053` worktree fails there, exactly as the regression predicts:
 
   ```
   test a_relative_app_resolves_against_the_scenario_path_as_written ... FAILED

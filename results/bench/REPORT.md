@@ -1,6 +1,6 @@
 # ACOS V1 benchmark report
 
-- run: `run-2026-11-10-223843.json` (2026-11-10T22:38:44, commit `9426b5b`, 10 samples/metric, `release` profile)
+- run: `run-2026-11-10-223843.json` (2026-11-10T22:38:44, commit `01d2639`, 10 samples/metric, `release` profile)
 - host: 32 threads, 60 GiB RAM, loadavg1 3.62, kernel 7.2.11-arch1-1, `rustc 1.90.0 (1159e78c4 2025-09-14)`
 - method: BENCHMARKS.md §2: >=20 samples (p50/p95 nearest-rank), metric type labelled, cold/warm stated, /proc based (no /usr/bin/time), no fixed sleep in a timed path, one tools/guarded.sh scope per metric
 - fidelity: `native-runtime` (ACOS executes the code itself). No row here is ART-verified, and no legacy value is an ACOS result.

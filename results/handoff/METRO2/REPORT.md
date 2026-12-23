@@ -1,6 +1,6 @@
 # METRO2c — why a Metro reload showed the OLD tree twice (8 → 16 nodes)
 
-**Branch** `metro2c` (from `metro2b` c6d9921b5 + `modules` 16ba6a6e7). **Status: PARTIAL.**
+**Branch** `metro2c` (from `metro2b` 6d3477214 + `modules` 6c86f4253). **Status: PARTIAL.**
 Root cause found and split into three separate things; one ACOS bug fixed (with a
 test that fails before / passes after), the RN-side race documented with
 measurements, and RN's recommended dev path (Fast Refresh) proven 5/5. The

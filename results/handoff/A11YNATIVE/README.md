@@ -1,6 +1,6 @@
 # A11YNATIVE — accessibility gestures and screenshots over the guest's own natives
 
-Branch `a11ynative` (from `modules` @ `7c4317ab`, merged in; started at `58824da3`),
+Branch `a11ynative` (from `modules` @ `0b1dc333`, merged in; started at `9fbc46e5`),
 worktree `.t3/worktrees/acos/t3-f8938eb5-bb23bbe67b2ea29c`, 2026-11-16.
 
 ## Status

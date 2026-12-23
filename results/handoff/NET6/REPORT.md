@@ -1,6 +1,6 @@
 # NET6 — the network goes away and comes back, the way Android's does
 
-**Branch** `net6` (from `modules` `78e9c955`). **Status: DONE.** NET5's open
+**Branch** `net6` (from `modules` `a3e2ff3a`). **Status: DONE.** NET5's open
 finding — after `offline`, a second fetch in the same guest process never
 returned — is diagnosed, fixed at four causes, and proven on real ART in one
 process. `scenarios/net-network-offline.yaml` is a gate now (14/14).
@@ -68,9 +68,9 @@ a `runOnUiThread` update posted from a binder thread does not wake ACOS's idle
 main looper promptly (measured; see `FINDING-RESOLVED.md`, residual). The
 callback itself is delivered — the log line is the app's own `onLost`.
 
-### 3.1 After the modules merge (`7c4317ab`, PIFILLIN)
+### 3.1 After the modules merge (`0b1dc333`, PIFILLIN)
 
-`git merge modules` (commit `4fc1c1c9`) is in, and the whole proof was re-run on
+`git merge modules` (commit `94b01b1b`) is in, and the whole proof was re-run on
 the merged tree — `run/proof-after-merge/proof.log`:
 
 ```

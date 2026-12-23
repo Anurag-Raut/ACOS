@@ -1,6 +1,6 @@
 # MODTAIL3 — the Bluetooth bonded list, the short-extra gap, and the tail re-runs
 
-Branch `modtail3` = `modules` @ `cfed3eea` (MODTAIL2) + three commits.
+Branch `modtail3` = `modules` @ `e21d2577` (MODTAIL2) + three commits.
 Worktree `t3-92c2445d`. Every ART run under `run-exclusive.sh` + `guarded.sh`
 with a private `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET` under the worktree.
 
@@ -105,7 +105,7 @@ documented as intentional, in the code and in `docs/`:
 
 ## 4. The `fb1_live_input` path-length failure (INTEG030's fix does not cover it)
 
-`git show integ030 --stat` shows `b8dba361` "acos-art live_view tests use a
+`git show integ030 --stat` shows `9c0ac448` "acos-art live_view tests use a
 sun_path-safe scratch root" — that is `crates/acos-art/src/live_view.rs` only
 (the `live_view` tests' `stream.sock`). It does **not** cover the `acos-cli`
 test, so the same pattern was applied there: `crates/acos-cli/tests/

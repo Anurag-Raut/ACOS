@@ -1,6 +1,6 @@
 # MODA11Y5 — overlay windows, the tracking-flag root cause, the dex codec drift
 
-Branch `moda11y5` (from `moda11y4` = `d78fded0`), 2026-11-16.
+Branch `moda11y5` (from `moda11y4` = `502fec86`), 2026-11-16.
 
 ## Status
 
@@ -10,7 +10,7 @@ applies (see §5: the parsers exist, the resource-resolution glue does not).
 
 | Brief step | State |
 |---|---|
-| 1. `git merge modules` (cfed3eea: the single module control path), unify, keep both sides' tests | **DONE** |
+| 1. `git merge modules` (e21d2577: the single module control path), unify, keep both sides' tests | **DONE** |
 | 2a. The only red `acos-services` test (`parcelable::codec_field_orders_match_the_framework_dex`) at its root cause | **DONE** — the image dex was right and the *spec* (and the runtime encoder) were wrong, see §2 |
 | 2b. `AccessibilityWindowAttributes` codec from the dex | **DONE** (spec + `writeCharSequence` field kind) |
 | 3. `FLAG_TRACKING`: verify AOSP, remove the sender-side flag if the wire never carries it, fix the real cause | **DONE, proven on ART** — the wire never carries it; the real defect was **which window** got the key (§3) |
@@ -20,12 +20,12 @@ applies (see §5: the parsers exist, the resource-resolution glue does not).
 `scenarios/a11y-probe.yaml` passes 12/12 steps on ART
 (`results/handoff/MODA11Y5/a11y-verdict.json`, `status=pass`).
 
-Commits: `3bd552b4` (the `modules` merge — it also carries the step-2 codec
+Commits: `2cbe6590` (the `modules` merge — it also carries the step-2 codec
 fix, because the two touched the same file and were staged together),
-`317dcfae` (steps 3-4: the focused-window Back fix, overlay windows,
+`d1ae1fdb` (steps 3-4: the focused-window Back fix, overlay windows,
 probe/scenario, tests).
 
-## 1. Merge `modules` (`cfed3eea`)
+## 1. Merge `modules` (`e21d2577`)
 
 Three content conflicts, all resolved by keeping both sides:
 

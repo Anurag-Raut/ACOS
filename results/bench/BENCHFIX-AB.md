@@ -6,7 +6,7 @@ decision needs.
 
 * Arm A: tag `v0.2.2` (ce14b888), built from `git archive v0.2.2`; binary sha256 `50537b60cd2c4bf28e1e1ff63b9ebf4b35aad6a66f5393c9a408a67ddb0da7ad`
   (`acos 0.2.2`).
-* Arm B: rel-030 HEAD `b8c30224` (product code; the bench fix is Python only); binary sha256
+* Arm B: rel-030 HEAD `516d0154` (product code; the bench fix is Python only); binary sha256
   `7f16d333de4157af666df6398a1be51f60ca63ee73b8376071dd633f949693d7` (`acos 0.2.3`).
 * Driver: interleaved per rep (A latency+cold, A memory, B latency+cold, B memory), 3 reps, every
   acquisition through `tools/art-runtime/run-exclusive.sh --task BENCHFIX --exclusive` +
@@ -23,7 +23,7 @@ decision needs.
   metric per arm.
 
 Meaning of the arm label in the tables: the merged docs carry the merge checkout's `commit` for
-both arms (`b545b1e4`, the benchfix branch), so provenance is by `acos` +
+both arms (`b0774bc0`, the benchfix branch), so provenance is by `acos` +
 `binary_sha256` above, not by that field.
 
 ## Gate result

@@ -1,6 +1,6 @@
 # W120-A — RN bridge under confinement: Landlock traversal + SoLoader reach (2026-11-11)
 
-Worktree: `.cache/wt-w120a` (clean detached HEAD `834d92c`), built to
+Worktree: `.cache/wt-w120a` (clean detached HEAD `4f11acc`), built to
 `.cache/target-w120a` with `CARGO_PROFILE_DEV_DEBUG=0` via `tools/guarded.sh`.
 Patch verified with `git apply --check --reverse` in the clean worktree and
 already present in `/home/user/acos`. Not committed.
@@ -123,7 +123,7 @@ reached, so **no `ACOS_RN_OP` is captured**. `LoggingUIManagerModule` op capture
 is already wired (`createView`/`manageChildren`/`updateProps`/`setChildren`)
 and will emit ops as soon as the executor constructs.
 
-## 6. Acceptance (clean worktree `.cache/wt-w120a`, HEAD `834d92c` + patch)
+## 6. Acceptance (clean worktree `.cache/wt-w120a`, HEAD `4f11acc` + patch)
 
 | check | result |
 |---|---|

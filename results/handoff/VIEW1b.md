@@ -1,8 +1,8 @@
 # VIEW1b handoff — the live view hub (`acos view`, consumer side)
 
 **Worktree:** `/home/user/acos/.cache/wt-view1`
-**Branch:** `live-view-2`, from `live-view-1` = `0adcbe0`, merged with `main`
-(`74e4ee9` = v0.2.0) as `cef6d9f`. Not pushed, not merged.
+**Branch:** `live-view-2`, from `live-view-1` = `601a857`, merged with `main`
+(`8cd4bf9` = v0.2.0) as `6045a5f`. Not pushed, not merged.
 **Track:** VIEW1b (live view phase 2, consumer). Owner decision: ADR-0027.
 **Producer contract:** `docs/LIVE_VIEW.md` §1–§7 (VIEW1a, unchanged except §8).
 
@@ -139,7 +139,7 @@ What is known instead, structurally and honestly:
 * The producer diff against `live-view-1` is **one block in `writer_loop`**
   (`crates/acos-art/src/live_view.rs`): the stats-file write, which is skipped
   entirely unless `ACOS_VIEW_STATS_FILE` is set (the bench does not set it).
-  `git diff 0adcbe0 -- crates/acos-art` is that block plus nothing else. No
+  `git diff 601a857 -- crates/acos-art` is that block plus nothing else. No
   command-path code, no tap thread, no capture, no encode, no allocation.
 * VIEW1a already measured viewer-off parity for this producer (every M4–M8
   delta inside ±1.5 %, M7-fast inside the 2 ms floor), so the claim to re-prove
@@ -211,7 +211,7 @@ Each verdict also reports `artifact_validation.ok: true` and
 
 1. **The viewer-off A/B** (§2C). Smallest next action: free ~12 GB (prune another
    track's stale target dir, or `git worktree remove` an old one), then
-   `git worktree add .cache/wt-view1-base 0adcbe0`, build it with its own
+   `git worktree add .cache/wt-view1-base 601a857`, build it with its own
    `CARGO_TARGET_DIR`, check the compile paths with `strings`, and run the
    interleaved `tools/bench/acos-bench.sh --reps 1 --groups "a:latency:8G:300"`
    2 reps per arm (ACOS_BENCH_TASK=VIEW1b), then delete the base worktree.
@@ -251,7 +251,7 @@ Each verdict also reports `artifact_validation.ok: true` and
 * **L1** typed text/key codes unmasked when focus state is unknown or stale; `FLAG_SECURE` windows streamed; password echo undocumented.
 * **L2** no `Host` check (DNS rebinding). **L3** no hub connection cap / head deadline. **L4** attach/detach race in the hub. **L5** frames larger than `SO_SNDBUF` always dropped the subscriber. **L6** `/dev/shm` fallback and registry dirs not 0700/owner-checked.
 
-## §VIEW1c — fixes (branch `live-view-2`, checkpoint f0184e06 + docs/evidence commit)
+## §VIEW1c — fixes (branch `live-view-2`, checkpoint 7cbe6dd5 + docs/evidence commit)
 
 Started from a previous agent's uncommitted ~510-line draft (it did not compile: `struct Inner` unclosed). Kept the right parts (M1 relocation, `private_dir`, `FLAG_SECURE` plumbing, subscribe cap, per-subscriber write offset), fixed the rest.
 
@@ -271,7 +271,7 @@ Note: the slow-subscriber drop test now waits for the 8 MiB cap (loop 4000 ticks
 
 * **Unit tests:** `cargo test --release --offline --no-fail-fast -p acos-cli -p acos-art -p acos-mcp -p acos-services` → all green, 0 failed (`.cache/view1c-tests.log`).
 * **Live proof** (counter via MCP private daemon, `ACOS_VIEW_REGISTRY_DIR` redirected; `results/handoff/VIEW1c-evidence/live-proof-report.json`, driver `drive.py`): **verdict pass, 20/20 checks** — session socket `/run/user/1000/acos-view-<pid>-1/view.sock` dir 0700 / sock 0600; none in this session's `acos-art-<pid>-0` dir; guest inspection through `/proc/<guest pid>/root`: `/dev/socket` = `[logdw, peer.sock]`, host socket path not present, no `view.sock` found under guest `/dev,/data,/run,/tmp`; Host check live (200 / 403 / 403); 27 MJPEG parts, 3 distinct decoded PNGs; tap events; producer subscribers 1 while watched, **0 after** (`subscribers_dropped ≥ 1`); session leaves the registry on destroy.
-* **A/B viewer OFF** (`tools/bench/acos-bench.sh --reps 1 --groups "a:latency:8G:300"`, ACOS_BENCH_TASK=VIEW1c, interleaved base,cand,base,cand… actual order base1, cand1, cand2, base2; base built in its own linked worktree, compile paths checked 0 foreign): vs main 477e99c, M4/M6/M7/M8-strict/teardown within noise; **M5 screenshot 11.9→24.3 ms and M8 fast +14…36 % are NOT from VIEW1**: the branch merged main only at 74e4ee9 and lacks main's SHOTZ (M5 24→12, `results/bench/SHOTZ-evidence`) and PERF-REL3 changes (and the brief forbids merging main). Proof: the branch's own pre-VIEW1c commit 1221dfe vs this candidate (2 reps each) is **all within noise** (M5 24.04 vs 24.26, M8 fast 46.4 vs 47.5 / 44.7 vs 44.4, M4 fast 159.3 vs 159.2) — `ab-vs-pre-1221dfe.txt`. Both arms 2 reps; the pre arm ran after the main arm, not strictly interleaved with the candidate. **Re-measure against main after the orchestrator merges main.**
+* **A/B viewer OFF** (`tools/bench/acos-bench.sh --reps 1 --groups "a:latency:8G:300"`, ACOS_BENCH_TASK=VIEW1c, interleaved base,cand,base,cand… actual order base1, cand1, cand2, base2; base built in its own linked worktree, compile paths checked 0 foreign): vs main 352c79c, M4/M6/M7/M8-strict/teardown within noise; **M5 screenshot 11.9→24.3 ms and M8 fast +14…36 % are NOT from VIEW1**: the branch merged main only at 8cd4bf9 and lacks main's SHOTZ (M5 24→12, `results/bench/SHOTZ-evidence`) and PERF-REL3 changes (and the brief forbids merging main). Proof: the branch's own pre-VIEW1c commit d0ec393 vs this candidate (2 reps each) is **all within noise** (M5 24.04 vs 24.26, M8 fast 46.4 vs 47.5 / 44.7 vs 44.4, M4 fast 159.3 vs 159.2) — `ab-vs-pre-1221dfe.txt`. Both arms 2 reps; the pre arm ran after the main arm, not strictly interleaved with the candidate. **Re-measure against main after the orchestrator merges main.**
 * **Gates** (`--engine art`, `.cache/view1c-gates/`): `v2-art-counter`, `form-validation`, `refapp-home` → pass, fidelity art-reference.
 
 ### Remains / decisions for the orchestrator

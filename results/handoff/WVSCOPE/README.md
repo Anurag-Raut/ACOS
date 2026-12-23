@@ -1,6 +1,6 @@
 # WVSCOPE — a broker that outlives its session, and one that cannot lie about its build
 
-Branch `wvscope`, from `wvtail` (`75bfb6d4`). Both items are the two decisions
+Branch `wvscope`, from `wvtail` (`6f071b13`). Both items are the two decisions
 WVTAIL §4.4 and §3 left to the orchestrator; the scope of each change is
 `crates/acos-webview` (plus the one shared build fingerprint both daemons use).
 Private `ACOS_RUNTIME_DIR` + `ACOS_SESSION_SOCKET` + `ACOS_WEBVIEW_SOCKET_DIR`,

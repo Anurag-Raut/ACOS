@@ -1,6 +1,6 @@
 # NET2 — the relay wired into real ART sessions: implementation report
 
-**Branch** `net2` (from `net1` `744172d4`). **Status: PARTIAL** — the relay is
+**Branch** `net2` (from `net1` `95e41446`). **Status: PARTIAL** — the relay is
 wired, proven on real ART at N=1 and N=5, and the controls work; the host-port
 opt-in data path is **not** proven (a real finding: `pasta -t`/`-T` are opposite
 directions, see §5) and 3 of 5 concurrent ART sessions failed a *later* harness

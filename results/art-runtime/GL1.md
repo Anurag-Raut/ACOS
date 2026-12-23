@@ -1,6 +1,6 @@
 # GL1 — kept-session lifetime and bounded session destruction (real ART)
 
-Worktree `/home/user/.paseo/worktrees/3oxa6xao/gl1`, branch `refapp-gl1-lifetime`, off `main` `bf70bb7`.
+Worktree `/home/user/.paseo/worktrees/3oxa6xao/gl1`, branch `refapp-gl1-lifetime`, off `main` `c8d0a8c`.
 Owner task: G1's §3 rank-3 blocker (`acos launch --keep` + `acos session …` from another process) plus the
 2026-11-12 addendum (explicit destruction must be bounded: lifecycle ≠ destruction).
 
@@ -27,7 +27,7 @@ Proof it is this and not something else — the same binary, one line changed
 (`spawner::spawn(command)` → `command.spawn()`), same fixture, same commands:
 
 ```
-# before (build from bf70bb7 + the direct spawn):
+# before (build from c8d0a8c + the direct spawn):
 == client A: launch --keep (separate process, then disconnects)   rc=0, ok=true
 == client B: session status                                       rc=1
    GUEST_EXITED: the ART guest for session `s_cli` is not alive (exited: signal 9)

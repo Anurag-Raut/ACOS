@@ -1,4 +1,4 @@
-# MPROC1 status (branch `mproc1`, base `mproc0` @ 4d793e73)
+# MPROC1 status (branch `mproc1`, base `mproc0` @ 792f490f)
 
 Steps **1 and 2 are done, tested and committed**. Steps 3 (second process) and
 4 (idle kill) are **not started**: they need the whole peer/routing seam and do
@@ -10,8 +10,8 @@ Commits:
 
 | sha | what |
 |---|---|
-| `f11c281e` | step 1: `LaunchOpts::extra_apks`, `acos-art launch --extra-apk`, CLI/MCP/scenario plumbing, per-package PMS+ATMS install, per-package `getApplicationInfo` (the guest template that ignored the requested package is gone), fixture `multi-package-probe`, scenario `mproc1-multi-package` |
-| `ba34685d` | step 2: intent capture target (`acos-services/src/intents.rs`, ATMS hook), session `ctl` op + `acos_service_ctl` / `acos session ctl`, scripted `ActivityResultItem` delivery in the guest, the `android.content.ClipData` wire codec, fixture `intent-probe`, scenario `mproc1-intents`, A/B driver |
+| `e2d773b3` | step 1: `LaunchOpts::extra_apks`, `acos-art launch --extra-apk`, CLI/MCP/scenario plumbing, per-package PMS+ATMS install, per-package `getApplicationInfo` (the guest template that ignored the requested package is gone), fixture `multi-package-probe`, scenario `mproc1-multi-package` |
+| `537ebb91` | step 2: intent capture target (`acos-services/src/intents.rs`, ATMS hook), session `ctl` op + `acos_service_ctl` / `acos session ctl`, scripted `ActivityResultItem` delivery in the guest, the `android.content.ClipData` wire codec, fixture `intent-probe`, scenario `mproc1-intents`, A/B driver |
 
 Evidence: `results/handoff/MPROC1/evidence-step1.md`,
 `results/handoff/MPROC1/evidence-step2.md`.
@@ -103,7 +103,7 @@ Evidence: `results/handoff/MPROC1/evidence-step1.md`,
 ## Notes for the orchestrator
 
 - `mproc0` did not compile (`acos-art` had nine stale `PmsState` field
-  accesses). Fixed here in `f11c281e`; anyone branching from `mproc0` needs that
+  accesses). Fixed here in `e2d773b3`; anyone branching from `mproc0` needs that
   commit.
 - The ClipData codec covers the share/pick shapes ACOS produces. A stream share
   (`ACTION_SEND` + `EXTRA_STREAM`, i.e. an item carrying a Uri) is a structured

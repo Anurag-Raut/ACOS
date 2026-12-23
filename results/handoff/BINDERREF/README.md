@@ -1,6 +1,6 @@
 # BINDERREF — binder driver + host references (status: DONE for the acceptance table; two findings the orchestrator should read first)
 
-Branch `binderref` from `bindercb2` (`aebe0009`). Worktree env per
+Branch `binderref` from `bindercb2` (`beb7e6ef`). Worktree env per
 BRIEF_COMMON_0316: private `ACOS_RUNTIME_DIR=/run/user/1000/binderref`, private
 `ACOS_SESSION_SOCKET`, every ART run under
 `tools/art-runtime/run-exclusive.sh --task BINDERREF` + `tools/guarded.sh`.
@@ -162,7 +162,7 @@ after the fix.
 
 ### The one heap (`native/txn_heap.{c,h}`) — merged from FLAKEWIN, reuse added here
 
-`flakewin` (HEAD `5eb6c44c`) fixed the *same* heap from the other end: no lock,
+`flakewin` (HEAD `bbcf2196`) fixed the *same* heap from the other end: no lock,
 so two binder threads got the same offset and one parcel overwrote the other
 (`Adding window failed`). Its heap is a separate translation unit
 (`native/txn_heap.c`), host-testable without bionic/JNI, and the driver, both
@@ -196,7 +196,7 @@ conflicts in **13 files that are not this track's** (`crates/acos-verify/*`,
 `docs/AGENT_GUIDE.md`, `tools/build-apps.sh`, `DECISIONS.md` — bindercb2's base
 vs rel-030, 83 commits and 1853 files). Resolving those would mean integrating
 BINDERCB into rel-030, which is the integration track's job, so this branch
-took FLAKEWIN's heap commit (`a8bf0f42`) instead: `txn_heap.{c,h}`,
+took FLAKEWIN's heap commit (`0d49c3ca`) instead: `txn_heap.{c,h}`,
 `build.rs`, `acos-art`'s `build_driver`/cache key, `tests/txn_heap.rs` and the
 FLAKEWIN evidence are all in as-is, and the driver resolution keeps this
 branch's node model. Also of note: `tools/build-apps.sh` cannot build
@@ -271,7 +271,7 @@ allocations, 64 MB of traffic) and gets `high-water=3816, in_use=0, reused=1`
 against `high-water=64564696, reused=0` for the monotonic heap.
 
 `driver-test-before.txt` / `driver-test-after.txt` are the *same* test binary
-against the driver from `aebe0009` and this branch:
+against the driver from `beb7e6ef` and this branch:
 
 ```
 not ok 13 … again=0x7f220a3838d8                       (no reuse)
@@ -330,7 +330,7 @@ and the injected ring after the unregister produces no callback (verdict pass).
   `F_HELLO`/`F_REF`, node-work wakeup, honest logd format, ref trace, and the
   heap call sites (`txn_alloc`/`txn_free`, `ART_RESOURCE_LIMIT`).
 * `crates/acos-binder-peer/native/txn_heap.{c,h}` — FLAKEWIN's locked heap (from
-  `flakewin`/`a8bf0f42`) with this branch's free list, split/coalesce and
+  `flakewin`/`0d49c3ca`) with this branch's free list, split/coalesce and
   `txn_heap_in_use`; `tests/txn_heap.rs` races it and checks reuse.
 * `crates/acos-binder-peer/native/driver_test.c`, `tests/driver.rs` — checks
   13–18.

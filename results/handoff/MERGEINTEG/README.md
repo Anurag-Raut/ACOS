@@ -1,7 +1,7 @@
 # MERGEINTEG — v0.3.0 integration (`integ030` → `rel-030`)
 
-Branch: `rel030-integ`, cut from `rel-030` @ `e4fb2424` ("Merge branch 'perf3'").
-`git merge integ030` (`0c219ab7`, cut from the older `rel-030` @ `2022d89c`).
+Branch: `rel030-integ`, cut from `rel-030` @ `d6d35897` ("Merge branch 'perf3'").
+`git merge integ030` (`a84ccfbc`, cut from the older `rel-030` @ `68e70b3d`).
 The orchestrator merges `rel030-integ` back into `rel-030` (fast-forward).
 
 Nothing was committed to `rel-030`; nothing was pushed. No benchmark, matrix or
@@ -71,7 +71,7 @@ comment now points at the new rule instead of the old ambiguity.
 ## Pre-existing rel-030 reds this merge had to repair (not caused by the merge)
 
 1. **Checked-in JSON Schemas were stale on rel-030.** REL3D
-   (`b2935f0d`, merged in `2b883114`) added `ErrorCode::DaemonVersionMismatch`
+   (`a178c0ff`, merged in `1b4fb8e5`) added `ErrorCode::DaemonVersionMismatch`
    without refreshing `crates/acos-protocol/schema/`, so
    `schemas_are_up_to_date` failed on the untouched baseline. Regenerated with
    `UPDATE_SCHEMA=1 cargo test -p acos-protocol`: the only pre-existing delta is

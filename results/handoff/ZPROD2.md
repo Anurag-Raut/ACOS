@@ -1,6 +1,6 @@
 # ZPROD2 handoff — step 1 done (`PersistentZygote`), step 2 (engine wiring) NOT done
 
-Branch `zygote-prod-1`, HEAD after `git merge main` (`0c0b322`) + the step-1 commit.
+Branch `zygote-prod-1`, HEAD after `git merge main` (`6e98d35`) + the step-1 commit.
 Design: `docs/decisions/2026-11-14-zygote-prod.md`. `EXPERIMENTS.md` §E2.18.
 
 ## Status: PARTIAL — step 1 landed and tested, step 2 not started

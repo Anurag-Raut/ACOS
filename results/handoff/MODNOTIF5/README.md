@@ -1,12 +1,12 @@
 # MODNOTIF5 — finish + integrate the notification module (merge, control path, fixture, ART)
 
-Branch `modnotif5` from `modnotif4` (`065c2fd0`) + two merges of `modules`
-(`8a3a4ec1` merge #1 of `modules`@`e1b9e3b9`; `9ea2ea25` merge #2 of `modules`@`cfed3eea`
+Branch `modnotif5` from `modnotif4` (`154241da`) + two merges of `modules`
+(`b2af004d` merge #1 of `modules`@`1e0839ae`; `58445fa0` merge #2 of `modules`@`e21d2577`
 per the orchestrator's MODTAIL2 update), 2026-11-16.
 
 | Step | State |
 |---|---|
-| 1. Merge `modules` into the branch, unify onto the `modules` control path, keep both sides' tests, keep the MODNOTIF4 codec fixes | **DONE** (`8a3a4ec1`, `9ea2ea25`) |
+| 1. Merge `modules` into the branch, unify onto the `modules` control path, keep both sides' tests, keep the MODNOTIF4 codec fixes | **DONE** (`b2af004d`, `58445fa0`) |
 | 2. `service_request` `control` arm + a control scenario step (reuse, no second path) | **DONE — reused**: `modules` already ships the one control path (`service_op`/`Backend::service_ctl`/`acos_service_ctl`/`ctl_op`/`service_ctl` step). No `services_control` step and no second arm were added; what this branch adds is the missing *assertion* (`service_ctl.expect`, a JSON subset of the module's reply) so a control op is a check, not just evidence. |
 | 3. `fixtures/apps/notif-perm-probe` registered in `tools/build-apps.sh` | **DONE** |
 | 4. Two guarded ART scenarios (`--engine art`): pre-granted and pre-denied | **DONE, both `pass`** |
@@ -65,7 +65,7 @@ plus a forged length that must still be refused).
 
 ## 2. Merge conflicts (both merges, in order)
 
-Merge #1 (`modules`@`e1b9e3b9` → `8a3a4ec1`), 2 files, both a union:
+Merge #1 (`modules`@`1e0839ae` → `b2af004d`), 2 files, both a union:
 
 | File | Resolution |
 |---|---|
@@ -76,7 +76,7 @@ Semantic repair for the same merge: `modules`' `sensors` manifest predated
 `ModuleManifest::replaces` (added here), so it gained `replaces: &[]` — the sensors node
 is `core`'s, the module installs a feed, it does not take the factory over.
 
-Merge #2 (`modules`@`cfed3eea`, MODTAIL2 → `9ea2ea25`), 10 files:
+Merge #2 (`modules`@`e21d2577`, MODTAIL2 → `58445fa0`), 10 files:
 
 | File | Resolution |
 |---|---|

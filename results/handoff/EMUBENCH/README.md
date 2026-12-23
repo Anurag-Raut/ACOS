@@ -8,7 +8,7 @@ the RAM ceiling, always shut down.
 
 | Item | Value |
 |---|---|
-| Branch / commit | `emubench` (from `modules` 473859c2) — see the driver log header |
+| Branch / commit | `emubench` (from `modules` 4cfc3ca8) — see the driver log header |
 | Driver | `tools/art-runtime/emubench/run-emubench.sh` |
 | Harness | `tools/art-runtime/emubench/emu_bench.py` (`--self-test`: 10 checks, 0 failed) |
 | Gate | `tools/art-runtime/emubench/emu_gate.py` |

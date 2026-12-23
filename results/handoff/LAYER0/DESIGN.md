@@ -1,6 +1,6 @@
 # LAYER0 — window layer stack: design (from the code)
 
-Branch `layer0` (from `main` = `3c2e0750`). Owner decision honoured: **C1 is extended, not
+Branch `layer0` (from `main` = `5789a68c`). Owner decision honoured: **C1 is extended, not
 replaced** (`docs/decisions/2026-11-12-compositor-spikes.md` "Decision 2026-11-12 ~06:10 UTC:
 B1 approved" — keep C1, compile the stock AOSP geometry kernel into it; A1/stock SurfaceFlinger is
 not started). ADR-0029 §8 ("window layer stack in C1 (absorbs ROT9)"), plan §3.2 item 2.
@@ -156,7 +156,7 @@ of view ROT9 contributes:
 
 ## 4. Implementation (each step = one commit, tested)
 
-### Step 1 — window types + AOSP layer assignment  ✅ committed `b3ed3697`
+### Step 1 — window types + AOSP layer assignment  ✅ committed `b773f170`
 
 `crates/acos-wm/src/layers.rs` (new):
 

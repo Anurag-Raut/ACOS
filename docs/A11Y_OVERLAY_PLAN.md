@@ -2,7 +2,7 @@
 
 Status: **implemented** (OV0-OV8 and OV10, owner decisions Q1-Q4 all A, section 10; OV9, the RefApp
 scenarios, is not built, see section 14). Roadmap item: Tier 3 #8 (`docs/ROADMAP.md`).
-Written 2026-12-07 against `origin/main` 68d3d5b3a by reading code, tests, scenarios and the
+Written 2026-12-07 against `origin/main` 13245bebb by reading code, tests, scenarios and the
 checked-in handoff reports. **Nothing here was re-run**: no ART session, no build. Every
 "works today" claim cites the test or scenario that pins it and the handoff report that measured
 it; every "missing" claim cites the code that proves the gap. The first slice (OV1) re-measures.

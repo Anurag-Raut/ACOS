@@ -1,6 +1,6 @@
 # PARITY1 — per-step UI-tree parity harness (v0.5.0, first step)
 
-Branch `parity1` (base `modules` = `aaf518bf8`). Harness: `tools/parity/run-parity.sh`,
+Branch `parity1` (base `modules` = `4499fced4`). Harness: `tools/parity/run-parity.sh`,
 comparator `tools/parity/diff_trees.py`, node model `tools/parity/parity_nodes.py`,
 expected-difference list `tools/parity/allowlist.yaml`, docs `docs/PARITY.md`.
 

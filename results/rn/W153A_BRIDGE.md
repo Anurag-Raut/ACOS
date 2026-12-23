@@ -1,6 +1,6 @@
 # W153-A — Real JNI `<clinit>` + reflected method/field IDs; RN bridge still captures 19 ops
 
-Worktree `.cache/wt-w153a` (detached HEAD `fc18b10`, the W143-A commit) built with
+Worktree `.cache/wt-w153a` (detached HEAD `9ec0125`, the W143-A commit) built with
 `CARGO_TARGET_DIR=.cache/target-w153a`, `CARGO_PROFILE_DEV_DEBUG=0` through
 `tools/guarded.sh`. Changes are uncommitted; nothing was committed. This work
 fixes the two principled JNI blockers W143-A documented and removes the two

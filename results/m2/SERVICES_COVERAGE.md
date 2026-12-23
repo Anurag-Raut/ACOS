@@ -1,6 +1,6 @@
 # Service coverage — T-38 (IME) + T-39 (remaining services)
 
-Wave W30-A, base `5c5162d`. Every row names the **served** transaction and what
+Wave W30-A, base `cf8b38e`. Every row names the **served** transaction and what
 the caller gets. Codes/layouts come from the decoded `acos-aidl` tables, which
 are generated from the real boot-classpath `$Stub` (never hand-typed).
 

@@ -1,6 +1,6 @@
 # REL3E — input is reported as handled, not just as sent
 
-Branch `rel3e` (base `main` 7507f9d1). Root cause E of the plan
+Branch `rel3e` (base `main` 3f605e8b). Root cause E of the plan
 (`docs/PLAN_2026-11-16.md` §1) and feedback entry 9/10 of
 `~/.claude/acos-feedback/ACOS_AGENT_FEEDBACK.md` (RefApp FAB run, 2026-11-15).
 

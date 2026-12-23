@@ -4,7 +4,7 @@
 
 | Item | Result |
 |---|---|
-| Branch | `v080/final-fixes` from `origin/release/0.8.0` (`40789b5dc`) |
+| Branch | `v080/final-fixes` from `origin/release/0.8.0` (`b865a217e`) |
 | Scope | All 7 items in `FIX-final.md` implemented; explicitly marked SKIP item untouched |
 | Runtime | `crates/acos-cli/src/engine/{art,serve,record}.rs`, `crates/acos-mcp/src/{server,session_backend,descriptors}.rs` |
 | Protocol | `ActionRequest` (`verbose`, `diff` bool/\|`"summary"`/`"full"`), `ResetRequest` (`verbose`); generated schemas refreshed |

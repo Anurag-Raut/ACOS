@@ -4,7 +4,7 @@
 
 | Item | Result | Key evidence |
 |---|---|---|
-| Branch | `v091/w1-joplin` | Merged `origin/release/0.9.1` (W3, `c8a51ec54`) cleanly as `83c00e0d1` |
+| Branch | `v091/w1-joplin` | Merged `origin/release/0.9.1` (W3, `6d699b2a6`) cleanly as `1bbf2d69e` |
 | Joplin 3.7.14 | **works** | Real welcome-note body rendered; full tree `node_count=38` after opening `1. Welcome to Joplin!` |
 | WebView scenarios | **32/32 OK** | 16 positive pass, 16 negative fail with expected code (`ASSERTION_FAILED` 12, `SYSTEM_APK_MISSING` 1, `APP_CRASHED` 3) |
 | Compat app set | **10/10 works** | RefApp, Jerboa, Joplin, Breezy Weather, Material Files, Tusky, Fossify Gallery, NewPipe, Aves, FluffyChat |
@@ -71,7 +71,7 @@ All 32 WebView scenario entries from the full post-merge runner were `OK`:
 - `scenarios/webview-{download,files-deny,files-disabled,files,settings,windows-off,windows}.yaml`
 - `scenarios/negative/webview-{download-no-listener,files-disabled-served,files-fromurls-served,files-outside-served,files-symlink-served,settings-reject,windows-off-wrong,windows-reject-adopt}.yaml`
 - New: `scenarios/webview-early-load.yaml`, `scenarios/negative/webview-early-load-wrong.yaml`, `scenarios/negative/webview-files-traversal-served.yaml`, `results/handoff/V091-W1/REPORT.md`
-- Merge commit `83c00e0d1` brought in `origin/release/0.9.1` (W3); only the W1 files above plus the W3 zoom compatibility follow-up changed on this branch.
+- Merge commit `1bbf2d69e` brought in `origin/release/0.9.1` (W3); only the W1 files above plus the W3 zoom compatibility follow-up changed on this branch.
 
 ## Caveats
 
@@ -158,7 +158,7 @@ numeric pixel evidence.
 
 ## Review fix B
 
-Branch `v091/fix-b` from `origin/release/0.9.1` (`b4577c649`).
+Branch `v091/fix-b` from `origin/release/0.9.1` (`993cea1d5`).
 
 | Item | Result | Evidence |
 |---|---|---|
@@ -213,7 +213,7 @@ Branch `v091/fix-b` from `origin/release/0.9.1` (`b4577c649`).
 
 ## Review fix C
 
-Branch `v091/fix-c` from `origin/release/0.9.1` (`b4577c649`). All checks below ran with the isolated broker env (`ACOS_SESSION_SOCKET=/run/user/1000/acos/fix-c-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix-c.sock`, debug `acos-webview`/`acos-art`, provider APK `fixtures/build/apps/webview-provider.apk`, `ACOS_HOME=$PWD`) and the own broker PID `1188311` (killed when done).
+Branch `v091/fix-c` from `origin/release/0.9.1` (`993cea1d5`). All checks below ran with the isolated broker env (`ACOS_SESSION_SOCKET=/run/user/1000/acos/fix-c-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix-c.sock`, debug `acos-webview`/`acos-art`, provider APK `fixtures/build/apps/webview-provider.apk`, `ACOS_HOME=$PWD`) and the own broker PID `1188311` (killed when done).
 
 | Item | Change | Evidence |
 |---|---|---|
@@ -255,7 +255,7 @@ Branch `v091/fix-c` from `origin/release/0.9.1` (`b4577c649`). All checks below 
 
 ## Review fix round 2 (E)
 
-Branch `v091/fix2-e` from `origin/release/0.9.1` (`bb7a90f9f`). All findings verified against the code; all 9 items fixed. Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix2-e-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix2-e.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts`; own broker PID `1648421` killed when done.
+Branch `v091/fix2-e` from `origin/release/0.9.1` (`c587394da`). All findings verified against the code; all 9 items fixed. Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix2-e-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix2-e.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts`; own broker PID `1648421` killed when done.
 
 | Item | Result | Evidence |
 |---|---|---|
@@ -291,7 +291,7 @@ Branch `v091/fix2-e` from `origin/release/0.9.1` (`bb7a90f9f`). All findings ver
 
 ## Review fix round 4 (G)
 
-Branch `v091/fix4-g` from `origin/release/0.9.1` (`ddb42d88e`). Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix4-g-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix4-g.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts`; own broker PID `313021` killed when done.
+Branch `v091/fix4-g` from `origin/release/0.9.1` (`066819437`). Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix4-g-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix4-g.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts`; own broker PID `313021` killed when done.
 
 | Finding | Result | Evidence |
 |---|---|---|
@@ -360,7 +360,7 @@ Branch `v091/fix5-i` from `origin/release/0.9.1` (`238784281`). Isolated broker 
 
 ## Review fix round 6 (K)
 
-Branch `v091/fix6-k` from `origin/release/0.9.1` (`950dd7741`). Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix6-k-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix6-k.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_WEBVIEW_CACHE=$PWD/.cache/webview`. Optional N6-8 `ERR_FILE_NOT_FOUND` mapping skipped: CDP `Fetch.failRequest` `ErrorReason` has no `FileNotFound`; the provider still emits `net::ERR_FILE_NOT_FOUND` and the broker maps unknown reasons to `Failed`/`net::ERR_FAILED`, which the existing negative scenario expects.
+Branch `v091/fix6-k` from `origin/release/0.9.1` (`f4197cc8f`). Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix6-k-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix6-k.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_WEBVIEW_CACHE=$PWD/.cache/webview`. Optional N6-8 `ERR_FILE_NOT_FOUND` mapping skipped: CDP `Fetch.failRequest` `ErrorReason` has no `FileNotFound`; the provider still emits `net::ERR_FILE_NOT_FOUND` and the broker maps unknown reasons to `Failed`/`net::ERR_FAILED`, which the existing negative scenario expects.
 
 | Finding | Result | Evidence |
 |---|---|---|
@@ -390,7 +390,7 @@ Branch `v091/fix6-k` from `origin/release/0.9.1` (`950dd7741`). Isolated broker 
 
 ## Review fix round 7 (L)
 
-Branch `v091/fix7-l` from `origin/release/0.9.1` (`63e445662`). Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix7-l-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix7-l.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_WEBVIEW_CACHE=$PWD/.cache/webview`.
+Branch `v091/fix7-l` from `origin/release/0.9.1` (`73888dc75`). Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix7-l-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix7-l.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_WEBVIEW_CACHE=$PWD/.cache/webview`.
 
 | Finding | Result | Fix and evidence |
 |---|---|---|
@@ -424,7 +424,7 @@ Branch `v091/fix7-l` from `origin/release/0.9.1` (`63e445662`). Isolated broker 
 
 ## Review fix round 8 (N)
 
-Branch `v091/fix8-n` from `origin/release/0.9.1` (`8ab3508ad`). Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix8-n-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix8-n.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts`, `ACOS_WEBVIEW_CACHE=$PWD/.cache/webview`.
+Branch `v091/fix8-n` from `origin/release/0.9.1` (`512dd26d5`). Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix8-n-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix8-n.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts`, `ACOS_WEBVIEW_CACHE=$PWD/.cache/webview`.
 
 | Finding | Result | Fix and evidence |
 |---|---|---|
@@ -451,7 +451,7 @@ Branch `v091/fix8-n` from `origin/release/0.9.1` (`8ab3508ad`). Isolated broker 
 
 ## Review fix round 9 (Q)
 
-Branch `v091/fix9-q` from `origin/release/0.9.1` (`712bdcf01`). Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix9-q-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix9-q.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts`, `ACOS_WEBVIEW_CACHE=$PWD/.cache/webview`.
+Branch `v091/fix9-q` from `origin/release/0.9.1` (`97357ffd0`). Isolated broker env: `ACOS_SESSION_SOCKET=/run/user/1000/acos/fix9-q-session.sock`, `ACOS_WEBVIEW_BROKER_SOCKET=/run/user/1000/acos-wv/fix9-q.sock`, `ACOS_WEBVIEW_BIN=$PWD/.cache/target/debug/acos-webview`, `ACOS_WEBVIEW_PROVIDER_APK=$PWD/fixtures/build/apps/webview-provider.apk`, `ACOS_ART_BIN=$PWD/.cache/target/debug/acos-art`, `ACOS_HOME=$PWD`, `ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts`, `ACOS_WEBVIEW_CACHE=$PWD/.cache/webview`.
 
 | Finding | Result | Fix and evidence |
 |---|---|---|
@@ -478,7 +478,7 @@ Skipped items: none. Completion `title` is still read from `document.title` for 
 
 ## Review fix round 10 (S)
 
-Branch `v091/fix10-s` from `origin/release/0.9.1` (`cc765e0b2`). File set: `crates/acos-webview/**` only.
+Branch `v091/fix10-s` from `origin/release/0.9.1` (`42fbb4e10`). File set: `crates/acos-webview/**` only.
 
 | Finding | Result | Fix and evidence |
 |---|---|---|
@@ -509,6 +509,6 @@ Skipped items: none.
 
 Rounds 8 to 10 (fix8-n A7-3/A7-4, fix9-q A8-4 to A8-6, fix10-s A9-2 to A9-5) grew `crates/acos-webview/src/view.rs` by about 1,700 lines to tie navigation results to CDP loader IDs and to track popup uncertainty windows. Each round's review found new regressions in that state machine, and round 10 found two blockers against v0.9.0 behaviour (a same-document event completing a cross-document waiter, and an SPA route rewound at load completion). The items it addressed were SHOULD-FIX only.
 
-Decision: `view.rs` is restored to its state at `8ab3508ad`, which Opus review 7 passed and Astra review 7 rated SHOULD-FIX only for WebView. The independent round 8 and 9 fixes in `cdp.rs` (A7-5, pending replies unregister on timeout) and `broker.rs` (A7-6 bounded eviction pool, A8-7 production-pool failure test) stay. A7-3 (overlapping explicit navigations can take each other's result) and A7-4 (a late open after a cancelled blank target can grant another target a gesture) remain known limitations for a later release, to be solved with one design rather than incremental patches.
+Decision: `view.rs` is restored to its state at `512dd26d5`, which Opus review 7 passed and Astra review 7 rated SHOULD-FIX only for WebView. The independent round 8 and 9 fixes in `cdp.rs` (A7-5, pending replies unregister on timeout) and `broker.rs` (A7-6 bounded eviction pool, A8-7 production-pool failure test) stay. A7-3 (overlapping explicit navigations can take each other's result) and A7-4 (a late open after a cancelled blank target can grant another target a gesture) remain known limitations for a later release, to be solved with one design rather than incremental patches.
 
 - `cargo test -p acos-webview --lib`: 75 passed, 0 failed.

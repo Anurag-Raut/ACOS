@@ -1,7 +1,7 @@
-# Release candidate A/B: rel3-int (REL3a MCP-on-ART + REL3b agent friction) vs main c517a76 — 2026-11-14
+# Release candidate A/B: rel3-int (REL3a MCP-on-ART + REL3b agent friction) vs main 5988add — 2026-11-14
 
 Interleaved `acos-bench.sh --reps 1 --groups "a:latency:8G:300"` (`--exclusive`), 5 reps per arm (reps 3–5 in
-reversed order). Main arm built in place (`.cache/wt-abmain3` at c517a76, compile paths checked). Main rep 5 had
+reversed order). Main arm built in place (`.cache/wt-abmain3` at 5988add, compile paths checked). Main rep 5 had
 11 fail-closed steps (`reset` PROCESS_TREE_DIRTY then GUEST_EXITED cascade — the main-side reaper class SERVELEAK
 fixes); it is excluded from the pooled means below; all release reps ok=true.
 

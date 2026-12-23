@@ -1,6 +1,6 @@
 # WV6 — WebView end to end (real ART, real engine, real page)
 
-Branch `wv6` (from `wv5b` @ `62595b6b`, merged `wv5a` @ `c08effef`).
+Branch `wv6` (from `wv5b` @ `2812c439`, merged `wv5a` @ `4e7399a3`).
 Status: **DONE** — the scenario `scenarios/webview-probe.yaml` passes on real ART
 with the pinned host Chromium, and the negative arm fails honestly with
 `ENGINE_UNAVAILABLE`.

@@ -1,6 +1,6 @@
 # SYSUI2 — finishing SYSUI1: the pre-granted launch, the notification shade, real permission labels
 
-Branch `sysui2` (from `sysui1`, `f0f19b1c`), 2026-11-17. All ART runs are private
+Branch `sysui2` (from `sysui1`, `d5d1fa49`), 2026-11-17. All ART runs are private
 (`ACOS_RUNTIME_DIR=$PWD/.cache/rt-sysui2`, `ACOS_SESSION_SOCKET=$PWD/.cache/sysui2-session.sock`,
 `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`) and every one went through
 `tools/art-runtime/run-exclusive.sh --task SYSUI2` + `tools/guarded.sh`.

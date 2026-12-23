@@ -1,6 +1,6 @@
 # NET1 handoff (NET1B checkpoint)
 
-**Branch** `compat-net1-connectivity` (base `main` `3e11d9c`). Worktree
+**Branch** `compat-net1-connectivity` (base `main` `d934273`). Worktree
 `/home/user/.paseo/worktrees/3oxa6xao/s3ab`. Stay on this branch; do not push.
 
 **One line:** the connectivity implementation from NET1 is now *verified*: four

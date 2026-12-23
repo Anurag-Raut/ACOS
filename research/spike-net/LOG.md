@@ -181,7 +181,7 @@ CA store: the image **has** it — `.cache/art/sysroot/system/etc/security/cacer
 
 # Session 2 (same branch `t3/spike-net`, new worktree) — boundary, fixture, gate
 
-Session 2 started from `4638d9f4` with three decisions from the orchestrator and one
+Session 2 started from `bad57c56` with three decisions from the orchestrator and one
 instruction each: (1) the LAN block must be a *boundary*, not a policy the guest can undo;
 (2) an app-level HTTPS proof through `acos verify --engine art`; (3) the A/B gate, then the
 default strictly from it.
@@ -267,7 +267,7 @@ the `ConnectivityManager`/`NetworkCapabilities`/`LinkProperties` report. Scenari
 
 # Session 3 (branch `t3/spike-net-session-2-gate`) — the app-level proof, parity, and the A/B
 
-Started from `9cac941f` (session 2). Goal: finish the ADR-0030 gate — items 4/5/6 at
+Started from `9e858d7d` (session 2). Goal: finish the ADR-0030 gate — items 4/5/6 at
 app level, item 5 parity, item 7's A/B — and set the default strictly from the A/B.
 
 ## 1. Rebuild the pieces the worktree did not have

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BACKSETTLE indicative A/B (base 8b3afbdd vs backsettle), SHARED slot: 5 reps.
+# BACKSETTLE indicative A/B (base f7e3ff9c vs backsettle), SHARED slot: 5 reps.
 #
 # Not an exclusive gate run (the bench owner's): one shared slot per
 # acquisition, other agents' ART runs may share the host. Per rep the arms are
@@ -57,7 +57,7 @@ for arm in base fix; do
 done
 
 python3 "$WT/tools/bench/ab-compare.py" --a "$OUT/base.json" --b "$OUT/fix.json" \
-    --label-a "base 8b3afbdd" --label-b "backsettle" \
+    --label-a "base f7e3ff9c" --label-b "backsettle" \
     --json "$OUT/ab-compare.json" 2>&1 | tee "$OUT/ab-compare.txt" | tail -40
 
 echo "=== BENCH DONE $(date -u +%FT%TZ)"

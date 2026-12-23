@@ -1,6 +1,6 @@
 # NET1 — `IConnectivityManager` network callbacks (RN NetInfo / Joplin)
 
-**Branch:** `compat-net1-connectivity` (base `main` = `3e11d9c`).
+**Branch:** `compat-net1-connectivity` (base `main` = `d934273`).
 **Status: PARTIAL (verified)** — the implementation and unit tests are done and
 Joplin now launches with a frame. The NET1B window closed the three verification
 gaps: the four crate suites are green (§7.1), all 8 positive gates plus the 5
@@ -21,7 +21,7 @@ HostObject::get for prop 'RNCNetInfo'(…) java.lang.UnsupportedOperationExcepti
 unsupported Android API: android.net.IConnectivityManager code 42 (requestNetwork)
 ```
 
-`ConnectivityService` (added on main in `a98e839`, T-38/T-39) answered only the
+`ConnectivityService` (added on main in `70e0459`, T-38/T-39) answered only the
 query transactions and refused every registration, because ACOS had no network
 model. This track supplies the model: **one declared default network**, and
 AOSP's `NetworkCallback` protocol on it.
@@ -225,7 +225,7 @@ is not a regression (it needs a text target the runner does not have).
 
 ## 7. NET1B verification window
 
-Everything below was measured on this branch at `e5eeba3` with binaries built
+Everything below was measured on this branch at `3a89ef8` with binaries built
 from it into `.cache/s3ab-target/release` (`cargo build --release --offline`,
 12 s incremental, no source drift). Every ART-touching command ran under
 `tools/art-runtime/run-exclusive.sh --task NET1B -- tools/guarded.sh …`.
@@ -383,7 +383,7 @@ K-tracks use (`tools/compat/run-k1.sh`'s `k1-run.py`), **both arms in the same
 acquisition per app** (order: branch then main), one `acos serve --engine art`
 daemon per app per arm, run dirs `.cache/net1b/corpus/r{1,2}/<arm>/<pkg>`
 (`.cache/net1b/corpus.sh`). Main arm = the read-only detached checkout
-`.cache/wt-abmain` (`3e11d9c`, binary `release/acos` built 14:09), run but never
+`.cache/wt-abmain` (`d934273`, binary `release/acos` built 14:09), run but never
 built from here.
 
 Rung key: `inspect, process_start, oncreate, first_frame, tree, tap` —

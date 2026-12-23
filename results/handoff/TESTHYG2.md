@@ -1,7 +1,7 @@
 # TESTHYG2 — long-path socket in `w50_serve_art`, and legacy-VM test triage
 
-Branch `test-launch-hang-cold` (test hygiene, from `main` c517a76 via the LHFLAKE commit;
-`git merge main` brought it to `92b9ed4`). Worktree `/home/user/.paseo/worktrees/3oxa6xao/gr4`,
+Branch `test-launch-hang-cold` (test hygiene, from `main` 5988add via the LHFLAKE commit;
+`git merge main` brought it to `1658af4`). Worktree `/home/user/.paseo/worktrees/3oxa6xao/gr4`,
 target dir `.cache/gr4-target`, evidence `.cache/thyg2/`.
 `results/rn/w162a-rn-session.json` was left alone and never staged.
 
@@ -102,13 +102,13 @@ Every run under `run-exclusive.sh --task TESTHYG2` + `guarded.sh --mem 10G`.
 
 | test | cause | first bad | shared code? | action |
 |---|---|---|---|---|
-| `acos-vm` `inflate_layout_through_real_layoutinflater` | the fixture's `TestContext` extends the real `android.test.mock.MockContext`, whose `isRestricted()`/`canLoadUnsafeResources()` **throw `UnsupportedOperationException` by design**; `TextView.<init>` → `readTextAppearance` asks both | `7248e31` (2026-11-10) — the commit that introduced the test with this fixture; red ever since (`results/perf/BOOTIMAGE_CACHE.md` §6 reproduced it on a clean `b845c69`) | no (test-side Java fixture) | **fixed, test now green** |
-| `acos-runtime` `display_manager_reply_round_trips_through_the_real_java_creators` | asserts the pre-W7 **carved** `DisplayInfo` app bounds `1080x2209`; W7b made `report` the default inset model, which reports `appBounds` as the full display `1080x2400` | **`18622e5`** (2026-11-14, "W7b: window insets default report (ADR-0026 #6)") | **yes — acos-wm + acos-services, intentional** | `#[ignore]` |
-| `acos-runtime` `add_to_display_as_user_returns_reference_frame_and_insets` | asserts the carved `outFrame (0,128,1080,2337)`; under `report` the app window is the full display and the bars are only *reported* as insets | **`18622e5`** | **yes — acos-wm** | `#[ignore]` |
-| `acos-runtime` `relayout_returns_a_valid_surface_control_and_reference_frames` | same: `frames.frame`/`surface` carved vs full display (`0,0,1080,2400`) | **`18622e5`** | **yes — acos-wm** | `#[ignore]` |
-| `acos-runtime` `tap_outside_every_window_is_a_structured_error` | a tap at `(5,5)` used to fall outside the carved window (frame starts at `y=128`); under `report` the window covers the whole display, so the tap legitimately hits it (`inject_tap` returns `Ok`) | **`18622e5`** | **yes — acos-wm / acos-services wms** | `#[ignore]` |
-| `acos-runtime` `list_scroll_button_moves_the_recycled_window` | the bounded vsync frame budget added for the V1 verify loop stops `AbsListView.smoothScrollToPosition` advancing inside the pump: the tap reports `state_changed` but the pump's tree still holds the old rows (it passed before only by chasing the animation to completion, 125 s) | **`f0c9fdb`** (2026-11-11, W191-A, "vsync frame budget"); documented in `results/v1/W191A.md` §4 | no (`acos-runtime/src/lifecycle.rs` + `acos-vm/src/natives/fwk_vsync.rs`, both legacy) | `#[ignore]` |
-| `acos-runtime` `dialogs_alert_opens_and_cancel_dismisses` | `AlertDialog`'s button-bar `Button` inflation dies in `AnimatorInflater.loadStateListAnimator` → `Resources.getAnimation` → `Resources$NotFoundException: Resource ID #0x0`: the theme attribute `View_stateListAnimator` does not resolve, so `0` reaches the real framework code. Legacy-VM resource/theme gap | **`7248e31`** (2026-11-10) as far as the record goes: W187-A saw it PASS (`results/app-matrix/W187A.md` §2a) and W191-A saw it fail at *its own* base `de66a09` (2026-11-11, `results/v1/W191A.md`), so the window is `e206287..de66a09` with `dbaf79b` (W198-A, "static RRO overlays applied in AssetManager", i.e. changes which *framework resource values* a theme lookup sees) the strong candidate; the frozen-VM tree could not be bisected commit-by-commit inside the budget (each step is a full `acos-vm` rebuild) | no (`acos-vm/src/natives/fwk_res.rs`; `acos-framework-natives` is a dependency of `acos-vm` only — `acos-art` does not use it) | `#[ignore]` |
+| `acos-vm` `inflate_layout_through_real_layoutinflater` | the fixture's `TestContext` extends the real `android.test.mock.MockContext`, whose `isRestricted()`/`canLoadUnsafeResources()` **throw `UnsupportedOperationException` by design**; `TextView.<init>` → `readTextAppearance` asks both | `ec80286` (2026-11-10) — the commit that introduced the test with this fixture; red ever since (`results/perf/BOOTIMAGE_CACHE.md` §6 reproduced it on a clean `2365512`) | no (test-side Java fixture) | **fixed, test now green** |
+| `acos-runtime` `display_manager_reply_round_trips_through_the_real_java_creators` | asserts the pre-W7 **carved** `DisplayInfo` app bounds `1080x2209`; W7b made `report` the default inset model, which reports `appBounds` as the full display `1080x2400` | **`ec0f08a`** (2026-11-14, "W7b: window insets default report (ADR-0026 #6)") | **yes — acos-wm + acos-services, intentional** | `#[ignore]` |
+| `acos-runtime` `add_to_display_as_user_returns_reference_frame_and_insets` | asserts the carved `outFrame (0,128,1080,2337)`; under `report` the app window is the full display and the bars are only *reported* as insets | **`ec0f08a`** | **yes — acos-wm** | `#[ignore]` |
+| `acos-runtime` `relayout_returns_a_valid_surface_control_and_reference_frames` | same: `frames.frame`/`surface` carved vs full display (`0,0,1080,2400`) | **`ec0f08a`** | **yes — acos-wm** | `#[ignore]` |
+| `acos-runtime` `tap_outside_every_window_is_a_structured_error` | a tap at `(5,5)` used to fall outside the carved window (frame starts at `y=128`); under `report` the window covers the whole display, so the tap legitimately hits it (`inject_tap` returns `Ok`) | **`ec0f08a`** | **yes — acos-wm / acos-services wms** | `#[ignore]` |
+| `acos-runtime` `list_scroll_button_moves_the_recycled_window` | the bounded vsync frame budget added for the V1 verify loop stops `AbsListView.smoothScrollToPosition` advancing inside the pump: the tap reports `state_changed` but the pump's tree still holds the old rows (it passed before only by chasing the animation to completion, 125 s) | **`8942278`** (2026-11-11, W191-A, "vsync frame budget"); documented in `results/v1/W191A.md` §4 | no (`acos-runtime/src/lifecycle.rs` + `acos-vm/src/natives/fwk_vsync.rs`, both legacy) | `#[ignore]` |
+| `acos-runtime` `dialogs_alert_opens_and_cancel_dismisses` | `AlertDialog`'s button-bar `Button` inflation dies in `AnimatorInflater.loadStateListAnimator` → `Resources.getAnimation` → `Resources$NotFoundException: Resource ID #0x0`: the theme attribute `View_stateListAnimator` does not resolve, so `0` reaches the real framework code. Legacy-VM resource/theme gap | **`ec80286`** (2026-11-10) as far as the record goes: W187-A saw it PASS (`results/app-matrix/W187A.md` §2a) and W191-A saw it fail at *its own* base `61decb5` (2026-11-11, `results/v1/W191A.md`), so the window is `52b40ef..de66a09` with `177fce3` (W198-A, "static RRO overlays applied in AssetManager", i.e. changes which *framework resource values* a theme lookup sees) the strong candidate; the frozen-VM tree could not be bisected commit-by-commit inside the budget (each step is a full `acos-vm` rebuild) | no (`acos-vm/src/natives/fwk_res.rs`; `acos-framework-natives` is a dependency of `acos-vm` only — `acos-art` does not use it) | `#[ignore]` |
 
 ### 2.1 `inflate_layout` — fixed, not ignored (test-only)
 
@@ -137,11 +137,11 @@ code — `crates/acos-wm/src/display.rs:28-47` (`ACOS_WM_INSETS=carve|report`,
 ADR reference: the commit itself names **ADR-0026 #6**; the enum's own doc says
 `Carve` is "pre-W7: the window manager subtracts the system bars from the frame" and
 `Report` is "AOSP: full-display window plus a reported `InsetsState`".
-W7 (`a6610a8`) introduced the switch with `Carve` still the default; **W7b (`18622e5`)**
+W7 (`3471fab`) introduced the switch with `Carve` still the default; **W7b (`ec0f08a`)**
 flipped the default to `Report` and re-blessed the shared-path expectations
 (`acos-services/tests/{displayinfo_api34,window_session_api34,window_session_framework_order,w32_dialog_window}.rs`,
 `acos-verify/src/display.rs`) — but not the frozen-VM tests in `crates/acos-runtime/tests/`,
-which had not been touched since 2026-11-10/11 (`40f075c`, `1041c21`). So the four
+which had not been touched since 2026-11-10/11 (`f1b0876`, `67f1589`). So the four
 geometry failures are exactly "the shared default moved, the legacy expectations did not".
 
 Consequences, stated plainly:
@@ -162,28 +162,28 @@ Consequences, stated plainly:
 ### 2.3 Ignore reasons (verbatim, as they render in `cargo test`)
 
 * wms `add_to_display_as_user_returns_reference_frame_and_insets`: *frozen legacy Rust VM:
-  asserts the pre-W7 carved outFrame (0,128,1080,2337); W7b (18622e5) made report the default
+  asserts the pre-W7 carved outFrame (0,128,1080,2337); W7b (ec0f08a) made report the default
   inset model, ADR-0026 #6, so the app window is the full display — see results/handoff/TESTHYG2.md*
 * wms `relayout_returns_a_valid_surface_control_and_reference_frames`: *frozen legacy Rust VM:
   asserts the pre-W7 carved ClientWindowFrames (frame 0,128,1080,2337, surface 1080x2209);
-  W7b (18622e5) made report the default inset model, ADR-0026 #6, so the window is the full
+  W7b (ec0f08a) made report the default inset model, ADR-0026 #6, so the window is the full
   display — see results/handoff/TESTHYG2.md*
 * input `tap_outside_every_window_is_a_structured_error`: *frozen legacy Rust VM: a tap at
-  (5,5) is inside the app window since W7b (18622e5) made report the default inset model
+  (5,5) is inside the app window since W7b (ec0f08a) made report the default inset model
   (ADR-0026 #6): the window is the full display and the bars are only reported as insets —
   see results/handoff/TESTHYG2.md*
 * display `display_manager_reply_round_trips_through_the_real_java_creators`: *frozen legacy
-  Rust VM: asserts the pre-W7 DisplayInfo app bounds 1080x2209; W7b (18622e5) made report the
+  Rust VM: asserts the pre-W7 DisplayInfo app bounds 1080x2209; W7b (ec0f08a) made report the
   default inset model (ADR-0026 #6), which reports appBounds as the full display 1080x2400 —
   see results/handoff/TESTHYG2.md*
 * app_matrix `list_scroll_button_moves_the_recycled_window`: *frozen legacy Rust VM: the
-  bounded vsync frame budget added in f0c9fdb (W191-A) stops
+  bounded vsync frame budget added in 8942278 (W191-A) stops
   AbsListView.smoothScrollToPosition advancing inside the pump; the tap reports state_changed
   while the tree still holds the old rows — see results/handoff/TESTHYG2.md*
 * app_matrix `dialogs_alert_opens_and_cancel_dismisses`: *frozen legacy Rust VM: AlertDialog's
   button-bar Button inflation throws Resources$NotFoundException Resource ID #0x0 from
   AnimatorInflater.loadStateListAnimator — the theme attr View_stateListAnimator is not
-  resolved, a legacy-VM resource/theme gap (open since 7248e31, 2026-11-10) — see
+  resolved, a legacy-VM resource/theme gap (open since ec80286, 2026-11-10) — see
   results/handoff/TESTHYG2.md*
 
 ---

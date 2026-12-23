@@ -1,6 +1,6 @@
 # MODA11Y3 — the service-facing interaction surface (steps 1 and part of 2)
 
-Branch `moda11y3` (from `moda11y2` = 2a08342d), 2026-11-16.
+Branch `moda11y3` (from `moda11y2` = 884bc26c), 2026-11-16.
 Worktree `.t3/worktrees/acos/t3-1914926f-51e00d0db3fd77f0`.
 
 ## Status
@@ -23,7 +23,7 @@ Nothing claims ART behaviour: no `acos verify` run was made on this branch.
 
 ## What landed
 
-### Step 1 — windows and node queries (`d3b6c7cc`)
+### Step 1 — windows and node queries (`8cc4a61e`)
 
 * `A11yState` now holds the LAYER1 window source
   (`Option<Arc<Mutex<crate::wms::WmsState>>>`, wired in
@@ -52,7 +52,7 @@ Nothing claims ART behaviour: no `acos verify` run was made on this branch.
 * `A11yState::interactions` records each relayed request (bounded 128) and the
   module report gains `windows[]` and `interactions[]`.
 
-### Step 2 (part) — `performAction` (`f8967384`)
+### Step 2 (part) — `performAction` (`6a53b2c6`)
 
 * `performAccessibilityAction` (8) relays code 6 with the node id, action id,
   the caller's `Bundle` (byte-forwarded with its binder objects via

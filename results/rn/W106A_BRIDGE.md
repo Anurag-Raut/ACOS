@@ -1,6 +1,6 @@
 # W106-A — RN legacy bridge: get past `getThemeFreeFunction`
 
-Worktree: `.cache/wt-w106a` (HEAD `6286d7d`), applied to `/home/user/acos`
+Worktree: `.cache/wt-w106a` (HEAD `575fe66`), applied to `/home/user/acos`
 with `git apply --check` + `git apply --binary` (patch `/tmp/w106a.patch`,
 `/tmp/w106a-dex.patch`). Not committed.
 

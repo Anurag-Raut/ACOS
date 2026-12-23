@@ -1,6 +1,6 @@
 # RECORD — ACOS v0.8.0 item D4 screen recording
 
-Branch: `v080/record` (merged `origin/release/0.8.0` at `e18b3bc2d`; post-merge tests re-run)
+Branch: `v080/record` (merged `origin/release/0.8.0` at `0e4050b47`; post-merge tests re-run)
 
 ## Summary
 
@@ -38,7 +38,7 @@ Fast observe latency (`acos_observe_tree {settle:"fast", max_nodes:5}` on counte
 
 | Build / state | p50 | min | max |
 |---|---:|---:|---:|
-| Pre-change release worktree build (`wt-rel`, commit `9bd392e26`), recording not present/off | 2.54 ms | 2.33 ms | 3.17 ms |
+| Pre-change release worktree build (`wt-rel`, commit `d415ca16b`), recording not present/off | 2.54 ms | 2.33 ms | 3.17 ms |
 | This branch, recording off | 2.73 ms | 2.38 ms | 4.27 ms |
 | This branch, recording never started (30 samples) | 2.75 ms | 2.29 ms | 3.44 ms |
 | This branch, before/after a start+tap+stop recording in the same session (10 samples each) | 2.58 -> 2.88 ms | 2.43 -> 2.55 ms | 4.46 -> 3.91 ms |
@@ -114,4 +114,4 @@ Observed manifest summaries after the fix:
 - MCP path (manual MCP stdio run, 3 taps, mp4 format, 3 subscribers? no: one recording): `{"recording_id":"rec-1797321977088-1","session_id":"rec_test","frame_count":16,"dropped":29,"duration_ms":2881,"fps":5.554,"variable_frame_rate":true,"stop_reason":"stopped","width":540,"height":1200}` and mp4 exists (7364 bytes). The `s_record` manifest with 1 frame and `stop_reason: "max_frames"` in the integration test is the deliberate `max_frames: 1` auto-stop sub-test, not the 3-tap recording.
 - Negative twin `scenarios/negative/record-impossible-frames.yaml`: manifest frame_count 7, duration 1754 ms; step fails exactly `ASSERTION_FAILED` with `record stop: frames 7 < min_frames 99`.
 
-Post-round-2 rerun (after merging `origin/release/0.8.0` at `4e9deca1b`): CLI 405, verify 228, protocol 125 + schemas 2, MCP lib 106, MCP record 3, docs/guide/documentation_args 1/14/4, modules_doc 2, check-layout ok; scenarios record-counter pass, record-impossible-frames expected ASSERTION_FAILED, record-double-start expected INVALID_ARGUMENT, counter/a11y-overlay-drag/tree-cap pass.
+Post-round-2 rerun (after merging `origin/release/0.8.0` at `e31d40529`): CLI 405, verify 228, protocol 125 + schemas 2, MCP lib 106, MCP record 3, docs/guide/documentation_args 1/14/4, modules_doc 2, check-layout ok; scenarios record-counter pass, record-impossible-frames expected ASSERTION_FAILED, record-double-start expected INVALID_ARGUMENT, counter/a11y-overlay-drag/tree-cap pass.

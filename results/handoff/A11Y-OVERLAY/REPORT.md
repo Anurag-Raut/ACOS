@@ -48,7 +48,7 @@ follow-up below.
    2 MiB send succeeded and must fail. Risk left: a 2 MiB extra reaches the framework as
    `RuntimeException(cause TransactionTooLargeException)` as on a device for `startActivity`; other
    call sites are not enumerated.
-3. **OV9 (RefApp).** PR #45 is not merged. I merged `origin/fix/main-red-scenarios` (ba12477cd) into a
+3. **OV9 (RefApp).** PR #45 is not merged. I merged `origin/fix/main-red-scenarios` (0b54e63fa) into a
    throwaway local branch (`tmp-ov9`, never pushed, deleted) and ran with my branch's build:
    `refapp-bubble-overlay` **pass** (28 steps), `refapp-word-lookup` **pass** (64 steps), `a11y-probe`
    **pass** (15 steps, installed=2 from PR #45). The cached RefApp APK (f344272) was used, not
@@ -153,7 +153,7 @@ shared connection node released the whole accessibility reference ledger (it bro
 the node is now removed without releasing the shared ledger). `moda11y6_windows_changed` now expects
 the record seal word `1`.
 
-## Final verification (review round, merged with origin/main 1bca7951d)
+## Final verification (review round, merged with origin/main 0f1f9134d)
 
 Pass: `a11y-overlay-{basic,foreign-read,large-tree,callback-too-large,events,filtered,drag,screenshot,unbind,second-service,bad-token,too-large,service-death}`;
 `a11y-probe` (3 runs), `a11y-screenshot-wrap`, `a11y-names`, `refapp-bubble-overlay`, `refapp-word-lookup`,

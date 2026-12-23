@@ -1,6 +1,6 @@
 # METRO1 — an RN debug app fetches its JS from host Metro (v0.5.0 step 1)
 
-**Branch** `metro1` (from `modules` `aaf518bf8`). **Status: PARTIAL** — the
+**Branch** `metro1` (from `modules` `4499fced4`). **Status: PARTIAL** — the
 network leg is proven on real ART (a debug RN 0.81 app in an ACOS session fetched
 its bundle from a Metro dev server on the host and rendered the bundle's text);
 the reload leg is *delivered but not shown*: the new JS context runs, but the view

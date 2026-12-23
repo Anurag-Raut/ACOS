@@ -15,7 +15,7 @@ Files written (all inside this agent's ownership):
   agent's files. No commit.
 
 > Naming: `results/art-runtime/V3.md` already holds the vsync work (commit
-> `1b5c3a6`). This is a different workstream, so it is written here as
+> `0a2359c`). This is a different workstream, so it is written here as
 > `V3-session-loop.md` to avoid overwriting committed evidence.
 
 ## 0. Acceptance

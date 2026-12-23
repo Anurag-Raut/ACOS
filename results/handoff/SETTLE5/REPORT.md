@@ -1,6 +1,6 @@
 # SETTLE5 — settle under concurrency: what `probe-floor` actually means
 
-Branch `settle5` from `rel-030` `7168439c`. One commit (`07b01dd6`, plus this
+Branch `settle5` from `rel-030` `85937f42`. One commit (`60055ec4`, plus this
 report's evidence). Test env: private `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET`,
 `ACOS_VIEW_TEST_DIR` (see §7), every ART run inside
 `tools/art-runtime/run-exclusive.sh -- tools/guarded.sh`.
@@ -240,7 +240,7 @@ cargo test --release --offline -p acos-art -p acos-verify -p acos-cli
 `acos-art` 159 lib + 3 probe-channel + integration targets, `acos-verify` 89+29,
 `acos-cli` 191 bin + every integration target: **green** in two full runs, with
 two environment-bound exceptions, neither caused by this branch (it touches no
-`acos-cli` code — `git diff --stat 7168439c..HEAD` is 7 files, 628+/18-):
+`acos-cli` code — `git diff --stat 85937f42..HEAD` is 7 files, 628+/18-):
 
 * `live_registry::scratch_tests::the_test_scratch_root_leaves_room_for_a_unix_socket`
   fails when `ACOS_VIEW_TEST_DIR` is `$WT/.cache/lv` (this worktree's 57-byte path

@@ -1,6 +1,6 @@
 # TESTFLAKE — v0.3.0 test hygiene: two isolation bugs, fixed at the cause
 
-Branch `testflake` from `rel-030` `0e3719bf`. Test env for every run: private
+Branch `testflake` from `rel-030` `6a9d8d64`. Test env for every run: private
 `ACOS_RUNTIME_DIR=$WT/.cache/tfrt` **and** `ACOS_SESSION_SOCKET=$WT/.cache/tfrt/session.sock`
 (the standard harness env — see §1, it is what the flake was), plus
 `ACOS_FONT_DIR`, `CARGO_PROFILE_{DEV,TEST}_DEBUG=0`, `CARGO_INCREMENTAL=0`,

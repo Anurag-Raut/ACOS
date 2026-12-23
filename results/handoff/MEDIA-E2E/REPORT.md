@@ -1,6 +1,6 @@
 # MEDIA-E2E: end-to-end media playback (plan slices M4b, M5, M6, M7, M8)
 
-Branch `feat/media-playback-e2e`, based on `main` 68d3d5b3a (M1, M2, M3a, M3b and M4a were already merged).
+Branch `feat/media-playback-e2e`, based on `main` 13245bebb (M1, M2, M3a, M3b and M4a were already merged).
 Everything below ran on real ART (`acos verify --engine art`, API 34 x86_64), debug build, one host (32 cores).
 
 ## What now works
@@ -40,7 +40,7 @@ Everything below ran on real ART (`acos verify --engine art`, API 34 x86_64), de
 | `media-surfacetexture-gles` | pass | pass |
 | `negative/media-off-wrong`, `media-scripted-label-wrong`, `media-corrupt-bitstream-wrong`, `media-drm-unsupported-wrong`, `media-textureview-wrong` | fail | all fail with `ASSERTION_FAILED` for the stated reason |
 
-Regression set, branch vs `origin/main` 68d3d5b3a (same host, separate worktree/build, 3 runs each for `hello-views`):
+Regression set, branch vs `origin/main` 13245bebb (same host, separate worktree/build, 3 runs each for `hello-views`):
 
 | Scenario | branch | main |
 |---|---|---|
@@ -72,7 +72,7 @@ ExoPlayer drops late frames by design, so fewer than 20 rendered frames is expec
 
 ## v0.7.0 video framing check
 
-On `c9650886d`, the decoder supplied a 64×64 crop inside a 128×64 YV12 buffer.
+On `12cec5260`, the decoder supplied a 64×64 crop inside a 128×64 YV12 buffer.
 C1 used the crop for both sampling and placement, leaving half of the 256×256
 SurfaceView transparent. The previous scenario sampled the controls above it.
 Checking both halves of the video failed on the original build, with only one

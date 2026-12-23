@@ -1,6 +1,6 @@
 # PHONE — handoff (PHONE-REF-1)
 
-Branch `phone-ref-1` (base `3e11d9c`). Full report: `results/phone/PHONE-REF-1.md`.
+Branch `phone-ref-1` (base `d934273`). Full report: `results/phone/PHONE-REF-1.md`.
 Experiment entry: `EXPERIMENTS.md` E13.14 (renumbered at integration; E13.9 is GR4).
 
 ## What this track delivered
@@ -53,7 +53,7 @@ Experiment entry: `EXPERIMENTS.md` E13.14 (renumbered at integration; E13.9 is G
 
 ## Caveats
 
-* ACOS numbers are from `3e11d9c`; `main` moved to `863def1` during the track
+* ACOS numbers are from `d934273`; `main` moved to `79f996a` during the track
   and nothing was rebased.
 * RefApp's x86_64 APK versionCode could not be read on this host (no
   `aapt`/`aapt2`; `acos inspect` does not report it). The build difference rests

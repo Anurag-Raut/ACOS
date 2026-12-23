@@ -1,8 +1,8 @@
 # MODLOC2 — `modloc` into `modules`: one module-control path, a deadline-driven peer
 
-Branch `modloc2`, created from `modules` @ `cfed3eea` (MODTAIL2's single module
-control path), `modloc` @ `b29fe364` merged in, then `modules` merged back twice
-(`575c19d7` = MODTAIL3 + MODA11Y5, and `9eb1b8ee` = MODNOTIF5 notifications/
+Branch `modloc2`, created from `modules` @ `e21d2577` (MODTAIL2's single module
+control path), `modloc` @ `13ccceca` merged in, then `modules` merged back twice
+(`0c3bd6d9` = MODTAIL3 + MODA11Y5, and `017a2166` = MODNOTIF5 notifications/
 permissions/PendingIntent senders) so the branch fast-forwards. Implementation
 only; the orchestrator reviews and merges.
 
@@ -36,7 +36,7 @@ fixture, the how-to) is kept and ported.
 | 14 | `tools/build-apps.sh` | `tail-probe` (MODTAIL2) vs `location-probe` (modloc) | both fixtures are built. |
 | 15 | `crates/acos-services/src/modules/mod.rs` | module list | `accessibility, biometric, bluetooth, location, notifications, permissions, sensors, tail_stubs, telephony, vibrator`. |
 
-**Second merge (`modules` @ `9eb1b8ee`, MODNOTIF5):** two conflicts, both from
+**Second merge (`modules` @ `017a2166`, MODNOTIF5):** two conflicts, both from
 MODNOTIF5's `ModuleManifest.replaces` (a module may only take a `core` name over
 when its manifest declares it):
 

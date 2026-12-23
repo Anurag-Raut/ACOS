@@ -1,6 +1,6 @@
 # HUMANVIEW1 Report — Interactive `acos view`
 
-**Branch:** `humanview` (from `v0.4.1` / `40389d8a7`, PR #6 open, not merged)
+**Branch:** `humanview` (from `v0.4.1` / `e645c6b02`, PR #6 open, not merged)
 **Decision:** ADR-0033 (`DECISIONS.md`) amends ADR-0027 §5
 **Spec:** `docs/HUMAN_VIEW_SPEC.md`
 **Status:** Automated CP1–CP5 + Fix Rounds 1–3 + Live T3 & Playwright Browser E2E + Fix Round 4 (CodeRabbit PR #6 review fixes) complete; **Owner one-time RefApp check** remains manual (runbook in §7).
@@ -11,15 +11,15 @@
 
 | CP | Commit | Pushed | Summary |
 |---|---|---|---|
-| Spec | `aa6579dea` | yes | `docs/HUMAN_VIEW_SPEC.md` baseline |
-| CP1 | `b64240dca` | yes | Port `source` labels (`agent`/`panel`), verify-run `watch_only`, `device_name`, and `panel_*` dispatch |
-| CP2 | `83f8e5d99` | yes | Hub RFC 6455 `/api/input/<id>` WebSocket, Host/token/cap enforcement, ordered per-session worker, keycodes, disconnect `cancel`, live tests |
-| CP3 | `8747ab7d9` | yes | Interactive page UI (`page.rs`), pointer→touch stream, wheel→scroll, keyboard→text/key, Back/Home/Recents/Rotate toolbar, verify banner, upstream upgrade/revert |
-| CP4 | `896003a19` | yes | Producer rate-limiter fix on empty polls, 1.0× direct copy (`rgb_scratch`/`encode_scratch` reuse), interactive upgrade to 1.0× PNG @ 30 fps, latency harness (`humanview_cp4.rs`), 4-rep A/B & idle-CPU benchmarks |
-| CP5 | `57882cacb` | yes | ADR-0033 (`DECISIONS.md`), doc updates (`LIVE_VIEW.md`, `AGENT_GUIDE.md`, `MCP.md`, `README.md`, `docs/internals/{decisions,overview}.md`, `HUMAN_VIEW_SPEC.md`), `results/handoff/HUMANVIEW1/REPORT.md` |
-| Fix 1 | `8867ae192` | yes | Immediate MJPEG closing boundary flush, `<canvas>` post-`load` reader + DOM-stable hub grid for T3 preview, deterministic rate-limiter test, `has_home` plumbing, detach frame clear (§8) |
-| Fix 2 | `67af8e877` | yes | Documented `has_home` in `LIVE_VIEW.md` and stopped infinite 400 ms frame retries on ended sessions (§9) |
-| Fix 3 | `f9b903d28` | yes | Keyed compositor `BufferCache` by `(token, id)` with `uncacheBuffers` and process-death release (§10) |
+| Spec | `0d728d2a9` | yes | `docs/HUMAN_VIEW_SPEC.md` baseline |
+| CP1 | `7ddb0d384` | yes | Port `source` labels (`agent`/`panel`), verify-run `watch_only`, `device_name`, and `panel_*` dispatch |
+| CP2 | `e247bd515` | yes | Hub RFC 6455 `/api/input/<id>` WebSocket, Host/token/cap enforcement, ordered per-session worker, keycodes, disconnect `cancel`, live tests |
+| CP3 | `17e35b0e6` | yes | Interactive page UI (`page.rs`), pointer→touch stream, wheel→scroll, keyboard→text/key, Back/Home/Recents/Rotate toolbar, verify banner, upstream upgrade/revert |
+| CP4 | `af9a574e5` | yes | Producer rate-limiter fix on empty polls, 1.0× direct copy (`rgb_scratch`/`encode_scratch` reuse), interactive upgrade to 1.0× PNG @ 30 fps, latency harness (`humanview_cp4.rs`), 4-rep A/B & idle-CPU benchmarks |
+| CP5 | `8fba8a7c9` | yes | ADR-0033 (`DECISIONS.md`), doc updates (`LIVE_VIEW.md`, `AGENT_GUIDE.md`, `MCP.md`, `README.md`, `docs/internals/{decisions,overview}.md`, `HUMAN_VIEW_SPEC.md`), `results/handoff/HUMANVIEW1/REPORT.md` |
+| Fix 1 | `d4dd032f1` | yes | Immediate MJPEG closing boundary flush, `<canvas>` post-`load` reader + DOM-stable hub grid for T3 preview, deterministic rate-limiter test, `has_home` plumbing, detach frame clear (§8) |
+| Fix 2 | `bdae261c9` | yes | Documented `has_home` in `LIVE_VIEW.md` and stopped infinite 400 ms frame retries on ended sessions (§9) |
+| Fix 3 | `b605dcb45` | yes | Keyed compositor `BufferCache` by `(token, id)` with `uncacheBuffers` and process-death release (§10) |
 | Fix 4 | *(this commit)* | yes | CodeRabbit PR #6 review fixes (11 Majors + Minors + pre-PR notes) and tightened live tests (§11) |
 
 ---
@@ -92,7 +92,7 @@ Measured on `counter.apk` (`1080x2400` PNG @ `30` fps over `/api/input/<id>` + `
 ### 4.2 Parity Benchmarks: `humanview` vs `v0.4.1` (4 Interleaved Reps)
 
 Run via `tools/bench/acos_bench.py --phase latency,memory --reps 1 --fast-reps 40 --animations on` alternating `v041` (`sha256:0c3a2815...`) and `humanview` (`sha256:d5107341...`), 4 reps each, pooled into `.cache/cp4-bench/{v041,humanview}-baseline.json` and compared with `acos_bench.py --compare` + `tools/bench/ab-compare.py`:
-- **Provenance note:** the `humanview` binary (`d5107341...`) was compiled cleanly from the CP4 working tree before commit `896003a19` was recorded, so the generated JSON metadata stamps `HEAD = 8747ab7d9e87` while testing the CP4 code. In `v041` rep 4 memory phase, host load spiked briefly (`load1 = 4.280`, flagged `noisy: yes`; `humanview` had `0/8` noisy phases).
+- **Provenance note:** the `humanview` binary (`d5107341...`) was compiled cleanly from the CP4 working tree before commit `af9a574e5` was recorded, so the generated JSON metadata stamps `HEAD = 17e35b0e6bf5` while testing the CP4 code. In `v041` rep 4 memory phase, host load spiked briefly (`load1 = 4.280`, flagged `noisy: yes`; `humanview` had `0/8` noisy phases).
 - **Overall verdict:** `compare_rc = 0` (**within-noise** across all 32 tracked metrics) and `ab_rc = 0` (**within-noise** across all 4 fast-settle lattice metrics).
 
 #### Selected Old-Gate Medians (all 32 metrics `within-noise`)

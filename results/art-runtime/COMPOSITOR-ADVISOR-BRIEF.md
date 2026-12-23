@@ -1,6 +1,6 @@
 # Compositor direction: advisor brief (status as of 2026-11-12 05:18 UTC; Spike A update 05:55)
 
-> **CORRECTION 06:0x UTC: W54 found the real dialog cause** (`b845e8e`). It was **not** C1
+> **CORRECTION 06:0x UTC: W54 found the real dialog cause** (`117b078`). It was **not** C1
 > and **not** `destinationFrame`; Spike B's hypothesis is rejected for this bug. The
 > trace shows `destination_frame` == the buffer size, crop empty and matrix identity.
 > ACOS's **WMS** (the system_server role) ignored `LayoutParams.surfaceInsets`:
@@ -12,7 +12,7 @@
 > **Implication: neither B1 nor A1 would have prevented this bug.** It sits in our
 > WMS reimplementation, not the compositor.
 >
-> **UPDATE 05:55 UTC: Spike A is DONE** (`c3cd99c`, `results/art-runtime/SPIKE-A.md`). §5's
+> **UPDATE 05:55 UTC: Spike A is DONE** (`8644ce7`, `results/art-runtime/SPIKE-A.md`). §5's
 > "Spike A" section below describes the plan; these are the results.
 > - The stock `surfaceflinger` **boots headless and stays alive** with the ACOS binder
 >   driver + peer, the ACOS memfd gralloc shim and a **226-line fake EGL/GLES**
@@ -67,7 +67,7 @@
 ## 2. Why this question came up
 C1 keeps diverging from stock placement semantics, and each divergence has been
 hand-fixed:
-- **W42** (fixed, `22f82ed`): after Back, the destroyed Activity's last frame stayed
+- **W42** (fixed, `08a2457`): after Back, the destroyed Activity's last frame stayed
   on screen.
 - **W54** (in progress): on `form-validation`, the "Success" AlertDialog's
   **pixels** are drawn about 126 px too far right and clipped at the right and
@@ -115,7 +115,7 @@ Recorded in `docs/decisions/2026-11-12-compositor-spikes.md`.
 
 ## 5. Spikes: which ran and which did not
 
-### Spike B: reuse SurfaceFlinger's layer-placement logic inside C1 — DONE (05:12 UTC, `1028d10`)
+### Spike B: reuse SurfaceFlinger's layer-placement logic inside C1 — DONE (05:12 UTC, `f14dad3`)
 Report: `results/art-runtime/SPIKE-B.md`; evidence in `results/art-runtime/evidence/SPIKE-B/`.
 - **Linking the FrontEnd library whole is infeasible.** Its 6 translation units
   pull in Layer/HWC2/HAL/TimeStats/perfetto/renderengine/composer3 AIDL/libbinder.

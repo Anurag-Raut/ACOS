@@ -1,12 +1,12 @@
 # MERGEFIX — the two ART regressions the v0.4.0 merge introduced
 
-Branch `mergefix` from `modules` @ `b7cd7ce9` (the merge of `main`/v0.3.0 into
+Branch `mergefix` from `modules` @ `7ce0e841` (the merge of `main`/v0.3.0 into
 `modules`). Both regressions are fixed at their cause, with a test that fails
 before the change and passes after.
 
 ## 1. `mproc3-two-process` — `wait_for id=="finish"` timed out (cross-process top)
 
-**Symptom** (reproduced on `b7cd7ce9`, `before/mproc3-two-process/`): step 3
+**Symptom** (reproduced on `7ce0e841`, `before/mproc3-two-process/`): step 3
 `wait_for` timed out after 30 s; the served tree was proc-a's (`package:
 dev.acos.fixtures.proca`, every node `visible:false`) even though proc-b had
 resumed and its window was the top one, and no `AcosProcB` line ever reached the
@@ -62,7 +62,7 @@ parents (`assertions::ordered_log_match`: one monotonic cursor over a single log
 snapshot; `ordered: true` is the default). The semantics that differed is the
 **scope** (`executor::log_scope_start`):
 
-| | modules (`7ad8dcb0`) | main / v0.3.0 (LOOPERWAKE `381ec7ad`) |
+| | modules (`e8fea836`) | main / v0.3.0 (LOOPERWAKE `416d5601`) |
 |---|---|---|
 | `since_previous_step: false` (default: one snapshot for the whole scenario) | wait judged the **per-step window**, assertion the **whole stream** | wait judges exactly the assertion's slice |
 | `since_previous_step: true` | previous step's start | previous step's start |
@@ -131,7 +131,7 @@ tree. Recorded as a pre-existing flake in the WebView content tap, not a
 regression of this change (nothing here touches WebView or input delivery).
 
 ### Before/after
-`before/` holds the two failing envelopes on `b7cd7ce9` (same binaries' tree
+`before/` holds the two failing envelopes on `7ce0e841` (same binaries' tree
 before the two fixes): `a11y-probe` step 14 `assert_log`, `mproc3-two-process`
 step 3 `wait_for` timeout.
 

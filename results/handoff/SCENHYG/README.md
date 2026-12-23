@@ -1,6 +1,6 @@
 # SCENHYG — the scenario corpus and the release gate, made honest
 
-Branch `scenhyg` from `modules` @ `45a1feab`. Worktree
+Branch `scenhyg` from `modules` @ `2306c090`. Worktree
 `/home/user/.t3/worktrees/acos/t3-aa065f95-064e8d2a8d945bad`; target
 `.cache/scenhyg-target`; private `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET`
 (`.cache/rt-scenhyg`), `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`; every ART run through
@@ -163,7 +163,7 @@ deleted after the analysis, `run1`'s analysis is quoted below).
 
 | runs | tree | result |
 |---|---|---|
-| 1–10 | `modules` @ 45a1feab | **4/10 failed** |
+| 1–10 | `modules` @ 2306c090 | **4/10 failed** |
 | 11–20 | + no frame pull between a gesture's phases (`View::tap`/`View::touch`) | **3/10 failed** |
 | 21–30 | + a non-final touch phase waits 150 ms for the CDP reply, not 2 s | **2/10 failed** |
 

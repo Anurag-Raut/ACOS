@@ -1,10 +1,10 @@
-# 05ba66b base (a) vs FB3 final 57c3c91 (b) -- lattice-aware A/B (PERF-REL3)
+# e8916bf base (a) vs FB3 final 06293e3 (b) -- lattice-aware A/B (PERF-REL3)
 
-Arms: 05ba66b base (a) = 3 file(s) [05ba66b, 05ba66b, 05ba66b]; FB3 final 57c3c91 (b) = 3 file(s) [57c3c91, 57c3c91, 57c3c91]
+Arms: e8916bf base (a) = 3 file(s) [e8916bf, e8916bf, e8916bf]; FB3 final 06293e3 (b) = 3 file(s) [06293e3, 06293e3, 06293e3]
 
 ## 1. Old gate -- medians of per-rep p50s (unchanged rule)
 
-| metric | 05ba66b base (a) | FB3 final 57c3c91 (b) | delta | delta % | threshold | verdict |
+| metric | e8916bf base (a) | FB3 final 06293e3 (b) | delta | delta % | threshold | verdict |
 |---|---:|---:|---:|---:|---:|---|
 | M4 warm launch (strict) | 305.98 | 306.28 | 0.30 | +0.1% | ±5.00% / 2.00 | within-noise |
 | M4 warm launch (fast) | 155.72 | 155.62 | -0.10 | -0.1% | ±5.00% / 2.00 | within-noise |
@@ -24,7 +24,7 @@ Arms: 05ba66b base (a) = 3 file(s) [05ba66b, 05ba66b, 05ba66b]; FB3 final 57c3c9
 
 ## 2. Pooled 5 %-trimmed mean, and 3. frame-slot shares
 
-| metric | n 05ba66b base (a)/FB3 final 57c3c91 (b) | 05ba66b base (a) trimmed | FB3 final 57c3c91 (b) trimmed | delta | delta % | frame ms | first slot 05ba66b base (a)/FB3 final 57c3c91 (b) | slot shares 05ba66b base (a) | slot shares FB3 final 57c3c91 (b) | verdict |
+| metric | n e8916bf base (a)/FB3 final 06293e3 (b) | e8916bf base (a) trimmed | FB3 final 06293e3 (b) trimmed | delta | delta % | frame ms | first slot e8916bf base (a)/FB3 final 06293e3 (b) | slot shares e8916bf base (a) | slot shares FB3 final 06293e3 (b) | verdict |
 |---|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|
 | M4 warm launch (fast) | 60/60 | 161.47 | 158.85 | -2.62 | -1.6% | 16.39 | 55%/58% | 0:55% 1:42% 2:3% | 0:58% 1:35% 2:5% 3:2% | within-noise |
 | M6 reset -> first correct screen (fast) | 60/60 | 201.97 | 202.18 | +0.21 | +0.1% | 16.67 | 3%/2% | 0:3% 1:48% 2:48% | 0:2% 1:48% 2:48% 3:2% | within-noise |

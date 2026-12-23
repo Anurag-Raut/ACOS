@@ -1,6 +1,6 @@
 # GLSPIKE2 — ANGLE on SwiftShader's CPU Vulkan ICD in the guest: what it cost and where it stops
 
-Branch `glspike2` (resumed from the WIP commit `2bfdab62`, base `01bbf963` =
+Branch `glspike2` (resumed from the WIP commit `41c1bd9d`, base `7306803b` =
 GLSPIKE on `a11ypace 73879689`). Worktree
 `.t3/worktrees/acos/t3-0a36d654-309dea7bb20cf030`, 2026-11-18. Private
 `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET` under `.cache/glspike2-run`,
@@ -165,8 +165,8 @@ days, a documented image deviation).
   both on the *same* pre-existing failure class:
   `expected text exactly "Increment", got text "INCREMENT"` (the theme's
   all-caps label). **Pre-existing, proved**: with my two files stashed (the
-  unmodified branch tip `2bfdab62`) the counter run fails identically
-  (`.cache/probe/counter-base/verdict.json`), and the *older* 01bbf963 binary
+  unmodified branch tip `41c1bd9d`) the counter run fails identically
+  (`.cache/probe/counter-base/verdict.json`), and the *older* 7306803b binary
   passes 15/15 on the same APK/scenario/sysroot. It is the shared sysroot's
   theme/framework state that a freshly built binary sees, not this change
   (which touches nothing on the flag-off path).
@@ -206,7 +206,7 @@ Per-session peak from the run's own cgroup (`memory.peak`,
    Nothing in the GLES code changed for the `angle` arm. Any agent measuring a
    GL/loader path on the shared sysroot should run one throwaway session first
    and check `props print` *in the guest* before recording a wall.
-2. The all-caps label failure (§5) is live on `2bfdab62` for freshly built
+2. The all-caps label failure (§5) is live on `41c1bd9d` for freshly built
    binaries — it will make `a11y-probe`/`counter` look red for every agent that
    rebuilds right now. Worth a fix in the theme/resource path (not this track).
 

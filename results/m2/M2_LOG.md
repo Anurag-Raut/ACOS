@@ -775,7 +775,7 @@ The M2 gate test stays `#[ignore]`d with the current exact reason
 
 ## 7. W26-A: DisplayInfo reply, APEX boot classpath, M2 chain natives
 
-HEAD `40f075c`. The two cross-scope blockers recorded in §3 are fixed, and the
+HEAD `f1b0876`. The two cross-scope blockers recorded in §3 are fixed, and the
 gate now reaches a new, precise blocker.
 
 ### 7.1 `IDisplayManager` replies are real framework parcelables
@@ -893,7 +893,7 @@ Edited: `crates/acos-services/src/display.rs` (served-value cache),
 
 # W29-A session — M2 chain: `Application.onCreate` reached; launch into `performLaunchActivity`/`PhoneWindow`
 
-Started at `1cc85a3`; the tree later advanced to `da35f21`. The `setxattr`
+Started at `b7100e0`; the tree later advanced to `8bd1e49`. The `setxattr`
 blocker in §7 is cleared, and the chain now runs
 `ApplicationThread.bindApplication` → `Application.onCreate`
 (`app_created=true`) and the `ClientTransaction` launch into
@@ -1190,14 +1190,14 @@ whatever native it names.
 * At the time of writing the shared worktree did not compile: a concurrent
   agent's in-progress `crates/acos-vm/src/exec.rs` has `apply_sign` private,
   `Program.field_refs` missing and a non-exhaustive `Op` match. All test
-  evidence above was collected in a clean `git worktree` at HEAD (`ccd7ee7`)
+  evidence above was collected in a clean `git worktree` at HEAD (`73f3af4`)
   with only this change applied.
 * `crates/acos-vm/tests/res_natives.rs` fails at HEAD (`resolve=false` vs the
   expected `resolve=true`); it is untouched by this change and pre-existing.
 
 ## W40-A — launch diagnostics, ICU data path, per-APK PMS, content-provider arg order
 
-Worked in a clean `git worktree` of HEAD (`66e4232`) at
+Worked in a clean `git worktree` of HEAD (`4687540`) at
 `~/Projects/acos-w40a` with `CARGO_TARGET_DIR=.cache/target-w40a`,
 `CARGO_PROFILE_DEV_DEBUG=0`; the shared tree's W39-A `exec.rs` WIP was not
 touched. Evidence commands below use
@@ -1312,7 +1312,7 @@ recorded `IActivityManager.getContentProvider` case was corrected to the real
 inflates a compiled fixture layout under the VM. A full `*`-fixture pass is
 blocked by two non-res subsystems (`EditText`'s ICU break-iterator data and
 `Button`'s framework drawable XML).** All work is on a clean `git worktree` of
-HEAD `66e4232`; the diff was copied back only after `git apply --check` passed.
+HEAD `4687540`; the diff was copied back only after `git apply --check` passed.
 
 ## What changed
 
@@ -1376,7 +1376,7 @@ break-iterator roots are seeded like `acos-runtime`'s
 ## Evidence
 
 ```sh
-# clean worktree of HEAD 66e4232, CARGO_TARGET_DIR=.cache/target-w43a,
+# clean worktree of HEAD 4687540, CARGO_TARGET_DIR=.cache/target-w43a,
 # CARGO_PROFILE_DEV_DEBUG=0, via tools/guarded.sh
 cargo test -p acos-vm --test res_natives --test inflate_layout   # 2 + 1 pass
 cargo test -p acos-framework-natives                             # all pass
@@ -1396,7 +1396,7 @@ tools/diff-dexprogs.sh --corelib real                            # 27 pass / 0 f
 
 # W51-A session — content-provider holder binder, Settings reads, Path.approximate
 
-Base: clean worktree of HEAD `ad2ba9b` (includes W52-A `runtime/src/ams_java.rs`,
+Base: clean worktree of HEAD `43bc5c1` (includes W52-A `runtime/src/ams_java.rs`,
 W43-A resources, W49-A sqlite) at `~/Projects/acos/.cache/wt-w51a`, with
 `CARGO_TARGET_DIR=.cache/target-w51a`, `CARGO_PROFILE_DEV_DEBUG=0`, via
 `tools/guarded.sh`. W52-A had already materialised `ProviderInfo` /
@@ -1531,7 +1531,7 @@ itself (`setContentView`). Before this session it stopped inside
 
 # W60-A session — `nativeRetrieveAttributes` chases `@resid` (framework ComplexColor XML)
 
-Base: clean git worktree of HEAD `ad9c978` at `.cache/wt-w60a`, with
+Base: clean git worktree of HEAD `95b73eb` at `.cache/wt-w60a`, with
 `CARGO_TARGET_DIR=.cache/target-w60a`, `CARGO_PROFILE_DEV_DEBUG=0`, via
 `tools/guarded.sh`. The W51-A blocker was root-caused to the **wrong native**:
 `Resources.obtainAttributes` with a null theme (exactly what
@@ -1572,7 +1572,7 @@ the retrieve path, not a color-specific one.
 
 ## Evidence
 
-Before (HEAD `ad9c978`, same `acos launch`):
+Before (HEAD `95b73eb`, same `acos launch`):
 
 ```
 [    blocked] activity_on_create
@@ -1670,8 +1670,8 @@ linear `FieldOp` list cannot represent the three presence branches. It is a
 
 # W65-A session — conditional parcelable codec + `@null` theme reference
 
-Base: clean git worktree of HEAD `00a429b` (W47-A render landed; the brief's
-`fcfa346` base moved) at `.cache/wt-w65a`, with
+Base: clean git worktree of HEAD `3fde986` (W47-A render landed; the brief's
+`5ec53f2` base moved) at `.cache/wt-w65a`, with
 `CARGO_TARGET_DIR=.cache/target-w65a`, `CARGO_PROFILE_DEV_DEBUG=0`, via
 `tools/guarded.sh`. Two blockers were closed, both on the `counter` launch path.
 
@@ -1733,7 +1733,7 @@ whose target id is `0` (`@null`/`?null`) as `TYPE_NULL` in both the
 
 ## Evidence
 
-Before (HEAD `00a429b`):
+Before (HEAD `3fde986`):
 
 ```
 [    blocked] activity_on_create
@@ -1954,7 +1954,7 @@ resolved `TYPE_REFERENCE` to its concrete color the way `fill_outputs` does.
 
 # W110-A session — `nativeResolveAttrs` reference chasing + static `nativeAsset*` ABI
 
-Worktree: clean HEAD `d18f066`, `CARGO_TARGET_DIR=.cache/target-w110a`,
+Worktree: clean HEAD `829bf27`, `CARGO_TARGET_DIR=.cache/target-w110a`,
 `CARGO_PROFILE_DEV_DEBUG=0`. No commits.
 
 ## Bottom line
@@ -2069,8 +2069,8 @@ duplicate; the `theme.rs` fix here is the `resolve_attrs` part only. W104-A's
 
 ## Copy-back
 
-Main advanced to `2392dcd` (W105-A parcelable/session-handler commit) while this
-session ran. The patch was generated from the `d18f066` worktree, applied to
+Main advanced to `62228fd` (W105-A parcelable/session-handler commit) while this
+session ran. The patch was generated from the `829bf27` worktree, applied to
 main with `git apply` (clean), and re-confirmed there:
 
 * `cargo test -p acos-framework-natives --test xmlblock_diff` -> 6/6;
@@ -2081,7 +2081,7 @@ The worktree and its `target-w110a` scratch were deleted after the copy-back.
 
 # W116-A session — services replies decode in real Java; main-looper quit; first-traversal gap
 
-Worktree: clean HEAD `b9a778a`, `CARGO_TARGET_DIR=.cache/target-w116a`,
+Worktree: clean HEAD `f58bdcb`, `CARGO_TARGET_DIR=.cache/target-w116a`,
 `CARGO_PROFILE_DEV_DEBUG=0`. No commits. Owned files only
 (`acos-runtime::{lifecycle,wms_java}`, `acos-services`); W104-A's in-progress
 `ImageDecoder` natives were applied **temporarily** to the worktree to reach
@@ -2194,7 +2194,7 @@ does not fire; see the blocker above.
 
 # W118-A session — lifecycle driver pumps the looper with virtual time; first vsync + traversal
 
-Worktree: clean HEAD `17f9c42`, `CARGO_TARGET_DIR=.cache/target-w118a`,
+Worktree: clean HEAD `3212b0b`, `CARGO_TARGET_DIR=.cache/target-w118a`,
 `CARGO_PROFILE_DEV_DEBUG=0`. No commits. Owned files only
 (`acos-runtime/src/lifecycle.rs`, `acos-vm/src/natives/looper.rs`,
 `acos-vm/src/natives/os_clock.rs`, `acos-vm/src/vm.rs`, display natives
@@ -2215,7 +2215,7 @@ a real `DisplayEventReceiver.onVsync(timestamp, displayId, frame,
 VsyncEventData)` on the looper thread, the frame timestamp is on the same
 monotonic timebase as `Message.when`, and `performTraversals` ->
 `dispatchAttachedToWindow` runs. Re-checked on `main` with W104-A's now-committed
-`ImageDecoder` (`740f749`): the same result. The next real blocker is an
+`ImageDecoder` (`1d9efbb`): the same result. The next real blocker is an
 unimplemented `android.animation.PropertyValuesHolder.nGetFloatMethod`
 (graphics/animation, W104-A scope); `IWindowSession.relayout` is not yet
 reached.
@@ -2234,7 +2234,7 @@ Without W104-A's graphics natives (committed HEAD):
 | `onResume` stage | not reached | not reached | same blocker |
 
 Re-run on `main` after W104-A committed its real `ImageDecoder`/`BitmapFactory`
-natives (`740f749`, rebased on): the same rungs hold with no scratch patch.
+natives (`1d9efbb`, rebased on): the same rungs hold with no scratch patch.
 
 | Rung | State after W118-A + W104-A scratch | Evidence |
 |---|---|---|
@@ -2317,12 +2317,12 @@ the bootstrap corelib.
 
 ## Copy-back
 
-Main advanced to `834d92c` (W106-A/W117-A) then `740f749` (W104-A
+Main advanced to `4f11acc` (W106-A/W117-A) then `1d9efbb` (W104-A
 `ImageDecoder`/`BitmapFactory`) while this session ran. The source diff was
-generated from the `17f9c42` worktree, `git apply --check` clean against main,
+generated from the `3212b0b` worktree, `git apply --check` clean against main,
 and applied (source-only; the worktree's `results/vm/dexprogs-*.json` evidence is
 informational). The `pub(crate) mod os_clock;` one-line visibility change was
-swept into W104-A's `740f749` commit when W104-A committed `natives/mod.rs`; it
+swept into W104-A's `1d9efbb` commit when W104-A committed `natives/mod.rs`; it
 is present on main and is the only part of this session carried by another
 commit. Worktrees and scratch targets were deleted.
 
@@ -2331,7 +2331,7 @@ table are uncommitted on main; orchestrator to commit selectively.
 
 # W124-A session — PropertyValuesHolder / Method.invoke / insets codec; counter reaches onResume
 
-Worktree: clean HEAD `0b875d8`, `CARGO_TARGET_DIR=.cache/target-w124a`,
+Worktree: clean HEAD `2977ccf`, `CARGO_TARGET_DIR=.cache/target-w124a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `ACOS_BOOT_DIR=.cache/boot/android-34`. No commits.
 Owned files only, plus the `acos-wm` codec the relayout reply needs (no agent
 owns it in this wave; see below).
@@ -2478,7 +2478,7 @@ button. (The app still needs a published frame for the click to land —
 
 # W134-A session — SettingsProvider `LIST_config` + nine-patch chunk; theme-bag attempt
 
-Worktree: clean `HEAD` `1041c21`, `CARGO_TARGET_DIR=.cache/target-w134a`,
+Worktree: clean `HEAD` `67f1589`, `CARGO_TARGET_DIR=.cache/target-w134a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `ACOS_BOOT_DIR=.cache/boot/android-34`. No commits.
 
 ## What landed
@@ -2531,9 +2531,9 @@ reverted rather than landed half-working; the W101-A harness still needs the
 
 # W147-A session — `KeyCharacterMap` (real `.kcm`) + virtual-keyboard `InputDevice`; M2 gate enabled
 
-Worktree `.cache/wt-w147a` @ `d111d67`, `CARGO_TARGET_DIR=.cache/target-w147a`,
+Worktree `.cache/wt-w147a` @ `45ead8e`, `CARGO_TARGET_DIR=.cache/target-w147a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `ACOS_BOOT_DIR=.cache/boot/android-34`, no commits.
-Patch: `crates/` only; `git apply --check` clean against `d111d67`.
+Patch: `crates/` only; `git apply --check` clean against `45ead8e`.
 
 ## Bottom line
 
@@ -2631,7 +2631,7 @@ package ToC lookup in `acos-vm` and wire it into the classpath resource path.
 Per the wave ownership map this is left for a follow-up; it is not a
 `KeyCharacterMap`/services issue.
 
-## Ladder — full `acos launch` (debug binary at `d111d67+W147-A`)
+## Ladder — full `acos launch` (debug binary at `45ead8e+W147-A`)
 
 `ACOS_RUNTIME_DIR=/tmp/acos-w147-* ACOS_NO_DAEMON=1 acos launch <apk> --json`,
 `ACOS_BOOT_DIR=.cache/boot/android-34`.
@@ -2698,7 +2698,7 @@ Unchanged from W138-A; the W147-A change does not touch the render pipeline.
 
 # W152-A session — tap leash NPE cleared; input delivered in window coordinates; click still not fired
 
-Worktree: clean HEAD `00950ce`, `CARGO_TARGET_DIR=.cache/target-w152a`,
+Worktree: clean HEAD `6e487ea`, `CARGO_TARGET_DIR=.cache/target-w152a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `ACOS_BOOT_DIR=.cache/boot/android-34`. No commits.
 Owned/edited files: `crates/acos-runtime/src/wms_java.rs`,
 `crates/acos-services/src/input.rs`, `crates/acos-vm/src/natives/fwk_input.rs`,
@@ -2844,7 +2844,7 @@ aborted with `posix_spawn: Resource temporarily unavailable`.
 
 # W161-A session — counter tap e2e enabled: PerformClick runs
 
-Worktree: clean HEAD `20663b3`, `CARGO_TARGET_DIR=.cache/target-w161a`,
+Worktree: clean HEAD `db7a169`, `CARGO_TARGET_DIR=.cache/target-w161a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `ACOS_BOOT_DIR=.cache/boot/android-34`. No commits.
 Owned/edited files: `crates/acos-vm/src/natives/fwk_input.rs`,
 `crates/acos-vm/src/natives/fwk_vsync.rs`, the `counter_interaction`
@@ -2971,7 +2971,7 @@ before current-uptime handler messages.
 
 # W167-A session — interaction loop through the product path: ripple natives + post-tap repaint
 
-Worktree: clean HEAD `ff36a17` at `.cache/wt-w167a` (`CARGO_TARGET_DIR=.cache/target-w167a`,
+Worktree: clean HEAD `ab0d469` at `.cache/wt-w167a` (`CARGO_TARGET_DIR=.cache/target-w167a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_BUILD_JOBS=2`, `ACOS_BOOT_DIR=.cache/boot/android-34`).
 No commits.
 
@@ -3069,7 +3069,7 @@ real device's differ for this theme/density.
 
 # W150-A session — ICU4J `.res` serving, `Typeface`, AVD natives; render_views harness display service
 
-Worktree `.cache/wt-w150a-final` @ `af4ab94` (W175-A), `CARGO_TARGET_DIR=.cache/target-w150a`,
+Worktree `.cache/wt-w150a-final` @ `25d976c` (W175-A), `CARGO_TARGET_DIR=.cache/target-w150a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `ACOS_FONT_DIR=.cache/boot/android-34/fonts`. No commits.
 Patch touches only `crates/acos-vm/src/natives/gfx_vector.rs` and
 `crates/acos-vm/tests/render_views.rs`; both apply clean on current `main` (HEAD moved
@@ -3221,7 +3221,7 @@ follow-on, not an incomplete AVD surface.
 | `tools/diff-dexprogs.sh --corelib real` | **27 pass / 0 fail** |
 | `tools/diff-dexprogs.sh --gc-stress --corelib real` | **27 pass / 0 fail** |
 
-Copy-back: `git apply --check` clean against current `main` (`af4ab94`), applied;
+Copy-back: `git apply --check` clean against current `main` (`25d976c`), applied;
 only `crates/acos-vm/src/natives/gfx_vector.rs` and
 `crates/acos-vm/tests/render_views.rs`. No new files. Scratch worktrees deleted.
 
@@ -3239,9 +3239,9 @@ only `crates/acos-vm/src/natives/gfx_vector.rs` and
 
 ---
 
-## W150-A addendum — final numbers on `main` @ `70bc624` (W186-A), after copy-back
+## W150-A addendum — final numbers on `main` @ `ef0d36e` (W186-A), after copy-back
 
-The worktree numbers above were taken on `af4ab94`. On current `main` the same
+The worktree numbers above were taken on `25d976c`. On current `main` the same
 two files give (only the two changed files differ from HEAD):
 
 | scene | status | mean SSIM | global SSIM | masked-mean SSIM |

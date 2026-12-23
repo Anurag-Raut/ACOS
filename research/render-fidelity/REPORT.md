@@ -1,7 +1,7 @@
 # Render fidelity feasibility: Skia/Minikin vs FreeType vs tiny-skia
 
 **Author:** research/render-fidelity spike (subagent) · **Date:** 2026-11-10 ·
-**Base commit:** `797208e` (`main`) · **Scope:** research/render-fidelity/**, .cache/spike.
+**Base commit:** `93cee33` (`main`) · **Scope:** research/render-fidelity/**, .cache/spike.
 **Question:** can ACOS replace the tiny-skia software renderer with version-pinned
 Skia CPU rasterisation plus AOSP Minikin/HarfBuzz/ICU/FreeType matching Android 14,
 to reach pixel/text parity with real Android for agent verification?

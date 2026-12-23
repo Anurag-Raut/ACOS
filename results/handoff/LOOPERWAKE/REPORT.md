@@ -1,6 +1,6 @@
 # LOOPERWAKE — does a background-thread post wake the idle main looper?
 
-**Branch** `looperwake` (from `rel-030`, HEAD at start `5a912d4b`).
+**Branch** `looperwake` (from `rel-030`, HEAD at start `dfe80541`).
 **Answer for rel-030: NO DEFECT.** The guest-measured post→drain latency is
 **0–1 ms** and a background `View.postInvalidate()` is painted in **16–17 ms**
 with no input of any kind. The NET6/WV7 reports are *modules*-branch findings;

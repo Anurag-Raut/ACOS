@@ -1,6 +1,6 @@
 # W140-A — generic `invoke-polymorphic` (`VarHandle` / `MethodHandle`) and the bridge past `ConcurrentLinkedQueue`
 
-Worktree `.cache/wt-w140a` (detached HEAD `4d60477`), built with
+Worktree `.cache/wt-w140a` (detached HEAD `6f7df09`), built with
 `CARGO_PROFILE_DEV_DEBUG=0` through `tools/guarded.sh`. Changes are uncommitted;
 copy-back checked with `git apply --check --binary` against the main tree and
 then applied. Nothing was committed. Scratch worktree deleted.

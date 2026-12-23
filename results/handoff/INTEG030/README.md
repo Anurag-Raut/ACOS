@@ -1,6 +1,6 @@
 # INTEG030 — merge-breakage catch on rel-030
 
-Branch: `integ030` (cut from `rel-030` @ `2022d89c`, "Merge branch 'rel3p2'").
+Branch: `integ030` (cut from `rel-030` @ `68e70b3d`, "Merge branch 'rel3p2'").
 Nothing was committed to `rel-030`; the orchestrator merges `integ030`.
 
 ## What the merge broke (and what each fix keeps)

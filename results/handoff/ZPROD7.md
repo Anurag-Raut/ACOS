@@ -1,6 +1,6 @@
 # ZPROD7 handoff — the forked child's log stream: shim-level fix, gate gap still open (CHECKPOINT)
 
-Branch `zygote-prod-1` (first `git merge --no-edit main` = `92e09bf`, both sides kept:
+Branch `zygote-prod-1` (first `git merge --no-edit main` = `897812f`, both sides kept:
 `ACOS_LOGD`-untouched, `acos-art::Error::{Zygote, InvalidGuestUid}` both present,
 `ErrorCode::{ZygoteDead, HostMemoryLow}` both present in both `match`es). Design
 `docs/decisions/2026-11-14-zygote-prod.md`; `EXPERIMENTS.md` E2.18 (same number). Previous:
