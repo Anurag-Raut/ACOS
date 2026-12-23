@@ -506,7 +506,8 @@ def full_work_root() -> Path:
     return Path.cwd()
 
 
-def full_prelaunch(client: "Mcp", args, apk: Path, dex: Path):
+def full_prelaunch(client: "Mcp", args, apk: Path, dex: Path,
+                   test_app_apk: Path, test_apk: Path):
     caps = envelope(client.call_tool("acos_capabilities", {}))
     check(
         "acos_capabilities",
@@ -560,6 +561,33 @@ def full_prelaunch(client: "Mcp", args, apk: Path, dex: Path):
             "exit_code": dex_result.get("exit_code"),
             "stdout": (dex_result.get("stdout") or "")[:120],
             "error": ran_dex.get("error"),
+        },
+    )
+    tested = envelope(
+        client.call_tool(
+            "acos_test",
+            {
+                "apk": str(test_app_apk),
+                "test_apk": str(test_apk),
+                "args": {"class": "dev.acos.fixtures.testlab.GreeterTest"},
+                "timeout_secs": 180,
+            },
+            timeout=args.timeout,
+        )
+    )
+    tested_result = tested.get("result") or {}
+    tested_counts = tested_result.get("counts") or {}
+    check(
+        "acos_test",
+        tested.get("status") == "pass"
+        and tested_result.get("outcome") == "finished"
+        and (tested_counts.get("passed") or 0) >= 1
+        and (tested_counts.get("failed") or 0) == 0,
+        {
+            "status": tested.get("status"),
+            "outcome": tested_result.get("outcome"),
+            "counts": tested_counts,
+            "error": tested.get("error"),
         },
     )
     ran = envelope(
@@ -1087,8 +1115,8 @@ def main() -> int:
         "`acos_text`, and require the query/results in the next tree; refapp-shot: "
         "launch and ask acos_observe_tree for {screenshot: true}, then check the PNG "
         "on disk (exists, < 1 MB, decodes, IHDR size, display_origin) and that the "
-        "reply carries a bounded inline preview; full: exercise all 25 advertised "
-        "real-ART MCP tools including counter and text-input flows",
+        "reply carries a bounded inline preview; full: exercise all 26 advertised "
+        "real-ART MCP tools including counter, instrumented-test and text-input flows",
     )
     ap.add_argument(
         "--search-text",
@@ -1120,6 +1148,16 @@ def main() -> int:
         "--dex",
         help="full mode: path to classes.dex for acos_run_dex",
     )
+    ap.add_argument(
+        "--test-app-apk",
+        help="full mode: app APK under test for acos_test "
+        "(default: fixtures/build/apps/testlab.apk)",
+    )
+    ap.add_argument(
+        "--test-apk",
+        help="full mode: androidTest APK for acos_test "
+        "(default: fixtures/build/apps/testlab-android-test.apk)",
+    )
     args = ap.parse_args()
     labels = {}
     if args.mode.startswith("refapp"):
@@ -1139,7 +1177,10 @@ def main() -> int:
             return 2
     text_apk = None
     dex_path = None
+    test_app_apk = None
+    test_apk = None
     if args.mode == "full":
+        repo_root = Path(__file__).resolve().parents[2]
         text_apk = (
             Path(args.text_apk).resolve()
             if args.text_apk
@@ -1148,10 +1189,24 @@ def main() -> int:
         dex_path = (
             Path(args.dex).resolve()
             if args.dex
-            else Path(__file__).resolve().parents[2]
-            / "fixtures/build/dexprogs/01_hello/classes.dex"
+            else repo_root / "fixtures/build/dexprogs/01_hello/classes.dex"
         )
-        for path, label in ((text_apk, "--text-apk"), (dex_path, "--dex")):
+        test_app_apk = (
+            Path(args.test_app_apk).resolve()
+            if args.test_app_apk
+            else repo_root / "fixtures/build/apps/testlab.apk"
+        )
+        test_apk = (
+            Path(args.test_apk).resolve()
+            if args.test_apk
+            else repo_root / "fixtures/build/apps/testlab-android-test.apk"
+        )
+        for path, label in (
+            (text_apk, "--text-apk"),
+            (dex_path, "--dex"),
+            (test_app_apk, "--test-app-apk"),
+            (test_apk, "--test-apk"),
+        ):
             if not path.is_file():
                 print(f"mcp_smoke: {label} {path} does not exist", file=sys.stderr)
                 return 2
@@ -1243,7 +1298,7 @@ def main() -> int:
             full_tmp = Path(
                 tempfile.mkdtemp(prefix="acos-mcp-full-", dir=str(full_work_root()))
             )
-            full_prelaunch(client, args, apk, dex_path)
+            full_prelaunch(client, args, apk, dex_path, test_app_apk, test_apk)
 
         launched = envelope(
             client.call_tool("acos_launch", {"apk": str(apk)}, timeout=args.timeout)
@@ -1928,7 +1983,7 @@ def main() -> int:
                     "full_mode": {
                         "tools_advertised": len(names),
                         "tools_called": sorted(client.called),
-                        "all_25_called": FULL_MODE_TOOLS <= client.called,
+                        "all_called": FULL_MODE_TOOLS <= client.called,
                     }
                 }
             )
