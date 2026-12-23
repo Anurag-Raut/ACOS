@@ -15,6 +15,7 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     private AcosWebViewTransport.Transport mTransport;
     private AcosCookieManager mCookieManager;
     private AcosStatics mStatics;
+    private final AcosWebViewDatabase mDatabase = new AcosWebViewDatabase();
 
     WebViewChromiumFactoryProvider(android.webkit.WebViewDelegate delegate) {
         mDelegate = delegate;
@@ -107,7 +108,6 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     }
     @Override
     public android.webkit.WebViewDatabase getWebViewDatabase(android.content.Context p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewFactoryProvider.getWebViewDatabase(Landroid/content/Context;)Landroid/webkit/WebViewDatabase;");
+        return mDatabase;
     }
 }

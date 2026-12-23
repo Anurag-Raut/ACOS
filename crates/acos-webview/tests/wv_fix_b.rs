@@ -904,6 +904,64 @@ fn popup_toggle_restores_window_open_and_visibility_reply_is_honest() {
     teardown(root, guest, g);
 }
 
+/// `setJavaScriptCanOpenWindowsAutomatically`: off closes a popup without a
+/// user gesture before the guest hears of it, on offers it.
+#[test]
+fn popup_without_gesture_follows_the_automatic_windows_setting() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "popup_without_gesture_follows_the_automatic_windows_setting",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("popup-auto");
+    let set = |settings: Value| {
+        let reply = guest
+            .call("view.settings", json!({"view": 1, "settings": settings}))
+            .expect("settings");
+        assert_eq!(reply["rejected"], json!([]), "{reply}");
+    };
+    set(json!({
+        "supportMultipleWindows": true,
+        "javaScriptCanOpenWindowsAutomatically": false,
+        "javascriptEnabled": true
+    }));
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8",
+                   "data": "<!doctype html><html><body>host</body></html>"}),
+        )
+        .expect("load host");
+    eval_view(
+        &guest,
+        1,
+        "setTimeout(() => { window.__w = window.open('about:blank'); }, 0); 'ok'",
+    );
+    wait_eval_contains(&guest, 1, "String(!!window.__w && window.__w.closed)", "true");
+    assert!(events_for(&guest, 1, "newWindow").is_empty());
+
+    set(json!({"javaScriptCanOpenWindowsAutomatically": true}));
+    eval_view(
+        &guest,
+        1,
+        "setTimeout(() => { window.__w = window.open('about:blank'); }, 0); 'ok'",
+    );
+    let event = wait_new_window_after(&guest, 0, Duration::from_secs(5));
+    assert_eq!(event["isUserGesture"], json!(false), "{event}");
+    guest
+        .call(
+            "view.create",
+            json!({"view": 2, "width": 900, "height": 420, "density": 2.625,
+                   "targetId": event["targetId"]}),
+        )
+        .expect("adopt automatic popup");
+    teardown(root, guest, g);
+}
+
 #[test]
 fn about_blank_popup_adopts_without_the_fixed_wait() {
     if acos_test_support::require_prereq(

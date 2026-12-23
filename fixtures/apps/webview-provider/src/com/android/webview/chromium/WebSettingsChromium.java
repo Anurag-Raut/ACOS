@@ -12,7 +12,6 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     private volatile boolean mAllowContentAccess = false;
     private volatile boolean mAllowUniversalAccessFromFileURLs = false;
     private volatile boolean mDatabaseEnabled = false;
-    private volatile boolean mJavaScriptCanOpenWindowsAutomatically = false;
     private volatile boolean mSafeBrowsingEnabled = false;
     private volatile boolean mEnableSmoothTransition = false;
     private volatile boolean mSaveFormData = false;
@@ -360,15 +359,11 @@ public class WebSettingsChromium extends android.webkit.WebSettings {
     }
     @Override
     public void setJavaScriptCanOpenWindowsAutomatically(boolean p0) {
-        if (p0) {
-            throw new UnsupportedOperationException(
-                    "ACOS WebView provider: WebSettings.setJavaScriptCanOpenWindowsAutomatically(" + p0 + ") cannot be honoured: automatic JS popup windows are not supported");
-        }
-        this.mJavaScriptCanOpenWindowsAutomatically = p0;
+        mCore.setJavaScriptCanOpenWindowsAutomatically(p0);
     }
     @Override
     public boolean getJavaScriptCanOpenWindowsAutomatically() {
-        return this.mJavaScriptCanOpenWindowsAutomatically;
+        return mCore.javaScriptCanOpenWindowsAutomatically();
     }
     @Override
     public void setDefaultTextEncodingName(java.lang.String p0) {

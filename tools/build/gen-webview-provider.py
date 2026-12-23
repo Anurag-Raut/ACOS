@@ -535,14 +535,11 @@ def websettings_spec() -> tuple[dict[str, str], str]:
         )
         + "\n        }"
     )
-    polarity(
+    fwd(
         "setJavaScriptCanOpenWindowsAutomatically(boolean)",
         "setJavaScriptCanOpenWindowsAutomatically",
         "getJavaScriptCanOpenWindowsAutomatically()",
-        "getJavaScriptCanOpenWindowsAutomatically",
-        "mJavaScriptCanOpenWindowsAutomatically",
-        False,
-        "automatic JS popup windows are not supported",
+        "javaScriptCanOpenWindowsAutomatically",
     )
     polarity(
         "setSafeBrowsingEnabled(boolean)",
@@ -934,6 +931,7 @@ def main() -> int:
                 "        return new WebViewChromium(core);",
             "getCookieManager()": "        return cookieManager();",
             "getStatics()": "        return statics();",
+            "getWebViewDatabase(Landroid/content/Context;)": "        return mDatabase;",
             "getWebViewClassLoader()":
                 "        return WebViewChromiumCore.class.getClassLoader();",
         },
@@ -944,7 +942,8 @@ def main() -> int:
             "    private final android.webkit.WebViewDelegate mDelegate;\n"
             "    private AcosWebViewTransport.Transport mTransport;\n"
             "    private AcosCookieManager mCookieManager;\n"
-            "    private AcosStatics mStatics;\n\n"
+            "    private AcosStatics mStatics;\n"
+            "    private final AcosWebViewDatabase mDatabase = new AcosWebViewDatabase();\n\n"
             "    WebViewChromiumFactoryProvider(android.webkit.WebViewDelegate delegate) {\n"
             "        mDelegate = delegate;\n    }\n\n"
             "    /**\n"

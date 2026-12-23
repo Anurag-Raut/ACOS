@@ -105,6 +105,7 @@ public final class WebViewChromiumCore {
     private volatile boolean mAllowFileAccess;
     private volatile boolean mAllowFileAccessFromFileURLs;
     private volatile boolean mSupportMultipleWindows;
+    private volatile boolean mJavaScriptCanOpenWindowsAutomatically;
     private volatile int mMixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW;
     private volatile Boolean mAcceptThirdPartyCookies;
     private volatile String mAdoptTargetId;
@@ -493,10 +494,16 @@ public final class WebViewChromiumCore {
 
     // -- view lifecycle -----------------------------------------------------
 
+    private void putWindowSettings(JSONObject settings) throws org.json.JSONException {
+        settings.put("supportMultipleWindows", Boolean.TRUE);
+        settings.put("javaScriptCanOpenWindowsAutomatically",
+                Boolean.valueOf(mJavaScriptCanOpenWindowsAutomatically));
+    }
+
     private JSONObject pendingSettings() {
         JSONObject settings = params();
         try {
-            settings.put("supportMultipleWindows", Boolean.TRUE);
+            putWindowSettings(settings);
             settings.put("mixedContentMode", Integer.valueOf(mMixedContentMode));
             settings.put("allowFileAccess", Boolean.valueOf(mAllowFileAccess));
             settings.put("allowFileAccessFromFileURLs", Boolean.valueOf(mAllowFileAccessFromFileURLs));
@@ -704,7 +711,13 @@ public final class WebViewChromiumCore {
         if (!mSupportZoom) {
             applySetting("supportZoom", Boolean.FALSE);
         }
-        applySetting("supportMultipleWindows", Boolean.TRUE);
+        JSONObject windows = params();
+        try {
+            putWindowSettings(windows);
+        } catch (Exception e) {
+            throw failure("view.settings", e);
+        }
+        applySettings(windows);
         applySetting("mixedContentMode", Integer.valueOf(mMixedContentMode));
         applySetting("allowFileAccess", Boolean.valueOf(mAllowFileAccess));
         applySetting("allowFileAccessFromFileURLs", Boolean.valueOf(mAllowFileAccessFromFileURLs));
@@ -1630,6 +1643,21 @@ public final class WebViewChromiumCore {
         return mSupportMultipleWindows;
     }
 
+    /**
+     * `WebSettings.setJavaScriptCanOpenWindowsAutomatically`: the broker offers
+     * a popup without a user gesture (`newWindow`) only while this is on.
+     */
+    void setJavaScriptCanOpenWindowsAutomatically(boolean enable) {
+        if (mCreated && enable != mJavaScriptCanOpenWindowsAutomatically) {
+            applySetting("javaScriptCanOpenWindowsAutomatically", Boolean.valueOf(enable));
+        }
+        mJavaScriptCanOpenWindowsAutomatically = enable;
+    }
+
+    boolean javaScriptCanOpenWindowsAutomatically() {
+        return mJavaScriptCanOpenWindowsAutomatically;
+    }
+
     void setMixedContentMode(int mode) {
         if (mode != WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 && mode != WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -1767,7 +1795,7 @@ public final class WebViewChromiumCore {
     private void handleNewWindow(
             String targetId, String url, boolean isDialog, boolean isUserGesture) {
         WebView source = mWebView;
-        if (targetId == null || targetId.isEmpty() || !isUserGesture) {
+        if (targetId == null || targetId.isEmpty()) {
             closeWindow(targetId);
             return;
         }
