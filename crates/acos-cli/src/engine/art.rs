@@ -1990,6 +1990,7 @@ impl ArtSession {
             None,
             app_files,
             None,
+            false,
         )
     }
 
@@ -2015,6 +2016,7 @@ impl ArtSession {
         reuse_data: Option<&Path>,
         app_files: &[acos_protocol::AppFile],
         jdwp_control: Option<&Path>,
+        wait_for_debugger: bool,
     ) -> Result<ArtSession, BackendError> {
         let start = zygote.map(|host| ZygoteStart {
             key: zygote_key_of(apk, insets, animations, extra_apks, theme, display_override),
@@ -2038,6 +2040,7 @@ impl ArtSession {
             reuse_data,
             app_files,
             jdwp_control,
+            wait_for_debugger,
         )
     }
 
@@ -2059,6 +2062,7 @@ impl ArtSession {
         reuse_data: Option<&Path>,
         app_files: &[acos_protocol::AppFile],
         jdwp_control: Option<&Path>,
+        wait_for_debugger: bool,
     ) -> Result<ArtSession, BackendError> {
         // NET4: every session has an id. `acos serve` supplies its own (the id
         // a client addresses); a one-shot run gets one from this process, which
@@ -2346,6 +2350,11 @@ impl ArtSession {
             command.env("ACOS_JDWP_CONTROL", path);
         } else {
             command.env_remove("ACOS_JDWP_CONTROL");
+        }
+        if wait_for_debugger {
+            command.env("ACOSLAUNCH_WAIT_FOR_DEBUGGER", "1");
+        } else {
+            command.env_remove("ACOSLAUNCH_WAIT_FOR_DEBUGGER");
         }
         if !app_files.is_empty() {
             let package = read_apk_package(apk).ok_or_else(|| BackendError::Protocol {
@@ -7462,6 +7471,7 @@ impl SessionBackend for ArtSession {
                 Some(&data_path),
                 &[],
                 self.jdwp_control.as_deref(),
+                false,
             ) {
                 Ok(session) => {
                     fresh = Some(session);
@@ -7716,6 +7726,7 @@ impl DeferredArtSession {
                 None,
                 &cfg.app_files,
                 None,
+                false,
             )?;
             if let Ok(mut meta) = self.meta.lock() {
                 meta.session_id = Some(session.session_id().to_string());

@@ -938,6 +938,9 @@ impl SecondaryShared {
             sb.env("ACOS_TEST_FINISH_DELAY_MS", &v);
         }
         sb.env("ACOSLAUNCH_RESUME_MS", &self.resume_ms.to_string());
+        if std::env::var_os("ACOSLAUNCH_WAIT_FOR_DEBUGGER").is_some() {
+            sb.env("ACOSLAUNCH_WAIT_FOR_DEBUGGER", "1");
+        }
         // MPROC7 (ADR-0029 amendment): this process's first launch is a
         // host-built `ClientTransaction` (system_server owns the activity
         // token); the guest waits for it instead of marshalling its own.
@@ -3529,6 +3532,9 @@ pub(crate) fn launch_session(
     sb.env("ACOS_CONTROL_SESSION", &control_session);
     sb.env("ACOS_CONTROL_GENERATION", "0");
     sb.env("ACOSLAUNCH_RESUME_MS", &resume_ms.to_string());
+    if std::env::var_os("ACOSLAUNCH_WAIT_FOR_DEBUGGER").is_some() {
+        sb.env("ACOSLAUNCH_WAIT_FOR_DEBUGGER", "1");
+    }
     // LAUNCHEXTRAS: the host-built Intent bytes, unmarshalled by the guest's
     // first `LaunchActivityItem` (never rebuilt there from loose fields).
     if let Some(hex) = &launch_intent_hex {

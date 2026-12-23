@@ -165,6 +165,8 @@ pub enum ErrorCode {
     AppCrashed,
     /// The app is not responding (ANR / main-thread stall).
     AppNotResponding,
+    /// The guest process is stopped at a breakpoint or suspend in an attached debugger.
+    StoppedByDebugger,
 
     // ---- assertions / interaction ----------------------------------------
     /// An assertion ran and did not hold.
@@ -463,6 +465,7 @@ impl ErrorCode {
             ErrorCode::JavaException => "JAVA_EXCEPTION",
             ErrorCode::AppCrashed => "APP_CRASHED",
             ErrorCode::AppNotResponding => "APP_NOT_RESPONDING",
+            ErrorCode::StoppedByDebugger => "STOPPED_BY_DEBUGGER",
             ErrorCode::AssertionFailed => "ASSERTION_FAILED",
             ErrorCode::ElementNotFound => "ELEMENT_NOT_FOUND",
             ErrorCode::ElementOffscreen => "ELEMENT_OFFSCREEN",
@@ -655,6 +658,9 @@ impl ErrorCode {
             ErrorCode::AppNotResponding => {
                 "The main thread is blocked. Inspect the ANR stack and recent events; fix the deadlock/long task, then rerun."
             }
+            ErrorCode::StoppedByDebugger => {
+                "The guest is stopped by an attached debugger. Resume or detach the debugger, then retry the request; this is not an app ANR or a timeout."
+            }
             ErrorCode::AssertionFailed => {
                 "Compare expected vs actual in the assertion diff, inspect the linked frame/tree, then fix the app or the expectation. Rerun the scenario."
             }
@@ -790,6 +796,7 @@ impl ErrorCode {
             self,
             ErrorCode::NoFreshFrame
                 | ErrorCode::AppNotResponding
+                | ErrorCode::StoppedByDebugger
                 | ErrorCode::SessionBusy
                 | ErrorCode::RamGuard
                 | ErrorCode::RamAbort
@@ -903,7 +910,8 @@ impl ErrorCode {
             | ErrorCode::JsError => Status::Fail,
             ErrorCode::AppCrashed => Status::Crash,
             ErrorCode::AppNotResponding | ErrorCode::Timeout => Status::Timeout,
-            ErrorCode::SessionBusy
+            ErrorCode::StoppedByDebugger
+            | ErrorCode::SessionBusy
             | ErrorCode::ResourceLimit
             | ErrorCode::RamGuard
             | ErrorCode::RamAbort
@@ -1178,6 +1186,7 @@ pub const ALL_ERROR_CODES: &[ErrorCode] = &[
     ErrorCode::JavaException,
     ErrorCode::AppCrashed,
     ErrorCode::AppNotResponding,
+    ErrorCode::StoppedByDebugger,
     ErrorCode::AssertionFailed,
     ErrorCode::ElementNotFound,
     ErrorCode::ElementOffscreen,
