@@ -106,7 +106,12 @@ struct peer {
     uint32_t txns_sent;
     uint32_t dead_replies;   // F_REP carrying TF_STATUS_CODE (a failed delivery)
     uint32_t bad_replies;    // F_REP carrying an exception body
+    uint32_t unrefs;
+    uint64_t last_unref_target;
 };
+
+#define CODE_HANDLE_REPLY 770
+#define TEST_HOST_NODE 0x12345678ull
 
 static struct peer g_peer;
 
@@ -190,6 +195,20 @@ static void* peer_main(void* arg) {
         memcpy(&h, buf, sizeof(h));
         g_peer.requests++;
         if (h.type == F_REQ) {
+            if (h.code == CODE_HANDLE_REPLY) {
+                uint8_t body[32];
+                memset(body, 0, sizeof(body));
+                struct flat_binder_object obj;
+                memset(&obj, 0, sizeof(obj));
+                obj.hdr.type = BINDER_TYPE_BINDER;
+                obj.binder = (binder_uintptr_t)TEST_HOST_NODE;
+                obj.cookie = (binder_uintptr_t)TEST_HOST_NODE;
+                memcpy(body + 4, &obj, sizeof(obj));
+                uint64_t off = 4;
+                peer_write_frame_from(F_RSP, h.seq, 0, 0, h.target, body, sizeof(body), &off,
+                                      sizeof(off), 777, 1000);
+                continue;
+            }
             // A real reply body: 4-byte "no exception" word + an int, so the
             // driver has something to copy into the caller's BR_REPLY.
             uint8_t body[8] = {0, 0, 0, 0, 7, 0, 0, 0};
@@ -197,6 +216,10 @@ static void* peer_main(void* arg) {
             // (`system_server`: pid 777 here, uid 1000).
             peer_write_frame_from(F_RSP, h.seq, 0, 0, h.target, body, sizeof(body), NULL, 0, 777,
                                   1000);
+        }
+        if (h.type == F_UNREF) {
+            g_peer.unrefs++;
+            g_peer.last_unref_target = h.target;
         }
         if (h.type == F_REP) {
             if (h.flags & TF_STATUS_CODE) g_peer.dead_replies++;
@@ -574,6 +597,27 @@ static void guest_ref_cmd(int fd, uint32_t cmd, uint32_t handle) {
     bwr.write_size = 8;
     bwr.write_buffer = (binder_size_t)(uintptr_t)write_buf;
     ioctl(fd, BINDER_WRITE_READ, &bwr);
+}
+
+static void guest_request_handle_reply(int fd) {
+    uint8_t data[8] = {0};
+    struct binder_transaction_data tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.target.handle = 0;
+    tr.code = CODE_HANDLE_REPLY;
+    tr.data_size = sizeof(data);
+    tr.data.ptr.buffer = (binder_uintptr_t)(uintptr_t)data;
+    uint8_t write_buf[4 + sizeof(tr)];
+    uint32_t cmd = BC_TRANSACTION;
+    memcpy(write_buf, &cmd, 4);
+    memcpy(write_buf + 4, &tr, sizeof(tr));
+    struct binder_write_read bwr;
+    memset(&bwr, 0, sizeof(bwr));
+    bwr.write_size = sizeof(write_buf);
+    bwr.write_buffer = (binder_size_t)(uintptr_t)write_buf;
+    ioctl(fd, BINDER_WRITE_READ, &bwr);
+    guest_read(fd);
+    guest_wait_reply(fd);
 }
 
 static void msleep(int ms) {
@@ -1186,6 +1230,44 @@ int main(void) {
         peer_txn(wire, 951, 951);
         got = wait_for_txns(1, 3000);
         check(got == 1, "the stream is still in step after a fragmented frame", "");
+        free_all_txn_buffers();
+        seen_flush(0);
+    }
+
+    {
+        seen_flush(0);
+        guest_request_handle_reply(fd);
+        uint32_t h = 0;
+        pthread_mutex_lock(&g_obj_mu);
+        for (int i = 0; i < g.n_handles; i++)
+            if (g.handles[i].peer_node == TEST_HOST_NODE) h = g.handles[i].h;
+        pthread_mutex_unlock(&g_obj_mu);
+        char detail[256];
+        snprintf(detail, sizeof(detail), "handle=%u", h);
+        check(h != 0, "an incoming host binder becomes a local handle", detail);
+        uint32_t before = g_peer.unrefs;
+        guest_ref_cmd(fd, BC_INCREFS, h);
+        guest_ref_cmd(fd, BC_ACQUIRE, h);
+        msleep(30);
+        check(g_peer.unrefs == before,
+              "a handle with guest references does not release its host node", "");
+        guest_ref_cmd(fd, BC_RELEASE, h);
+        msleep(30);
+        check(g_peer.unrefs == before,
+              "a strong release with a weak reference left does not release its host node", "");
+        guest_ref_cmd(fd, BC_DECREFS, h);
+        int unref = 0;
+        for (int waited = 0; waited < 1000; waited += 10) {
+            if (g_peer.unrefs > before && g_peer.last_unref_target == TEST_HOST_NODE) {
+                unref = 1;
+                break;
+            }
+            msleep(10);
+        }
+        snprintf(detail, sizeof(detail), "unrefs=%u target=%llx", g_peer.unrefs - before,
+                 (unsigned long long)g_peer.last_unref_target);
+        check(unref && g_peer.unrefs == before + 1,
+              "the last guest reference release tells the peer to drop the host node", detail);
         free_all_txn_buffers();
         seen_flush(0);
     }

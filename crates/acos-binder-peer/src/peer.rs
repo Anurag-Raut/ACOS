@@ -41,7 +41,7 @@ use acos_parcel::{BinderId, BinderKind, FlatObject, Parcel};
 use acos_services::{codes, exception, registry, ServiceError, ServiceHost};
 
 use crate::protocol::{
-    Frame, F_DEATH, F_HELLO, F_REF, F_REP, F_REQ, F_RSP, F_TXN, INTERFACE_TRANSACTION,
+    Frame, F_DEATH, F_HELLO, F_REF, F_REP, F_REQ, F_RSP, F_TXN, F_UNREF, INTERFACE_TRANSACTION,
     PING_TRANSACTION, PROTOCOL_VERSION, REF_RELEASE, RSP_DEAD, TF_ONE_WAY, TF_STATUS_CODE,
 };
 
@@ -1283,6 +1283,21 @@ impl Peer {
                     }
                 }
                 return out;
+            }
+            F_UNREF => {
+                if frame.target & NODE_TAG != 0 {
+                    self.host
+                        .guest_released_node(BinderId(frame.target & !NODE_TAG));
+                } else {
+                    let record = UnsupportedRecord {
+                        descriptor: "<unref>".into(),
+                        code: frame.code,
+                        method: "unref".into(),
+                        error: codes::UNSUPPORTED_ANDROID_API.into(),
+                        message: format!("unref target {:#x} is not a host node", frame.target),
+                    };
+                    self.log_unsupported(&record);
+                }
             }
             F_REQ => {
                 // A transaction addressed to a synthetic foreign node belongs to

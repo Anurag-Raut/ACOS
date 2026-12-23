@@ -1,8 +1,8 @@
 //! The peer acceptance tests: a `Frame` in, `Frame`s out, no socket needed.
 
 use acos_binder_peer::{
-    frame_from_parcel, import_parcel, Frame, Peer, F_HELLO, F_REF, F_REQ, F_RSP, F_TXN, JAVA_TAG,
-    NODE_TAG, PROTOCOL_VERSION, REF_RELEASE, TF_ONE_WAY,
+    frame_from_parcel, import_parcel, peer_node, Frame, Peer, F_HELLO, F_REF, F_REQ, F_RSP,
+    F_TXN, F_UNREF, JAVA_TAG, NODE_TAG, PROTOCOL_VERSION, REF_RELEASE, TF_ONE_WAY,
 };
 use acos_parcel::{BinderId, Parcel};
 use acos_services::codec;
@@ -774,6 +774,33 @@ fn a_scheduled_fix_fires_within_five_ms_of_its_deadline() {
         libc::close(wake_read);
         libc::close(_wake_write);
     }
+}
+
+#[test]
+fn a_guest_unref_retires_a_host_layer_handle() {
+    let mut host = ServiceHost::new();
+    let (_pool, state) = acos_services::compositor_client::install_full(
+        &mut host,
+        acos_services::compositor_client::DisplayDescriptor::reference(),
+    );
+    let (handle, _) = state
+        .lock()
+        .expect("state")
+        .create_layer("layer", 8, 8, 1, 0, None)
+        .expect("layer");
+    let mut peer = Peer::with_host(host, None);
+    let out = peer.handle(Frame::plain(
+        F_UNREF,
+        0,
+        0,
+        0,
+        peer_node(handle),
+        Vec::new(),
+    ));
+    assert!(out.is_empty());
+    let state = state.lock().expect("state");
+    assert!(state.layer(handle).is_none(), "the released layer is retired");
+    assert_eq!(state.destroyed_layers(), 1);
 }
 
 /// The reference model, host side: a registration is a strong reference on a
