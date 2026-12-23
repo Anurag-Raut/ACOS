@@ -516,6 +516,7 @@ mod tests {
                 .iter()
                 .map(|(key, value)| ((*key).to_string(), value.clone()))
                 .collect::<BTreeMap<_, _>>(),
+            ..LaunchIntent::default()
         }
     }
 
