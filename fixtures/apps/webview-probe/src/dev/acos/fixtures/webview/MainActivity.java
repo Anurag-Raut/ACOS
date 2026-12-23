@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.ViewGroup;
@@ -26,6 +27,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 
 /**
@@ -959,6 +961,111 @@ public class MainActivity extends Activity {
     }
 
 
+
+    private static final String COST_PAGE =
+            "<!doctype html><html><body style='margin:0;background:#ff0000'>"
+            + "<div style='font:24px sans-serif;color:#ffffff'>cost normal page</div>"
+            + "</body></html>";
+
+    private static final String COST_PAGE_B64;
+    static {
+        String b64 = "";
+        try {
+            b64 = android.util.Base64.encodeToString(
+                    COST_PAGE.getBytes("UTF-8"), android.util.Base64.NO_WRAP);
+        } catch (Exception e) {
+            b64 = "";
+        }
+        COST_PAGE_B64 = b64;
+    }
+
+    private void runCostNormal() {
+        LinearLayout root = statusRoot();
+        setContentView(root);
+        final WebView wv = new WebView(this);
+        wv.setId(R.id.webview);
+        final long[] start = {0};
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                long ms = SystemClock.uptimeMillis() - start[0];
+                append("cost-normal finished ms=" + ms);
+                append("cost-normal done");
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        wv.postDelayed(() -> {
+            start[0] = SystemClock.uptimeMillis();
+            append("cost-normal start");
+            wv.loadUrl("data:text/html;base64," + COST_PAGE_B64);
+        }, 600);
+    }
+
+    private void runCostIntercept() {
+        LinearLayout root = statusRoot();
+        setContentView(root);
+        final WebView wv = new WebView(this);
+        wv.setId(R.id.webview);
+        wv.getSettings().setJavaScriptEnabled(true);
+        final int many = 40;
+        final String one = "https://localhost/cost/one.html";
+        final String all = "https://localhost/cost/many.html";
+        final long[] start = {0};
+        final int[] finished = {0};
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                String url = request.getUrl().toString();
+                if (!"https".equals(request.getUrl().getScheme()) || !"localhost".equals(request.getUrl().getHost())) {
+                    return null;
+                }
+                if (one.equals(url)) {
+                    String html = "<!doctype html><html><body><script>"
+                            + "var x=new XMLHttpRequest();x.open('GET','/r0',false);x.send();"
+                            + "</script><h1>one</h1></body></html>";
+                    return new WebResourceResponse("text/html", "utf-8",
+                            new ByteArrayInputStream(html.getBytes()));
+                }
+                if (all.equals(url)) {
+                    StringBuilder html = new StringBuilder("<!doctype html><html><body><script>");
+                    for (int i = 0; i < many; i++) {
+                        html.append("var x").append(i).append("=new XMLHttpRequest();x")
+                                .append(i).append(".open('GET','/r").append(i)
+                                .append("',false);x").append(i).append(".send();");
+                    }
+                    html.append("</script><h1>many</h1></body></html>");
+                    return new WebResourceResponse("text/html", "utf-8",
+                            new ByteArrayInputStream(html.toString().getBytes()));
+                }
+                if (request.getUrl().getPath() != null && request.getUrl().getPath().startsWith("/r")) {
+                    return new WebResourceResponse("text/plain", "utf-8",
+                            new ByteArrayInputStream("ok".getBytes()));
+                }
+                return null;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                long ms = SystemClock.uptimeMillis() - start[0];
+                finished[0]++;
+                if (finished[0] == 1) {
+                    append("cost-intercept one ms=" + ms);
+                    start[0] = SystemClock.uptimeMillis();
+                    wv.loadUrl(all);
+                } else {
+                    append("cost-intercept many ms=" + ms);
+                    append("cost-intercept done");
+                }
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        wv.postDelayed(() -> {
+            start[0] = SystemClock.uptimeMillis();
+            append("cost-intercept start");
+            wv.loadUrl(one);
+        }, 600);
+    }
+
     private void runServiceWorker() {
         LinearLayout root = statusRoot();
         setContentView(root);
@@ -1310,6 +1417,14 @@ public class MainActivity extends Activity {
         }
         if (getIntent() != null && "sw".equals(getIntent().getStringExtra("arm"))) {
             runServiceWorker();
+            return;
+        }
+        if (getIntent() != null && "cost-normal".equals(getIntent().getStringExtra("arm"))) {
+            runCostNormal();
+            return;
+        }
+        if (getIntent() != null && "cost-intercept".equals(getIntent().getStringExtra("arm"))) {
+            runCostIntercept();
             return;
         }
         if (getIntent() != null && "cache".equals(getIntent().getStringExtra("arm"))) {
