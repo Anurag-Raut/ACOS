@@ -208,6 +208,8 @@ pub(super) enum Service {
     JdwpList,
     /// `jdwp:<pid>`: attach a debugger stream to that guest process.
     Jdwp(u32),
+    /// `tcp:<port>`: a connection to the guest's `127.0.0.1:<port>`.
+    Tcp(u16),
     /// `track-jdwp`: length-prefixed PID list updates.
     TrackJdwp,
     /// `track-app`: length-prefixed `AppProcesses` protobuf updates.
@@ -246,6 +248,10 @@ pub(super) fn parse_service(name: &str) -> Option<Service> {
             None => Some(Service::JdwpList),
             Some(pid) => pid.parse::<u32>().ok().map(Service::Jdwp),
         },
+        "tcp" => rest
+            .and_then(|port| port.parse::<u16>().ok())
+            .filter(|port| *port > 0)
+            .map(Service::Tcp),
         "track-jdwp" if rest.is_none() => Some(Service::TrackJdwp),
         "track-app" if rest.is_none() => Some(Service::TrackApp),
         _ => None,
@@ -351,8 +357,9 @@ fn run_service(service: Service, stream: &mut Stream, device: &Arc<Device>) -> i
                 return Ok(());
             };
             let _attached = guard;
-            bridge_jdwp(stream, fd)
+            bridge_fd(stream, fd)
         }
+        Service::Tcp(port) => super::forward::tcp(port, device, stream),
         Service::TrackJdwp => track_processes(device, stream, false),
         Service::TrackApp => track_processes(device, stream, true),
         Service::Text(text) => stream.write_raw(text.as_bytes()),
@@ -384,8 +391,9 @@ fn track_processes(device: &Arc<Device>, stream: &mut Stream, app: bool) -> io::
     }
 }
 
-/// Bridge a debugger socketpair fd to one adb stream in both directions.
-fn bridge_jdwp(stream: &mut Stream, guest: std::os::fd::OwnedFd) -> io::Result<()> {
+/// Bridge a guest fd (a JDWP socketpair or a forwarded guest port) to one adb
+/// stream in both directions.
+pub(super) fn bridge_fd(stream: &mut Stream, guest: std::os::fd::OwnedFd) -> io::Result<()> {
     let fd = guest.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags >= 0 {

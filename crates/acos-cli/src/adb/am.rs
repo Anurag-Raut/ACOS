@@ -503,7 +503,7 @@ fn launch_options(device: &Device, mut options: Value, out: &mut Output) -> Valu
     if state.packages.iter().any(|package| package.requests("android.permission.INTERNET"))
         && named(&services, network::MODULE_ID).is_none()
     {
-        if on_path("pasta") {
+        if acos_netd::pasta::resolved_path().is_some() {
             services.push(json!({"id": network::MODULE_ID, "profile": "real"}));
         } else {
             out.stderr.extend_from_slice(
@@ -537,11 +537,6 @@ fn launch_options(device: &Device, mut options: Value, out: &mut Output) -> Valu
     }
     options["services"] = json!(services);
     options
-}
-
-fn on_path(tool: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
 }
 
 #[derive(Debug, PartialEq, Eq)]

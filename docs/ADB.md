@@ -110,13 +110,20 @@ saved launch options.
 | `remount:` | text refusal: ACOS system files are read-only |
 | `jdwp` | newline-separated Host PIDs of debuggable guest processes |
 | `jdwp:<pid>` | bidirectional JDWP stream to the debuggable guest with Host PID `<pid>` |
+| `tcp:<port>` | connection to `127.0.0.1:<port>` inside the guest's Session network |
 | `track-jdwp` | 4-hex length-prefixed PID list stream |
 | `track-app` | 4-hex length-prefixed `adb.proto.AppProcesses` protobuf stream |
 
 `adb forward tcp:N jdwp:<pid>` works: the adb server accepts the forward and
-opens the device service `jdwp:<pid>` when a debugger connects. Other forward
-targets (including `tcp:<port>` to a guest server) are not supported: the
-device closes unknown services. `adb reverse tcp:P tcp:P` works for a live
+opens the device service `jdwp:<pid>` when a debugger connects.
+`adb forward tcp:N tcp:M` reaches a `ServerSocket` listening on `127.0.0.1:M`
+in the running guest when the guest has the network module. The network relay
+supervisor runs a forwarder inside the Session network namespace; the device
+service bridges to it over a private Unix socket, so the guest port stays
+inside the Session and nothing else on the Host is reachable. The forwarder
+dies with the Session. `adb forward --list`, `--remove` and `--remove-all`
+manage the Host listener. Other forward targets are not supported: the device
+closes unknown services. `adb reverse tcp:P tcp:P` works for a live
 guest when both ports are equal; it opens a Host loopback port through the
 network module and reopens it on the next launch.
 `reverse:forward:tcp:A;tcp:B` with `A != B` fails with a clear `FAIL`
@@ -317,7 +324,8 @@ No agent tool or protocol field changes are needed for either extension.
   globbing, background jobs, and arbitrary redirects are refused.
 - `adb logcat` reads the Session log only; buffers other than `main`,
   `system`, `crash`, `default` and `all` are refused.
-- `adb root` and `adb remount` always refuse. `adb forward` supports only
-  `jdwp:<pid>` targets.
+- `adb root` and `adb remount` always refuse. `adb forward` supports
+  `jdwp:<pid>` and `tcp:<port>` targets; `tcp:<port>` needs a running guest
+  with the network module. Other forward targets are not supported.
 - adb streams count as daemon activity; the idle timeout does not exit
   `acos serve --adb` while an adb stream is open.

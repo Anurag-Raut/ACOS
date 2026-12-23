@@ -3925,7 +3925,10 @@ pub(crate) fn launch_session(
         },
     )?;
     let pid = child.id() as i32;
-    if session_dir.is_none() {
+    // On the relay arm the launcher's child is the `acos-netd run` proxy; the
+    // guest session (bwrap + dalvikvm) is the supervisor's child. Report and
+    // monitor the real guest group so `pidof`/JDWP and teardown see the guest.
+    let guest_pid = if session_dir.is_none() {
         let Some(uid) = primary_uid else {
             return Err(Error::Layout(format!(
                 "primary package {package} has no package-manager uid"
@@ -3943,7 +3946,10 @@ pub(crate) fn launch_session(
             pid
         };
         authorized_listeners.register(listener, 0, package.clone(), uid, Some(listener_pid));
-    }
+        listener_pid
+    } else {
+        pid
+    };
     crate::stage("guest-spawned");
     // Bounded capture (R1): a guest that loops on printf costs at most the cap.
     let cap = stream_cap_from_env();
@@ -4047,7 +4053,7 @@ pub(crate) fn launch_session(
     // The launcher's own ceiling (ACOS_ART_RSS_MAX, default 2 GiB).
     let dog = MemoryWatchdog::from_env();
     if let Some(d) = &dog {
-        d.arm_process_group(pid);
+        d.arm_process_group(guest_pid);
     }
 
     let mut timed_out = false;
@@ -4063,7 +4069,7 @@ pub(crate) fn launch_session(
             opts.density_dpi,
             &boot_image_report,
             &mut child,
-            pid,
+            guest_pid,
             &mut cgroup,
             &live,
             &probe_state,

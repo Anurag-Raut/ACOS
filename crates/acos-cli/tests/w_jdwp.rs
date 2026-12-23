@@ -9,6 +9,7 @@
 //! `libadbconnection`/`libjdwp`.
 
 use std::io::{BufRead, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -66,6 +67,24 @@ fn adb_text(serial: &str, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stdout)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("bind probe")
+        .local_addr()
+        .expect("probe addr")
+        .port()
+}
+
+fn echo_round_trip(port: u16, line: &str) -> Option<String> {
+    let mut client = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    client.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    client.write_all(format!("{line}\n").as_bytes()).ok()?;
+    let mut reader = std::io::BufReader::new(client);
+    let mut reply = String::new();
+    reader.read_line(&mut reply).ok()?;
+    Some(reply.trim().to_string())
 }
 
 fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
@@ -815,4 +834,96 @@ fn jdb_breaks_prints_steps_resumes_and_release_build_is_refused() {
         log.contains("ACOS_TEST_CRASH_BOOM") || log.contains("IllegalStateException"),
         "logcat must stay readable after the failure: {log}"
     );
+
+    // `adb forward tcp:N tcp:M`: a Host connection reaches the guest's
+    // ServerSocket inside the Session, and adb's --list/--remove/--remove-all
+    // control the Host listener.
+    let echo_apk = workspace().join("fixtures/build/apps/net-echo-server.apk");
+    let Some(echo_apk) = acos_test_support::require_some(
+        echo_apk.is_file().then_some(echo_apk),
+        test,
+        "fixtures/build/apps/net-echo-server.apk is missing (tools/build/build-apps.sh)",
+    ) else {
+        return;
+    };
+    let install = adb(serial, &["install", "-r", echo_apk.to_str().unwrap()]);
+    assert!(
+        install.status.success(),
+        "install net-echo-server: {}\n{}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let started = adb(
+        serial,
+        &["shell", "am", "start", "-W", "-n", "dev.acos.fixtures.netechoserver/.MainActivity"],
+    );
+    assert!(
+        started.status.success()
+            && String::from_utf8_lossy(&started.stdout).contains("Complete"),
+        "am start net-echo-server: {}\n{}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let host_port = free_port();
+    let spec = format!("tcp:{host_port}");
+    let target = "tcp:19090";
+    let forwarded = adb(serial, &["forward", &spec, target]);
+    assert!(
+        forwarded.status.success(),
+        "adb forward: {}{}",
+        String::from_utf8_lossy(&forwarded.stdout),
+        String::from_utf8_lossy(&forwarded.stderr)
+    );
+    let listed = adb_text(serial, &["forward", "--list"]);
+    assert!(listed.contains(&format!("{spec} {target}")), "forward --list: {listed}");
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            echo_round_trip(host_port, "ping").as_deref() == Some("echo:ping")
+        }),
+        "forwarded port did not reach the guest ServerSocket: {:?}",
+        echo_round_trip(host_port, "ping")
+    );
+    let removed = adb(serial, &["forward", "--remove", &spec]);
+    assert!(
+        removed.status.success(),
+        "forward --remove: {}{}",
+        String::from_utf8_lossy(&removed.stdout),
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(!adb_text(serial, &["forward", "--list"]).contains(&spec));
+    assert!(
+        TcpStream::connect(("127.0.0.1", host_port)).is_err(),
+        "a removed forward must not listen on the Host"
+    );
+    let forwarded = adb(serial, &["forward", &spec, target]);
+    assert!(forwarded.status.success(), "re-add forward");
+    let removed = adb(serial, &["forward", "--remove-all"]);
+    assert!(removed.status.success(), "forward --remove-all");
+    assert!(adb_text(serial, &["forward", "--list"]).is_empty());
+
+    // A forwarded port with no guest listener closes instead of reaching a
+    // Host service: the device side only dials the guest's loopback.
+    let closed_port = free_port();
+    let forwarded = adb(serial, &["forward", &format!("tcp:{closed_port}"), "tcp:19091"]);
+    assert!(forwarded.status.success(), "forward closed guest port");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            match TcpStream::connect(("127.0.0.1", closed_port)) {
+                Ok(mut client) => {
+                    let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 128];
+                    match client.read(&mut buf) {
+                        Ok(0) | Err(_) => true,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            !text.contains("echo:")
+                        }
+                    }
+                }
+                Err(_) => false,
+            }
+        }),
+        "a closed guest port must not reach a Host service"
+    );
+    let _ = adb(serial, &["forward", "--remove-all"]);
 }

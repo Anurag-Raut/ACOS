@@ -13,6 +13,7 @@
 
 mod am;
 mod files;
+mod forward;
 mod jdwp;
 mod logcat;
 mod package;

@@ -183,6 +183,7 @@ fn run_one(words: &[String], shell: &mut Shell<'_>) -> Output {
     let exempt = matches!(
         name,
         "am" | "pm"
+            | "cmd"
             | "logcat"
             | "getprop"
             | "date"

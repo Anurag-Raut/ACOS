@@ -435,6 +435,7 @@ build_apk net-check
 build_apk net-speed-probe
 build_apk net-loopback-probe
 build_apk net-no-internet-probe
+build_apk net-echo-server
 build_apk battery-off-probe
 
 # --- keystore-probe ----------------------------------------------------------
