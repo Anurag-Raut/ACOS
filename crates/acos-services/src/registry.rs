@@ -370,6 +370,7 @@ pub fn install_with_handles_and_insets(
     let uimode = Arc::new(Mutex::new(crate::declared::UiModeState::new()));
     let mut atms_state = crate::atms::AtmsState::new();
     atms_state.uimode = Some(Arc::clone(&uimode));
+    atms_state.wms = Some(Arc::clone(&wms_state));
     atms_state.runtime_permissions = Some(Arc::clone(&permissions));
     atms_state.ams.runtime_permissions = Some(Arc::clone(&permissions));
     // MPROC5: ATMS publishes the foreground process tag here (`top_process`).

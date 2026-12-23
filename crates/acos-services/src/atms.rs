@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use acos_aidl::MethodInfo;
 use acos_protocol::{Event, LifecycleState};
+use acos_wm::RectI;
 
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, PendingDelivery, ServiceObject, Wiring};
@@ -553,6 +554,9 @@ pub struct PinnedPip {
     pub action_count: usize,
     /// Whether a close action is set.
     pub has_close_action: bool,
+    /// Validated source rect hint in display pixels, if any
+    /// (`PipBoundsAlgorithm.getValidSourceHintRect`).
+    pub source_rect_hint: Option<[i32; 4]>,
 }
 
 /// PiP state on the session's `AtmsState`.
@@ -919,6 +923,9 @@ pub struct AtmsState {
     /// launches) may be adopted; an arbitrary id still fails.
     pub host_minted_activity_tokens: std::collections::BTreeSet<u64>,
     pub uimode: Option<std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>>,
+    /// The session's window manager, when installed. PiP reads the display
+    /// geometry and applies pinned task bounds/layer order through it.
+    pub wms: Option<Arc<Mutex<crate::wms::WmsState>>>,
     /// Whether the device advertises `android.software.picture_in_picture`
     /// (`mSupportsPictureInPicture`); the `multiwindow` module toggles it at
     /// attach/detach.
@@ -970,6 +977,7 @@ impl AtmsState {
             expected_guest_activities: std::collections::VecDeque::new(),
             host_minted_activity_tokens: std::collections::BTreeSet::new(),
             uimode: None,
+            wms: None,
             supports_picture_in_picture: false,
             pip: PipState::default(),
         }
@@ -3982,6 +3990,87 @@ impl AtmsState {
         Ok((index, params))
     }
 
+    fn pip_display(&self) -> acos_wm::DisplaySpec {
+        self.wms.as_ref().map_or_else(
+            acos_wm::DisplaySpec::reference_1080x2400,
+            |wms| {
+                wms.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .display()
+            },
+        )
+    }
+
+    /// Current task bounds for the source-hint offset. A fullscreen task has
+    /// the display frame; a split/freeform/pinned task has its WMS bounds.
+    fn amm_pip_task_bounds(&self, task_id: i32) -> Option<[i32; 4]> {
+        let frame = if let Some(wms) = &self.wms {
+            let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(task) = guard.task_bounds(task_id) {
+                return Some([
+                    task.bounds.left,
+                    task.bounds.top,
+                    task.bounds.right,
+                    task.bounds.bottom,
+                ]);
+            }
+            guard.display().frame
+        } else {
+            acos_wm::DisplaySpec::reference_1080x2400().frame
+        };
+        Some([frame.left, frame.top, frame.right, frame.bottom])
+    }
+
+    fn offset_pip_source_hint(incoming: &mut PipParams, task_bounds: [i32; 4]) {
+        if let Some((l, t, r, b)) = incoming.source_rect_hint {
+            incoming.source_rect_hint = Some((
+                l + task_bounds[0],
+                t + task_bounds[1],
+                r + task_bounds[0],
+                b + task_bounds[1],
+            ));
+        }
+    }
+
+    /// Put the task in `WINDOWING_MODE_PINNED` at `bounds`, bind its activity
+    /// window and raise it above the other app windows without taking focus.
+    /// Returns the task's app bounds.
+    fn set_wms_pinned_task(&self, task_id: i32, activity: &str, bounds: RectI) -> RectI {
+        let Some(wms) = &self.wms else {
+            return self.pip_display().task_app_bounds(bounds);
+        };
+        let mut guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+        guard.bind_task_activity(task_id, activity);
+        let task = guard.set_task_bounds(task_id, bounds, acos_wm::WINDOWING_MODE_PINNED);
+        guard.raise_task(task_id);
+        let compositor = guard.compositor.clone();
+        if let Some(compositor) = compositor {
+            guard.refresh_bound_layer_placements(&compositor);
+        }
+        task.app_bounds
+    }
+
+    fn queue_pip_window(
+        &mut self,
+        task_id: i32,
+        process: u32,
+        bounds: RectI,
+        app_bounds: RectI,
+        activity: &str,
+    ) {
+        self.pip
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(crate::host::GuestCommand::PipWindow {
+                task: task_id,
+                process,
+                rect: bounds,
+                app_bounds,
+                activity: Some(activity.to_string()),
+            });
+    }
+
     /// `IActivityClientController.setPictureInPictureParams`.
     pub fn set_picture_in_picture_params(
         &mut self,
@@ -3995,16 +4084,53 @@ impl AtmsState {
             .amm_pip_task_bounds(self.activities[index].task_id)
             .unwrap_or([0, 0, 0, 0]);
         let mut incoming = incoming;
-        if let Some((l, t, r, b)) = incoming.source_rect_hint {
-            incoming.source_rect_hint = Some((
-                l + task_bounds[0],
-                t + task_bounds[1],
-                r + task_bounds[0],
-                b + task_bounds[1],
-            ));
-        }
+        Self::offset_pip_source_hint(&mut incoming, task_bounds);
+        let previous_aspect = self
+            .pip
+            .params
+            .get(&token)
+            .and_then(|p| p.aspect_ratio);
         let entry = self.pip.params.entry(token).or_insert_with(PipParams::empty);
         entry.copy_only_set(&incoming);
+        let merged = entry.clone();
+        if !self.pip.pinned.as_ref().is_some_and(|p| p.token == token) {
+            return Ok(());
+        }
+        let previous_bounds = {
+            let pinned = self.pip.pinned.as_mut().expect("checked pinned token");
+            pinned.action_count = merged.actions.len();
+            pinned.has_close_action = merged.close_action.is_some();
+            pinned.bounds
+        };
+        if merged.aspect_ratio != previous_aspect {
+            let display = self.pip_display();
+            let current = RectI::new(
+                previous_bounds[0],
+                previous_bounds[1],
+                previous_bounds[2],
+                previous_bounds[3],
+            );
+            let aspect = merged
+                .aspect_ratio_float()
+                .unwrap_or(PIP_DEFAULT_ASPECT_RATIO);
+            let adjusted = crate::pip_bounds::adjusted_bounds(&display, current, aspect);
+            if adjusted != current {
+                let (task_id, process, activity) = {
+                    let pinned = self.pip.pinned.as_ref().expect("still pinned");
+                    (pinned.task_id, pinned.process_tag, pinned.activity.clone())
+                };
+                let app_bounds = self.set_wms_pinned_task(task_id, &activity, adjusted);
+                if let Some(pinned) = self.pip.pinned.as_mut() {
+                    pinned.bounds = [
+                        adjusted.left,
+                        adjusted.top,
+                        adjusted.right,
+                        adjusted.bottom,
+                    ];
+                }
+                self.queue_pip_window(task_id, process, adjusted, app_bounds, &activity);
+            }
+        }
         Ok(())
     }
 
@@ -4036,28 +4162,48 @@ impl AtmsState {
             .amm_pip_task_bounds(record.task_id)
             .unwrap_or([0, 0, 0, 0]);
         let mut incoming = incoming;
-        if let Some((l, t, r, b)) = incoming.source_rect_hint {
-            incoming.source_rect_hint = Some((
-                l + task_bounds[0],
-                t + task_bounds[1],
-                r + task_bounds[0],
-                b + task_bounds[1],
-            ));
-        }
+        Self::offset_pip_source_hint(&mut incoming, task_bounds);
         let merged = self.pip.params.entry(token).or_insert_with(PipParams::empty);
         merged.copy_only_set(&incoming);
         let params = merged.clone();
         let tag = process_tag_of(token);
-        let bounds = self.compute_pip_bounds(record.task_id, &params);
+        let display = self.pip_display();
+        let aspect = params
+            .aspect_ratio_float()
+            .unwrap_or(PIP_DEFAULT_ASPECT_RATIO);
+        let bounds = crate::pip_bounds::entry_bounds(&display, aspect);
+        let task_rect = RectI::new(
+            task_bounds[0],
+            task_bounds[1],
+            task_bounds[2],
+            task_bounds[3],
+        );
+        let source_rect_hint = crate::pip_bounds::valid_source_hint(
+            params
+                .source_rect_hint
+                .map(|(l, t, r, b)| RectI::new(l, t, r, b)),
+            task_rect,
+            bounds,
+        )
+        .map(|rect| [rect.left, rect.top, rect.right, rect.bottom]);
+        let app_bounds = self.set_wms_pinned_task(record.task_id, &record.activity, bounds);
         self.pip.pinned = Some(PinnedPip {
             token,
             activity: record.activity.clone(),
             process_tag: tag,
             task_id: record.task_id,
-            bounds,
+            bounds: [bounds.left, bounds.top, bounds.right, bounds.bottom],
             action_count: params.actions.len(),
             has_close_action: params.close_action.is_some(),
+            source_rect_hint,
         });
+        self.queue_pip_window(
+            record.task_id,
+            tag,
+            bounds,
+            app_bounds,
+            &record.activity,
+        );
         // The activity is paused but remains visible: stock enters PiP by
         // moving to the pinned task and scheduling pause with autoEnteringPip.
         self.withdraw_pending_pause_stop(tag, token);
@@ -4073,20 +4219,18 @@ impl AtmsState {
         Ok(true)
     }
 
-    /// Placeholder bounds accessor; replaced by the stock PipBoundsAlgorithm
-    /// implementation in the pinned-bounds step.
-    fn amm_pip_task_bounds(&self, _task_id: i32) -> Option<[i32; 4]> {
-        None
-    }
-
-    /// Stock PiP entry bounds (implemented with the pinned layer step).
-    fn compute_pip_bounds(&self, _task_id: i32, _params: &PipParams) -> [i32; 4] {
-        [0, 0, 0, 0]
-    }
-
     /// Clear all pinned state (used when the feature module detaches).
     pub fn clear_picture_in_picture_state(&mut self) {
-        self.pip.pinned = None;
+        if let Some(pinned) = self.pip.pinned.take() {
+            if let Some(wms) = &self.wms {
+                let mut guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clear_task_bounds(pinned.task_id);
+                let compositor = guard.compositor.clone();
+                if let Some(compositor) = compositor {
+                    guard.refresh_bound_layer_placements(&compositor);
+                }
+            }
+        }
         self.pip.params.clear();
         self.pip.menu_open = false;
         self.pip

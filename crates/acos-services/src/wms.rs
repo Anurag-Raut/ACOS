@@ -523,6 +523,11 @@ impl WmsState {
         changed
     }
 
+    /// Raise an app task's windows without changing focus.
+    pub fn raise_task(&mut self, task_id: i32) -> bool {
+        self.wm.raise_task(task_id)
+    }
+
     pub fn split_focus_change_at(&mut self, x: i32, y: i32) -> Option<(String, String)> {
         let before = self.wm.callbacks.len();
         let (from, to) = self

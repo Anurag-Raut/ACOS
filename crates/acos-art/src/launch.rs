@@ -2801,6 +2801,10 @@ pub(crate) fn launch_session(
         let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&atms.orientation_targets)
     };
+    let pip_commands_for_peer = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.pip.commands)
+    };
     let (orientation_tx, orientation_rx) = mpsc::sync_channel::<()>(1);
     let listeners_for_peer = authorized_listeners.clone();
     let instrumentation_for_peer = opts
@@ -2907,10 +2911,15 @@ pub(crate) fn launch_session(
             let last_live_prompt_seq = std::sync::atomic::AtomicU64::new(0);
             let notify_settle = || {
                 settle_change_for_peer.notify();
-                if !orientation_queue_for_peer
+                let pip_pending = !pip_commands_for_peer
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .is_empty()
+                    .is_empty();
+                if pip_pending
+                    || !orientation_queue_for_peer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty()
                 {
                     let _ = orientation_tx.try_send(());
                 }
@@ -10420,6 +10429,63 @@ fn orientation_queue_pending(live: &acos_services::registry::LiveHandles) -> boo
     pending
 }
 
+/// Queue drains: app-initiated PiP entry and aspect-ratio changes leave
+/// `PIPWINDOW` commands for the process whose window is now pinned.
+fn pip_queue_pending(live: &acos_services::registry::LiveHandles) -> bool {
+    let queue = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.pip.commands)
+    };
+    let pending = !queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    pending
+}
+
+fn drain_pip_commands(
+    live: &acos_services::registry::LiveHandles,
+    primary_stdin: &mut Option<GuestProbeChannel>,
+    secondary: &mut SecondaryPool,
+) -> bool {
+    use std::io::Write as _;
+    let queue = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.pip.commands)
+    };
+    let commands: Vec<acos_services::GuestCommand> = queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect();
+    let mut drained = false;
+    for command in commands {
+        drained = true;
+        let tag = command.process();
+        let line = command.control_line();
+        let writer = if tag == 0 {
+            primary_stdin.as_mut()
+        } else {
+            secondary
+                .guests
+                .get_mut(&tag)
+                .and_then(|guest| guest.control.as_mut())
+        };
+        let Some(writer) = writer else {
+            eprintln!(
+                "acos-art: pip: process {tag} has no stdin control pipe for `{line}`"
+            );
+            continue;
+        };
+        if let Err(error) = writeln!(writer, "{line}").and_then(|()| writer.flush()) {
+            eprintln!(
+                "acos-art: pip: failed writing `{line}` to process {tag}: {error}"
+            );
+        }
+    }
+    drained
+}
+
 fn orientation_token_is_live(
     live: &acos_services::registry::LiveHandles,
     token: u64,
@@ -12274,6 +12340,7 @@ fn interactive_serve(
             &mut evidence,
             frame_wait,
         );
+        let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         let marker_path = staging.join("activity-resumed.marker");
         let marker = marker_path.is_file();
         // Read the marker once it carries the evidence field (a partial read is
@@ -12290,7 +12357,7 @@ fn interactive_serve(
         if marker && probe.is_some() && generation > 0 {
             // U3: never publish ready while a startup orientation request is
             // still unread; a request published after the drain above runs now.
-            if orientation_queue_pending(live) {
+            if orientation_queue_pending(live) || pip_queue_pending(live) {
                 continue;
             }
             break;
@@ -12560,6 +12627,7 @@ fn interactive_serve(
             &mut evidence,
             frame_wait,
         );
+        let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         // MPROC5c: the idle kill runs before every wait, and the wait itself is
         // bounded by the next idle deadline, so an idle process is killed on
         // time without a polling timer.

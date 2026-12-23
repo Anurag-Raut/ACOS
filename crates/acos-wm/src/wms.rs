@@ -1194,6 +1194,19 @@ impl WindowManager {
         self.focus != before
     }
 
+    /// Raise the windows of `task_id` above the other app windows without
+    /// moving task focus (`PipTaskOrganizer` brings the pinned task to the
+    /// front while its activity stays paused).
+    pub fn raise_task(&mut self, task_id: i32) -> bool {
+        let known = self.tasks.contains_key(&task_id)
+            || self.window_task.values().any(|bound| *bound == task_id);
+        if !known {
+            return false;
+        }
+        self.raise_task_windows(task_id);
+        true
+    }
+
     pub fn split_focus_change_at(&mut self, point: PointI) -> Option<(i32, i32)> {
         if self.tasks.len() < 2 {
             return None;
@@ -2117,7 +2130,9 @@ pub fn merged_configuration_for_task_with_ui_mode_and_locale(
     override_config.screen_height_dp = task_h_dp;
     override_config.compat_screen_width_dp = task_w_dp;
     override_config.compat_screen_height_dp = task_h_dp;
-    if task.windowing_mode == crate::display::WINDOWING_MODE_FREEFORM {
+    if task.windowing_mode == crate::display::WINDOWING_MODE_FREEFORM
+        || task.windowing_mode == crate::display::WINDOWING_MODE_PINNED
+    {
         override_config.smallest_screen_width_dp = task_w_dp.min(task_h_dp);
         override_config.compat_smallest_screen_width_dp = task_w_dp.min(task_h_dp);
         override_config.orientation = if task_w_dp <= task_h_dp { 1 } else { 2 };
