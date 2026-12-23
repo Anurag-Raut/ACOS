@@ -4018,6 +4018,55 @@ impl ServiceHost {
         Ok((outcome.matched, outcome.queued, skipped))
     }
 
+    /// `dumpsys activity`'s facts: the live activities of every task, front first.
+    pub fn activity_stack(&mut self) -> Result<Vec<(i32, Vec<(String, String)>)>> {
+        Ok(self.atms_service()?.activity_stack())
+    }
+
+    /// `settings get|put|delete|list` on the session's settings provider state.
+    /// `Ok(None)` is an unset key. A put bumps the generation the framework's
+    /// settings cache checks; content observers are not notified.
+    pub fn shell_settings(
+        &mut self,
+        verb: &str,
+        namespace: &str,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<Option<String>> {
+        let refused = |detail: String| ServiceError::BadRequest {
+            interface: "settings".into(),
+            method: verb.to_string(),
+            detail,
+        };
+        let namespace = match namespace {
+            "global" => crate::provider::Namespace::Global,
+            "secure" => crate::provider::Namespace::Secure,
+            "system" => crate::provider::Namespace::System,
+            other => return Err(refused(format!("unknown namespace {other:?}"))),
+        };
+        let settings = self
+            .settings()
+            .ok_or_else(|| ServiceError::Internal("no settings provider state".into()))?;
+        let mut settings = settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (verb, value) {
+            ("get", _) => Ok(settings.get(namespace, key)),
+            ("list", _) => Ok(Some(
+                settings
+                    .map(namespace)
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}\n"))
+                    .collect(),
+            )),
+            ("put", Some(value)) => {
+                settings.put(namespace, key, value);
+                Ok(None)
+            }
+            _ => Err(refused("use get, put or list".into())),
+        }
+    }
+
     fn atms_service(&mut self) -> Result<&mut crate::atms::AtmsService> {
         self.ensure("android.app.IActivityTaskManager")?
             .as_any_mut()

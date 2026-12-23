@@ -1,0 +1,215 @@
+# adb endpoint
+
+Status: **implemented** (`crates/acos-cli/src/adb/`). It is opt-in: without
+`--adb`, `acos serve` starts no listener and no adb thread.
+
+`acos serve --adb` exposes each ACOS session as a local adb emulator device, so
+the stock `adb` client can install apps, read logs, send input, take
+screenshots, push and pull files, and run `am`, `pm`, `input`, `wm`, `settings`
+and `dumpsys` commands. The Session Controller translates every adb service to
+the same engine calls the agent verbs use. A Session has no `adbd`, no guest
+shell process, and no root; unsupported commands fail with clear text.
+
+## Start and connect
+
+Start the daemon with `--adb`:
+
+```bash
+acos serve --adb --json
+```
+
+The JSON banner carries the permanent device:
+
+```json
+{
+  "adb": true,
+  "adb_device": {
+    "exposed": true,
+    "serial": "emulator-5554",
+    "adb_port": 5555,
+    "session_id": "adb-5554"
+  }
+}
+```
+
+Use a private adb server port, so the ACOS device stays apart from physical
+phones and any existing adb server on port 5037:
+
+```bash
+export ANDROID_ADB_SERVER_PORT=5151
+adb start-server
+adb devices
+```
+
+The daemon never starts an adb server. If one is already listening on
+`ANDROID_ADB_SERVER_PORT` (or on 5037 when the variable is unset), the daemon
+sends it `host:emulator:<adb_port>` when a device opens. A device uses the
+first free port pair in `5554..5585` and serial `emulator-<console_port>`.
+Console connections receive `KO: an ACOS session has no emulator console`.
+
+Loopback connections are accepted only from the same uid. The daemon keeps
+one permanent device from startup to shutdown. A launched session takes over
+the permanent device when it has no packages, no app data, and no adopted
+session; otherwise it gets a device of its own. When a session is destroyed,
+its device is removed and its ports are freed.
+
+## Get the serial
+
+There are two machine-readable sources:
+
+- **Permanent device before any session**: the `acos serve --adb --json`
+  banner field `adb_device` (shown above).
+- **One session**: the `acos launch` reply and each row of
+  `acos session list --json` carries an `adb` field:
+
+```json
+{"exposed": true, "serial": "emulator-5556", "adb_port": 5557, "session_id": "..."}
+```
+
+When no port pair is free, the field is `{"exposed": false, "reason": "..."}`.
+In a shell, the serial is the `adb.serial` value in the session list JSON:
+
+```bash
+acos session list --json | jq -r '.result.sessions[0].adb.serial'
+```
+
+A launch response returns the same object under `result.adb`.
+
+## Install before a launch
+
+The permanent device exists before any app runs, so this works:
+
+```bash
+adb install app.apk
+adb shell am start -n com.example.app/.MainActivity
+```
+
+`adb install` sends `pm install -S <size>` and streams the APK to a temporary
+file. The daemon validates the package name, signature block, SDK level,
+target SDK, native ABIs and `testOnly` flag, then keeps the APK in its private
+device directory. Supported flags are `-r`, `-t`, `-g`, `-d`, `-R` and
+`--bypass-low-target-sdk-block`. Split APKs and `install-multiple` are refused
+with clear `INSTALL_FAILED_MISSING_SPLIT` / `INSTALL_FAILED_INVALID_APK` text.
+The first `am start` launches a guest with the selected package and every
+other installed package attached. Later starts reuse a live guest that already
+has the package; changing packages stops the old guest and keeps app data and
+saved launch options.
+
+## Services
+
+`crates/acos-cli/src/adb/wire.rs` knows these adb services:
+
+| Service | Behavior |
+|---|---|
+| `shell:` | `adb shell` with raw output |
+| `shell,v2,raw:` | `adb shell` with `shell_v2` stdout/stderr/exit-code packets |
+| `exec:` | raw output for `adb exec-out` |
+| `sync:` | file sync v1: `STAT`, `LIST`, `SEND`, `RECV`, `QUIT` |
+| `reverse:` | `reverse:forward:<remote>;<local>`, `list-forward`, `killforward:<spec>`, `killforward-all` |
+| `root:` | text refusal: `adbd cannot run as root in an ACOS session` |
+| `remount:` | text refusal: ACOS system files are read-only |
+
+`adb forward` (Host to guest) is not supported: no Host path reaches a
+Session network. `adb reverse tcp:P tcp:P` works for a live guest when both
+ports are equal; it opens a Host loopback port through the network module and
+reopens it on the next launch. `reverse:forward:tcp:A;tcp:B` with `A != B`
+fails with a clear `FAIL` message. Unknown service names, including `jdwp:`
+and `track-jdwp`, close the stream.
+
+The sync service advertises no feature flags, so the client uses v1 `STAT`.
+`STAT` returns the v1 16-byte record; `LSTAT_V2` and `STAT_V2` fail with
+`stat_v2 is not supported by ACOS sessions`. `SEND` writes to a temporary file
+and renames it into place after `DONE`; `RECV` streams `DATA` chunks of at
+most 64 KiB.
+
+## Shell commands
+
+The command table is `COMMANDS` in `crates/acos-cli/src/adb/shell.rs`. The
+line parser supports quotes, `;`, `&&`, `||`, pipelines, `grep [-iFEvcq]`,
+`2>&1`, and redirects to `/dev/null`. Expansions (`$`, backticks, `&`, `<`,
+other redirects) are refused with exit 127 rather than treated as literals.
+
+Commands:
+
+- `am start` / `am start-activity` (`-n`, `-a`, `-d`, `-t`, `-c`, `-p`, `-W`,
+  `-S`, `-f`, extras `-e`, `--es`, `--ei`, `--el`, `--ef`, `--ed`,
+  `--ez`, `--esa`), `am force-stop`, `am broadcast`, `am monitor` refusal, and
+  `monkey`. `am start` prints the same `Starting: Intent { ... }` text as
+  Android and reports `Status: ok`, `LaunchState`, `Activity`, `TotalTime`
+  and `Complete` with `-W`.
+- `pm install`, `pm uninstall`, `pm list packages` (`-f`,
+  `--show-versioncode`, name filter), `pm path`, `pm clear`, `pm grant`,
+  `pm revoke`, `pm resolve-activity`, `pm dump`.
+- `logcat` with `-d`, `-c`, `-t`, `-T`, `-m`, `-v` (`brief`, `tag`,
+  `process`, `time`, `threadtime`, `long`, `raw`), `-s`, `--pid`, `-b` and
+  tag filters. Without `-d`, logcat follows until the stream closes or the
+  client disconnects.
+- `input tap`, `input swipe`, `input text`, `input keyevent` and touch source
+  prefixes.
+- `getprop`, `pidof`, `date +%s`, `echo`, `export ANDROID_LOG_TAGS=...`,
+  `id`, `whoami`, `true`, `false`.
+- `wm size`, `wm density`, `settings get`, `settings put`, `screencap -p`
+  (or `-p <path>`), `uiautomator dump`, and `dumpsys` for `activity`, `window`
+  and `package` with the fields common tools read.
+- `cmd package`, `cmd activity`, `cmd window`, `cmd settings`, `cmd input`,
+  `cmd uimode night`.
+- File commands: `cat`, `ls`, `cp`, `mkdir`, `rm`, and `run-as`.
+
+A command the transport does not know exits 127 with
+`acos: \`<line>\` is not supported by an ACOS session` on stderr. A known
+command with unsupported arguments exits non-zero with its own error line.
+A command that needs a live guest when none runs fails with
+`no app is running in this ACOS session; start one with \`am start -n ...\``.
+Nothing unsupported returns an empty success.
+
+## File paths
+
+`adb push`, `adb pull`, `adb shell cat/ls/cp/mkdir/rm` and `run-as` share one
+resolver in `crates/acos-cli/src/adb/files.rs`. Paths are validated; `..`,
+NUL, `/`, and storage roots other than `/storage/emulated/0` are refused.
+Symlinks are opened with `O_NOFOLLOW` and never followed. Writes use a
+temporary file in the target directory and rename it into place.
+
+| Path | Host location | Access |
+|---|---|---|
+| `/data/local/tmp/...` | daemon-private `tmp` directory for the device | read/write; **not** visible inside the guest |
+| `/sdcard/...`, `/storage/emulated/0/...` | `<app-data>.storage/<live package>/` view | read-only, except writable `Android/data/<package>/files/...` and `.../cache/...` |
+| `/data/app-data/<pkg>/...`, `/data/data/<pkg>/...`, `/data/user/0/<pkg>/...` | `<app-data>/<pkg>/` | only through `run-as <pkg>` for an installed debuggable package |
+
+`/sdcard` requires a live guest. Relative paths under `run-as <pkg>` resolve
+to that package's private directory. `run-as` also accepts `--user 0` and
+supports `cat`, `ls`, `cp`, `mkdir`, `rm` and `pwd`; other commands fail with
+a clear refusal. `cat` refuses files larger than 64 MiB.
+
+## Extension points
+
+There is one place to add an adb service and one place to add a shell
+command:
+
+- **New adb service** (for example JDWP `jdwp:<pid>` and `track-jdwp`): add
+  the name to `parse_service` in `crates/acos-cli/src/adb/wire.rs`, add a
+  `Service` variant, and handle it in `run_service`. A service that
+  `parse_service` does not return currently ends with `A_CLSE`; the transport
+  has no other service table.
+- **New shell command** (for example `am instrument` in `am`): add the
+  top-level name and handler to `COMMANDS` in `crates/acos-cli/src/adb/shell.rs`.
+  Add subcommands in the matching `match` of the existing handler (for
+  `am instrument`, in `crates/acos-cli/src/adb/am.rs`).
+
+No agent tool or protocol field changes are needed for either extension.
+
+## Scope and limits
+
+- A Session without an app has no guest shell, no Android runtime process,
+  and no `/sdcard` view. The permanent device still accepts package operations
+  and `getprop`.
+- `adb install` is synchronous and one APK at a time; it refuses split APKs
+  instead of pretending they installed.
+- `adb shell` is not a full shell: pipes, `grep`, quoting, and
+  `/dev/null` redirects are supported by the line parser, while expansions,
+  globbing, background jobs, and arbitrary redirects are refused.
+- `adb logcat` reads the Session log only; buffers other than `main`,
+  `system`, `crash`, `default` and `all` are refused.
+- `adb root` and `adb remount` always refuse. `adb forward` always fails.
+- adb streams count as daemon activity; the idle timeout does not exit
+  `acos serve --adb` while an adb stream is open.

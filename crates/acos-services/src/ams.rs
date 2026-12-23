@@ -3083,6 +3083,28 @@ impl AmsState {
         )
     }
 
+    /// The live activities of every task, front task first, top activity first.
+    #[must_use]
+    pub fn activity_stack(&self) -> Vec<(i32, Vec<(String, String)>)> {
+        self.tasks
+            .iter()
+            .rev()
+            .map(|task| {
+                let activities = task
+                    .activities
+                    .iter()
+                    .rev()
+                    .filter_map(|token| {
+                        self.activities.iter().find(|a| a.token == *token && !a.finished)
+                    })
+                    .map(|a| (a.package.clone(), a.class.clone()))
+                    .collect();
+                (task.id, activities)
+            })
+            .filter(|(_, activities): &(i32, Vec<_>)| !activities.is_empty())
+            .collect()
+    }
+
     /// `am start`: start `intent` as the adb shell and say which of the three
     /// outcomes happened. Nothing is captured: an intent no exported activity
     /// handles is an error, as on a device.
@@ -3107,11 +3129,15 @@ impl AmsState {
             .and_then(|task| task.activities.first().copied())
             .and_then(live);
         let same_package = front_root.is_some_and(|a| a.package == component.package);
-        let is_root = front_root
-            .is_some_and(|a| a.package == component.package && a.class == component.class);
+        let target = self
+            .manifests
+            .resolve_activity_alias(&component.package, &component.class);
+        let is_root =
+            front_root.is_some_and(|a| a.package == component.package && a.class == target);
         let plain = intent.data.is_none() && intent.mime_type.is_none();
+        let class = if is_root && plain { target } else { component.class.clone() };
         let mut intent = intent.clone();
-        intent.component = Some((component.package.clone(), component.class.clone()));
+        intent.component = Some((component.package.clone(), class));
         intent.flags |= NEW_TASK;
         if same_package && !(is_root && plain) && intent.flags & (CLEAR_TASK | MULTIPLE_TASK) == 0 {
             intent.flags &= !NEW_TASK;

@@ -5503,6 +5503,7 @@ fn write_final_logd(out: &Path, logs: &[crate::LogEntry], dropped: u64) {
             "tag": entry.tag,
             "message": entry.message,
             "ts_ms": entry.ts_ms,
+            "pid": entry.pid,
         });
         let _ = writeln!(writer, "{line}");
     }
@@ -16396,6 +16397,22 @@ fn service_request(
                 }
                 Err(error) => Err(error),
             }
+        }
+        "activity_stack" => peer.host_mut().activity_stack().map(|tasks| {
+            serde_json::json!({"tasks": tasks.iter().map(|(id, activities)| {
+                serde_json::json!({"id": id, "activities": activities})
+            }).collect::<Vec<_>>()})
+        }),
+        "shell_settings" => {
+            let text = |key: &str| request.get(key).and_then(|v| v.as_str());
+            peer.host_mut()
+                .shell_settings(
+                    text("verb").unwrap_or(""),
+                    text("namespace").unwrap_or(""),
+                    text("key").unwrap_or(""),
+                    text("value"),
+                )
+                .map(|value| serde_json::json!({"value": value}))
         }
         "start_activity" | "broadcast" => {
             let intent = match shell_intent(request.get("intent")) {

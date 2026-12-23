@@ -3903,6 +3903,11 @@ impl AtmsService {
         Ok(outcome)
     }
 
+    /// See [`crate::ams::AmsState::activity_stack`].
+    pub fn activity_stack(&mut self) -> Vec<(i32, Vec<(String, String)>)> {
+        self.state.lock().unwrap().ams.activity_stack()
+    }
+
     /// The broadcast candidates skipped since `from`, as `reason` lines.
     pub(crate) fn broadcast_skips_since(&mut self, from: usize) -> Vec<String> {
         let state = self.state.lock().unwrap();
