@@ -493,6 +493,32 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 
 fn project_node_snapshot(raw: &serde_json::Map<String, Value>) -> Result<Value, BackendError> {
     let mut out = serde_json::Map::new();
+    const VALID_NODE_FIELDS: &[&str] = &[
+        "class",
+        "resource_id",
+        "text",
+        "content_desc",
+        "package",
+        "activity",
+        "window",
+        "clickable",
+        "enabled",
+        "scrollable",
+        "bounds",
+    ];
+    if let Some(key) = raw
+        .keys()
+        .find(|key| !VALID_NODE_FIELDS.contains(&key.as_str()))
+    {
+        return Err(invalid_arg(format!(
+            "unknown field `{key}` in annotation node; valid fields: {}",
+            VALID_NODE_FIELDS
+                .iter()
+                .map(|field| format!("`{field}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
     for key in [
         "class",
         "resource_id",
@@ -920,9 +946,26 @@ mod tests {
         let dir = temp_dir("nodes-cap");
         let mut store = AnnotationStore::new();
 
-        // Oversized unknown field is dropped and long UTF-8 string fields are truncated cleanly.
+        // Long UTF-8 string fields are truncated cleanly; unknown fields are rejected.
         let huge_text = "é".repeat(1000); // 2000 UTF-8 bytes
-        let huge_unknown = "X".repeat(200_000);
+        let rejected = store
+            .apply(
+                &json!({
+                    "action": "add",
+                    "comment": "Check unknown node field",
+                    "nodes": [{
+                        "class": "android.widget.TextView",
+                        "arbitrary_blob": "X",
+                    }],
+                }),
+                &dir,
+                AnnotationDefaults::default(),
+            )
+            .expect_err("unknown node field must be rejected");
+        assert!(
+            format!("{rejected:?}").contains("arbitrary_blob"),
+            "{rejected:?}"
+        );
         let added = store
             .apply(
                 &json!({
@@ -935,7 +978,6 @@ mod tests {
                         "clickable": true,
                         "enabled": true,
                         "bounds": [10, 20, 300, 400],
-                        "arbitrary_blob": huge_unknown,
                     }],
                 }),
                 &dir,
@@ -943,7 +985,6 @@ mod tests {
             )
             .expect("projected node should succeed");
         let stored_node = &added["annotation"]["nodes"][0];
-        assert!(stored_node.get("arbitrary_blob").is_none(), "unknown fields must be stripped");
         assert_eq!(stored_node["clickable"], true);
         assert_eq!(stored_node["enabled"], true);
         assert_eq!(stored_node["bounds"], json!([10, 20, 300, 400]));

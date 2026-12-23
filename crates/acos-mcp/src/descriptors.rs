@@ -506,7 +506,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         "properties": {
             "request_id": {"type": "string"},
             "session_id": {"type": "string"}
-        }
+        },
+        "additionalProperties": false
     });
     // ARGS: a closed object. An unknown argument is a caller error, not a flag
     // to ignore: `acos_observe_tree {"screenshot": true}` on a build without it
@@ -694,6 +695,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                  "type": {"type": "string", "enum": ["string", "int", "long", "float", "double", "boolean", "string_array", "parcelable"]},
                                  "value": {}
                              },
+                             "additionalProperties": false,
                              "description": "explicit type: pins long vs int and float vs double; a \
                                              `parcelable` extra is refused with UNSUPPORTED_ANDROID_API \
                                              naming the key and class"}
@@ -1069,12 +1071,16 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "from": {
                     "type": "object",
                     "description": "Gesture start point `{x,y}` in display pixels.",
-                    "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}
+                    "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                    "required": ["x", "y"],
+                    "additionalProperties": false
                 },
                 "to": {
                     "type": "object",
                     "description": "Gesture end point `{x,y}` in display pixels.",
-                    "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}
+                    "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                    "required": ["x", "y"],
+                    "additionalProperties": false
                 },
                 "direction": {
                     "type": "string",
@@ -1098,7 +1104,15 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                     "type": "object",
                     "description": "Selector to scroll into view (`id`/`content_desc`/`text`); the \
                                     call repeats the swipe up to `max_attempts` and reports \
-                                    `until.found` only from a settled observation."
+                                    `until.found` only from a settled observation.",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "content_desc": {"type": "string"},
+                        "text": {"type": "string"},
+                        "index": {"type": "integer", "minimum": 0},
+                        "bounds": {"type": "string"}
+                    },
+                    "additionalProperties": false
                 },
                 "max_attempts": {
                     "type": "integer",
@@ -1116,8 +1130,6 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     holds. `changes.baseline:\"none\"` means the session held no \
                                     pre-action tree (no diff is invented)."
                 },
-                "from": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]},
-                "to": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]},
                 "duration_ms": {"type": "integer", "minimum": 1},
                 "settle": {
                     "type": "string", "enum": ["fast", "strict", "content"],
@@ -1360,7 +1372,26 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 },
                 "nodes": {
                     "type": "array",
-                    "items": {"type": "object"},
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "class": {"type": "string"},
+                            "resource_id": {"type": "string"},
+                            "text": {"type": "string"},
+                            "content_desc": {"type": "string"},
+                            "package": {"type": "string"},
+                            "activity": {"type": "string"},
+                            "window": {"type": "string"},
+                            "clickable": {"type": "boolean"},
+                            "enabled": {"type": "boolean"},
+                            "scrollable": {"type": "boolean"},
+                            "bounds": {"anyOf": [
+                                {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
+                                {"type": "string"}
+                            ]}
+                        }
+                    },
                     "description": "`add`: matched Android UI node metadata snapshots (class, resource_id, text, content_desc, bounds, clickable)."
                 },
                 "activity": {
