@@ -8,6 +8,7 @@ Branch: `v0110/emulator-score`. Base: `v0110/integration` newest at start (`8c44
 |---|---|
 | Score (strict rules) | **41 / 49 = 83.7 %** |
 | Score with Ente Auth counted as emulator working (FLAG_SECURE screenshot limit) | 42 / 50 = 84.0 % |
+| Score with Unitto counted as the same on both (see "Unitto") | 42 / 49 = 85.7 % |
 | Apps that work on the emulator | 49 / 50 (`works`) |
 | Apps that work on ACOS v0.10.0 | 42 / 50 (`works`) |
 | Apps that work on both | 41 / 50 |
@@ -120,3 +121,13 @@ VLC 3.7.2 works on both in the final result, but it is flaky on the emulator: at
 | KDE Connect 1.37.6 | works | crash APP_CRASHED | ACOS: java.lang.RuntimeException: Unable to create service org.kde.kdec... |
 | Aurora Store 4.8.5 | works | works | works on both |
 | RunnerUp 2.11.0.1 | works | works | works on both |
+
+## Unitto
+
+The app behaves the same on both sides. The "No history" text is cut to a strip on the emulator
+(`[433,313][648,323]`, 10 px high) and on ACOS (`[437,296][643,307]`, 11 px high). No side draws a pixel for it.
+
+The two runners score this strip differently. The emulator runner ignores text strips under 21 px, because
+`uiautomator` reports the remains of scrolled text (example: Joplin, 2 px high). The ACOS runner reports the
+strip as not checked, and never as `works`. This protection against false passes stays. Without the exception
+on the emulator side, the saved evidence gives a failure for Unitto and also a wrong failure for Joplin.
