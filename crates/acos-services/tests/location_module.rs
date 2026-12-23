@@ -1061,3 +1061,86 @@ fn fix_times_follow_the_guest_clock_offset() {
     let _ = host.take_timed_deliveries();
     assert!(close(last_time(&mut host, binder), host_now() + OFFSET));
 }
+
+#[test]
+fn get_provider_properties_answers_static_properties_and_rejects_unknown() {
+    let (mut host, binder) = host_with(json!({}));
+    let expected = [
+        ("gps", [false, true, false, false, true, true, true], 3, 1),
+        ("network", [true, false, false, false, false, false, false], 1, 2),
+        ("fused", [false, false, false, false, true, true, true], 1, 1),
+        ("passive", [false, false, false, false, false, false, false], 1, 1),
+    ];
+    for (provider, flags, power, accuracy) in expected {
+        let mut reply = transact(&mut host, binder, 40, |data| {
+            data.write_string16(provider).expect("provider");
+        })
+        .expect("reply");
+        assert_eq!(reply.read_int32().expect("exception header"), 0);
+        assert_eq!(reply.read_int32().expect("presence"), 1);
+        for (index, flag) in flags.into_iter().enumerate() {
+            assert_eq!(
+                reply.read_int32().expect("flag") != 0,
+                flag,
+                "{provider} flag {index}"
+            );
+        }
+        assert_eq!(reply.read_int32().expect("power"), power, "{provider}");
+        assert_eq!(
+            reply.read_int32().expect("accuracy"),
+            accuracy,
+            "{provider}"
+        );
+    }
+
+    for provider in ["nonesuch", ""] {
+        let error = transact(&mut host, binder, 40, |data| {
+            data.write_string16(provider).expect("provider");
+        })
+        .expect_err("an unknown provider is an IllegalArgumentException");
+        match &error {
+            ServiceError::Android { code, message } => {
+                assert_eq!(*code, -3, "{provider}");
+                assert_eq!(message, &format!("provider \"{provider}\" does not exist"));
+            }
+            other => panic!("expected an IllegalArgumentException, got {other:?}"),
+        }
+        assert_eq!(error.exception_code(), -3);
+    }
+}
+
+#[test]
+fn off_node_answers_provider_properties_and_rejects_unknown_provider() {
+    let mut host = ServiceHost::new();
+    let mut registry = ModuleRegistry::standard();
+    registry
+        .attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
+        .expect("core attaches");
+    registry.install_tombstones(&mut host);
+    let off_binder = host
+        .check_service("location")
+        .expect("lookup")
+        .expect("the off node is registered");
+
+    let mut reply = transact(&mut host, off_binder, 40, |data| {
+        data.write_string16("gps").expect("provider");
+    })
+    .expect("getProviderProperties answers on the off node");
+    assert_eq!(reply.read_int32().expect("exception header"), 0);
+    assert_eq!(reply.read_int32().expect("presence"), 1);
+    assert_eq!(reply.read_int32().expect("network"), 0);
+    assert_eq!(reply.read_int32().expect("satellite"), 1);
+    assert_eq!(reply.read_int32().expect("cell"), 0);
+    assert_eq!(reply.read_int32().expect("monetary"), 0);
+    assert_eq!(reply.read_int32().expect("altitude"), 1);
+    assert_eq!(reply.read_int32().expect("speed"), 1);
+    assert_eq!(reply.read_int32().expect("bearing"), 1);
+    assert_eq!(reply.read_int32().expect("power"), 3);
+    assert_eq!(reply.read_int32().expect("accuracy"), 1);
+
+    let error = transact(&mut host, off_binder, 40, |data| {
+        data.write_string16("nonesuch").expect("provider");
+    })
+    .expect_err("an unknown provider is an IllegalArgumentException");
+    assert_eq!(error.exception_code(), -3);
+}

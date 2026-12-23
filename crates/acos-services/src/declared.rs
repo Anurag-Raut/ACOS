@@ -196,7 +196,7 @@ fn direct_attribution_source_arg(
 /// flag. Only a plain (non-Spanned) value is modelled; a Spanned payload comes
 /// back with the inner marker false and is reported as absent rather than
 /// guessed at.
-fn char_sequence_arg(args: &[Value], i: usize) -> Option<String> {
+pub(crate) fn char_sequence_arg(args: &[Value], i: usize) -> Option<String> {
     fn text_of(value: &Value) -> Option<String> {
         match value {
             Value::Cond { present, values } => {

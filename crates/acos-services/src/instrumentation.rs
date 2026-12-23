@@ -662,11 +662,20 @@ impl ServiceObject for RefusedUiAutomation {
     fn raw_transact(
         &mut self,
         _interface: &str,
-        _code: u32,
+        code: u32,
         _data: &mut Parcel,
         reply: &mut Parcel,
     ) -> Result<bool> {
         reply.reset();
+        // `takeScreenshot` (7) and `takeSurfaceControlScreenshot` (8) answer a
+        // boolean: no exception and `false` makes the framework's `UiAutomation`
+        // return `null` as a failed capture. Every other transaction keeps the
+        // structured refusal (notably `connect`, code 1).
+        if matches!(code, 7 | 8) {
+            write_no_exception(reply);
+            reply.write_int32(0);
+            return Ok(true);
+        }
         write_exception(reply, EX_UNSUPPORTED_OPERATION, UI_AUTOMATION_REFUSAL)?;
         Ok(true)
     }
@@ -832,19 +841,31 @@ fn read_motion(data: &mut Parcel) -> Result<Option<Vec<MotionEvent>>> {
 
 /// `PointerCoords::writeToParcel`, moved to display space with `transform`.
 fn read_coords(data: &mut Parcel, transform: &Transform) -> Result<Option<PointerCoords>> {
-    let bits = data.read_int64()? as u64;
-    if bits.count_ones() as usize > MAX_AXES || bits >> MAX_AXES != 0 {
+    let parcel_bits = data.read_int64()? as u64;
+    let count = parcel_bits.count_ones() as usize;
+    if count > MAX_AXES {
         return Ok(None);
+    }
+    let mut bits = 0u64;
+    let mut values = [0.0f32; MAX_AXES];
+    let mut index = 0usize;
+    for axis in 0..64u32 {
+        if parcel_bits & (0x8000_0000_0000_0000u64 >> axis) == 0 {
+            continue;
+        }
+        let value = data.read_float()?;
+        if axis as usize >= MAX_AXES {
+            return Ok(None);
+        }
+        bits |= 1u64 << axis;
+        values[index] = value;
+        index += 1;
     }
     let mut coords = PointerCoords {
         bits,
-        values: [0.0; MAX_AXES],
-        is_resampled: false,
+        values,
+        is_resampled: data.read_bool()?,
     };
-    for value in coords.values.iter_mut().take(bits.count_ones() as usize) {
-        *value = data.read_float()?;
-    }
-    coords.is_resampled = data.read_bool()?;
     if bits & 0b11 == 0b11 {
         let (x, y) = (coords.values[0], coords.values[1]);
         coords.values[0] = transform.dsdx * x + transform.dtdx * y + transform.tx;
@@ -1006,7 +1027,7 @@ mod tests {
         data.write_int32(1);
         for (time, x, y) in [(11, 5.0, 6.0), (12, 7.0, 8.0)] {
             data.write_int64(time);
-            data.write_int64(0b111);
+            data.write_int64(0xe000_0000_0000_0000);
             for value in [x, y, 1.0] {
                 data.write_float(value);
             }

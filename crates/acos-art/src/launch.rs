@@ -4792,6 +4792,8 @@ struct ClearTextOutcome {
 struct ProbeSample {
     seq: u64,
     tree: serde_json::Value,
+    /// The resumed Activity class name reported by the guest process, when non-empty.
+    activity: Option<String>,
     /// Host wall clock when the line was parsed.
     at_ms: u64,
     /// C1 store counter observed when the line was parsed. A probe is usable
@@ -4989,6 +4991,17 @@ fn config_refusal(cmd: &str, code: &str, error: &str) -> serde_json::Value {
         "ok": false, "cmd": cmd, "code": code, "error": error,
         "rollback": {"session_controller": "restored", "guest": "unknown"},
     })
+}
+
+/// Carry the sampled process's resumed Activity on a reply so the CLI session
+/// and the live-view event feed follow task changes (Home/Back).
+fn attach_probe_activity(reply: &mut serde_json::Value, activity: Option<&str>) {
+    let Some(activity) = activity.filter(|a| !a.is_empty()) else {
+        return;
+    };
+    if let Some(map) = reply.as_object_mut() {
+        map.insert("activity".into(), serde_json::json!(activity));
+    }
 }
 
 /// Apply a live display change to the WMS, run `send`, and restore the previous
@@ -6580,6 +6593,11 @@ fn drain_tee_lines<R: std::io::Read>(
                         .map(|v| v as u32);
                     let process_generation =
                         value.get("generation").and_then(|v| v.as_u64());
+                    let activity = value
+                        .get("activity")
+                        .and_then(|v| v.as_str())
+                        .filter(|a| !a.is_empty())
+                        .map(str::to_string);
                     // The root list (`windows`) belongs to the sample; carry it
                     // inside the tree so evidence and step replies can show the
                     // z-order without a second protocol field.
@@ -6784,6 +6802,7 @@ fn drain_tee_lines<R: std::io::Read>(
                         let sample = ProbeSample {
                             seq,
                             tree,
+                            activity,
                             at_ms,
                             generation,
                             session,
@@ -13084,6 +13103,7 @@ fn interactive_serve(
                         // buffer this probe is bound to.
                         "frame_seq": captures,
                     });
+                    attach_probe_activity(&mut reply, probe.activity.as_deref());
                     let map = reply.as_object_mut().expect("tree reply is an object");
                     if let Some(meta) = bound_meta.filter(|_| block.is_none()) {
                         map.insert(
@@ -13145,6 +13165,7 @@ fn interactive_serve(
                             map.insert("probe_seq".into(), serde_json::json!(probe.seq));
                             map.insert("probe_at_ms".into(), serde_json::json!(probe.at_ms));
                             map.insert("settle".into(), settle_json);
+                            attach_probe_activity(&mut reply, probe.activity.as_deref());
                             let p3_t_built = p3_now_us();
                             protocol_write(&reply);
                             let p3_t_reply = p3_now_us();
@@ -13681,6 +13702,7 @@ fn interactive_serve(
                     Ok(sample) => {
                         current_theme = next_theme;
                         secondary.shared.theme = next_theme;
+                        let activity = sample.activity.clone();
                         let mut reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
                             "theme": next_theme,
@@ -13689,6 +13711,7 @@ fn interactive_serve(
                             "frame_seq": latest_generation(live),
                             "tree": sample.tree,
                         });
+                        attach_probe_activity(&mut reply, activity.as_deref());
                         if webview_attached {
                             reply["webview_css_color_scheme"] = serde_json::json!("unchanged");
                             reply["fidelity_note"] = serde_json::json!(
@@ -13775,6 +13798,7 @@ fn interactive_serve(
                 );
                 match outcome {
                     Ok(sample) => {
+                        let activity = sample.activity.clone();
                         let broadcast =
                             control.submit(serde_json::json!({"op": "locale_changed"}), Duration::from_secs(10));
                         let broadcast_ok = match &broadcast {
@@ -13793,6 +13817,7 @@ fn interactive_serve(
                                 "frame_seq": latest_generation(live),
                                 "tree": sample.tree,
                             });
+                            attach_probe_activity(&mut reply, activity.as_deref());
                             if let Some(action) = b.get("action") {
                                 reply["broadcast_action"] = action.clone();
                             }
@@ -13819,7 +13844,7 @@ fn interactive_serve(
                                         .to_string(),
                                 ),
                             };
-                            let reply = serde_json::json!({
+                            let mut reply = serde_json::json!({
                                 "ok": false, "cmd": cmd, "code": code, "error": error,
                                 "locale": tag,
                                 "layout_direction": if rtl { 1 } else { 0 },
@@ -13828,6 +13853,7 @@ fn interactive_serve(
                                 "tree": sample.tree,
                                 "rollback": {"session_controller": "kept", "guest": "applied"},
                             });
+                            attach_probe_activity(&mut reply, activity.as_deref());
                             protocol_write(&reply);
                             evidence.push(reply);
                         }
@@ -13903,13 +13929,15 @@ fn interactive_serve(
                 );
                 match outcome {
                     Ok(sample) => {
-                        let reply = serde_json::json!({
+                        let activity = sample.activity.clone();
+                        let mut reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
                             "density_dpi": dpi,
                             "probe_seq": sample.seq,
                             "frame_seq": latest_generation(live),
                             "tree": sample.tree,
                         });
+                        attach_probe_activity(&mut reply, activity.as_deref());
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
@@ -14017,7 +14045,8 @@ fn interactive_serve(
                 };
                 match result {
                     Ok(applied) => {
-                        let reply = serde_json::json!({
+                        let activity = applied.sample.activity.clone();
+                        let mut reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
                             "session": applied.identity.session,
                             "process_tag": foreground,
@@ -14030,6 +14059,7 @@ fn interactive_serve(
                             "frame_seq": applied.frame_seq,
                             "tree": applied.sample.tree,
                         });
+                        attach_probe_activity(&mut reply, activity.as_deref());
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
@@ -15287,6 +15317,9 @@ fn interactive_serve(
                     map.insert("tree".into(), latest.tree.clone());
                     map.insert("probe_seq".into(), serde_json::json!(latest.seq));
                     map.insert("probe_at_ms".into(), serde_json::json!(latest.at_ms));
+                    if let Some(activity) = latest.activity.as_deref().filter(|a| !a.is_empty()) {
+                        map.insert("activity".into(), serde_json::json!(activity));
+                    }
                     map.insert(
                         "gesture".into(),
                         serde_json::json!({
@@ -15373,6 +15406,7 @@ fn interactive_serve(
                             },
                             "settle": settle_timing.to_json(true, ack_ms),
                         });
+                        attach_probe_activity(&mut reply, probe.activity.as_deref());
                         let new_prompts: Vec<serde_json::Value> = live
                             .prompts
                             .lock()
@@ -15435,6 +15469,9 @@ fn interactive_serve(
                 map.insert("tree".into(), probe.tree.clone());
                 map.insert("probe_seq".into(), serde_json::json!(probe.seq));
                 map.insert("probe_at_ms".into(), serde_json::json!(probe.at_ms));
+                if let Some(activity) = probe.activity.as_deref().filter(|a| !a.is_empty()) {
+                    map.insert("activity".into(), serde_json::json!(activity));
+                }
                 map.insert(
                     "gesture".into(),
                     serde_json::json!({

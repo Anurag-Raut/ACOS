@@ -4667,6 +4667,15 @@ impl ArtSession {
     /// daemon holds one bound frame per session, and a 1080x2209 PNG is ~9.5 MiB
     /// (D-M2/D-M6).
     fn absorb(&mut self, reply: &serde_json::Value) -> Result<(), BackendError> {
+        // The guest reports the resumed Activity on probe-bound replies, so a
+        // task switch (Home/Back) updates the session even on a tree-less reply.
+        if let Some(activity) = reply
+            .get("activity")
+            .and_then(|v| v.as_str())
+            .filter(|a| !a.is_empty())
+        {
+            self.activity = Some(activity.to_string());
+        }
         let raw_seq = reply.get("frame_seq").and_then(|v| v.as_u64());
         // A relaunched guest restarts its own sequence at 1; the engine's
         // sequence stays monotonic across the reset (see `seq_offset`).

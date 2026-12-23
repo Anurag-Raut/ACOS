@@ -144,7 +144,7 @@ At launch the session also auto-attaches `system.permissions` (`real`) when the 
 | `media.session` | `seek` | {session?, position} (scripted) — onSeekTo(position ms) |
 | `media.session` | `skip_to_item` | {session?, id} (scripted) — onSkipToQueueItem(id) |
 | `media.session` | `custom_action` | {session?, action} (scripted) — onCustomAction(action, null) |
-| `media.session` | `reset` | none — clear the recorded `unsupported` calls |
+| `media.session` | `reset` | none — clear the recorded `unsupported` and `ignored` calls |
 | `hw.camera` | `status` | none — the served camera table, active frame source, open devices/frames, and the transaction log |
 | `hw.camera` | `camera` | none — the single camera's fixed description (what `getCameraInfo` answers) |
 | `hw.camera` | `characteristics` | none — the `CameraCharacteristics` the camera serves (hardware level, sensor, every metadata tag id/type/count), exactly what `getCameraCharacteristics` writes |

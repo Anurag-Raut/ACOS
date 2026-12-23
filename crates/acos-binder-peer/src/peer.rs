@@ -42,7 +42,8 @@ use acos_services::{codes, exception, registry, ServiceError, ServiceHost};
 
 use crate::protocol::{
     Frame, F_DEATH, F_HELLO, F_REF, F_REP, F_REQ, F_RSP, F_TXN, F_UNREF, INTERFACE_TRANSACTION,
-    PING_TRANSACTION, PROTOCOL_VERSION, REF_RELEASE, RSP_DEAD, TF_ONE_WAY, TF_STATUS_CODE,
+    PING_TRANSACTION, PROTOCOL_VERSION, REF_RELEASE, RSP_DEAD, SUI_BRIDGE_TRANSACTION, TF_ONE_WAY,
+    TF_STATUS_CODE,
 };
 
 /// Bit 32 marks a driver wire handle (a Java local binder).
@@ -116,6 +117,12 @@ pub const LAUNCH_PUSH_REPLY: u32 = 2;
 /// thread as `IApplicationThread.scheduleTransaction` (P4b). The bytes are
 /// written by the framework's own `ClientTransaction.writeToParcel`.
 pub const LAUNCH_PUSH_TRANSACTION: u32 = 3;
+/// Mint a host-owned activity token (`register_activity_token`) and return it
+/// as a strong binder. The guest uses it for an activity it launches itself,
+/// so the framework keeps token identity (a `BinderProxy`, not a local
+/// `Binder`, which `ActivityThread.scheduleRelaunchActivityIfPossible`
+/// refuses).
+pub const LAUNCH_MINT_TOKEN: u32 = 4;
 /// `IApplicationThread.scheduleTransaction` transaction code (API 34).
 pub const SCHEDULE_TRANSACTION_CODE: u32 = 54;
 
@@ -1878,6 +1885,22 @@ impl Peer {
                 Vec::new(),
             ));
         }
+        if frame.code == SUI_BRIDGE_TRANSACTION
+            && frame.target & NODE_TAG != 0
+            && self
+                .host
+                .descriptor_of(BinderId(frame.target & !NODE_TAG))
+                == Some("android.app.IActivityManager")
+        {
+            return Some(Frame::plain(
+                F_RSP,
+                frame.seq,
+                0,
+                frame.flags,
+                frame.target,
+                Vec::new(),
+            ));
+        }
         if frame.target == 0 {
             return Some(self.service_manager(tag, frame));
         }
@@ -2455,6 +2478,22 @@ impl Peer {
     /// are replayed verbatim later; nothing is invented in Rust.
     fn launch_push(&mut self, tag: u32, frame: &Frame) -> Frame {
         let mut data = import_parcel_for(tag, frame);
+        if frame.code == LAUNCH_MINT_TOKEN {
+            if let Err(err) = data.enforce_interface("dev.acos.art.ILaunch") {
+                let err: ServiceError = err.into();
+                self.record_error(frame, &mut data, &err);
+                return self.error_reply(frame, &err);
+            }
+            let token = self.host.register_activity_token(tag);
+            if let Some(atms) = self.atms_service_mut() {
+                atms.note_host_minted_activity_token(token.0);
+            }
+            let mut reply = Parcel::new();
+            exception::write_no_exception(&mut reply);
+            reply.write_strong_binder(token);
+            let exported = self.export_for_process(tag, &reply);
+            return frame_from_parcel(F_RSP, frame, &exported);
+        }
         let mut reply = Parcel::new();
         let mut bind_nodes = None;
         let parsed = (|| -> Result<(Option<(String, u32)>, Vec<u8>), ServiceError> {

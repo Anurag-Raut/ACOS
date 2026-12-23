@@ -707,6 +707,71 @@ fn the_traversal_calls_after_relayout_are_served_in_order() {
 }
 
 #[test]
+fn update_requested_visible_types_ignores_an_unknown_or_foreign_window() {
+    use acos_wm::codec::inset_type;
+    let mut host = ServiceHost::standard_with_insets(acos_services::wms::InsetsMode::Carve);
+    let session = open_session(&mut host);
+    let other = open_session(&mut host);
+    let window = BinderId(0x5a01);
+    let mut add = add_to_display_as_user_request(window);
+    let mut reply = transact(&mut host, session, ADD_TO_DISPLAY_AS_USER, 0, &mut add)
+        .expect("addToDisplayAsUser");
+    no_exception(&mut reply);
+    let _ = read_add_reply(&mut reply);
+
+    let request = |window: BinderId, types: i32| {
+        let mut data = session_data();
+        data.write_strong_binder_opt(Some(window));
+        data.write_int32(types);
+        data.set_data_position(0);
+        data
+    };
+    transact(
+        &mut host,
+        session,
+        UPDATE_REQUESTED_VISIBLE_TYPES,
+        ONEWAY,
+        &mut request(window, inset_type::IME),
+    )
+    .expect("the owning session updates its window");
+    transact(
+        &mut host,
+        session,
+        UPDATE_REQUESTED_VISIBLE_TYPES,
+        ONEWAY,
+        &mut request(BinderId(0x5a02), 0),
+    )
+    .expect("an unknown window is ignored");
+    transact(
+        &mut host,
+        other,
+        UPDATE_REQUESTED_VISIBLE_TYPES,
+        ONEWAY,
+        &mut request(window, 0),
+    )
+    .expect("another session's window is ignored");
+
+    let state = host
+        .ensure("android.view.IWindowManager")
+        .expect("window service")
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<WmsService>())
+        .expect("WmsService")
+        .shared_state();
+    let state = state.lock().expect("wms state");
+    assert_eq!(
+        state
+            .wm
+            .windows
+            .get(&window.0)
+            .expect("window record")
+            .requested_visible_types,
+        inset_type::IME,
+        "the owning call updated the window and the ignored calls changed nothing"
+    );
+}
+
+#[test]
 fn unknown_methods_are_structured_unsupported_naming_the_descriptor() {
     let mut host = ServiceHost::standard_with_insets(acos_services::wms::InsetsMode::Carve);
     let session = open_session(&mut host);

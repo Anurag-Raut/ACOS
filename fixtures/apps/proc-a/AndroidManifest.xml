@@ -27,5 +27,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".ProcAActivity2"
+            android:exported="true" />
     </application>
 </manifest>

@@ -21,7 +21,15 @@
 //! | code | method | answer |
 //! |---|---|---|
 //! | 1 | `createSession(pkg, ISessionCallback, tag, Bundle, userId)` | a new `ISession` binder (+ its `ISessionController`); the callback is held with a host strong reference |
+//! | 7 | `dispatchVolumeKeyEvent(...)` | void; accepted and listed under `ignored` in `state` |
+//! | 8 | `dispatchVolumeKeyEventToSessionAsSystemService(...)` | void; accepted and listed under `ignored` in `state` |
+//! | 9 | `dispatchAdjustVolume(...)` | void; accepted and listed under `ignored` in `state` |
 //! | 16 | `isGlobalPriorityActive()` | `false` |
+//!
+//! Volume-key dispatch is accepted as a no-op because `PhoneWindow` sends
+//! `KEYCODE_VOLUME_UP`/`DOWN` through `MediaSessionManager` to this interface;
+//! ACOS has no media-volume consumer, and an error here would surface as an
+//! unchecked `UnsupportedOperationException` in the app.
 //!
 //! `ISession` (one node per session): `setActive`, `setFlags`, `setMetadata`
 //! (decoded with the `MediaMetadata` codec; **kept as the framework's own bytes**
@@ -194,6 +202,8 @@ pub struct MediaState {
     detached: bool,
     refs: GuestRefs,
     unsupported: Vec<String>,
+    /// Volume-key dispatch accepted as a no-op on `ISessionManager`.
+    ignored: Vec<String>,
 }
 
 impl MediaState {
@@ -204,6 +214,7 @@ impl MediaState {
             detached: false,
             refs: GuestRefs::new(),
             unsupported: Vec::new(),
+            ignored: Vec::new(),
         }
     }
 
@@ -211,6 +222,7 @@ impl MediaState {
         json!({
             "sessions": self.sessions.iter().map(session_json).collect::<Vec<_>>(),
             "unsupported": self.unsupported,
+            "ignored": self.ignored,
         })
     }
 
@@ -790,7 +802,7 @@ const CONTROL_OPS: [ControlOp; 12] = [
     },
     ControlOp {
         name: "reset",
-        args: "none — clear the recorded `unsupported` calls",
+        args: "none — clear the recorded `unsupported` and `ignored` calls",
     },
 ];
 
@@ -1014,6 +1026,21 @@ impl ServiceObject for ManagerService {
                 }
                 write_no_exception(reply);
                 reply.write_strong_binder(session_binder);
+                Ok(true)
+            }
+            // void dispatchVolumeKeyEvent(String, String, boolean, KeyEvent, int, boolean)
+            // void dispatchVolumeKeyEventToSessionAsSystemService(String, String, KeyEvent, Token)
+            // void dispatchAdjustVolume(String, String, int, int, int)
+            // PhoneWindow routes volume keys through these; there is no volume
+            // consumer here, so accept them as no-ops instead of failing.
+            7 | 8 | 9 => {
+                let name = match code {
+                    7 => "dispatchVolumeKeyEvent",
+                    8 => "dispatchVolumeKeyEventToSessionAsSystemService",
+                    _ => "dispatchAdjustVolume",
+                };
+                lock(&self.state).ignored.push(name.to_string());
+                write_no_exception(reply);
                 Ok(true)
             }
             // boolean isGlobalPriorityActive()
@@ -1713,7 +1740,9 @@ impl Module for MediaSessionModule {
         let command = match op {
             "sessions" => return Ok(lock(&shared).to_json()),
             "reset" => {
-                lock(&shared).unsupported.clear();
+                let mut state = lock(&shared);
+                state.unsupported.clear();
+                state.ignored.clear();
                 return Ok(json!({"reset": true}));
             }
             "play" => Transport::Play,

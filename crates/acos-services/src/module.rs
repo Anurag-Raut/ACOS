@@ -1544,7 +1544,16 @@ impl ServiceObject for TombstoneService {
         _data: &mut acos_parcel::Parcel,
         reply: &mut acos_parcel::Parcel,
     ) -> Result<bool> {
-        let _ = (code, reply);
+        // PhoneWindow forwards volume keys to ISessionManager as a system
+        // service. With media.session off, answer those void calls as no-ops
+        // instead of failing the key press.
+        if self.tombstone.module == crate::modules::media_session::MODULE_ID
+            && interface == crate::modules::media_session::MANAGER_DESCRIPTOR
+            && matches!(code, 7 | 8 | 9)
+        {
+            crate::exception::write_no_exception(reply);
+            return Ok(true);
+        }
         Err(self.tombstone.error(interface))
     }
 }

@@ -988,7 +988,9 @@ impl WmsState {
         window: WindowId,
         types: i32,
     ) -> WmResult<()> {
-        self.check_session_window(session, window)?;
+        if self.wm.window_session(window) != Some(session) {
+            return Ok(());
+        }
         self.wm.update_requested_visible_types(window, types)
     }
 

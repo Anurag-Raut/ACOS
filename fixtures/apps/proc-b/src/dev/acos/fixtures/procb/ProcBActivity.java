@@ -2,6 +2,7 @@ package dev.acos.fixtures.procb;
 
 import android.app.Activity;
 import android.app.PendingIntent;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
@@ -116,6 +117,7 @@ public class ProcBActivity extends Activity {
         status = (TextView) findViewById(R.id.status);
         if (savedInstanceState != null) {
             savedState = savedInstanceState.getInt("state", 0);
+            Log.i(TAG, "ACOSPROBE b restored state=" + savedState);
         }
         String requestedMode = getIntent() == null ? null : getIntent().getStringExtra("orientation");
         u4Mode = "landscape".equals(requestedMode);
@@ -147,6 +149,24 @@ public class ProcBActivity extends Activity {
             @Override
             public void onClick(View v) {
                 startActivity(new Intent(ProcBActivity.this, ProcBPickActivity.class));
+            }
+        });
+        ((Button) findViewById(R.id.state_inc_b)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                savedState++;
+                Log.i(TAG, "ACOSPROBE b state=" + savedState);
+                status.setText("B state " + savedState);
+            }
+        });
+        ((Button) findViewById(R.id.start_a2)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Intent intent = new Intent();
+                intent.setComponent(new ComponentName(
+                        "dev.acos.fixtures.proca", "dev.acos.fixtures.proca.ProcAActivity2"));
+                Log.i(TAG, "ACOSPROBE b start-a2");
+                startActivity(intent);
             }
         });
         ((Button) findViewById(R.id.exit)).setOnClickListener(new View.OnClickListener() {
