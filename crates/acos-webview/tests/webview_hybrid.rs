@@ -866,3 +866,82 @@ window.onmessage = (e) => {
         .expect("post new port");
     assert_eq!(sent["delivered"], json!(true), "{sent}");
 }
+
+#[test]
+fn unanswered_javascript_interface_call_times_out_and_page_stays_usable() {
+    if !enabled("unanswered_javascript_interface_call_times_out_and_page_stays_usable") {
+        return;
+    }
+    let host = Host::start("jsi-timeout");
+    let guest = host.session("jsi-timeout");
+    guest
+        .call(
+            "view.addJavascriptInterface",
+            json!({"view": 1, "name": "testBridge", "methods": ["ping"]}),
+        )
+        .expect("add interface");
+    guest.set_ignore_js_calls(true);
+    let html = r#"<!doctype html><html><body><script>
+window.__result = 'pending';
+setTimeout(() => {
+  try {
+    window.testBridge.ping('never');
+    window.__result = 'resolved';
+  } catch (e) {
+    window.__result = 'error:' + e.message;
+  }
+}, 200);
+</script></body></html>"#;
+    guest
+        .call(
+            "view.loadData",
+            json!({"view": 1, "mime": "text/html", "encoding": "utf8", "data": html}),
+        )
+        .expect("load page");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !guest
+        .seen()
+        .iter()
+        .any(|(_, msg)| msg["op"] == json!("js.call"))
+    {
+        assert!(Instant::now() < deadline, "the page never called the interface");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let reply = guest
+        .call(
+            "view.evaluateJavascript",
+            json!({
+                "view": 1,
+                "script": "String(window.__result)",
+                "timeoutMs": 45000
+            }),
+        )
+        .expect("evaluate after timeout");
+    let text = reply["valueJson"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("guest did not answer js.call"),
+        "the page must see a structured timeout error, got {text}"
+    );
+    assert_eq!(
+        eval_string(&guest, 1, "String(window.__result).startsWith('error:')"),
+        "true"
+    );
+    assert_eq!(eval(&guest, 1, "1 + 1"), json!(2), "the page remains usable");
+
+    guest.set_ignore_js_calls(false);
+    guest.set_js_responder(|msg| {
+        assert_eq!(msg["method"], json!("ping"));
+        json!({"resultJson": "\"pong\""})
+    });
+    let again = guest
+        .call(
+            "view.evaluateJavascript",
+            json!({
+                "view": 1,
+                "script": "(function(){try{return window.testBridge.ping('again');}catch(e){return 'err:'+e.message;}})()",
+                "timeoutMs": 15000
+            }),
+        )
+        .expect("second call");
+    assert_eq!(again["valueJson"], json!("\"pong\""), "{again}");
+}

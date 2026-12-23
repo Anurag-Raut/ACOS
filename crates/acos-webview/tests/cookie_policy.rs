@@ -43,6 +43,7 @@ fn page_for(path: &str) -> (&'static str, &'static str, &'static str) {
         "/frame" => (HTML, "", "<script>fetch('/frame-fetch').then(() => parent.postMessage('frame:' + document.cookie, '*'))</script>"),
         "/worker.js" => (JS, "", "importScripts('/worker-import.js'); fetch('/worker-fetch-1').then(() => fetch('/worker-fetch-2')).then(() => postMessage('done'))"),
         "/worker-ws.js" => (JS, "", "const w = new WebSocket('ws://' + location.host + '/worker-ws'); w.onopen = w.onerror = () => postMessage('settled')"),
+        "/worker-ws-pair.js" => (JS, "", "const w = new WebSocket('ws://' + location.host + '/worker-ws-cookie'); w.onopen = w.onerror = () => { const w2 = new WebSocket('ws://' + location.host + '/worker-ws2'); w2.onopen = w2.onerror = () => postMessage('settled'); };"),
         "/worker-late-ws.js" => (JS, "", "onmessage = () => { const w = new WebSocket('ws://' + location.host + '/worker-ws'); w.onopen = w.onerror = () => postMessage('settled') }; postMessage('up')"),
         "/worker-nested.js" => (JS, "", "try { new Worker('/nested.js'); postMessage('started') } catch (e) { postMessage(e.name) }"),
         "/worker-import.js" | "/nested.js" | "/shared.js" | "/sw.js" => (JS, "", ""),
@@ -52,6 +53,51 @@ fn page_for(path: &str) -> (&'static str, &'static str, &'static str) {
         path if path.ends_with(".png") => ("image/png", "", "x"),
         _ => (HTML, "", "<h1>page</h1>"),
     }
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = data.to_vec();
+    let bit_len = (msg.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
 }
 
 fn serve_one(mut stream: TcpStream, hits: &Mutex<Vec<Hit>>) {
@@ -82,10 +128,25 @@ fn serve_one(mut stream: TcpStream, hits: &Mutex<Vec<Hit>>) {
         cookie: header(&head, "cookie"),
         body,
     });
+    if path == "/worker-ws-cookie" {
+        let key = header(&head, "sec-websocket-key").unwrap_or_default();
+        let mut accept_input = key.into_bytes();
+        accept_input.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let accept = acos_webview::view::base64_encode(&sha1(&accept_input));
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\nSet-Cookie: srvworkerws=1; Path=/\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        return;
+    }
     let (mime, extra, content) = page_for(&path);
     let status = match path.as_str() {
         "/redirect" => "302 Found",
-        "/ws" | "/worker-ws" => "400 Bad Request",
+        "/ws" | "/worker-ws" | "/worker-ws2" => "400 Bad Request",
         _ => "200 OK",
     };
     let name = path.replace(|c: char| !c.is_ascii_alphanumeric(), "");
@@ -511,4 +572,38 @@ fn cookies_off_is_refused_after_a_service_worker_and_survives_a_restart() {
     load(&b, 1, &page);
     assert_no_cookies(&server.take(), &["/page"]);
     accept_cookies(&b, true).expect("b on");
+}
+
+
+#[test]
+fn cookies_off_warns_when_a_worker_websocket_handshake_carries_a_cookie() {
+    if !engine_test_enabled("cookies_off_warns_when_a_worker_websocket_handshake_carries_a_cookie") {
+        return;
+    }
+    let host = Host::start("leak");
+    let guest = host.session("leak");
+    let server = CookieServer::start();
+    accept_cookies(&guest, false).expect("setAcceptCookie(false)");
+    load(&guest, 1, &server.url("/page"));
+    server.take();
+    assert_eq!(eval(&guest, 1, &worker_message("/worker-ws-pair.js")), "settled");
+    let event = guest
+        .wait_event("view.cookieLeaked", Duration::from_secs(5))
+        .expect("view.cookieLeaked");
+    assert_eq!(event["view"], json!(1), "{event}");
+    let url = event["url"].as_str().expect("url");
+    assert!(url.contains(&server.addr.port().to_string()), "{event}");
+    let hits = server.take();
+    let ws = hits.iter().find(|h| h.path == "/worker-ws2").expect("second worker handshake");
+    assert!(
+        ws.cookie.as_deref().unwrap_or("").contains("srvworkerws=1"),
+        "the leak proof must be the server's own Cookie header: {:?}",
+        ws.cookie
+    );
+    let first = hits.iter().find(|h| h.path == "/worker-ws-cookie").expect("first handshake");
+    assert!(
+        first.cookie.as_deref().unwrap_or("").is_empty(),
+        "the first handshake must not carry a cookie: {:?}",
+        first.cookie
+    );
 }
