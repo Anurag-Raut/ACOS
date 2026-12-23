@@ -96,7 +96,8 @@ impl Animations {
 pub struct LaunchOpts {
     /// Host path of the APK.
     pub apk: PathBuf,
-    /// Stop point: `application-created` or `activity-resumed`.
+    /// Stop point: `application-created`, `activity-resumed`, or
+    /// `instrumentation` (with [`Self::instrumentation`]).
     pub until: String,
     /// Output directory for the result + marker.
     pub out: Option<PathBuf>,
@@ -142,6 +143,20 @@ pub struct LaunchOpts {
     /// its `ProcessRecord` and window sessions go, and the next intent spawns it
     /// again. `0` disables it. `--idle-kill-seconds`, default 30.
     pub idle_kill_secs: u64,
+    /// The `am instrument` run this launch serves (`until` is
+    /// `instrumentation`). `None` creates no node and no guest class.
+    pub instrumentation: Option<InstrumentationLaunch>,
+}
+
+/// What [`crate::instrument`] gives to the launch of an instrumented process.
+#[derive(Debug, Clone)]
+pub struct InstrumentationLaunch {
+    /// `package/class` of the runner.
+    pub component: String,
+    /// The `-e KEY VALUE` pairs.
+    pub args: Vec<(String, String)>,
+    /// The shared run state: the watcher writes it, the launch loop reads it.
+    pub run: acos_services::instrumentation::Instrumentation,
 }
 
 impl Default for LaunchOpts {
@@ -163,6 +178,7 @@ impl Default for LaunchOpts {
             extra_apks: Vec::new(),
             intent: acos_protocol::LaunchIntent::default(),
             idle_kill_secs: 30,
+            instrumentation: None,
         }
     }
 }
@@ -525,7 +541,14 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     if !opts.apk.is_file() {
         return Err(Error::Layout(format!("no APK at {}", opts.apk.display())));
     }
-    if opts.until != "application-created" && opts.until != "activity-resumed" {
+    let instrumented = opts.until == "instrumentation";
+    if instrumented != opts.instrumentation.is_some() {
+        return Err(Error::Layout(
+            "launch --until instrumentation needs an instrumentation run: use `acos-art instrument`"
+                .into(),
+        ));
+    }
+    if !instrumented && opts.until != "application-created" && opts.until != "activity-resumed" {
         return Err(Error::Layout(format!(
             "launch --until {} is not implemented (application-created, activity-resumed)",
             opts.until
@@ -540,7 +563,7 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     crate::stage("linkerconfig");
     root.ensure_classpath_env(false)?;
     crate::stage("classpath");
-    // Guest dex (contains AppMain, LaunchMain and LaunchMain$Instr), the
+    // Guest dex (contains AppMain and LaunchMain), the
     // substrate JNI shim and the mini-root shim.
     let _guest = build_launch_guest(root)?;
     crate::stage("guest-dex");
@@ -2640,9 +2663,12 @@ pub(crate) fn launch_session(
                 "acos-art: launch: the activity service did not take the primary package {package}"
             );
         }
-        if let Ok(l) = acos_services::manifest_resolve::launcher_activity(&opts.apk) {
-            let cls = l.target.unwrap_or(l.component);
-            let _ = host.seed_primary_activity(&package, &cls);
+        // An instrumented process starts with no activity: the test launches it.
+        if opts.instrumentation.is_none() {
+            if let Ok(l) = acos_services::manifest_resolve::launcher_activity(&opts.apk) {
+                let cls = l.target.unwrap_or(l.component);
+                let _ = host.seed_primary_activity(&package, &cls);
+            }
         }
         // K3d: the PMS publishes the APK path the **guest** can open
         // (`/data/app/<name>.apk`, read-only bound by the sandbox), not the host
@@ -2777,6 +2803,10 @@ pub(crate) fn launch_session(
     };
     let (orientation_tx, orientation_rx) = mpsc::sync_channel::<()>(1);
     let listeners_for_peer = authorized_listeners.clone();
+    let instrumentation_for_peer = opts
+        .instrumentation
+        .as_ref()
+        .map(|launch| (launch.run.clone(), live.input.clone()));
     let peer_thread = std::thread::spawn(move || {
         let summary = (|| -> std::io::Result<PeerSummary> {
             // The real ServiceHost, with its package manager pointed at the APK
@@ -2785,6 +2815,9 @@ pub(crate) fn launch_session(
             // hello-views fixture (and never a fabricated null).
             let mut peer = Peer::with_host(peer_host, Some(peer_log));
             peer.set_enforce_authorized_processes(true);
+            if let Some((run, input)) = instrumentation_for_peer {
+                peer.set_instrumentation(run, input);
+            }
             let mut peer_registry = peer_registry;
             // MPROC2 step 3a + ADR-0029 item 4 in one loop: the session serves N
             // tagged driver connections (one per app process) and the launcher's
@@ -3283,7 +3316,7 @@ pub(crate) fn launch_session(
         screen_layout: acos_services::wms::REFERENCE_SCREEN_LAYOUT.max(0) as u32,
         animations: opts.animations.as_str(),
         theme,
-        live_probe: interactive,
+        live_probe: interactive || opts.instrumentation.is_some(),
         session_apks: std::iter::once((apk.clone(), guest_apk.clone()))
             .chain(extras.iter().map(|e| (e.staged.clone(), e.guest_path.clone())))
             .collect(),
@@ -3307,7 +3340,7 @@ pub(crate) fn launch_session(
         run.path().to_path_buf(),
         out.clone(),
     );
-    if !interactive && !secondary_pool.specs.is_empty() {
+    if !interactive && opts.instrumentation.is_none() && !secondary_pool.specs.is_empty() {
         eprintln!(
             "acos-art: launch: {} secondary package(s) installed; a non-interactive session has \
              no spawn loop, so no secondary process can be started in it",
@@ -3715,6 +3748,15 @@ pub(crate) fn launch_session(
     // device; ACOS's WMS runs no transition animations, so there is nothing to
     // scale beyond the app-side animator scale.
     sb.env("ACOS_ANIMATIONS", opts.animations.as_str());
+    if let Some(launch) = &opts.instrumentation {
+        let args: Vec<String> = launch
+            .args
+            .iter()
+            .map(|(key, value)| format!("{}=s{}", meta_spec_escape(key), meta_spec_escape(value)))
+            .collect();
+        sb.env("ACOSLAUNCH_INSTRUMENTATION", &launch.component);
+        sb.env("ACOSLAUNCH_INSTRUMENTATION_ARGS", &args.join(";"));
+    }
     sb.env("ACOSLAUNCH_THEME", theme);
     // K5 / K4 / ADR-0029 `security.keystore`: `real` enables the software
     // AndroidKeyStore JCA provider eagerly (`ACOS_ART_KEYSTORE=on`); explicit
@@ -4028,6 +4070,26 @@ pub(crate) fn launch_session(
                     return Err(Error::Io(e));
                 }
             }
+            if let Some(launch) = &opts.instrumentation {
+                // The test APK's own activities (ActivityScenario's
+                // `EmptyActivity`) run in that package's process.
+                while let Ok(request) = spawn_rx.try_recv() {
+                    secondary_pool.spawn(&request, &probe_state, Arc::clone(&live.compositor));
+                }
+                for record in secondary_pool.reap(&probe_state) {
+                    eprintln!("acos-art: launch: secondary process ended: {record}");
+                }
+                // AOSP: `finishInstrumentationLocked` force-stops the target.
+                if launch.run.finished() {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    cgroup.kill();
+                    interactive_clean = true;
+                    break child.wait().ok();
+                }
+            }
             if let Some(d) = &dog {
                 if d.trip().is_some() {
                     let _ = child.wait();
@@ -4208,7 +4270,7 @@ pub(crate) fn launch_session(
         };
     // A session that reached `ready` and was closed by its caller has done what
     // it was asked: the process ending there is the session's own teardown.
-    if interactive_clean && activity_resumed {
+    if interactive_clean && (activity_resumed || opts.instrumentation.is_some()) {
         outcome = Outcome::Ok;
         code = None;
     }

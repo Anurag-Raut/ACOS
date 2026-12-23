@@ -61,6 +61,17 @@ public final class LaunchMain {
     static String sPkg;
     static String sOut;
     static String sUntil = "application-created";
+
+    /** `package/class` of the runner of an `am instrument` run, else null. */
+    static String sInstrumentation;
+    /** Positions of the watcher and `UiAutomation` binders in the bind request. */
+    static int sWatcherOffset = -1;
+    static int sUiAutomationOffset = -1;
+
+    static boolean instrumented() {
+        return sInstrumentation != null;
+    }
+
     static String sActivity;
     /** `<application android:name>`, fully qualified; empty = platform default. */
     static String sAppClass = "";
@@ -250,6 +261,9 @@ public final class LaunchMain {
         sPkg = args[1];
         sOut = args[2];
         if (args.length > 3 && args[3] != null && args[3].length() > 0) sUntil = args[3];
+        if ("instrumentation".equals(sUntil)) {
+            sInstrumentation = System.getenv("ACOSLAUNCH_INSTRUMENTATION");
+        }
         if (args.length > 4 && args[4] != null && args[4].length() > 0) sActivity = args[4];
         if (args.length > 5 && args[5] != null) sAppClass = args[5];
         if (args.length > 6 && args[6] != null && args[6].length() > 0) {
@@ -850,7 +864,7 @@ public final class LaunchMain {
         sThread = thread;
         sClient = iatClient(appThread);
         byte[] bind = buildBindApplicationRequest();
-        pushToPeer(1, bind);
+        pushToPeer(1, bind, sWatcherOffset, sUiAutomationOffset);
         System.out.println("ACOSLAUNCH MARK bind-request-pushed bytes=" + bind.length);
         byte[] display = buildDisplayInfoReply();
         pushReplyTemplate("android.hardware.display.IDisplayManager", 1, display);
@@ -865,11 +879,6 @@ public final class LaunchMain {
         // package the caller asked for, and its codec is the API-34
         // `ApplicationInfo.writeToParcel` layout (proved by the multi-package
         // probe + `scenarios/mproc1-*.yaml`).
-        byte[] instr = buildInstrumentationInfoReply();
-        // `getInstrumentationInfoAsUser(ComponentName, int, int)` = 44 on API 34.
-        pushReplyTemplate("android.content.pm.IPackageManager", 44, instr);
-        System.out.println("ACOSLAUNCH MARK instrumentationinfo-reply-pushed bytes=" + instr.length);
-
         Method attach = at.getDeclaredMethod("attach", boolean.class, long.class);
         attach.setAccessible(true);
         long seq = System.currentTimeMillis();
@@ -905,7 +914,7 @@ public final class LaunchMain {
         // "159 = EXECUTE_TRANSACTION" start/finish lines are the logcat-equivalent
         // proof that the real `handleBindApplication` / `TransactionExecutor` ran
         // to completion on the main thread.
-        installLooperTrace();
+        if (!instrumented()) installLooperTrace();
         // W27 item 3: a second-Activity start currently reaches
         // IActivityTaskManager.startActivity, whose Intent parcelable codec is
         // owned by another component and rejects the request. Rather than let
@@ -962,6 +971,12 @@ public final class LaunchMain {
             // `handleResumeActivity` runs `performResumeActivity` (Activity.onResume)
             // *before* `WindowManagerGlobal.addView`, so a window-path throw does
             // not undo the resume.
+            if (instrumented()) {
+                // The runner's own handler reports the crashing test first; it
+                // then calls the default handler, which ends the process.
+                Thread main = Thread.currentThread();
+                main.getUncaughtExceptionHandler().uncaughtException(main, fatal);
+            }
             boolean resumed = recordResumeAfterLooperFailure(thread, at, fatal);
             Throwable cause = unwrap(fatal);
             try {
@@ -7291,7 +7306,8 @@ public final class LaunchMain {
                 + "\napplication_classloader_is_apk=true"
                 + "\napplication_base=" + appBase
                 + "\ninstrumentation=" + (instr == null ? "null" : instr.getClass().getName())
-                + "\ninstrumentation_source=framework (bind request instrumentationName=null)"
+                + "\ninstrumentation_source=framework (bind request instrumentationName="
+                + sInstrumentation + ")"
                 // W31: the flags the framework was given for this app, and where
                 // they came from (manifest-derived vs the historical default).
                 + "\napp_flags=0x" + Integer.toHexString(sAppFlags >= 0 ? sAppFlags : (0x4 | 0x800000))
@@ -7304,6 +7320,10 @@ public final class LaunchMain {
                 + " base=" + appBase
                 + " instrumentation=" + (instr == null ? "null" : instr.getClass().getName()));
         System.out.flush();
+
+        // The runner owns an instrumented process: it starts activities itself
+        // and the launcher ends the process after `finishInstrumentation`.
+        if (instrumented()) return;
 
         // MPROC8: a bind-only / service-only process (see `serviceResident`).
         // Checked before the activity paths: it has no activity to launch and
@@ -8618,9 +8638,14 @@ public final class LaunchMain {
         df.setAccessible(true);
         Object compat = df.get(null);
 
-        Bundle instrArgs = new Bundle();
-        instrArgs.putString("apk", sApk);
-        instrArgs.putString("package", sPkg);
+        Bundle instrArgs;
+        if (instrumented()) {
+            instrArgs = metaBundle(System.getenv("ACOSLAUNCH_INSTRUMENTATION_ARGS"));
+        } else {
+            instrArgs = new Bundle();
+            instrArgs.putString("apk", sApk);
+            instrArgs.putString("package", sPkg);
+        }
         // AMS sends a real, non-null Bundle here; `handleSetCoreSettings` reads
         // keys unconditionally (an empty Bundle answers every key with null).
         Bundle coreSettings = new Bundle();
@@ -8638,10 +8663,16 @@ public final class LaunchMain {
             // mInstrumentation.basicInit(this)`, then
             // `callApplicationOnCreate(app)`. Nothing in the APK or the guest
             // is involved, and no class loader seam is needed.
-            p.writeTypedObject(null, 0);                           // instrumentationName
+            p.writeTypedObject(instrumented()
+                    ? android.content.ComponentName.unflattenFromString(sInstrumentation)
+                    : null, 0);                                    // instrumentationName
             p.writeTypedObject(null, 0);                           // ProfilerInfo
             p.writeTypedObject(instrArgs, 0);                      // instrumentationArgs
+            // The peer puts its own nodes here for an instrumented process:
+            // `Parcel.marshall()` refuses a parcel with a real binder.
+            if (instrumented()) sWatcherOffset = p.dataPosition();
             p.writeStrongBinder(null);                             // IInstrumentationWatcher
+            if (instrumented()) sUiAutomationOffset = p.dataPosition();
             p.writeStrongBinder(null);                             // IUiAutomationConnection
             p.writeInt(0);                                         // debugMode
             p.writeInt(0);                                         // enableBinderTracking
@@ -8952,31 +8983,6 @@ public final class LaunchMain {
         // a swipe never scrolled anything. A real display always carries the
         // mode it is driving.
         setField(cls, info, "refreshRateOverride", 0.0f);
-        Parcel p = Parcel.obtain();
-        try {
-            p.writeInt(0); // AIDL reply: no exception
-            p.writeTypedObject((android.os.Parcelable) info, 0);
-            return p.marshall();
-        } finally {
-            p.recycle();
-        }
-    }
-
-    /** The `getInstrumentationInfo(AsUser)` reply, written by the framework. */
-    static byte[] buildInstrumentationInfoReply() throws Throwable {
-        Class<?> cls = Class.forName("android.content.pm.InstrumentationInfo");
-        Object info = cls.getDeclaredConstructor().newInstance();
-        String name = "dev.acos.art.LaunchMain$Instr";
-        String dataDir = "/data/app-data/" + sPkg;
-        setField(cls, info, "name", name);
-        setField(cls, info, "packageName", sPkg);
-        setField(cls, info, "targetPackage", sPkg);
-        setField(cls, info, "sourceDir", sApk);
-        setField(cls, info, "publicSourceDir", sApk);
-        setField(cls, info, "dataDir", dataDir);
-        setField(cls, info, "deviceProtectedDataDir", dataDir);
-        setField(cls, info, "credentialProtectedDataDir", dataDir);
-        setField(cls, info, "nativeLibraryDir", "/data/app-lib/x86_64");
         Parcel p = Parcel.obtain();
         try {
             p.writeInt(0); // AIDL reply: no exception
@@ -10226,7 +10232,7 @@ public final class LaunchMain {
     }
 
     /** Hand a marshalled parcel to the peer-owned `acos.launch` binder. */
-    static void pushToPeer(int code, byte[] bytes) throws Throwable {
+    static void pushToPeer(int code, byte[] bytes, int... offsets) throws Throwable {
         Class<?> sm = Class.forName("android.os.ServiceManager");
         Method get = sm.getDeclaredMethod("getService", String.class);
         get.setAccessible(true);
@@ -10237,6 +10243,7 @@ public final class LaunchMain {
         try {
             data.writeInterfaceToken("dev.acos.art.ILaunch");
             data.writeByteArray(bytes);
+            for (int offset : offsets) data.writeInt(offset);
             if (!launch.transact(code, data, reply, 0)) {
                 throw new IllegalStateException("acos.launch transact " + code + " returned false");
             }

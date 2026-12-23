@@ -1335,9 +1335,53 @@ pub struct InstalledPackage {
     /// package declared. `queryIntentActivities`/`resolveIntent` match against
     /// this table, the same one ATMS resolves `startActivity` with.
     pub manifest: crate::ams::PackageRecord,
+    /// Declared `<instrumentation>` elements.
+    pub instrumentations: Vec<acos_apk::manifest::Instrumentation>,
 }
 
 impl InstalledPackage {
+    /// `InstrumentationInfo` as `PackageInfoUtils.generateInstrumentationInfo`
+    /// fills it from the test package's own record.
+    #[must_use]
+    pub fn instrumentation_info(
+        &self,
+        declared: &acos_apk::manifest::Instrumentation,
+    ) -> Parcelable {
+        let app = &self.app;
+        let text = |value: &str| Value::Str8(Some(value.to_string()));
+        Parcelable::ordered(
+            "android.content.pm.InstrumentationInfo",
+            vec![
+                text(&declared.name),
+                text(&app.package_name),
+                Value::Int(0),     // labelRes
+                Value::Str8(None), // nonLocalizedLabel
+                Value::Int(0),     // icon
+                Value::Int(0),     // logo
+                Value::Bundle(None),
+                Value::Int(0),      // banner
+                Value::Int(-10000), // showUserIcon (UserHandle.USER_NULL)
+                text(&declared.target_package),
+                Value::Str8(declared.target_processes.clone()),
+                text(&app.source_dir),
+                text(&app.public_source_dir),
+                Value::StringArray(None),
+                Value::StringArray(None),
+                Value::StringArray(None),
+                Value::Skipped, // splitDependencies
+                text(&app.data_dir),
+                text(&app.data_dir),
+                text(&app.data_dir),
+                Value::Str8(None),
+                Value::Str8(None),
+                text(&app.native_library_dir),
+                Value::Str8(None),
+                Value::Int(i32::from(declared.handle_profiling)),
+                Value::Int(i32::from(declared.functional_test)),
+            ],
+        )
+    }
+
     /// Build one package record from an APK that is already open. `uid` is the
     /// package's own uid (`PackageManagerService` allocates one per package).
     pub fn from_opened(path: impl AsRef<Path>, apk: &acos_apk::Apk, uid: i32) -> Result<Self> {
@@ -1476,6 +1520,7 @@ impl InstalledPackage {
             apk_path: path.to_path_buf(),
             file_sha256,
             manifest: crate::ams::PackageRecord::from_manifest(&manifest, uid),
+            instrumentations: manifest.instrumentations.clone(),
         })
     }
 
@@ -1545,6 +1590,7 @@ impl InstalledPackage {
             apk_path: PathBuf::new(),
             file_sha256: None,
             manifest: crate::ams::PackageRecord::from_manifest(manifest, uid),
+            instrumentations: Vec::new(),
         })
     }
 
@@ -1822,6 +1868,7 @@ impl PmsState {
                 apk_path: apk,
                 file_sha256: None,
                 manifest,
+                instrumentations: Vec::new(),
             }],
             primary: 0,
             features: FeatureTable::default(),
@@ -3523,15 +3570,31 @@ impl ServiceObject for PmsService {
                 state.note_gms_package_probe("checkPermission", package);
                 vec![Value::Int(state.check_permission_for(package, permission))]
             }
-            // `acos-apk` does not parse `<instrumentation>` yet, so there is no
-            // manifest-backed `InstrumentationInfo` to serve. A structured
-            // `UNSUPPORTED_ANDROID_API` is honest rather than a fabricated null.
-            "getInstrumentationInfo" | "getInstrumentationInfoAsUser" => {
-                return Err(ServiceError::UnsupportedAndroidApi {
-                    interface: interface.to_string(),
-                    code: method.code,
-                    method: method.name.clone(),
-                })
+            // A component that no installed package declares is a null reply;
+            // the client raises `NameNotFoundException` from it.
+            "getInstrumentationInfoAsUser" => {
+                let (package, class) = component_parts(args.first().and_then(Value::as_parcelable));
+                let info = (!package.is_empty())
+                    .then(|| state.lookup(Some(&package)))
+                    .flatten()
+                    .and_then(|record| {
+                        let declared = record.instrumentations.iter().find(|i| i.name == class)?;
+                        Some(record.instrumentation_info(declared))
+                    });
+                vec![Value::TypedObject(info.unwrap_or(Parcelable::Null))]
+            }
+            // `queryInstrumentationAsUser(String targetPackage, int flags, int userId)`;
+            // a null target selects every declared instrumentation.
+            "queryInstrumentationAsUser" => {
+                let target = args.first().and_then(Value::as_str).filter(|t| !t.is_empty());
+                let found = state
+                    .packages
+                    .iter()
+                    .flat_map(|record| record.instrumentations.iter().map(move |i| (record, i)))
+                    .filter(|(_, i)| target.map_or(true, |t| t == i.target_package))
+                    .map(|(record, i)| Value::Parcelable(record.instrumentation_info(i)))
+                    .collect();
+                vec![Value::TypedObject(crate::parcelable::parceled_list_of(found))]
             }
             "getInstallerPackageName" => {
                 let package = args.first().and_then(Value::as_str);
@@ -4203,6 +4266,7 @@ mod tests {
             activities: Vec::new(),
             services: Vec::new(),
             receivers: Vec::new(),
+            instrumentations: Vec::new(),
             providers: Vec::new(),
             protected_broadcasts: Vec::new(),
         };
@@ -4416,6 +4480,56 @@ mod tests {
         let text = format!("{fields:?}");
         assert!(text.contains("dev.acos.fixtures.helloviews"), "missing hello-views: {text}");
         assert!(!text.contains("com.acos.launcher"), "HOME-only launcher must not match CATEGORY_LAUNCHER: {text}");
+    }
+
+    #[test]
+    fn instrumentation_info_comes_from_the_declaring_package_only() {
+        let mut pms = PmsState::hello_views();
+        let package = pms.packages[0].app.package_name.clone();
+        pms.packages[0]
+            .instrumentations
+            .push(acos_apk::manifest::Instrumentation {
+                name: "dev.acos.Runner".into(),
+                target_package: "dev.acos.target".into(),
+                target_processes: None,
+                handle_profiling: false,
+                functional_test: true,
+            });
+        let mut svc = PmsService::new(
+            std::sync::Arc::new(std::sync::Mutex::new(pms)),
+            crate::host::Wiring::default(),
+        );
+        let interface = "android.content.pm.IPackageManager";
+        let mut ask = |name: &str, args: &[Value]| {
+            let method = acos_aidl::lookup_by_name(interface, name).expect("method");
+            let reply = svc.call(interface, method, args).expect(name).reply;
+            let mut parcel = acos_parcel::Parcel::new();
+            crate::codec::write_reply(&mut parcel, &method.reply, &reply, interface, name)
+                .expect("the reply has the platform wire shape");
+            format!("{reply:?}")
+        };
+        let component = |class: &str| {
+            Value::TypedObject(Parcelable::ordered(
+                "android.content.ComponentName",
+                vec![
+                    Value::Str(Some(package.clone())),
+                    Value::Str(Some(class.to_string())),
+                ],
+            ))
+        };
+        let get = "getInstrumentationInfoAsUser";
+        let found = ask(get, &[component("dev.acos.Runner"), Value::Int(0), Value::Int(0)]);
+        assert!(found.contains("dev.acos.target"), "{found}");
+        let absent = ask(get, &[component("dev.acos.Other"), Value::Int(0), Value::Int(0)]);
+        assert_eq!(absent, "[TypedObject(Null)]");
+        let query = "queryInstrumentationAsUser";
+        let mut listed = |target: Option<&str>| {
+            let target = Value::Str(target.map(str::to_string));
+            ask(query, &[target, Value::Int(0), Value::Int(0)]).contains("dev.acos.Runner")
+        };
+        assert!(listed(None));
+        assert!(listed(Some("dev.acos.target")));
+        assert!(!listed(Some("dev.acos.none")));
     }
 
     #[test]

@@ -68,6 +68,7 @@ pub mod ime;
 pub mod ime_wire;
 pub mod input;
 pub mod input_channel;
+pub mod instrumentation;
 pub mod intents;
 pub mod job_bind;
 pub mod job_info; // J1a: JobInfo wire codec (image order, raw bytes kept)

@@ -250,6 +250,7 @@ fn cleartext_default_follows_target_sdk_28() {
         services: Vec::new(),
         receivers: Vec::new(),
         providers: Vec::new(),
+        instrumentations: Vec::new(),
     };
     // `sa.getBoolean(usesCleartextTraffic, targetSdkVersion < P)`.
     assert_ne!(
