@@ -97,11 +97,13 @@ self.__acosPorts || (self.__acosPorts = (() => {
   const ports = new Map();
   const gone = new Set();
   const started = new Set();
+  const epoch = String(self.__acosPortEpoch);
   const prefix = 'x' + Math.random().toString(36).slice(2).replace(/[^a-z0-9]/g, '') + '-';
   let received = 0;
   const pairOf = (id) => {
-    const match = /^([a-z]+)([0-9]+)([ab])$/.exec(id);
-    return match ? [match[1] + match[2] + 'a', match[1] + match[2] + 'b'] : null;
+    const match = /^e([0-9]+)c([0-9]+)([ab])$/.exec(id);
+    if (!match || match[1] !== epoch) return null;
+    return ['e' + match[1] + 'c' + match[2] + 'a', 'e' + match[1] + 'c' + match[2] + 'b'];
   };
   const materialize = (id) => {
     if (gone.has(id)) return null;
@@ -200,6 +202,7 @@ pub(crate) struct Bridge {
     interfaces: Mutex<HashMap<String, Vec<String>>>,
     scripts: Mutex<PageScripts>,
     port_binding: Mutex<bool>,
+    port_epoch: AtomicU64,
     channel_seq: AtomicU64,
     /// The answer that the next [`CALL_PROMPT`] dialog waits for.
     answer: Mutex<Option<(String, String)>>,
@@ -550,21 +553,27 @@ impl View {
                 *added = true;
             }
         }
+        let epoch = self.bridge.port_epoch.load(Ordering::SeqCst);
         let result = self.evaluate(
-            &format!("{PORT_HUB}\nself.__acosPorts.{op}({params})"),
+            &format!("self.__acosPortEpoch = {epoch};\n{PORT_HUB}\nself.__acosPorts.{op}({params})"),
             timeout,
             false,
         )?;
         Ok(result["valueJson"].as_str() == Some("true"))
     }
 
+    pub(crate) fn bump_port_epoch(&self) {
+        self.bridge.port_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub(crate) fn create_message_channel(&self) -> (String, String) {
+        let epoch = self.bridge.port_epoch.load(Ordering::SeqCst);
         let n = self
             .bridge
             .channel_seq
             .fetch_add(1, Ordering::SeqCst)
             + 1;
-        (format!("c{n}a"), format!("c{n}b"))
+        (format!("e{epoch}c{n}a"), format!("e{epoch}c{n}b"))
     }
 }
 

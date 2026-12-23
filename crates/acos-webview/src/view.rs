@@ -5954,6 +5954,7 @@ impl View {
             self.frame_ids.lock().expect("frame ids").insert(frame_id);
         }
         if let Some(commit) = effects.main_commit {
+            self.bump_port_epoch();
             let main_id = commit
                 .frame_id
                 .clone()

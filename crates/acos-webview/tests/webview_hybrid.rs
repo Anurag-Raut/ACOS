@@ -748,3 +748,121 @@ window.onmessage = (e) => {
         .expect("post to closed port");
     assert_eq!(after_close["delivered"], json!(false), "{after_close}");
 }
+
+#[test]
+fn message_port_ids_do_not_survive_navigation() {
+    if !enabled("message_port_ids_do_not_survive_navigation") {
+        return;
+    }
+    let host = Host::start("port-nav");
+    let guest = host.session("port-nav");
+    intercept_all(&guest, 1);
+    let base = "https://localhost";
+    let page_one = format!("{base}/ports-one.html");
+    let page_two = format!("{base}/ports-two.html");
+    fulfill(
+        &guest,
+        &page_one,
+        200,
+        None,
+        Some("text/html"),
+        None,
+        json!({}),
+        r#"<!doctype html><html><body><script>
+window.__oldSeen = false;
+window.onmessage = (e) => { window.__oldSeen = true; if (e.ports[0]) window.__oldPort = e.ports[0]; };
+</script></body></html>"#,
+    );
+    fulfill(
+        &guest,
+        &page_two,
+        200,
+        None,
+        Some("text/html"),
+        None,
+        json!({}),
+        r#"<!doctype html><html><body><script>
+window.__oldSeen = false;
+window.__oldPort = null;
+window.__newSeen = false;
+window.onmessage = (e) => {
+  if (e.data === 'old') window.__oldSeen = true;
+  if (e.data === 'new') { window.__newSeen = true; window.__newPort = e.ports[0]; }
+};
+</script></body></html>"#,
+    );
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": page_one}))
+        .expect("load first page");
+    let first = guest
+        .call("webmessage.createChannel", json!({"view": 1}))
+        .expect("create channel before navigation");
+    let first_ports = first["ports"].as_array().expect("ports");
+    let a = first_ports[0].as_str().expect("port a").to_string();
+    let b = first_ports[1].as_str().expect("port b").to_string();
+    let opened = guest
+        .call(
+            "webmessage.postToMainFrame",
+            json!({"view": 1, "data": "old", "targetOrigin": base, "ports": [a]}),
+        )
+        .expect("post to first page");
+    assert_eq!(opened["delivered"], json!(true), "{opened}");
+    wait_eval_contains(&guest, 1, "String(window.__oldSeen)", "true");
+
+    guest
+        .call("view.loadUrl", json!({"view": 1, "url": page_two}))
+        .expect("load second page");
+    wait_eval_contains(&guest, 1, "location.pathname", "/ports-two.html");
+
+    let stale_message = guest
+        .call(
+            "webmessage.postToMainFrame",
+            json!({"view": 1, "data": "old", "targetOrigin": base, "ports": [a]}),
+        )
+        .expect("post stale port to new document");
+    assert_eq!(stale_message["delivered"], json!(false), "{stale_message}");
+    let stale_start = guest
+        .call("webmessage.portStart", json!({"view": 1, "port": b}))
+        .expect("start stale port in new document");
+    assert_eq!(stale_start["started"], json!(false), "{stale_start}");
+    let stale_post = guest
+        .call(
+            "webmessage.portPost",
+            json!({"view": 1, "port": b, "data": "stale", "ports": []}),
+        )
+        .expect("post stale port in new document");
+    assert_eq!(stale_post["delivered"], json!(false), "{stale_post}");
+    let stale_close = guest
+        .call("webmessage.portClose", json!({"view": 1, "port": a}))
+        .expect("close stale port in new document");
+    assert_eq!(stale_close["closed"], json!(false), "{stale_close}");
+    assert_eq!(eval(&guest, 1, "window.__oldSeen"), json!(false));
+    assert_eq!(eval(&guest, 1, "window.__oldPort === null"), json!(true));
+
+    let second = guest
+        .call("webmessage.createChannel", json!({"view": 1}))
+        .expect("create channel after navigation");
+    let second_ports = second["ports"].as_array().expect("ports");
+    let c = second_ports[0].as_str().expect("port c").to_string();
+    let d = second_ports[1].as_str().expect("port d").to_string();
+    assert_ne!(c, a, "{second}");
+    let fresh = guest
+        .call(
+            "webmessage.postToMainFrame",
+            json!({"view": 1, "data": "new", "targetOrigin": base, "ports": [c]}),
+        )
+        .expect("post new port to new document");
+    assert_eq!(fresh["delivered"], json!(true), "{fresh}");
+    wait_eval_contains(&guest, 1, "String(window.__newSeen)", "true");
+    let started = guest
+        .call("webmessage.portStart", json!({"view": 1, "port": d}))
+        .expect("start new port");
+    assert_eq!(started["started"], json!(true), "{started}");
+    let sent = guest
+        .call(
+            "webmessage.portPost",
+            json!({"view": 1, "port": d, "data": "fresh", "ports": []}),
+        )
+        .expect("post new port");
+    assert_eq!(sent["delivered"], json!(true), "{sent}");
+}
