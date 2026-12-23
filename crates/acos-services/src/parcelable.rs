@@ -6169,7 +6169,8 @@ fn read_ashmem_blob(parcel: &mut Parcel) -> Result<Vec<u8>> {
     let fd = parcel
         .read_file_descriptor()?
         .and_then(|raw| parcel.borrowed_file_descriptor(raw))
-        .ok_or_else(|| bad("Bitmap ashmem blob without a descriptor"))?;
+        .filter(|fd| acos_parcel::ParcelFd::is_shared_memory(*fd))
+        .ok_or_else(|| bad("Bitmap ashmem blob without a shared memory descriptor"))?;
     let file = std::fs::File::from(acos_parcel::ParcelFd::dup(fd)?.into_owned());
     let unreadable = |error: std::io::Error| bad(format!("Bitmap ashmem blob: {error}"));
     if file.metadata().map_err(unreadable)?.len() < size as u64 {

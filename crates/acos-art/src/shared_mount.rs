@@ -10,7 +10,10 @@
 //!    cannot open it for the helper.
 //! 3. It binds the package's own directory at `Android/data/<package>`, so that
 //!    directory stays a native file system, as on a device.
-//! 4. It sends the FUSE descriptor to the Session Controller.
+//! 4. A child process answers the kernel during these steps and then sends the
+//!    FUSE descriptor to the Session Controller. The child is the only owner of
+//!    the descriptor and never touches the mount. A process that does both can
+//!    wait for itself when it is killed, and then it never ends.
 //! 5. It starts `bwrap`, which binds the tmpfs at `/storage/emulated`. The guest
 //!    is in a child user namespace with no capabilities, as without the helper.
 //!
@@ -18,9 +21,10 @@
 //! the read-only package view, which shows less and never more.
 
 use std::ffi::{CString, OsStr, OsString};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -108,7 +112,7 @@ pub fn exec(args: &[OsString]) -> io::Error {
     let package = package.to_string_lossy();
     let mut rest = rest.to_vec();
     match mount(dir, view_root, &package) {
-        Ok(_descriptor) => {
+        Ok(()) => {
             let view = view_args(view_root, &package);
             if let Some(at) = rest.windows(view.len()).position(|args| args == view) {
                 rest.splice(
@@ -120,8 +124,6 @@ pub fn exec(args: &[OsString]) -> io::Error {
                     ],
                 );
             }
-            // The descriptor closes at `exec`: only the Session Controller
-            // keeps the connection.
             Command::new(program).args(rest).exec()
         }
         Err(error) => {
@@ -164,7 +166,7 @@ fn mount_at(source: &CString, target: &Path, kind: &CString, flags: libc::c_ulon
     .map(|_| ())
 }
 
-fn mount(dir: &Path, view_root: &Path, package: &str) -> io::Result<OwnedFd> {
+fn mount(dir: &Path, view_root: &Path, package: &str) -> io::Result<()> {
     let point = dir.join(MOUNT_POINT);
     let own = view_root.join("Android/data").join(package);
     // SAFETY: plain id getters.
@@ -207,11 +209,7 @@ fn mount(dir: &Path, view_root: &Path, package: &str) -> io::Result<OwnedFd> {
             ids.gid
         ),
     )?;
-    let server = device.try_clone()?;
-    let name = package.to_string();
-    // `exec` ends this thread. Nothing uses the mount between the bind below and
-    // the first request of the guest.
-    std::thread::spawn(move || fuse::serve_setup(&server, &name, ids));
+    let mut server = start_server(device, dir, package, ids)?;
     // The kernel keeps the answer, so a later `stat` of the root is no request.
     std::fs::metadata(&volume)?;
     let target = volume.join("Android/data").join(package);
@@ -224,6 +222,36 @@ fn mount(dir: &Path, view_root: &Path, package: &str) -> io::Result<OwnedFd> {
         libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | base,
         "",
     )?;
-    fuse::send_mount(&dir.join(SOCKET), &device, ids)?;
-    Ok(device)
+    let mut sent = [0];
+    server.write_all(&[1])?;
+    server.read_exact(&mut sent)?;
+    // SAFETY: the only child of this process, which ends after its answer.
+    check(unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) })?;
+    if sent[0] == 0 {
+        return Err(io::Error::other("the mount did not reach the Session Controller"));
+    }
+    Ok(())
+}
+
+/// Move `device` to a child process that serves the mount setup. A byte on the
+/// returned socket ends the setup: the child sends the descriptor to the Session
+/// Controller, answers with 1 (or 0 when that failed) and ends. It also ends when
+/// this process is gone.
+fn start_server(device: OwnedFd, dir: &Path, package: &str, ids: MountIds) -> io::Result<UnixStream> {
+    let (ours, mut theirs) = UnixStream::pair()?;
+    // SAFETY: the helper has one thread, so the child can use the whole library.
+    // `_exit` keeps the child out of the code of the parent.
+    if check(unsafe { libc::fork() })? != 0 {
+        return Ok(ours);
+    }
+    drop(ours);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
+        let setup = device.try_clone()?;
+        let name = package.to_string();
+        std::thread::Builder::new().spawn(move || fuse::serve_setup(&setup, &name, ids))?;
+        theirs.read_exact(&mut [0])?;
+        let sent = fuse::send_mount(&dir.join(SOCKET), &device, ids).is_ok();
+        theirs.write_all(&[u8::from(sent)])
+    }));
+    unsafe { libc::_exit(0) }
 }

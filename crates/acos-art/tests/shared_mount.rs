@@ -265,3 +265,216 @@ fn a_slow_server_does_not_keep_a_killed_guest() {
     assert!(start.elapsed() < Duration::from_secs(2), "every process of the guest is gone");
     session.assert_no_host_mount();
 }
+
+/// How the controller process of [`a_controller_that_holds_a_file_of_its_mount_ends`]
+/// ends.
+const ENDINGS: [&str; 3] = ["killed", "exits", "terminated"];
+const CONTROLLER: &str = "ACOS_TEST_MOUNT_CONTROLLER";
+
+/// Not a test: the process that the test below stops. It serves a mount and holds
+/// files of the same mount, as a Session Controller does when an app sends a
+/// descriptor in a binder call. Other files are read and written all the time.
+#[test]
+fn controller_process() {
+    let Ok(ending) = std::env::var(CONTROLLER) else {
+        return;
+    };
+    let session = Session::new().unwrap();
+    session.run_controller();
+    let _guest = session.guest(&format!(
+        "cd {VOLUME}/Download; echo old > read; exec 7<read 8<>write; echo new >&8; \
+         while :; do head -c 33554432 /dev/zero > big; cat big > /dev/null; done & \
+         sleep 1000"
+    ));
+    let held = descriptors_named(&format!("{VOLUME}/Download/"), 2);
+    let device = {
+        use std::os::unix::fs::MetadataExt;
+        libc::minor(held[0].metadata().unwrap().dev())
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    println!("ready {device} {}", session.root.display());
+    if ending == "exits" {
+        std::process::exit(0);
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Copies of the descriptors 7 and 8 of the first process that has them below
+/// `prefix`, the way they arrive in a binder call: the same open file.
+fn descriptors_named(prefix: &str, count: usize) -> Vec<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            let named = [7, 8].iter().all(|fd| {
+                std::fs::read_link(format!("/proc/{pid}/fd/{fd}"))
+                    .is_ok_and(|path| path.starts_with(prefix))
+            });
+            if !named || !is_descendant(pid) {
+                continue;
+            }
+            // SAFETY: plain system calls; each result is checked and then owned.
+            let files: Vec<_> = unsafe {
+                let process = libc::syscall(libc::SYS_pidfd_open, pid, 0);
+                [7, 8]
+                    .iter()
+                    .map(|fd| libc::syscall(libc::SYS_pidfd_getfd, process, *fd, 0))
+                    .filter(|fd| *fd >= 0)
+                    .map(|fd| std::fs::File::from_raw_fd(fd as i32))
+                    .collect()
+            };
+            if files.len() == count {
+                return files;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no guest process has a file below {prefix}");
+}
+
+fn is_descendant(mut pid: i32) -> bool {
+    while pid > 1 {
+        if pid == std::process::id() as i32 {
+            return true;
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        pid = stat
+            .rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .and_then(|parent| parent.parse().ok())
+            .unwrap_or(0);
+    }
+    false
+}
+
+/// A Session Controller serves the mount and can hold files of it. When it ends,
+/// the kernel closes the files before it releases `/dev/fuse`, so a close that
+/// waits for the server would wait forever.
+#[test]
+fn a_controller_that_holds_a_file_of_its_mount_ends() {
+    use std::io::{BufRead, BufReader};
+    let Some(probe) = Session::new() else {
+        return;
+    };
+    drop(probe);
+    for ending in ENDINGS {
+        let mut controller = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "controller_process", "--nocapture"])
+            .env(CONTROLLER, ending)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = BufReader::new(controller.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.split_once("ready ").map(|(_, rest)| rest.to_string()))
+            .expect("the controller process starts");
+        let (device, root) = ready.split_once(' ').unwrap();
+        let connection = PathBuf::from("/sys/fs/fuse/connections").join(device);
+        let signal = match ending {
+            "killed" => libc::SIGKILL,
+            "terminated" => libc::SIGTERM,
+            _ => 0,
+        };
+        let start = Instant::now();
+        // SAFETY: a signal to the child, which is not reaped yet.
+        unsafe { libc::kill(controller.id() as i32, signal) };
+        let mut ended = false;
+        while !ended && start.elapsed() < Duration::from_secs(5) {
+            ended = controller.try_wait().unwrap().is_some() && !process_with(root);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let waiting = std::fs::read_to_string(connection.join("waiting")).unwrap_or_default();
+        let _ = std::fs::write(connection.join("abort"), "1");
+        let _ = controller.wait();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            ended,
+            "{ending}: the controller waits for itself, open requests: {waiting}"
+        );
+        assert!(waiting.is_empty(), "{ending}: the mount is still there");
+    }
+}
+
+/// Whether a process still has `text` in its arguments.
+fn process_with(text: &str) -> bool {
+    std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+        std::fs::read(entry.path().join("cmdline"))
+            .is_ok_and(|args| String::from_utf8_lossy(&args).contains(text))
+    })
+}
+
+/// The helper waits for the server of its own mount during the setup, so a kill at
+/// that moment must not leave it behind.
+#[test]
+fn a_helper_that_is_killed_during_the_setup_ends() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let dir = session.root.join("run");
+    let _listener = std::os::unix::net::UnixListener::bind(dir.join(shared_mount::SOCKET)).unwrap();
+    for step in 0..400 {
+        let mut helper = Command::new(env!("CARGO_BIN_EXE_acos-art"))
+            .arg(shared_mount::COMMAND)
+            .args([dir.as_path(), &session.root.join("view"), Path::new(PACKAGE)])
+            .arg("true")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_micros(step * 5));
+        helper.kill().unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        while helper.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "step {step}: the helper waits for itself");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+    let end = Instant::now() + Duration::from_secs(2);
+    while process_with(session.root.to_str().unwrap()) {
+        assert!(Instant::now() < end, "a child of a helper is still there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The mount sends no `FLUSH` at a close, so the pages that an app wrote through a
+/// shared map must reach the volume when the app removes the map.
+#[test]
+fn a_write_through_a_shared_map_is_in_the_volume_after_the_unmap() {
+    use std::os::fd::AsRawFd;
+    let Some(session) = Session::new() else {
+        return;
+    };
+    session.run_controller();
+    let mut guest = session.guest(&format!(
+        "cd {VOLUME}/Download; echo old > read; echo old > write; exec 7<read 8<>write; sleep 1000"
+    ));
+    let mut held = descriptors_named(&format!("{VOLUME}/Download/"), 2);
+    let file = held.pop().unwrap();
+    // SAFETY: one page of a file that is longer than the write below.
+    unsafe {
+        let page = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        );
+        assert_ne!(page, libc::MAP_FAILED);
+        std::ptr::copy_nonoverlapping(b"new".as_ptr(), page.cast(), 3);
+        drop(file);
+        assert_eq!(libc::munmap(page, 4096), 0);
+    }
+    assert_eq!(
+        std::fs::read_to_string(session.volume().join("Download/write")).unwrap(),
+        "new\n"
+    );
+    guest.kill().unwrap();
+    guest.wait().unwrap();
+}

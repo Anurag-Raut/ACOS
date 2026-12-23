@@ -68,6 +68,17 @@ impl ParcelFd {
         Ok(Self { fd: owned })
     }
 
+    /// Whether `fd` is anonymous shared memory (a memfd or an ashmem region).
+    ///
+    /// Check it before you read a descriptor of a guest. A file of the guest can
+    /// be on a mount that the calling process serves itself. A read, a map or an
+    /// `fstat` of it waits for an answer that never comes when the process ends.
+    /// This check sends no request.
+    #[must_use]
+    pub fn is_shared_memory(fd: BorrowedFd<'_>) -> bool {
+        rustix::fs::fcntl_get_seals(fd).is_ok()
+    }
+
     /// Borrow the descriptor.
     #[must_use]
     pub fn as_fd(&self) -> BorrowedFd<'_> {

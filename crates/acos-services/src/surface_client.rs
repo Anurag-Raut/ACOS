@@ -3951,17 +3951,20 @@ fn read_graphic_buffer(data: &mut Parcel) -> SResult<GraphicBufferMeta> {
             // this call; `dup` reads only the number. If it is not a live
             // descriptor the dup fails and this stays a structured error (never a
             // silently zero-filled buffer).
+            //
+            // Type check first: a frame must be an anonymous (memfd/unlinked)
+            // regular file, never a live path or a non-file descriptor. Otherwise a guest could make the compositor
+            // read a named file (its own APK, a framework file) or a
+            // pipe/socket/device as "pixels". A file of the shared storage mount
+            // is worse: this process serves the mount, so an open or a read of it
+            // can wait for this process itself.
+            validate_guest_buffer_fd(raw)?;
             let cloned = match data.borrowed_file_descriptor(raw) {
                 Some(borrowed) => borrowed.try_clone_to_owned().map_err(|e| e.to_string()),
                 None => received_file_descriptor(raw).map_err(|e| e.to_string()),
             };
             let cloned = cloned
                 .map_err(|e| ServiceError::Internal(format!("dup(GraphicBuffer fd {raw}): {e}")))?;
-            // Type check: a frame must be an anonymous (memfd/unlinked) regular
-            // file the producer owns, never a live path or a non-file descriptor.
-            // Otherwise a guest could make the compositor read a named file (its
-            // own APK, a framework file) or a pipe/socket/device as "pixels".
-            validate_guest_buffer_fd(raw)?;
             fd = Some(cloned);
         }
     }
@@ -3990,7 +3993,8 @@ fn read_graphic_buffer(data: &mut Parcel) -> SResult<GraphicBufferMeta> {
 /// framework resource) and store its bytes as a "frame". A `GraphicBuffer` is
 /// always a `memfd_create()` object (the ACOS gralloc shim) or an unlinked
 /// scratch file, so the accepted set is: regular file **and** an anonymous path
-/// (`/memfd:...` or `... (deleted)`).
+/// (`/memfd:...` or `... (deleted)`), but no file of the shared storage mount.
+/// The name is checked first, because reading it sends no request to a mount.
 fn validate_guest_buffer_fd(raw: RawFd) -> SResult<()> {
     if raw < 0 {
         return Err(bad_transaction(format!(
@@ -3998,6 +4002,17 @@ fn validate_guest_buffer_fd(raw: RawFd) -> SResult<()> {
         )));
     }
     let proc_path = format!("/proc/self/fd/{raw}");
+    let target = std::fs::read_link(&proc_path).map_err(|e| {
+        ServiceError::Internal(format!("readlink({proc_path}) for a GraphicBuffer fd: {e}"))
+    })?;
+    let shown = target.to_string_lossy();
+    let anonymous = shown.starts_with("/memfd:") || shown.ends_with(" (deleted)");
+    if !anonymous || shown.starts_with("/storage/") {
+        return Err(bad_transaction(format!(
+            "GraphicBuffer fd {raw} names a live path ({shown}); a frame must be an anonymous \
+             memfd/unlinked regular file"
+        )));
+    }
     let meta = std::fs::metadata(&proc_path).map_err(|e| {
         ServiceError::Internal(format!("stat({proc_path}) for a GraphicBuffer fd: {e}"))
     })?;
@@ -4005,16 +4020,6 @@ fn validate_guest_buffer_fd(raw: RawFd) -> SResult<()> {
         return Err(bad_transaction(format!(
             "GraphicBuffer fd {raw} is not a regular file (mode {:o})",
             std::os::unix::fs::MetadataExt::mode(&meta)
-        )));
-    }
-    let target = std::fs::read_link(&proc_path).map_err(|e| {
-        ServiceError::Internal(format!("readlink({proc_path}) for a GraphicBuffer fd: {e}"))
-    })?;
-    let shown = target.to_string_lossy();
-    if !(shown.starts_with("/memfd:") || shown.ends_with(" (deleted)")) {
-        return Err(bad_transaction(format!(
-            "GraphicBuffer fd {raw} names a live path ({shown}); a frame must be an anonymous \
-             memfd/unlinked regular file"
         )));
     }
     // Keep the borrow honest: the descriptor we validated is the descriptor the

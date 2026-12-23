@@ -1541,6 +1541,9 @@ fn read_optional_shared_file_region(
             let borrowed = p.borrowed_file_descriptor(raw_fd).ok_or_else(|| {
                 rejected("createTrack: shared buffer descriptor is not owned by the request")
             })?;
+            if !ParcelFd::is_shared_memory(borrowed) {
+                return Err(rejected("createTrack: shared buffer is not shared memory"));
+            }
             let duped = ParcelFd::dup(borrowed).map_err(|e| {
                 rejected(format!("createTrack: cannot duplicate shared buffer descriptor: {e}"))
             })?;

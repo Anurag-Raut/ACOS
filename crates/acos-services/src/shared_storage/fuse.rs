@@ -63,6 +63,13 @@ const MAX_WRITE: u32 = 128 * 1024;
 /// process sees a write at once.
 const INIT_FLAGS: u32 = 1 | 1 << 3 | 1 << 5 | 1 << 12 | 1 << 18;
 const ROOT: u64 = 1;
+/// `FOPEN_NOFLUSH`: a close sends no `FLUSH`, which has nothing to do here.
+///
+/// The Session Controller serves the mount and can hold files of it, because an
+/// app sends descriptors in binder calls. When it ends, the kernel closes each
+/// file and only then releases `/dev/fuse`. A close that waits for an answer of
+/// the process that ends would wait forever, also after `SIGKILL`.
+const OPEN_FLAGS: u32 = 1 << 5;
 /// How long the kernel keeps the setup directories.
 const FOREVER: u64 = 1 << 40;
 
@@ -176,7 +183,7 @@ impl Out {
 
     /// `struct fuse_open_out`.
     fn opened(&mut self, handle: u64) -> &mut Self {
-        self.u64(handle).u32(0).u32(0)
+        self.u64(handle).u32(OPEN_FLAGS).u32(0)
     }
 
     /// `struct fuse_init_out`.
@@ -275,7 +282,7 @@ fn next<'a>(fd: &OwnedFd, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
 
 /// Answer the requests of the mount setup, in the `storage-exec` helper: the
 /// protocol start and the way to the package's own directory. Never returns
-/// while the mount lives; the helper's `exec` ends it.
+/// while the mount lives; the end of the helper's child process ends it.
 pub fn serve_setup(fd: &OwnedFd, package: &str, ids: MountIds) {
     let paths = setup_paths(package);
     let mut buffer = vec![0u8; MAX_WRITE as usize + 4096];
