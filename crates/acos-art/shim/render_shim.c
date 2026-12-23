@@ -1015,7 +1015,9 @@ JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_cameraSinkRelease(
  * The Session Controller stages the bridge file only when `media.playback`
  * attaches as real, so the file is also the attached flag. A stub marked
  * `use` first makes one IAudioFlingerService call, which is the call that lets
- * the controller attach the module; without the module nothing is loaded.
+ * the controller attach the module; without the module nothing is loaded. The
+ * call is synchronous on every thread: `AudioSystem` hands a second thread its
+ * service before the first thread's registration has been answered.
  */
 #define ACOS_MEDIA_BRIDGE "/data/media-bridge/libacos_media.so"
 #define ACOS_SWCODEC_LIBS "/apex/com.android.media.swcodec/lib64"
@@ -1029,6 +1031,7 @@ void* acos_empty_codec_list(void** out_sp);
 enum { ACOS_MEDIA_QUIET = 0, ACOS_MEDIA_USE = 1 };
 
 #define ACOS_LOCAL_CODEC_LIST 1
+#define AUDIO_UNIQUE_ID_USE_SESSION 1
 
 #define ACOS_MEDIA_STUBS(X) \
     X(0, ACOS_MEDIA_USE, "libstagefright.so", "_ZN7android14MediaCodecList11getInstanceEv") \
@@ -1068,10 +1071,9 @@ static void* acos_media_bridge(int use) {
     if (bridge) return bridge;
     if (access(ACOS_MEDIA_BRIDGE, R_OK) != 0) {
         if (!use) return NULL;
-        void (*get_audio_flinger)(void**) = (void (*)(void**))dlsym(
-            RTLD_DEFAULT, "_ZN7android11AudioSystem17get_audio_flingerEv");
-        void* flinger = NULL;
-        if (get_audio_flinger) get_audio_flinger(&flinger);
+        int (*new_unique_id)(int) = (int (*)(int))dlsym(
+            RTLD_DEFAULT, "_ZN7android11AudioSystem16newAudioUniqueIdE21audio_unique_id_use_t");
+        if (new_unique_id) new_unique_id(AUDIO_UNIQUE_ID_USE_SESSION);
         if (access(ACOS_MEDIA_BRIDGE, R_OK) != 0) return NULL;
     }
     pthread_mutex_lock(&g_media_lock);

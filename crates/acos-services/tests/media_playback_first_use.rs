@@ -132,6 +132,40 @@ fn first_audio_flinger_call_attaches_real_and_keeps_every_cached_binder() {
 }
 
 #[test]
+fn a_session_without_effects_or_microphone_says_so() {
+    let (mut session, _) = session(&[], Ok(()));
+    let flinger = binder(&mut session, AUDIO_FLINGER_NAME);
+    let effects = call(&mut session, flinger, AUDIO_FLINGER_DESCRIPTOR, 38, |_| {})
+        .expect("queryNumberEffects")
+        .read_int32()
+        .expect("count");
+    assert_eq!(effects, 0);
+    let bytes = call(&mut session, flinger, AUDIO_FLINGER_DESCRIPTOR, 24, |_| {})
+        .expect("getInputBufferSize")
+        .read_int64()
+        .expect("bytes");
+    assert_eq!(bytes, 0);
+    for (code, name) in [(2, "createRecord"), (41, "createEffect")] {
+        let error = call(&mut session, flinger, AUDIO_FLINGER_DESCRIPTOR, code, |_| {})
+            .expect_err(name);
+        assert!(
+            matches!(&error, ServiceError::UnsupportedAndroidApi { method, .. } if method.starts_with(name)),
+            "{error:?}"
+        );
+    }
+    let policy = binder(&mut session, AUDIO_POLICY_NAME);
+    let mut patches = call(&mut session, policy, AUDIO_POLICY_DESCRIPTOR, 48, |p| {
+        p.write_int32(0);
+    })
+    .expect("listAudioPatches");
+    patches.read_int32().expect("generation");
+    assert!(patches.read_parcelable_marker().expect("count marker"));
+    assert_eq!(patches.read_int32().expect("size"), 8);
+    assert_eq!(patches.read_int32().expect("count"), 0);
+    assert_eq!(patches.read_int32().expect("patches"), 0);
+}
+
+#[test]
 fn volume_and_mode_have_one_owner_before_and_after_the_attach() {
     let (mut session, _) = session(&[], Ok(()));
     let cached_audio = binder(&mut session, AUDIO_SERVICE_NAME);

@@ -62,6 +62,7 @@ public final class MainActivity extends Activity {
     private VideoView videoView;
     private MediaPlayer player;
     private SoundPool pool;
+    private int loaded;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -1039,18 +1040,25 @@ public final class MainActivity extends Activity {
         }
     }
 
-    /** Loads a short WAV into a SoundPool, plays it once and logs the stream id. */
+    /** Loads a short WAV four times (SoundPool uses several loader threads), plays the last one and logs the stream id. */
     private void playSoundPool() {
         try {
             pool = new SoundPool.Builder().setMaxStreams(2).build();
             pool.setOnLoadCompleteListener((p, id, loadStatus) -> {
+                if (loadStatus == 0 && ++loaded < 4) {
+                    return;
+                }
                 int stream = loadStatus == 0 ? p.play(id, 1f, 1f, 1, 0, 1f) : 0;
                 mainHandler.postDelayed(() -> {
                     p.release();
                     log("SOUNDPOOL load=" + loadStatus + " playing=" + (stream != 0));
                 }, 500);
             });
-            log("SOUNDPOOL sample=" + pool.load(asset("sample.wav").getAbsolutePath(), 1));
+            String wav = asset("sample.wav").getAbsolutePath();
+            loaded = 0;
+            for (int i = 0; i < 4; i++) {
+                log("SOUNDPOOL sample=" + pool.load(wav, 1));
+            }
         } catch (Throwable t) {
             log("SOUNDPOOL err=" + errOf(t));
         }

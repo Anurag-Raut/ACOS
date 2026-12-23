@@ -61,6 +61,7 @@ const MAX_CAPTURED_PCM_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CODEC_CLIENTS: usize = 64;
 const EX_SERVICE_SPECIFIC: i32 = -8;
 const STATUS_NO_INIT: i32 = -19;
+const STATUS_NAME_NOT_FOUND: i32 = -2;
 const STATUS_BAD_VALUE: i32 = -22;
 const DEFAULT_SAMPLE_RATE: i32 = 48_000;
 const DEFAULT_STREAM_FRAMES: usize = 4096;
@@ -98,9 +99,14 @@ const TX_AF_STREAM_MUTE: u32 = 16;
 const TX_AF_SET_MODE: u32 = 17;
 const TX_AF_GET_PARAMETERS: u32 = 22;
 const TX_AF_REGISTER_CLIENT: u32 = 23;
+const TX_AF_GET_INPUT_BUFFER_SIZE: u32 = 24;
 const TX_AF_NEW_AUDIO_UNIQUE_ID: u32 = 35;
 const TX_AF_ACQUIRE_AUDIO_SESSION_ID: u32 = 36;
 const TX_AF_RELEASE_AUDIO_SESSION_ID: u32 = 37;
+const TX_AF_QUERY_NUMBER_EFFECTS: u32 = 38;
+const TX_AF_GET_EFFECT_DESCRIPTOR: u32 = 40;
+const TX_AF_CREATE_EFFECT: u32 = 41;
+const TX_AF_CREATE_RECORD: u32 = 2;
 const TX_AF_GET_PRIMARY_OUTPUT_SAMPLING_RATE: u32 = 45;
 const TX_AF_GET_PRIMARY_OUTPUT_FRAME_COUNT: u32 = 46;
 const TX_AF_GET_AUDIO_HW_SYNC_FOR_SESSION: u32 = 53;
@@ -127,6 +133,7 @@ const TX_AP_IS_DIRECT_OUTPUT_SUPPORTED: u32 = 42;
 const TX_AP_LIST_AUDIO_PORTS: u32 = 43;
 const TX_AP_LIST_DECLARED_DEVICE_PORTS: u32 = 44;
 const TX_AP_GET_AUDIO_PORT: u32 = 45;
+const TX_AP_LIST_AUDIO_PATCHES: u32 = 48;
 const TX_AP_REGISTER_CLIENT: u32 = 50;
 const TX_AP_SET_AUDIO_PORT_CALLBACKS_ENABLED: u32 = 51;
 const TX_AP_SET_AUDIO_VOLUME_GROUP_CALLBACKS_ENABLED: u32 = 52;
@@ -1678,6 +1685,7 @@ const FIRST_USE_AUDIO_METHODS: &[&str] = &[
     "setSpeakerphoneOn",
     "isBluetoothScoOn",
     "setBluetoothScoOn",
+    "stopBluetoothSco",
     "isBluetoothA2dpOn",
     "setBluetoothA2dpOn",
     "isCameraSoundForced",
@@ -1761,6 +1769,8 @@ impl ServiceObject for AudioServiceNode {
         }
         let mut deliveries = Vec::new();
         let reply = match method.name.as_str() {
+            // No SCO link exists, so there is none to stop.
+            "stopBluetoothSco" => Vec::new(),
             "portEvent" | "recorderEvent" | "releaseRecorder" => Vec::new(),
             "trackRecorder" => vec![Value::Int(1)],
             "loadSoundEffects" | "unloadSoundEffects" => Vec::new(),
@@ -2400,6 +2410,35 @@ impl ServiceObject for AudioFlingerService {
                 write_status_ok(reply);
                 reply.write_int32(0);
             }
+            // AudioFlinger answers 0 bytes when no input device takes the
+            // configuration; this Session has no microphone.
+            TX_AF_GET_INPUT_BUFFER_SIZE => {
+                write_status_ok(reply);
+                reply.write_int64(0);
+            }
+            // The null sink has no effect library: the list is empty, a lookup
+            // is NAME_NOT_FOUND, and creating one is a named refusal.
+            TX_AF_QUERY_NUMBER_EFFECTS => {
+                write_status_ok(reply);
+                reply.write_int32(0);
+            }
+            TX_AF_GET_EFFECT_DESCRIPTOR => {
+                write_service_specific(reply, "no audio effect library", STATUS_NAME_NOT_FOUND)?;
+            }
+            TX_AF_CREATE_EFFECT => {
+                return Err(unsupported(
+                    interface,
+                    code,
+                    "createEffect: the null audio sink has no audio effects",
+                ))
+            }
+            TX_AF_CREATE_RECORD => {
+                return Err(unsupported(
+                    interface,
+                    code,
+                    "createRecord: the Session has no microphone",
+                ))
+            }
             _ => return Err(unsupported(interface, code, format!("tx_{code}"))),
         }
         Ok(true)
@@ -2803,7 +2842,9 @@ impl ServiceObject for AudioPolicyService {
                 write_status_ok(reply);
                 reply.write_bool(active);
             }
-            TX_AP_LIST_AUDIO_PORTS | TX_AP_LIST_DECLARED_DEVICE_PORTS => {
+            TX_AP_LIST_AUDIO_PORTS
+            | TX_AP_LIST_DECLARED_DEVICE_PORTS
+            | TX_AP_LIST_AUDIO_PATCHES => {
                 write_status_ok(reply);
                 reply.write_int32(1);
                 reply.write_parcelable_marker(true);
