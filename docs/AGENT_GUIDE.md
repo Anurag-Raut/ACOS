@@ -2015,6 +2015,20 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   A scenario seeds before boot with `launch.app_files[]`. The `shared_put`,
   `shared_ls`, `shared_read` and `shared_rm` ops act as the shell on the
   Session's private shared storage volume (`/storage/emulated/0`).
+* **Shared storage is Session-private and served through MediaStore and the
+  agent API.** The Session owns `/storage/emulated/0` through a private volume
+  at `<app data>.storage/@shared/volume` with the API 34 default directories;
+  no Host folder is exposed. The in-process MediaStore provider
+  (`content://media/...`) serves images, audio, video, files and downloads with
+  scoped-storage path rules, and the Settings all-files switch and
+  `system.permissions` control grant or revoke op 92
+  (`MANAGE_EXTERNAL_STORAGE`). Guest libc path calls are **not** intercepted
+  for the shared volume: the `bwrap` sandbox still mounts only the per-package
+  view at `/storage/emulated/0`, so the scoped rules apply to MediaStore
+  transactions and agent `shared_*` operations, not to direct app `open(2)`
+  calls. A later change needs a per-caller interception layer such as a
+  filtered FUSE view. A package without a provisioned view gets `unmounted`,
+  and `mkdirs` fails honestly.
 * **External app files are Session-private.** Each Session provisions its own
   `/storage/emulated/0/Android/data/<package>/{files,cache}` tree for
   `getExternalFilesDir()` and `getExternalCacheDir()`. `/storage/emulated/0` is a
@@ -2022,13 +2036,10 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   writable, and the per-run Landlock plan grants no broader storage write root.
   Parent writes, sibling packages, symlink escapes and other Sessions cannot
   read or write the package tree. `reset` scope `task` preserves this tree with
-  app data; `app`, `data` and `all` clear it. Shared storage outside the app's
-  own `Android/data/<package>` tree (other packages, `/sdcard`, arbitrary
-  `/storage/emulated/0` paths) is not exposed. The persistent Host Zygote
+  app data; `app`, `data` and `all` clear it. The persistent Host Zygote
   (`ACOS_ART_ZYGOTE=on`) mounts the same view in each child: the volume reports
   `mounted` and `mkdirs` creates real directories. Only a child mount test covers
-  that path; no app-level storage scenario ran under the Host Zygote. A package
-  without a provisioned view gets `unmounted`, and `mkdirs` fails honestly.
+  that path; no app-level storage scenario ran under the Host Zygote.
 * **v0.8.0 reset-scope migration**: `task` is now the CLI default and preserves
   app data. Existing clean-state automation that relied on bare `acos session
   reset` wiping data must pass `--scope all` (or `--scope app`). For 0.7

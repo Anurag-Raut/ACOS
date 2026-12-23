@@ -2,9 +2,11 @@
 //!
 //! On a device the FUSE daemon of the MediaProvider module answers every path
 //! operation on shared storage, and `MediaProvider` keeps one row per file. ACOS
-//! has no FUSE mount: the guest's libc path calls and the MediaStore provider
-//! both reach this one state in the Session Controller, so a file and its row
-//! cannot disagree and one place applies the scoped storage rules of API 34.
+//! has no FUSE mount: the MediaStore provider and the agent shared-file
+//! operations reach this one state in the Session Controller, so a file and its
+//! row cannot disagree and one place applies the scoped storage rules of API 34.
+//! The `bwrap` sandbox mounts only the per-package view at `/storage/emulated/0`,
+//! so guest libc path calls do not reach this volume yet.
 //!
 //! The volume is a private directory of the Session
 //! (`<app data>.storage/@shared`), never a Host folder of the user. Nothing here
