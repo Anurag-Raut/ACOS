@@ -135,6 +135,9 @@ impl MediaProviderService {
         projection: Option<&[String]>,
         query_args: Option<&Bundle>,
     ) -> Result<CursorResult> {
+        if let Some(cursor) = self.query_audio_view(uri, projection)? {
+            return Ok(cursor);
+        }
         let (collection, id) = parse_uri(uri)?;
         let columns = projection_columns(projection)?;
         let options = parse_query_options(query_args)?;
@@ -158,6 +161,56 @@ impl MediaProviderService {
             out.push(cells);
         }
         Ok(CursorResult::new(columns, out))
+    }
+
+    /// Query a view that `MediaProvider` derives from the tags of audio files
+    /// (`audio/artists`, `albums`, `genres`, `playlists`). ACOS does not read
+    /// tags: with no audio in reach the answer is empty, as on a device, and
+    /// with audio in reach it is a refusal. `None` for any other URI.
+    fn query_audio_view(
+        &mut self,
+        uri: &str,
+        projection: Option<&[String]>,
+    ) -> Result<Option<CursorResult>> {
+        let path = uri.split(['?', '#']).next().unwrap_or(uri);
+        let view = path
+            .strip_prefix("content://media/external")
+            .and_then(|rest| rest.split_once("/audio/"))
+            .and_then(|(_, view)| view.split('/').next());
+        let Some(view @ ("artists" | "albums" | "genres" | "playlists")) = view else {
+            return Ok(None);
+        };
+        let columns: Vec<String> = projection.unwrap_or_default().to_vec();
+        for column in columns.iter().filter(|column| *column != "album_art") {
+            projection_columns(Some(std::slice::from_ref(column)))?;
+        }
+        let caller = self.caller();
+        let audio = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .all_rows()
+            .map_err(storage_error)?
+            .into_iter()
+            .any(|row| {
+                matches!(
+                    row.media_type,
+                    shared_storage::TYPE_AUDIO | shared_storage::TYPE_PLAYLIST
+                ) && caller.can_read(row.owner.as_deref(), row.media_type)
+            });
+        if audio {
+            return Err(ServiceError::UnsupportedAndroidApi {
+                interface: CONTENT_PROVIDER_DESCRIPTOR.into(),
+                code: 1,
+                method: format!("query of audio/{view}: ACOS does not read audio tags"),
+            });
+        }
+        let columns = if columns.is_empty() {
+            vec!["_id".to_string()]
+        } else {
+            columns
+        };
+        Ok(Some(CursorResult::new(columns, Vec::new())))
     }
 
     fn get_type(&self, uri: &str) -> Result<String> {

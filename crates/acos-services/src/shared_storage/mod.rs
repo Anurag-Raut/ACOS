@@ -23,7 +23,7 @@ mod tests;
 
 pub use index::{
     media_type_of, mime_of_name, Collection, QueryOptions, Row, StorageError, StorageResult,
-    Values, COLUMNS, MIME_UNKNOWN, TYPE_AUDIO, TYPE_IMAGE, TYPE_VIDEO,
+    Values, COLUMNS, MIME_UNKNOWN, TYPE_AUDIO, TYPE_IMAGE, TYPE_PLAYLIST, TYPE_VIDEO,
 };
 pub use mounts::SharedMounts;
 pub use paths::{relative, OpenedFile, PathStat};
@@ -155,7 +155,7 @@ impl StorageCaller {
     }
 
     /// Whether this caller may read a file with this owner and media type.
-    fn can_read(&self, owner: Option<&str>, media_type: i64) -> bool {
+    pub(crate) fn can_read(&self, owner: Option<&str>, media_type: i64) -> bool {
         self.bypass(false) || self.owns(owner) || self.reads_type(media_type)
     }
 

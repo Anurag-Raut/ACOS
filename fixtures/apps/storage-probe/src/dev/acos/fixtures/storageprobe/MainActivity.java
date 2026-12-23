@@ -267,6 +267,7 @@ public class MainActivity extends Activity {
             observer = false;
         }
         int count = -1;
+        int playlists = -1;
         try (Cursor cursor = resolver.query(
                 MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                 new String[] {MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE},
@@ -280,9 +281,22 @@ public class MainActivity extends Activity {
             Log.i(TAG, "ACOSSTORAGE audio error=" + t.getClass().getName()
                     + ":" + t.getMessage());
         }
-        Log.i(TAG, "ACOSSTORAGE audio count=" + count
+        try (Cursor cursor = resolver.query(
+                MediaStore.Audio.Playlists.EXTERNAL_CONTENT_URI,
+                new String[] {MediaStore.Audio.Playlists._ID, MediaStore.Audio.Playlists.NAME},
+                null,
+                null,
+                null)) {
+            if (cursor != null) {
+                playlists = cursor.getCount();
+            }
+        } catch (Throwable t) {
+            Log.i(TAG, "ACOSSTORAGE playlists error=" + t.getClass().getName()
+                    + ":" + t.getMessage());
+        }
+        Log.i(TAG, "ACOSSTORAGE audio count=" + count + " playlists=" + playlists
                 + " observer=" + (observer ? "ok" : "error"));
-        status.setText("audio count=" + count + " observer=" + (observer ? "ok" : "error"));
+        status.setText("audio count=" + count + " playlists=" + playlists + " observer=" + (observer ? "ok" : "error"));
     }
 
     private static byte[] readAll(InputStream in) throws Exception {

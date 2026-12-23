@@ -37,4 +37,4 @@ steps:
       timeout_ms: 30000
   - assert_text:
       selector: {id: status}
-      text: {exact: "audio count=1 observer=ok"}
+      text: {exact: "audio count=1 playlists=0 observer=ok"}

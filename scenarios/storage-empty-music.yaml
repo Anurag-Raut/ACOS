@@ -43,13 +43,13 @@ steps:
 
   - assert_text:
       selector: {id: status}
-      text: {exact: "audio count=0 observer=ok"}
+      text: {exact: "audio count=0 playlists=0 observer=ok"}
 
   - assert_log:
       tag: AcosStorage
       since_previous_step: false
       ordered: true
       patterns:
-        - '^ACOSSTORAGE audio count=0 observer=ok$'
+        - '^ACOSSTORAGE audio count=0 playlists=0 observer=ok$'
 
   - assert_no_crash: {}
