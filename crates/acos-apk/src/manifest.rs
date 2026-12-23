@@ -236,6 +236,8 @@ pub struct IntentFilter {
     pub actions: Vec<String>,
     pub categories: Vec<String>,
     pub data: Vec<IntentData>,
+    /// `android:priority` (`IntentFilter.getPriority()`), default 0.
+    pub priority: i32,
 }
 
 impl IntentFilter {
@@ -956,7 +958,7 @@ fn parse_component(
     let (label, label_ref) = label_of(node);
     let mut intent_filters = Vec::new();
     for f in node.children_named("intent-filter") {
-        intent_filters.push(parse_intent_filter(f));
+        intent_filters.push(parse_intent_filter(f, res));
     }
     let authorities = attr_string_resolved(node, "authorities", res)
         .map(|value| {
@@ -1064,8 +1066,11 @@ fn meta_data_value(node: &XmlNode, res: Option<&ResourceTable>) -> Option<MetaDa
     }
 }
 
-fn parse_intent_filter(node: &XmlNode) -> IntentFilter {
-    let mut filter = IntentFilter::default();
+fn parse_intent_filter(node: &XmlNode, res: Option<&ResourceTable>) -> IntentFilter {
+    let mut filter = IntentFilter {
+        priority: int_attr_resolved(node, "priority", res).unwrap_or(0),
+        ..IntentFilter::default()
+    };
     for child in &node.children {
         match child.name.as_str() {
             "action" => {
@@ -2116,12 +2121,26 @@ mod launcher_tests {
             ],
             Vec::new(),
         );
-        let filter = parse_intent_filter(&node("intent-filter", Vec::new(), vec![data]));
+        let filter = parse_intent_filter(&node("intent-filter", Vec::new(), vec![data]), None);
         assert_eq!(filter.data[0].path_suffix.as_deref(), Some(".pdf"));
         assert_eq!(
             filter.data[0].path_advanced_pattern.as_deref(),
             Some("/item/[0-9]+")
         );
+    }
+
+    #[test]
+    fn intent_filter_priority_is_parsed() {
+        let filter = parse_intent_filter(
+            &node(
+                "intent-filter",
+                vec![attr("priority", TypedValue::IntDec(100))],
+                Vec::new(),
+            ),
+            None,
+        );
+        assert_eq!(filter.priority, 100);
+        assert_eq!(IntentFilter::default().priority, 0);
     }
 
     #[test]

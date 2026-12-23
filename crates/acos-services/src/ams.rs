@@ -615,6 +615,8 @@ pub struct Filter {
     pub paths: Vec<DataPattern>,
     /// `<data android:mimeType>`.
     pub mime_types: Vec<String>,
+    /// `<intent-filter android:priority>`, the AOSP resolution priority.
+    pub priority: i32,
 }
 
 impl Filter {
@@ -680,6 +682,7 @@ impl Filter {
             mime_types,
             authorities,
             paths,
+            priority: filter.priority,
         }
     }
 
@@ -785,6 +788,24 @@ impl Filter {
             return type_.is_none();
         }
         type_.is_some_and(|t| self.mime_types.iter().any(|d| mime_matches(d, t)))
+    }
+
+    /// `IntentFilter.handleAllWebDataURI()`: a filter that claims every
+    /// HTTP(S) data URI is a browser filter.
+    fn handles_all_web_data_uri(&self) -> bool {
+        self.categories
+            .iter()
+            .any(|c| c == "android.intent.category.APP_BROWSER")
+            || (self.actions.iter().any(|a| a == "android.intent.action.VIEW")
+                && self
+                    .categories
+                    .iter()
+                    .any(|c| c == "android.intent.category.BROWSABLE")
+                && self
+                    .schemes
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+                && self.authorities.is_empty())
     }
 
     /// Specificity score used to rank competing `<intent-filter>` matches for a
@@ -1546,6 +1567,94 @@ impl ManifestDb {
         self.resolve_component(intent, ComponentKind::Activity)
     }
 
+    /// Resolve an activity for a start, applying the API 34
+    /// `FLAG_ACTIVITY_REQUIRE_DEFAULT` and `FLAG_ACTIVITY_REQUIRE_NON_BROWSER`
+    /// rules (`ActivityTaskSupervisor.resolveIntent`,
+    /// `ResolveIntentHelper.resolveIntentInternal`). `Ok(None)` means AOSP
+    /// resolution returns null (`ActivityNotFoundException`): the start is
+    /// `START_NOT_FOUND` and must not fall back to the capture stand-in.
+    pub fn resolve_activity_start(
+        &self,
+        intent: &IntentFacts,
+    ) -> Result<Option<DeclaredComponent>> {
+        if intent.component.is_some() {
+            // Explicit starts resolve directly: `ResolveInfo.handleAllWebDataURI`
+            // is not set for them and there is no chooser.
+            return self.resolve_activity(intent).map(Some);
+        }
+        let require_default = intent.flags & REQUIRE_DEFAULT != 0;
+        let require_non_browser = intent.flags & REQUIRE_NON_BROWSER != 0;
+        let web = is_web_intent(intent);
+        let matches = self.matching_activities(intent);
+        if matches.is_empty() {
+            if require_default || (require_non_browser && web) {
+                return Ok(None);
+            }
+            return self.resolve_activity(intent).map(Some);
+        }
+        if require_non_browser
+            && web
+            && matches
+                .iter()
+                .all(|component| self.component_handles_all_web_data(component, intent))
+        {
+            return Ok(None);
+        }
+        if require_default && matches.len() > 1 {
+            let priority = |component: &DeclaredComponent| {
+                component
+                    .filters
+                    .iter()
+                    .filter(|filter| filter.matches(intent))
+                    .map(|filter| filter.priority)
+                    .max()
+                    .unwrap_or(0)
+            };
+            let best = matches
+                .iter()
+                .map(priority)
+                .max()
+                .expect("matching activities are not empty");
+            let mut winners = matches
+                .into_iter()
+                .filter(|component| priority(component) == best);
+            let first = winners.next().expect("a priority winner exists");
+            if winners.next().is_some() {
+                return Ok(None);
+            }
+            return Ok(Some(first));
+        }
+        if matches.len() == 1 {
+            return Ok(Some(matches.into_iter().next().expect("one match")));
+        }
+        self.resolve_activity(intent).map(Some)
+    }
+
+    fn component_handles_all_web_data(
+        &self,
+        component: &DeclaredComponent,
+        intent: &IntentFacts,
+    ) -> bool {
+        component
+            .filters
+            .iter()
+            .any(|filter| filter.matches(intent) && filter.handles_all_web_data_uri())
+    }
+
+    /// `ActivityInfo.launchMode` of an activity or alias.
+    #[must_use]
+    pub fn activity_launch_mode(&self, package: &str, class: &str) -> i32 {
+        let target = self.resolve_activity_alias(package, class);
+        self.package(package)
+            .and_then(|record| {
+                record
+                    .activities
+                    .iter()
+                    .find(|component| component.class == target || component.class == class)
+            })
+            .map_or(0, |component| component.launch_mode)
+    }
+
     /// Resolve a service via explicit component or implicit filter, failing
     /// with a structured `IllegalState` when nothing matches. The
     /// `startService`/`bindService` paths use [`Self::find_service`] instead:
@@ -2071,6 +2180,26 @@ fn uri_decode(encoded: &str) -> Cow<'_, str> {
         out.push(octet);
     }
     Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// `Intent.isWebIntent()`: `ACTION_VIEW` with an `http` or `https` data URI.
+fn is_web_intent(intent: &IntentFacts) -> bool {
+    if intent.action.as_deref() != Some("android.intent.action.VIEW") {
+        return false;
+    }
+    parse_intent_data(intent.data.as_deref().unwrap_or_default()).is_some_and(|data| {
+        data.scheme.eq_ignore_ascii_case("http") || data.scheme.eq_ignore_ascii_case("https")
+    })
+}
+
+/// Add `FLAG_ACTIVITY_BROUGHT_TO_FRONT` when the start reuses a task that was
+/// not the front task (`ActivityStarter.getReusableTask`).
+fn with_brought_to_front(intent: &IntentFacts, brought: bool) -> IntentFacts {
+    let mut delivered = intent.clone();
+    if brought {
+        delivered.flags |= BROUGHT_TO_FRONT;
+    }
+    delivered
 }
 
 fn parse_intent_data(data: &str) -> Option<IntentData<'_>> {
@@ -3179,21 +3308,20 @@ impl AmsState {
 
     /// Start (or reuse) an activity and queue the launch transaction.
     ///
-    /// Launch flags come only from `intent.flags`: `FLAG_ACTIVITY_NEW_TASK` (`0x1000_0000`),
-    /// `FLAG_ACTIVITY_CLEAR_TOP` (`0x0400_0000`, miss creation and modelled
-    /// reuse paths), `FLAG_ACTIVITY_SINGLE_TOP` (`0x2000_0000`),
-    /// `FLAG_ACTIVITY_RESET_TASK_IF_NEEDED` (`0x0020_0000`), and
-    /// `FLAG_ACTIVITY_MULTIPLE_TASK` (`0x0800_0000`) are honoured.
-    /// `FLAG_ACTIVITY_CLEAR_TASK` (`0x0000_8000`) is ignored without
-    /// `FLAG_ACTIVITY_NEW_TASK`; together they clear the matching task and start
-    /// the activity as its new root ([`Self::clear_task_for_reuse`]).
-    /// Any other launch-affecting flag is a structured error (never ignored).
+    /// Launch flags come from `intent.flags`. Every API 34
+    /// `Intent.FLAG_ACTIVITY_*` bit is accepted and delivered on the launched
+    /// intent. ACOS honours the flags with an app-visible effect: task
+    /// selection and reuse, launch modes, back stack, recents, result delivery
+    /// and resolution checks. Plain and system-only flags with no visible
+    /// emulator effect are accepted and documented. Unknown bits stay on the
+    /// intent unchanged, as `ActivityStarter` reads only defined bits.
     ///
     /// `start_flags` is the separate Binder `startFlags` word. Only `0` and
     /// `ActivityManager.START_FLAG_ONLY_IF_NEEDED` (`0x1`) are accepted
-    /// ([`check_start_flags`]). When the caller is the started component, the
-    /// start returns `START_RETURN_INTENT_TO_CALLER` without a launch. In the
-    /// `Intent`, `FLAG_GRANT_READ_URI_PERMISSION` (`0x1`),
+    /// ([`check_start_flags`]); other bits are refused with a structured error.
+    /// When the caller is the started component, the start returns
+    /// `START_RETURN_INTENT_TO_CALLER` without a launch. In the `Intent`,
+    /// `FLAG_GRANT_READ_URI_PERMISSION` (`0x1`),
     /// `FLAG_GRANT_WRITE_URI_PERMISSION` (`0x2`),
     /// `FLAG_GRANT_PERSISTABLE_URI_PERMISSION` (`0x40`), and
     /// `FLAG_GRANT_PREFIX_URI_PERMISSION` (`0x80`) are accepted and recorded
@@ -3743,8 +3871,9 @@ impl AmsState {
         // `Intent` alone (MPROC7: `Instrumentation.execStartActivity` passes 0 in
         // `startFlags`).
         let flags = intent.flags;
-        let component = match self.manifests.resolve_activity(intent) {
-            Ok(component) => component,
+        let component = match self.manifests.resolve_activity_start(intent) {
+            Ok(Some(component)) => component,
+            Ok(None) => return Ok(START_NOT_FOUND),
             Err(ServiceError::IllegalState { .. }) => {
                 // MPROC1: nothing installed handles this intent. On a phone the
                 // share sheet / browser / picker would; the session's capture
@@ -3831,6 +3960,14 @@ impl AmsState {
             .iter()
             .find(|a| a.token == result_to && !a.finished)
             .map(|a| a.token);
+        let source_single_instance = source_token.is_some_and(|token| {
+            self.activities
+                .iter()
+                .find(|a| a.token == token && !a.finished)
+                .is_some_and(|a| {
+                    self.manifests.activity_launch_mode(&a.package, &a.class) == 3
+                })
+        });
         // `ActivityStarter.executeRequest`: `FLAG_ACTIVITY_FORWARD_RESULT`
         // transfers the source activity's result target to the activity being
         // started. A request code on the forwarding start is a conflict.
@@ -3914,6 +4051,19 @@ impl AmsState {
         if effective_flags & NEW_TASK != 0 && document_mode == 2 {
             effective_flags |= MULTIPLE_TASK;
         }
+        // `ActivityStarter.computeLaunchingTaskFlags`: ignore LAUNCH_ADJACENT
+        // when there is no source activity or NEW_TASK (or a launch mode that
+        // forces it). On a phone without split-screen the kept flag launches
+        // normally, like AOSP with no launch-adjacent root task.
+        if effective_flags & LAUNCH_ADJACENT != 0 {
+            let forced_new_task =
+                source_single_instance || matches!(component.launch_mode, 2 | 3);
+            if source_token.is_none()
+                || (effective_flags & NEW_TASK == 0 && !forced_new_task)
+            {
+                effective_flags &= !LAUNCH_ADJACENT;
+            }
+        }
         // AOSP's `ActivityStarter` resolves an implicit intent and hands the
         // launch on with the component set (`intent.setComponent(aInfo
         // .getComponentName())`); `ActivityThread.performLaunchActivity` reads
@@ -3931,6 +4081,7 @@ impl AmsState {
         };
         let intent = &resolved_intent;
         let flags = effective_flags;
+        let front_task_before = self.tasks.last().map(|task| task.id);
         let clear_task = flags & (NEW_TASK | CLEAR_TASK) == NEW_TASK | CLEAR_TASK;
         let previous_is_top_skip = if flags & PREVIOUS_IS_TOP != 0 {
             source_token
@@ -3958,6 +4109,8 @@ impl AmsState {
                     .map(|tok| (task.id, tok))
             });
             if let Some((existing_task_id, token)) = found {
+                let delivered =
+                    with_brought_to_front(intent, front_task_before != Some(existing_task_id));
                 self.update_task_on_home_flag(existing_task_id, flags);
                 self.bring_task_to_front(existing_task_id);
                 let above = self.clear_above(existing_task_id, token);
@@ -3966,8 +4119,8 @@ impl AmsState {
                         a.finished = true;
                     }
                 }
-                self.new_intents.push((token, intent.clone()));
-                self.pending_new_intents.push((token, intent.clone()));
+                self.new_intents.push((token, delivered.clone()));
+                self.pending_new_intents.push((token, delivered));
                 self.finish_no_history_activities();
                 return Ok(START_SUCCESS);
             }
@@ -4019,11 +4172,13 @@ impl AmsState {
                 Some((task.id, root, top_live))
             });
             if let Some((existing_task_id, root, top_live)) = found_task {
+                let delivered =
+                    with_brought_to_front(intent, front_task_before != Some(existing_task_id));
                 if new_is_document {
                     // `complyActivityFlags`: `isDocumentLaunchesIntoExisting`
                     // clears above the root, replaces the task intent and
                     // delivers `onNewIntent` to the root.
-                    self.apply_task_intent(existing_task_id, &component, intent, false);
+                    self.apply_task_intent(existing_task_id, &component, &delivered, false);
                     self.bring_task_to_front(existing_task_id);
                     let above = self.clear_above(existing_task_id, root);
                     for finished in above {
@@ -4032,8 +4187,8 @@ impl AmsState {
                         }
                         self.pending_finishes.push(finished);
                     }
-                    self.new_intents.push((root, intent.clone()));
-                    self.pending_new_intents.push((root, intent.clone()));
+                    self.new_intents.push((root, delivered.clone()));
+                    self.pending_new_intents.push((root, delivered));
                     self.finish_no_history_activities();
                     return Ok(START_SUCCESS);
                 }
@@ -4041,8 +4196,8 @@ impl AmsState {
                 self.bring_task_to_front(existing_task_id);
                 if flags & REORDER_TO_FRONT != 0 && flags & CLEAR_TOP == 0 {
                     if let Some(token) = self.reorder_to_front_in_task(existing_task_id, &component) {
-                        self.new_intents.push((token, intent.clone()));
-                        self.pending_new_intents.push((token, intent.clone()));
+                        self.new_intents.push((token, delivered.clone()));
+                        self.pending_new_intents.push((token, delivered));
                         self.finish_no_history_activities();
                         return Ok(START_SUCCESS);
                     }
@@ -4054,8 +4209,8 @@ impl AmsState {
                             a.finished = true;
                         }
                     }
-                    self.new_intents.push((root, intent.clone()));
-                    self.pending_new_intents.push((root, intent.clone()));
+                    self.new_intents.push((root, delivered.clone()));
+                    self.pending_new_intents.push((root, delivered));
                 } else {
                     self.pending_resumes.push(top_live);
                 }
@@ -4252,8 +4407,9 @@ impl AmsState {
     ) -> Result<i32> {
         check_start_flags(0, intent.flags)?;
         let flags = intent.flags;
-        let component = match self.manifests.resolve_activity(intent) {
-            Ok(component) => component,
+        let component = match self.manifests.resolve_activity_start(intent) {
+            Ok(Some(component)) => component,
+            Ok(None) => return Ok(START_NOT_FOUND),
             Err(ServiceError::IllegalState { .. }) => return Ok(START_NOT_FOUND),
             Err(other) => return Err(other),
         };
@@ -4413,6 +4569,35 @@ impl AmsState {
         });
         self.finish_no_history_activities();
         Ok(START_SUCCESS)
+    }
+
+    /// `ActivityTaskSupervisor.startActivityFromRecents` for an empty task:
+    /// add `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` to the task base intent and
+    /// start its root in that task. A task with a live root only comes to the
+    /// front and does not add the flag (AOSP returns `START_TASK_TO_FRONT`
+    /// before reaching the starter).
+    pub(crate) fn restore_task_from_recents(
+        &mut self,
+        task_id: i32,
+        caller_tag: Option<u32>,
+    ) -> bool {
+        let Some(mut intent) = self
+            .task_by_id(task_id)
+            .and_then(|task| task.base_intent.clone())
+        else {
+            return false;
+        };
+        intent.flags |= LAUNCHED_FROM_HISTORY;
+        if let Some(position) = self
+            .retained_tasks
+            .iter()
+            .position(|task| task.id == task_id)
+        {
+            let task = self.retained_tasks.remove(position);
+            self.tasks.push(task);
+        }
+        self.start_activity_in_task(task_id, &intent, caller_tag)
+            .is_ok_and(|result| result != START_NOT_FOUND)
     }
 
     /// `IAppTask.setExcludeFromRecents`: add or clear
@@ -6212,6 +6397,27 @@ pub(crate) const RETAIN_IN_RECENTS: i32 = 0x0000_2000;
 pub(crate) const TASK_ON_HOME: i32 = 0x0000_4000;
 /// `Intent.FLAG_ACTIVITY_PREVIOUS_IS_TOP`.
 pub(crate) const PREVIOUS_IS_TOP: i32 = 0x0100_0000;
+/// `Intent.FLAG_ACTIVITY_BROUGHT_TO_FRONT`: the system sets it when a start
+/// reuses an existing task that was not the front task
+/// (`ActivityStarter.getReusableTask`).
+pub(crate) const BROUGHT_TO_FRONT: i32 = 0x0040_0000;
+/// `Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`: the system sets it when a
+/// task without a running root activity is restored from recents
+/// (`ActivityTaskSupervisor.startActivityFromRecents`).
+pub(crate) const LAUNCHED_FROM_HISTORY: i32 = 0x0010_0000;
+/// `Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT`: split-screen adjacent launch.
+/// `ActivityStarter.computeLaunchingTaskFlags` strips it without `NEW_TASK` or
+/// a source activity; on a phone without split screen it launches normally.
+pub(crate) const LAUNCH_ADJACENT: i32 = 0x0000_1000;
+/// `Intent.FLAG_ACTIVITY_MATCH_EXTERNAL`: instant-app resolution hint. ACOS has
+/// no instant apps, so the flag is carried unchanged and has no other effect.
+pub(crate) const MATCH_EXTERNAL: i32 = 0x0000_0800;
+/// `Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER`: a web intent that only resolves
+/// to browser filters returns `START_NOT_FOUND`.
+pub(crate) const REQUIRE_NON_BROWSER: i32 = 0x0000_0400;
+/// `Intent.FLAG_ACTIVITY_REQUIRE_DEFAULT`: an ambiguous implicit resolution
+/// returns `START_NOT_FOUND` instead of showing the chooser.
+pub(crate) const REQUIRE_DEFAULT: i32 = 0x0000_0200;
 /// `ActivityTaskManager.getDefaultAppRecentsLimitStatic` (48 / 6).
 const DEFAULT_APP_RECENTS_LIMIT: i32 = 8;
 /// `ActivityTaskManager.getMaxAppRecentsLimitStatic` (48 / 2).
@@ -6256,6 +6462,12 @@ const HONOURED_INTENT_FLAGS: i32 = NEW_TASK
     | RETAIN_IN_RECENTS
     | TASK_ON_HOME
     | PREVIOUS_IS_TOP
+    | BROUGHT_TO_FRONT
+    | LAUNCHED_FROM_HISTORY
+    | LAUNCH_ADJACENT
+    | MATCH_EXTERNAL
+    | REQUIRE_NON_BROWSER
+    | REQUIRE_DEFAULT
     | NO_USER_ACTION
     | NO_ANIMATION
     | INTENT_URI_GRANT_FLAGS;

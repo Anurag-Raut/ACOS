@@ -53,6 +53,7 @@ fn view_filter(host: &str, path: &str) -> Filter {
             kind: 0, // PATTERN_LITERAL
         }],
         mime_types: Vec::new(),
+        priority: 0,
     }
 }
 

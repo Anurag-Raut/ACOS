@@ -1633,6 +1633,7 @@
                     authorities: vec![],
                     paths: vec![],
                     mime_types: vec!["text/plain".into()],
+                    priority: 0,
                 }],
                 permission: None,
             }],
@@ -1834,6 +1835,7 @@
                 kind: 0,
             }],
             mime_types: Vec::new(),
+            priority: 0,
         };
         let intent = IntentFacts {
             action: Some("android.intent.action.VIEW".into()),
@@ -1867,6 +1869,7 @@
                 kind: 0,
             }],
             mime_types: Vec::new(),
+            priority: 0,
         };
         let prefix_exact_port = Filter {
             actions: vec!["android.intent.action.VIEW".into()],
@@ -1882,6 +1885,7 @@
                 kind: 1,
             }],
             mime_types: Vec::new(),
+            priority: 0,
         };
         let ranked_intent = IntentFacts {
             action: Some("android.intent.action.VIEW".into()),
@@ -1904,6 +1908,7 @@
                 kind: 0,
             }],
             mime_types: vec!["image/png".into()],
+            priority: 0,
         };
         let scheme_with_prefix = Filter {
             actions: vec!["android.intent.action.VIEW".into()],
@@ -1919,6 +1924,7 @@
                 kind: 1,
             }],
             mime_types: vec!["image/png".into()],
+            priority: 0,
         };
         let content_intent = IntentFacts {
             action: Some("android.intent.action.VIEW".into()),

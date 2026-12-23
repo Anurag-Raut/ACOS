@@ -3862,22 +3862,32 @@ impl AtmsState {
     }
 
     /// `IAppTask.moveToFront` / `ActivityTaskSupervisor.startActivityFromRecents`:
-    /// bring a live task to the front and resume its top activity.
+    /// bring a live task to the front and resume its top activity. An empty
+    /// retained task is restored from its base intent with
+    /// `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`.
     pub fn move_task_to_front(&mut self, task_id: i32) -> bool {
-        let token = {
-            let Some(task) = self.ams.tasks.iter().find(|t| t.id == task_id) else {
-                return false;
-            };
-            let Some(token) = task.activities.iter().rev().copied().find(|token| {
-                self.activities.iter().any(|a| {
-                    a.token == *token
-                        && !a.finished
-                        && a.lifecycle != ActivityLifecycle::Destroyed
+        let token = self
+            .ams
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .and_then(|task| {
+                task.activities.iter().rev().copied().find(|token| {
+                    self.activities.iter().any(|a| {
+                        a.token == *token
+                            && !a.finished
+                            && a.lifecycle != ActivityLifecycle::Destroyed
+                    })
                 })
-            }) else {
-                return false;
-            };
-            token
+            });
+        let Some(token) = token else {
+            let restored = self
+                .ams
+                .restore_task_from_recents(task_id, Some(PRIMARY_PROCESS_TAG));
+            if restored {
+                self.enqueue_pending_resumes();
+            }
+            return restored;
         };
         self.ams.bring_task_to_front(task_id);
         self.ams.finish_no_history_activities();
@@ -4752,7 +4762,7 @@ impl ServiceObject for AppTaskService {
                     Self::write_failure(reply, exception_code, message)?;
                     return Ok(true);
                 }
-                let exists = state.ams.tasks.iter().any(|t| t.id == self.task_id);
+                let exists = state.ams.task_by_id(self.task_id).is_some();
                 if !exists || !state.move_task_to_front(self.task_id) {
                     Self::write_failure(
                         reply,

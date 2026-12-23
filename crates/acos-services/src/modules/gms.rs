@@ -1046,6 +1046,7 @@ pub fn synthetic_manifest() -> acos_apk::manifest::Manifest {
                 actions: vec![ACTION_C2DM_REGISTER.to_string()],
                 categories: Vec::new(),
                 data: Vec::new(),
+                priority: 0,
             }],
             target_activity: None,
             enabled: Some(true),
