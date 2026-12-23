@@ -1649,6 +1649,81 @@ pub struct MicrogActivation {
     pub prior_location_grants: Vec<(String, Vec<String>)>,
 }
 
+/// `PackageManagerService.PLATFORM_PACKAGE_NAME`.
+pub const PLATFORM_PACKAGE: &str = "android";
+/// The guest path of the platform package (`ApplicationInfo.sourceDir`).
+const PLATFORM_GUEST_APK: &str = "/system/framework/framework-res.apk";
+const PLATFORM_HOST_APK: &str = ".cache/boot/android-34/framework-res.apk";
+const FLAG_SYSTEM: i32 = 1;
+const PRIVATE_FLAG_PRIVILEGED: i32 = 1 << 3;
+const PRIVATE_FLAG_SIGNED_WITH_PLATFORM_KEY: i32 = 1 << 20;
+
+/// The image's own `android` package, read from its `framework-res.apk` on the
+/// first query and cached. A Session that never asks never opens the file.
+#[derive(Debug, Clone, Default)]
+pub struct PlatformPackage {
+    apk: Option<PathBuf>,
+    record: Arc<std::sync::OnceLock<Option<InstalledPackage>>>,
+}
+
+impl PlatformPackage {
+    /// Read the platform package from `apk` instead of the installed image.
+    #[must_use]
+    pub fn at(apk: impl Into<PathBuf>) -> Self {
+        Self {
+            apk: Some(apk.into()),
+            ..Self::default()
+        }
+    }
+
+    /// The parsed record. `None` when the image file is missing, unreadable, or
+    /// not the `android` package: the caller then answers "not installed".
+    pub fn record(&self) -> Option<&InstalledPackage> {
+        self.record
+            .get_or_init(|| {
+                let apk = self
+                    .apk
+                    .clone()
+                    .or_else(|| crate::workspace_path(PLATFORM_HOST_APK));
+                let loaded = apk
+                    .ok_or_else(|| format!("{PLATFORM_HOST_APK} is missing"))
+                    .and_then(|path| Self::load(&path));
+                loaded
+                    .map_err(|e| eprintln!("acos-services: pms: no platform package: {e}"))
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// Build the record with the values the image's package manager gives its
+    /// platform package: `Process.SYSTEM_UID`, a privileged system app signed
+    /// with the platform key (`ScanPackageUtils`), `/data/system` as its data
+    /// directory (`PackageInfoUtils`) and the bundled-app library directory
+    /// (`PackageAbiHelperImpl`). The signer is the one the APK carries.
+    fn load(path: &Path) -> std::result::Result<InstalledPackage, String> {
+        let apk = crate::apk_facts::open_shared(path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut record =
+            InstalledPackage::from_opened(path, &apk, crate::permissions::SYSTEM_UID as i32)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        if record.package.package_name != PLATFORM_PACKAGE {
+            return Err(format!(
+                "{} is package {}",
+                path.display(),
+                record.package.package_name
+            ));
+        }
+        record.set_guest_apk_path(PLATFORM_GUEST_APK);
+        record.set_guest_native_lib_dir("/system/lib64/framework-res");
+        for app in [&mut record.app, &mut record.package.application] {
+            app.flags |= FLAG_SYSTEM;
+            app.private_flags |= PRIVATE_FLAG_PRIVILEGED | PRIVATE_FLAG_SIGNED_WITH_PLATFORM_KEY;
+            app.data_dir = "/data/system".into();
+        }
+        Ok(record)
+    }
+}
+
 /// The installed-package table of one session.
 #[derive(Debug, Clone)]
 pub struct PmsState {
@@ -1686,6 +1761,8 @@ pub struct PmsState {
     pub microg_pending: Option<MicrogPending>,
     /// Verified active microG pair and its prior location-grant state.
     pub microg_active: Option<MicrogActivation>,
+    /// The image's `android` package, loaded on the first query for it.
+    pub platform: PlatformPackage,
 }
 
 impl PmsState {
@@ -1755,6 +1832,7 @@ impl PmsState {
             prompts: None,
             microg_pending: None,
             microg_active: None,
+            platform: PlatformPackage::default(),
         }
     }
 
@@ -1838,6 +1916,7 @@ impl PmsState {
             prompts: None,
             microg_pending: None,
             microg_active: None,
+            platform: PlatformPackage::default(),
         })
     }
 
@@ -2547,6 +2626,18 @@ impl PmsState {
         }
     }
 
+    /// [`Self::lookup`] for a package query a guest sends: it also answers for
+    /// the platform package. Host-side checks keep [`Self::lookup`], so they
+    /// never pay for reading the image's `framework-res.apk`.
+    #[must_use]
+    pub fn query_package(&self, package: Option<&str>) -> Option<&InstalledPackage> {
+        self.lookup(package).or_else(|| {
+            (package == Some(PLATFORM_PACKAGE))
+                .then(|| self.platform.record())
+                .flatten()
+        })
+    }
+
     /// The installed record and the `<service>` declaration of `class` in
     /// `package`, if both exist (read-only; the job scheduler validates the
     /// component a `JobInfo` names against this).
@@ -3085,6 +3176,7 @@ impl PmsService {
         // attached: `hasSystemFeature` disagreed with the attached set, and
         // `WifiManager` (whose factory is gated on FEATURE_WIFI) was null.
         state.features = guard.features.clone();
+        state.platform = guard.platform.clone();
         state.primary = 0;
         state.packages.extend(preserved.iter().cloned());
         for record in &preserved {
@@ -3160,7 +3252,7 @@ impl PmsService {
     /// `NameNotFoundException` itself, K3b), so it is not a service error.
     fn lookup<'a>(state: &'a PmsState, package: Option<&str>) -> Result<&'a InstalledPackage> {
         state
-            .lookup(package)
+            .query_package(package)
             .ok_or_else(|| ServiceError::UnknownService {
                 name: package.unwrap_or_default().to_string(),
             })
@@ -3694,13 +3786,21 @@ impl ServiceObject for PmsService {
             }
             // `getInstalledPackages(long flags, int userId) -> ParceledListSlice
             // <PackageInfo>`: every package of this session's table, with the
-            // request flags honoured exactly as `getPackageInfo` does.
+            // request flags honoured exactly as `getPackageInfo` does, plus the
+            // image's `android` package: `getInstalledPackagesBody` lists every
+            // entry of `mPackages`, and that one is `forceQueryable`.
             "getInstalledPackages" => {
                 let flags = args.first().and_then(Value::as_long).unwrap_or(0);
                 trace_query("getInstalledPackages", "", flags, state.packages.len());
+                let platform = state
+                    .lookup(Some(PLATFORM_PACKAGE))
+                    .is_none()
+                    .then(|| state.platform.record())
+                    .flatten();
                 let items: Vec<Value> = state
                     .packages
                     .iter()
+                    .chain(platform)
                     .map(|r| Value::Parcelable(state.package_info_for_reply(r, flags)))
                     .collect();
                 vec![Value::TypedObject(parcelable::parceled_list_of(items))]
@@ -3715,10 +3815,9 @@ impl ServiceObject for PmsService {
                 let first = args.first().and_then(Value::as_str).unwrap_or_default();
                 let second = args.get(1).and_then(Value::as_str).unwrap_or_default();
                 let find = |name: &str| {
-                    state
-                        .packages
-                        .iter()
-                        .find(|r| !name.is_empty() && r.package.package_name == name)
+                    (!name.is_empty())
+                        .then(|| state.query_package(Some(name)))
+                        .flatten()
                 };
                 let (a, b) = (find(first), find(second));
                 if a.is_none() {

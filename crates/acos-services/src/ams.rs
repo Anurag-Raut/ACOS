@@ -1093,10 +1093,10 @@ impl ManifestDb {
         Self::default()
     }
 
-    /// Load a package from an APK path.
+    /// Load a package from an APK path, reading the shared open a launch holds.
     pub fn add_apk(&mut self, path: impl AsRef<std::path::Path>, uid: i32) -> Result<()> {
         let path = path.as_ref();
-        let apk = acos_apk::Apk::open(path)
+        let apk = crate::apk_facts::open_shared(path)
             .map_err(|e| ServiceError::Internal(format!("open {}: {e}", path.display())))?;
         let manifest = apk
             .manifest()
