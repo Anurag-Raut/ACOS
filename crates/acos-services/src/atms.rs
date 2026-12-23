@@ -26,7 +26,7 @@ use acos_protocol::{Event, LifecycleState};
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, PendingDelivery, ServiceObject, Wiring};
 use crate::parcelable;
-use crate::value::{Parcelable, Value};
+use crate::value::{Bundle, Parcelable, Value};
 
 /// Activity lifecycle state (the mini-ATMS's authoritative model).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -447,6 +447,17 @@ impl ActivityRecord {
     }
 }
 
+/// Saved state an activity reported in `activityStopped`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SavedInstanceState {
+    /// `mIcicle` (`Bundle` saved instance state).
+    pub state: Option<Bundle>,
+    /// `mPersistentState` (`PersistableBundle`).
+    pub persistent_state: Option<Bundle>,
+    /// Task description (`CharSequence` plain text).
+    pub description: Option<String>,
+}
+
 /// One typed lifecycle event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LifecycleEvent {
@@ -580,6 +591,8 @@ pub struct AtmsState {
     pub processes: Vec<ProcessRecord>,
     /// Activity records (V1: one).
     pub activities: Vec<ActivityRecord>,
+    /// Saved state reported by `activityStopped`, keyed by activity token.
+    pub saved_instance_states: std::collections::BTreeMap<u64, SavedInstanceState>,
     /// Typed event stream.
     pub events: Vec<LifecycleEvent>,
     /// Protocol event stream (with seq/timestamp).
@@ -707,6 +720,7 @@ impl AtmsState {
         Self {
             processes: Vec::new(),
             activities: Vec::new(),
+            saved_instance_states: std::collections::BTreeMap::new(),
             events: Vec::new(),
             protocol_events: Vec::new(),
             transactions: Vec::new(),
@@ -2141,6 +2155,7 @@ impl AtmsState {
             self.activities[index].resumed = false;
             return Ok(());
         }
+        self.saved_instance_states.remove(&token);
         match self.activities[index].lifecycle {
             ActivityLifecycle::Uncreated => {
                 self.transition(token, Transition::Create)?;
@@ -2383,6 +2398,7 @@ impl AtmsState {
             .iter()
             .any(|a| a.token == next && !a.finished);
         if !alive {
+            self.relaunch_dead_activity(next);
             return;
         }
         self.withdraw_pending_pause_stop(next_tag, next);
@@ -2394,6 +2410,46 @@ impl AtmsState {
         self.mark_process_active(next_tag);
         self.mark_process_active(finished_tag);
         self.recompute_orientation_for_top();
+    }
+
+    /// Relaunch the previous activity of a task when its process has died.
+    ///
+    /// Stock ATMS keeps the task's `ActivityRecord` after a process death and
+    /// starts its process again with the saved instance state when it returns
+    /// to the top. ACOS drops the ATMS record on process death, so the launch
+    /// facts and saved state kept in `AmsState`/`AtmsState` rebuild the launch.
+    fn relaunch_dead_activity(&mut self, token: u64) {
+        let tag = self.activity_tag(token);
+        let Some(facts) = self.ams.launch_facts_for(token).cloned() else {
+            self.log_event(
+                "ActivityManagerLifecycle",
+                acos_protocol::LogLevel::Debug,
+                format!("tag={tag} token={token:#x} dead activity has no launch facts; not relaunched"),
+            );
+            return;
+        };
+        if tag == PRIMARY_PROCESS_TAG {
+            self.log_event(
+                "ActivityManagerLifecycle",
+                acos_protocol::LogLevel::Warn,
+                format!("tag={tag} token={token:#x} primary activity died; not relaunched"),
+            );
+            return;
+        }
+        let saved = self.saved_instance_states.get(&token).cloned().unwrap_or_default();
+        let mut launch = facts;
+        launch.token = token;
+        launch.state = saved.state;
+        launch.persistent_state = saved.persistent_state;
+        self.ams
+            .request_process(&launch.package, &launch.class, "relaunchActivity");
+        self.ams.pending_launches.push(launch);
+        self.previous_top = None;
+        self.log_event(
+            "ActivityManagerLifecycle",
+            acos_protocol::LogLevel::Info,
+            format!("tag={tag} token={token:#x} relaunching activity after process death"),
+        );
     }
 
     /// U4: when the top process dies, its activities are gone; resume the
@@ -2457,7 +2513,24 @@ impl AtmsState {
     /// Destroyed` on proc-b's finish). AOSP's answer is the honest one; ACOS
     /// must not turn it into a structured error.
     pub fn activity_stopped(&mut self, token: u64, saved_clicks: Option<u32>) -> Result<()> {
-        let index = self.ensure_known(token)?;
+        self.activity_stopped_with_state(token, SavedInstanceState::default(), saved_clicks)
+    }
+
+    /// Report `activityStopped` with the state bundle the app saved.
+    pub fn activity_stopped_with_state(
+        &mut self,
+        token: u64,
+        saved: SavedInstanceState,
+        saved_clicks: Option<u32>,
+    ) -> Result<()> {
+        let Some(index) = self.activities.iter().position(|a| a.token == token) else {
+            self.log_event(
+                "ActivityManagerStopped",
+                acos_protocol::LogLevel::Debug,
+                format!("token={token:#x} unknown record; stop ignored (stock logs and returns)"),
+            );
+            return Ok(());
+        };
         if self.activities[index].lifecycle == ActivityLifecycle::Destroyed {
             self.log_event(
                 "ActivityManagerStopped",
@@ -2466,26 +2539,32 @@ impl AtmsState {
             );
             return Ok(());
         }
-        // SYSUI4: AOSP's `ActivityRecord.activityStopped` only accepts a stop
-        // while the record is stopping (`isStopping`); for anything else it logs
-        // "Activity reported stop, but no longer stopping" and returns. The
-        // guest produces that order itself: `handleStopActivity` defers the
-        // report into a `PendingTransactionActions.StopInfo` runnable, so when
-        // the caller is resumed by its result delivery before that runnable
-        // runs, its stop arrives for a `Resumed` record. With a
-        // start-then-finish-in-`onCreate` dialog this is the normal order, not
-        // an app error (`sysui1-permission-pregranted` measured
-        // `illegal transition Stop from Resumed`).
-        if self.activities[index].lifecycle == ActivityLifecycle::Resumed {
+        if !matches!(
+            self.activities[index].lifecycle,
+            ActivityLifecycle::Started | ActivityLifecycle::Paused
+        ) {
             self.log_event(
                 "ActivityManagerStopped",
                 acos_protocol::LogLevel::Debug,
                 format!(
-                    "token={token:#x} stop for a resumed activity ignored (stock: no longer \
-                     stopping)"
+                    "token={token:#x} stop for {:?} ignored (stock: no longer stopping)",
+                    self.activities[index].lifecycle
                 ),
             );
             return Ok(());
+        }
+        if saved.state.is_some() {
+            let entry = self.saved_instance_states.entry(token).or_default();
+            entry.state = saved.state;
+            if saved.description.is_some() {
+                entry.description = saved.description;
+            }
+        }
+        if saved.persistent_state.is_some() {
+            self.saved_instance_states
+                .entry(token)
+                .or_default()
+                .persistent_state = saved.persistent_state;
         }
         if let Some(clicks) = saved_clicks {
             self.save_instance_state(token, clicks);
@@ -2496,6 +2575,7 @@ impl AtmsState {
     /// Report `activityDestroyed`.
     pub fn activity_destroyed(&mut self, token: u64) -> Result<()> {
         self.ensure_known(token)?;
+        self.saved_instance_states.remove(&token);
         self.transition(token, Transition::Destroy)?;
         self.discard_queued_orientation_for(token);
         // MPROC7: the activity is gone; the result it set (if any) is final and
@@ -2687,6 +2767,7 @@ impl AtmsState {
         }
         self.activities[index].finished = true;
         self.activities[index].result_code = result_code;
+        self.saved_instance_states.remove(&token);
         if result_data.is_some() {
             self.activities[index].result_data = result_data;
         }
@@ -4521,12 +4602,23 @@ impl AtmsService {
             }
             (AtmsInterface::ClientController, "activityStopped") => {
                 let token = binder_u64(args.first());
-                let bundle = args.get(1).and_then(Value::as_bundle);
-                let clicks = bundle
+                let state_bundle = typed_bundle(args.get(1));
+                let persistent_bundle = typed_bundle(args.get(2));
+                let description = crate::declared::char_sequence_arg(args, 3);
+                let clicks = state_bundle
+                    .as_ref()
                     .and_then(|b| b.get("clicks"))
                     .and_then(Value::as_int)
                     .and_then(|v| u32::try_from(v).ok());
-                state.activity_stopped(token, clicks)?;
+                state.activity_stopped_with_state(
+                    token,
+                    SavedInstanceState {
+                        state: state_bundle,
+                        persistent_state: persistent_bundle,
+                        description,
+                    },
+                    clicks,
+                )?;
                 Vec::new()
             }
             (AtmsInterface::ClientController, "activityDestroyed") => {
@@ -4821,6 +4913,24 @@ impl ServiceObject for AtmsService {
 
 fn binder_u64(v: Option<&Value>) -> u64 {
     v.and_then(Value::as_binder).map(|b| b.0).unwrap_or(0)
+}
+
+/// The `Bundle` a nullable typed-object argument carries.
+///
+/// AIDL `writeTypedObject` with `Bundle.CREATOR` decodes to
+/// `TypedObject(Ordered { class: "android.os.Bundle", values: [Bundle(..)] })`;
+/// a null typed object decodes to `TypedObject(Null)`.
+fn typed_bundle(value: Option<&Value>) -> Option<Bundle> {
+    if let Some(bundle) = value.and_then(Value::as_bundle) {
+        return Some(bundle.clone());
+    }
+    let Some(Value::TypedObject(Parcelable::Ordered { class, values })) = value else {
+        return None;
+    };
+    if class != "android.os.Bundle" && class != "android.os.PersistableBundle" {
+        return None;
+    }
+    values.first().and_then(Value::as_bundle).cloned()
 }
 
 /// The app process tag a peer binder id names (MPROC4 step 3b).

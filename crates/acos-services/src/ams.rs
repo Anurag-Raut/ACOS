@@ -2200,6 +2200,10 @@ pub struct PendingLaunch {
     /// Cross-process launches targeting tag 0 (`caller_tag != Some(0)`) still
     /// need host delivery because tag 0's guest never marshalled them locally.
     pub caller_tag: Option<u32>,
+    /// Saved instance state the relaunched activity restores.
+    pub state: Option<Bundle>,
+    /// Persistent saved state the relaunched activity restores.
+    pub persistent_state: Option<Bundle>,
 }
 
 /// A `bindService` the runtime must deliver to the real `IServiceConnection`.
@@ -2370,6 +2374,9 @@ pub struct AmsState {
     pub providers: BTreeMap<String, ProviderRecord>,
     /// Pending launches for the runtime to materialise.
     pub pending_launches: Vec<PendingLaunch>,
+    /// Launch facts of each activity token in the task stack, kept so a
+    /// process that dies while its task records survive can be restarted.
+    pub launch_facts: BTreeMap<u64, PendingLaunch>,
     /// Pending `IServiceConnection.connected` deliveries.
     pub pending_binds: Vec<PendingBind>,
     /// Pending `IIntentReceiver.performReceive` deliveries.
@@ -3286,6 +3293,8 @@ impl AmsState {
             result_who: None,
             origin: LaunchOrigin::Host,
             caller_tag: None,
+            state: None,
+            persistent_state: None,
         });
         Ok(OpenUrlOutcome {
             delivery: OpenUrlDelivery::Launch,
@@ -3644,6 +3653,8 @@ impl AmsState {
             result_who,
             origin,
             caller_tag,
+            state: None,
+            persistent_state: None,
         });
         Ok(START_SUCCESS)
     }
@@ -3826,8 +3837,30 @@ impl AmsState {
                     == crate::atms::PRIMARY_PROCESS_TAG
         })?;
         let pending = self.pending_launches.remove(index);
-        self.rebind_activity_token(pending.token, real);
-        Some((pending.token, pending.class))
+        let old = pending.token;
+        self.rebind_activity_token(old, real);
+        let mut facts = pending;
+        facts.token = real;
+        self.launch_facts.insert(real, facts);
+        Some((old, self.launch_facts[&real].class.clone()))
+    }
+
+    /// Record the facts of a launch the host materialised for `token`.
+    pub fn remember_materialised_launch(&mut self, launch: &PendingLaunch, token: u64) {
+        let mut facts = launch.clone();
+        facts.token = token;
+        self.launch_facts.insert(token, facts);
+    }
+
+    /// The facts of the launch that created `token`.
+    #[must_use]
+    pub fn launch_facts_for(&self, token: u64) -> Option<&PendingLaunch> {
+        self.launch_facts.get(&token)
+    }
+
+    /// Drop the remembered launch facts of an activity token.
+    pub fn forget_launch_facts(&mut self, token: u64) {
+        self.launch_facts.remove(&token);
     }
 
     /// MPROC7: the launch recorded for `package` that the host has not
@@ -4050,6 +4083,10 @@ impl AmsState {
                 *token = new;
             }
         }
+        if let Some(mut facts) = self.launch_facts.remove(&old) {
+            facts.token = new;
+            self.launch_facts.insert(new, facts);
+        }
     }
 
     /// MPROC7: mark the launch of `token` as delivered (it leaves the queue; the
@@ -4098,6 +4135,7 @@ impl AmsState {
                 self.tasks.retain(|t| t.id != task_id);
             }
         }
+        self.launch_facts.remove(&token);
         true
     }
 

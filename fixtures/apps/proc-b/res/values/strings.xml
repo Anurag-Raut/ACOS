@@ -6,4 +6,6 @@
     <string name="idle">B</string>
     <string name="pick">Pick In B</string>
     <string name="exit">Exit B</string>
+    <string name="state_inc_b">State +1</string>
+    <string name="start_a2">Start A2</string>
 </resources>

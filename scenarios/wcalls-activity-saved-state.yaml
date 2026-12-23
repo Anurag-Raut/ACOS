@@ -1,0 +1,104 @@
+# W-CALLS item 2: `activityStopped` saved instance state survives process death.
+#
+# B increments its saved counter, then starts A2 (a second activity of the
+# primary process). A2 becomes the top, so B is paused and stopped and saves
+# `state=1` in `onSaveInstanceState`. B then holds no started activity; after
+# `idle_kill_seconds` the launcher kills its process. Finishing A2 returns to
+# B's task record, whose process is gone: the host relaunches B in a new
+# process with the saved `Bundle` in `LaunchActivityItem.mState`, and B's
+# `onCreate` restores `state=1`.
+version: 1
+name: wcalls-activity-saved-state
+description: >-
+  Saved instance state reported by activityStopped survives the secondary
+  process's idle kill and is restored after the activity above it finishes.
+app: fixtures/build/apps/proc-a.apk
+extra_apks:
+  - fixtures/build/apps/proc-b.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 300000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.proca/.ProcAActivity
+      clear_state: true
+      idle_kill_seconds: 2
+
+  - assert_text:
+      selector: {id: start_b}
+      text: {exact: "Start B"}
+      timeout_ms: 10000
+
+  - tap:
+      selector: {id: start_b}
+
+  - wait_for:
+      selector: {id: state_inc_b}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: state_inc_b}
+      text: {exact: "State +1"}
+
+  - tap:
+      selector: {id: state_inc_b}
+
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 20000
+      patterns:
+        - '^ACOSPROBE b state=1$'
+
+  - tap:
+      selector: {id: start_a2}
+
+  - wait_for:
+      selector: {id: finish_a2}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: finish_a2}
+      text: {exact: "Finish A2"}
+
+  - wait:
+      ms: 3500
+
+  - tap:
+      selector: {id: finish_a2}
+
+  - wait_for:
+      selector: {id: finish}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: finish}
+      text: {exact: "Finish B"}
+
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^ACOSPROBE b orient event=save token=0x[0-9a-f]+ pid=[1-9][0-9]* state=1 cb=0$'
+        - '^ACOSPROBE b restored state=1$'
+
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 20000
+      min_matches: 2
+      patterns:
+        - '^ACOSPROBE b process-start pid=[0-9]+ pkg=dev\.acos\.fixtures\.procb$'
