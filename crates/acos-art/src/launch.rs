@@ -6794,7 +6794,8 @@ struct Capture {
     width: u32,
     height: u32,
     md5: String,
-    fnv1a: u64,
+    pixels_fnv1a: u64,
+    pixel_hash: u64,
     non_zero_pixels: usize,
     path: PathBuf,
     bytes: usize,
@@ -6817,7 +6818,7 @@ impl Capture {
             "width": self.width,
             "height": self.height,
             "png_bytes": self.bytes,
-            "pixels_fnv1a": format!("{:016x}", self.fnv1a),
+            "pixels_fnv1a": format!("{:016x}", self.pixels_fnv1a),
             "non_zero_pixels": self.non_zero_pixels,
         })
     }
@@ -6860,8 +6861,13 @@ fn write_capture(
     // the write+MD5 that used to cost ~11 ms over 9.5 MB is now ~0.1 ms over
     // ~80 KB and the encode is the only part left to overlap. `content_hash`
     // is still the MD5 of exactly the bytes in this file.
-    let (bytes, md5, encode_us, write_us, hash_us) =
-        encode_write_and_hash(frame.width, frame.height, frame.stride, &frame.rgba, &path)?;
+    let (pixels_fnv1a, encoded) = std::thread::scope(|scope| {
+        let fnv = scope.spawn(|| acos_services::frame_hash::fnv1a_pixels(&frame.rgba).0);
+        let encoded =
+            encode_write_and_hash(frame.width, frame.height, frame.stride, &frame.rgba, &path);
+        (fnv.join().expect("fnv1a thread"), encoded)
+    });
+    let (bytes, md5, encode_us, write_us, hash_us) = encoded?;
     let t_end = m5_now_us();
     m5_trace(
         "art.png_encode",
@@ -6907,7 +6913,8 @@ fn write_capture(
         width: frame.width,
         height: frame.height,
         md5,
-        fnv1a: frame.fnv1a,
+        pixels_fnv1a,
+        pixel_hash: frame.pixel_hash,
         non_zero_pixels: frame.non_zero_pixels,
         path,
         bytes,
@@ -8504,7 +8511,7 @@ fn wait_for_event_settled(
     deadline: Instant,
     min_generation: u64,
     min_probe_seq: u64,
-    previous_fnv: Option<u64>,
+    previous_hash: Option<u64>,
     publish_epoch_ms: u64,
     // G3f1: the tree the caller has already bound. When present, a sample may
     // be the settle's candidate only if the guest's tree differs from it, so
@@ -8834,13 +8841,13 @@ fn wait_for_event_settled(
                     // pre-action capture exactly like the shipped rule measures
                     // it, so `expect_change: true` still has to earn its pass on
                     // this bind (`false` fails it).
-                    let pixels_changed = match previous_fnv {
+                    let pixels_changed = match previous_hash {
                         None => true,
                         Some(previous) => {
                             let current = {
                                 let state =
                                     live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                                state.capture_latest().map(|c| c.fnv1a)
+                                state.capture_latest().map(|c| c.pixel_hash)
                             };
                             current != Some(previous) && current.is_some()
                         }
@@ -8910,7 +8917,7 @@ fn wait_for_event_settled(
                         // fail that claim on a measured `false` rather than a
                         // hard-coded one. No pre-action capture (a tree request)
                         // keeps the established conservative `true` = no claim.
-                        let pixels_changed = match previous_fnv {
+                        let pixels_changed = match previous_hash {
                             None => true,
                             Some(previous) => {
                                 let current = {
@@ -8918,7 +8925,7 @@ fn wait_for_event_settled(
                                         .compositor
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    state.capture_latest().map(|c| c.fnv1a)
+                                    state.capture_latest().map(|c| c.pixel_hash)
                                 };
                                 current != Some(previous) && current.is_some()
                             }
@@ -8963,7 +8970,7 @@ fn wait_for_event_settled(
             }
         }
         if let Some(sample) = valid {
-            let pixels_changed = match previous_fnv {
+            let pixels_changed = match previous_hash {
                 // No pre-action capture to compare with (e.g. tree request or
                 // the first action): report the conservative `true`; no pixel
                 // claim is made.
@@ -8971,7 +8978,7 @@ fn wait_for_event_settled(
                 Some(previous) => {
                     let current = {
                         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|c| c.fnv1a)
+                        state.capture_latest().map(|c| c.pixel_hash)
                     };
                     current != Some(previous) && current.is_some()
                 }
@@ -9120,12 +9127,12 @@ fn wait_for_event_settled(
             // no candidate sample was valid. Recompute against the pre-action
             // capture; a tree request has no pre-action capture and reports
             // `true` (no pixel claim).
-            let pixels_changed = last_pixels_changed.unwrap_or_else(|| match previous_fnv {
+            let pixels_changed = last_pixels_changed.unwrap_or_else(|| match previous_hash {
                 None => true,
                 Some(previous) => {
                     let current = {
                         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|c| c.fnv1a)
+                        state.capture_latest().map(|c| c.pixel_hash)
                     };
                     current != Some(previous) && current.is_some()
                 }
@@ -9178,7 +9185,7 @@ fn wait_for_settled_observation(
     deadline: Instant,
     min_generation: u64,
     min_probe_seq: u64,
-    previous_fnv: Option<u64>,
+    previous_hash: Option<u64>,
     mode: SettleMode,
     baseline_probe: Option<ProbeSample>,
     publish_epoch_ms: u64,
@@ -9209,7 +9216,7 @@ fn wait_for_settled_observation(
             deadline,
             min_generation,
             min_probe_seq,
-            previous_fnv,
+            previous_hash,
             publish_epoch_ms,
             await_tree,
             unhandled_ack_floor,
@@ -9379,12 +9386,12 @@ fn wait_for_settled_observation(
                 && last_change.elapsed() >= quiet
                 && probe_after
             {
-                let pixels_changed = match previous_fnv {
+                let pixels_changed = match previous_hash {
                     None => true,
                     Some(previous) => {
                         let current = {
                             let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                            state.capture_latest().map(|c| c.fnv1a)
+                            state.capture_latest().map(|c| c.pixel_hash)
                         };
                         current != Some(previous) && current.is_some()
                     }
@@ -12462,7 +12469,7 @@ fn interactive_serve(
         Instant::now() + Duration::from_secs(env_u64("ACOSLAUNCH_SESSION_SECS", 900));
     let ack_wait = Duration::from_millis(env_u64("ACOS_INPUT_ACK_MS", 2500));
     let clean: bool;
-    let mut last_capture_fnv: Option<u64> = None;
+    let mut last_capture_hash: Option<u64> = None;
     let mut panel_touch = PanelTouchState::default();
     loop {
         CURRENT_REQUEST_ID.store(0, std::sync::atomic::Ordering::Release);
@@ -13019,7 +13026,7 @@ fn interactive_serve(
                 } else {
                     match write_capture(bound_frame, frames_dir, &mut captures) {
                         Ok(Some(capture)) => {
-                            last_capture_fnv = Some(capture.fnv1a);
+                            last_capture_hash = Some(capture.pixel_hash);
                             let mut reply = capture.fields();
                             let map = reply.as_object_mut().expect("capture fields are an object");
                             map.insert("ok".into(), serde_json::json!(true));
@@ -13082,7 +13089,7 @@ fn interactive_serve(
             }
             "screenshot" => match capture_c1(live, frames_dir, &mut captures) {
                 Ok(Some(capture)) => {
-                    last_capture_fnv = Some(capture.fnv1a);
+                    last_capture_hash = Some(capture.pixel_hash);
                     let mut reply = capture.fields();
                     let map = reply.as_object_mut().expect("capture fields are an object");
                     map.insert("ok".into(), serde_json::json!(true));
@@ -14591,8 +14598,8 @@ fn interactive_serve(
                 // repeated; a screen that never holds still leaves no baseline,
                 // and an unmeasured change is refused as evidence.
                 let mut captures_left = 3;
-                let (baseline_fnv, baseline_probe, publish_epoch_ms, g0) = loop {
-                    let first = (mode == SettleMode::Strict && last_capture_fnv.is_none())
+                let (baseline_hash, baseline_probe, publish_epoch_ms, g0) = loop {
+                    let first = (mode == SettleMode::Strict && last_capture_hash.is_none())
                         .then(|| {
                             let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
                             (state.latest_generation(), state.capture_latest())
@@ -14601,13 +14608,13 @@ fn interactive_serve(
                     let baseline_probe = latest_probe(probe_state);
                     let publish_epoch_ms = host_ms();
                     let g0 = latest_generation(live);
-                    let baseline_fnv = match first {
-                        None => last_capture_fnv,
-                        Some((generation, frame)) if generation == g0 => frame.map(|f| f.fnv1a),
+                    let baseline_hash = match first {
+                        None => last_capture_hash,
+                        Some((generation, frame)) if generation == g0 => frame.map(|f| f.pixel_hash),
                         Some(_) if captures_left > 0 => continue,
                         Some(_) => None,
                     };
-                    break (baseline_fnv, baseline_probe, publish_epoch_ms, g0);
+                    break (baseline_hash, baseline_probe, publish_epoch_ms, g0);
                 };
                 let p0 = baseline_probe.as_ref().map(|p| p.seq).unwrap_or(0);
                 let prompt_cursor = live
@@ -14961,7 +14968,7 @@ fn interactive_serve(
                         settle_deadline,
                         g0,
                         p0,
-                        baseline_fnv,
+                        baseline_hash,
                         mode,
                         baseline_probe.clone(),
                         publish_epoch_ms,
@@ -14979,9 +14986,9 @@ fn interactive_serve(
                         read_bound(live, &bound.probe, |state| state.capture_latest());
                     let Some(reason) = block else {
                         if mode == SettleMode::Strict {
-                            bound.timing.pixels_changed = baseline_fnv
+                            bound.timing.pixels_changed = baseline_hash
                                 .zip(frame.as_ref())
-                                .map(|(before, frame)| frame.fnv1a != before);
+                                .map(|(before, frame)| frame.pixel_hash != before);
                         }
                         break (SettleEnd::Settled(bound), frame);
                     };
@@ -15154,7 +15161,7 @@ fn interactive_serve(
                     };
                     let mut reply = match &capture {
                         Some(capture) => {
-                            last_capture_fnv = Some(capture.fnv1a);
+                            last_capture_hash = Some(capture.pixel_hash);
                             capture.fields()
                         }
                         None => serde_json::json!({
@@ -15310,7 +15317,7 @@ fn interactive_serve(
                         continue;
                     }
                 };
-                last_capture_fnv = Some(capture.fnv1a);
+                last_capture_hash = Some(capture.pixel_hash);
                 let probe = settled_probe.expect("settled probe checked above");
                 let mut reply = capture.fields();
                 let map = reply.as_object_mut().expect("capture fields are an object");
