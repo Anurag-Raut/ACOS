@@ -1017,14 +1017,11 @@ impl ServiceObject for WifiService {
 pub struct NsdServiceInfo {
     pub name: Option<String>,
     pub service_type: Option<String>,
-    pub subtypes: Vec<String>,
     pub port: i32,
     pub txt: Vec<(String, Option<Vec<u8>>)>,
     pub network_id: Option<i32>,
     pub interface_index: i32,
     pub host_addresses: Vec<Vec<u8>>,
-    pub hostname: Option<String>,
-    pub expiration: i64,
 }
 
 impl Default for NsdServiceInfo {
@@ -1032,14 +1029,11 @@ impl Default for NsdServiceInfo {
         Self {
             name: None,
             service_type: None,
-            subtypes: Vec::new(),
             port: 0,
             txt: Vec::new(),
             network_id: None,
             interface_index: 0,
             host_addresses: Vec::new(),
-            hostname: None,
-            expiration: -1,
         }
     }
 }
@@ -1049,7 +1043,6 @@ impl NsdServiceInfo {
         Self {
             name: self.name.clone(),
             service_type: self.service_type.clone(),
-            subtypes: self.subtypes.clone(),
             ..Self::default()
         }
     }
@@ -1057,9 +1050,7 @@ impl NsdServiceInfo {
     fn resolved(&self) -> Self {
         let mut out = self.clone();
         out.host_addresses = vec![vec![127, 0, 0, 1]];
-        out.hostname = Some("localhost".to_string());
         out.interface_index = 0;
-        out.expiration = -1;
         out
     }
 
@@ -1077,12 +1068,6 @@ fn read_nsd_info(data: &mut acos_parcel::Parcel) -> Result<Option<NsdServiceInfo
     }
     let name = data.read_string16()?;
     let service_type = data.read_string16()?;
-    let subtypes = data
-        .read_string16_array()?
-        .unwrap_or_default()
-        .into_iter()
-        .map(|item| item.unwrap_or_default())
-        .collect();
     let port = data.read_int32()?;
     let txt_count = data.read_int32()?;
     let mut txt = Vec::new();
@@ -1113,19 +1098,14 @@ fn read_nsd_info(data: &mut acos_parcel::Parcel) -> Result<Option<NsdServiceInfo
         }
         host_addresses.push(bytes);
     }
-    let hostname = data.read_string16()?;
-    let expiration = data.read_int64()?;
     Ok(Some(NsdServiceInfo {
         name,
         service_type,
-        subtypes,
         port,
         txt,
         network_id,
         interface_index,
         host_addresses,
-        hostname,
-        expiration,
     }))
 }
 
@@ -1133,8 +1113,6 @@ fn write_nsd_info(data: &mut acos_parcel::Parcel, info: &NsdServiceInfo) -> Resu
     data.write_int32(1);
     data.write_string16_opt(info.name.as_deref())?;
     data.write_string16_opt(info.service_type.as_deref())?;
-    let subtypes: Vec<&str> = info.subtypes.iter().map(String::as_str).collect();
-    data.write_string16_array(Some(&subtypes))?;
     data.write_int32(info.port);
     data.write_int32(i32::try_from(info.txt.len()).unwrap_or(i32::MAX));
     for (key, value) in &info.txt {
@@ -1163,8 +1141,6 @@ fn write_nsd_info(data: &mut acos_parcel::Parcel, info: &NsdServiceInfo) -> Resu
             data.write_bool(false);
         }
     }
-    data.write_string16_opt(info.hostname.as_deref())?;
-    data.write_int64(info.expiration);
     Ok(())
 }
 
