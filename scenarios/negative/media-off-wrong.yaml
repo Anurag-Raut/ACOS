@@ -1,7 +1,7 @@
 version: 1
 name: media-off-wrong
 description: >-
-  Negative control: with no media module attached, wrongly asserts codecs=1
+  Negative control: with media.playback explicitly off, wrongly asserts codecs=1
   and must fail with ASSERTION_FAILED instead of passing.
 app: fixtures/build/apps/media-playback-probe.apk
 engine: art
@@ -17,6 +17,9 @@ capabilities:
   - ui.offscreen
   - ui.text
   - input
+services:
+  - id: media.playback
+    profile: "off"
 expectation: fail
 expect_error: {code: ASSERTION_FAILED}
 budgets:

@@ -864,9 +864,27 @@ must see the sensors.
 
 ### Media playback (`media.playback`)
 
-`media.playback` lets an app play real audio and video. It is `off` by default
-(0 ms, 0 MiB: nothing is loaded, `MediaCodecList` is empty, `MediaPlayer` and
-`MediaExtractor` fail in well under a second). Attach it **at launch** (`acos launch app.apk --engine art --service media.playback:real`, or `services:` in a scenario); a hot attach is refused because the codec bridge is loaded into the guest at launch. `real` requires the exec launch path (refused on the Zygote seams `ACOS_ZYGOTE_SESSION` / `ACOS_ZYGOTE_APP`) and builds `libacos_media.so` on the host with NDK `clang++` (cached by content hash).
+`media.playback` lets an app play real audio and video. You do not have to name
+it: a default Session starts with it `off` (0 ms, 0 MiB, nothing loaded), and the
+first call that needs audio output, audio focus, a codec, an extractor or a media
+player attaches it once as `real`. The verdict and `acos_services` then show
+`media.playback` with `auto: first media.playback transaction`, and a scenario can
+use `service_ctl media.playback` without a `services:` entry. Volume keys, stream
+volume and audio mode never attach it; `core` and the module share one volume,
+mute and mode state, so a value set before the attach stays after it.
+
+Set `media.playback: "off"` to test an app without playback: nothing attaches,
+`MediaCodecList` is empty, and `AudioTrack`, `MediaPlayer` and `MediaExtractor`
+fail in well under a second. `real`, `stub` and `scripted` can still be named at
+launch (`--service media.playback:real`, or `services:` in a scenario); a live
+`attach` is refused. Neither first use nor `real` works on the Zygote seams
+`ACOS_ZYGOTE_SESSION` / `ACOS_ZYGOTE_APP`. The codec bridge `libacos_media.so` is
+built once per Host with NDK `clang++` and cached by content hash.
+
+A Session has no speaker, no microphone and no audio effect library.
+`AudioRecord.getMinBufferSize` answers `ERROR_BAD_VALUE`; `Equalizer` and the
+other `AudioEffect` classes are refused and listed as
+`IAudioFlingerService.createEffect`.
 
 `real` runs the stock API-34 software codecs and extractors **inside the Guest
 App Process**: a small bridge library (`libacos_media.so`) answers the codec
@@ -895,6 +913,7 @@ agent script focus, volume and errors (`fidelity` says which one you got).
 | `events` / `reset` | `{limit?}` / none | the ordered event log / clear the counters |
 
 ```
+acos verify scenarios/media-first-use-video.yaml --engine art --json       # default modules, attach on first use
 acos verify scenarios/media-player-av-real.yaml --engine art --json        # MediaPlayer + VideoView + extractor
 acos verify scenarios/media-codec-video-surface-real.yaml --engine art --json   # H.264 -> SurfaceView pixels
 acos verify scenarios/negative/media-corrupt-bitstream-wrong.yaml --engine art --json   # must fail

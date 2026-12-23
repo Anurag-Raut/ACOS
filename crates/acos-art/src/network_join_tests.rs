@@ -144,7 +144,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         keystore_env: None,
         control_session: String::new(),
         rotation: Arc::new(AtomicU8::new(0)),
-        media_shim: None,
+        media_bridge: None,
         session_props: None,
         app_data: data.join("app-data"),
         net_session: Some("shared-net".to_string()),

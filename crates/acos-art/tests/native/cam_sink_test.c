@@ -32,6 +32,12 @@
 
 #include "cam_sink_slice.inc"
 
+int __system_property_set(const char* name, const char* value) {
+    (void)name;
+    (void)value;
+    return 0;
+}
+
 #define CHECK(cond, ...)                                        \
     do {                                                        \
         if (!(cond)) {                                          \

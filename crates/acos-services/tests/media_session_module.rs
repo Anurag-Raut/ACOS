@@ -481,24 +481,10 @@ fn unmodelled_calls_and_the_router_are_structured_unsupported() {
         token("android.media.IMediaRouterService"),
     );
     assert!(matches!(error, ServiceError::UnsupportedAndroidApi { .. }), "{error:?}");
-    // Volume-key dispatch is a recorded no-op: PhoneWindow sends these to the
-    // manager, and an error would surface as an unchecked exception.
-    for code in [7u32, 8, 9] {
-        let reply = transact(&mut host, manager, code, token(MANAGER));
-        assert_eq!(reply.data_position(), reply.data_size(), "code {code}");
-    }
     let state = registry
         .control(&mut host, MODULE, "sessions", &json!({}))
         .unwrap();
     assert_eq!(state["unsupported"].as_array().unwrap().len(), 3);
-    assert_eq!(
-        state["ignored"],
-        json!([
-            "dispatchVolumeKeyEvent",
-            "dispatchVolumeKeyEventToSessionAsSystemService",
-            "dispatchAdjustVolume",
-        ])
-    );
 }
 
 #[test]

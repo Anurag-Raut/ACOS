@@ -1522,6 +1522,7 @@ pub fn module_attach_hint(module_id: &str) -> (AttachMode, Profile) {
 /// A service object that answers every transaction with the tombstone error.
 struct TombstoneService {
     tombstone: &'static Tombstone,
+    audio: Option<Arc<Mutex<crate::misc::AudioState>>>,
 }
 
 impl ServiceObject for TombstoneService {
@@ -1541,20 +1542,33 @@ impl ServiceObject for TombstoneService {
         &mut self,
         interface: &str,
         code: u32,
-        _data: &mut acos_parcel::Parcel,
+        data: &mut acos_parcel::Parcel,
         reply: &mut acos_parcel::Parcel,
     ) -> Result<bool> {
-        // PhoneWindow forwards volume keys to ISessionManager as a system
-        // service. With media.session off, answer those void calls as no-ops
-        // instead of failing the key press.
-        if self.tombstone.module == crate::modules::media_session::MODULE_ID
-            && interface == crate::modules::media_session::MANAGER_DESCRIPTOR
+        if self.tombstone.descriptor == crate::modules::media_session::MANAGER_DESCRIPTOR
             && matches!(code, 7 | 8 | 9)
         {
-            crate::exception::write_no_exception(reply);
-            return Ok(true);
+            let audio = self.audio.get_or_insert_with(|| {
+                Arc::new(Mutex::new(crate::misc::AudioState::new()))
+            });
+            return crate::modules::media_session::dispatch_volume_transaction(
+                code, interface, data, reply, audio,
+            );
         }
+        let _ = (code, data, reply);
         Err(self.tombstone.error(interface))
+    }
+
+    fn drain_broadcasts(&mut self) -> Vec<crate::ams::IntentFacts> {
+        self.audio
+            .as_ref()
+            .map(|audio| {
+                audio
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain_broadcasts()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -1567,10 +1581,11 @@ pub fn install_tombstone(
     host: &mut ServiceHost,
     tombstone: &'static Tombstone,
 ) -> acos_parcel::BinderId {
+    let audio = host.audio_state();
     host.register_dynamic_named(
         tombstone.name,
         tombstone.descriptor,
-        Box::new(TombstoneService { tombstone }),
+        Box::new(TombstoneService { tombstone, audio }),
     )
 }
 
@@ -1581,6 +1596,9 @@ struct Entry {
     scope: Option<RegistrationScope>,
     auto: Option<String>,
 }
+
+/// Stages the `media.playback` codec bridge where the guest can load it.
+pub type MediaBridge = Box<dyn Fn() -> std::result::Result<(), String> + Send>;
 
 /// The per-session module registry state behind [`ModuleRegistry`]'s mutex.
 struct RegistryState {
@@ -1604,6 +1622,11 @@ struct RegistryState {
     keystore_first_use_node: Option<acos_parcel::BinderId>,
     /// Launcher-injected Session-private vault path for `security.keystore`.
     keystore_vault: Option<std::path::PathBuf>,
+    /// Stages the guest codec bridge; `None` where the launch path cannot load
+    /// it, which leaves the `media.playback` first-use hooks out.
+    media_bridge: Option<MediaBridge>,
+    /// Binders that carry the `media.playback` first-use hook now.
+    playback_hooks: Vec<acos_parcel::BinderId>,
     /// Weak self-reference so the host hook can lock this state without a cycle.
     self_weak: Weak<Mutex<RegistryState>>,
 }
@@ -1621,6 +1644,8 @@ impl RegistryState {
             first_use_hooks: HashMap::new(),
             keystore_first_use_node: None,
             keystore_vault: None,
+            media_bridge: None,
+            playback_hooks: Vec::new(),
             self_weak,
         }
     }
@@ -1719,6 +1744,10 @@ impl RegistryState {
     /// is created here.
     pub fn set_keystore_vault(&mut self, path: Option<std::path::PathBuf>) {
         self.keystore_vault = path;
+    }
+
+    pub fn set_media_bridge(&mut self, bridge: MediaBridge) {
+        self.media_bridge = Some(bridge);
     }
 
     /// The microG/network mutual exclusion checked at launch and re-checked
@@ -1876,10 +1905,13 @@ impl RegistryState {
             names
         };
         let scope = host.begin_scope();
-        // `media.session` keeps its cached tombstone binders: the module
-        // overwrites the dynamic objects in place and the scope restores them.
-        let preserve_tombstone_binders =
-            id_for_attach == crate::modules::media_session::MODULE_ID;
+        // The media modules keep the tombstone binders the guest caches (a
+        // Java proxy, `AudioSystem`'s service pointers): the module overwrites
+        // the dynamic objects in place and the scope restores them.
+        let preserve_tombstone_binders = matches!(
+            id_for_attach,
+            crate::modules::media_session::MODULE_ID | crate::modules::media_playback::MODULE_ID
+        );
         for name in &replaced {
             if preserve_tombstone_binders && self.tombstoned.contains(name) {
                 continue;
@@ -2368,6 +2400,7 @@ impl RegistryState {
         for (_, binder) in self.first_use_hooks.drain() {
             host.clear_first_use_hook(binder);
         }
+        self.clear_playback_first_use_hooks(host);
         host.clear_service_lookup_hook(crate::modules::wifi::SERVICE_NAME);
         host.clear_service_lookup_hook(crate::modules::wifi::NSD_SERVICE_NAME);
     }
@@ -2377,6 +2410,91 @@ impl RegistryState {
         self.sync_media_first_use_hook(host);
         self.sync_keystore_first_use_hook(host);
         self.sync_wifi_first_use_hook(host);
+        self.sync_playback_first_use_hooks(host);
+    }
+
+    fn clear_playback_first_use_hooks(&mut self, host: &mut ServiceHost) {
+        for binder in self.playback_hooks.drain(..) {
+            host.clear_first_use_hook(binder);
+        }
+    }
+
+    fn playback_first_use_index(&self) -> Option<usize> {
+        use crate::modules::media_playback::MODULE_ID;
+        self.entries.iter().position(|entry| {
+            let manifest = entry.module.manifest();
+            manifest.id == MODULE_ID
+                && !entry.profile.is_attached()
+                && manifest.supports(Profile::Real)
+                && !self.explicit.contains(MODULE_ID)
+                && !self.first_use_attempted.contains(MODULE_ID)
+                && self.media_bridge.is_some()
+        })
+    }
+
+    /// Keep the `media.playback` hook on every service the module provides (the
+    /// media tombstones and the core `audio` service) exactly while the module
+    /// may still attach on first use.
+    fn sync_playback_first_use_hooks(&mut self, host: &mut ServiceHost) {
+        let desired: Vec<(acos_parcel::BinderId, &'static str)> =
+            if self.playback_first_use_index().is_some() {
+                crate::modules::media_playback::SERVICES
+                    .iter()
+                    .filter_map(|service| {
+                        let binder = host.check_service(service.name).ok().flatten()?;
+                        Some((binder, service.descriptor))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        if desired.iter().map(|(binder, _)| *binder).eq(self.playback_hooks.iter().copied()) {
+            return;
+        }
+        self.clear_playback_first_use_hooks(host);
+        for (binder, descriptor) in desired {
+            let state = self.self_weak.clone();
+            host.set_first_use_hook(binder, move |host, code, _data| {
+                if !crate::modules::media_playback::is_first_use_op(descriptor, code) {
+                    return FirstUseHookOutcome::Keep;
+                }
+                let Some(state) = state.upgrade() else {
+                    return FirstUseHookOutcome::Keep;
+                };
+                let mut state = lock_state(&state);
+                state.handle_playback_first_use(host)
+            });
+            self.playback_hooks.push(binder);
+        }
+    }
+
+    /// One-shot first-use path for `media.playback`: stage the codec bridge,
+    /// attach `real`, and let the new owner answer the original transaction.
+    fn handle_playback_first_use(&mut self, host: &mut ServiceHost) -> FirstUseHookOutcome {
+        use crate::modules::media_playback::MODULE_ID;
+        let Some(index) = self.playback_first_use_index() else {
+            return FirstUseHookOutcome::Keep;
+        };
+        self.first_use_attempted.insert(MODULE_ID);
+        self.clear_playback_first_use_hooks(host);
+        let reason = crate::modules::auto_attach::PLAYBACK_FIRST_USE_AUTO.to_string();
+        self.entries[index].auto = Some(reason.clone());
+        if let Some(Err(detail)) = self.media_bridge.as_ref().map(|stage| stage()) {
+            return FirstUseHookOutcome::Failed(ServiceError::ModuleRejected {
+                module: MODULE_ID,
+                detail: format!("the codec bridge could not be staged: {detail}"),
+            });
+        }
+        match self.attach_inner(
+            host,
+            index,
+            Profile::Real,
+            &ModuleConfig::default(),
+            Some(reason),
+        ) {
+            Ok(()) => FirstUseHookOutcome::Handled,
+            Err(error) => FirstUseHookOutcome::Failed(error),
+        }
     }
 
     fn sync_wifi_first_use_hook(&mut self, host: &mut ServiceHost) {
@@ -2821,6 +2939,7 @@ impl RegistryState {
                 "webview": "auto-attached at launch as real when the APK manifest declares feature android.software.webview or its DEX references android.webkit.WebView/WebViewClient/WebChromeClient/WebSettings and no services spec names webview; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto (an explicit real spec still refuses with SYSTEM_APK_MISSING)",
                 "accessibility": "auto-attached at launch as real with config introspection:true when the APK bundles lib/x86_64/libflutter.so (Flutter semantics) and no services spec names accessibility; an explicit spec (including off) always wins; an auto-attached spec whose system APK is missing is skipped as off and reported via auto",
                 "media.session": "auto-attached as scripted on the first valid ISessionManager.createSession transaction when the module is off and no explicit services spec or manual attach/detach names it; malformed or unrelated calls leave it off; the one-shot attach reports auto: first media.session transaction on success and never claims playback",
+                "media.playback": "auto-attached as real on the first call that needs audio output, focus, a codec, an extractor or a media player when the module is off and no explicit services spec or manual detach names it; volume keys, stream volume, audio mode and capture policy never attach it; the attach reports auto: first media.playback transaction, a null audio sink records PCM and no speaker is claimed; codecs load inside the app only when the app uses one; an explicit off always wins",
                 "net.wifi": "auto-attached as scripted on the first wifi or servicediscovery service lookup when the module is off and no explicit services spec or manual attach/detach names it; the attach publishes android.hardware.wifi before the binder is returned and reports auto: first wifi service lookup with fidelity_label net.wifi:simulated(first-use); an explicit off always wins",
                 "security.keystore": "omitted default keeps the module off with a lightweight acos.keystore first-use hook and zero vault/files/crypto/owner work; the first authenticated acos.keystore transaction atomically attaches real with auto: first security.keystore transaction and reports SECURITY_LEVEL_SOFTWARE (never a Host vault path); malformed/unauthenticated calls leave it off; explicit real or inherited enabling attaches real eagerly; explicit off or inherited disabling installs no host node and keeps the honest AndroidKeyStore not found diagnostic",
             },
@@ -2872,7 +2991,13 @@ impl RegistryState {
              transaction, a default detached `media.session` module attaches \
              once as `scripted` with `auto: first media.session transaction`; an \
              explicit `services` spec (including `off`), manual attach or detach \
-             always wins, and malformed or unrelated calls leave it off. An omitted \
+             always wins, and malformed or unrelated calls leave it off. The first \
+             call that needs audio output, audio focus, a codec, an extractor or a \
+             media player attaches a default detached `media.playback` once as `real` \
+             with `auto: first media.playback transaction` (in-process stock software \
+             codecs and a null audio sink that records PCM, never a speaker); volume \
+             keys, stream volume and audio mode stay with `core`, and an explicit \
+             `off` always wins. An omitted \
              `security.keystore` module stays `off` with a lightweight `acos.keystore` \
              first-use hook and zero vault, file, crypto or owner work; the first \
              authenticated `acos.keystore` transaction attaches it `real` once with \
@@ -3030,7 +3155,11 @@ impl RegistryState {
              `SYSTEM_APK_MISSING`). The first valid `ISessionManager.createSession` \
              transaction auto-attaches a default detached `media.session` once as \
              `scripted` with `auto: first media.session transaction`; an explicit \
-             spec (including `off`), manual attach or detach always wins. An omitted \
+             spec (including `off`), manual attach or detach always wins. The first \
+             call that needs audio output, audio focus, a codec, an extractor or a \
+             media player attaches a default detached `media.playback` once as `real` \
+             with `auto: first media.playback transaction` (stock software codecs, a \
+             null audio sink, never a speaker); an explicit `off` always wins. An omitted \
              `security.keystore` module stays `off` with a lightweight first-use \
              hook and zero vault, file, crypto or owner work; the first authenticated \
              `acos.keystore` transaction attaches it `real` once with \
@@ -3321,6 +3450,12 @@ impl ModuleRegistry {
         lock_state(&self.state).set_keystore_vault(path);
     }
 
+    /// Let `media.playback` attach on first use, with `bridge` staging the
+    /// guest codec library at that moment.
+    pub fn set_media_bridge(&mut self, bridge: MediaBridge) {
+        lock_state(&self.state).set_media_bridge(bridge);
+    }
+
     /// The tombstone names currently registered.
     #[must_use]
     pub fn tombstoned(&self) -> Vec<&'static str> {
@@ -3506,6 +3641,13 @@ impl SessionModules {
         let state = &self.registry.state;
         let mut state = lock_state(state);
         state.sync_first_use_hooks(&mut self.host);
+    }
+
+    /// Let `media.playback` attach on first use (see
+    /// [`ModuleRegistry::set_media_bridge`]).
+    pub fn set_media_bridge(&mut self, bridge: MediaBridge) {
+        self.registry.set_media_bridge(bridge);
+        lock_state(&self.registry.state).sync_first_use_hooks(&mut self.host);
     }
 
     /// Attach a `hot` module to the live session.

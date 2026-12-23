@@ -89,7 +89,7 @@ fn empty_pool(live: &acos_services::registry::LiveHandles) -> SecondaryPool {
         keystore_env: None,
         control_session: String::new(),
         rotation: Arc::new(AtomicU8::new(0)),
-        media_shim: None,
+        media_bridge: None,
         session_props: None,
         app_data: none.clone(),
         net_session: None,

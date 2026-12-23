@@ -1,0 +1,62 @@
+version: 1
+name: media-volume-keys
+description: >-
+  media-playback-probe with media.session off (default tombstone): hardware
+  volume down/up keys adjust STREAM_MUSIC through ISessionManager without
+  attaching media.session, broadcast VOLUME_CHANGED_ACTION to the app receiver,
+  and keep the app alive.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {text: {exact: "Audio"}}
+  - wait_for:
+      selector: {text: {contains: "AUDIO mode=0 music=false fixed=false vol=10 min=0 max=15 mute=false"}}
+      timeout_ms: 20000
+
+  - key:
+      key: volume_down
+  - wait_for:
+      selector: {text: {contains: "VOLUME_EVENT stream=3 val=9"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Audio"}}
+  - wait_for:
+      selector: {text: {contains: "AUDIO mode=0 music=false fixed=false vol=9 min=0 max=15 mute=false"}}
+      timeout_ms: 20000
+
+  - key:
+      key: volume_up
+  - wait_for:
+      selector: {text: {contains: "VOLUME_EVENT stream=3 val=10"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Volume"}}
+  - wait_for:
+      selector: {text: {contains: "VOL stream=3 cur=10 min=0 max=15"}}
+      timeout_ms: 20000
+  - assert_no_crash: {}

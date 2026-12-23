@@ -21,15 +21,14 @@
 //! | code | method | answer |
 //! |---|---|---|
 //! | 1 | `createSession(pkg, ISessionCallback, tag, Bundle, userId)` | a new `ISession` binder (+ its `ISessionController`); the callback is held with a host strong reference |
-//! | 7 | `dispatchVolumeKeyEvent(...)` | void; accepted and listed under `ignored` in `state` |
-//! | 8 | `dispatchVolumeKeyEventToSessionAsSystemService(...)` | void; accepted and listed under `ignored` in `state` |
-//! | 9 | `dispatchAdjustVolume(...)` | void; accepted and listed under `ignored` in `state` |
+//! | 7 | `dispatchVolumeKeyEvent(pkg, opPkg, asSystem, KeyEvent, stream, musicOnly)` | volume up/down/mute key events adjust the shared `IAudioService` stream state and queue its broadcasts |
+//! | 8 | `dispatchVolumeKeyEventToSessionAsSystemService(pkg, opPkg, KeyEvent, Token)` | a missing or unknown session token falls back to default stream handling on the shared audio state |
+//! | 9 | `dispatchAdjustVolume(pkg, opPkg, suggestedStream, delta, flags)` | applies the delta to the suggested stream (or music for `USE_DEFAULT_STREAM_TYPE`/unknown), clamped to the stream range |
 //! | 16 | `isGlobalPriorityActive()` | `false` |
 //!
-//! Volume-key dispatch is accepted as a no-op because `PhoneWindow` sends
-//! `KEYCODE_VOLUME_UP`/`DOWN` through `MediaSessionManager` to this interface;
-//! ACOS has no media-volume consumer, and an error here would surface as an
-//! unchecked `UnsupportedOperationException` in the app.
+//! The off tombstone answers codes 7, 8 and 9 from the same shared audio state
+//! without attaching the module or consuming the first-use hook; every other
+//! manager transaction stays `ModuleUnavailable` while off.
 //!
 //! `ISession` (one node per session): `setActive`, `setFlags`, `setMetadata`
 //! (decoded with the `MediaMetadata` codec; **kept as the framework's own bytes**
@@ -56,7 +55,7 @@
 //! `prepare`, `sendCustomAction`), which a `MediaController` in any app calls
 //! and which are forwarded to the session's `ISessionCallback`.
 //!
-//! Everything else (queue items, volume, `getSessions`, `addSessionsListener`,
+//! Everything else (queue items, `getSessions`, `addSessionsListener`,
 //! media key dispatch, remote sessions) answers a structured
 //! `UNSUPPORTED_ANDROID_API` naming the method. `media_router` is served by this
 //! module only to **say so**: every call is a structured
@@ -202,8 +201,6 @@ pub struct MediaState {
     detached: bool,
     refs: GuestRefs,
     unsupported: Vec<String>,
-    /// Volume-key dispatch accepted as a no-op on `ISessionManager`.
-    ignored: Vec<String>,
 }
 
 impl MediaState {
@@ -214,7 +211,6 @@ impl MediaState {
             detached: false,
             refs: GuestRefs::new(),
             unsupported: Vec::new(),
-            ignored: Vec::new(),
         }
     }
 
@@ -222,7 +218,6 @@ impl MediaState {
         json!({
             "sessions": self.sessions.iter().map(session_json).collect::<Vec<_>>(),
             "unsupported": self.unsupported,
-            "ignored": self.ignored,
         })
     }
 
@@ -802,7 +797,7 @@ const CONTROL_OPS: [ControlOp; 12] = [
     },
     ControlOp {
         name: "reset",
-        args: "none — clear the recorded `unsupported` and `ignored` calls",
+        args: "none — clear the recorded `unsupported` calls",
     },
 ];
 
@@ -810,7 +805,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "media sessions: stub (record what apps publish) / scripted (agent play, pause, next, seek reach MediaSession.Callback); no media-key routing, queue, volume, remote sessions or router",
+        summary: "media sessions: stub (record what apps publish) / scripted (agent play, pause, next, seek reach MediaSession.Callback); volume keys adjust the shared audio stream and broadcast through IAudioService; no queue, media-key routing, remote sessions or router",
         services: &[
             ServiceProvide {
                 name: MANAGER_NAME,
@@ -916,6 +911,161 @@ struct ManagerService {
     state: Arc<Mutex<MediaState>>,
     nodes: NodeRegistrar,
     pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
+    audio: Arc<Mutex<crate::misc::AudioState>>,
+}
+
+fn lock_audio(
+    state: &Arc<Mutex<crate::misc::AudioState>>,
+) -> MutexGuard<'_, crate::misc::AudioState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn unsupported_detail(interface: &str, method: &str, detail: impl Into<String>) -> ServiceError {
+    ServiceError::BadRequest {
+        interface: interface.to_string(),
+        method: method.to_string(),
+        detail: detail.into(),
+    }
+}
+
+struct VolumeKeyEvent {
+    action: i32,
+    key_code: i32,
+    repeat_count: i32,
+}
+
+fn read_volume_key_event(
+    data: &mut acos_parcel::Parcel,
+    interface: &str,
+    method: &str,
+) -> Result<Option<VolumeKeyEvent>> {
+    match data.read_int32()? {
+        0 => Ok(None),
+        1 => {
+            let token = data.read_int32()?;
+            if token != 2 {
+                return Err(unsupported_detail(
+                    interface,
+                    method,
+                    format!("KeyEvent parcel token {token}, expected 2"),
+                ));
+            }
+            let _id = data.read_int32()?;
+            let _device_id = data.read_int32()?;
+            let _source = data.read_int32()?;
+            let _display_id = data.read_int32()?;
+            let _hmac = data.read_byte_array()?;
+            let action = data.read_int32()?;
+            let key_code = data.read_int32()?;
+            let repeat_count = data.read_int32()?;
+            let _meta_state = data.read_int32()?;
+            let _scan_code = data.read_int32()?;
+            let _flags = data.read_int32()?;
+            let _down_time = data.read_int64()?;
+            let _event_time = data.read_int64()?;
+            let _characters = data.read_string16()?;
+            Ok(Some(VolumeKeyEvent {
+                action,
+                key_code,
+                repeat_count,
+            }))
+        }
+        other => Err(unsupported_detail(
+            interface,
+            method,
+            format!("KeyEvent presence marker {other}, expected 0 or 1"),
+        )),
+    }
+}
+
+fn read_session_token(
+    data: &mut acos_parcel::Parcel,
+    interface: &str,
+    method: &str,
+) -> Result<Option<acos_parcel::BinderId>> {
+    match data.read_int32()? {
+        0 => Ok(None),
+        1 => {
+            let _uid = data.read_int32()?;
+            Ok(data.read_strong_binder()?)
+        }
+        other => Err(unsupported_detail(
+            interface,
+            method,
+            format!("MediaSession.Token presence marker {other}, expected 0 or 1"),
+        )),
+    }
+}
+
+/// Handle `ISessionManager` volume transactions (7/8/9) against the shared
+/// `IAudioService` state. Returns `Ok(false)` for any other code.
+pub(crate) fn dispatch_volume_transaction(
+    code: u32,
+    interface: &str,
+    data: &mut acos_parcel::Parcel,
+    reply: &mut acos_parcel::Parcel,
+    audio: &Arc<Mutex<crate::misc::AudioState>>,
+) -> Result<bool> {
+    let method = match code {
+        7 => "dispatchVolumeKeyEvent",
+        8 => "dispatchVolumeKeyEventToSessionAsSystemService",
+        9 => "dispatchAdjustVolume",
+        _ => return Ok(false),
+    };
+    match code {
+        7 => {
+            let _package = data.read_string16()?;
+            let _op_package = data.read_string16()?;
+            let _as_system_service = data.read_bool()?;
+            let event = read_volume_key_event(data, interface, method)?;
+            let stream = data.read_int32()?;
+            let music_only = data.read_bool()?;
+            if let Some(event) = event {
+                if matches!(event.key_code, 24 | 25 | 164) {
+                    let mut state = lock_audio(audio);
+                    state.dispatch_volume_key(
+                        event.key_code,
+                        event.action,
+                        event.repeat_count,
+                        stream,
+                        music_only,
+                    );
+                }
+            }
+        }
+        8 => {
+            let _package = data.read_string16()?;
+            let _op_package = data.read_string16()?;
+            let event = read_volume_key_event(data, interface, method)?;
+            let _token = read_session_token(data, interface, method)?;
+            if let Some(event) = event {
+                if matches!(event.key_code, 24 | 25 | 164) {
+                    let mut state = lock_audio(audio);
+                    state.dispatch_volume_key(
+                        event.key_code,
+                        event.action,
+                        event.repeat_count,
+                        crate::misc::USE_DEFAULT_STREAM_TYPE,
+                        false,
+                    );
+                }
+            }
+        }
+        9 => {
+            let _package = data.read_string16()?;
+            let _op_package = data.read_string16()?;
+            let suggested_stream = data.read_int32()?;
+            let delta = data.read_int32()?;
+            let _flags = data.read_int32()?;
+            let mut state = lock_audio(audio);
+            state.adjust_suggested_stream_volume(suggested_stream, delta)?;
+        }
+        _ => return Ok(false),
+    }
+    write_no_exception(reply);
+    Ok(true)
 }
 
 impl ServiceObject for ManagerService {
@@ -929,6 +1079,10 @@ impl ServiceObject for ManagerService {
 
     fn release_all_refs(&mut self) -> Vec<acos_parcel::BinderId> {
         lock(&self.state).refs.release_all()
+    }
+
+    fn drain_broadcasts(&mut self) -> Vec<crate::ams::IntentFacts> {
+        lock_audio(&self.audio).drain_broadcasts()
     }
 
     fn call(
@@ -959,6 +1113,15 @@ impl ServiceObject for ManagerService {
         }
         if lock(&self.state).detached {
             return Err(unavailable(interface));
+        }
+        if matches!(code, 7 | 8 | 9) {
+            return dispatch_volume_transaction(
+                code,
+                interface,
+                data,
+                reply,
+                &self.audio,
+            );
         }
         match code {
             // ISession createSession(String packageName, ISessionCallback cb,
@@ -1026,21 +1189,6 @@ impl ServiceObject for ManagerService {
                 }
                 write_no_exception(reply);
                 reply.write_strong_binder(session_binder);
-                Ok(true)
-            }
-            // void dispatchVolumeKeyEvent(String, String, boolean, KeyEvent, int, boolean)
-            // void dispatchVolumeKeyEventToSessionAsSystemService(String, String, KeyEvent, Token)
-            // void dispatchAdjustVolume(String, String, int, int, int)
-            // PhoneWindow routes volume keys through these; there is no volume
-            // consumer here, so accept them as no-ops instead of failing.
-            7 | 8 | 9 => {
-                let name = match code {
-                    7 => "dispatchVolumeKeyEvent",
-                    8 => "dispatchVolumeKeyEventToSessionAsSystemService",
-                    _ => "dispatchAdjustVolume",
-                };
-                lock(&self.state).ignored.push(name.to_string());
-                write_no_exception(reply);
                 Ok(true)
             }
             // boolean isGlobalPriorityActive()
@@ -1704,6 +1852,9 @@ impl Module for MediaSessionModule {
         }
         let state = Arc::new(Mutex::new(MediaState::new()));
         let pms = host.pms_state();
+        let audio = host.audio_state().unwrap_or_else(|| {
+            Arc::new(Mutex::new(crate::misc::AudioState::new()))
+        });
         host.register_dynamic_named(
             MANAGER_NAME,
             MANAGER_DESCRIPTOR,
@@ -1711,6 +1862,7 @@ impl Module for MediaSessionModule {
                 state: Arc::clone(&state),
                 nodes: host.node_registrar(),
                 pms,
+                audio,
             }),
         );
         host.register_dynamic_named(ROUTER_NAME, ROUTER_DESCRIPTOR, Box::new(RouterService));
@@ -1740,9 +1892,7 @@ impl Module for MediaSessionModule {
         let command = match op {
             "sessions" => return Ok(lock(&shared).to_json()),
             "reset" => {
-                let mut state = lock(&shared);
-                state.unsupported.clear();
-                state.ignored.clear();
+                lock(&shared).unsupported.clear();
                 return Ok(json!({"reset": true}));
             }
             "play" => Transport::Play,
@@ -1817,7 +1967,7 @@ impl Module for MediaSessionModule {
                 .as_ref()
                 .map_or(0, |state| lock(state).sessions.len());
             report.reason = Some(format!(
-                "{} profile: sessions are recorded and commands are delivered to the app's MediaSession.Callback; {count} session(s) so far; no media-key routing, queue, volume, remote sessions or media router (UNSUPPORTED_ANDROID_API); metadata with an undecodable value (album art) is accepted but reported unreadable",
+                "{} profile: sessions are recorded and commands are delivered to the app's MediaSession.Callback; {count} session(s) so far; volume keys and suggested-stream adjustments update the shared IAudioService state and queue its broadcasts; no queue, media-key routing, remote sessions or media router (UNSUPPORTED_ANDROID_API); metadata with an undecodable value (album art) is accepted but reported unreadable",
                 self.profile
             ));
         }

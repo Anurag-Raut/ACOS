@@ -1,0 +1,46 @@
+version: 1
+name: media-first-use-soundpool
+description: >-
+  SoundPool with default modules decodes and plays a WAV after the first-use
+  attach of media.playback.
+app: fixtures/build/apps/media-playback-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaplaybackprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaplaybackprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "SoundPool"}}
+  - wait_for:
+      selector: {text: {regex: "SOUNDPOOL load=0 playing=true"}}
+      timeout_ms: 60000
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          profile: real
+          has_audio_frames: true
+          has_non_silent_audio: true
+  - assert_no_crash: {}
