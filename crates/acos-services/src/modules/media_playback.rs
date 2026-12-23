@@ -4250,7 +4250,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_attaches_at_launch_because_the_codec_bridge_loads_at_launch() {
+    fn a_named_profile_attaches_at_launch_only() {
         assert_eq!(manifest_ref().attach, AttachMode::AtLaunch);
     }
 
