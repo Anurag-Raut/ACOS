@@ -29,5 +29,14 @@
         <activity
             android:name=".TargetActivity"
             android:exported="false" />
+        <activity
+            android:name=".ShadeRowsActivity"
+            android:exported="true" />
+        <activity
+            android:name=".ReplyActivity"
+            android:exported="false" />
+        <activity
+            android:name=".CustomActivity"
+            android:exported="false" />
     </application>
 </manifest>

@@ -8330,6 +8330,8 @@ public final class LaunchMain {
         ai.packageName = sPkg;
         ai.sourceDir = sApk;
         ai.publicSourceDir = sApk;
+        set(ai, "scanSourceDir", sApk);
+        set(ai, "scanPublicSourceDir", sApk);
         ai.dataDir = "/data/app-data/" + sPkg;
         // W17: the per-run extracted `lib/<abi>` tree (installd's
         // `nativeLibraryDir`); `LoadedApk` adds it to the class loader's

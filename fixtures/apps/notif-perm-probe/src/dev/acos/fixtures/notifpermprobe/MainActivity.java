@@ -50,6 +50,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Intent launch = getIntent();
+        if (launch != null && ShadeRowsActivity.ACTION_LAUNCH.equals(launch.getAction())) {
+            startActivity(new Intent(this, ShadeRowsActivity.class));
+            finish();
+            return;
+        }
         Log.i(TAG, "onCreate");
         setContentView(R.layout.main);
         enabledView = (TextView) findViewById(R.id.enabled);

@@ -85,6 +85,18 @@ pub const SHADE_EXTRA_TEXTS: &str = "acos.shade.texts";
 pub const SHADE_EXTRA_ACTIONS: &str = "acos.shade.actions";
 /// SYSUI2: result extra — the key of the row the user tapped.
 pub const SHADE_EXTRA_TAPPED: &str = "acos.shade.tapped";
+/// SYSUI3: launch extra prefix — one full `android.app.Notification` payload per
+/// row (`acos.shade.notification.<i>`), so the guest rebuilds stock content views.
+pub const SHADE_EXTRA_NOTIFICATION_PREFIX: &str = "acos.shade.notification.";
+/// SYSUI3: result extra — the shade operation (`tap`, `action`, `dismiss`,
+/// `clear_all`, `reply`); absent means `tap`.
+pub const SHADE_EXTRA_OP: &str = "acos.shade.op";
+/// SYSUI3: result extra — the action index the result names.
+pub const SHADE_EXTRA_ACTION: &str = "acos.shade.action";
+/// SYSUI3: result extra — the `RemoteInput` result key of an inline reply.
+pub const SHADE_EXTRA_REPLY_KEY: &str = "acos.shade.reply_key";
+/// SYSUI3: result extra — the inline reply text.
+pub const SHADE_EXTRA_REPLY_TEXT: &str = "acos.shade.reply_text";
 /// `config: {"shade_apk": …}` override for the shade system app.
 pub const SHADE_APK_CONFIG: &str = "shade_apk";
 /// Environment override for the shade system app.
@@ -120,7 +132,7 @@ const CONTROL_OPS: [ControlOp; 6] = [
     },
     ControlOp {
         name: "dismiss",
-        args: "{id} or {tag} — remove the notification, like a user swipe",
+        args: "{id} or {tag} — remove the notification, like a user swipe (ongoing and foreground-service notifications are refused)",
     },
     ControlOp {
         name: "state",
@@ -128,7 +140,7 @@ const CONTROL_OPS: [ControlOp; 6] = [
     },
     ControlOp {
         name: OPEN_SHADE,
-        args: "none — open the notification shade: start the com.android.systemui system app's ShadeActivity with one row per posted notification (starts a process lazily, like requestPermissions -> the dialog)",
+        args: "none — open the notification shade: start the com.android.systemui system app's ShadeActivity with one stock content-view row per posted notification (the guest rebuilds each row with Notification.Builder.recoverBuilder().createContentView/createBigContentView)",
     },
 ];
 
@@ -170,6 +182,8 @@ pub struct PostedAction {
     pub title: String,
     /// The `PendingIntent` sender binder, when the action has one.
     pub sender: Option<u64>,
+    /// `RemoteInput` result keys the action carries, in order.
+    pub remote_input_keys: Vec<String>,
 }
 
 /// One posted notification.
@@ -196,6 +210,9 @@ pub struct PostedNotification {
     /// `true` when the notification is a foreground-service notification and the
     /// service is still running.
     pub foreground_service: bool,
+    /// The full decoded `android.app.Notification` payload, so the shade guest
+    /// can rebuild stock content views from it.
+    pub payload: Parcelable,
 }
 
 impl PostedNotification {
@@ -216,6 +233,7 @@ impl PostedNotification {
                 "index": a.index,
                 "title": a.title,
                 "sender": a.sender,
+                "remote_inputs": a.remote_input_keys,
             })).collect::<Vec<_>>(),
             "content_intent_sender": self.content_sender,
         })
@@ -504,14 +522,30 @@ pub fn decode_notification(payload: &Parcelable) -> Result<NotificationFacts> {
             .iter()
             .enumerate()
             .filter_map(|(index, item)| {
-                item.as_parcelable().map(|action| PostedAction {
-                    index,
-                    title: action
-                        .field(1)
-                        .and_then(WireValue::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    sender: cond_sender(&action, 2),
+                item.as_parcelable().map(|action| {
+                    let remote_input_keys = match action.field(4) {
+                        Some(WireValue::List(Some(inputs))) => inputs
+                            .iter()
+                            .filter_map(|input| {
+                                input
+                                    .as_parcelable()
+                                    .and_then(|input| input.field(0))
+                                    .and_then(WireValue::as_str)
+                                    .map(str::to_string)
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    PostedAction {
+                        index,
+                        title: action
+                            .field(1)
+                            .and_then(WireValue::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        sender: cond_sender(&action, 2),
+                        remote_input_keys,
+                    }
                 })
             })
             .collect(),
@@ -677,6 +711,7 @@ impl ServiceObject for NotificationsService {
                     actions: facts.actions,
                     content_sender: facts.content_sender,
                     foreground_service: facts.flags & FLAG_FOREGROUND_SERVICE != 0,
+                    payload: payload.clone(),
                 });
                 drop(store);
                 if let Some(a11y) = &self.a11y {
@@ -929,7 +964,7 @@ impl Module for NotificationsModule {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .system_ui_result_sink
                 .set(Arc::new(move |facts: &crate::ams::IntentFacts| {
-                    shade_tap_senders(&sink_store, facts)
+                    shade_result_fires(&sink_store, facts)
                 }));
         }
         self.configured = Some(json!({
@@ -1114,6 +1149,15 @@ impl Module for NotificationsModule {
                         ),
                     });
                 }
+                if target.flags & FLAG_ONGOING_EVENT != 0 {
+                    return Err(ServiceError::ModuleRejected {
+                        module: MODULE_ID,
+                        detail: format!(
+                            "notification {} is ongoing (FLAG_ONGOING_EVENT) and cannot be dismissed",
+                            target.id
+                        ),
+                    });
+                }
                 store.cancel(&target.package, target.tag.as_deref(), target.id);
                 Ok(json!({"dismissed": target.to_json(), "remaining": store.posted.len()}))
             }
@@ -1188,7 +1232,7 @@ fn open_shade(host: &mut ServiceHost, store: &Arc<Mutex<NotificationStore>>) -> 
                 .into(),
         });
     };
-    let (keys, titles, texts, actions) = {
+    let (keys, titles, texts, actions, payloads) = {
         let store = store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1196,6 +1240,7 @@ fn open_shade(host: &mut ServiceHost, store: &Arc<Mutex<NotificationStore>>) -> 
         let mut titles = Vec::with_capacity(store.posted.len());
         let mut texts = Vec::with_capacity(store.posted.len());
         let mut actions = Vec::with_capacity(store.posted.len());
+        let mut payloads = Vec::with_capacity(store.posted.len());
         for posted in &store.posted {
             keys.push(shade_key(posted));
             titles.push(posted.title.clone().unwrap_or_default());
@@ -1208,8 +1253,9 @@ fn open_shade(host: &mut ServiceHost, store: &Arc<Mutex<NotificationStore>>) -> 
                     .collect::<Vec<_>>()
                     .join(", "),
             );
+            payloads.push(posted.payload.clone());
         }
-        (keys, titles, texts, actions)
+        (keys, titles, texts, actions, payloads)
     };
     let rows = keys.len();
     let mut intent = crate::ams::IntentFacts::default();
@@ -1232,6 +1278,12 @@ fn open_shade(host: &mut ServiceHost, store: &Arc<Mutex<NotificationStore>>) -> 
         SHADE_EXTRA_ACTIONS.to_string(),
         crate::ams::Extra::Strings(actions),
     );
+    for (index, payload) in payloads.into_iter().enumerate() {
+        intent.extras.insert(
+            format!("{SHADE_EXTRA_NOTIFICATION_PREFIX}{index}"),
+            crate::ams::Extra::Parcelable(payload),
+        );
+    }
     let start_result = atms
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1250,26 +1302,40 @@ fn open_shade(host: &mut ServiceHost, store: &Arc<Mutex<NotificationStore>>) -> 
 /// `Intent.FLAG_ACTIVITY_NEW_TASK`: the shade is a top-level window.
 const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
 
-/// SYSUI2: the shade's row tap, as the AMS sees it.
+/// SYSUI2/SYSUI3: interpret the shade's result and apply it to the records.
 ///
-/// The shade answers `acos.shade.tapped`; this finds the record the key names,
-/// takes the row out of the list (`cancelNotificationWithTag`, except for a
-/// foreground-service notification, which keeps its row like a device does) and
-/// answers the content `PendingIntent` sender the AMS must fire. The started
-/// activity then follows the normal launch/spawn route.
-fn shade_tap_senders(
+/// `tap` fires the content sender and cancels the notification unless it is
+/// ongoing or a foreground service. `action` fires the action sender and keeps
+/// the notification. `reply` fires the action sender with a `RemoteInput`
+/// results clip fill-in. `dismiss` refuses ongoing and foreground-service
+/// notifications. `clear_all` removes every dismissible notification.
+fn shade_result_fires(
     store: &Arc<Mutex<NotificationStore>>,
     facts: &crate::ams::IntentFacts,
-) -> Vec<u64> {
+) -> Vec<crate::host::SystemUiFire> {
+    let op = match facts.extras.get(SHADE_EXTRA_OP) {
+        Some(crate::ams::Extra::String(op)) => op.as_str(),
+        _ => "tap",
+    };
+    let action_index = match facts.extras.get(SHADE_EXTRA_ACTION) {
+        Some(crate::ams::Extra::Int(index)) => Some(*index),
+        _ => None,
+    };
+    let mut store = store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if op == "clear_all" {
+        store
+            .posted
+            .retain(|posted| posted.foreground_service || posted.flags & FLAG_ONGOING_EVENT != 0);
+        return Vec::new();
+    }
     let Some(crate::ams::Extra::String(key)) = facts.extras.get(SHADE_EXTRA_TAPPED) else {
         return Vec::new();
     };
     let Some((id, tag)) = shade_key_parts(key) else {
         return Vec::new();
     };
-    let mut store = store
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(posted) = store
         .posted
         .iter()
@@ -1278,15 +1344,305 @@ fn shade_tap_senders(
     else {
         return Vec::new();
     };
-    if !posted.foreground_service {
-        store.cancel(&posted.package, posted.tag.as_deref(), posted.id);
+    let locked = posted.foreground_service || posted.flags & FLAG_ONGOING_EVENT != 0;
+    match op {
+        "dismiss" => {
+            if !locked {
+                store.cancel(&posted.package, posted.tag.as_deref(), posted.id);
+            }
+            Vec::new()
+        }
+        "action" => {
+            let Some(index) = action_index else {
+                return Vec::new();
+            };
+            let Some(action) = posted.actions.iter().find(|a| a.index as i32 == index) else {
+                return Vec::new();
+            };
+            action
+                .sender
+                .map(|sender| crate::host::SystemUiFire {
+                    sender,
+                    fill_in: None,
+                })
+                .into_iter()
+                .collect()
+        }
+        "reply" => {
+            let Some(index) = action_index else {
+                return Vec::new();
+            };
+            let Some(action) = posted.actions.iter().find(|a| a.index as i32 == index) else {
+                return Vec::new();
+            };
+            let reply_key = match facts.extras.get(SHADE_EXTRA_REPLY_KEY) {
+                Some(crate::ams::Extra::String(key)) => key,
+                _ => return Vec::new(),
+            };
+            if !action.remote_input_keys.iter().any(|key| key == reply_key) {
+                return Vec::new();
+            }
+            let reply_text = match facts.extras.get(SHADE_EXTRA_REPLY_TEXT) {
+                Some(crate::ams::Extra::String(text)) => text,
+                _ => return Vec::new(),
+            };
+            let fill_in = crate::ams::IntentFacts {
+                clip_data: Some(crate::parcelable::remote_input_results_clip(
+                    reply_key, reply_text,
+                )),
+                ..crate::ams::IntentFacts::default()
+            };
+            action
+                .sender
+                .map(|sender| crate::host::SystemUiFire {
+                    sender,
+                    fill_in: Some(fill_in),
+                })
+                .into_iter()
+                .collect()
+        }
+        _ => {
+            let Some(sender) = posted.content_sender else {
+                return Vec::new();
+            };
+            if !locked {
+                store.cancel(&posted.package, posted.tag.as_deref(), posted.id);
+            }
+            vec![crate::host::SystemUiFire {
+                sender,
+                fill_in: None,
+            }]
+        }
     }
-    posted.content_sender.into_iter().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn posted(
+        id: i32,
+        tag: Option<&str>,
+        flags: i32,
+        content_sender: Option<u64>,
+        actions: Vec<PostedAction>,
+    ) -> PostedNotification {
+        PostedNotification {
+            package: "dev.acos.fixtures.notifpermprobe".into(),
+            id,
+            tag: tag.map(str::to_string),
+            channel: None,
+            title: None,
+            text: None,
+            flags,
+            actions,
+            content_sender,
+            foreground_service: false,
+            payload: Parcelable::Null,
+        }
+    }
+
+    fn action(index: usize, sender: u64, remote_input_keys: &[&str]) -> PostedAction {
+        PostedAction {
+            index,
+            title: format!("action-{index}"),
+            sender: Some(sender),
+            remote_input_keys: remote_input_keys.iter().map(|key| (*key).to_string()).collect(),
+        }
+    }
+
+    fn shade_facts(op: &str, tapped: Option<&str>, action: Option<i32>) -> crate::ams::IntentFacts {
+        let mut facts = crate::ams::IntentFacts::default();
+        facts
+            .extras
+            .insert(SHADE_EXTRA_OP.to_string(), crate::ams::Extra::String(op.to_string()));
+        if let Some(key) = tapped {
+            facts.extras.insert(
+                SHADE_EXTRA_TAPPED.to_string(),
+                crate::ams::Extra::String(key.to_string()),
+            );
+        }
+        if let Some(index) = action {
+            facts
+                .extras
+                .insert(SHADE_EXTRA_ACTION.to_string(), crate::ams::Extra::Int(index));
+        }
+        facts
+    }
+
+    #[test]
+    fn shade_tap_fires_content_sender_and_cancels_dismissible() {
+        let store = Arc::new(Mutex::new(NotificationStore::new("pkg")));
+        store
+            .lock()
+            .expect("lock")
+            .posted
+            .push(posted(7, Some("probe"), 0, Some(42), Vec::new()));
+        let fires = shade_result_fires(&store, &shade_facts("tap", Some("7:probe"), Some(-1)));
+        assert_eq!(fires.len(), 1);
+        assert_eq!(fires[0].sender, 42);
+        assert!(fires[0].fill_in.is_none());
+        assert!(store.lock().expect("lock").posted.is_empty());
+    }
+
+    #[test]
+    fn shade_tap_ongoing_fires_content_sender_and_keeps_record() {
+        let store = Arc::new(Mutex::new(NotificationStore::new("pkg")));
+        store
+            .lock()
+            .expect("lock")
+            .posted
+            .push(posted(8, None, FLAG_ONGOING_EVENT, Some(43), Vec::new()));
+        let fires = shade_result_fires(&store, &shade_facts("tap", Some("8:"), None));
+        assert_eq!(fires.len(), 1);
+        assert_eq!(fires[0].sender, 43);
+        assert_eq!(store.lock().expect("lock").posted.len(), 1);
+    }
+
+    #[test]
+    fn shade_tap_missing_key_or_sender_is_a_noop() {
+        let store = Arc::new(Mutex::new(NotificationStore::new("pkg")));
+        store
+            .lock()
+            .expect("lock")
+            .posted
+            .push(posted(9, Some("t"), 0, None, Vec::new()));
+        assert!(shade_result_fires(&store, &shade_facts("tap", Some("404:"), None)).is_empty());
+        assert!(shade_result_fires(&store, &shade_facts("tap", Some("9:t"), None)).is_empty());
+        assert_eq!(store.lock().expect("lock").posted.len(), 1);
+    }
+
+    #[test]
+    fn shade_action_fires_action_sender_and_keeps_record() {
+        let store = Arc::new(Mutex::new(NotificationStore::new("pkg")));
+        store
+            .lock()
+            .expect("lock")
+            .posted
+            .push(posted(
+                10,
+                None,
+                0,
+                Some(50),
+                vec![action(0, 51, &[]), action(1, 52, &[])],
+            ));
+        let fires = shade_result_fires(&store, &shade_facts("action", Some("10:"), Some(1)));
+        assert_eq!(fires.len(), 1);
+        assert_eq!(fires[0].sender, 52);
+        assert!(fires[0].fill_in.is_none());
+        assert_eq!(store.lock().expect("lock").posted.len(), 1);
+    }
+
+    #[test]
+    fn shade_action_unknown_index_does_not_fire() {
+        let store = Arc::new(Mutex::new(NotificationStore::new("pkg")));
+        store
+            .lock()
+            .expect("lock")
+            .posted
+            .push(posted(11, None, 0, Some(60), vec![action(0, 61, &[])]));
+        assert!(shade_result_fires(&store, &shade_facts("action", Some("11:"), Some(3))).is_empty());
+        assert!(shade_result_fires(&store, &shade_facts("action", Some("11:"), None)).is_empty());
+    }
+
+    #[test]
+    fn shade_reply_fires_action_with_remote_input_results_fill_in() {
+        let store = Arc::new(Mutex::new(NotificationStore::new("pkg")));
+        store
+            .lock()
+            .expect("lock")
+            .posted
+            .push(posted(12, None, 0, Some(70), vec![action(0, 71, &["reply_key"])]));
+        let mut facts = shade_facts("reply", Some("12:"), Some(0));
+        facts.extras.insert(
+            SHADE_EXTRA_REPLY_KEY.to_string(),
+            crate::ams::Extra::String("reply_key".into()),
+        );
+        facts.extras.insert(
+            SHADE_EXTRA_REPLY_TEXT.to_string(),
+            crate::ams::Extra::String("hi there".into()),
+        );
+        let fires = shade_result_fires(&store, &facts);
+        assert_eq!(fires.len(), 1);
+        assert_eq!(fires[0].sender, 71);
+        let fill_in = fires[0].fill_in.as_ref().expect("fill in");
+        assert_eq!(fill_in.flags, 0);
+        assert_eq!(
+            fill_in.clip_data,
+            Some(crate::parcelable::remote_input_results_clip(
+                "reply_key",
+                "hi there"
+            ))
+        );
+        assert_eq!(store.lock().expect("lock").posted.len(), 1);
+    }
+
+    #[test]
+    fn shade_reply_rejects_unknown_key_or_missing_text() {
+        let store = Arc::new(Mutex::new(NotificationStore::new("pkg")));
+        store
+            .lock()
+            .expect("lock")
+            .posted
+            .push(posted(13, None, 0, Some(80), vec![action(0, 81, &["reply_key"])]));
+        let mut unknown = shade_facts("reply", Some("13:"), Some(0));
+        unknown.extras.insert(
+            SHADE_EXTRA_REPLY_KEY.to_string(),
+            crate::ams::Extra::String("other".into()),
+        );
+        unknown.extras.insert(
+            SHADE_EXTRA_REPLY_TEXT.to_string(),
+            crate::ams::Extra::String("hi".into()),
+        );
+        assert!(shade_result_fires(&store, &unknown).is_empty());
+        let mut missing_text = shade_facts("reply", Some("13:"), Some(0));
+        missing_text.extras.insert(
+            SHADE_EXTRA_REPLY_KEY.to_string(),
+            crate::ams::Extra::String("reply_key".into()),
+        );
+        assert!(shade_result_fires(&store, &missing_text).is_empty());
+    }
+
+    #[test]
+    fn shade_dismiss_removes_dismissible_and_refuses_ongoing() {
+        let store = Arc::new(Mutex::new(NotificationStore::new("pkg")));
+        {
+            let mut store = store.lock().expect("lock");
+            store
+                .posted
+                .push(posted(14, Some("normal"), 0, Some(90), Vec::new()));
+            store
+                .posted
+                .push(posted(15, Some("locked"), FLAG_ONGOING_EVENT, Some(91), Vec::new()));
+        }
+        assert!(shade_result_fires(&store, &shade_facts("dismiss", Some("15:locked"), None)).is_empty());
+        assert_eq!(store.lock().expect("lock").posted.len(), 2);
+        assert!(shade_result_fires(&store, &shade_facts("dismiss", Some("14:normal"), None)).is_empty());
+        let remaining = store.lock().expect("lock");
+        assert_eq!(remaining.posted.len(), 1);
+        assert_eq!(remaining.posted[0].id, 15);
+    }
+
+    #[test]
+    fn shade_clear_all_keeps_ongoing_and_foreground_service_records() {
+        let store = Arc::new(Mutex::new(NotificationStore::new("pkg")));
+        {
+            let mut store = store.lock().expect("lock");
+            store
+                .posted
+                .push(posted(16, None, 0, Some(100), Vec::new()));
+            store
+                .posted
+                .push(posted(17, None, FLAG_ONGOING_EVENT, Some(101), Vec::new()));
+            let mut fgs = posted(18, None, 0, Some(102), Vec::new());
+            fgs.foreground_service = true;
+            store.posted.push(fgs);
+        }
+        assert!(shade_result_fires(&store, &shade_facts("clear_all", None, None)).is_empty());
+        let remaining = store.lock().expect("lock");
+        let ids: Vec<i32> = remaining.posted.iter().map(|posted| posted.id).collect();
+        assert_eq!(ids, vec![17, 18]);
+    }
 
     #[test]
     fn the_manifest_is_valid_and_declares_the_takeover() {

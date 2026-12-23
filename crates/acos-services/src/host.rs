@@ -528,17 +528,29 @@ pub type FireSender = Arc<
         + Sync,
 >;
 
-/// SYSUI2: `(the result Intent a system-UI app set) -> the sender binders the
-/// system must fire`.
+/// One sender a system-UI result asks the AMS to fire, with an optional
+/// fill-in intent (inline reply carries `RemoteInput` results in its clip and
+/// extras).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemUiFire {
+    /// The `PendingIntent` sender binder to send.
+    pub sender: u64,
+    /// Optional fill-in facts; `None` sends with `FillIn::None`.
+    pub fill_in: Option<crate::ams::IntentFacts>,
+}
+
+/// SYSUI2: `(the result Intent a system-UI app set) -> the senders the system
+/// must fire`.
 ///
-/// The shade answers a row tap with `acos.shade.tapped`; the notification layer
-/// owns the record (which notification that key names, and that the row leaves
-/// the list), while the `PendingIntent` sender table and the activity start live
-/// in the AMS. Publishing one closure keeps the notification records out of the
-/// ATMS while still letting the tap fire the real content sender, which is what
+/// The shade answers a row tap/dismiss/action/reply through its result intent;
+/// the notification module owns the records (which notification that key
+/// names, whether it leaves the list, and the reply fill-in), while the
+/// `PendingIntent` sender table and the activity start live in the AMS.
+/// Publishing one closure keeps the notification records out of the ATMS
+/// while still letting the result fire the real senders, which is what
 /// systemui's own process does on a device.
 pub type SystemUiResultSink =
-    Arc<dyn Fn(&crate::ams::IntentFacts) -> Vec<u64> + Send + Sync>;
+    Arc<dyn Fn(&crate::ams::IntentFacts) -> Vec<SystemUiFire> + Send + Sync>;
 
 /// The slot an [`crate::atms::AtmsState`] holds for a [`SystemUiResultSink`].
 ///

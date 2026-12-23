@@ -2628,19 +2628,24 @@ impl AtmsState {
         let Some(sink) = self.system_ui_result_sink.get() else {
             return;
         };
-        let senders = sink(facts);
-        if senders.is_empty() {
+        let fires = sink(facts);
+        if fires.is_empty() {
             return;
         }
-        for sender in senders {
+        for fire in fires {
+            let fill_in = match fire.fill_in.as_ref() {
+                Some(facts) => crate::pending_intent::FillIn::Intent(facts),
+                None => crate::pending_intent::FillIn::None,
+            };
             let outcome = self
                 .ams
-                .send_pending_intent_with_fill_in(sender, 0, crate::pending_intent::FillIn::None);
+                .send_pending_intent_with_fill_in(fire.sender, 0, fill_in);
             self.log_event(
                 "NotificationShade",
                 acos_protocol::LogLevel::Info,
                 format!(
-                    "shade tap token={token:#x} fired sender={sender}: {}",
+                    "shade result token={token:#x} fired sender={}: {}",
+                    fire.sender,
                     match &outcome {
                         Ok(evidence) => match &evidence.outcome {
                             Ok(status) => format!("start_result={status}"),
@@ -4532,6 +4537,26 @@ impl AtmsService {
             }
             (AtmsInterface::ActivityManager, "registerStrictModeCallback")
             | (AtmsInterface::ActivityManager, "showWaitingForDebugger") => Vec::new(),
+            (AtmsInterface::ActivityTaskManager, "startActivityIntentSender") => {
+                let target = binder_u64(args.get(1));
+                let fill_in = args
+                    .get(3)
+                    .and_then(Value::as_parcelable)
+                    .filter(|p| !matches!(p, crate::value::Parcelable::Null))
+                    .map(crate::ams::IntentFacts::from_parcelable);
+                let fill_in = match fill_in.as_ref() {
+                    Some(facts) => crate::pending_intent::FillIn::Intent(facts),
+                    None => crate::pending_intent::FillIn::None,
+                };
+                let evidence = state
+                    .ams
+                    .send_pending_intent_with_fill_in(target, 0, fill_in)?;
+                let result = match evidence.outcome {
+                    Ok(code) => code,
+                    Err(_) => crate::ams::START_NOT_FOUND,
+                };
+                vec![Value::Int(result)]
+            }
             (AtmsInterface::ActivityTaskManager, "getActivityClientController") => {
                 vec![Value::Binder(Some(acos_parcel::BinderId(
                     state.controller_binder,

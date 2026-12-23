@@ -1,56 +1,55 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  The shade: a title, one row per posted notification (title + text, the row is
-  the tap target) and an empty-state label. Ids are stable so an agent can tap
-  `shade_row_0` from the served tree; a session posts at most three rows (a
-  shade longer than that is not what this fixture is for).
--->
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@id/shade_root"
     android:layout_width="match_parent"
-    android:layout_height="wrap_content"
-    android:orientation="vertical"
+    android:layout_height="match_parent"
     android:padding="24dp">
 
-    <TextView
-        android:id="@+id/shade_title"
+    <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:textSize="20sp"
-        android:text="@string/shade_title" />
+        android:layout_height="match_parent"
+        android:orientation="vertical">
 
-    <TextView
-        android:id="@+id/shade_empty"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:paddingTop="12dp"
-        android:textSize="16sp"
-        android:visibility="gone"
-        android:text="@string/shade_empty" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
 
-    <TextView
-        android:id="@+id/shade_row_0"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:paddingTop="12dp"
-        android:textSize="16sp"
-        android:background="?android:attr/selectableItemBackground"
-        android:visibility="gone" />
+            <TextView
+                android:id="@id/shade_title"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:textSize="20sp"
+                android:text="@string/shade_title" />
 
-    <TextView
-        android:id="@+id/shade_row_1"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:paddingTop="8dp"
-        android:textSize="16sp"
-        android:background="?android:attr/selectableItemBackground"
-        android:visibility="gone" />
+            <Button
+                android:id="@id/shade_clear_all"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/shade_clear_all" />
+        </LinearLayout>
 
-    <TextView
-        android:id="@+id/shade_row_2"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:paddingTop="8dp"
-        android:textSize="16sp"
-        android:background="?android:attr/selectableItemBackground"
-        android:visibility="gone" />
-</LinearLayout>
+        <TextView
+            android:id="@id/shade_empty"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingTop="12dp"
+            android:textSize="16sp"
+            android:visibility="gone"
+            android:text="@string/shade_empty" />
+
+        <ScrollView
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1">
+
+            <LinearLayout
+                android:id="@id/shade_rows"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </ScrollView>
+    </LinearLayout>
+</FrameLayout>
