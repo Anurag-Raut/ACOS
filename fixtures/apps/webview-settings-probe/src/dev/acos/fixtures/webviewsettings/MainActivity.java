@@ -146,6 +146,8 @@ public class MainActivity extends Activity {
                 runDownload(getIntent().getBooleanExtra("listener", true));
             } else if ("cookies".equals(arm)) {
                 runCookies();
+            } else if ("cookiesoff".equals(arm)) {
+                runCookiesOff();
             } else if ("files".equals(arm)) {
                 runFiles(getIntent().getBooleanExtra("allow", true),
                         getIntent().getBooleanExtra("fromFileUrls", true));
@@ -822,12 +824,14 @@ public class MainActivity extends Activity {
             CookieManager cm = CookieManager.getInstance();
             append("singleton=" + (cm == CookieManager.getInstance()));
             append("acceptCookie=" + cm.acceptCookie());
-            try {
-                cm.setAcceptCookie(false);
-                append("acceptCookie(false)=applied");
-            } catch (UnsupportedOperationException e) {
-                append("acceptCookie(false)=refused");
-            }
+            cm.setAcceptCookie(false);
+            append("acceptCookieOff=" + cm.acceptCookie());
+            cm.setCookie("http://example.test/path", "app=off; Path=/");
+            append("getCookieOff=" + cm.getCookie("http://example.test/path"));
+            cm.setAcceptCookie(true);
+            append("acceptCookieOn=" + cm.acceptCookie());
+            append("getCookieOn=" + cm.getCookie("http://example.test/path"));
+            cm.removeAllCookies(null);
             cm.setAcceptThirdPartyCookies(wv, true);
             append("thirdParty=" + cm.acceptThirdPartyCookies(wv));
             cm.setCookie("http://example.test/path", "session=one; Path=/");
@@ -859,6 +863,37 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             append("cookies FAILED: " + t);
         }
+    }
+
+    /** The page reports `navigator.cookieEnabled` while cookies are off, then on. */
+    private void runCookiesOff() {
+        LinearLayout root = armRoot();
+        final SettingsWebView wv = new SettingsWebView(this);
+        root.addView(wv, new LinearLayout.LayoutParams(900, 620));
+        wv.getSettings().setJavaScriptEnabled(true);
+        final CookieManager cm = CookieManager.getInstance();
+        wv.setWebViewClient(new WebViewClient() {
+            private boolean done;
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (done) {
+                    return;
+                }
+                done = true;
+                view.evaluateJavascript("navigator.cookieEnabled", off -> {
+                    append("off page=" + off);
+                    cm.setAcceptCookie(true);
+                    view.evaluateJavascript("navigator.cookieEnabled",
+                            on -> append("on page=" + on));
+                });
+            }
+        });
+        cm.setAcceptCookie(false);
+        append("acceptCookieOff=" + cm.acceptCookie());
+        wv.runWhenSized(() -> wv.loadDataWithBaseURL("http://example.test/path",
+                "<html><body>cookies off page</body></html>", "text/html", "utf-8",
+                "http://example.test/path"));
     }
 
     private static void writeFile(File file, String text) throws Exception {
