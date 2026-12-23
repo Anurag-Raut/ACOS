@@ -57,6 +57,18 @@ pub const PERMISSION_GRANTED: i32 = 0;
 /// `PackageManager.PERMISSION_DENIED`.
 pub const PERMISSION_DENIED: i32 = -1;
 
+/// True for Android isolated and app-zygote isolated app ids.
+#[must_use]
+pub fn is_isolated_uid(uid: u32) -> bool {
+    (90_000..100_000).contains(&(uid % 100_000))
+}
+
+/// Per-user app id (`UserHandle.getAppId`).
+#[must_use]
+pub fn app_id(uid: u32) -> u32 {
+    uid % 100_000
+}
+
 /// `PackageManager.ACTION_REQUEST_PERMISSIONS`
 /// (`base/core/java/android/content/pm/PackageManager.java:4998`).
 pub const ACTION_REQUEST_PERMISSIONS: &str = "android.content.pm.action.REQUEST_PERMISSIONS";
@@ -380,6 +392,10 @@ pub struct PermissionStore {
     /// -> `Context.checkCallingPermission`), and only the package manager knows
     /// which package (and which install-time grants) a uid names.
     pub uid_grants: Vec<(i32, String, Vec<String>)>,
+    /// Verified active microG packages and their allowed location permissions:
+    /// `(uid, package, permissions)`. Empty unless a verified microG Session is
+    /// active.
+    pub microg_verified: Vec<(i32, String, Vec<String>)>,
 }
 
 impl PermissionStore {
@@ -402,6 +418,7 @@ impl PermissionStore {
             mutations: Vec::new(),
             dialogs: false,
             uid_grants: Vec::new(),
+            microg_verified: Vec::new(),
         }
     }
 
@@ -463,6 +480,9 @@ impl PermissionStore {
         permission: &str,
         declared: &[acos_apk::manifest::DeclaredPermission],
     ) -> bool {
+        if permission == crate::modules::gms::SEND_PERMISSION {
+            return false;
+        }
         if let Some(level) = permission_catalog::platform_protection_level(permission) {
             return (level & 0x0f) == 0;
         }
@@ -526,6 +546,32 @@ impl PermissionStore {
             ),
             background_permission: declared.background_permission.clone(),
         })
+    }
+
+    /// The `PermissionInfo.protectionLevel` bits for `permission`, using the
+    /// same metadata sources as `getPermissionInfo`: the dangerous platform
+    /// catalog and installed package declarations first, then the complete
+    /// platform protection-level table (normal/signature/appop permissions).
+    /// `None` means ACOS has no permission metadata for the name.
+    #[must_use]
+    pub fn permission_protection_level(&self, permission: &str) -> Option<i32> {
+        if let Some(info) = self.permission_description(permission) {
+            return Some(info.protection_level);
+        }
+        permission_catalog::platform_protection_level(permission)
+    }
+
+    /// True when the published UID table assigns `package` to `uid`. Used by
+    /// `IAppOpsService` to reject forged package names before answering a
+    /// check.
+    #[must_use]
+    pub fn package_belongs_to_uid(&self, uid: u32, package: &str) -> bool {
+        let Ok(uid) = i32::try_from(uid) else {
+            return false;
+        };
+        self.uid_grants
+            .iter()
+            .any(|(owner, name, _)| *owner == uid && name == package)
     }
 
     /// `IPermissionManager.getPermissionGroupInfo`: a platform group in AOSP's
@@ -704,6 +750,42 @@ impl PermissionStore {
         self.uid_grants = grants;
     }
 
+    /// Publish the verified active microG package table (cleared on detach).
+    pub fn set_microg_verified(&mut self, packages: Vec<(i32, String, Vec<String>)>) {
+        self.microg_verified = packages;
+    }
+
+    /// Resolve the single package that owns `uid` in the published UID table.
+    #[must_use]
+    pub fn package_for_uid(&self, uid: u32) -> Option<String> {
+        let owner = i32::try_from(uid).ok()?;
+        let mut packages = self
+            .uid_grants
+            .iter()
+            .filter(|(entry_uid, _, _)| *entry_uid == owner)
+            .map(|(_, package, _)| package);
+        let first = packages.next()?.clone();
+        if packages.any(|package| package != &first) {
+            return None;
+        }
+        Some(first)
+    }
+
+    /// Resolve the single UID that owns `package` in the published UID table.
+    #[must_use]
+    pub fn uid_for_package(&self, package: &str) -> Option<u32> {
+        let mut uids = self
+            .uid_grants
+            .iter()
+            .filter(|(_, name, _)| name == package)
+            .map(|(uid, _, _)| *uid);
+        let first = uids.next()?;
+        if uids.any(|uid| uid != first) {
+            return None;
+        }
+        u32::try_from(first).ok()
+    }
+
     /// `IPermissionManager.checkUidPermission(int uid, String permission, int
     /// deviceId)`: the grant **for a uid**, which is the question
     /// `Context.checkCallingPermission`/`Context.checkPermission` ask through
@@ -728,10 +810,37 @@ impl PermissionStore {
         if app_id == AID_ROOT || app_id == AID_SYSTEM {
             return PERMISSION_GRANTED;
         }
-        // Isolated processes (`AID_ISOLATED_START`..`AID_ISOLATED_END`) get no
-        // permissions.
-        if (99000..100000).contains(&app_id) {
+        if is_isolated_uid(uid) {
             return PERMISSION_DENIED;
+        }
+        if permission == crate::modules::gms::SEND_PERMISSION {
+            let synthetic_grant = self.uid_grants.iter().any(|(owner, package, grants)| {
+                *owner == uid as i32
+                    && package == crate::modules::gms::SYNTHETIC_PACKAGE
+                    && grants.iter().any(|name| name == permission)
+            });
+            return if synthetic_grant {
+                PERMISSION_GRANTED
+            } else {
+                PERMISSION_DENIED
+            };
+        }
+        if permission == crate::modules::gms::MICROG_BROKER_APPOPS_PERMISSION {
+            let verified = self.microg_verified.iter().any(|(verified_uid, package, allowed)| {
+                *verified_uid == uid as i32
+                    && crate::modules::gms::is_microg_verified_permission(package, permission)
+                    && allowed.iter().any(|name| name == permission)
+                    && self.uid_grants.iter().any(|(owner, name, grants)| {
+                        *owner == uid as i32
+                            && name == package
+                            && grants.iter().any(|name| name == permission)
+                    })
+            });
+            return if verified {
+                PERMISSION_GRANTED
+            } else {
+                PERMISSION_DENIED
+            };
         }
         let owned: Vec<&(i32, String, Vec<String>)> = self
             .uid_grants
@@ -746,12 +855,33 @@ impl PermissionStore {
             }
             return PERMISSION_DENIED;
         }
-        for (_, package, grants) in owned {
-            if package == &self.package {
-                if self.check(permission) == PERMISSION_GRANTED {
-                    return PERMISSION_GRANTED;
-                }
-            } else if grants.iter().any(|p| p == permission)
+        for (owner, package, grants) in owned {
+            if package == &self.package && self.check(permission) == PERMISSION_GRANTED {
+                return PERMISSION_GRANTED;
+            }
+            let explicit_denial = package == &self.package
+                && self
+                    .entries
+                    .get(permission)
+                    .is_some_and(|entry| !entry.granted);
+            let verified_microg_grant = crate::modules::gms::is_microg_verified_permission(
+                package,
+                permission,
+            ) && !explicit_denial
+                && grants.iter().any(|p| p == permission)
+                && self
+                    .microg_verified
+                    .iter()
+                    .any(|(uid, name, allowed)| {
+                        uid == owner
+                            && name == package
+                            && allowed.iter().any(|p| p == permission)
+                    });
+            if verified_microg_grant {
+                return PERMISSION_GRANTED;
+            }
+            if package != &self.package
+                && grants.iter().any(|p| p == permission)
                 && (!crate::pms::is_application_uid(app_id)
                     || Self::is_install_time_grantable(permission))
             {
@@ -759,6 +889,39 @@ impl PermissionStore {
             }
         }
         PERMISSION_DENIED
+    }
+
+    /// `ActivityManager.checkComponentPermission`: root/system pass, isolated
+    /// uids get nothing, the owning app always passes, a private component
+    /// denies other callers, and an optional required permission is checked
+    /// against the uid's grants.
+    #[must_use]
+    pub fn check_component_permission(
+        &self,
+        permission: Option<&str>,
+        uid: u32,
+        owning_uid: Option<u32>,
+        exported: bool,
+    ) -> i32 {
+        let app = app_id(uid);
+        if app == 0 || app == SYSTEM_UID {
+            return PERMISSION_GRANTED;
+        }
+        if is_isolated_uid(uid) {
+            return PERMISSION_DENIED;
+        }
+        if let Some(owner) = owning_uid {
+            if app == app_id(owner) {
+                return PERMISSION_GRANTED;
+            }
+        }
+        if !exported {
+            return PERMISSION_DENIED;
+        }
+        match permission.filter(|name| !name.is_empty()) {
+            None => PERMISSION_GRANTED,
+            Some(permission) => self.check_uid_permission(uid, permission),
+        }
     }
 
     /// `checkPermission`: the runtime table wins over the manifest.
@@ -1140,6 +1303,90 @@ mod tests {
         assert_eq!(
             uid_store.check_uid_permission(99_001, "android.permission.UPDATE_DEVICE_STATS"),
             PERMISSION_DENIED
+        );
+    }
+
+    #[test]
+    fn component_permission_follows_aosp_uid_owner_export_and_grant_rules() {
+        const PERM: &str = "com.acos.permission.RECEIVE";
+        let mut store = PermissionStore::for_package("com.acos.primary", &[]);
+        store.set_uid_grants(vec![
+            (0, "root".into(), vec![]),
+            (1000, "system".into(), vec![]),
+            (10_200, "com.acos.receiver".into(), vec![]),
+            (10_300, "com.acos.granted".into(), vec![PERM.into()]),
+            (10_301, "com.acos.denied".into(), vec![]),
+            (10_400, "com.acos.shared.one".into(), vec![PERM.into()]),
+            (10_400, "com.acos.shared.two".into(), vec![]),
+            (90_001, "com.acos.isolated".into(), vec![PERM.into()]),
+            (99_001, "com.acos.zygote".into(), vec![PERM.into()]),
+        ]);
+
+        for uid in [0, 100_000, 1000, 1_001_000] {
+            assert_eq!(
+                store.check_component_permission(Some("missing"), uid, Some(10_200), false),
+                PERMISSION_GRANTED,
+                "root/system app id {uid} passes"
+            );
+        }
+        for uid in [90_001, 99_001, 100_000 + 90_001, 100_000 + 99_001] {
+            assert_eq!(
+                store.check_component_permission(Some(PERM), uid, Some(uid), true),
+                PERMISSION_DENIED,
+                "isolated/app-zygote uid {uid} is denied even as owner"
+            );
+        }
+        assert_eq!(
+            store.check_component_permission(Some("missing"), 10_200, Some(10_200), false),
+            PERMISSION_GRANTED,
+            "owning app id passes private and unpermissioned checks"
+        );
+        assert_eq!(
+            store.check_component_permission(None, 110_200, Some(10_200), false),
+            PERMISSION_GRANTED,
+            "same app id in another user passes"
+        );
+        for permission in [None, Some(""), Some(PERM), Some("missing")] {
+            assert_eq!(
+                store.check_component_permission(permission, 10_300, Some(10_200), false),
+                PERMISSION_DENIED,
+                "private receiver denies a different app id"
+            );
+        }
+        assert_eq!(
+            store.check_component_permission(None, 10_301, Some(10_200), true),
+            PERMISSION_GRANTED,
+            "exported receiver without permission is open"
+        );
+        assert_eq!(
+            store.check_component_permission(Some(""), 10_301, Some(10_200), true),
+            PERMISSION_GRANTED,
+            "empty permission is treated as absent"
+        );
+        assert_eq!(
+            store.check_component_permission(Some(PERM), 10_300, Some(10_200), true),
+            PERMISSION_GRANTED,
+            "exported receiver accepts a holder of its permission"
+        );
+        assert_eq!(
+            store.check_component_permission(Some(PERM), 10_301, Some(10_200), true),
+            PERMISSION_DENIED,
+            "exported receiver denies a sender without the permission"
+        );
+        assert_eq!(
+            store.check_component_permission(Some(PERM), 10_400, Some(10_200), true),
+            PERMISSION_GRANTED,
+            "any package grant on a shared uid satisfies the check"
+        );
+        assert_eq!(
+            store.check_component_permission(Some("missing"), 10_400, Some(10_200), true),
+            PERMISSION_DENIED,
+            "a shared uid does not inherit another permission"
+        );
+        assert_eq!(
+            store.check_component_permission(Some(PERM), 10_500, Some(10_200), true),
+            PERMISSION_DENIED,
+            "unknown uid without a grant is denied"
         );
     }
 }

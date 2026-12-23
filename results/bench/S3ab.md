@@ -1,6 +1,6 @@
 # S3ab — the two reset/relaunch defects from S3 (S3a, S3b): final report
 
-**Branch:** `fix-s3ab-reset` (off `main` `6301c06`)
+**Branch:** `fix-s3ab-reset` (off `main` `80ed2b7`)
 **Date:** 2026-11-14
 **Final binary:** `.cache/s3ab-target/release/acos`
 sha256 `6a758637203350e9b981aa8c0caf6fb9145193a8b9c4ceac59917b05471dfd98`

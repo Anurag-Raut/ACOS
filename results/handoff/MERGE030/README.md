@@ -1,7 +1,7 @@
 # MERGE030 — v0.4.0 integration (modules ← main/v0.3.0)
 
-Branch `merge030` from `modules` @ `7ad8dcb0`; merged `main` @ `02421e17` (v0.3.0).
-Merge base `3c2e0750`. 115 commits from main, 190 from modules, **45 conflicted files**.
+Branch `merge030` from `modules` @ `e8fea836`; merged `main` @ `5ffb773f` (v0.3.0).
+Merge base `5789a68c`. 115 commits from main, 190 from modules, **45 conflicted files**.
 
 ## Status: PARTIAL
 
@@ -13,11 +13,11 @@ is the known "real network arms need pasta" environment arm.
 
 ## Commits on `merge030`
 
-- `3e8daac7` merge main (v0.3.0) into modules — one implementation per seam, schemas
+- `412d06c6` merge main (v0.3.0) into modules — one implementation per seam, schemas
   regenerated, handoff README + evidence.
-- `62792fd4` probe-sample staleness per process (SETTLE5 evidence), capabilities reply
+- `67f4e83a` probe-sample staleness per process (SETTLE5 evidence), capabilities reply
   cap keeps `commands[]`, capabilities schema accepts `session_id`, LaunchMain brace.
-- `7fe7cd57` policy focus stays with the layer stack; ATMS launch/resume items are
+- `9a3ca90e` policy focus stays with the layer stack; ATMS launch/resume items are
   replays for an already-live record (merged lifecycle model).
 - (HEAD after the ART fixes: see `git log --oneline modules..merge030`.)
 

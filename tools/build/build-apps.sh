@@ -38,7 +38,7 @@
 # emulator is ever started here.
 set -euo pipefail
 
-SDK="${ANDROID_HOME:-/home/user/Android/Sdk}"
+SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
 BUILD_TOOLS_VERSION="${BUILD_TOOLS_VERSION:-35.0.0}"
 BT="$SDK/build-tools/$BUILD_TOOLS_VERSION"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
@@ -201,6 +201,18 @@ build_media_playback_probe() {
     fi
 }
 
+build_time_probe() {
+    local jni_work="$BUILD_DIR/time-probe-jni"
+    rm -rf "$jni_work"
+    mkdir -p "$jni_work/x86_64" "$jni_work/arm64-v8a"
+    echo "build-apps: [time-probe] compiling native libs"
+    "$NDK_BIN/x86_64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$jni_work/x86_64/libtimeprobe.so" "$APPS_DIR/time-probe/jni/timeprobe.c"
+    "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+        -o "$jni_work/arm64-v8a/libtimeprobe.so" "$APPS_DIR/time-probe/jni/timeprobe.c"
+    build_apk time-probe "$jni_work:lib"
+}
+
 # K5b: `ACOS_APP_ONLY="a b"` builds just the named fixtures, so one app can be
 # iterated without rebuilding the whole corpus.
 if [ -n "${ACOS_APP_ONLY:-}" ]; then
@@ -215,6 +227,8 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             build_media_playback_probe targeted
         elif [ "$app" = "camerax-probe" ]; then
             "$ROOT/tools/build/build-camerax-probe.sh"
+        elif [ "$app" = "time-probe" ]; then
+            build_time_probe
         else
             build_apk "$app"
         fi
@@ -239,6 +253,9 @@ echo "build-apps: [hello-jni] compiling native libs"
 "$NDK_BIN/aarch64-linux-android26-clang" -shared -fPIC -O2 \
     -o "$JNI_WORK/arm64-v8a/libhellojni.so" "$APPS_DIR/hello-jni/jni/hello-jni.c"
 build_apk hello-jni "$JNI_WORK:lib"
+
+# --- time-probe --------------------------------------------------------------
+build_time_probe
 
 # --- native-hello ------------------------------------------------------------
 # Java Application calls a bundled libnativehello.so from onCreate (String,
@@ -302,7 +319,7 @@ for app in counter tree-cap widget-gallery todo-list multi-activity two-activity
            hw-bitmap-probe thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
            notif-perm-probe permissioncontroller perm-probe systemui \
            launcher settings settings-probe launch-extras-probe jobs-probe crash-button \
-           theme-probe theme-config-probe prefs-seed; do
+           theme-probe theme-config-probe emu-config-probe prefs-seed; do
     build_apk "$app"
 done
 
@@ -389,6 +406,9 @@ build_apk scroll-list
 # EditText (whose focus raises the soft input) are the two layers above the
 # Activity. `scenarios/back-layers.yaml` asserts which layer consumed Back.
 build_apk back-layers
+# slow-first-frame opens an Activity whose first draw takes 400 ms, below an
+# application overlay: the settle must wait for that window's own frame.
+build_apk slow-first-frame
 build_apk modal-forward
 # tap-targets is the REL3E input-handling fixture: a non-clickable label whose
 # clickable switch sits beside it (a tap there is a press the app never
@@ -412,6 +432,7 @@ build_apk touch-probe
 # https://example.com; the status code (or the exception class) goes into a
 # TextView, plus the ConnectivityManager report.
 build_apk net-check
+build_apk net-speed-probe
 build_apk net-loopback-probe
 build_apk net-no-internet-probe
 build_apk battery-off-probe
@@ -425,6 +446,10 @@ build_apk keystore-probe
 # Play Services client makes with GMS absent, plus controls on its own service,
 # receiver and signing certificate.
 build_apk gms-probe
+# gms-fcm-probe is the framework-only FCM token probe: binds the synthetic
+# com.google.android.gms REGISTER service and exercises IMessenger token, token
+# change and delete replies.
+build_apk gms-fcm-probe
 
 # SPIKE-WV (ADR-0031 gate, research/spike-wv/): webview-probe creates a real
 # android.webkit.WebView and reports the exact outcome (uid, hasSystemFeature,

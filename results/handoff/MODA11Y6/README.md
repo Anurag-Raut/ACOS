@@ -1,6 +1,6 @@
 # MODA11Y6 — the `getWindows`-after-overlay "deadlock", the capability gate, gestures and screenshots
 
-Branch `moda11y6` (from `modules` = `9eb1b8ee`, i.e. MODA11Y5 + MODNOTIF5), 2026-11-16.
+Branch `moda11y6` (from `modules` = `017a2166`, i.e. MODA11Y5 + MODNOTIF5), 2026-11-16.
 Worktree `.t3/worktrees/acos/t3-2c775ebe-044d741e708e27d8`.
 
 ## Status
@@ -268,7 +268,7 @@ crates/acos-services/tests/moda11y3_windows.rs (updated)
   is why they must.
 ```
 
-### Post-merge re-run (branch `modules` @ `46831a9e`)
+### Post-merge re-run (branch `modules` @ `7ef6198c`)
 
 `git merge modules` brought MODLOC2/MODLOC3 (deadline-driven peer idle turn,
 location module, short runtime dir in tests). The re-run after the merge still

@@ -1,13 +1,13 @@
 # MERGE040C — backsettle + wvtail into `modules`
 
-Branch `merge040c` from `modules` @ `c1f08344` (MERGE040B + MERGEFIX2 + sysui4).
+Branch `merge040c` from `modules` @ `a0f46be5` (MERGE040B + MERGEFIX2 + sysui4).
 One commit per track. This file is the conflict table + intent, then the
 evidence trim the brief asked for, then the verification.
 
 ```
-c1f08344 modules (MERGE040B)                            <- base
-9a5a7c65 MERGE040C(1/2) backsettle bc8fae6e  (squashed, one parent)
-c4d213a0 MERGE040C(2/2) wvtail     75bfb6d4  (merge commit, base 0faabef0)  <- HEAD
+a0f46be5 modules (MERGE040B)                            <- base
+2f7d19b8 MERGE040C(1/2) backsettle bc8fae6e  (squashed, one parent)
+e6cecf1e MERGE040C(2/2) wvtail     6f071b13  (merge commit, base f713d064)  <- HEAD
 ```
 
 `cargo check --workspace --all-targets`: green after each
@@ -20,7 +20,7 @@ c4d213a0 MERGE040C(2/2) wvtail     75bfb6d4  (merge commit, base 0faabef0)  <- H
 `git merge --squash backsettle` auto-merged all five files. The squash is the
 point: backsettle's history adds ~157 MB of raw matrix frames and deletes them
 again (`5f6553be`), so a merge commit would drag that history into `modules`.
-The squashed commit has **one** parent (`c1f08344`), its tree has **no**
+The squashed commit has **one** parent (`a0f46be5`), its tree has **no**
 `results/handoff/BACKSETTLE/matrix/` directory, and nothing in it is over 5 MB
 (§2).
 
@@ -49,7 +49,7 @@ restart" (theirs). Kept **both**, ours first (they are chronological and
 independent; neither supersedes the other).
 
 Everything else auto-merged. The one place that needed a decision was the tap
-path, and the decision is **MERGE040B's `659e224d` stands**: one tap/ack
+path, and the decision is **MERGE040B's `6827d532` stands**: one tap/ack
 implementation.
 
 `crates/acos-webview/src/view.rs` is the file MERGE040B had to cut back to one

@@ -1,7 +1,7 @@
 # PERF-REL3 — frame-lattice-aware fast-settle measurement, and the v0.2.1 launch A/B
 
 Status: (1) and (2) done and tested; (3) done for the launch question (verdict: noise);
-(3b) the manifest parse cost is not measured (see the end). Branch `perf-rel3`, base 52beccf
+(3b) the manifest parse cost is not measured (see the end). Branch `perf-rel3`, base 42f9cce
 (int-021, the v0.2.1 candidate).
 
 ## 1. Lattice-aware bench output
@@ -32,7 +32,7 @@ Sample count: `--fast-reps N` (or `ACOS_BENCH_FAST_REPS`), default **40 per rep*
 metrics; `--reps` keeps its meaning for every other metric (20). `--quick` keeps 8 fast samples so
 the CI subset stays under its 5-minute budget.
 
-**Measured cost of 40 vs 20 fast samples** (one latency rep, 52beccf, `.cache/run-smoke40`,
+**Measured cost of 40 vs 20 fast samples** (one latency rep, 42f9cce, `.cache/run-smoke40`,
 `checks.mode_wall_s`, extra = fast-loop wall / 41 x 20 extra samples):
 
 | mode | strict 20 samples | fast 40 samples | extra wall for 20 more |
@@ -99,8 +99,8 @@ the binary):
 
 | arm | source | binary sha256 | reps x samples |
 |---|---|---|---:|
-| main74e4ee9 | 74e4ee9 built in `.cache/wt-main74` (`strings` shows only that worktree: 38 refs) | `2b193e8f9002…` | 3 x 40 = 120 |
-| cand52beccf | 52beccf built in this worktree (`.cache/perf-target`) | `fb143e043bd5…` | 3 x 40 = 120 |
+| main74e4ee9 | 8cd4bf9 built in `.cache/wt-main74` (`strings` shows only that worktree: 38 refs) | `2b193e8f9002…` | 3 x 40 = 120 |
+| cand52beccf | 42f9cce built in this worktree (`.cache/perf-target`) | `fb143e043bd5…` | 3 x 40 = 120 |
 
 Interleaved `ACOS_BENCH_TASK=PERF-REL3 tools/bench/acos-bench.sh --reps 1 --groups
 "a:latency:8G:300" --no-build` in the order cand, main, cand, main, (cand), main — one lock
@@ -149,12 +149,12 @@ rel3-int tap-visibility work, not the candidate's launch path.
 
 **No bisect was needed** (a bisect would have started from int-021's merges: test-launch-hang-cold,
 abi-gate, settle-se2-content-stable, zygote-prod-1, art-rotate-1, rn-tap-visibility,
-screenshot-compress, fb4-artifacts). 74e4ee9 is an ancestor of 52beccf (72 commits), so if the
+screenshot-compress, fb4-artifacts). 8cd4bf9 is an ancestor of 42f9cce (72 commits), so if the
 launch shift had been real the bisect range would have been those 72 commits.
 
 ### 3b. REL3b manifest parse cost on the launch path -- measured, cached
 
-Track PERF-REL3b, branch `perf-rel3b` from 477e99c (main v0.2.1). Commit `39876dfa`.
+Track PERF-REL3b, branch `perf-rel3b` from 352c79c (main v0.2.1). Commit `07ba512e`.
 
 **Call sites on the default ART launch path** (`acos launch --engine art`, `until =
 application-created`, no `--activity`): five `Apk::open` calls per launch:
@@ -206,11 +206,11 @@ RefApp. Full `cargo test --release -p acos-services` passes (EXIT 0), run throug
 
 **A/B (M4 launch, cache vs base):** interleaved `ACOS_BENCH_TASK=PERF-REL3b tools/bench/acos-bench.sh
 --reps 1 --groups "a:latency:8G:300"`, order cand, base, cand, base (two reps per arm,
-`results/bench/perf-rel3b/ab-run-status.txt`). Binaries: cand `af9a5da5...` (39876dfa), base
-`40673a49...` (477e99c), built in separate target dirs; compile paths checked (cand strings reference
+`results/bench/perf-rel3b/ab-run-status.txt`). Binaries: cand `af9a5da5...` (07ba512e), base
+`40673a49...` (352c79c), built in separate target dirs; compile paths checked (cand strings reference
 only `wt-perf`, base only `perf-base`). `results/bench/perf-rel3b/ab-compare-m4.txt`:
 
-| metric | base 477e99c | cand 39876dfa | delta | verdict |
+| metric | base 352c79c | cand 07ba512e | delta | verdict |
 |---|---:|---:|---:|---|
 | M4 launch fast, old gate (median of per-rep p50s) | 163.01 ms | 162.87 ms | -0.1% | within-noise |
 | M4 launch fast, pooled 5 %-trimmed mean (n 80/80) | 162.74 ms | 161.89 ms | -0.5% | within-noise |
@@ -241,7 +241,7 @@ regression. Not merged into main.
 
 ```
 # arm binaries (both under this worktree; compile paths checked with strings)
-git worktree add .cache/wt-main74 74e4ee9
+git worktree add .cache/wt-main74 8cd4bf9
 CARGO_TARGET_DIR=$PWD/.cache/main74-target tools/guarded.sh --mem 14G --vmem 40000000 \
   --time 1500 -- cargo build --release --offline --manifest-path .cache/wt-main74/Cargo.toml \
   -p acos-cli -p acos-art
@@ -263,11 +263,11 @@ improvement.)
 ### 3c. PERF-REL3c: one APK open per launch, test-skip fix
 
 Track PERF-REL3c, branch `perf-rel3b` (not merged into main). Commits on `perf-rel3b`:
-`421ed4d7` (TESTSKIP fix) and `a0aad161` (one open per launch). Evidence: `results/bench/perf-rel3c/`.
+`c5ae5915` (TESTSKIP fix) and `c911e862` (one open per launch). Evidence: `results/bench/perf-rel3c/`.
 
 **(1) Correctness before and after the launch-path change**
 
-| check | before (dd906863) | after (a0aad161) |
+| check | before (72c3083d) | after (c911e862) |
 |---|---|---|
 | ART corpus `acos-art verify` (27 programs, run-exclusive) | 27 pass, 0 fail, 1 skipped, 0 fatal logs | 27 pass, 0 fail, 1 skipped, 0 fatal logs (`corpus-before.log`, `corpus-after.log`) |
 | gate `v2-art-counter` `--engine art` | pass | pass |
@@ -282,7 +282,7 @@ same one the baseline records.
 * Root cause: the paths were crate-relative (`fixtures/...`, `.cache/refapp/refapp-x86_64-debug.apk`), and `cargo test`
   runs with the crate as cwd. The RefApp path also named a file that does not exist (the debug APK is
   `refapp-dev-9feffd2-x86_64.apk`), so both halves were `if is_file()` no-ops. The test passed with zero assertions.
-* Fix (`421ed4d7`): paths resolve from `CARGO_MANIFEST_DIR/../..`. The counter fixture is required and panics
+* Fix (`c5ae5915`): paths resolve from `CARGO_MANIFEST_DIR/../..`. The counter fixture is required and panics
   with its path when absent (`fixtures/build` is gitignored). The RefApp APK is optional: when absent the test prints
   `SKIP ... (RefApp half): <path> is absent; documented environment gap` and returns. The path is now the real
   release APK, `.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk`.
@@ -291,11 +291,11 @@ same one the baseline records.
   files (~70 MB), so it is large by the native threshold. The test now asserts that shape (`dex_count == 1`,
   `native_bytes >= 64 MiB`, `resume_ms == RESUME_MS_LARGE`). No threshold changed.
 * Same class of bug in `tests/apk_facts_cache.rs` (`SKIP apk_facts_cache: fixtures missing` returned green). It now
-  asserts the fixture (`a0aad161`).
+  asserts the fixture (`c911e862`).
 * Result: `real_apks_resolve_like_aapt2_could_not` runs both halves and passes; no SKIP line is printed when the
   APK is present (`testskip-after.log`).
 
-**(3) One APK open per launch (`a0aad161`)**
+**(3) One APK open per launch (`c911e862`)**
 
 Before this change, `acos-art launch` (`launch::launch`) opened the source APK through four independent paths:
 * `native_libs::install` (`Apk::open`, extraction);
@@ -304,10 +304,10 @@ Before this change, `acos-art launch` (`launch::launch`) opened the source APK t
 * the config-change lookup, which read the **staged** copy in the per-run directory. That path is new on every
   launch, so it is a cache miss and an open on every launch, warm or cold.
 
-Counted from the code at `dd906863`: **4 opens cold, 3 opens warm** (warm = daemon, facts already cached). Each
+Counted from the code at `72c3083d`: **4 opens cold, 3 opens warm** (warm = daemon, facts already cached). Each
 open of the 115 MB RefApp release APK is ~61 ms (`manifest-timing-100-after.log`).
 
-After `a0aad161`: **1 open** per launch, cold and warm.
+After `c911e862`: **1 open** per launch, cold and warm.
 * `apk_facts::open_shared(path)` returns `Arc<Apk>`. The cache holds a `Weak`, so the bytes live only as long as the
   launch holds the `Arc`. The cache keeps facts (kilobytes), never bytes.
 * `apk_facts::prime_from(path, &apk)` derives the facts from the open the launch already holds, so the later
@@ -344,17 +344,17 @@ Limits of the measurement:
 * In `acos-art session` (`session::session`) the launcher is still resolved through `apk_activity` with its own open.
   That path is not the `launch` path this track measures, and it is left as is.
 
-**(4) M4 A/B vs 477e99c: no regression** (2 reps per arm, interleaved cand, base, cand, base;
+**(4) M4 A/B vs 352c79c: no regression** (2 reps per arm, interleaved cand, base, cand, base;
 `ACOS_BENCH_TASK=PERF-REL3c tools/bench/acos-bench.sh --reps 1 --groups "a:latency:8G:300" --no-build`, each rep
 its own lock acquisition; `results/bench/perf-rel3c/ab-m4.txt`, raw runs in `results/bench/perf-rel3c/ab/`)
 
-* Arms: base = `477e99c` built in a linked worktree with its own target (binary sha256 `ccc43f31…`; compile paths
-  checked: only `wt-base477` strings). Cand = `a0aad161` (binary sha256 `255440b3…`; only `wt-perf` strings).
+* Arms: base = `352c79c` built in a linked worktree with its own target (binary sha256 `ccc43f31…`; compile paths
+  checked: only `wt-base477` strings). Cand = `c911e862` (binary sha256 `255440b3…`; only `wt-perf` strings).
   The `commit` field in each bench JSON is the checkout's HEAD for every arm, so the binary hash is the arm's
   identity. The base worktree and its target were deleted after the runs.
 * `ab-compare.py`, M4 (counter fixture, the bench's launch):
 
-| metric | base 477e99c | cand a0aad161 | delta | verdict |
+| metric | base 352c79c | cand c911e862 | delta | verdict |
 |---|---:|---:|---:|---|
 | M4 warm launch fast, old gate (median of per-rep p50s) | 168.83 ms | 162.73 ms | -3.6 % | within-noise |
 | M4 warm launch fast, pooled 5 %-trimmed mean (n 80/80) | 163.73 ms | 164.54 ms | +0.5 % | within-noise |

@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Branch | `feat/metrics-regression-suite` |
-| Base | `main` `d6ed4a02a` |
+| Base | `main` `31c132eef` |
 | Scope | Deterministic frozen suite inputs, agent-efficiency suite, statistical comparison engine, unified metrics runner, markdown release renderer, docs/tests, review-fix hardening |
 | New code tests | `test-metrics-compare.py` 65 passed / 0 failed; `test-agent-efficiency.py` 65 passed / 0 failed |
 | Deterministic fixture rebuild | 72/72 APK hashes byte-identical across a full clean rebuild (output directory deleted between builds; includes `webview-provider.apk`); all 31 entries in `scenarios/suite/frozen-inputs.json` match |

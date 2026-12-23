@@ -1,4 +1,4 @@
-# MPROC3 status (branch `mproc3`, base `mproc2` @ `09dadf85`)
+# MPROC3 status (branch `mproc3`, base `mproc2` @ `3108753a`)
 
 **Step 3c's peer layer is done, tested and committed. Steps 3b and 4 are not
 started, and 3c has no real two-process ART proof yet (it needs 3b's spawn).**

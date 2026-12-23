@@ -80,6 +80,7 @@ pub fn map_art_code(code: &str) -> ErrorCode {
         // names the refused module and the allowed alternative; the caller
         // asked for something the session cannot do, so it is INVALID_ARGUMENT.
         "SERVICE_MODULE_REJECTED" => ErrorCode::InvalidArgument,
+        "GUEST_TIME_FAILED" | "GUEST_CONFIG_FAILED" => ErrorCode::InvalidArgument,
         "CONSTRAINT_UNSATISFIED" => ErrorCode::AssertionFailed,
         // A tombstoned name: the interface exists but its module is off.
         "SERVICE_MODULE_UNAVAILABLE" | "HOME_UNAVAILABLE" => ErrorCode::UnsupportedAndroidApi,
@@ -1069,6 +1070,8 @@ mod tests {
             ("NO_FRESH_FRAME", ErrorCode::NoFreshFrame),
             ("ART_FATAL_CHECK", ErrorCode::AppCrashed),
             ("BAD_REQUEST", ErrorCode::InvalidArgument),
+            ("GUEST_TIME_FAILED", ErrorCode::InvalidArgument),
+            ("GUEST_CONFIG_FAILED", ErrorCode::InvalidArgument),
             ("INPUT_NOT_HANDLED", ErrorCode::InputNotHandled),
             ("START_NOT_FOUND", ErrorCode::InvalidArgument),
             ("PICKER_REQUESTER_GONE", ErrorCode::InvalidArgument),

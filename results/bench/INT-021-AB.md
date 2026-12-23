@@ -1,8 +1,8 @@
-# v0.2.1 A/B: int-021 vs main 74e4ee9 (v0.2.0) — 2026-11-15
+# v0.2.1 A/B: int-021 vs main 8cd4bf9 (v0.2.0) — 2026-11-15
 
 Interleaved `acos-bench.sh --reps 1 --groups "a:latency:8G:300"`. Main arm built in place in
-`.cache/wt-abmain3` at 74e4ee9 (compile paths checked with `strings`). Candidate: 3 reps at a3ce9f2
-(before RNTAP/SHOTZ/FB4), 5 reps at 52beccf (final code before the version bump); main 9 reps.
+`.cache/wt-abmain3` at 8cd4bf9 (compile paths checked with `strings`). Candidate: 3 reps at 701b760
+(before RNTAP/SHOTZ/FB4), 5 reps at 42f9cce (final code before the version bump); main 9 reps.
 Comparison: `tools/bench/ab-compare.py` (PERF-REL3; these JSONs predate raw samples, so the old gate only).
 
 | metric | main (n=9) | v0.2.1 (n=5) | Δ | verdict |
@@ -20,7 +20,7 @@ Comparison: `tools/bench/ab-compare.py` (PERF-REL3; these JSONs predate raw samp
 No regression under either gate (ADR-0028). One candidate rep ran at host load 11.75 (other agents);
 it is included.
 
-Correctness on the final commit (3d492e0 + lock): all crate tests green (protocol 77, apk 47, wm 88,
+Correctness on the final commit (c33dafb + lock): all crate tests green (protocol 77, apk 47, wm 88,
 cli 203, services 334, verify 117, mcp 102, vm 214, runtime 116, art 186); 15 gates exactly as
 expected; RefApp 5 flows pass + 5 negatives ASSERTION_FAILED; GR4 4 + 4 (one gr4-recognition
 GUEST_EXITED "guest ended before first live frame (exit 0)" under load, 2/2 reruns pass — flake

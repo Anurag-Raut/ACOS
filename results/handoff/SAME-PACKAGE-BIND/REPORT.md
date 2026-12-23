@@ -1,6 +1,6 @@
 # SAME-PACKAGE-BIND report
 
-Branch `fix/same-package-bind`, base `origin/main` (68d3d5b3a).
+Branch `fix/same-package-bind`, base `origin/main` (13245bebb).
 
 ## Reported bug
 

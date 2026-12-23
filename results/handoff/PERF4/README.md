@@ -1,7 +1,7 @@
 # PERF4 — v0.3.0 M8 tap→settled regression: cause, fix, evidence
 
-Branch `perf4` from `rel-030` (`5a912d4b`, the RELGATE2 tree), merged with
-`rel-030` at `a46fcbae` (LOOPERWAKE `381ec7ad`, GATEFIX `8f8919f4`) before the
+Branch `perf4` from `rel-030` (`dfe80541`, the RELGATE2 tree), merged with
+`rel-030` at `7f11b018` (LOOPERWAKE `416d5601`, GATEFIX `a595bc89`) before the
 final numbers. Worktree
 `/home/user/.t3/worktrees/acos/t3-5cf7912d-cec9a432baa8a011`.
 
@@ -70,7 +70,7 @@ that describes it is parsed.
 Suspects ruled out by measurement: the ack bookkeeping (`ack_ms` 5 in both arms,
 and `InputHost::collect` finishes in 5.07 ms in both, `tap-split-v022.txt` vs
 `tap-split-rel030.txt`); the hit-test / `input.target` and the MERGE3I3
-precedence code (all host-side after the bind, and the diff at `e4fb2424` is at
+precedence code (all host-side after the bind, and the diff at `d6d35897` is at
 parity with v0.2.2 in the same slot); the delivery wake (REL3I3) — the peer loop
 wakes on the frame fd, and the guest's own FINISHED latency is identical in both
 arms; `UnhandledSettleGate` (strict-only, never on a fast tap).
@@ -163,8 +163,8 @@ diff to name the mapping (one ART run, ~1 min), not a code hunt.
 * Indicative A/B: `05-ab-strict-cadence/` (2 reps, the shipped variant) and
   `03-ab/` (5 reps, the eager-strict variant), both ADR-0028 sample counts, one
   shared slot per acquisition.
-* `rel-030` was merged twice before the final numbers: `381ec7ad` (LOOPERWAKE) and
-  `8f8919f4` (GATEFIX). GATEFIX's settle change is the launch first-frame wait
+* `rel-030` was merged twice before the final numbers: `416d5601` (LOOPERWAKE) and
+  `a595bc89` (GATEFIX). GATEFIX's settle change is the launch first-frame wait
   (`crates/acos-cli/src/engine/art.rs`: `first_frame_placeholder_verdict` +
   `window_spent`), which no action path reaches: `acos_tap` goes
   `ArtSession` → `wait_for_settled_observation` and never runs a first-frame

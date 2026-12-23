@@ -2,7 +2,7 @@
 
 ## Symptom
 
-`scenarios/hello-views.yaml` failed 3/3 on `origin/main` (`68d3d5b3a`). Step 23 is the first
+`scenarios/hello-views.yaml` failed 3/3 on `origin/main` (`13245bebb`). Step 23 is the first
 Back (`key: back`, `settle: content`) after the two rotations. Its tree request answered:
 
 ```
@@ -22,16 +22,16 @@ longer up. The scenario assumed it was.
 
 ## Bisect
 
-The scenario file has not changed since `9a5a7c653` (MERGE040C backsettle, 2026-11-18), so
+The scenario file has not changed since `2f7d19b89` (MERGE040C backsettle, 2026-11-18), so
 the scenario is the same at every point below (main's copy was used for every probe).
 
 | commit | result |
 |---|---|
-| `7dd03e50d` (parent of REFAPPBACK3, with the later FLAKEFIX `acos-art` changes applied so the old tree runs on today's shared sysroot) | **pass**, 28 steps |
-| `a427e5198` REFAPPBACK3 (same FLAKEFIX patch) | **fail**, `NO_FRESH_FRAME` at step 23 |
+| `524d28b25` (parent of REFAPPBACK3, with the later FLAKEFIX `acos-art` changes applied so the old tree runs on today's shared sysroot) | **pass**, 28 steps |
+| `38711f824` REFAPPBACK3 (same FLAKEFIX patch) | **fail**, `NO_FRESH_FRAME` at step 23 |
 | `v0.4.0`, `v0.4.1`, `v0.6.3`, `v0.6.4`, `origin/main` | **fail**, same step, same error |
 
-So the breaking commit is `a427e5198` "REFAPPBACK3: hide stale soft input on non-editor
+So the breaking commit is `38711f824` "REFAPPBACK3: hide stale soft input on non-editor
 window focus change (AOSP ImeVisibilityStateComputer)", 2026-11-19. It first shipped in
 v0.4.0. The tags v0.6.3 and v0.6.4 were already red; this is not a v0.6.4..main regression
 (multiwindow, media M4a, jobs and battery commits are not involved).

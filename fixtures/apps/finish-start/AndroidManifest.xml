@@ -19,6 +19,9 @@
             </intent-filter>
         </activity>
         <activity
+            android:name=".UpgradeActivity"
+            android:exported="false" />
+        <activity
             android:name=".HomeActivity"
             android:exported="false" />
     </application>

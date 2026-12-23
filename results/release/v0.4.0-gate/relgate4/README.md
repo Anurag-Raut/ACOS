@@ -1,8 +1,8 @@
 # RELGATE4 — v0.4.0 release gate (evidence only)
 
 Worktree `/home/user/.t3/worktrees/acos/t3-f4bcc4d4-5c49b0ef4f83b639`, branch
-`relgate4` created from `origin/modules` HEAD **`afad66858`** with
-`relnotes2h` (`ba8703acc`, docs-only draft refresh) merged at `548926461`.
+`relgate4` created from `origin/modules` HEAD **`4f4e18a9f`** with
+`relnotes2h` (`736555923`, docs-only draft refresh) merged at `548926461`.
 **No product code, tests, or scenarios were changed by this pass**; this
 directory is evidence only. Version was not bumped, no tag was created,
 `~/.local` was never touched, `~/Projects/refapp` was never modified, and the
@@ -43,7 +43,7 @@ installer task).**
 | 4 | 20 RefApp rows + `refapp-word-lookup` (Back & Close), fresh dir per row | **PASS** (`21/21` as declared, `fresh-check` `findings 0`) | `04-refapp/` |
 | 5 | Conformance kit (`module_kit` + `modules_doc`) + 38 module proof scenarios (incl. `net-https-proof` & `modfill-wifi-network-real`) | **PASS** (kit 22/22; scenarios 37/38 first pass + `location-probe` 5/5 on rerun — known intermittent launch flake) | `05-modules/` |
 | 6 | Stock emulator comparison (`emu_gate.py` incl. `install` phase + live `n1-warm-tree`) | **PASS** (`12` metrics compared, **0 worse** for ACOS; 0 `qemu-system` processes left) | `06-emubench/` |
-| 7 | Interleaved A/B v0.3.0 (`02421e17b`) vs RC (`afad66858`), 3 reps `--exclusive` | **PASS** (**0 lattice regressions > 5 %**; M4 fast trimmed +1.6 % with −21 pp slot shift that trips old non-lattice p50 at +9.0 %; CPU & memory all within-noise) | `07-ab/` |
+| 7 | Interleaved A/B v0.3.0 (`5ffb773fa`) vs RC (`4f4e18a9f`), 3 reps `--exclusive` | **PASS** (**0 lattice regressions > 5 %**; M4 fast trimmed +1.6 % with −21 pp slot shift that trips old non-lattice p50 at +9.0 %; CPU & memory all within-noise) | `07-ab/` |
 | 8 | Installed-prefix smoke (`tools/release/install.sh` into private temp prefix) | **FAIL** (runtime checks all PASS, but `libexec/pasta` ships with **no licence file and no source note** in the prefix) | `08-install/` |
 
 ---
@@ -248,8 +248,8 @@ Comparison vs v0.3.0 (RELGATE3):
 
 | arm | source | binary sha256 |
 |---|---|---|
-| A | tag `v0.3.0` (`02421e17b`), `git archive` → `.cache/rg4-v030/src`, own target dir | `567aee7a86cb7d95…` |
-| B | v0.4.0 RC (`origin/modules` `afad66858` + `relnotes2h`), `.cache/rg4-target` | `0a39e118d8113448…` |
+| A | tag `v0.3.0` (`5ffb773fa`), `git archive` → `.cache/rg4-v030/src`, own target dir | `567aee7a86cb7d95…` |
+| B | v0.4.0 RC (`origin/modules` `4f4e18a9f` + `relnotes2h`), `.cache/rg4-target` | `0a39e118d8113448…` |
 
 Method (identical to RELGATE3): interleaved per rep — A latency+cold, A memory,
 B latency+cold, B memory; `--reps 20 --fast-reps 40 --animations on`; one

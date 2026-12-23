@@ -1160,7 +1160,13 @@ pub fn transact(
             let result_code = args.get(code_i).map(Arg::int).unwrap_or(0);
             let result_data = args.get(data_i).and_then(Arg::string).map(str::to_string);
             let count = state
-                .broadcast(&intent, result_to, result_code, result_data)
+                .broadcast(
+                    &intent,
+                    result_to,
+                    result_code,
+                    result_data,
+                    &acos_services::ams::BroadcastSender::system(),
+                )
                 .map_err(err)?;
             reply.write_int32(count);
             Ok(Vec::new())

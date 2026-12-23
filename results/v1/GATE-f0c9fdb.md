@@ -1,11 +1,11 @@
-# V1 gate — HEAD `f0c9fdb` (2026-11-11)
+# V1 gate — HEAD `8942278` (2026-11-11)
 
 Verification only: no source edits, no commits, no stash. Evidence lives in
 `.cache/v1gate-f0c9fdb/` (gitignored; survives the worktree removal).
 
 ## Setup
 
-- Clean detached worktree of `f0c9fdb` at `.cache/wt-v1gate` (removed after the run).
+- Clean detached worktree of `8942278` at `.cache/wt-v1gate` (removed after the run).
   The main checkout's 41 uncommitted entries are **not** part of this gate.
 - Release build: `cargo build --release -p acos-cli -p acos-mcp --bins` plus
   `--example vmbench` and `--example bench_render`, `CARGO_TARGET_DIR=.cache/target-v1gate`,
@@ -65,7 +65,7 @@ Times are p50 at n=20 unless noted. Legacy values are from BENCHMARKS.md §5 and
 
 **Worse than legacy, with plans**
 - **M6 reset (1.141 s vs 0.748 s):** the reset path drops the session and rebuilds it from the boot cache.
-  It was 714.7 ms at W176-A (`fd1a887`). The regression is not investigated here.
+  It was 714.7 ms at W176-A (`a39c610`). The regression is not investigated here.
 - **M9 concurrency:** 528 MiB PSS per session at N=20. Independence of input and state is unproven, since the
   verify workers use identical inputs. Plan: per-session transports plus differing inputs per worker.
 - **L-rows (launch snapshot):** the `bench launch` row failed once in the 20-round run with
@@ -75,7 +75,7 @@ Times are p50 at n=20 unless noted. Legacy values are from BENCHMARKS.md §5 and
 
 ## 3. Verdict
 
-V1 is **not done**. The core loop passes on both fixtures with evidence at `f0c9fdb`: hello-views 13/13, the
+V1 is **not done**. The core loop passes on both fixtures with evidence at `8942278`: hello-views 13/13, the
 counter 13/13, recreate 17/17, reset 11/11, hello-jni 13/13 with `--native`. Dexprogs pass 27/27 in both modes, the
 negative suite gives zero false passes, and M1–M5, M7, M8 and M10 pass. Exact remaining failures:
 (1) the hello-views title is 1 px narrow (`[232,368]` vs ART `[231,368]`), which keeps 1.4 and 1.9 open. It is a

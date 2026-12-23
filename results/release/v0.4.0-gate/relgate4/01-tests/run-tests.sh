@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# RELGATE4 step 1: `cargo test --workspace --release --no-fail-fast` on RC (afad66858 + relnotes2h),
+# RELGATE4 step 1: `cargo test --workspace --release --no-fail-fast` on RC (4f4e18a9f + relnotes2h),
 # split per crate group so no ART-lock acquisition runs long (same method as RELGATE3).
 set -uo pipefail
 WT="/home/user/.t3/worktrees/acos/t3-f4bcc4d4-5c49b0ef4f83b639"

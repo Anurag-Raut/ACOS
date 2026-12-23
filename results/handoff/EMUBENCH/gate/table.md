@@ -12,4 +12,4 @@
 | Idle CPU | 0.4 | 13.1 | % of one core | ACOS | -96.7 % | better |
 | Verified tasks / GiB-minute | 62.84 | 2.54 | tasks/GiB-min | ACOS | -96.0 % | better |
 
-ACOS side: `results/release/v0.3.0-gate/timing/02-ab/v030.json` (relgate2, commit 169bfa5e, 2026-11-16T11:39:48+00:00). Emulator side: `results/bench/emubench-2026-11-18.json` (2026-11-18T06:30:50Z, phases n1-cold, n1-warm, n2, n4).
+ACOS side: `results/release/v0.3.0-gate/timing/02-ab/v030.json` (relgate2, commit ea1bf366, 2026-11-16T11:39:48+00:00). Emulator side: `results/bench/emubench-2026-11-18.json` (2026-11-18T06:30:50Z, phases n1-cold, n1-warm, n2, n4).

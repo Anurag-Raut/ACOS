@@ -1,7 +1,7 @@
 # BINDERREF2 — the binder ref model integrated, one ledger for every module, and §2a measured
 
-Branch `t3/binderref2` from `modules` (`78e9c955`, then merged `modules` =
-`7c4317ab` PIFILLIN). Worktree env per BRIEF_COMMON_0316: private
+Branch `t3/binderref2` from `modules` (`a3e2ff3a`, then merged `modules` =
+`0b1dc333` PIFILLIN). Worktree env per BRIEF_COMMON_0316: private
 `ACOS_RUNTIME_DIR=/run/user/1000/binderref2`, private `ACOS_SESSION_SOCKET`,
 every ART run under `tools/art-runtime/run-exclusive.sh --task BINDERREF2` +
 `tools/guarded.sh`. Target dir `.cache/br2-target` (deleted at the end).
@@ -51,7 +51,7 @@ v2 handshake, the one `txn_heap`); this report is the integration of it.
 
 ## 1. The merge, and the two conflicts
 
-`git merge binderref` (`595a28e1`) into `modules`: **2 conflicted files**, both
+`git merge binderref` (`9ee58bc5`) into `modules`: **2 conflicted files**, both
 purely additive, so nothing had to be chosen between two implementations:
 
 | file | conflict | resolution |
@@ -66,7 +66,7 @@ peer/wire (`protocol.rs`, `peer.rs`) are binderref's; every
 called from `binder_driver.c` — no `mm_alloc` left anywhere
 (`grep mm_alloc crates/acos-binder-peer/native` is empty).
 
-The later `git merge modules` (`7c4317ab`, PIFILLIN) merged clean; the only
+The later `git merge modules` (`0b1dc333`, PIFILLIN) merged clean; the only
 follow-up it needed is in §2 (`Sink::PendingIntent`).
 
 ## 2. One ledger, every module

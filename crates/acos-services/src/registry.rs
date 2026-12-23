@@ -152,6 +152,12 @@ pub const NAMES: &[(&str, &str)] = &[
     // dereferences it in `Application.onCreate` (an unmanaged device answers an
     // empty restrictions Bundle).
     ("restrictions", "android.content.IRestrictionsManager"),
+    // CW-3: a stock device always publishes `appwidget`; without it
+    // `AppWidgetManager.getInstance()` is null and app code dereferences it.
+    (
+        "appwidget",
+        "com.android.internal.appwidget.IAppWidgetService",
+    ),
 ];
 
 /// Names in [`NAMES`] that are backed by an **aux** binder rather than a service
@@ -267,7 +273,6 @@ pub fn install_with_handles_and_insets(
     // Auxiliary binders returned by other services.
     let controller = host.register_aux("android.app.IActivityClientController");
     let provider = host.register_aux("android.content.IContentProvider");
-    host.register_aux("android.content.pm.IPackageInstaller");
 
     // WMS state machine (T-29); the runtime transport owns the wire codecs.
     let wms_install = crate::wms::install_with_insets(host, insets);
@@ -300,6 +305,7 @@ pub fn install_with_handles_and_insets(
     // added after its first `getWindows()` (AOSP
     // `AccessibilityWindowManager` -> `TYPE_WINDOWS_CHANGED`).
     let settings = Arc::new(Mutex::new(crate::provider::SettingsState::new()));
+    host.set_settings(&settings);
     let a11y = Arc::new(Mutex::new(crate::misc::A11yState::with_settings(
         Arc::clone(&settings),
     )));
@@ -461,6 +467,12 @@ pub fn install_with_handles_and_insets(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .prompts = Some(Arc::clone(&prompts));
+    let package_installer = host.register_dynamic(
+        crate::pms::PACKAGE_INSTALLER_DESCRIPTOR,
+        Box::new(crate::pms::PackageInstallerService::new(Arc::clone(
+            &pms_shared,
+        ))),
+    );
     {
         let mut a11y_state = a11y
             .lock()
@@ -539,7 +551,8 @@ pub fn install_with_handles_and_insets(
         // list from it), wired to the one runtime-permission table (MODNOTIF2).
         let pms_state = Arc::clone(&pms_shared);
         let pms_permissions = Arc::clone(&permissions);
-        move |w| {
+        move |mut w| {
+            w.package_installer = package_installer;
             {
                 let mut state = pms_state
                     .lock()
@@ -571,6 +584,7 @@ pub fn install_with_handles_and_insets(
                     &state.primary().package.package_name.clone(),
                     &state.primary().declared_permissions.clone(),
                 );
+                store.set_uid_grants(state.uid_grants());
             }
             let pms = Arc::clone(&pms_state);
             Box::new(crate::pms::PmsService::new(pms, w)) as Box<dyn ServiceObject>
@@ -776,9 +790,16 @@ pub fn install_with_handles_and_insets(
     host.register(
         "appops",
         "com.android.internal.app.IAppOpsService",
-        move |_w| {
-            Box::new(crate::declared::AppOpsService::new(Arc::clone(&appops)))
-                as Box<dyn ServiceObject>
+        {
+            // AppOps checks answer from the session's one live permission table,
+            // not the legacy empty manifest list.
+            let core_store = Arc::clone(&permissions);
+            move |_w| {
+                Box::new(crate::declared::AppOpsService::with_store(
+                    Arc::clone(&appops),
+                    Arc::clone(&core_store),
+                )) as Box<dyn ServiceObject>
+            }
         },
     );
     host.register(
@@ -837,15 +858,21 @@ pub fn install_with_handles_and_insets(
             ))) as Box<dyn ServiceObject>
         },
     );
+    let mount_pms = Arc::clone(&pms_shared);
     host.register("mount", "android.os.storage.IStorageManager", move |_w| {
-        Box::new(crate::extras::StorageService::new()) as Box<dyn ServiceObject>
+        Box::new(crate::extras::StorageService::with_pms(Arc::clone(
+            &mount_pms,
+        ))) as Box<dyn ServiceObject>
     });
+    let shortcut_pms = Arc::clone(&pms_shared);
     host.register(
         "shortcut",
         "android.content.pm.IShortcutService",
         move |_w| {
-            Box::new(crate::extras::ShortcutService::new(Arc::clone(&shortcuts)))
-                as Box<dyn ServiceObject>
+            Box::new(crate::extras::ShortcutService::with_pms(
+                Arc::clone(&shortcuts),
+                Arc::clone(&shortcut_pms),
+            )) as Box<dyn ServiceObject>
         },
     );
     let jobs_pms = Arc::clone(&pms_shared);
@@ -864,6 +891,11 @@ pub fn install_with_handles_and_insets(
     host.register("thermalservice", "android.os.IThermalService", move |_w| {
         Box::new(crate::extras::ThermalService::new()) as Box<dyn ServiceObject>
     });
+    host.register(
+        "appwidget",
+        "com.android.internal.appwidget.IAppWidgetService",
+        move |_w| Box::new(crate::extras::AppWidgetService) as Box<dyn ServiceObject>,
+    );
     let alarm_pms = Arc::clone(&pms_shared);
     host.register("alarm", "android.app.IAlarmManager", move |w| {
         Box::new(crate::alarm_manager::AlarmService::with_pms_and_nodes(

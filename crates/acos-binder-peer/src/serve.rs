@@ -13,8 +13,9 @@
 //! cannot be mis-addressed by a newer peer.
 
 use std::io::{self, Write};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::peer::{Peer, TagRefusal};
 use crate::protocol::{
@@ -37,6 +38,160 @@ struct Conn {
     /// process the way `ps` and `ProcessRecord.pid` do. `0` = the credential
     /// could not be read.
     pid: i32,
+    /// Launcher-bound tag of the listener that accepted this connection.
+    listener_tag: Option<u32>,
+    /// Launcher-bound package of that listener.
+    listener_package: Option<String>,
+    /// Launcher-bound app uid of that listener.
+    listener_uid: Option<u32>,
+    /// Spawned child pid the connection's pid must match or descend from.
+    expected_pid: Option<i32>,
+    /// Generation of that listener at accept time.
+    listener_generation: u64,
+}
+
+/// One launcher-authorized listener entry.
+#[derive(Debug, Clone)]
+struct ListenerEntry {
+    fd: RawFd,
+    tag: u32,
+    package: String,
+    uid: u32,
+    expected_pid: Option<i32>,
+    generation: u64,
+}
+
+#[derive(Debug, Default)]
+struct ListenerState {
+    next_generation: u64,
+    entries: Vec<ListenerEntry>,
+    pending_close: Vec<RawFd>,
+}
+
+/// Shared registry of per-process listeners bound to `(tag, package, uid)`.
+///
+/// The launcher creates a host-only listener before spawning each child, then
+/// registers it here (with the spawned pid) after the spawn. The serve loop
+/// polls the registered listener and stamps every accepted connection with
+/// that listener's identity; a handshake that disagrees is refused closed.
+#[derive(Clone)]
+pub struct AuthorizedListeners {
+    inner: Arc<Mutex<ListenerState>>,
+    wake_read: Arc<OwnedFd>,
+    wake_write: Arc<OwnedFd>,
+}
+
+impl std::fmt::Debug for AuthorizedListeners {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizedListeners")
+            .field("read_fd", &self.read_fd())
+            .finish()
+    }
+}
+
+impl AuthorizedListeners {
+    /// Create an empty registry with its own wake pipe.
+    pub fn new() -> io::Result<Self> {
+        let mut fds = [0 as RawFd; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        Ok(Self {
+            inner: Arc::new(Mutex::new(ListenerState::default())),
+            wake_read: Arc::new(wake_read),
+            wake_write: Arc::new(wake_write),
+        })
+    }
+
+    /// Register `listener` for process `(tag, package, uid)`.
+    pub fn register(
+        &self,
+        listener: RawFd,
+        tag: u32,
+        package: impl Into<String>,
+        uid: u32,
+        expected_pid: Option<i32>,
+    ) {
+        let package = package.into();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.next_generation = state.next_generation.wrapping_add(1).max(1);
+        let generation = state.next_generation;
+        if let Some(position) = state.entries.iter().position(|entry| entry.tag == tag) {
+            let old = state.entries.remove(position);
+            state.pending_close.push(old.fd);
+        }
+        state.entries.push(ListenerEntry {
+            fd: listener,
+            tag,
+            package,
+            uid,
+            expected_pid,
+            generation,
+        });
+        drop(state);
+        self.wake();
+    }
+
+    /// Bind the expected spawned PID for `tag`'s existing listener.
+    ///
+    /// Host Zygote sessions know the child PID only after the keeper forks, so
+    /// their primary listener is registered before the PID exists. This updates
+    /// that entry atomically and wakes the serve loop; it returns `false` when
+    /// no listener is registered for `tag` or `pid` is not positive.
+    pub fn bind_expected_pid(&self, tag: u32, pid: i32) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(position) = state.entries.iter().position(|entry| entry.tag == tag) else {
+            return false;
+        };
+        state.next_generation = state.next_generation.wrapping_add(1).max(1);
+        let generation = state.next_generation;
+        state.entries[position].expected_pid = Some(pid);
+        state.entries[position].generation = generation;
+        drop(state);
+        self.wake();
+        true
+    }
+
+    /// Stop accepting on `tag` and close its listener on the next loop turn.
+    pub fn unregister_tag(&self, tag: u32) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(position) = state.entries.iter().position(|entry| entry.tag == tag) {
+            let old = state.entries.remove(position);
+            state.pending_close.push(old.fd);
+        }
+        drop(state);
+        self.wake();
+    }
+
+    /// Read end of the registry wake pipe (polled by the serve loop).
+    #[must_use]
+    pub fn read_fd(&self) -> RawFd {
+        self.wake_read.as_raw_fd()
+    }
+
+    fn wake(&self) {
+        let byte = 1u8;
+        unsafe {
+            libc::write(
+                self.wake_write.as_raw_fd(),
+                (&byte as *const u8).cast::<libc::c_void>(),
+                1,
+            );
+        }
+    }
+
+    fn sync(&self) -> (Vec<ListenerEntry>, Vec<RawFd>) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = state.entries.clone();
+        let closed = std::mem::take(&mut state.pending_close);
+        (entries, closed)
+    }
 }
 
 /// What one serve run did (evidence, never a silent outcome).
@@ -104,6 +259,56 @@ pub fn serve_with_control(
     peer: &mut Peer,
     listener: RawFd,
     stop: &AtomicBool,
+    spawns: Option<SpawnSink<'_>>,
+    control_fd: Option<RawFd>,
+    control: Option<ControlPump<'_>>,
+    delivery_fd: Option<RawFd>,
+    change: Option<&dyn Fn()>,
+) -> io::Result<ServeOutcome> {
+    serve_inner(
+        peer,
+        listener,
+        None,
+        stop,
+        spawns,
+        control_fd,
+        control,
+        delivery_fd,
+        change,
+    )
+}
+
+/// [`serve_with_control`] with launcher-authorized per-process listeners.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_with_authorized_listeners(
+    peer: &mut Peer,
+    listeners: AuthorizedListeners,
+    stop: &AtomicBool,
+    spawns: Option<SpawnSink<'_>>,
+    control_fd: Option<RawFd>,
+    control: Option<ControlPump<'_>>,
+    delivery_fd: Option<RawFd>,
+    change: Option<&dyn Fn()>,
+) -> io::Result<ServeOutcome> {
+    serve_inner(
+        peer,
+        -1,
+        Some(listeners),
+        stop,
+        spawns,
+        control_fd,
+        control,
+        delivery_fd,
+        change,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_inner(
+    peer: &mut Peer,
+    listener: RawFd,
+    listeners: Option<AuthorizedListeners>,
+    stop: &AtomicBool,
     mut spawns: Option<SpawnSink<'_>>,
     control_fd: Option<RawFd>,
     mut control: Option<ControlPump<'_>>,
@@ -111,37 +316,98 @@ pub fn serve_with_control(
     change: Option<&dyn Fn()>,
 ) -> io::Result<ServeOutcome> {
     let dbg = std::env::var_os("ACOS_PEER_DEBUG").is_some();
-    unsafe {
-        let flags = libc::fcntl(listener, libc::F_GETFL);
-        if flags < 0 || libc::fcntl(listener, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-            return Err(io::Error::last_os_error());
+    let enforcing = peer.enforce_authorized_processes();
+    if !enforcing && listener < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "serve needs a listener",
+        ));
+    }
+    if !enforcing {
+        unsafe {
+            let flags = libc::fcntl(listener, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(listener, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
     }
     let mut outcome = ServeOutcome::default();
     let mut conns: Vec<Conn> = Vec::new();
+    let mut active_listeners: Vec<ListenerEntry> = Vec::new();
     // The listener is closed by the caller (it owns the fd); a `close` here
     // would be a use-after-close for the accept loop below.
     loop {
         if stop.load(Ordering::Acquire) && conns.is_empty() {
+            if let Some(registry) = &listeners {
+                let (_, closed) = registry.sync();
+                for fd in closed {
+                    unsafe { libc::close(fd) };
+                }
+            }
             return Ok(outcome);
         }
-        // The poll set: the listener, the optional wake pipes (the launcher's
-        // live-control channel and the session's delivery wake), then one entry
-        // per connection. `base` is where the connections start.
-        let wake_fds: Vec<RawFd> = [control_fd, delivery_fd].into_iter().flatten().collect();
-        let base = 1 + wake_fds.len();
-        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(conns.len() + base);
-        fds.push(libc::pollfd {
-            fd: listener,
-            events: libc::POLLIN,
-            revents: 0,
-        });
+        if let Some(registry) = &listeners {
+            let (entries, closed) = registry.sync();
+            for fd in closed {
+                unsafe { libc::close(fd) };
+            }
+            active_listeners = entries;
+            if enforcing {
+                for entry in &active_listeners {
+                    if let Err(reason) =
+                        peer.authorize_process(entry.tag, entry.package.clone(), entry.uid)
+                    {
+                        eprintln!(
+                            "acos-binder-peer: listener for tag {} refused: {reason}",
+                            entry.tag
+                        );
+                    }
+                }
+            }
+        }
+        // The poll set: the optional legacy listener, wake pipes (control,
+        // delivery, listener registry), authorized listeners, then one entry
+        // per connection.
+        let mut wake_fds: Vec<RawFd> = [control_fd, delivery_fd].into_iter().flatten().collect();
+        if let Some(registry) = &listeners {
+            wake_fds.push(registry.read_fd());
+        }
+        let legacy_listener_index = if !enforcing && listener >= 0 {
+            Some(0)
+        } else {
+            None
+        };
+        let listener_base = 1 + wake_fds.len();
+        let conn_base = listener_base + if enforcing { active_listeners.len() } else { 0 };
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(conn_base + conns.len());
+        if !enforcing && listener >= 0 {
+            fds.push(libc::pollfd {
+                fd: listener,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        } else {
+            fds.push(libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            });
+        }
         for fd in &wake_fds {
             fds.push(libc::pollfd {
                 fd: *fd,
                 events: libc::POLLIN,
                 revents: 0,
             });
+        }
+        if enforcing {
+            for entry in &active_listeners {
+                fds.push(libc::pollfd {
+                    fd: entry.fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
         }
         for c in &conns {
             fds.push(libc::pollfd {
@@ -150,6 +416,7 @@ pub fn serve_with_control(
                 revents: 0,
             });
         }
+        let base = conn_base;
         // The idle turn is deadline-driven: a module with a timed feed (a
         // scripted location track, a sensor/camera feed) publishes the instant
         // its next `system -> app` delivery is due, and the loop sleeps exactly
@@ -245,7 +512,25 @@ pub fn serve_with_control(
 
         // New connections first, so a frame the guest already sent is not read
         // before its handshake.
-        if fds[0].revents & libc::POLLIN != 0 {
+        let listeners_to_poll: Vec<(RawFd, Option<ListenerEntry>)> = if enforcing {
+            active_listeners
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    fds[listener_base + *i].revents & libc::POLLIN != 0
+                })
+                .map(|(_, entry)| (entry.fd, Some(entry.clone())))
+                .collect()
+        } else if let Some(idx) = legacy_listener_index {
+            if fds[idx].revents & libc::POLLIN != 0 {
+                vec![(listener, None)]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        for (listen_fd, entry) in listeners_to_poll {
             loop {
                 if conns.len() >= MAX_PROCESSES {
                     // Refuse rather than block the session's other processes.
@@ -256,7 +541,7 @@ pub fn serve_with_control(
                     );
                     break;
                 }
-                match accept(listener) {
+                match accept(listen_fd) {
                     Ok(fd) => {
                         unsafe {
                             let tv = libc::timeval {
@@ -308,6 +593,11 @@ pub fn serve_with_control(
                             tag: None,
                             name: String::new(),
                             pid: cred.pid,
+                            listener_tag: entry.as_ref().map(|e| e.tag),
+                            listener_package: entry.as_ref().map(|e| e.package.clone()),
+                            listener_uid: entry.as_ref().map(|e| e.uid),
+                            expected_pid: entry.as_ref().and_then(|e| e.expected_pid),
+                            listener_generation: entry.as_ref().map(|e| e.generation).unwrap_or(0),
                         });
                         outcome.peak_connections = outcome.peak_connections.max(conns.len());
                         // Re-poll before touching the new connection: this poll
@@ -335,6 +625,30 @@ pub fn serve_with_control(
             index += 1;
             if ready & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
                 continue;
+            }
+            // A connection accepted on a listener that has since been replaced
+            // or unregistered is stale and must not be allowed to register.
+            if enforcing {
+                if let Some(conn) = conns.get(index - 1) {
+                    if let Some(tag) = conn.listener_tag {
+                        let generation = conn.listener_generation;
+                        if !active_listeners
+                            .iter()
+                            .any(|entry| entry.tag == tag && entry.generation == generation)
+                        {
+                            drop_conn(
+                                peer,
+                                &mut conns,
+                                &mut fds,
+                                base,
+                                index - 1,
+                                &mut index,
+                                &mut outcome,
+                            );
+                            continue;
+                        }
+                    }
+                }
             }
             let fd = conns[index - 1].fd;
             let frame = match read_frame(fd) {
@@ -404,6 +718,10 @@ pub fn serve_with_control(
                         let refusal = refuse_frame(frame.code, &reason);
                         let _ = write_frame(conns[index - 1].fd, &refusal);
                         close_frame_fds(&refusal);
+                        // protocol.rs transferred ownership of the incoming
+                        // frame's SCM_RIGHTS descriptors to `frame`; close them
+                        // on every refusal path (including missing-hello).
+                        close_frame_fds(&frame);
                         drop_conn(
                             peer,
                             &mut conns,
@@ -514,7 +832,91 @@ fn write_tagged(
 ///
 /// A handshake claims its tag; anything else is the primary process (the
 /// pre-MPROC2 behaviour, kept so an older driver is never mis-addressed).
+fn pid_descends_from(pid: i32, ancestor: i32) -> bool {
+    if pid <= 0 || ancestor <= 0 {
+        return false;
+    }
+    if pid == ancestor {
+        return true;
+    }
+    let mut current = pid;
+    for _ in 0..64 {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{current}/stat")) else {
+            return false;
+        };
+        let Some(close) = stat.rfind(')') else {
+            return false;
+        };
+        let mut fields = stat[close + 1..].split_whitespace();
+        let _state = fields.next();
+        let ppid = fields
+            .next()
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or(0);
+        if ppid <= 1 || ppid == current {
+            return false;
+        }
+        if ppid == ancestor {
+            return true;
+        }
+        current = ppid;
+    }
+    false
+}
+
 fn resolve_tag(peer: &mut Peer, conn: &mut Conn, frame: &Frame) -> Result<u32, TagRefusal> {
+    if peer.enforce_authorized_processes() {
+        let Some(listener_tag) = conn.listener_tag else {
+            return Err(TagRefusal::Unauthorized(0));
+        };
+        let Some(package) = conn.listener_package.clone() else {
+            return Err(TagRefusal::Unauthorized(listener_tag));
+        };
+        let Some(uid) = conn.listener_uid else {
+            return Err(TagRefusal::Unauthorized(listener_tag));
+        };
+        if conn.pid <= 0 {
+            return Err(TagRefusal::PidMismatch {
+                expected: conn.expected_pid.unwrap_or(0),
+                observed: conn.pid,
+            });
+        }
+        // Strict authorization never admits a connection before the launcher
+        // or Host Zygote keeper has bound the spawned child PID. A missing or
+        // non-positive expected PID is a refusal, never a skip.
+        let expected = conn.expected_pid.ok_or(TagRefusal::PidMismatch {
+            expected: 0,
+            observed: conn.pid,
+        })?;
+        if expected <= 0 || !pid_descends_from(conn.pid, expected) {
+            return Err(TagRefusal::PidMismatch {
+                expected,
+                observed: conn.pid,
+            });
+        }
+        let Some((hello_tag, name)) = frame.hello_of() else {
+            return Err(TagRefusal::HandshakeRequired);
+        };
+        if hello_tag != listener_tag {
+            return Err(TagRefusal::ListenerMismatch {
+                listener_tag,
+                claimed_tag: hello_tag,
+            });
+        }
+        if name != package {
+            return Err(TagRefusal::PackageMismatch {
+                tag: listener_tag,
+                claimed: name,
+                authorized: package,
+            });
+        }
+        peer.authorize_process(listener_tag, package.clone(), uid)?;
+        peer.register_process_with_pid(listener_tag, &name, conn.pid)?;
+        peer.mark_process_served(listener_tag);
+        conn.tag = Some(listener_tag);
+        conn.name = name;
+        return Ok(listener_tag);
+    }
     let (tag, name) = match frame.hello_of() {
         Some((tag, name)) => {
             // The pid comes from the accepted socket, never from the guest: a
@@ -532,6 +934,7 @@ fn resolve_tag(peer: &mut Peer, conn: &mut Conn, frame: &Frame) -> Result<u32, T
             )
         }
     };
+    peer.mark_process_served(tag);
     conn.tag = Some(tag);
     conn.name = name;
     Ok(tag)
@@ -731,18 +1134,33 @@ mod tests {
                 tag: Some(0),
                 name: String::new(),
                 pid: 0,
+                listener_tag: None,
+                listener_package: None,
+                listener_uid: None,
+                expected_pid: None,
+                listener_generation: 0,
             },
             Conn {
                 fd: host1,
                 tag: Some(1),
                 name: String::new(),
                 pid: 0,
+                listener_tag: None,
+                listener_package: None,
+                listener_uid: None,
+                expected_pid: None,
+                listener_generation: 0,
             },
             Conn {
                 fd: host2,
                 tag: Some(2),
                 name: String::new(),
                 pid: 0,
+                listener_tag: None,
+                listener_package: None,
+                listener_uid: None,
+                expected_pid: None,
+                listener_generation: 0,
             },
         ];
         let base = 1;

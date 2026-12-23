@@ -1,6 +1,6 @@
 # ZPROD3b handoff — the flag-on probe path: the demand probe now reaches the zygote child
 
-Branch `zygote-prod-1`, base `e709696` (ZPROD3). Design
+Branch `zygote-prod-1`, base `9ab87b3` (ZPROD3). Design
 `docs/decisions/2026-11-14-zygote-prod.md` §2–§6; `EXPERIMENTS.md` §E2.18.
 Task: ZPROD3's open item — with `ACOS_ART_ZYGOTE=on` the post-tap capture never
 settled (`capture: strict settle timed out (probe-floor)`, `probe_seq=41`,

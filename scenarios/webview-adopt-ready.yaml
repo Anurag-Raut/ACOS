@@ -1,0 +1,66 @@
+version: 1
+name: webview-adopt-ready
+description: >-
+  Successful popup adoption into a destination that was already created must
+  restore a live view executor. clearCache(true) and loadUrl submitted after
+  adoption must run and load the page instead of being dropped.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras: {arm: adoptready}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "adoptready ready"}
+      timeout_ms: 12000
+  - wait_for:
+      selector: {text: {exact: "open adopt ready"}}
+      timeout_ms: 12000
+  - tap: {selector: {text: {exact: "open adopt ready"}}, settle: content, settle_timeout_ms: 12000}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "adoptready destination precreated"}
+      timeout_ms: 12000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "adoptready destination calls"}
+      timeout_ms: 12000
+  - assert_log:
+      tag: ACOSWvProvider
+      ordered: true
+      patterns:
+        - '^view\.clearCache done view=[0-9]+ includeDiskFiles=true$'
+        - '^view\.loadUrl done view=[0-9]+$'
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "adoptready child finished data:text/html"}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {contains: "adopted ready page"}}
+      text: {contains: "adopted ready page"}
+      timeout_ms: 15000

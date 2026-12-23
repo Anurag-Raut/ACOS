@@ -1,6 +1,26 @@
 # ACOS — Status
 
-**As of 2026-12-18, HEAD `950dd7741`**
+**As of 2026-12-23, HEAD `8f92c92ed` (v0.10.0 release candidate, final runtime on `release/0.10.0`)**
+
+## v0.10.0 release candidate (2026-12-22)
+
+- **Release candidate:** Workspace version `0.10.0`. Final runtime `8f92c92edb049b992b8e649a70c91eacda1fddf5` on `release/0.10.0`. Last release: v0.9.1 (`f4197cc8f30722955cd7da03da02274e9193e86a`). Notes: [`results/release/v0.10.0-NOTES.md`](results/release/v0.10.0-NOTES.md). Tracker: [`results/release/v0.10.0-TRACKER.md`](results/release/v0.10.0-TRACKER.md). Evidence: [`results/handoff/V0100/REPORT.md`](results/handoff/V0100/REPORT.md).
+- **Fixes after the first freeze (`2daff4f38`):** L-fix-initial-config `8ce603a76`, L-FIX-2 `9682e3d1b`, L-FIX-1 `58e0b6d69` (merge `98f5bacca`), L-FIX-3 `78432d867`, G-FIX-3 `edb375e8c`, G-FIX-2 `aa91560da` (merge `a8d6f167c`), G-FIX-1 `b5e413e34` to `d6bc87093` (merge `e98e18a58`).
+- **Fixes after L (r3):** H-FIX-1 (`25ec05a70`): a reply binds a tree only to frames of its own windows. H-FIX-2 (`6b766cd39`): R6, R7, R8, A2. H-FIX-3 (`2dd21926d`): A1. H-FIX-4 (`af032b6f2`, `8316f5bfd`): no false timeout after a relayout, and a new window is never counted as hidden. H-FIX-5 (`9305c0bec`): the network relay cleans up a failed attach. H-FIX-6 (`9b88eaa77`): a kept crash tree holds no relay token. **L (r5) and the 50-app sweep (42/50) are clean on `aa15837ad`. M: 70 of 74 pass, 2 warn, and the owner accepted 2 slower quick-tap metrics.**
+- **Fixes after the final review (2026-12-23):** `0ca8fe189`, `01cee06e7` and `d901db46c`: a reply checks the foreground and the windows and reads its frame under one C1 lock, and `settle.pixels_changed` is measured on the returned frame. `135bc032d`: a relay guest has its own process group, so cleanup reaches its children. `487390ae0`, `f1a09f4ba` and `8f92c92ed`: frames are compared with XXH3-128 (0.7 ms) instead of FNV-1a (7.3 ms); the published `pixels_fnv1a` keeps its value. **L (r6) on this runtime is clean:** 507 scenarios with the same 3 known non-passes, 50-app sweep 42/50.
+- **Cleaned history (2026-12-23):** The Git history was rewritten to remove personal data and run output. All commit IDs changed; IDs in the documents point at the new history. The hooks in `.githooks/` (`7301a00bd`, `a5747243f`) stop a commit or push that holds private data.
+- **Final gates:** L (r3, lead regression) ran on `7a271c7d1` and found no product regression: Rust 2253 passed, 0 failed, 34 ignored; 505 scenarios with 297 pass, 205 pinned negatives, 2 fail and 1 declared unsupported (the same 3 non-passes as L-r2, none worse); WebView engine 209/0; WebView heavy 38/0; `webview-fair` 6/6 and `webview-pinch-clamp` 5/5; app replay 7/7 `works`. Tier 0 and Tier 1 each failed one item, `check:status`, only because this file named an old commit; they did not run again after the correction.
+- **Compatibility sweep (Q-r4), measured at `4b7e27971`, same result on the final runtime:** **42/50 works (84.0%)**; public **41/49 (83.7%)**; baseline 22/50 and Q-r2 37/50. **5/5 mandatory apps** work: Fossify Music Player 1.8.6, Open Camera 1.57, RunnerUp 2.11.0.1, Element X 26.12.0, Wire 4.36.0. **10/10 original controls** work. **0 lost** prior works. **8 remaining non-works** (5 crash, 2 degraded, 1 launched): WiFiAnalyzer, Twire, Element Classic, Unitto, KDE Connect, AnkiDroid, Vinyl, Tuta Calendar. AnkiDroid stays honestly `degraded`/`GUEST_EXITED` with 0 LeakCanary launches.
+- **WebView:** Ordered CDP replies and target fences, loader/document ownership, terminal paths with `NAVIGATION_ABORTED`, stock failed-load order, 500 ms per-opener popup quarantine with 16-entry pair queues and 64-entry retention, and per-Session `clearCache(false/true)` scoped to the Session `BrowserContext` (memory-only cache; cookies and `localStorage` preserved; Session A refetches 3 counts, Session B stays at 1, clear latency 0 ms). `CookieManager.setAcceptCookie(false)` remains unsupported.
+- **Battery and broadcasts:** AOSP battery thresholds warning 20, close bump 5, close level 25; LOW only when unplugged with known status at `<=20`; OKAY only after sent LOW at `>=25`; sticky extra uses `sent_low` (`battery_module` 9/0). Broadcasts validate authenticated sender identity, `PendingIntent` creators, protected broadcasts, receiver permission/export policy, sticky replay, and actual queued counts.
+- **FCM and microG:** `gms` is `off` by default with `stub`/`scripted` FCM test doubles labelled `gms:stub(fcm)`/`gms:scripted(fcm)` (`spoofed_signature:false`); scripted push is data-only and never starts a stopped app; real Google services are unsupported. Opt-in `gms: microg` runs the pinned stock pair `v0.3.18.252432` with guest sockets offline (`network: off`, exclusive; an attached `webview` still uses the Host network), verifies identity before activation, labels reply-only signature replies `gms:microg+spoofed-signature`, and grants narrow `UPDATE_APP_OPS_STATS` to the verified `gms` package only. MG8 (binaries built from `98d19d1b1`, not the final runtime): 12/12 batches, 300/300 samples, 0 failures; active cold first fix 2558.58 ms (c1) / 3126.18 ms (c5), warm 2.00 ms median / 3.00 ms p95 across 120/600 updates.
+- **Emulator controls:** Default location Googleplex 37.4220, -122.0841 accuracy 4.0 (`initial: "none"` opts out); live `rotate`, `set_locale`, `set_density`, `set_theme`; `core` clipboard set/get/clear with listener delivery; `system.time` timezone and `CLOCK_REALTIME` offset (Java/libc only; monotonic clocks stay true; direct syscalls/vDSO keep Host time); network speed presets (`gsm` 14/14, `edge` 236/118, `umts` 384/128, `hsdpa` 14400/348, `lte` 50000/25000, `full` 0/0). **`net.wifi` stays off by default.**
+- **Compatibility fixes:** Requested orientation restored through rotation, finish, death, and secondary processes (`UNSPECIFIED` uses AOSP sensor rules; Open Camera and RunnerUp work); per-activity `android:theme` parsing and launch application (Gotify and Nextcloud work); Wave 2 CW-1–CW-6, CW-FIX, CW-FIX-B4 (task clear/affinity, `dup2`-safe protocol streams, honest absent package/wallpaper/appwidget answers, audio dispatchers, finish/task ordering) with Astra Wave 2 GO (`a59bd165e`).
+- **First-use services:** Omitted `media.session` attaches `scripted` once on the first authenticated `createSession`; omitted `security.keystore` attaches `real` once on the first authenticated `acos.keystore` transaction. Unused modules do no module work (`off_work=0`, 0 vault files/bytes). MA (binaries built from `98d19d1b1`, not the final runtime): 4/4 batches, 100/100 samples; keystore vault 1 dir/1 file/221 bytes per Session at c1. Archived c5 non-zero file/vault totals are withdrawn due to the shared-root 5x scan. `wakeups` is `null`.
+- **Storage:** X0 mounted-volume mismatch is closed by X1/X. Direct launches and persistent Host Zygote children expose only the Session-private `/storage/emulated/0/Android/data/<package>` view with `files`/`cache` writable under read-only `/storage/emulated/0`. For the Host Zygote, only a child mount test covers the mounts and denials; no app-level storage scenario ran there. Unprovisioned packages report unmounted. Sibling packages, `/sdcard`, and arbitrary storage paths are not exposed. **ACOS does not provide unrestricted shared storage.**
+- **Review gates:** Every reviewed scope ended at GO, but most first returned NO-GO. Astra 6.3: SJ+XR (GO `5b433e151`, residual `/proc/*/mountinfo`), KR (GO `4b767be25` + Q-fix-media `939f77fda`, residual OpenSSL staged pathname), MR code (GO `0b9bd3409`) + docs (GO `5992814bb`), CW Wave 2 (GO `a59bd165e`) and L-FIXES (GO `78432d867`) first returned NO-GO. Q-fix-appwidget (`4b7e27971`) and G-FIXES (`7a271c7d1`) returned GO at first review. Opus: G-REV-1 NO-GO (fixed by G-FIX-1), G-REV-2 GO with 6 findings (fixed by G-FIX-2), G-REV-3 GO for L and M. The full table is in the notes.
+- **Open source:** OSS-AUDIT B1–B6 remain a **separate preparation release** before going public.
+- **Known limits:** 8 non-working apps; AnkiDroid honest degraded; OpenTracks was unstable in Q-r4 (fixed by H-FIX-1, 5 of 5 runs correct); WebView popup causality limits after arbitrary CDP delays; WebView cache is memory-only; storage scope is package-private only; microG is exclusive and keeps only guest sockets offline; a secondary process keeps the Host clock after `set_time`; without `framework-res.apk`, only 13 built-in protected broadcasts are refused and the Session reports it.
 
 ## Current direction (ART)
 
@@ -37,7 +57,7 @@ frozen; its old status is kept below under "Rust VM track (frozen)".
   protection; then P1 sessions and benchmarks; P2 efficiency and compatibility
   after measurements (`docs/PLAN_V2.md` §6).
 
-### Milestone 1 reached (2026-11-11, ba2c2d8)
+### Milestone 1 reached (2026-11-11, 9b20f1b)
 
 Real `counter.apk` on real ART: `acos verify --engine art scenarios/v2-art-counter.yaml`
 passes live (engine art, 11/11 steps, ~8.8 s): live frame from the Activity (C1 buffer
@@ -50,7 +70,7 @@ at N=20, 0 OOM. Report: `results/art-runtime/MILESTONE-1.md`. Open: key/type_tex
 EditorInfo codec, W13), 3 legacy cli test failures (W14), sandbox certification before
 untrusted APKs, phone parity, other app types (RN/Compose/RefApp/ARM64), stock-SF cost not measured.
 
-### Overnight progress (2026-11-11 evening, 9eb5b39)
+### Overnight progress (2026-11-11 evening, 2375798)
 
 On the real ART engine (`acos verify --engine art`): live tree with hint/screen bounds/content-desc,
 taps, host-injected keys and `type_text` (stock KeyCharacterMap), real `reset` (fresh process),
@@ -67,9 +87,9 @@ flake, ARM64, Compose, stock-SurfaceFlinger cost comparison.
 ### Component status (ART, 2026-11-11)
 
 Sources: `results/art-runtime/{P4b,S3,Q1,Q2b,D1,R1,R2,S2,Q3}.md` and the git
-log at `3eabff1`. Only facts in those files are used. Commit state comes from
+log at `2dc2eae`. Only facts in those files are used. Commit state comes from
 each file's own text: P4b, S3, Q2b, D1, R2, Q3 and S2 say nothing is committed,
-R1's fix is in `3678c34`, and Q1 does not say. Most ART work is uncommitted.
+R1's fix is in `1ef77b2`, and Q1 does not say. Most ART work is uncommitted.
 
 Status values (`docs/OWNER_DIRECTION_2026-11-11.md` §12):
 
@@ -86,7 +106,7 @@ Status values (`docs/OWNER_DIRECTION_2026-11-11.md` §12):
 | Component | Google/Rust/Hybrid | Status | Working now | Missing | Priority |
 |---|---|---|---|---|---|
 | ART runtime (`dalvikvm64`) | Google | PARTIAL | Console corpus: 27 pass, 0 fail, 1 skipped (`28_sqlite_basic`, dex not built), 0 fatal logs, unchanged after sandbox hardening (`verify-27-f2.json`, S3 §2). The launch reaches `Application.onCreate` and `Activity.onCreate/onStart/onResume` (P4b §0, P4c). | Real window attach/draw not reached (`IWindowManager.openSession` unsupported, P4c). AOT vs JIT on the APK path is not measured in the listed files. | P0 |
-| Framework classes (`ActivityThread`, `Instrumentation`, `Application`, `Activity`) | Google | PARTIAL | Real `ActivityThread`: `BIND_APPLICATION` (110) finishes on the main Looper. `Instrumentation` is created by the framework (`instrumentationName=null`). A `ClientTransaction` with `LaunchActivityItem` and `ResumeActivityItem` is built by framework code and delivered (code 54). `Activity.attach`, `PhoneWindow.<init>`, `Activity.onCreate`, `onStart` and `onResume` run (AcosCounter logs, commit `80db296`, P4c). | `ViewRootImpl` construction fails at `IWindowManager.openSession` (P4c; W1 in progress). | P0 |
+| Framework classes (`ActivityThread`, `Instrumentation`, `Application`, `Activity`) | Google | PARTIAL | Real `ActivityThread`: `BIND_APPLICATION` (110) finishes on the main Looper. `Instrumentation` is created by the framework (`instrumentationName=null`). A `ClientTransaction` with `LaunchActivityItem` and `ResumeActivityItem` is built by framework code and delivered (code 54). `Activity.attach`, `PhoneWindow.<init>`, `Activity.onCreate`, `onStart` and `onResume` run (AcosCounter logs, commit `3ae77ce`, P4c). | `ViewRootImpl` construction fails at `IWindowManager.openSession` (P4c; W1 in progress). | P0 |
 | Settings content provider (`settings`) | Rust (`acos-services` `ProviderRegistry`) | PARTIAL | Rust route: `getContentProvider` is answered from the registry with a real `ContentProviderHolder`. `GET_config`, `LIST_config` and `query` return registry data. 7/7 `ams_java` tests pass (Q2b §2). | P4c fixed the hang (the binder peer closed the reply's fd before sending); `GET_config` through the ART peer now answers and the Activity resumes. `query` bulk-cursor path and other providers are not exercised on ART. | P0 |
 | Bionic / linker (APK native libraries) | Google | PARTIAL | `hello-jni` natives return the V1 values, 12/12 (R2 §2), with an app-namespace `PathClassLoader`. The RN native closure (6 libraries, `BIND_NOW`) loads (R2 §4). | Only in the R2 harness, not through the `ActivityThread` launch path (R2 §4.3). | P2 |
 | JNI | Google | PARTIAL | `hello-jni` natives run through `RegisterNatives` and `ThrowNew`. RN's merged `JNI_OnLoad` completes (R2 §2, §4). | `AndroidRuntime::mJavaVM` is null in the `dalvikvm64` guest, so a JNI upcall on an error path crashes at 0x0 (Q3 §1.1, §8 defect 4). App logging needs one framework registration, `register_android_util_Log`, through a shim (R2 §3.2). | P1 |
@@ -98,7 +118,7 @@ Status values (`docs/OWNER_DIRECTION_2026-11-11.md` §12):
 | ViewRootImpl | Google | NOT STARTED | Nothing on the live path. The frame comes from `render-app`, not from a `ViewRootImpl` traversal. | `setView`, `addToDisplay`, `relayout`, `performTraversals` and the input channel (P4b §5). | P0 |
 | Choreographer and vsync | Google, with an ACOS vsync source | NOT STARTED | Isolated only, from the Q3 harness, not an APK run. The first unpressed draw of a ripple starts a `ValueAnimator`, which builds `Choreographer` and `DisplayEventReceiver`. Without SurfaceFlinger the process hangs (property absent) or segfaults (property served) (Q3 §2, §4). Chosen routes: a guest settle policy now, a vsync peer later (Q3 §5). | No vsync source on any path. The settle policy is not in the guest yet (Q3 §8). `Choreographer` is constructed before any traversal (P4b §5.3). | P0 |
 | HWUI / Skia | Google | PARTIAL | Stock libhwui on the CPU Skia path draws the counter frame: SSIM 0.99351, 8/8 structural nodes, md5 stable (P4b §0, S3 §2, R1 §3.3). A pressed and focused `Button` frame draws in the harness with no crash, with the ripple downgraded to a content layer (Q3 §6). | The frame is one-shot, not from a live session. Settled animation frames (ripple, halo, shadow) need a clock (Q3 §6). `drawRenderNode` is unavailable on a software canvas (Q3 §4 row 6). | P0 |
-| AssetManager / overlays | Google | PARTIAL | Static overlays through stock `ApkAssets`, with no hardcoding (commit `9c5947d`). The counter frame depends on them. | Not exercised through a live `Activity` launch. `hello-views` inflation is blocked upstream by the settings provider (P4b §4). | P0 |
+| AssetManager / overlays | Google | PARTIAL | Static overlays through stock `ApkAssets`, with no hardcoding (commit `5351f86`). The counter frame depends on them. | Not exercised through a live `Activity` launch. `hello-views` inflation is blocked upstream by the settings provider (P4b §4). | P0 |
 | Sessions (independent processes) | ACOS (Rust) | PARTIAL | N=10 independent ART processes, each rendering `counter.apk`, verified 10/10 in all 3 reps. Peak PSS sum 1386.1 MiB. Median 326.4 verified tasks per GiB-minute (Q1 §1). | The Q1 run has no LLM agent in the loop (Q1 §3.1). The `session` route never reaches its ready line: it aborts in `StateListAnimator` → `Choreographer` (R1 §5). Every run writes the same `/data` tree (S3 §5). | P1 |
 | Input and live interaction (tap, key, live tree, reset, relaunch) | ACOS (input) with the stock `ViewRootImpl` | NOT STARTED | No ART input result in the listed files. | Everything. P4b stops before `onResume`, so no input reaches a live view. | P0 |
 | Observation and verification | ACOS | PARTIAL | `render-app` plus `tools/probes/art-render-app-compare.py`: `ok` and exit 0 means SSIM at least 0.99 and 8/8 structural nodes (Q1 §1; S3 §2). Tree 12/12 (P4b §0). | Frame and tree from a single shot. No `acos verify --engine art` result in the listed files. No live tree. | P0 |
@@ -107,7 +127,7 @@ Status values (`docs/OWNER_DIRECTION_2026-11-11.md` §12):
 | Warm-fork / shared pages | ACOS on Google ART | NOT STARTED | Nothing measured in the listed files beyond per-agent PSS (Q1 §1). | Gated after M-C, and only if it clears the gate (`docs/PLAN_V2.md` §2). | P2 |
 | Compatibility apps (RN, Flutter, RefApp) | Google (app code) | NOT STARTED | In the R2 harness, the RN native closure loads and `JNI_OnLoad` completes. RN's first blocker is `SoLoader.init()` (R2 §4.2). | No ART run of an RN, Flutter or RefApp app through the launch path. No Flutter evidence in the listed files. | P2 |
 
-**Decisive test (owner §11, `counter.apk`): NOT PASSED (update after P4c, `80db296`: launch now reaches `Activity.onResume`; next blocker `IWindowManager.openSession`; no live frame, tap or `--engine art` yet).**
+**Decisive test (owner §11, `counter.apk`): NOT PASSED (update after P4c, `3ae77ce`: launch now reaches `Activity.onResume`; next blocker `IWindowManager.openSession`; no live frame, tap or `--engine art` yet).**
 
 - Real `Activity` on ART: not reached. The launch stops inside `Activity.attach`, in the `PhoneWindow` constructor's settings read (P4b §4).
 - UI and view tree: a one-shot tree exists (12/12), not from a live `Activity` (P4b §0).
@@ -133,7 +153,7 @@ window or graphics implementation (`docs/OWNER_DIRECTION_2026-11-11.md` §10).
 | Console corpus on real ART | **27/27** pass, normal run, 0 fatal ART log entries | `results/art-runtime/verify-27-f2.json`, `results/art-runtime/F2.md` |
 | Fatal mainline CHECK removed | ART starts on the device-accurate `BOOTCLASSPATH`/`DEX2OATBOOTCLASSPATH`; the abort is no longer suppressed | `results/art-runtime/F2.md` |
 | Stock framework natives on ART | `Bundle`, `Parcel`, `Looper`, `Resources`, `ServiceManager` run on ART, no Android boot | `results/art-feasibility/E2D.md` |
-| Stock `libbinder` + userspace driver | `getService`, `transact`, fd passing and reverse calls to a Rust peer on real `ServiceHost` | `results/art-feasibility/E3G.md`, `results/art-runtime/P2d.md`, `results/art-runtime/P2f.md` (committed `9a8e70a`) |
+| Stock `libbinder` + userspace driver | `getService`, `transact`, fd passing and reverse calls to a Rust peer on real `ServiceHost` | `results/art-feasibility/E3G.md`, `results/art-runtime/P2d.md`, `results/art-runtime/P2f.md` (committed `bd7ebdd`) |
 | Binder reverse delivery | 9/9 checks, 5/5 consecutive runs, including 10 deliveries to a parcel-only binder | `results/art-runtime/P2f.md` |
 | Stock `libhwui` draws on ART | Bitmap `Canvas` draws correct pixels, no GPU | `results/art-feasibility/E2E.md` |
 | `counter.apk` first frame, software path | SSIM **0.99685** vs ART oracle, 4/4 content bounds exact, md5 stable over 5 runs, with image static RROs applied by stock path | `results/art-feasibility/E4H.md`, `results/art-runtime/P2c.md`, `results/art-runtime/P2e.md` |
@@ -203,7 +223,7 @@ live session. P3c's numbers are uncommitted at the time of writing.
 
 ### Rust VM track: last V1 gate
 
-- Last V1 gate: `results/v1/GATE-f0c9fdb.md`, HEAD `f0c9fdb`. **V1 not done.**
+- Last V1 gate: `results/v1/GATE-f0c9fdb.md`, HEAD `8942278`. **V1 not done.**
 - Passing: hello-views 13/13, counter 13/13, recreate 17/17, reset 11/11,
   hello-jni 13/13 with `--native`, dexprogs 27/27 (normal and GC-stress),
   negative suite with zero false passes. M1–M5, M7, M8 and M10 pass; M11 passes
@@ -220,15 +240,15 @@ live session. P3c's numbers are uncommitted at the time of writing.
 Recorded before 2026-11-11. Kept as written. Where it conflicts with "Current
 direction (ART)" above, the section above wins. Everything from "## One line" to the end of this file describes the Rust VM track; it is historical, not the current ART status.
 
-**As of 2026-11-11, HEAD `fd1a887`** (W165-A; `main` also carries W161-A through
+**As of 2026-11-11, HEAD `a39c610`** (W165-A; `main` also carries W161-A through
 W171-A). `git log` is authoritative, and `tools/verify/status-check.sh` fails when this
 line drifts more than 3 commits (`tools/verify/verify-all.sh` now **fails** on it, not
 warns). **`BENCHMARKS.md` §9 is the authoritative measured table**; **§9.8 (W176-A) is
 the newest V1 run** (`results/bench/v1-w176a.json`) and reports **9 PASS /
-2 FAIL** (M5, M9) with all 11 metrics measured. It was built from `fd1a887`
+2 FAIL** (M5, M9) with all 11 metrics measured. It was built from `a39c610`
 plus two then-untracked W172-A pieces (`private_root.rs` + one `lib.rs`
-declaration) because `fd1a887` did not compile standalone; W172-A has since
-committed them and `main` advanced to `af4ab94` (§9.8 records it). §9.1
+declaration) because `a39c610` did not compile standalone; W172-A has since
+committed them and `main` advanced to `25d976c` (§9.8 records it). §9.1
 (W160-A) and §9.7 (W165-A) are earlier tables/history and their M8/M10/M11
 notes are stale: the tap now lands (`results/m2/M2_LOG.md` §W161-A,
 `crates/acos-runtime/tests/counter_interaction.rs`) and W167-A added the post-tap
@@ -257,7 +277,7 @@ DEX is extracted unprivileged, `acos inspect`/`run-dex`/`verify` exist, and the
 Rust service layer (`acos-services`, `acos-wm`), the SQLite engine
 (`acos-sqlite`), the confinement layer (`acos-sandbox`) and the renderer
 (`acos-render`) have their own acceptance tests. The V1 benchmark at
-`20663b3`+W160-A beats legacy on **5 of 11** metrics (**5 PASS / 6 not-pass** vs
+`db7a169`+W160-A beats legacy on **5 of 11** metrics (**5 PASS / 6 not-pass** vs
 owner directive D2; see `BENCHMARKS.md` §9); the frame, live UI tree and fresh
 screenshot now land, while input, reset, independence and the V1 verdict remain
 unverified.
@@ -272,7 +292,7 @@ summary" (M1..M5); M0 is the P0/P1 static-analysis foundation in
 |---|---|---|---|
 | **M0** static APK/DEX analysis | parse/verify/decode APK + DEX; differential vs `dexdump`/`aapt2` | **done** (static-analysis tier) | `crates/acos-dex/tests/diff_dexdump.sh` → 3 files / 380 methods / 4,253 insns / 0 mismatches (`docs/FINDINGS.md` F-0004); `crates/acos-apk/tests/differential_aapt2.rs`; `docs/FINDINGS.md` F-0002 |
 | **M1** println on the real core library | console programs execute on real `core-oj`/`core-libart`/`core-icu4j` DEX and match the ART oracle | **done** (art-reference) | `results/m1/README.md` (20/20 byte-identical, normal + GC-stress); `results/vm/OS_NATIVES_AUDIT.md` §3 (`--corelib real`: 25 pass / 0 fail / 0 unsupported of 25); `results/vm/dexprogs-real-normal.json` |
-| **M2** `Application` + `Activity.onCreate` | `bindApplication` delivered; lifecycle `onCreate→onStart→onResume` matches ART | **done for counter** (gate enabled W147-A) | `bindApplication` + `Application.onCreate` run; the launch reaches `on_resume` and `first_frame` on `counter.apk` (`results/m2/M2_LOG.md`; `BENCHMARKS.md` §9.1 M3); `hello-views`/`form-validation`/`list-scroll` reach `first_frame` at W147-A (`f3120d5`); `crates/acos-runtime/tests/m2.rs` |
+| **M2** `Application` + `Activity.onCreate` | `bindApplication` delivered; lifecycle `onCreate→onStart→onResume` matches ART | **done for counter** (gate enabled W147-A) | `bindApplication` + `Application.onCreate` run; the launch reaches `on_resume` and `first_frame` on `counter.apk` (`results/m2/M2_LOG.md`; `BENCHMARKS.md` §9.1 M3); `hello-views`/`form-validation`/`list-scroll` reach `first_frame` at W147-A (`0b4c747`); `crates/acos-runtime/tests/m2.rs` |
 | **M3** first frame in `acos-render` | real non-black frame with `frame_seq`/cause/hash from a launched Activity | **done for counter** (W133-A) | `results/render/M3_LOG.md`, `results/render/m3-hello-views-vs-art.json`, `crates/acos-runtime/src/frame_handoff.rs`; framework-bound `acos launch counter.apk` → `first_frame` in **0.806 s p50** on the **default warm path** (5/5; cold control 1.073 s p50), `BENCHMARKS.md` §9.1 M3; the launched frame is not yet ART-scored |
 | **M4** input + UI tree | `ui_initial.json` equality; tap → `clicks: 1` | **partial** — tree live, tap lands on `counter` | live `View` tree via `acos observe --tree` (M7 49.9 ms, `results/wm/README.md`); `acos tap --text Increment` on a kept session runs the app's `onClick` and the tree shows `count=1` (`results/m2/M2_LOG.md` §W161-A, `crates/acos-runtime/tests/counter_interaction.rs`); still missing: `ui_initial.json` equality against ART and the real AGSL shader (the ripple is a declared flat-colour fallback, W167-A). The §9.1 M8 row predates the tap fix (§9.5 item 3 is stale); §9.7 (W165-A) is the newer measurement |
 | **M5** interaction trace | `lifecycle-summary.txt` + `ui_after_*` + native-diff | **not started** | depends on M2–M4 |
@@ -282,8 +302,8 @@ summary" (M1..M5); M0 is the P0/P1 static-analysis foundation in
 
 `BENCHMARKS.md` §9 is the authoritative measured table; raw per-round samples in
 `results/bench/v1-2026-11-11-061354.json` (release, 3 rounds, loadavg 1.99,
-35.8 GiB available, `.cache/target-w160a`, guarded). Built from `20663b3` + the
-uncommitted W160-A patch; `main` moved to `b467193`/`65856f2` during the run.
+35.8 GiB available, `.cache/target-w160a`, guarded). Built from `db7a169` + the
+uncommitted W160-A patch; `main` moved to `215d33a`/`38b6f10` during the run.
 Reproduce with `tools/bench/bench-v1.sh --rounds 3`.
 
 Against owner directive D2 (W176-A, §9.8): **9 PASS / 2 FAIL / 0 NOT_MEASURED**
@@ -305,12 +325,12 @@ independence still unproven. ACOS-native: process→`Vm` 16.37 ms, boot→attach
 50.0 ms. VM throughput is still behind `java -Xint` on 11/12 `Bench*` programs
 (only `BenchString` 0.203×; worst `BenchGc` 2.55×). Noisy rows:
 `observe_tree_ms`, M5 screenshot. Raw: `results/bench/v1-w176a.json` (built from
-`fd1a887` + two then-untracked W172-A pieces; §9.8 records why).
+`a39c610` + two then-untracked W172-A pieces; §9.8 records why).
 `results/perf/BOOTIMAGE_CACHE.md` §W160-A).
 
 **Test counts.** The full suite is **not** re-run every wave (the tree is shared
 with other agents); each wave records its own gates. W160-A's gates were green
-at `20663b3`+W160-A (`acos-vm` lib native_mem 6/6, vfs 18/18, snapshot 16/16,
+at `db7a169`+W160-A (`acos-vm` lib native_mem 6/6, vfs 18/18, snapshot 16/16,
 `acos-runtime` boot_image_cache 6/6, `acos-cli` session 11/11 incl. the warm-cache
 regression). W172-A adds: `acos-native-loader` lib 39/39 (sem membership + guest-stack
 validation), `acos-jni` lib 30/30 (`NewDirectByteBuffer` range validation),
@@ -319,7 +339,7 @@ validation), `acos-jni` lib 30/30 (`NewDirectByteBuffer` range validation),
 `native_session` 1/1, `serve_daemon` 1/1, clippy `-D warnings --no-deps` clean
 on the touched crates, `cargo check --workspace --all-targets` pass and
 `tools/verify/diff-dexprogs.sh --corelib real` **27 pass / 0 fail**, all re-run at
-`fd1a887` in `.cache/target-w172a` through `tools/guard/guarded.sh`. W172-A also
+`a39c610` in `.cache/target-w172a` through `tools/guard/guarded.sh`. W172-A also
 strengthened the `native_session`/`serve_daemon` frame assertions, gated the
 boot-cache and RN-pixel skips on `have_fixture`, and made
 `verify-all.sh`'s status-check step **fail** instead of warn.
@@ -363,19 +383,19 @@ boot-cache and RN-pixel skips on `have_fixture`, and made
 7. **IR tier default-off.** `ACOS_EXEC=ir` wins 2–2.7× on dispatch loops but is
    not default; `BenchGc`/`BenchAlloc` stay allocation-bound.
    Evidence: `BENCHMARKS.md` §8.9–§8.11.
-8. **Committed artifacts lag.** Several `results/` files predate `2c682c7`;
+8. **Committed artifacts lag.** Several `results/` files predate `67b3985`;
    `results/vm/dexprogs-real-normal.json` (24/25) and
-   `results/bench/baseline.json` (commit `fad5534`) are stale.
+   `results/bench/baseline.json` (commit `dc076d0`) are stale.
 
-## Landed since the audit baseline (`9426b5b`, W67-A)
+## Landed since the audit baseline (`01d2639`, W67-A)
 
 | Area | What landed | Evidence |
 |---|---|---|
-| **M2 Activity.onCreate** | real provider binder, `Path.approximate` triples, conditional parcelable codec and `@null` theme refs; launch reaches `MainActivity.onCreate` (`ad9c978`, `f84bd13`) | `results/m2/M2_LOG.md`, `crates/acos-runtime/tests/m2.rs` |
-| **SQLite** | safe `acos-sqlite` engine (rusqlite + vendored C) behind the real `android.database.sqlite` natives; fixture 28 matches ART (`9114c58`) | `crates/acos-sqlite/tests/engine.rs`, `results/vm/W49A_SQLITE.md` |
-| **Sandbox** | seccomp/Landlock/rlimits/namespaces confinement, fail-closed, loader requires confinement; hostile-process harness (`83d814d`) + W67-A hardening (extended seccomp posture, ABI-6 signal/abstract-socket scopes, hygiene-gated `confinement_active`) | `crates/acos-sandbox/tests/confine.rs`, `crates/acos-sandbox/src/linux/*` |
-| **NDK** | `libandroid` surface: assets, bitmap, `ANativeWindow`, `ALooper`, `AChoreographer`, `AConfiguration`; GL traps (`a62c009`) | `crates/acos-jni/src/ndk_host.rs` (working tree), `fixtures/jni` |
-| **JNI broker** | 227/233 `JNINativeInterface` slots with documented reasons; `CallNonvirtual*`, native OS-thread attach/detach (`b4d8a7b`) | `results/jni/JNI_COVERAGE.md`, `crates/acos-jni/tests/` |
+| **M2 Activity.onCreate** | real provider binder, `Path.approximate` triples, conditional parcelable codec and `@null` theme refs; launch reaches `MainActivity.onCreate` (`95b73eb`, `f5ee308`) | `results/m2/M2_LOG.md`, `crates/acos-runtime/tests/m2.rs` |
+| **SQLite** | safe `acos-sqlite` engine (rusqlite + vendored C) behind the real `android.database.sqlite` natives; fixture 28 matches ART (`b527d30`) | `crates/acos-sqlite/tests/engine.rs`, `results/vm/W49A_SQLITE.md` |
+| **Sandbox** | seccomp/Landlock/rlimits/namespaces confinement, fail-closed, loader requires confinement; hostile-process harness (`15dc9f4`) + W67-A hardening (extended seccomp posture, ABI-6 signal/abstract-socket scopes, hygiene-gated `confinement_active`) | `crates/acos-sandbox/tests/confine.rs`, `crates/acos-sandbox/src/linux/*` |
+| **NDK** | `libandroid` surface: assets, bitmap, `ANativeWindow`, `ALooper`, `AChoreographer`, `AConfiguration`; GL traps (`ea0cef9`) | `crates/acos-jni/src/ndk_host.rs` (working tree), `fixtures/jni` |
+| **JNI broker** | 227/233 `JNINativeInterface` slots with documented reasons; `CallNonvirtual*`, native OS-thread attach/detach (`88ad42c`) | `results/jni/JNI_COVERAGE.md`, `crates/acos-jni/tests/` |
 | **Render corpus** | 12 hand-authored DisplayList/Canvas scene reconstructions vs ART API-34 captures (SSIM 0.948-0.995 on the widget corpus); geometry/colours were **measured off the reference** and per-scene thresholds are **calibrated post-hoc**, so this validates the rasteriser, not a VM-drawn frame (W94-A #12) | `results/render/W66A_CORPUS.md`, `results/render/W82A_CORPUS.md`, `results/render/corpus/` |
 | **dexprogs** | 27/27 vs real ART (`--corelib real`, normal) | `results/vm/dexprogs-w45a-real.json`, `results/vm/dexprogs-real-normal.json` |
 
@@ -412,7 +432,7 @@ differential fixture.
   library (`--corelib real`). The original 20-program M1 gate is byte-identical
   to `fixtures/expected-art` normal and GC-stress (`results/m1/README.md`);
   W25-B records **25 pass / 0 fail / 0 unsupported** (`results/vm/OS_NATIVES_AUDIT.md` §3).
-  The committed `results/vm/dexprogs-real-normal.json` (from the `40f075c` run)
+  The committed `results/vm/dexprogs-real-normal.json` (from the `f1b0876` run)
   still records **24/25** (`25_security_digest` fails) and
   `results/vm/dexprogs-real-gc-stress.json` records 23/23; the committed artifacts
   lag the working tree.
@@ -425,14 +445,14 @@ differential fixture.
   runs, the launch reaches `on_resume` and `first_frame` on `counter.apk`, and
   `VectorDrawable.nCreateGroup` is implemented (`BENCHMARKS.md` §9.1 M3).
 - **Bench (native-runtime fidelity, not ART-verified):** `BENCHMARKS.md` §9 is
-  the authoritative table (measured at `2c682c7`, release, 3 rounds,
+  the authoritative table (measured at `67b3985`, release, 3 rounds,
   `results/bench/v1-2026-11-11-051824.json`). Headline: process spawn → `Vm`
   13.95 ms p50, framework boot → attachApplication 12.44 ms, idle core
   133.85 MiB booted / 21.71 MiB Vm-only, N=5 per-session 39.45 MiB,
   SessionPool create 1.24 ms / reset 2.22 ms, renderer cold frame 2.98 ms,
   `frame-diff` 171 ms, live View tree 49.9 ms, framework launch → `first_frame`
   0.903 s (boot cache off). D2 result **4 PASS / 7 FAIL**. The earlier
-  `results/bench/REPORT.md` numbers (run `201637`, commit `ced0d70`) are
+  `results/bench/REPORT.md` numbers (run `201637`, commit `9997a6d`) are
   superseded for V1 purposes and kept only as wave history.
 - **On-disk boot-image cache (T-43b, W96-A, `BENCHMARKS.md` §8.14):** a fresh
   process restores the framework-init `ACOSSNAP` from a content-addressed cache
@@ -487,7 +507,7 @@ Unregistered natives and explicit `unsupported_api` sites raise a structured
   `tests/display.rs`, `tests/boot_classpath.rs`) with no recorded full-lifecycle
   run.
 - **Committed artifacts lag.** `results/vm/dexprogs-real-normal.json` (24/25)
-  and `results/bench/baseline.json` (commit `fad5534`) predate the current tree.
+  and `results/bench/baseline.json` (commit `dc076d0`) predate the current tree.
 
 ## Fixture-dependent tests in CI
 
@@ -501,14 +521,14 @@ first (`HONESTY_AUDIT.md` #11).
 ## Per-metric vs legacy
 
 The authoritative ACOS-vs-legacy table is **`BENCHMARKS.md` §9.1** (measured at
-`2c682c7`, 2026-11-11, release, 3 rounds;
+`67b3985`, 2026-11-11, release, 3 rounds;
 `results/bench/v1-2026-11-11-051824.json`). Result: **4 PASS / 7 FAIL** against
 owner directive D2 — M1/M2 memory, M3 framework-bound first frame and M7 live UI
 tree beat the legacy ACVM; M4/M5/M6/M8/M9/M10/M11 are missing or fail. Note the
 table predates W161-A, so its "tap does not land" rows (M8, §9.5 item 3) are
 stale at HEAD: the tap lands on `counter.apk` (`results/m2/M2_LOG.md`
 §W161-A). The next `tools/bench/bench-v1.sh` run must refresh them. The older
-`results/bench/REPORT.md` table (commit `ced0d70`) is retained as wave history
+`results/bench/REPORT.md` table (commit `9997a6d`) is retained as wave history
 but is no longer the V1 record.
 
 ## Next 10 tasks (Rust VM track, frozen: historical)
@@ -545,7 +565,7 @@ Closed since the last refresh (do not re-open): **boot-image warm restore**
 
 ## Working tree / concurrency
 
-HEAD `fd1a887` (W165-A) is the committed checkpoint (W172-A below it). The tree is shared with
+HEAD `a39c610` (W165-A) is the committed checkpoint (W172-A below it). The tree is shared with
 concurrent waves (bench/pool, RN `fs` natives, ripple/tap, resources/input,
 ICU), so the working tree carries their in-flight edits; each agent builds into
 its own `CARGO_TARGET_DIR` (`.cache/target-w<N>`) through `tools/guard/guarded.sh`.

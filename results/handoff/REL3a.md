@@ -1,7 +1,7 @@
 # REL3a handoff — MCP session tools run real ART by default
 
 **Worktree:** `/home/user/.paseo/worktrees/3oxa6xao/h4`
-**Branch:** `rel3-mcp-art` (from `main` = `c517a76`, the v0.2.0 candidate).
+**Branch:** `rel3-mcp-art` (from `main` = `5988add`, the v0.2.0 candidate).
 Not pushed, not merged. **Track:** REL3a (release blocker).
 
 ---

@@ -1,6 +1,6 @@
 # BINDERCB2 — binder driver, session 2 (status: PARTIAL — item 2 fixed, item 1 at an architectural wall)
 
-Branch `bindercb2` from `bindercb` (`db0cf59d`). Worktree env per
+Branch `bindercb2` from `bindercb` (`f4c897d1`). Worktree env per
 BRIEF_COMMON_0316: private `ACOS_RUNTIME_DIR=/run/user/1000/bindercb2`, private
 `ACOS_SESSION_SOCKET`, every ART run under
 `tools/art-runtime/run-exclusive.sh --task BINDERCB2` + `tools/guarded.sh`.

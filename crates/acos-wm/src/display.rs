@@ -470,6 +470,26 @@ impl DisplaySpec {
         out
     }
 
+    /// The same display geometry at a new density (`wm density`). The frame
+    /// and bar rects stay in pixels; the density-derived config status-bar
+    /// strip is recomputed at the rotated frame's top edge.
+    #[must_use]
+    pub fn with_density(&self, density_dpi: u32) -> Self {
+        let mut out = *self;
+        out.density_dpi = density_dpi.max(1);
+        out.density = out.density_dpi as f32 / 160.0;
+        if out.rotation % 4 != 0 {
+            let h = out.config_status_bar_height();
+            out.bars.status_bar_config = RectI::new(
+                out.frame.left,
+                out.frame.top,
+                out.frame.right,
+                out.frame.top + h,
+            );
+        }
+        out
+    }
+
     /// The config-orientation status bar height in pixels
     /// (`status_bar_height`, 24 dp; 63 px at the reference density).
     #[must_use]

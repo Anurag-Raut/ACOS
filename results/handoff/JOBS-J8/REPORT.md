@@ -1,6 +1,6 @@
 # Background Jobs & Alarms — Slice J8 (Listener Alarms + `setAlarmClock` Firing)
 
-- **Branch**: `feat/jobs-j8-listener-alarms` (from `main` `4072dad5d`)
+- **Branch**: `feat/jobs-j8-listener-alarms` (from `main` `f82c2c2a8`)
 - **Plan**: `docs/BACKGROUND_JOBS_PLAN.md` (Slice J8)
 
 ## Summary of Changes

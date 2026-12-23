@@ -1,6 +1,6 @@
 # W7B handoff — `report` inset default, w7 gate red, w42 re-bless
 
-Branch `fix-w7b-insets` (off `main` 3e11d9c). Worktree
+Branch `fix-w7b-insets` (off `main` d934273). Worktree
 `/home/user/.paseo/worktrees/3oxa6xao/g3cd`; target `.cache/g3cd-target`.
 All ART runs under `tools/art-runtime/run-exclusive.sh --task W7B` +
 `tools/guarded.sh`; scratch under `.cache/w7b/`.
@@ -22,11 +22,11 @@ model actually selected the same binary prints `status=128`, `nav=63`,
 | arm | flags | model | probe |
 |---|---|---|---|
 | main, env `report` | manifest flags `0x10883e46` | report | **pass** (`.cache/w7b/out/report-main.json`) |
-| main, env `report` + `ACOSLAUNCH_APP_FLAGS=0x10808044` (the pre-0e569b5 flag set, emulating 5cae694 at the exact seam the density fix changes) | old flags, no `FLAG_SUPPORTS_*`/density bits | report | **pass** (`.cache/w7b/out/report-oldflags.json`) |
+| main, env `report` + `ACOSLAUNCH_APP_FLAGS=0x10808044` (the pre-0e569b5 flag set, emulating b6b502e at the exact seam the density fix changes) | old flags, no `FLAG_SUPPORTS_*`/density bits | report | **pass** (`.cache/w7b/out/report-oldflags.json`) |
 | main, default | manifest flags | carve | fail at `status=128`, got `status=0` (`.cache/w7b/gates/w7-insets-report.json`) |
 
-The other deltas in `5cae694..main` are bench-only: B4 `78037b9` touches
-`tools/bench*`, `results/**`, `research/**`; S3c `b6bec51` touches
+The other deltas in `b6b502e..main` are bench-only: B4 `6c391dc` touches
+`tools/bench*`, `results/**`, `research/**`; S3c `62019e7` touches
 `tools/benchlib.py` and bench harnesses. Neither touches the launcher, WMS,
 guest or verifier, so they cannot move an insets read. **The density hunk is
 not the regression, and it stays.**

@@ -43,10 +43,14 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
+
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[2] / "tools/dev/main-root.sh")], text=True).strip())
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
-CACHE = os.environ.get("ACOS_K1_RUN_CACHE", "/home/user/acos/.cache/k1")
+CACHE = os.environ.get("ACOS_K1_RUN_CACHE", str(MAIN_ROOT / ".cache/k1"))
 
 
 def log(msg):
@@ -337,7 +341,7 @@ def main():
     env["ACOS_ART_BIN"] = art
     env["ACOS_SERVE_ARTIFACTS"] = artifacts
     env.setdefault(
-        "ACOS_FONT_DIR", "/home/user/acos/.cache/boot/android-34/fonts"
+        "ACOS_FONT_DIR", str(MAIN_ROOT / ".cache/boot/android-34/fonts")
     )
     env.pop("ACOS_BOOT_DIR", None)
     # Keep the ART stage ladder in the serve log: it is the evidence for which

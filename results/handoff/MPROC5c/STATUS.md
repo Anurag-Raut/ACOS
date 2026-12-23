@@ -1,4 +1,4 @@
-# MPROC5c status (branch `mproc5c`, base `mproc5b` @ `f229ae3f`)
+# MPROC5c status (branch `mproc5c`, base `mproc5b` @ `36d5cc4f`)
 
 **Done: the window-session root cause of MPROC5b is fixed the AOSP way (one
 `IWindowSession` node **per `openSession` call**), the step-1 gates are green on
@@ -155,7 +155,7 @@ the exact commands. New/updated tests:
   session; they do not block steps 1–2 but they are the next fidelity item for
   the cross-process lifecycle.
 * `acos-art`'s `tests/launch_hang.rs::ordinary_launch_to_application_created_stays_fast`
-  is red in this worktree — **and equally red on the base commit `f229ae3f`**
+  is red in this worktree — **and equally red on the base commit `36d5cc4f`**
   (guest exit 1 on a plain `application-created` launch; proof appended to
   `evidence-tests.txt`). Nothing in this branch runs on that path, so it is an
   environment/base failure, not a MPROC5c regression.

@@ -1,8 +1,8 @@
 # RELFIX4 — v0.4.0 release blocker fix & Step 8 re-run
 
-Branch `relfix4`, branched from `origin/relgate4` (`46d6b0898` = `origin/modules` `afad66858` + `relnotes2h` + RELGATE4 evidence).
+Branch `relfix4`, branched from `origin/relgate4` (`b7e618ce4` = `origin/modules` `4f4e18a9f` + `relnotes2h` + RELGATE4 evidence).
 
-**Verdict: SHIP v0.4.0 — Step 8 PASS (RELFIX4); Steps 0–7 stand from RELGATE4 (`46d6b0898`) since no runtime, engine, or service-module product code changed.**
+**Verdict: SHIP v0.4.0 — Step 8 PASS (RELFIX4); Steps 0–7 stand from RELGATE4 (`b7e618ce4`) since no runtime, engine, or service-module product code changed.**
 
 ## Changes
 

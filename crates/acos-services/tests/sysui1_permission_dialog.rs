@@ -55,6 +55,7 @@ fn state_with_controller(store: Arc<Mutex<PermissionStore>>) -> AmsState {
                 categories: vec!["android.intent.category.DEFAULT".to_string()],
                 ..Default::default()
             }],
+            permission: None,
         }],
         ..acos_services::ams::PackageRecord::default()
     });
@@ -99,7 +100,8 @@ fn the_request_launches_a_real_dialog_recording_the_resolved_component_and_resul
 
     let request = acos_services::permissions::permission_request(&intent).expect("request");
     state.record_permission_request(&request);
-    let launch = state.permission_dialog_intent(&request, &intent);
+    let mut launch = state.permission_dialog_intent(&request, &intent);
+    launch.flags = 0x1000_0000;
     // The controller gets the two facts it cannot query for itself.
     assert_eq!(
         launch.extras.get(acos_services::permissions::EXTRA_GRANTED),
@@ -113,7 +115,7 @@ fn the_request_launches_a_real_dialog_recording_the_resolved_component_and_resul
     let code = state
         .start_activity_with_who(
             &launch,
-            0x1000_0000,
+            0,
             0x1234,
             7,
             Some("@android:requestPermissions:".to_string()),

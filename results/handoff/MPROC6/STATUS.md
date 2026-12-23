@@ -1,4 +1,4 @@
-# MPROC6 status (branch `mproc6`, base `mproc4` @ `5efe9869`, merged `mproc5` @ `e6da5e1d`)
+# MPROC6 status (branch `mproc6`, base `mproc4` @ `9a8d839b`, merged `mproc5` @ `ef7b63fc`)
 
 **The host builds launch transactions.** One encoder in
 `crates/acos-services/src/client_transaction.rs` writes

@@ -1,6 +1,6 @@
 # W136-A — typed-IR superinstructions + IR quickening fast path
 
-**Status:** measured, landed in the W136-A worktree of `5a5dc2f`
+**Status:** measured, landed in the W136-A worktree of `0827494`
 (`.cache/wt-w136a`, `CARGO_TARGET_DIR=.cache/target-w136a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, release, `tools/guarded.sh`). `perf` is not
 installed on the host, so the profile was read from the existing facilities:
@@ -61,7 +61,7 @@ Two further candidates were implemented and then **removed** under the
 
 `vmbench <dex> <main> 1`, alternating baseline/optimised order, same host
 window, `tools/guarded.sh`; p50 and min of 5 samples. Baseline is a pristine
-`5a5dc2f` worktree/binary (`.cache/wt-w136a-base`).
+`0827494` worktree/binary (`.cache/wt-w136a-base`).
 
 | Program | before p50 (ms) | after p50 (ms) | p50 Δ | before min | after min | min Δ | verdict |
 |---|---:|---:|---:|---:|---:|---:|---|

@@ -1,6 +1,6 @@
 # SYSUI3B — real permission labels: `IPermissionManager.getPermissionInfo` / `getPermissionGroupInfo`
 
-Branch `sysui3b` (from `sysui2`, `2f8d2141`), 2026-11-17. Every ART run was private
+Branch `sysui3b` (from `sysui2`, `f72a639c`), 2026-11-17. Every ART run was private
 (`ACOS_RUNTIME_DIR=$PWD/.cache/rt-sysui3b`, `ACOS_SESSION_SOCKET=$PWD/.cache/sysui3b-session.sock`,
 `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`) and went through `tools/art-runtime/run-exclusive.sh --task SYSUI3B`
 + `tools/guarded.sh`.

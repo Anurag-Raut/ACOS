@@ -9,7 +9,7 @@
     "ok": true,
     "overall_verdict": "PASS"
   },
-  "artifacts": "/home/user/.t3/worktrees/acos/metrics-v091/.cache/metrics/iso-r3",
+  "artifacts": "/home/user/acos/.cache/metrics/iso-r3",
   "binary_sha256s": {
     "acos": "1bd5e63b94b18176f289a77d241187a516a248b5206e6c54fd7febd0ceb78aad",
     "acos-art": "ed3cc1a97a6bc0d923bee38e557b849f91fd4e5ece7c1d66fd8b9e240ecc320c",
@@ -18,7 +18,7 @@
     "acos-webview": "e1d567129044905dc115e47405a44c9827f65700a3b7c53de48d0152d0a8027f"
   },
   "branch": "metrics/v091-isolated",
-  "commit": "f876a55c78c788ff949043e72e5ae1e95719de4b",
+  "commit": "0328ef1c1faa2b708259856a46eaab605f4bb96f",
   "comparison": {
     "binary_size_bytes.acos": {
       "baseline": {
@@ -5946,7 +5946,7 @@
     },
     "candidate": {
       "acos_version": "0.9.1",
-      "commit": "f876a55c78c788ff949043e72e5ae1e95719de4b",
+      "commit": "0328ef1c1faa2b708259856a46eaab605f4bb96f",
       "schema": "acos-metrics-report/1",
       "tier": "release"
     },
@@ -12860,7 +12860,7 @@
         "exists": true,
         "mtime_utc": "2026-12-19T06:16:32+00:00",
         "not_eligible_reason": null,
-        "path": "/home/user/.t3/worktrees/acos/metrics-v091/.cache/target/release/acos",
+        "path": "/home/user/acos/.cache/target/release/acos",
         "profile": "release",
         "profile_source": "path heuristic (release)",
         "sha256": "1bd5e63b94b18176f289a77d241187a516a248b5206e6c54fd7febd0ceb78aad",
@@ -12872,7 +12872,7 @@
         "exists": true,
         "mtime_utc": "2026-12-19T06:16:32+00:00",
         "not_eligible_reason": null,
-        "path": "/home/user/.t3/worktrees/acos/metrics-v091/.cache/target/release/acos-art",
+        "path": "/home/user/acos/.cache/target/release/acos-art",
         "profile": "release",
         "profile_source": "path heuristic (release)",
         "sha256": "ed3cc1a97a6bc0d923bee38e557b849f91fd4e5ece7c1d66fd8b9e240ecc320c",
@@ -12884,7 +12884,7 @@
         "exists": true,
         "mtime_utc": "2026-12-19T06:16:32+00:00",
         "not_eligible_reason": null,
-        "path": "/home/user/.t3/worktrees/acos/metrics-v091/.cache/target/release/acos-mcp",
+        "path": "/home/user/acos/.cache/target/release/acos-mcp",
         "profile": "release",
         "profile_source": "path heuristic (release)",
         "sha256": "ba8da9400d5dcb8c59945b796a437311f8dcc244416554fa337b8a55fb926471",
@@ -12896,7 +12896,7 @@
         "exists": true,
         "mtime_utc": "2026-12-19T06:16:32+00:00",
         "not_eligible_reason": null,
-        "path": "/home/user/.t3/worktrees/acos/metrics-v091/.cache/target/release/acos-netd",
+        "path": "/home/user/acos/.cache/target/release/acos-netd",
         "profile": "release",
         "profile_source": "path heuristic (release)",
         "sha256": "8050a1f8a71f2aaf305c3134a4e08a3ce14b56326d5227db24ad2e6ddd727afe",
@@ -12908,7 +12908,7 @@
         "exists": true,
         "mtime_utc": "2026-12-19T06:16:32+00:00",
         "not_eligible_reason": null,
-        "path": "/home/user/.t3/worktrees/acos/metrics-v091/.cache/target/release/acos-webview",
+        "path": "/home/user/acos/.cache/target/release/acos-webview",
         "profile": "release",
         "profile_source": "path heuristic (release)",
         "sha256": "e1d567129044905dc115e47405a44c9827f65700a3b7c53de48d0152d0a8027f",
@@ -12920,7 +12920,7 @@
     "engine": "art",
     "git_dirty": true,
     "git_dirty_files": 12,
-    "git_head": "f876a55c78c788ff949043e72e5ae1e95719de4b",
+    "git_head": "0328ef1c1faa2b708259856a46eaab605f4bb96f",
     "git_head_subject": "Merge pull request #57 from Anurag-Raut/release/0.9.1",
     "git_status_porcelain_sha256": "8fd804193b8f3264d222b387aa92d276fc3cab6e549825e5d939492acb4caa4b",
     "host": {

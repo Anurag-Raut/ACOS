@@ -47,24 +47,24 @@ See [`docs/LAUNCHER_PLAN.md`](../../../docs/LAUNCHER_PLAN.md) and [`docs/MODULES
 ## LAUNCHER2b Cold-Start Regression Fix & Interleaved Timing
 
 ### Root Cause
-In `0f930c5af`, `WindowSessionService` (`RELAYOUT` / `RELAYOUT_ASYNC` in `crates/acos-services/src/window_session.rs`) unconditionally forwarded `view_visibility = 0 | 4 | 8` to `WmsState::set_window_visible_for` -> `WindowManager::set_window_visible`. Because `addToDisplayAsUser` does not set `ADD_FLAG_APP_VISIBLE` (`window_session.rs`) and `DispatchAppVisibility { visible: true }` arrives asynchronously, `ViewRootImpl`'s initial pre-visibility `relayout` passes `View.GONE` (`8`). That hid the newly added window (`record.visible = false`), dropped `wm.focus` to `None`, emitted a spurious `WindowFocusChanged(false)` + `FOCUS(false)` (`seq=3`), and then immediately re-showed and re-focused on the second `relayout(0)` (`WindowFocusChanged(true)` + `FOCUS(true)` `seq=4`). That focus bounce shifted `Editor$Blink` (~500 ms later) into `LaunchMain`'s 100 ms `mMessages` horizon (`pending=["queue"]`) at `wait_for`, adding ~32 ms in `launch` and ~115 ms in `wait_for` (`~+133 ms` total).
+In `aa7f5c74d`, `WindowSessionService` (`RELAYOUT` / `RELAYOUT_ASYNC` in `crates/acos-services/src/window_session.rs`) unconditionally forwarded `view_visibility = 0 | 4 | 8` to `WmsState::set_window_visible_for` -> `WindowManager::set_window_visible`. Because `addToDisplayAsUser` does not set `ADD_FLAG_APP_VISIBLE` (`window_session.rs`) and `DispatchAppVisibility { visible: true }` arrives asynchronously, `ViewRootImpl`'s initial pre-visibility `relayout` passes `View.GONE` (`8`). That hid the newly added window (`record.visible = false`), dropped `wm.focus` to `None`, emitted a spurious `WindowFocusChanged(false)` + `FOCUS(false)` (`seq=3`), and then immediately re-showed and re-focused on the second `relayout(0)` (`WindowFocusChanged(true)` + `FOCUS(true)` `seq=4`). That focus bounce shifted `Editor$Blink` (~500 ms later) into `LaunchMain`'s 100 ms `mMessages` horizon (`pending=["queue"]`) at `wait_for`, adding ~32 ms in `launch` and ~115 ms in `wait_for` (`~+133 ms` total).
 
 ### Fix
 Added `WindowRecord::ever_visible` and `WindowManager::set_relayout_window_visible` in `crates/acos-wm/src/wms.rs`, wired through `WmsState::set_window_visible_for` (`crates/acos-services/src/wms.rs`) and `RELAYOUT` / `RELAYOUT_ASYNC` (`crates/acos-services/src/window_session.rs`): relayout `View.GONE` / `INVISIBLE` is ignored until `View.VISIBLE` (`0`) has been observed once (`ever_visible == true`), and downstream compositor/input updates only run when visibility actually changed.
 
 ### Interleaved Cold-Start Benchmark (`scenarios/v1-hello-views.yaml`, `system.launcher`/`system.settings` Off)
-Baseline binary: `/home/user/.t3/worktrees/acos/timing-base-8e020/.cache/target/debug/acos` (`v0.4.0` `8e020cee3`).
+Baseline binary: `/home/user/.t3/worktrees/acos/timing-base-8e020/.cache/target/debug/acos` (`v0.4.0` `fd452ed47`).
 
 | Configuration | Runs (`wall_ms`) | Median `wall_ms` | Delta vs Baseline | Median `launch` / `wait_for` (ms) |
 | --- | --- | ---: | ---: | ---: |
-| Pre-fix `0f930c5af` (repro) | `3080` (lead 6-run median: `3080`, range `3075-3094`) | `3080.0` | `+138.0` vs single base (`2942`) / `+132.5` vs lead base (`2947.5`) | `403` / `382` |
-| Baseline `8e020cee3` (6 interleaved) | `2948, 2954, 2938, 2950, 3013, 2960` | `2952.0` | `—` | `375.5` / `274.0` |
+| Pre-fix `aa7f5c74d` (repro) | `3080` (lead 6-run median: `3080`, range `3075-3094`) | `3080.0` | `+138.0` vs single base (`2942`) / `+132.5` vs lead base (`2947.5`) | `403` / `382` |
+| Baseline `fd452ed47` (6 interleaved) | `2948, 2954, 2938, 2950, 3013, 2960` | `2952.0` | `—` | `375.5` / `274.0` |
 | Fixed `LAUNCHER2b` (6 interleaved) | `2952, 2940, 2954, 2948, 2965, 2949` | `2950.5` | `-1.5` | `368.0` / `272.0` |
 
 ### Multi-Activity Timing (`scenarios/w38-multi-activity.yaml`, 3 interleaved runs)
 | Configuration | Runs (`wall_ms`) | Median `wall_ms` | Delta vs Baseline |
 | --- | --- | ---: | ---: |
-| Baseline `8e020cee3` | `3830, 3904, 4154` | `3904.0` | `—` |
+| Baseline `fd452ed47` | `3830, 3904, 4154` | `3904.0` | `—` |
 | Fixed `LAUNCHER2b` | `3603, 3731, 3508` | `3603.0` | `-301.0` |
 
 ### Post-Fix Verification (Fixed `LAUNCHER2b` Binary)

@@ -9,14 +9,30 @@ Scripts live in a topic folder, never loose in `tools/` (only this README does;
 |---|---|
 | `build/` | fixture, app, Flutter, RN, arm64 and WebView-provider builds; generators (`gen-*.py`); `apk_append.py` |
 | `fetch/` | one-time downloads/extracts: AOSP reference, bionic sysroot, qemu, boot classpath |
+| `gms/` | opt-in microG APK fetcher (`fetch-microg.sh`) |
 | `guard/` | `guarded.sh` (mandatory host memory/wall-clock wrapper) and `ramguard.sh` |
 | `dev/` | developer environment: `agent-env.sh`, `q` (quiet cargo wrapper), `gen-code-map.py` (crate/symbol index), `link-worktree-prereqs.sh`, `check-tree-clean.sh` |
-| `verify/` | gates and suites: `workability.sh`, `verify-all.sh`, `run-suite.sh`, `run-matrix.sh`, `accept-bundle.sh`, `check-layout.sh`, … |
+| `verify/` | gates and suites: `workability.sh`, `verify-all.sh`, `run-suite.sh`, `run-matrix.sh`, `accept-bundle.sh`, `check-layout.sh`, `check-private.py`, … |
 | `bench/` | benchmark harnesses, A/B drivers, the unified metrics runner, statistical comparison and `benchlib.py` |
 | `probes/` | one-off investigation probes and comparison drivers |
 | `phone/`, `parity/`, `oracle/`, `compat/`, `art-runtime/`, `release/`, `view/`, `metro/`, `sccache/`, `wvkill/`, `tests/`, `keystore-k5b/` | as named |
 
 New script? Pick the folder above; if none fits, add a folder and a row here.
+
+## microG opt-in APKs
+
+`tools/gms/fetch-microg.sh` downloads the pinned official microG Services and
+Companion release pair into the private cache (`$ACOS_CACHE/.cache/microg` or
+`.cache/microg`). It verifies the release tag, both package names, versions,
+release signer, SHA-256 digests and LICENSE before publishing the pair with
+LICENSE and NOTICE. Set `ANDROID_HOME` or `ANDROID_SDK_ROOT` and have
+`apksigner` on `PATH` (or in the SDK build-tools). Cached APKs stay outside Git.
+
+## Third-party notices
+
+`tools/release/gen-third-party-notices.py` regenerates the Rust section of
+`THIRD_PARTY_NOTICES.md` from `cargo metadata --offline`. Run it after each
+`Cargo.lock` change. `--check` reports an out-of-date file.
 
 ## Agent ergonomics
 
@@ -106,14 +122,16 @@ python3 tools/tests/test-workability.py
 | `tools/bench/isolated/entrypoint.sh` | Delegates a container-local cgroup subtree to the host user and drops privileges before starting the metrics wrapper. |
 | `tools/bench/isolated/systemd-run` | Minimal `systemd-run --user --scope` shim for the container; creates cgroup v2 scopes and applies memory, PID and OOM properties. |
 | `tools/bench/isolated/Dockerfile` | Defines the Arch Linux base image (`acos-iso-base`) used by `tools/bench/isolated/run.sh`. |
-| `tools/bench/run-metrics.py` | Unified metrics runner (`--tier pr\|release\|ab`) emitting `acos-metrics-report/1` JSON, with `--compare`, `--accept-baseline`, `--emit-release` and host-gate waiting. |
+| `tools/bench/run-metrics.py` | Unified metrics runner (`--tier pr\|release\|ab\|modules`) emitting `acos-metrics-report/1` (release tiers) or `acos-module-metrics-report/1` (`modules` tier), with `--compare`, `--accept-baseline`, `--emit-release` and host-gate waiting. |
+| `tools/bench/test_run_metrics.py` | Unit tests for the unified runner, module manifest and sample validation and the live module sampler. Use it as the measurement gate for MA and MG8. |
+| `tools/bench/test_metrics_truth.py` | Unit tests for metrics truth, warm sampling and baseline rendering. |
 | `tools/bench/metrics_compare.py` | Compares two report JSONs with statistical and practical thresholds into four states (`PASS`, `WARN`, `REGRESSION`, `INCONCLUSIVE`), exit codes 0/0/1/2. |
 | `tools/bench/agent_efficiency.py` | Live MCP budget suite for help size, counter replies, covered-node ratio, tree caps and MCP-vs-CLI inspection overhead. |
 | `tools/bench/render_metrics_md.py` | Renders an accepted report into `results/metrics/vX.Y.Z.md` and updates the trend table and snapshot links in `results/metrics/README.md`. |
 | `tools/bench/acos_bench.py` | Phase benchmark harness (latency, cold, memory, loop1/5/10) merged into reports by the runner. |
 | `tools/bench/benchlib.py` | Shared statistics (`iqr`, `mad`, `trimmed_mean`, `summary`, `mann_whitney_u`, `bootstrap_diff_ci`), host gate and JSON helpers. |
 | `tools/compat/run-app-set.py` | Real-app compatibility report over the manifest `tools/compat/apps.tsv` (inspect → launch → observe → up to 2 taps; report only, exit 0). Result values: `works` (non-empty non-placeholder tree and ≥1 tap OK), `launched` (tree present, no tappable targets), `degraded` (empty/placeholder tree or backend error), `hang`, `unsupported`, `crash`. |
-| `tools/compat/apps.tsv` | Text manifest (name, framework, F-Droid version URL, sha256) of the 9 real F-Droid apps + RefApp control. |
+| `tools/compat/apps.tsv` | Text manifest (name, framework, F-Droid version URL, sha256) of the 9 real F-Droid apps and one local control app. |
 
 ```bash
 python3 tools/bench/agent_efficiency.py --out .cache/metrics/agent-eff.json
@@ -129,12 +147,118 @@ Accepted baselines are report JSON files under `tools/bench/baselines/` (see
 ```bash
 python3 tools/tests/test-metrics-compare.py
 python3 tools/tests/test-agent-efficiency.py
+python3 tools/bench/test_metrics_truth.py
+python3 tools/bench/test_run_metrics.py
 ```
+
+### Module workload tier (MI)
+
+`tools/bench/run-metrics.py --tier modules` measures opt-in modules without
+changing release reports. It requires `ACOS_METRICS_ISOLATION=container` and
+rejects Host mode. Arguments:
+
+- `--arm {matrix,media,keystore}` selects one MI mode.
+- `--batch ID` is a nonempty batch ID. `matrix` requires `1..6`.
+- `--concurrency {1,5}` sets the Session count.
+- `--reps N` sets fresh repetitions per arm (`1..5`).
+
+The runner reads only `.cache/module-inputs/manifest.json` (schema
+`acos-module-inputs/1`). The manifest pins the workload and input files with
+relative paths and SHA-256 digests. It must not contain `command`, `cmd`,
+`argv`, `shell` or `shell_command` hooks. The runner validates every path,
+digest, file and arm inventory before use.
+
+The workload is a hash-validated executable from the manifest. The runner
+feeds it only fixed MI arguments, never a shell command:
+
+```text
+<workload> --mode <matrix|media|keystore> --arm <control>
+  --concurrency <1|5> --rep <N> --batch <ID> --manifest <path>
+  --progress <path> --out <path>
+```
+
+The workload writes Session cgroups to `--progress` as JSON:
+`{"sessions": [{"session": 0, "cgroup": "path"}]}`. Cgroup paths resolve under
+`ACOS_CGROUP_ROOT` or `/sys/fs/cgroup`. The sampler validates each PID against
+the Session cgroup membership in `/proc/<pid>/cgroup` and identifies it by
+`(pid, start_time)`.
+
+The workload writes one result JSON to `--out` (schema
+`acos-module-workload-result/1`) with:
+
+- Invocation identity: `mode`, `arm`, `batch_id`, `concurrency` and `rep`.
+  Every field must match the runner request. Swapped or mislabeled results
+  are rejected.
+- `verdict` and `label`; successful measurements require `PASS`.
+- `workload_sha256`, required in the result and never backfilled by the
+  sampler. Optional `apk_sha256` or `input_hash` are validated when present
+  and required when the manifest defines them.
+- `timings` with `inject_monotonic_ns`, `app_monotonic_ns` and separate `cold`
+  and `warm` phase bounds.
+- `events` array with paired `dispatch` and `callback` IDs and monotonic times.
+- `modules` status for the target module (`matrix`: `gms`, `media`:
+  `media.session`, `keystore`: `security.keystore`), with label, profile,
+  `attached`, optional `fidelity_label`, optional `auto` and, for
+  `microg-installed-unused`, `installed_packages`.
+- `network` state string; every arm requires `off`.
+- `retries`, `off_work`, `egress_attempts` and a `failures` array.
+
+Each arm requires an exact observed module state. `matrix`: `reference` and
+`scripted-fcm` attach `gms` with profile `scripted` and no fidelity label;
+`candidate-off` is detached with profile `off`; `microg-installed-unused` is
+detached with profile `off` and installed packages
+`com.android.vending` and `com.google.android.gms`; `microg-active` attaches
+profile `microg` with fidelity label `gms:microg+spoofed-signature`. For
+`media` and `keystore`, unused and off arms are detached with profile `off`;
+`omitted-first-use` attaches the module with `auto` set to the first-use
+transaction reason; `explicit-attached` attaches it with no `auto` reason.
+Silence arms (`candidate-off`, `microg-installed-unused`, `pre-auto-unused`,
+`candidate-omitted-unused`, `explicit-off`) must report zero events. Active
+arms must report at least one paired dispatch/callback event.
+
+The sampler emits `acos-module-sample/1` records. For every Session process it
+reads `smaps_rollup` PSS, anonymous, shared and private memory, CPU ticks and
+voluntary context switches. A snapshot verifies `(pid, start_time)` before and
+after the reads and against the registered Session identity. The sampler
+discards ticks before Session registration, ticks with zero PIDs and ticks
+without complete concurrent PID coverage for all `concurrency` Sessions. Cold and warm phase metrics use only valid ticks inside the phase bounds;
+CPU ticks and voluntary context switches are interval deltas between
+consecutive complete ticks with matching `(pid, start_time)` identities and
+positive elapsed time. Every Session needs at least one measurable interval
+per phase, or the phase counters are rejected as incomplete. A measured zero
+delta remains valid. Lifecycle totals sum each process final
+cumulative counters, including exited processes, and keep memory peaks
+separate. `wakeups` is always null with a `wakeups_unavailable_reason`;
+`nonvoluntary_ctxt_switches` is reported separately and is never counted as
+wakeups. Host costs stay separate from Session metrics.
+
+The runner polls for workload exit before each new tick. A clean exit zero
+during collection ignores missing process files without adding errors, but
+phase coverage still must be complete for the sample to validate. If the Host
+gate fails, the runner writes an incomplete report and returns before starting
+any workload.
+
+Validation rejects missing or mismatched invocation identity, missing workload
+hashes, non-list `failures`, missing `events`, empty events on active arms,
+events on silence arms, wrong per-arm module/attachment/fidelity/network
+state, missing PIDs, recycled PIDs, duplicate PIDs, wrong cgroup membership,
+incomplete phase coverage, negative or non-monotonic timing, unpaired
+dispatch/callback IDs, numeric wakeups, nonzero retries or egress, failed
+verdicts, absent modules, wrong labels, arm or mode mismatches, missing
+manifests, non-executable workloads and all-empty sample sets. A report is
+complete only when every required arm/repetition sample is valid, isolation is
+container and the counters are zero. Module reports never publish release
+baselines or metrics.
+
+Run `python3 tools/bench/test_run_metrics.py` before MA and MG8 measurement
+dispatches. Both slices gate on successful sampler tests. They also require
+`python3 tools/bench/test_metrics_truth.py` and
+`python3 tools/tests/test-metrics-compare.py` to pass.
 
 ## Fixture tooling
 
 Build scripts for the executable fixture corpus. They need the Android SDK
-(`ANDROID_HOME`, default `/home/user/Android/Sdk`) and OpenJDK 17. Both are
+(set `ANDROID_HOME`) and OpenJDK 17. Both are
 idempotent and write only under `fixtures/build/` (gitignored) plus the
 intentionally checked-in `fixtures/expected/`.
 

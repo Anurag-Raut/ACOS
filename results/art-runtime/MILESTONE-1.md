@@ -1,6 +1,6 @@
 # Milestone 1: real counter.apk, live frames, tap, reset, teardown, N=1/10/20 (2026-11-11)
 
-Commit ef861e8 (pool = 2). Evidence: W9/W10/W11/W12 reports, `results/art-runtime/evidence/`, `results/bench/W12-session-memory-postW11.json`.
+Commit 96fd240 (pool = 2). Evidence: W9/W10/W11/W12 reports, `results/art-runtime/evidence/`, `results/bench/W12-session-memory-postW11.json`.
 Command: `acos verify --scenario scenarios/v2-art-counter.yaml --apk fixtures/build/apps/counter.apk --engine art --json` -> pass, engine art, live, 11/11 steps, ~8.8 s.
 Verified: launch via ART; live frame from the Activity (C1 buffer capture, labelled not a device capture); live in-guest UI tree; tap Increment 0->1 (selector resolved from the live tree); Reset -> 0; clean teardown; structured ASSERTION_FAILED on a missing selector; 832 frames with 2 gralloc allocations.
 

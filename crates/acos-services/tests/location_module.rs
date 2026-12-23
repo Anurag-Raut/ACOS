@@ -240,7 +240,7 @@ fn a_location_request_with_a_real_work_source_keeps_the_listener_aligned() {
     // `LocationRequest.Builder` builds a non-null empty WorkSource, so the real
     // proxy writes `writeTypedObject(workSource)` = presence 1, mNum 0, int[]
     // null, String[] null, chains null (16 bytes). The listener binder follows.
-    let (mut host, binder) = host_with(json!({}));
+    let (mut host, binder) = host_with(json!({"initial": "none"}));
     let listener = BinderId(0x1000_0010);
     transact(&mut host, binder, 3, |data| {
         data.write_string16("gps").expect("provider");
@@ -404,7 +404,7 @@ fn play_track_delivers_at_real_timing_and_the_session_records_each_fix() {
             &mut host,
             "location",
             Profile::Scripted,
-            &spec(json!({})).config,
+            &spec(json!({"initial": "none"})).config,
         )
         .expect("location attaches");
     let binder = host
@@ -547,7 +547,7 @@ fn a_provider_toggle_notifies_its_listeners_and_a_detached_module_is_honest() {
             &mut host,
             "location",
             Profile::Scripted,
-            &spec(json!({})).config,
+            &spec(json!({"initial": "none"})).config,
         )
         .expect("attach");
     let binder = host
@@ -635,6 +635,53 @@ fn a_provider_toggle_notifies_its_listeners_and_a_detached_module_is_honest() {
     ));
 }
 
+#[test]
+fn off_transact_answers_disabled_location_status_and_keeps_data_apis_unsupported() {
+    let mut host = ServiceHost::new();
+    let mut registry = ModuleRegistry::standard();
+    registry
+        .attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
+        .expect("core attaches");
+    registry.install_tombstones(&mut host);
+    let off_binder = host
+        .check_service("location")
+        .expect("lookup")
+        .expect("the off node is registered");
+
+    // `isProviderEnabledForUser(String, int)` (47): consume both arguments and
+    // answer false like a phone with location off.
+    let mut reply = transact(&mut host, off_binder, 47, |data| {
+        data.write_string16("gps").expect("provider");
+        data.write_int32(0);
+    })
+    .expect("isProviderEnabledForUser answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("enabled"), 0);
+
+    // `isLocationEnabledForUser(int)` (48): answer false for the user.
+    let mut reply = transact(&mut host, off_binder, 48, |data| {
+        data.write_int32(0);
+    })
+    .expect("isLocationEnabledForUser answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("enabled"), 0);
+
+    // Provider data APIs stay honest: `getLastLocation` (1) and
+    // `getAllProviders` (37) are not fabricated on the disabled node.
+    let err = transact(&mut host, off_binder, 1, write_last_location_request)
+        .expect_err("getLastLocation must stay unsupported");
+    assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
+    let err = transact(&mut host, off_binder, 37, |_| {})
+        .expect_err("getAllProviders must stay unsupported");
+    assert_eq!(err.code(), "UNSUPPORTED_ANDROID_API");
+
+    // `isGeocodeAvailable` (12) keeps its disabled-device answer.
+    let mut reply = transact(&mut host, off_binder, 12, |_| {})
+        .expect("isGeocodeAvailable answers on the off node");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("present"), 0);
+}
+
 /// PIFILLIN: `requestLocationUpdates(PendingIntent)` (transaction 5) keeps the
 /// caller's `IIntentSender` and fires it with a **fill-in** intent carrying the
 /// fix, exactly like `LocationProviderManager$LocationPendingIntentTransport`
@@ -675,7 +722,8 @@ fn the_pending_intent_form_keeps_the_sender_and_fires_the_fix_as_a_fill_in() {
             fill_in_changes: 0,
         })
     });
-    let ((mut host, binder), mut registry) = host_with_fire(json!({}), Some(fire));
+    let ((mut host, binder), mut registry) =
+        host_with_fire(json!({"initial": "none"}), Some(fire));
 
     let sender = BinderId(0x1000_0005);
     let register = |host: &mut ServiceHost| {
@@ -780,4 +828,236 @@ fn the_pending_intent_form_keeps_the_sender_and_fires_the_fix_as_a_fill_in() {
         3,
         "an unregistered sender is not fired"
     );
+}
+
+fn write_last_location_request_for(data: &mut Parcel, provider: &str) {
+    data.write_string16(provider).expect("provider");
+    data.write_int32(1);
+    data.write_int32(0);
+    data.write_int32(0);
+    data.write_int32(0);
+    data.write_string16("dev.acos.fixtures.locationprobe")
+        .expect("package");
+    data.write_string16_opt(None).expect("attribution tag");
+}
+
+#[test]
+fn the_default_googleplex_fix_answers_every_provider_and_new_listener() {
+    let ((mut host, binder), _registry) = host_with_fire(json!({}), None);
+    for provider in ["gps", "network", "fused", "passive"] {
+        let mut reply = transact(&mut host, binder, 1, |data| {
+            write_last_location_request_for(data, provider);
+        })
+        .expect("reply");
+        assert_eq!(reply.read_int32().expect("header"), 0);
+        assert_eq!(reply.read_int32().expect("present"), 1);
+        let (name, _mask, latitude, longitude, accuracy) = read_location(&mut reply);
+        assert_eq!(name, provider);
+        assert_eq!(latitude, 37.4220);
+        assert_eq!(longitude, -122.0841);
+        assert_eq!(accuracy, 4.0);
+    }
+
+    let listener = BinderId(0x1000_0020);
+    transact(&mut host, binder, 3, |data| {
+        data.write_string16("gps").expect("provider");
+        write_location_request(data, "gps");
+        data.write_strong_binder(listener);
+        data.write_string16("p").expect("package");
+        data.write_string16_opt(None).expect("tag");
+        data.write_string16("id").expect("listener id");
+    })
+    .expect("register");
+    let deliveries = host.take_deliveries();
+    assert_eq!(deliveries.len(), 2, "provider state then the cached fix");
+    assert_eq!(deliveries[0].code, 2, "onProviderEnabledChanged");
+    assert_eq!(deliveries[1].code, 1, "onLocationChanged");
+    assert_eq!(deliveries[1].target, listener);
+    let mut body = deliveries[1].data.clone();
+    body.set_data_position(0);
+    body.enforce_interface(LISTENER).expect("token");
+    assert_eq!(body.read_int32().expect("list size"), 1);
+    assert_eq!(body.read_int32().expect("present"), 1);
+    assert_eq!(body.read_string8().expect("provider").expect("p"), "gps");
+    let _mask = body.read_int32().expect("mask");
+    let _time = body.read_int64().expect("time");
+    let _elapsed = body.read_int64().expect("elapsed");
+    assert_eq!(body.read_double().expect("lat"), 37.4220);
+    assert_eq!(body.read_double().expect("lng"), -122.0841);
+}
+
+#[test]
+fn a_none_initial_config_disables_the_default_fix() {
+    for initial in [json!(null), json!("none")] {
+        let ((mut host, binder), _registry) = host_with_fire(json!({"initial": initial}), None);
+        let mut reply = transact(&mut host, binder, 1, write_last_location_request)
+            .expect("reply");
+        assert_eq!(reply.read_int32().expect("header"), 0);
+        assert_eq!(
+            reply.read_int32().expect("present"),
+            0,
+            "initial {initial} must leave no fix"
+        );
+        let listener = BinderId(0x1000_0021);
+        transact(&mut host, binder, 3, |data| {
+            data.write_string16("gps").expect("provider");
+            write_location_request(data, "gps");
+            data.write_strong_binder(listener);
+            data.write_string16("p").expect("package");
+            data.write_string16_opt(None).expect("tag");
+            data.write_string16("id").expect("listener id");
+        })
+        .expect("register");
+        let deliveries = host.take_deliveries();
+        assert_eq!(deliveries.len(), 1, "only the provider state is emitted");
+        assert_eq!(deliveries[0].code, 2);
+    }
+}
+
+#[test]
+fn reset_restores_the_attach_time_fix_and_clears_delivered_fixes() {
+    let ((mut host, binder), mut registry) = host_with_fire(json!({}), None);
+    let listener = BinderId(0x1000_0022);
+    transact(&mut host, binder, 3, |data| {
+        data.write_string16("gps").expect("provider");
+        write_location_request(data, "gps");
+        data.write_strong_binder(listener);
+        data.write_string16("p").expect("package");
+        data.write_string16_opt(None).expect("tag");
+        data.write_string16("id").expect("listener id");
+    })
+    .expect("register");
+    registry
+        .control(
+            &mut host,
+            "location",
+            "set_location",
+            &json!({"lat": 10.0, "lng": 20.0, "provider": "gps"}),
+        )
+        .expect("set_location");
+    assert_eq!(
+        registry
+            .control(&mut host, "location", "delivered", &json!(null))
+            .expect("delivered")["count"],
+        2,
+        "the registration fix plus the set_location fix"
+    );
+    registry
+        .control(&mut host, "location", "reset", &json!(null))
+        .expect("reset");
+    assert_eq!(
+        registry
+            .control(&mut host, "location", "delivered", &json!(null))
+            .expect("delivered")["count"],
+        0
+    );
+    let mut reply = transact(&mut host, binder, 1, write_last_location_request)
+        .expect("reply");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("present"), 1);
+    let (provider, _, latitude, longitude, accuracy) = read_location(&mut reply);
+    assert_eq!(provider, "gps");
+    assert_eq!(latitude, 37.4220);
+    assert_eq!(longitude, -122.0841);
+    assert_eq!(accuracy, 4.0);
+
+    let ((mut host, binder), mut registry) =
+        host_with_fire(json!({"initial": {"lat": 11.0, "lng": 22.0, "provider": "network"}}), None);
+    registry
+        .control(
+            &mut host,
+            "location",
+            "set_location",
+            &json!({"lat": 10.0, "lng": 20.0, "provider": "network"}),
+        )
+        .expect("set_location");
+    registry
+        .control(&mut host, "location", "reset", &json!(null))
+        .expect("reset");
+    let mut reply = transact(&mut host, binder, 1, |data| {
+        write_last_location_request_for(data, "network");
+    })
+    .expect("reply");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("present"), 1);
+    let (provider, _, latitude, longitude, _) = read_location(&mut reply);
+    assert_eq!(provider, "network");
+    assert_eq!(latitude, 11.0);
+    assert_eq!(longitude, 22.0);
+
+    let ((mut host, binder), mut registry) =
+        host_with_fire(json!({"initial": "none"}), None);
+    registry
+        .control(
+            &mut host,
+            "location",
+            "set_location",
+            &json!({"lat": 10.0, "lng": 20.0, "provider": "gps"}),
+        )
+        .expect("set_location");
+    registry
+        .control(&mut host, "location", "reset", &json!(null))
+        .expect("reset");
+    let mut reply = transact(&mut host, binder, 1, write_last_location_request)
+        .expect("reply");
+    assert_eq!(reply.read_int32().expect("header"), 0);
+    assert_eq!(reply.read_int32().expect("present"), 0);
+}
+
+/// `system.time` shifts the app's wall clock, so a new fix must carry the
+/// shifted time: with the Host's, an app sees a fresh fix as stale.
+#[test]
+fn fix_times_follow_the_guest_clock_offset() {
+    let last_time = |host: &mut ServiceHost, binder| {
+        let mut reply = transact(host, binder, 1, write_last_location_request).expect("reply");
+        assert_eq!(reply.read_int32().expect("header"), 0);
+        assert_eq!(reply.read_int32().expect("present"), 1);
+        assert_eq!(reply.read_string8().expect("p").as_deref(), Some("gps"));
+        let _mask = reply.read_int32().expect("mask");
+        reply.read_int64().expect("time")
+    };
+    let host_now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    let close = |time: i64, expected: i64| (time - expected).abs() < 60_000;
+    const OFFSET: i64 = 10 * 365 * 86_400_000;
+
+    let ((mut host, binder), mut registry) = host_with_fire(json!({}), None);
+    assert!(close(last_time(&mut host, binder), host_now()), "no offset");
+    host.guest_clock_offset_ms()
+        .store(OFFSET, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        close(last_time(&mut host, binder), host_now()),
+        "a fix taken before the change keeps its own time, as on a device"
+    );
+    registry
+        .control(
+            &mut host,
+            "location",
+            "set_location",
+            &json!({"lat": 1.0, "lng": 2.0}),
+        )
+        .expect("set_location");
+    assert!(close(last_time(&mut host, binder), host_now() + OFFSET));
+    registry
+        .control(&mut host, "location", "reset", &json!(null))
+        .expect("reset");
+    assert!(
+        close(last_time(&mut host, binder), host_now() + OFFSET),
+        "the default fix is stamped again on reset"
+    );
+    registry
+        .control(
+            &mut host,
+            "location",
+            "play_track",
+            &json!({"points": [{"lat": 3.0, "lng": 4.0}], "interval_ms": 1}),
+        )
+        .expect("play_track");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let _ = host.take_timed_deliveries();
+    assert!(close(last_time(&mut host, binder), host_now() + OFFSET));
 }

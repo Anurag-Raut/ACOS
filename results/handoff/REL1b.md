@@ -1,6 +1,6 @@
 # REL1b — host memory admission + the agent guide in MCP
 
-Branch `rel1b-host-lock-mcp` (from `main` = 389429a). Worktree
+Branch `rel1b-host-lock-mcp` (from `main` = e068c4d). Worktree
 `/home/user/.paseo/worktrees/3oxa6xao/gr4`.
 
 **Scope change during the run (owner/orchestrator decision).** The originally

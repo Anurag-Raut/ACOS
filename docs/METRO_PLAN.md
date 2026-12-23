@@ -321,7 +321,7 @@ Native uses would be a fake.
 ## Rebuild / reproduce
 
 ```sh
-export ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts
+export ACOS_FONT_DIR=$PWD/.cache/boot/android-34/fonts
 tools/build/build-rn-hello.sh debug                  # fixtures/build/apps/rn-debug.apk
 # pinned pasta (one file, GPL-2, sha256 in research/spike-net/artifacts/passt-build.txt):
 git clone --depth 1 -b 2026_10_02.cba3570 https://passt.top/passt .cache/metro1/build/passt-src

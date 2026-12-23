@@ -511,9 +511,541 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final String CACHE_BASE = "http://127.0.0.1:18081/cache-page?step=";
+
+    private void runCache() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        status.setGravity(Gravity.START);
+        status.setText("uid=" + Process.myUid() + " pid=" + Process.myPid() + "\n");
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 760));
+        final String[] steps = {
+                "cold", "warm", "after-false-cold", "after-false-warm",
+                "after-true-cold", "after-true-warm"
+        };
+        final ProbeWebView wv = new ProbeWebView(
+                this, "C", CACHE_BASE + "cold");
+        wv.setId(R.id.webview);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.getSettings().setDomStorageEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            private int finished;
+
+            private void loadNext(String step) {
+                append("cache load next step=" + step);
+                wv.loadUrl(CACHE_BASE + step);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                append("cache error url=" + failingUrl + " code=" + errorCode + " message=" + description);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                finished++;
+                final int n = finished;
+                final String step = n >= 1 && n <= steps.length ? steps[n - 1] : "extra-" + n;
+                append("cache finish#" + n + " step=" + step + " url=" + url);
+                view.evaluateJavascript(
+                        "(async function(){"
+                        + "try{"
+                        + "if(" + (n == 1) + "){document.cookie='wv_cache_cookie=keep; path=/; max-age=3600';"
+                        + "localStorage.setItem('wv_cache_ls','keep');}"
+                        + "if(window.__dataReady){await window.__dataReady;}"
+                        + "var cr=await fetch('/__counts',{cache:'no-store'});"
+                        + "var c=await cr.json();"
+                        + "var ck=document.cookie.indexOf('wv_cache_cookie=keep')>=0?'keep':'miss';"
+                        + "var ls=String(localStorage.getItem('wv_cache_ls'));"
+                        + "var js=String(window.__jsMarker||'none');"
+                        + "var css=getComputedStyle(document.body).getPropertyValue('--acos-css').trim();"
+                        + "var im=document.getElementById('im');var img=String(!!(im&&im.complete&&im.naturalWidth>0));"
+                        + "var data=String(window.__dataPrefix||'none');"
+                        + "return 'step=" + step + " js='+js+' css='+css+' img='+img+' data='+data"
+                        + "+' scriptCount='+(c['/res/shared.js']||0)"
+                        + "+' cssCount='+(c['/res/shared.css']||0)"
+                        + "+' imgCount='+(c['/res/shared.svg']||0)"
+                        + "+' dataCount='+(c['/res/data.txt']||0)"
+                        + "+' cookie='+ck+' ls='+ls+' hist='+history.length+' href='+location.href;"
+                        + "}catch(e){return 'step=" + step + " error='+e;}"
+                        + "})()",
+                        new ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String value) {
+                                String shown = value == null ? "null" : value;
+                                if (shown.length() >= 2 && shown.startsWith("\"") && shown.endsWith("\"")) {
+                                    shown = shown.substring(1, shown.length() - 1);
+                                }
+                                append("cache state#" + n + " " + shown);
+                                if (n == 1) {
+                                    loadNext("warm");
+                                } else if (n == 2) {
+                                    append("cache call clearCache(false)");
+                                    wv.clearCache(false);
+                                    loadNext("after-false-cold");
+                                } else if (n == 3) {
+                                    loadNext("after-false-warm");
+                                } else if (n == 4) {
+                                    append("cache call clearCache(true)");
+                                    wv.clearCache(true);
+                                    loadNext("after-true-cold");
+                                } else if (n == 5) {
+                                    loadNext("after-true-warm");
+                                } else {
+                                    append("cache done");
+                                }
+                            }
+                        });
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        setContentView(root);
+    }
+
+    /**
+     * Two-Session cache arm: role A clears the Session cache after both
+     * Sessions are warm; role B loads again after each clear. Server-side
+     * gates order the steps across sessions so B's post-clear loads are real
+     * measurements, not races, and each role keeps its own cookie and
+     * localStorage value.
+     */
+    private void runCachePair() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        status.setGravity(Gravity.START);
+        status.setText("uid=" + Process.myUid() + " pid=" + Process.myPid() + "\n");
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 760));
+        final String role = getIntent() == null
+                ? "" : String.valueOf(getIntent().getStringExtra("role"));
+        final String rawBase = getIntent() == null
+                ? "" : String.valueOf(getIntent().getStringExtra("base"));
+        if (!("A".equals(role) || "B".equals(role)) || rawBase.isEmpty()) {
+            append("pair error role=" + role + " base=" + rawBase);
+            setContentView(root);
+            return;
+        }
+        final boolean isA = "A".equals(role);
+        final String baseUrl = rawBase.endsWith("/")
+                ? rawBase.substring(0, rawBase.length() - 1) : rawBase;
+        final String pageBase = baseUrl + "/cache-page?role=" + role + "&step=";
+        final String[] steps = isA
+                ? new String[]{"cold", "warm", "after-false-cold", "after-false-warm",
+                        "after-true-cold", "after-true-warm"}
+                : new String[]{"cold", "warm", "after-false-warm", "after-true-warm"};
+        append("pair start role=" + role + " pid=" + Process.myPid() + " base=" + baseUrl);
+        final ProbeWebView wv = new ProbeWebView(this, "P", pageBase + "cold");
+        wv.setId(R.id.webview);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.getSettings().setDomStorageEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            private int finished;
+
+            private void loadNext(String step) {
+                append("pair load next role=" + role + " step=" + step);
+                wv.loadUrl(pageBase + step);
+            }
+
+            private void gate(final String phase, final Runnable next) {
+                wv.evaluateJavascript(
+                        "(async function(){try{"
+                        + "var r=await fetch('/cache-gate?role=" + role + "&phase=" + phase
+                        + "',{cache:'no-store'});"
+                        + "if(!r.ok){return 'error:http '+r.status;}"
+                        + "return 'ok';"
+                        + "}catch(e){return 'error:'+e;}})()",
+                        new ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String value) {
+                                String shown = value == null ? "null" : value;
+                                if (shown.length() >= 2 && shown.startsWith("\"") && shown.endsWith("\"")) {
+                                    shown = shown.substring(1, shown.length() - 1);
+                                }
+                                if ("ok".equals(shown)) {
+                                    append("pair gate role=" + role + " phase=" + phase + " ok");
+                                    next.run();
+                                } else {
+                                    append("pair gate role=" + role + " phase=" + phase + " " + shown);
+                                }
+                            }
+                        });
+            }
+
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                append("pair error url=" + failingUrl + " code=" + errorCode + " message=" + description);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                finished++;
+                final int n = finished;
+                final String step = n >= 1 && n <= steps.length ? steps[n - 1] : "extra-" + n;
+                append("pair finish#" + n + " role=" + role + " step=" + step + " url=" + url);
+                view.evaluateJavascript(
+                        "(async function(){"
+                        + "try{"
+                        + "var role='" + role + "';"
+                        + "if(" + (n == 1) + "){document.cookie='wv_cache_cookie=keep-'+role+'; path=/; max-age=3600';"
+                        + "localStorage.setItem('wv_cache_ls','keep-'+role);}"
+                        + "if(window.__dataReady){await window.__dataReady;}"
+                        + "var cr=await fetch('/__counts',{cache:'no-store'});"
+                        + "var c=await cr.json();"
+                        + "var ck=document.cookie.indexOf('wv_cache_cookie=keep-'+role)>=0?'keep-'+role:'miss';"
+                        + "var ls=String(localStorage.getItem('wv_cache_ls'));"
+                        + "var js=String(window.__jsMarker||'none');"
+                        + "var css=getComputedStyle(document.body).getPropertyValue('--acos-css').trim();"
+                        + "var im=document.getElementById('im');var img=String(!!(im&&im.complete&&im.naturalWidth>0));"
+                        + "var data=String(window.__dataPrefix||'none');"
+                        + "return 'role='+role+' step=" + step + " js='+js+' css='+css+' img='+img+' data='+data"
+                        + "+' scriptCount='+(c['/res/shared.js']||0)"
+                        + "+' cssCount='+(c['/res/shared.css']||0)"
+                        + "+' imgCount='+(c['/res/shared.svg']||0)"
+                        + "+' dataCount='+(c['/res/data.txt']||0)"
+                        + "+' cookie='+ck+' ls='+ls+' hist='+history.length+' href='+location.href;"
+                        + "}catch(e){return 'role='+role+' step=" + step + " error='+e;}"
+                        + "})()",
+                        new ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String value) {
+                                String shown = value == null ? "null" : value;
+                                if (shown.length() >= 2 && shown.startsWith("\"") && shown.endsWith("\"")) {
+                                    shown = shown.substring(1, shown.length() - 1);
+                                }
+                                append("pair state#" + n + " " + shown);
+                                if (shown.contains(" error=")) {
+                                    return;
+                                }
+                                if (n == 1) {
+                                    loadNext(steps[1]);
+                                } else if (n == 2) {
+                                    gate("warm", new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (isA) {
+                                                append("pair call clearCache(false)");
+                                                wv.clearCache(false);
+                                                loadNext(steps[2]);
+                                            } else {
+                                                gate("b-after-false-wait", new Runnable() {
+                                                    @Override
+                                                    public void run() {
+                                                        loadNext(steps[2]);
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    });
+                                } else if (isA) {
+                                    if (n == 3) {
+                                        loadNext(steps[3]);
+                                    } else if (n == 4) {
+                                        gate("a-false-done", new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                append("pair call clearCache(true)");
+                                                wv.clearCache(true);
+                                                loadNext(steps[4]);
+                                            }
+                                        });
+                                    } else if (n == 5) {
+                                        loadNext(steps[5]);
+                                    } else if (n == 6) {
+                                        gate("a-true-done", new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                append("pair done role=" + role);
+                                            }
+                                        });
+                                    } else {
+                                        append("pair error unexpected finish#" + n);
+                                    }
+                                } else {
+                                    if (n == 3) {
+                                        gate("b-false-done", new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                loadNext(steps[3]);
+                                            }
+                                        });
+                                    } else if (n == 4) {
+                                        append("pair done role=" + role);
+                                    } else {
+                                        append("pair error unexpected finish#" + n);
+                                    }
+                                }
+                            }
+                        });
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        setContentView(root);
+    }
+
+    private void runNav() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        status.setGravity(Gravity.START);
+        status.setText("uid=" + Process.myUid() + " pid=" + Process.myPid() + "\n");
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 760));
+        final ProbeWebView wv = new ProbeWebView(
+                this, "nav", "file:///android_asset/test.html");
+        wv.setId(R.id.webview);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            private int started;
+            private int finished;
+            private int errors;
+            private boolean secondRequested;
+            private boolean fragmentRequested;
+            private boolean missingRequested;
+            private boolean summaryPosted;
+
+            private String titleOf(WebView view) {
+                String title = view.getTitle();
+                return title == null ? "" : title;
+            }
+
+            private void scheduleSummary() {
+                if (summaryPosted) {
+                    return;
+                }
+                summaryPosted = true;
+                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                    append("nav summary finishes=" + finished + " errors=" + errors
+                            + " started=" + started);
+                    append("nav done");
+                }, 1500);
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                started++;
+                append("nav start#" + started + " url=" + url + " title=" + titleOf(view));
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                finished++;
+                append("nav finish#" + finished + " url=" + url + " title=" + titleOf(view));
+                if (!secondRequested && url.endsWith("/test.html")) {
+                    secondRequested = true;
+                    append("nav step: load second file:///android_asset/nav.html");
+                    view.loadUrl("file:///android_asset/nav.html");
+                } else if (url.startsWith("file:///android_asset/nav.html")
+                        && !url.contains("#detail") && !fragmentRequested) {
+                    fragmentRequested = true;
+                    append("nav step: load fragment file:///android_asset/nav.html#detail");
+                    view.loadUrl("file:///android_asset/nav.html#detail");
+                } else if (url.startsWith("file:///android_asset/nav.html#detail")
+                        && !missingRequested) {
+                    missingRequested = true;
+                    append("nav step: load missing file:///android_asset/nav-missing.html");
+                    view.loadUrl("file:///android_asset/nav-missing.html");
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                errors++;
+                append("nav error#" + errors + " url=" + failingUrl + " code=" + errorCode
+                        + " message=" + description);
+                if (missingRequested) {
+                    scheduleSummary();
+                }
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        append("nav step: load first file:///android_asset/test.html");
+        setContentView(root);
+    }
+
+    private LinearLayout statusRoot() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        status.setGravity(Gravity.START);
+        status.setText("uid=" + Process.myUid() + " pid=" + Process.myPid() + "\n");
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 760));
+        return root;
+    }
+
+    /** Keeps the engine loading for 1.5 s, so a load is in flight at destroy. */
+    private static final String BUSY_URL = "data:text/html,<script>"
+            + "var e=Date.now()+1500;while(Date.now()<e){}</script>busy";
+
+    /**
+     * Teardown arm: each round loads a page in a new WebView and destroys it
+     * with work queued or in flight on the view worker. No callback may reach
+     * the destroyed view and the process must survive to load a last page.
+     */
+    private void runTeardown() {
+        LinearLayout root = statusRoot();
+        setContentView(root);
+        teardownRound(root, 1, new int[1]);
+    }
+
+    private void teardownRound(LinearLayout root, int round, int[] late) {
+        final ProbeWebView wv = new ProbeWebView(
+                this, "T" + round, "file:///android_asset/test.html");
+        wv.setId(R.id.webview);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            private boolean started;
+            private boolean tornDown;
+
+            private void destroyNow() {
+                root.removeView(wv);
+                tornDown = true;
+                wv.destroy();
+                append("teardown destroyed round=" + round);
+                root.postDelayed(() -> teardownRound(root, round + 1, late), 2000);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                if (tornDown) {
+                    late[0]++;
+                }
+                append("teardown error round=" + round + " url=" + failingUrl + " " + description);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (tornDown) {
+                    late[0]++;
+                    append("teardown late finish round=" + round + " url=" + url);
+                    return;
+                }
+                if (started) {
+                    append("teardown unexpected finish round=" + round + " url=" + url);
+                    return;
+                }
+                started = true;
+                switch (round) {
+                    case 1: // load, clear and destroy back to back
+                        wv.loadUrl(BUSY_URL);
+                        wv.clearCache(true);
+                        destroyNow();
+                        break;
+                    case 2: // a load in flight with a clear queued behind it
+                        wv.loadUrl(BUSY_URL);
+                        wv.clearCache(true);
+                        root.postDelayed(this::destroyNow, 400);
+                        break;
+                    case 3: // a clear on its own, racing the destroy
+                    case 4:
+                    case 5:
+                        wv.clearCache(true);
+                        destroyNow();
+                        break;
+                    default:
+                        append("teardown summary rounds=5 late=" + late[0]
+                                + " survivor=" + view.getTitle());
+                }
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+    }
+
+    /**
+     * Callback counts for loads that never replace the page, against the
+     * devserver: a pushed route, an overridden link, a 204 reply, and fragments
+     * that Chromium normalizes.
+     */
+    private void runNavAbort() {
+        LinearLayout root = statusRoot();
+        final String page = "http://127.0.0.1:18081/cache-page";
+        final ProbeWebView wv = new ProbeWebView(this, "abort", page);
+        wv.setId(R.id.webview);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.setWebViewClient(new WebViewClient() {
+            private int finished;
+            private int errors;
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                append("abort override url=" + url);
+                return url.startsWith("acos:");
+            }
+
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                errors++;
+                append("abort error url=" + failingUrl + " " + description);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                finished++;
+                append("abort finish#" + finished + " url=" + url);
+                switch (finished) {
+                    case 1:
+                        view.evaluateJavascript("history.pushState(null,'','/route');1", null);
+                        view.postDelayed(() -> {
+                            append("abort route finishes=" + finished + " getUrl=" + view.getUrl());
+                            view.evaluateJavascript("location.href='acos://external';1", null);
+                        }, 1000);
+                        break;
+                    case 2:
+                        view.loadUrl("http://127.0.0.1:18081/favicon.ico");
+                        break;
+                    case 3:
+                        view.loadUrl("http://127.0.0.1:18081/route#my note");
+                        break;
+                    case 4:
+                        view.evaluateJavascript("location.hash='clicked';1", null);
+                        break;
+                    case 5:
+                        view.postDelayed(() -> append("abort summary finishes=" + finished
+                                + " errors=" + errors), 1000);
+                        break;
+                    default:
+                        break;
+                }
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        setContentView(root);
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getIntent() != null && "teardown".equals(getIntent().getStringExtra("arm"))) {
+            runTeardown();
+            return;
+        }
+        if (getIntent() != null && "nav-abort".equals(getIntent().getStringExtra("arm"))) {
+            runNavAbort();
+            return;
+        }
+        if (getIntent() != null && "nav".equals(getIntent().getStringExtra("arm"))) {
+            runNav();
+            return;
+        }
+        if (getIntent() != null && "cache".equals(getIntent().getStringExtra("arm"))) {
+            runCache();
+            return;
+        }
+        if (getIntent() != null && "cache-pair".equals(getIntent().getStringExtra("arm"))) {
+            runCachePair();
+            return;
+        }
         if (getIntent() != null && getIntent().getBooleanExtra("pinch", false)) {
             LinearLayout pinchRoot = new LinearLayout(this);
             pinchRoot.setOrientation(LinearLayout.VERTICAL);

@@ -754,6 +754,7 @@ impl HostServices {
                     app_thread: 0,
                     bind_seq: 0,
                     intent_filter: BoundIntentFilter::default(),
+                    host_owned: false,
                 }
             }
         };
@@ -1081,6 +1082,7 @@ mod tests {
             exported: true,
             launch_mode: 0,
             filters: Vec::new(),
+            permission: None,
         }
     }
 

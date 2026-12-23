@@ -1,6 +1,6 @@
 # TOUCHDISP — where the touch actually goes (and why "the listener never ran")
 
-Branch `touchdisp` (base `rel-030` @ `0e3719bf`, which includes REL3H2).
+Branch `touchdisp` (base `rel-030` @ `6a9d8d64`, which includes REL3H2).
 Fixture: `fixtures/apps/touch-probe` (`MainActivity`, `ProbeView`,
 `GestureProbeView`). Artifacts in this directory.
 

@@ -9,7 +9,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 OUT="${1:-results/handoff/PROCUID/scenarios}"
 mkdir -p "$OUT"
 ACOS=.cache/procuid-target/release/acos
-export ACOS_FONT_DIR=/home/user/acos/.cache/boot/android-34/fonts
+MAIN_ROOT="$(bash tools/dev/main-root.sh)"
+export ACOS_FONT_DIR=$MAIN_ROOT/.cache/boot/android-34/fonts
 export ACOS_VIEW_TEST_DIR="$PWD/.cache/lv"
 export ACOS_RUNTIME_DIR="$PWD/.cache/run"
 export ACOS_SESSION_SOCKET="$PWD/.cache/session.sock"
@@ -57,4 +58,4 @@ run 05-notif-perm-denied scenarios/notif-perm-denied.yaml
 run 06-a11y-probe scenarios/a11y-probe.yaml
 run 07-location-pending-intent scenarios/location-pending-intent.yaml
 run 08-counter scenarios/counter.yaml
-run 09-refapp-backstack scenarios/refapp-backstack.yaml
+run 09-refapp-backstack scenarios/private/refapp-backstack.yaml

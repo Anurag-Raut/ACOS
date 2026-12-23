@@ -48,8 +48,11 @@ import threading
 import time
 from pathlib import Path
 
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[3] / "tools/dev/main-root.sh")], text=True).strip())
+
 ROOT = Path(__file__).resolve().parents[3]
-SDK = Path("/home/user/Android/Sdk")
+SDK = Path.home() / "Android/Sdk"
 ADB = Path("/usr/bin/adb")
 EMULATOR = SDK / "emulator" / "emulator"
 AVDMANAGER = SDK / "cmdline-tools" / "latest" / "bin" / "avdmanager"
@@ -61,7 +64,7 @@ GUEST_MB = 2048
 CORES = 4
 HOST_PER_INSTANCE_MIB = 4400        # measured qemu PSS is ~3.3-3.5 GiB; 4.3 GiB reserve
 HOST_CEILING = 0.85                 # abort a start that would cross this
-MAIN_FIXTURES = Path("/home/user/acos/fixtures/build/apps")
+MAIN_FIXTURES = MAIN_ROOT / "fixtures/build/apps"
 
 COUNTER_PKG = "dev.acos.fixtures.counter"
 COUNTER_ACT = "dev.acos.fixtures.counter/.MainActivity"

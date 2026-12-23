@@ -1,7 +1,7 @@
-# Integration A/B: int-gc (ARTGC artifact retention) vs main 1ead474 — 2026-11-14
+# Integration A/B: int-gc (ARTGC artifact retention) vs main 08b8096 — 2026-11-14
 
 Interleaved, `acos-bench.sh --reps 1 --groups "a:latency:8G:300"`, `--exclusive`, 2 reps per arm, all ok, no noisy
-phases. Main arm built in place (`.cache/wt-abmain3` at 1ead474). Branch 142557/143152, main 142314/142900.
+phases. Main arm built in place (`.cache/wt-abmain3` at 08b8096). Branch 142557/143152, main 142314/142900.
 Medians of per-rep p50s; gate +5 % and +2 ms.
 
 | metric | main | int-gc | Δ |

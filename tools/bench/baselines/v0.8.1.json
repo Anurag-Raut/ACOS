@@ -18,7 +18,7 @@
     "acos-webview": "4533f1d55545fb0bfc6777162f006a0068ce9e4680c712c5d152087b10a2b2f9"
   },
   "branch": "release/0.8.1",
-  "commit": "fbf4ae705240b30a9ccde54159d5d4b25cc12ddd",
+  "commit": "17bf1f72dc08d46b99f5b4095335f7b6b6be94a8",
   "comparison": {
     "binary_size_bytes.acos": {
       "baseline": {
@@ -5863,7 +5863,7 @@
     },
     "candidate": {
       "acos_version": "0.8.1",
-      "commit": "fbf4ae705240b30a9ccde54159d5d4b25cc12ddd",
+      "commit": "17bf1f72dc08d46b99f5b4095335f7b6b6be94a8",
       "schema": "acos-metrics-report/1",
       "tier": "release"
     },
@@ -12608,7 +12608,7 @@
     "engine": "art",
     "git_dirty": true,
     "git_dirty_files": 15,
-    "git_head": "fbf4ae705240b30a9ccde54159d5d4b25cc12ddd",
+    "git_head": "17bf1f72dc08d46b99f5b4095335f7b6b6be94a8",
     "git_head_subject": "Merge pull request #54 from Anurag-Raut/feat/workability-suite",
     "git_status_porcelain_sha256": "df4704f6236f51d08fe301d63a5eebb2c53dae34e274531d31ad994e00e113c9",
     "host": {

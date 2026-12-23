@@ -5,9 +5,10 @@
 //! `ClipData` object. `getPrimaryClip` hands those bytes back untouched, so the
 //! caller's `ClipData.CREATOR.createFromParcel` reads the same clip that was
 //! set — including `ClipDescription`, MIME types, text, HTML text, URI, Intent
-//! and the per-item styles. A Rust-side re-encoding of `ClipData` would be a
-//! second implementation of a 4-class parcel format; it is deliberately avoided
-//! (`research/service-layer/REPORT.md` §3.6).
+//! and the per-item styles. App-set clips are never re-encoded: the store keeps
+//! the bytes the framework wrote (`research/service-layer/REPORT.md` §3.6).
+//! Agent-set clips use [`crate::parcelable::write_clip_data`] (the same image
+//! wire layout) and are parsed once with the reader to verify the bytes.
 //!
 //! `hasClipboardText`/`hasPrimaryClip` need *semantic* knowledge, which the
 //! store gets from the decoded `ClipData` facts the runtime hands in with the
@@ -21,9 +22,11 @@
 use std::sync::{Arc, Mutex};
 
 use acos_parcel::binder::BinderId;
+use acos_parcel::Parcel;
+use serde_json::{json, Value as JsonValue};
 
 use crate::error::{Result, ServiceError};
-use crate::host::{CallResult, ServiceObject};
+use crate::host::{CallResult, PendingDelivery, ServiceHost, ServiceObject};
 use crate::value::Value;
 
 /// The facts the runtime read from the real `ClipData` object.
@@ -41,6 +44,12 @@ pub struct ClipFacts {
     pub has_uri: bool,
     /// `ClipData.getItemAt(0).getIntent() != null`.
     pub has_intent: bool,
+    /// `ClipData.getItemAt(0).getText()` (`None` when null).
+    pub text: Option<String>,
+    /// `ClipData.getItemAt(0).getHtmlText()` (`None` when null).
+    pub html: Option<String>,
+    /// `ClipData.getItemAt(0).getUri()` as text (`None` when null).
+    pub uri: Option<String>,
     /// The marshalled `ClipDescription` (the clip's leading bytes), replayed
     /// verbatim by `getPrimaryClipDescription` on the ART wire path. Empty when
     /// the facts were not read from a parcel.
@@ -58,6 +67,9 @@ impl ClipFacts {
             has_text: !text.is_empty(),
             has_uri: false,
             has_intent: false,
+            text: Some(text.to_string()),
+            html: None,
+            uri: None,
             description_bytes: Vec::new(),
         }
     }
@@ -177,6 +189,23 @@ pub struct ClipboardService {
 /// `IOnPrimaryClipChangedListener`.
 const LISTENER_DESCRIPTOR: &str = "android.content.IOnPrimaryClipChangedListener";
 
+/// The package recorded as the source of a clip an agent sets.
+pub const AGENT_SOURCE: &str = "dev.acos.agent";
+
+/// One `IOnPrimaryClipChangedListener.onPrimaryClipChanged()` delivery.
+#[must_use]
+pub fn primary_clip_changed_delivery(target: BinderId) -> PendingDelivery {
+    let mut data = Parcel::new();
+    let _ = data.write_interface_token(LISTENER_DESCRIPTOR);
+    PendingDelivery {
+        target,
+        interface: LISTENER_DESCRIPTOR.to_string(),
+        code: 1,
+        method: "onPrimaryClipChanged".to_string(),
+        data,
+    }
+}
+
 impl ClipboardService {
     /// Wrap shared state.
     #[must_use]
@@ -190,16 +219,7 @@ impl ClipboardService {
     /// Queue `onPrimaryClipChanged()` for every registered listener.
     fn notify_listeners(&mut self, listeners: &[BinderId]) {
         for listener in listeners {
-            let mut data = acos_parcel::Parcel::new();
-            let _ = data.write_interface_token(LISTENER_DESCRIPTOR);
-            self.pending.push(crate::host::PendingDelivery {
-                target: *listener,
-                interface: LISTENER_DESCRIPTOR.to_string(),
-                // The AIDL's only method (`oneway void onPrimaryClipChanged()`).
-                code: 1,
-                method: "onPrimaryClipChanged".to_string(),
-                data,
-            });
+            self.pending.push(primary_clip_changed_delivery(*listener));
         }
     }
 }
@@ -294,6 +314,9 @@ impl ServiceObject for ClipboardService {
                     has_text: shape.has_text,
                     has_uri: shape.has_uri,
                     has_intent: shape.has_intent,
+                    text: shape.text,
+                    html: shape.html,
+                    uri: shape.uri,
                     description_bytes: bytes[..shape.description_len.min(bytes.len())].to_vec(),
                 };
                 let listeners = {
@@ -430,6 +453,270 @@ impl ServiceObject for ClipboardService {
             reply,
             deliveries: Vec::new(),
         })
+    }
+}
+
+/// One clip an agent sets through `clipboard_set`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentClip {
+    label: Option<String>,
+    text: Option<String>,
+    html: Option<String>,
+    uri: Option<String>,
+}
+
+fn rejected(detail: impl Into<String>) -> ServiceError {
+    ServiceError::ModuleRejected {
+        module: "core",
+        detail: detail.into(),
+    }
+}
+
+fn expect_no_args(op: &str, args: &JsonValue) -> Result<()> {
+    match args {
+        JsonValue::Null => Ok(()),
+        JsonValue::Object(map) if map.is_empty() => Ok(()),
+        _ => Err(rejected(format!("{op} takes no arguments"))),
+    }
+}
+
+fn parse_agent_clip(args: &JsonValue) -> Result<AgentClip> {
+    let Some(object) = args.as_object() else {
+        return Err(rejected(
+            "clipboard_set needs an object with text, uri, or html with text",
+        ));
+    };
+    let mut label = None;
+    let mut text = None;
+    let mut html = None;
+    let mut uri = None;
+    for (key, value) in object {
+        let Some(value) = value.as_str() else {
+            return Err(rejected(format!(
+                "clipboard_set `{key}` must be a string"
+            )));
+        };
+        match key.as_str() {
+            "label" => label = Some(value.to_string()),
+            "text" => {
+                if value.is_empty() {
+                    return Err(rejected("clipboard_set `text` must not be empty"));
+                }
+                text = Some(value.to_string());
+            }
+            "html" => {
+                if value.is_empty() {
+                    return Err(rejected("clipboard_set `html` must not be empty"));
+                }
+                html = Some(value.to_string());
+            }
+            "uri" => {
+                if value.is_empty() {
+                    return Err(rejected("clipboard_set `uri` must not be empty"));
+                }
+                uri = Some(value.to_string());
+            }
+            other => {
+                return Err(rejected(format!(
+                    "clipboard_set does not accept `{other}` (use text, uri, html, label)"
+                )))
+            }
+        }
+    }
+    if uri.is_some() {
+        if text.is_some() || html.is_some() {
+            return Err(rejected(
+                "clipboard_set `uri` cannot be combined with `text` or `html`",
+            ));
+        }
+        return Ok(AgentClip {
+            label,
+            text: None,
+            html: None,
+            uri,
+        });
+    }
+    if html.is_some() {
+        // AOSP `ClipData.Item` throws `IllegalArgumentException` for this shape,
+        // so an app could never read the clip.
+        if text.is_none() {
+            return Err(rejected(
+                "clipboard_set `html` needs `text`: plain text must be supplied if HTML text is supplied",
+            ));
+        }
+        return Ok(AgentClip {
+            label,
+            text,
+            html,
+            uri: None,
+        });
+    }
+    if text.is_some() {
+        return Ok(AgentClip {
+            label,
+            text,
+            html: None,
+            uri: None,
+        });
+    }
+    Err(rejected(
+        "clipboard_set needs `text`, `uri`, or `html` with `text`",
+    ))
+}
+
+fn agent_clip_entry(clip: &AgentClip) -> Result<(Vec<u8>, ClipFacts)> {
+    let (mime_type, text, html, uri) = if clip.uri.is_some() {
+        ("text/uri-list", None, None, clip.uri.as_deref())
+    } else if clip.html.is_some() {
+        ("text/html", clip.text.as_deref(), clip.html.as_deref(), None)
+    } else {
+        ("text/plain", clip.text.as_deref(), None, None)
+    };
+    let mut parcel = Parcel::new();
+    crate::parcelable::write_clip_data(
+        &mut parcel,
+        clip.label.as_deref(),
+        mime_type,
+        text,
+        html,
+        uri,
+    )?;
+    let bytes = parcel.marshall();
+    let mut decoded = Parcel::new();
+    decoded.unmarshall(&bytes);
+    let shape = crate::parcelable::read_clip_shape(&mut decoded)?;
+    if decoded.data_position() != bytes.len() {
+        return Err(ServiceError::BadReply {
+            interface: "android.content.ClipData".to_string(),
+            method: "writeToParcel".to_string(),
+            detail: format!(
+                "encoded clip is {} bytes but the reader stopped at {}",
+                bytes.len(),
+                decoded.data_position()
+            ),
+        });
+    }
+    let description_bytes = bytes[..shape.description_len.min(bytes.len())].to_vec();
+    let facts = ClipFacts {
+        label: shape.label,
+        mime_types: shape.mime_types,
+        item_count: shape.item_count,
+        has_text: shape.has_text,
+        has_uri: shape.has_uri,
+        has_intent: shape.has_intent,
+        text: shape.text,
+        html: shape.html,
+        uri: shape.uri,
+        description_bytes,
+    };
+    Ok((bytes, facts))
+}
+
+fn clip_facts_json(facts: &ClipFacts, source: Option<&str>) -> JsonValue {
+    json!({
+        "present": true,
+        "label": &facts.label,
+        "mime_types": &facts.mime_types,
+        "item_count": facts.item_count,
+        "has_text": facts.has_text,
+        "has_uri": facts.has_uri,
+        "has_intent": facts.has_intent,
+        "text": &facts.text,
+        "html": &facts.html,
+        "uri": &facts.uri,
+        "source": source,
+    })
+}
+
+fn clip_json(entry: Option<&ClipEntry>) -> JsonValue {
+    match entry {
+        Some(entry) => clip_facts_json(&entry.facts, Some(&entry.source)),
+        None => json!({
+            "present": false,
+            "label": null,
+            "mime_types": [],
+            "item_count": 0,
+            "has_text": false,
+            "has_uri": false,
+            "has_intent": false,
+            "text": null,
+            "html": null,
+            "uri": null,
+            "source": null,
+        }),
+    }
+}
+
+fn queue_listener_deliveries(host: &mut ServiceHost, listeners: &[BinderId]) -> usize {
+    for listener in listeners {
+        host.queue_delivery(primary_clip_changed_delivery(*listener));
+    }
+    listeners.len()
+}
+
+fn control_set(host: &mut ServiceHost, args: &JsonValue) -> Result<JsonValue> {
+    let clip = parse_agent_clip(args)?;
+    let (bytes, facts) = agent_clip_entry(&clip)?;
+    let mut value = clip_facts_json(&facts, Some(AGENT_SOURCE));
+    let listeners = {
+        let shared = shared();
+        let mut state = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.set_primary_clip(bytes, facts, AGENT_SOURCE.to_string());
+        state.listeners.clone()
+    };
+    let notified = queue_listener_deliveries(host, &listeners);
+    value["set"] = json!(true);
+    value["listeners_notified"] = json!(notified);
+    Ok(value)
+}
+
+fn control_get(args: &JsonValue) -> Result<JsonValue> {
+    expect_no_args("clipboard_get", args)?;
+    let shared = shared();
+    let entry = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .primary
+        .clone();
+    Ok(clip_json(entry.as_ref()))
+}
+
+fn control_clear(host: &mut ServiceHost, args: &JsonValue) -> Result<JsonValue> {
+    expect_no_args("clipboard_clear", args)?;
+    let (cleared, listeners) = {
+        let shared = shared();
+        let mut state = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cleared = state.has_primary_clip();
+        state.clear();
+        let listeners = if cleared {
+            state.listeners.clone()
+        } else {
+            Vec::new()
+        };
+        (cleared, listeners)
+    };
+    let notified = queue_listener_deliveries(host, &listeners);
+    Ok(json!({
+        "present": false,
+        "cleared": cleared,
+        "listeners_notified": notified,
+    }))
+}
+
+/// Apply one `core` clipboard control op (`clipboard_set`, `clipboard_get`,
+/// `clipboard_clear`).
+pub fn control(host: &mut ServiceHost, op: &str, args: &JsonValue) -> Result<JsonValue> {
+    match op {
+        "clipboard_set" => control_set(host, args),
+        "clipboard_get" => control_get(args),
+        "clipboard_clear" => control_clear(host, args),
+        other => Err(rejected(format!(
+            "unknown clipboard control op {other:?}"
+        ))),
     }
 }
 

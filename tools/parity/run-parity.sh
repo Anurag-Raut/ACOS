@@ -4,7 +4,7 @@
 # the two UI trees after every step.
 #
 #   tools/parity/run-parity.sh scenarios/counter.yaml
-#   tools/parity/run-parity.sh scenarios/refapp-backstack.yaml --out results/parity/refapp-backstack
+#   tools/parity/run-parity.sh scenarios/private/refapp-backstack.yaml --out results/parity/refapp-backstack
 #
 # What it does, in three separate phases so no lock is held longer than its job:
 #
@@ -36,7 +36,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCENARIO=""
-SERIAL="${ACOS_DEVICE:-PHONE_SERIAL}"
+SERIAL="${ACOS_DEVICE:-}"
 OUT=""
 ARTIFACTS=""
 PHONE_SOURCE="auto"
@@ -57,7 +57,7 @@ usage() {
     cat <<EOF
 
 Options:
-  --serial SERIAL          device serial (default \$ACOS_DEVICE or PHONE_SERIAL)
+  --serial SERIAL          device serial (default \$ACOS_DEVICE)
   --out DIR                report directory (default results/parity/<scenario>)
   --acos-artifacts DIR     reuse/write ACOS artifacts (default .cache/parity/runs/<scenario>)
   --reuse-acos             do not run ACOS; diff the existing artifacts
@@ -123,7 +123,8 @@ ARTIFACTS="${ARTIFACTS:-$ROOT/.cache/parity/runs/$NAME}"
 mkdir -p "$OUT" "$ARTIFACTS"
 
 # Private runtime state: never the owner's ~/.local or the shared session socket.
-export ACOS_FONT_DIR="${ACOS_FONT_DIR:-/home/user/acos/.cache/boot/android-34/fonts}"
+MAIN_ROOT="$(bash "$ROOT/tools/dev/main-root.sh")"
+export ACOS_FONT_DIR="${ACOS_FONT_DIR:-$MAIN_ROOT/.cache/boot/android-34/fonts}"
 export ACOS_ART_BIN="$ART_BIN"
 export ACOS_RUNTIME_DIR="${ACOS_RUNTIME_DIR:-$ROOT/.cache/parity/runtime}"
 export ACOS_SESSION_SOCKET="${ACOS_SESSION_SOCKET:-$ACOS_RUNTIME_DIR/session.sock}"
@@ -139,7 +140,7 @@ if [ "$REUSE_ACOS" = "0" ]; then
     [ -x "$BIN" ] || { log "no acos binary at $BIN (build: cargo build -p acos-cli --release)"; exit 2; }
     [ -x "$ART_BIN" ] || { log "no acos-art binary at $ART_BIN (build: cargo build -p acos-art --release)"; exit 2; }
     log "ACOS ART: verify $SCENARIO"
-    lock=(/home/user/acos/tools/art-runtime/run-exclusive.sh --task PARITY1)
+    lock=("$MAIN_ROOT/tools/art-runtime/run-exclusive.sh" --task PARITY1)
     [ "${EXCLUSIVE:-0}" = "1" ] && lock+=(--exclusive)
     if ! "${lock[@]}" -- "$ROOT/tools/guard/guarded.sh" --mem "$MEM" --time "$TIME" -- \
             "$BIN" verify "$SCENARIO" --engine art --artifacts "$ARTIFACTS" --overwrite --json \
@@ -158,6 +159,7 @@ fi
 RECORDED_SNAPSHOT="$ROOT/fixtures/reference-device/$NAME"
 RECORDED_OBS="$ROOT/results/phone/refapp-f344272/$NAME/phone"
 device_attached() {
+    [ -n "$SERIAL" ] || return 1
     command -v adb >/dev/null 2>&1 || return 1
     adb -s "$SERIAL" get-state >/dev/null 2>&1
 }
@@ -170,7 +172,7 @@ if [ "$PHONE_SOURCE" = "auto" ]; then
     elif [ -f "$RECORDED_OBS/observations.json" ]; then
         PHONE_SOURCE="recorded-observations"
     else
-        log "phone $SERIAL is not attached and no recorded capture exists for $NAME: SKIPPED (not a pass)"
+        log "phone ${SERIAL:-(ACOS_DEVICE is not set)} is not attached and no recorded capture exists for $NAME: SKIPPED (not a pass)"
         exit 3
     fi
 fi
@@ -184,7 +186,7 @@ PRE_VERSION=""
 
 if [ "$PHONE_SOURCE" = "live" ]; then
     command -v adb >/dev/null 2>&1 || { log "adb is required for a live replay"; exit 2; }
-    device_attached || { log "device $SERIAL is not attached: SKIPPED (not a pass)"; exit 3; }
+    device_attached || { log "device ${SERIAL:-(ACOS_DEVICE is not set)} is not attached: SKIPPED (not a pass)"; exit 3; }
 
     # Swap an x86_64 netive build for the arm64 build of the same app when the
     # scenario names one (RefApp ships per-ABI APKs).
@@ -205,7 +207,7 @@ if [ "$PHONE_SOURCE" = "live" ]; then
     [ -f "$APK_FOR_PHONE" ] || { log "phone APK not found: $APK_FOR_PHONE"; exit 2; }
     APK_SHA="$(sha256sum "$APK_FOR_PHONE" | cut -d' ' -f1)"
 
-    PHONE_LOCK=/home/user/acos/.cache/phone.lock
+    PHONE_LOCK="$MAIN_ROOT/.cache/phone.lock"
     exec 9>>"$PHONE_LOCK"
     if ! flock -w 600 9; then
         log "the shared phone lock is busy (another agent is driving the device): SKIPPED"

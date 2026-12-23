@@ -1,7 +1,7 @@
 # G3cd — RefApp launch SIGSEGV (G3d / R2a) and the thin first frame (G3c)
 
 Debugger/implementer task. Worktree `/home/user/.paseo/worktrees/3oxa6xao/g3cd`, branch
-`fix-g3cd-refapp-launch`, off `main` `11b917c`. Same read-only RefApp APK as GR1/GR2/GR3/R3
+`fix-g3cd-refapp-launch`, off `main` `f87818e`. Same read-only RefApp APK as GR1/GR2/GR3/R3
 (`/home/user/acos/.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk`,
 sha256 `e04c7ffc…`). RefApp source and APK untouched; every ART run through
 `tools/art-runtime/run-exclusive.sh --task G3CD` + `tools/guarded.sh --mem 8G`, scratch in
@@ -247,9 +247,9 @@ against `main`'s binary on the same scenario and data dir (main 3/3 pass, this b
 by restoring the pre-launch settle value in `SessionBackend::launch` (`P9` contract unchanged: a
 launch is a *fresh* frame, never a settled one), after which mine 3/3 and main 3/3 pass.
 
-## Checkpoint 3 (2026-11-14 07:40) — independent re-verification of `32baa78` (same source, fresh binaries, fresh logs)
+## Checkpoint 3 (2026-11-14 07:40) — independent re-verification of `16a6ce9` (same source, fresh binaries, fresh logs)
 
-Nothing was changed in code. Every run below is on branch head `32baa78`, release binaries rebuilt from
+Nothing was changed in code. Every run below is on branch head `16a6ce9`, release binaries rebuilt from
 it (`cargo build --release --offline -p acos-cli -p acos-art`, "Finished … in 0.39s" = up to date), each
 ART operation under `run-exclusive.sh --task G3CD` + `guarded.sh`, scratch in `.cache/g3cd/`.
 The environment blocker recorded at checkpoint 2 is gone: the user systemd bus is reachable again
@@ -321,7 +321,7 @@ still answers without probing.
   placeholder path is visible but small (2.39–2.66 s vs 2.29–2.33 s). This does not change the fix or
   the honest direction (fail-closed), it bounds what the G3c heuristic buys.
 
-### Diff since `32baa78`
+### Diff since `16a6ce9`
 
 Documentation/results only (this section + the `EXPERIMENTS.md` re-verification bullet). No source,
 test or gate change.

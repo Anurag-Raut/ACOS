@@ -1,0 +1,63 @@
+# EMU-B negative twin: after the agent sets "from-agent", the app's Paste
+# really shows "from-agent"; asserting the wrong text must fail with
+# ASSERTION_FAILED instead of passing.
+version: 1
+name: negative-clipboard-controls-wrong
+description: >-
+  Agent `clipboard_set` puts "from-agent" in the primary clip and the app pastes
+  it; asserting that Paste shows "not-from-agent" must fail with
+  ASSERTION_FAILED instead of passing.
+app: fixtures/build/apps/clip-probe.apk
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: core
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 512
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.clipprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY clipboard=present"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Listen"}}
+  - wait_for:
+      selector: {text: {contains: "LISTENER registered"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: core
+      op: clipboard_set
+      args: {text: "from-agent", label: "agent"}
+      expect:
+        id: core
+        op: clipboard_set
+        value:
+          set: true
+          text: from-agent
+          listeners_notified: 1
+  - wait_for:
+      selector: {text: {contains: "CLIPCHANGED n=1 text=from-agent"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Paste"}}
+  - wait_for:
+      selector: {text: {contains: "PASTED items=1 text=from-agent"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "PASTED items=1 text=not-from-agent"}

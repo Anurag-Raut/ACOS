@@ -55,7 +55,7 @@ pub use parcel::{align4, Parcel, ParcelTable, FD_IMPORT_FAILED};
 pub use registry::{
     calling_identity, calling_pid, calling_uid, clear_calling_identity, process_identity,
     push_calling_identity, restore_calling_identity, set_process_identity, BinderRegistry,
-    CallingIdentity, IdentityToken,
+    CallingIdentity, IdentityToken, UNAUTHENTICATED_UID,
 };
 pub use token::{
     INTERFACE_TOKEN_HEADER, STRICT_MODE_PENALTY_GATHER, SYSTEM_INTERFACE_TOKEN_HEADER,

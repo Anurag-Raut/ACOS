@@ -1,0 +1,63 @@
+version: 1
+name: negative-net-speed-wrong
+description: >-
+  With the `edge` speed preset active the measured transfer is slow; asserting
+  the fast band in the same state must fail with ASSERTION_FAILED instead of
+  passing.
+app: fixtures/build/apps/net-speed-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: network
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+needs_env: [pasta]
+expectation_reason: >-
+  Needs the pinned host `pasta` binary for the real session netns.
+budgets:
+  memory_mib: 512
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.netspeed/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: status, text: {exact: idle}}
+      timeout_ms: 10000
+
+  - service_ctl:
+      module: network
+      op: speed
+      args: {preset: edge}
+      expect:
+        id: network
+        op: speed
+        value:
+          action: speed
+          session:
+            down_kbps: 236
+            up_kbps: 118
+
+  - tap:
+      selector: {id: run}
+
+  - wait_for:
+      selector: {id: result, text: {contains: "run=1 "}}
+      timeout_ms: 60000
+
+  - assert_text:
+      selector: {id: downband}
+      text: {exact: fast}

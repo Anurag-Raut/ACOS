@@ -9,6 +9,7 @@
 //! acos-netd detach NAME            remove veth, rules, guest
 //! acos-netd offline NAME | online NAME
 //! acos-netd delay NAME --ms N [--jitter N] [--loss PCT] | clear NAME
+//! acos-netd speed NAME [--down KBPS] [--up KBPS]
 //! acos-netd hostport add PORT [--session NAME] | hostport del PORT
 //! acos-netd forward --listen 127.0.0.1:P --target ADDR:P   (inside a netns)
 //! acos-netd kill-pasta             fail-closed proof hook
@@ -94,6 +95,7 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
         // directly. It exits with the guest's own status.
         "run" => {
             let token_file = flag_value(rest, "--token-file");
+            let pid_file = flag_value(rest, "--pid-file");
             let (name, argv) = name_and_argv(rest)?;
             // Fail closed: an attached session on a down relay reports the
             // network unavailable instead of restarting the relay.
@@ -106,7 +108,13 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             let (s, ms, token) =
                 c.spawn_stdio_with_token(&name, argv, &fds, Some(std::process::id()), cgroup)?;
             if let Some(path) = token_file {
-                if let Err(e) = write_token_file(std::path::Path::new(&path), &token) {
+                if let Err(e) = write_private_atomic(std::path::Path::new(&path), token.as_bytes()) {
+                    let _ = c.detach(&name);
+                    return Err(e);
+                }
+            }
+            if let Some(path) = pid_file {
+                if let Err(e) = publish_guest_pid(&name, &path, s.pid) {
                     let _ = c.detach(&name);
                     return Err(e);
                 }
@@ -131,6 +139,7 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
         }
         "join" => {
             let token_path = flag_value(rest, "--token-file").ok_or_else(|| invalid("--token-file"))?;
+            let pid_file = flag_value(rest, "--pid-file");
             let token = std::fs::read_to_string(&token_path)
                 .map_err(|e| ProtoError {
                     code: ErrorCode::Io,
@@ -155,6 +164,12 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
                 Some(std::process::id()),
                 cgroup,
             )?;
+            if let Some(path) = pid_file {
+                if let Err(e) = publish_guest_pid(&name, &path, s.pid) {
+                    let _ = c.detach(&name);
+                    return Err(e);
+                }
+            }
             eprintln!(
                 "acos-netd: session {name} joined {target} idx={} addr={} gw={} pid={:?} attach_ms={ms:.1}",
                 s.index, s.address, s.gateway, s.pid
@@ -204,6 +219,14 @@ fn run(args: &[String]) -> Result<i32, ProtoError> {
             let name = positional(rest, 0)?;
             let mut c = Client::connect()?;
             println!("{}", pretty(&c.delay(&name, 0, 0, 0)?)?);
+            Ok(0)
+        }
+        "speed" => {
+            let name = positional(rest, 0)?;
+            let down = int_value(rest, "--down").unwrap_or(0);
+            let up = int_value(rest, "--up").unwrap_or(0);
+            let mut c = Client::connect()?;
+            println!("{}", pretty(&c.speed(&name, down, up)?)?);
             Ok(0)
         }
         "hostport" => {
@@ -329,11 +352,40 @@ fn joined_exec(args: &[String]) -> Result<i32, ProtoError> {
     Err(io(err))
 }
 
-fn write_token_file(path: &std::path::Path, token: &str) -> Result<(), ProtoError> {
+/// Publish the supervisor's guest PID for the launcher's strict PID binding.
+/// A missing or non-positive PID fails closed: no pid file is written and the
+/// caller detaches the session.
+fn publish_guest_pid(name: &str, path: &str, pid: Option<i32>) -> Result<(), ProtoError> {
+    let Some(pid) = pid.filter(|pid| *pid > 0) else {
+        return Err(ProtoError {
+            code: ErrorCode::Invalid,
+            message: format!("session {name} has no guest pid to publish to {path}"),
+        });
+    };
+    write_private_atomic(std::path::Path::new(path), format!("{pid}\n").as_bytes())
+}
+
+fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), ProtoError> {
     use std::io::Write as _;
+    use std::os::unix::fs::DirBuilderExt as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(io)?;
+        match std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+        {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io(error)),
+        }
+        let meta = std::fs::symlink_metadata(parent).map_err(io)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(invalid(&format!(
+                "pid/token parent {} is not a real directory",
+                parent.display()
+            )));
+        }
     }
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
@@ -343,7 +395,7 @@ fn write_token_file(path: &std::path::Path, token: &str) -> Result<(), ProtoErro
         .mode(0o600)
         .open(&tmp)
         .map_err(io)?;
-    if let Err(e) = file.write_all(token.as_bytes()).and_then(|()| file.sync_all()) {
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(&tmp);
         return Err(io(e));
     }
@@ -434,7 +486,7 @@ fn invalid(msg: &str) -> ProtoError {
 
 fn usage() {
     eprintln!(
-        "usage: acos-netd <up|status|identity|spawn|run|join|detach|offline|online|delay|clear|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward> [args]"
+        "usage: acos-netd <up|status|identity|spawn|run|join|detach|offline|online|delay|clear|speed|hostport|pasta|kill-pasta|shutdown|serve|fabric|forward> [args]"
     );
 }
 
@@ -447,9 +499,12 @@ fn positional(args: &[String], n: usize) -> Result<String, ProtoError> {
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.iter()
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let proxy_args = &args[..end];
+    proxy_args
+        .iter()
         .position(|a| a == flag)
-        .and_then(|i| args.get(i + 1))
+        .and_then(|i| proxy_args.get(i + 1))
         .cloned()
 }
 
@@ -473,4 +528,64 @@ fn name_and_argv(args: &[String]) -> Result<(String, Vec<String>), ProtoError> {
         return Err(invalid("missing command"));
     }
     Ok((name, argv))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_value_parses_only_before_the_command_separator() {
+        let args = |values: &[&str]| -> Vec<String> {
+            values.iter().map(|value| (*value).to_string()).collect()
+        };
+        assert_eq!(
+            flag_value(&args(&["name", "--pid-file", "/a", "--", "cmd", "--pid-file", "/b"]), "--pid-file"),
+            Some("/a".to_string())
+        );
+        assert_eq!(
+            flag_value(&args(&["name", "--", "cmd", "--pid-file", "/b"]), "--pid-file"),
+            None
+        );
+        assert_eq!(
+            flag_value(&args(&["name", "--pid-file", "--", "cmd"]), "--pid-file"),
+            None
+        );
+    }
+
+    #[test]
+    fn write_private_atomic_creates_an_owner_only_parent_and_private_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!(
+            "acos-netd-private-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let parent = root.join("relay");
+        let path = parent.join("net-guest.pid");
+        write_private_atomic(&path, b"123\n").expect("write private file");
+        let parent_mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o700);
+        let file_meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "123\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_private_atomic_rejects_a_symlink_parent() {
+        let root = std::env::temp_dir().join(format!(
+            "acos-netd-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = write_private_atomic(&link.join("guest.pid"), b"123\n")
+            .expect_err("symlink parent must be rejected");
+        assert_eq!(error.code, ErrorCode::Invalid);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

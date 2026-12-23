@@ -25,29 +25,36 @@
 //!
 //! `ISession` (one node per session): `setActive`, `setFlags`, `setMetadata`
 //! (decoded with the `MediaMetadata` codec; **kept as the framework's own bytes**
-//! and replayed to a controller), `setPlaybackState` (the same), `setRatingType`,
-//! `getController`, `destroySession`. `setMediaButtonReceiver`,
-//! `setMediaButtonBroadcastReceiver`, `setLaunchPendingIntent`, `sendEvent`,
-//! `setExtras`, `setQueueTitle`, `setPlaybackToLocal/Remote`, `setCurrentVolume`
-//! and `resetQueue` are accepted and listed under `ignored` in `state` — ACOS has
-//! no media-key router, launcher or volume UI to give them meaning.
+//! and replayed to a controller), `setPlaybackState` (the same), `setQueueTitle`
+//! and `setExtras` (kept as the framework's own bytes and replayed to a
+//! controller), `setRatingType`, `getController`, `destroySession`.
+//! `setMediaButtonReceiver`, `setMediaButtonBroadcastReceiver`,
+//! `sendEvent`, `setPlaybackToLocal/Remote`, `setCurrentVolume` and
+//! `resetQueue` are accepted and listed under `ignored` in `state` — ACOS has
+//! no media-key router or volume UI to give them meaning.
+//! `setLaunchPendingIntent` stores the `PendingIntent`'s `IIntentSender` binder
+//! with a host strong reference (`null` clears it); a non-null `PendingIntent`
+//! without a sender binder is malformed.
 //!
 //! `ISessionController` (one node per session): `getPlaybackState`,
-//! `getMetadata`, `getPackageName`, `getTag`, `getFlags`, `getRatingType`,
-//! `registerCallback`/`unregisterCallback` (a registered
+//! `getMetadata`, `getQueue` (null: queue items are not modelled),
+//! `getQueueTitle`, `getExtras`, `getSessionInfo`, `getLaunchPendingIntent`
+//! (the stored sender binder or null), `getPackageName`, `getTag`, `getFlags`,
+//! `getRatingType`, `registerCallback`/`unregisterCallback` (a registered
 //! `ISessionControllerCallback` is told `onPlaybackStateChanged`,
-//! `onMetadataChanged`, `onSessionDestroyed`), and the transport methods
-//! (`play`, `pause`, `stop`, `next`, `previous`, `fastForward`, `rewind`,
-//! `seekTo`, `skipToQueueItem`, `prepare`, `sendCustomAction`), which a
-//! `MediaController` in any app calls and which are forwarded to the session's
-//! `ISessionCallback`.
+//! `onMetadataChanged`, `onQueueTitleChanged`, `onExtrasChanged`,
+//! `onSessionDestroyed`), and the transport methods (`play`, `pause`, `stop`,
+//! `next`, `previous`, `fastForward`, `rewind`, `seekTo`, `skipToQueueItem`,
+//! `prepare`, `sendCustomAction`), which a `MediaController` in any app calls
+//! and which are forwarded to the session's `ISessionCallback`.
 //!
-//! Everything else (queue, volume, `getSessions`, `addSessionsListener`, media
-//! key dispatch, remote sessions) answers a structured `UNSUPPORTED_ANDROID_API`
-//! naming the method. `media_router` is served by this module only to **say so**:
-//! every call is a structured `UNSUPPORTED_ANDROID_API` (the same answer the
-//! unattached tombstone gives, kept so attaching the sessions module does not
-//! turn `MediaRouter` into a null-binder NPE).
+//! Everything else (queue items, volume, `getSessions`, `addSessionsListener`,
+//! media key dispatch, remote sessions) answers a structured
+//! `UNSUPPORTED_ANDROID_API` naming the method. `media_router` is served by this
+//! module only to **say so**: every call is a structured
+//! `UNSUPPORTED_ANDROID_API` (the same answer the unattached tombstone gives,
+//! kept so attaching the sessions module does not turn `MediaRouter` into a
+//! null-binder NPE).
 //!
 //! # Limits that matter
 //!
@@ -72,7 +79,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde_json::{json, Value};
 
 use crate::error::{Result, ServiceError};
-use crate::exception::write_no_exception;
+use crate::exception::{write_no_exception, EX_ILLEGAL_ARGUMENT, EX_SECURITY};
 use crate::host::{NodeRegistrar, PendingDelivery, ServiceHost, ServiceObject};
 use crate::module::{
     AttachMode, Budget, ControlOp, Module, ModuleConfig, ModuleManifest, ModuleReport, Profile,
@@ -164,8 +171,13 @@ struct SessionRecord {
     destroyed: bool,
     flags: i64,
     rating_type: i32,
+    /// The `IIntentSender` binder inside the launch `PendingIntent`, if set.
+    launch_pending_intent: Option<u64>,
     metadata: Option<Stored>,
     playback: Option<Stored>,
+    queue_title: Option<Stored>,
+    extras: Option<Stored>,
+    session_info: Option<Stored>,
     controller_callbacks: Vec<u64>,
     /// Commands delivered to the app's callback (evidence).
     commands: Vec<String>,
@@ -205,6 +217,20 @@ impl MediaState {
     fn session_mut(&mut self, id: u32) -> Option<&mut SessionRecord> {
         self.sessions.iter_mut().find(|session| session.id == id)
     }
+
+    /// Release a guest binder from the shared `GuestRefs` ledger only after no
+    /// live session still references it (callbacks or launch `PendingIntent`).
+    fn release_if_unused(&mut self, id: u64) {
+        let still_held = self.sessions.iter().any(|session| {
+            !session.destroyed
+                && (session.callback == id
+                    || session.launch_pending_intent == Some(id)
+                    || session.controller_callbacks.contains(&id))
+        });
+        if !still_held {
+            self.refs.release(acos_parcel::BinderId(id));
+        }
+    }
 }
 
 fn session_json(session: &SessionRecord) -> Value {
@@ -219,6 +245,9 @@ fn session_json(session: &SessionRecord) -> Value {
         "rating_type": session.rating_type,
         "playback": session.playback.as_ref().map(|stored| &stored.summary),
         "metadata": session.metadata.as_ref().map(|stored| &stored.summary),
+        "queue_title": session.queue_title.as_ref().map(|stored| &stored.summary),
+        "extras": session.extras.as_ref().map(|stored| &stored.summary),
+        "session_info": session.session_info.as_ref().map(|stored| &stored.summary),
         "controller_callbacks": session.controller_callbacks.len(),
         "commands": session.commands,
         "ignored": session.ignored,
@@ -246,6 +275,136 @@ fn unavailable(interface: &str) -> ServiceError {
         attach: "acos_launch {services: [{id: \"media.session\", profile: \"scripted\"}]}"
             .to_string(),
     }
+}
+
+/// The package claim of an incoming `ISessionManager.createSession` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateSessionClaim {
+    /// Not a well-formed `createSession` request (wrong code/token, missing
+    /// callback, malformed Bundle, trailing bytes).
+    Malformed,
+    /// A well-formed request whose `packageName` is null or empty.
+    MissingPackage,
+    /// A well-formed request claiming this non-empty package.
+    Package(String),
+}
+
+/// Parse and strictly validate an incoming `ISessionManager.createSession`
+/// transaction on a clone, so the hook can inspect it and forward the original
+/// unchanged. A well-formed request with a null or empty package is reported
+/// separately from malformed wire shape.
+#[must_use]
+pub fn parse_create_session_claim(code: u32, data: &acos_parcel::Parcel) -> CreateSessionClaim {
+    if code != 1 {
+        return CreateSessionClaim::Malformed;
+    }
+    let mut parcel = data.clone();
+    parcel.set_data_position(0);
+    if !matches!(
+        parcel.peek_interface_token(),
+        Ok(Some(descriptor)) if descriptor == MANAGER_DESCRIPTOR
+    ) {
+        return CreateSessionClaim::Malformed;
+    }
+    // Consume the token prefix (`peek_interface_token` leaves the position at
+    // its start): strict policy, work-source uid, header, descriptor.
+    for _ in 0..3 {
+        if parcel.read_int32().is_err() {
+            return CreateSessionClaim::Malformed;
+        }
+    }
+    if !matches!(
+        parcel.read_string16(),
+        Ok(Some(descriptor)) if descriptor == MANAGER_DESCRIPTOR
+    ) {
+        return CreateSessionClaim::Malformed;
+    }
+    let package = match parcel.read_string16() {
+        Ok(package) => package,
+        Err(_) => return CreateSessionClaim::Malformed,
+    };
+    if !matches!(parcel.read_strong_binder(), Ok(Some(_))) {
+        return CreateSessionClaim::Malformed;
+    }
+    if parcel.read_string16().is_err() {
+        return CreateSessionClaim::Malformed;
+    }
+    match parcel.read_int32() {
+        Ok(0) => {}
+        Ok(1) => {
+            if parcelable::read_bundle(&mut parcel).is_err() {
+                return CreateSessionClaim::Malformed;
+            }
+        }
+        _ => return CreateSessionClaim::Malformed,
+    }
+    if parcel.read_int32().is_err() {
+        return CreateSessionClaim::Malformed;
+    }
+    if parcel.data_position() != parcel.data_size() {
+        return CreateSessionClaim::Malformed;
+    }
+    match package {
+        None => CreateSessionClaim::MissingPackage,
+        Some(package) if package.is_empty() => CreateSessionClaim::MissingPackage,
+        Some(package) => CreateSessionClaim::Package(package),
+    }
+}
+
+fn security_error(message: &str) -> ServiceError {
+    ServiceError::android(EX_SECURITY, message.to_string())
+}
+
+fn illegal_argument_error(message: &str) -> ServiceError {
+    ServiceError::android(EX_ILLEGAL_ARGUMENT, message.to_string())
+}
+
+/// Authenticate the `createSession` `packageName` against the calling identity
+/// and the PackageManager uid table. Only a caller with a positive pid and
+/// either the single package registered for its uid, or user-0 root/system
+/// (`app_id == 0 || app_id == 1000`) claiming a non-empty package, is accepted.
+pub fn authenticate_create_session_package(
+    claimed: &str,
+    pms: Option<&Arc<Mutex<crate::pms::PmsState>>>,
+) -> Result<()> {
+    if claimed.is_empty() {
+        return Err(illegal_argument_error(
+            "createSession requires a non-empty packageName",
+        ));
+    }
+    let pid = acos_parcel::calling_pid();
+    if pid <= 0 {
+        return Err(security_error(
+            "createSession caller has no authenticated pid",
+        ));
+    }
+    let uid = acos_parcel::calling_uid();
+    let uid_i32 = i32::try_from(uid)
+        .map_err(|_| security_error("createSession caller uid is out of range"))?;
+    let user = uid_i32 / 100_000;
+    let app_id = uid_i32 % 100_000;
+    let trusted_user_zero = user == 0 && (app_id == 0 || app_id == 1000);
+    let packages = match pms {
+        Some(pms) => pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .packages_for_uid(uid_i32),
+        None => Vec::new(),
+    };
+    if packages.len() == 1 && packages[0] == claimed {
+        return Ok(());
+    }
+    if trusted_user_zero {
+        return Ok(());
+    }
+    if packages.len() > 1 {
+        return Err(security_error(
+            "createSession package claim is ambiguous for a shared uid",
+        ));
+    }
+    Err(security_error(
+        "createSession packageName does not belong to the calling uid",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -313,6 +472,78 @@ fn read_typed(data: &mut acos_parcel::Parcel, class: &str) -> Result<Option<Stor
             reason: Some(error.to_string()),
         },
     }))
+}
+
+/// Read a nullable AIDL `in Bundle` argument (`presence marker` then the
+/// Bundle's own `writeToParcel` bytes). The bytes are kept verbatim so a
+/// controller's `getExtras`/`getSessionInfo` replies with the app's own value.
+fn read_optional_bundle(
+    data: &mut acos_parcel::Parcel,
+    interface: &str,
+    method: &str,
+) -> Result<Option<Stored>> {
+    let marker = data.read_int32()?;
+    match marker {
+        0 => Ok(None),
+        1 => {
+            let start = data.data_position();
+            let parsed = parcelable::read_bundle(data);
+            let end = data.data_position();
+            Ok(Some(match parsed {
+                Ok(bundle) => Stored {
+                    raw: data.marshall().get(start..end).map(<[u8]>::to_vec),
+                    summary: bundle.as_ref().map_or(Value::Null, bundle_summary),
+                    reason: None,
+                },
+                Err(error) => Stored {
+                    raw: None,
+                    summary: json!({"unreadable": error.to_string()}),
+                    reason: Some(error.to_string()),
+                },
+            }))
+        }
+        other => Err(ServiceError::BadRequest {
+            interface: interface.to_string(),
+            method: method.to_string(),
+            detail: format!("nullable Bundle presence marker {other}, expected 0 or 1"),
+        }),
+    }
+}
+
+/// Read a nullable AIDL `in CharSequence` argument (`presence marker`, then
+/// `TextUtils.writeToParcel`). The inner payload bytes are kept verbatim so the
+/// controller and its callbacks receive the exact value the app set.
+fn read_optional_char_sequence(
+    data: &mut acos_parcel::Parcel,
+    interface: &str,
+    method: &str,
+) -> Result<Option<Stored>> {
+    let marker = data.read_int32()?;
+    match marker {
+        0 => Ok(None),
+        1 => {
+            let start = data.data_position();
+            let parsed = crate::ime_wire::read_char_sequence(data);
+            let end = data.data_position();
+            Ok(Some(match parsed {
+                Ok(text) => Stored {
+                    raw: data.marshall().get(start..end).map(<[u8]>::to_vec),
+                    summary: json!(text),
+                    reason: None,
+                },
+                Err(error) => Stored {
+                    raw: None,
+                    summary: json!({"unreadable": error.to_string()}),
+                    reason: Some(error.to_string()),
+                },
+            }))
+        }
+        other => Err(ServiceError::BadRequest {
+            interface: interface.to_string(),
+            method: method.to_string(),
+            detail: format!("nullable CharSequence presence marker {other}, expected 0 or 1"),
+        }),
+    }
 }
 
 fn summarize(class: &str, parcelable: &Parcelable) -> Value {
@@ -672,6 +903,7 @@ impl ServiceObject for RouterService {
 struct ManagerService {
     state: Arc<Mutex<MediaState>>,
     nodes: NodeRegistrar,
+    pms: Option<Arc<Mutex<crate::pms::PmsState>>>,
 }
 
 impl ServiceObject for ManagerService {
@@ -720,18 +952,20 @@ impl ServiceObject for ManagerService {
             // ISession createSession(String packageName, ISessionCallback cb,
             //                        String tag, in Bundle sessionInfo, int userId)
             1 => {
-                let package = data.read_string16()?.unwrap_or_default();
+                let package = data
+                    .read_string16()?
+                    .ok_or_else(|| {
+                        illegal_argument_error("createSession requires a non-empty packageName")
+                    })?;
+                authenticate_create_session_package(&package, self.pms.as_ref())?;
                 let callback = data.read_strong_binder()?.ok_or_else(|| ServiceError::BadRequest {
                     interface: interface.to_string(),
                     method: "createSession".to_string(),
                     detail: "the ISessionCallback binder is null".to_string(),
                 })?;
                 let tag = data.read_string16()?.unwrap_or_default();
-                // `sessionInfo` is a typed Bundle; a malformed one is not worth
-                // refusing the session for.
-                if data.read_int32()? != 0 {
-                    let _ = parcelable::read_bundle(data);
-                }
+                let session_info =
+                    read_optional_bundle(data, interface, "createSession")?;
                 let user_id = data.read_int32().unwrap_or(0);
 
                 let session_id = lock(&self.state).next_id;
@@ -767,8 +1001,12 @@ impl ServiceObject for ManagerService {
                         destroyed: false,
                         flags: 0,
                         rating_type: 0,
+                        launch_pending_intent: None,
                         metadata: None,
                         playback: None,
+                        queue_title: None,
+                        extras: None,
+                        session_info,
                         controller_callbacks: Vec::new(),
                         commands: Vec::new(),
                         ignored: Vec::new(),
@@ -838,6 +1076,76 @@ fn controller_updates(
         .collect()
 }
 
+/// Build the controller callbacks for a raw optional value (a `CharSequence` or
+/// a Bundle): `None` is the cleared value (`presence 0`); an unreadable value
+/// sends nothing instead of inventing one.
+fn controller_optional_updates(
+    session: &SessionRecord,
+    code: u32,
+    method: &str,
+    stored: Option<&Stored>,
+) -> Vec<PendingDelivery> {
+    let payload = match stored {
+        None => Some(None),
+        Some(Stored { raw: Some(raw), .. }) => Some(Some(raw.clone())),
+        Some(Stored { raw: None, .. }) => None,
+    };
+    let Some(payload) = payload else {
+        return Vec::new();
+    };
+    session
+        .controller_callbacks
+        .iter()
+        .filter_map(|callback| {
+            let payload = payload.clone();
+            controller_callback_delivery(*callback, code, method, move |data| {
+                match &payload {
+                    None => {
+                        data.write_int32(0);
+                    }
+                    Some(raw) => {
+                        data.write_int32(1);
+                        data.write_raw_bytes(raw);
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+/// Write an optional stored raw value (nullable CharSequence / Bundle /
+/// ParceledListSlice payload) with its AIDL presence marker.
+fn write_optional_stored_reply(
+    reply: &mut acos_parcel::Parcel,
+    interface: &str,
+    code: u32,
+    method: &str,
+    stored: Option<Stored>,
+) -> Result<()> {
+    match stored {
+        None => {
+            write_no_exception(reply);
+            reply.write_int32(0);
+        }
+        Some(Stored { raw: Some(raw), .. }) => {
+            write_no_exception(reply);
+            reply.write_int32(1);
+            reply.write_raw_bytes(&raw);
+        }
+        Some(Stored { reason, .. }) => {
+            return Err(ServiceError::UnsupportedAndroidApi {
+                interface: interface.to_string(),
+                code,
+                method: format!(
+                    "{MODULE_ID}: the session published a {method} value the host could not decode ({});                      it will not invent one",
+                    reason.unwrap_or_default()
+                ),
+            })
+        }
+    }
+    Ok(())
+}
+
 struct SessionNode {
     state: Arc<Mutex<MediaState>>,
     id: u32,
@@ -870,6 +1178,14 @@ impl ServiceObject for SessionNode {
 
     fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
         std::mem::take(&mut self.queued)
+    }
+
+    fn drain_retained(&mut self) -> Vec<acos_parcel::BinderId> {
+        lock(&self.state).refs.drain_retained()
+    }
+
+    fn drain_released(&mut self) -> Vec<acos_parcel::BinderId> {
+        lock(&self.state).refs.drain_released()
     }
 
     fn raw_transact(
@@ -926,20 +1242,72 @@ impl ServiceObject for SessionNode {
                 interface,
                 ignored("setMediaButtonBroadcastReceiver"),
             )?,
-            7 => with_session(
-                &self.state,
-                self.id,
-                interface,
-                ignored("setLaunchPendingIntent"),
-            )?,
+            7 => {
+                let pending = match data.read_int32()? {
+                    0 => None,
+                    1 => Some(data.read_strong_binder()?.ok_or_else(|| {
+                        ServiceError::BadRequest {
+                            interface: interface.to_string(),
+                            method: "setLaunchPendingIntent".to_string(),
+                            detail: "non-null PendingIntent has a null IIntentSender binder"
+                                .to_string(),
+                        }
+                    })?),
+                    other => {
+                        return Err(ServiceError::BadRequest {
+                            interface: interface.to_string(),
+                            method: "setLaunchPendingIntent".to_string(),
+                            detail: format!(
+                                "nullable PendingIntent presence marker {other}, expected 0 or 1"
+                            ),
+                        });
+                    }
+                };
+                let mut guard = lock(&self.state);
+                if guard.detached {
+                    return Err(unavailable(interface));
+                }
+                let Some(session) = guard.session_mut(self.id) else {
+                    return Err(unavailable(interface));
+                };
+                let new_id = pending.map(|id| id.0);
+                let old_id = if session.launch_pending_intent != new_id {
+                    let prev = session.launch_pending_intent;
+                    session.launch_pending_intent = new_id;
+                    prev
+                } else {
+                    None
+                };
+                if let Some(id) = pending {
+                    guard.refs.hold(id);
+                }
+                if let Some(old) = old_id {
+                    guard.release_if_unused(old);
+                }
+            }
             // void destroySession()
             8 => {
-                let deliveries = with_session(&self.state, self.id, interface, |session, refs| {
+                let deliveries = {
+                    let mut guard = lock(&self.state);
+                    if guard.detached {
+                        return Err(unavailable(interface));
+                    }
+                    let Some(session) = guard.session_mut(self.id) else {
+                        return Err(unavailable(interface));
+                    };
                     session.destroyed = true;
                     session.active = false;
-                    refs.release(acos_parcel::BinderId(session.callback));
-                    session
-                        .controller_callbacks
+                    let session_callback = session.callback;
+                    let callbacks = std::mem::take(&mut session.controller_callbacks);
+                    let pending = session.launch_pending_intent.take();
+                    guard.release_if_unused(session_callback);
+                    for callback in &callbacks {
+                        guard.release_if_unused(*callback);
+                    }
+                    if let Some(pending) = pending {
+                        guard.release_if_unused(pending);
+                    }
+                    callbacks
                         .iter()
                         .filter_map(|callback| {
                             controller_callback_delivery(
@@ -950,7 +1318,7 @@ impl ServiceObject for SessionNode {
                             )
                         })
                         .collect::<Vec<_>>()
-                })?;
+                };
                 self.queued.extend(deliveries);
             }
             // void setMetadata(in MediaMetadata, long duration, String description)
@@ -972,8 +1340,24 @@ impl ServiceObject for SessionNode {
                 self.queued.extend(deliveries);
             }
             11 => with_session(&self.state, self.id, interface, ignored("resetQueue"))?,
-            13 => with_session(&self.state, self.id, interface, ignored("setQueueTitle"))?,
-            14 => with_session(&self.state, self.id, interface, ignored("setExtras"))?,
+            // void setQueueTitle(CharSequence title)
+            13 => {
+                let title = read_optional_char_sequence(data, interface, "setQueueTitle")?;
+                let deliveries = with_session(&self.state, self.id, interface, |session, _| {
+                    session.queue_title = title.clone();
+                    controller_optional_updates(session, 6, "onQueueTitleChanged", title.as_ref())
+                })?;
+                self.queued.extend(deliveries);
+            }
+            // void setExtras(in Bundle extras)
+            14 => {
+                let extras = read_optional_bundle(data, interface, "setExtras")?;
+                let deliveries = with_session(&self.state, self.id, interface, |session, _| {
+                    session.extras = extras.clone();
+                    controller_optional_updates(session, 7, "onExtrasChanged", extras.as_ref())
+                })?;
+                self.queued.extend(deliveries);
+            }
             // void setRatingType(int)
             15 => {
                 let rating = data.read_int32()?;
@@ -1130,10 +1514,15 @@ impl ServiceObject for ControllerNode {
             // void unregisterCallback(ISessionControllerCallback cb)
             4 => {
                 if let Some(callback) = data.read_strong_binder()? {
-                    with_session(&state, id, interface, |session, refs| {
-                        session.controller_callbacks.retain(|c| *c != callback.0);
-                        refs.release(callback);
-                    })?;
+                    let mut guard = lock(&state);
+                    if guard.detached {
+                        return Err(unavailable(interface));
+                    }
+                    let Some(session) = guard.session_mut(id) else {
+                        return Err(unavailable(interface));
+                    };
+                    session.controller_callbacks.retain(|c| *c != callback.0);
+                    guard.release_if_unused(callback.0);
                 }
             }
             // String getPackageName() / String getTag()
@@ -1149,10 +1538,40 @@ impl ServiceObject for ControllerNode {
                 reply.write_string16_opt(Some(&text))?;
                 return Ok(true);
             }
-            // Bundle getSessionInfo() / Bundle getExtras(): null
+            // Bundle getSessionInfo() / Bundle getExtras()
             7 | 36 => {
+                let stored = with_session(&state, id, interface, |session, _| {
+                    if code == 7 {
+                        session.session_info.clone()
+                    } else {
+                        session.extras.clone()
+                    }
+                })?;
+                write_optional_stored_reply(
+                    reply,
+                    interface,
+                    code,
+                    if code == 7 { "getSessionInfo" } else { "getExtras" },
+                    stored,
+                )?;
+                return Ok(true);
+            }
+            // PendingIntent getLaunchPendingIntent(): the stored IIntentSender
+            // binder or null, in the AIDL nullable-parcelable framing.
+            8 => {
+                let pending = with_session(&state, id, interface, |session, _| {
+                    session.launch_pending_intent
+                })?;
                 write_no_exception(reply);
-                reply.write_int32(0);
+                match pending {
+                    Some(pending) => {
+                        reply.write_int32(1);
+                        reply.write_strong_binder(acos_parcel::BinderId(pending));
+                    }
+                    None => {
+                        reply.write_int32(0);
+                    }
+                }
                 return Ok(true);
             }
             // long getFlags()
@@ -1193,6 +1612,20 @@ impl ServiceObject for ControllerNode {
                         })
                     }
                 }
+                return Ok(true);
+            }
+            // ParceledListSlice getQueue(): no queue items are modelled
+            34 => {
+                write_no_exception(reply);
+                reply.write_int32(0);
+                return Ok(true);
+            }
+            // CharSequence getQueueTitle()
+            35 => {
+                let stored = with_session(&state, id, interface, |session, _| {
+                    session.queue_title.clone()
+                })?;
+                write_optional_stored_reply(reply, interface, code, "getQueueTitle", stored)?;
                 return Ok(true);
             }
             // int getRatingType()
@@ -1243,12 +1676,14 @@ impl Module for MediaSessionModule {
             )));
         }
         let state = Arc::new(Mutex::new(MediaState::new()));
+        let pms = host.pms_state();
         host.register_dynamic_named(
             MANAGER_NAME,
             MANAGER_DESCRIPTOR,
             Box::new(ManagerService {
                 state: Arc::clone(&state),
                 nodes: host.node_registrar(),
+                pms,
             }),
         );
         host.register_dynamic_named(ROUTER_NAME, ROUTER_DESCRIPTOR, Box::new(RouterService));
@@ -1259,7 +1694,11 @@ impl Module for MediaSessionModule {
 
     fn detach(&mut self, _host: &mut ServiceHost) -> Result<()> {
         if let Some(state) = self.state.take() {
-            lock(&state).detached = true;
+            let mut guard = lock(&state);
+            guard.detached = true;
+            for session in &mut guard.sessions {
+                session.launch_pending_intent = None;
+            }
         }
         self.profile = Profile::Off;
         Ok(())

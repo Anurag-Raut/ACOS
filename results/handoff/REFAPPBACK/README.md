@@ -9,7 +9,7 @@ With RefApp's Compose lookup sheet open (`TYPE_ACCESSIBILITY_OVERLAY`), pressing
 
 ## Before vs. After Trace
 
-### Before (REFAPPBACK2 `p1/launcher.stderr.log` on `7dd03e50d`)
+### Before (REFAPPBACK2 `p1/launcher.stderr.log` on `524d28b25`)
 
 ```text
 7920: ACOSW13 ime startInput sequence=5 client=Some(4294967307) recorded=0 editor={inputType=16385 imeOptions=3 package=Some("com.refapp") fieldId=944 hint=Some("猫, ねこ, neko...") ...} -> SUCCESS

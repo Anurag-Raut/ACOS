@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# RELGATE4 step 7: interleaved A/B (v0.3.0 tag 02421e17b vs v0.4.0 RC afad66858)
+# RELGATE4 step 7: interleaved A/B (v0.3.0 tag 5ffb773fa vs v0.4.0 RC 4f4e18a9f)
 # on the exact same lattice and options as RELGATE3 (3 reps, --exclusive),
 # plus the RC `install` phase (m9_apk_ready_ms) for Step 6's emu_gate.py.
 set -uo pipefail
@@ -70,7 +70,7 @@ done
 # Run lattice-aware A/B comparison
 python3 "$WT/tools/bench/ab-compare.py" \
     --a "$OUT/v030.json" --b "$OUT/v040.json" \
-    --label-a "v0.3.0 (02421e17b)" --label-b "v0.4.0 RC (afad66858)" \
+    --label-a "v0.3.0 (5ffb773fa)" --label-b "v0.4.0 RC (4f4e18a9f)" \
     --json "$OUT/ab-compare.json" \
     > "$OUT/ab-compare.txt" 2>&1
 echo "ab-compare rc=$?"

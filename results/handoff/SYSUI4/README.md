@@ -1,6 +1,6 @@
 # SYSUI4 — the caller's result delivery: AOSP ordering in the host, and what the guest does with it
 
-Branch `sysui4` (from `sysui3a`, `c2e9c9e9`), 2026-11-17. All ART runs are private
+Branch `sysui4` (from `sysui3a`, `162de892`), 2026-11-17. All ART runs are private
 (`ACOS_RUNTIME_DIR=$PWD/.cache/rt-sysui4`, `ACOS_SESSION_SOCKET=$PWD/.cache/sysui4-session.sock`,
 `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`, `ACOS_ART_BIN=$PWD/.cache/sysui4-target/release/acos-art`) and
 every one went through `tools/art-runtime/run-exclusive.sh --task SYSUI4` + `tools/guarded.sh`.

@@ -1,4 +1,4 @@
-# RELGATE2 A/B table (v0.2.2 tag vs v0.3.0 RC 169bfa5e), 3 interleaved reps
+# RELGATE2 A/B table (v0.2.2 tag vs v0.3.0 RC ea1bf366), 3 interleaved reps
 
 | # | metric | unit | v0.2.2 | v0.3.0 RC | delta | delta % | gate applied | verdict |
 |---|---|---|---:|---:|---:|---:|---|---|

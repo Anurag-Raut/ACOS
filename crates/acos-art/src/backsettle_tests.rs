@@ -279,6 +279,9 @@
                 tree: serde_json::json!({"nodes": nodes}),
                 at_ms,
                 generation: 5,
+                session: None,
+                process_tag: None,
+                process_generation: None,
                 draw_ms: 0,
                 draw_seq: 0,
                 settled,
@@ -287,8 +290,15 @@
                 active_view_animations: Vec::new(),
                 changing_regions: Vec::new(),
                 window_gone: false,
+                windows: None,
                 animations_on: None,
                 window_cmd: None,
+                time_cmd: None,
+                locale_cmd: None,
+                density_cmd: None,
+                theme_cmd: None,
+                rotation: None,
+                rotation_cmd: None,
             }
         }
         let bind = Some(ReshownOutcome::Bind(0x10, 3));

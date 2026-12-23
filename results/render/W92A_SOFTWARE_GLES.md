@@ -2,7 +2,7 @@
 
 Extends the W86-A substrate (`crates/acos-gles`) toward what the two engines
 Flutter (Skia GL / Impeller GLES) and React Native (Fabric / Skia-less) actually
-call. Built in a clean worktree of `HEAD` (5cc8b70) with
+call. Built in a clean worktree of `HEAD` (170abfa) with
 `CARGO_TARGET_DIR=.cache/target-w92a`, applied after `git apply --check`.
 
 ## Closed limits (priority order)

@@ -1,6 +1,6 @@
 # CONFKIT — module truth table, conformance kit over the registry, generated docs
 
-Branch `confkit` from `modules` @ `aaf518bf8` (v0.4.0 exit criterion).
+Branch `confkit` from `modules` @ `4499fced4` (v0.4.0 exit criterion).
 Everything below is measured **on this tree**; the command for every row is in
 §6 and the machine-readable evidence is in `evidence/`.
 

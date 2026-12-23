@@ -36,6 +36,7 @@ fn manifest_db() -> ManifestDb {
                 exported: true,
                 launch_mode: 0,
                 filters: vec![],
+                permission: None,
             },
             DeclaredComponent {
                 package: PACKAGE.into(),
@@ -43,11 +44,14 @@ fn manifest_db() -> ManifestDb {
                 exported: true,
                 launch_mode: 0,
                 filters: vec![],
+                permission: None,
             },
         ],
         services: vec![],
         receivers: vec![],
         providers: vec![],
+        disabled: Default::default(),
+        target_sdk: None,
     });
     db
 }

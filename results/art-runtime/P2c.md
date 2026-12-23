@@ -229,7 +229,7 @@ over three things (font map, fallback map, **defaults**).
 | frame | measure/layout 1.59 ms, draw 464 µs cold / 86 µs warm, PNG 20 773 B, md5 stable |
 | determinism | `hov-view.png` md5 `2fc7c91db19d870ff18d66acc8f7f497` on repeated runs |
 
-## 6. How this relates to ACOS-VM's overlay layer (`dbaf79b`, W198A)
+## 6. How this relates to ACOS-VM's overlay layer (`177fce3`, W198A)
 
 ACOS-VM's `acos-framework-natives::res::AssetManager::apply_overlay` is the *same idea
 implemented by hand*: read `android:targetPackage` from the overlay's binary manifest,
@@ -239,7 +239,7 @@ computes), apply unconditionally, highest priority last. W198A measured its effe
 
 The differences are exactly the ones W198A documented as deliberate limits:
 
-| | ACOS-VM (`dbaf79b`) | stock path (this report) |
+| | ACOS-VM (`177fce3`) | stock path (this report) |
 |---|---|---|
 | mapping table | computed in-process from the two `.arsc`s | idmap2 (same tool the device uses) |
 | what it can substitute | simple scalars only (`bool/int/color/dim/fraction`); `TYPE_STRING`, `@resid`, bags fall through to the base | everything the overlay defines, because the overlay is a real `ApkAssets` with its own string pool and package id |

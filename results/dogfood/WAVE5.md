@@ -1,6 +1,6 @@
 # W159-A dogfood — agent-experience wave 5: the counter / hello-views / form-validation loop
 
-**Date:** 2026-11-11. **Worktree:** clean `.cache/wt-w159a` @ `80cb4f5`
+**Date:** 2026-11-11. **Worktree:** clean `.cache/wt-w159a` @ `0abc26c`
 ("Parcelable codec: ServiceInfo/InstrumentationInfo/PermissionInfo/ResolveInfo
 Full; PMS getServiceInfo/getProviderInfo manifest-backed (W155-A)"). **Binary:**
 `.cache/target-w159a/debug/acos` (`CARGO_TARGET_DIR=.cache/target-w159a`,
@@ -13,7 +13,7 @@ re-observe → parity/frame-diff → measure` loop against the fixtures that rea
 the top three small/self-contained ones. Engine blockers are recorded with
 owners, not fixed here.
 
-> **Build note.** Committed HEAD `80cb4f5` did not compile from a clean
+> **Build note.** Committed HEAD `0abc26c` did not compile from a clean
 > worktree: `crates/acos-vm/src/javabridge.rs` calls
 > `crate::natives::fwk_annotations::{mirror_method_id, make_method}` but
 > `natives/mod.rs` declared `mod fwk_annotations;` (private) and `mod
@@ -111,7 +111,7 @@ Severity: **H** blocks/misleads the agent, **M** wastes its time, **L** polish.
 
 ## 4. Fixes in this wave
 
-Worktree `.cache/wt-w159a` @ `80cb4f5`; `git apply --check` clean against the
+Worktree `.cache/wt-w159a` @ `0abc26c`; `git apply --check` clean against the
 main tree.
 
 | File | Change |

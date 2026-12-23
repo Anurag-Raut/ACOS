@@ -1,6 +1,6 @@
 # PHONE2 — handoff (arm64 RefApp f344272 reference)
 
-Branch `phone-ref-2` (base `int-nhp` = `f6c418d`, i.e. `main` + NET1 + H13B + PHONE-REF-1).
+Branch `phone-ref-2` (base `int-nhp` = `a510693`, i.e. `main` + NET1 + H13B + PHONE-REF-1).
 Full report also in `EXPERIMENTS.md` E13.15. Continues PHONE-REF-1 (`results/handoff/PHONE.md`).
 
 ## 1. What this track delivered

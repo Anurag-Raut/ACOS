@@ -475,10 +475,11 @@ pub fn session(root: &ArtRoot, opts: &SessionOpts) -> Result<SessionReport> {
     crate::seccomp::enable(root)?;
     let mut sb = root.sandbox();
     sb.run_root(run.path());
+    sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(run.relay_dir())));
     // NET2: the relay session is addressed by this id (`acos-<id>`), which is
     // what the live session API's net controls name.
     sb.net_session(Some(&session_id));
-    sb.net_join_token_file(Some(&run.path().join("session/net-join.token")));
+    sb.net_join_token_file(Some(&crate::spike_net::join_token_file(run.relay_dir())));
     sb.seccomp_guest(true);
     sb.with_shim(false);
     sb.ro_bind(&art_shim, "/data/shim/libartshim.so");

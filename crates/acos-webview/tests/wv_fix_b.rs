@@ -1,10 +1,11 @@
 mod common;
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use acos_webview::gate::{BrokerSource, Gate, GateConfig};
@@ -1671,11 +1672,11 @@ fn explicit_load_after_create_wins_over_initial_url() {
         "second page"
     );
     let urls = intercept_urls(&guest);
-    let first_at = urls.iter().position(|url| url == first);
-    let second_at = urls.iter().position(|url| url == second);
+    // The broker sends each intercept from its own thread, so their arrival
+    // order proves nothing. The page above proves which load won.
     assert!(
-        first_at.is_some() && second_at.is_some() && first_at < second_at,
-        "initial navigation must precede the explicit load: {urls:?}"
+        urls.iter().any(|url| url == first) && urls.iter().any(|url| url == second),
+        "both loads must reach the guest: {urls:?}"
     );
     teardown(root, guest, g);
 }
@@ -2008,5 +2009,1389 @@ fn explicit_load_starts_promptly_behind_stalled_initial_page() {
         failures.is_empty(),
         "superseded initial load must not report navigation.failed: {failures:?}"
     );
+    teardown(root, guest, g);
+}
+
+enum HttpAction {
+    Respond { mime: &'static str, body: String },
+    HoldThenRespond { mime: &'static str, body: String },
+    PartialThenHold { mime: &'static str, prefix: String },
+    /// A literal status line plus headers, with no body.
+    Head(&'static str),
+}
+
+fn html(body: impl Into<String>) -> HttpAction {
+    HttpAction::Respond {
+        mime: "text/html",
+        body: body.into(),
+    }
+}
+
+fn hold_html(body: impl Into<String>) -> HttpAction {
+    HttpAction::HoldThenRespond {
+        mime: "text/html",
+        body: body.into(),
+    }
+}
+
+fn write_response(stream: &mut TcpStream, mime: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn wait_gate(
+    gates: &Arc<(Mutex<HashSet<String>>, Condvar)>,
+    stop: &Arc<AtomicBool>,
+    key: &str,
+) -> bool {
+    let (lock, cv) = &**gates;
+    let mut released = lock.lock().unwrap();
+    while !released.contains(key) {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let (next, _) = cv.wait_timeout(released, Duration::from_millis(50)).unwrap();
+        released = next;
+    }
+    true
+}
+
+struct NavServer {
+    addr: SocketAddr,
+    port: u16,
+    stop: Arc<AtomicBool>,
+    seen: Arc<Mutex<Vec<String>>>,
+    gates: Arc<(Mutex<HashSet<String>>, Condvar)>,
+}
+
+impl NavServer {
+    fn start<F>(handler: F) -> Self
+    where
+        F: Fn(&str, usize) -> HttpAction + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind nav server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let port = addr.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let counts = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+        let gates = Arc::new((Mutex::new(HashSet::<String>::new()), Condvar::new()));
+        let handler = Arc::new(handler);
+        let thread_stop = Arc::clone(&stop);
+        let thread_seen = Arc::clone(&seen);
+        let thread_counts = Arc::clone(&counts);
+        let thread_gates = Arc::clone(&gates);
+        std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let stop = Arc::clone(&thread_stop);
+                        let seen = Arc::clone(&thread_seen);
+                        let counts = Arc::clone(&thread_counts);
+                        let gates = Arc::clone(&thread_gates);
+                        let handler = Arc::clone(&handler);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                            let mut buf = [0u8; 8192];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                            let path = request
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/")
+                                .to_string();
+                            seen.lock().unwrap().push(path.clone());
+                            let count = {
+                                let mut counts = counts.lock().unwrap();
+                                let entry = counts.entry(path.clone()).or_insert(0);
+                                *entry += 1;
+                                *entry
+                            };
+                            match handler(&path, count) {
+                                HttpAction::Respond { mime, body } => {
+                                    write_response(&mut stream, mime, &body);
+                                }
+                                HttpAction::HoldThenRespond { mime, body } => {
+                                    if wait_gate(&gates, &stop, &path) {
+                                        write_response(&mut stream, mime, &body);
+                                    }
+                                }
+                                HttpAction::Head(head) => {
+                                    let _ = stream.write_all(
+                                        format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n")
+                                            .as_bytes(),
+                                    );
+                                }
+                                HttpAction::PartialThenHold { mime, prefix } => {
+                                    let head = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{prefix}"
+                                    );
+                                    let _ = stream.write_all(head.as_bytes());
+                                    let _ = stream.flush();
+                                    let _ = wait_gate(&gates, &stop, &path);
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            port,
+            stop,
+            seen,
+            gates,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    fn wait_seen(&self, path: &str, count: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let hits = self
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|seen| seen.as_str() == path)
+                .count();
+            if hits >= count {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for {count} request(s) to {path}; saw {:?}",
+                    self.seen.lock().unwrap()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn release(&self, path: &str) {
+        let (lock, cv) = &*self.gates;
+        lock.lock().unwrap().insert(path.to_string());
+        cv.notify_all();
+    }
+}
+
+impl Drop for NavServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.gates.1.notify_all();
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+fn wait_until<F: FnMut() -> bool>(what: &str, timeout: Duration, mut ready: F) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if ready() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for {what}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn events_for(guest: &WireGuest, view: i64, event: &str) -> Vec<Value> {
+    guest
+        .events()
+        .into_iter()
+        .filter(|ev| ev["event"] == json!(event) && ev["view"] == json!(view))
+        .collect()
+}
+
+fn nav_events(guest: &WireGuest, view: i64, from: usize) -> Vec<Value> {
+    guest
+        .events()
+        .into_iter()
+        .skip(from)
+        .filter(|ev| {
+            ev["view"] == json!(view)
+                && ev["event"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("navigation."))
+        })
+        .collect()
+}
+
+fn wait_finished(
+    guest: &WireGuest,
+    view: i64,
+    url: &str,
+    title: &str,
+    timeout: Duration,
+) {
+    wait_until(&format!("finished {url} ({title})"), timeout, || {
+        events_for(guest, view, "navigation.finished")
+            .iter()
+            .any(|ev| ev["url"] == json!(url) && ev["title"] == json!(title))
+    });
+}
+
+fn page(title: &str, body: &str) -> String {
+    format!("<!doctype html><html><head><title>{title}</title></head><body>{body}</body></html>")
+}
+
+#[test]
+fn initial_replacement_wire_result_and_events() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "initial_replacement_wire_result_and_events",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("irep");
+    let server = NavServer::start(|path, _| match path {
+        "/hold/a" => hold_html(page("A page", "<h1 id=h>A page</h1>")),
+        "/b" => html(page("B page", "<h1 id=h>B page</h1>")),
+        "/c" => html(page("C page", "<h1 id=h>C page</h1>")),
+        _ => html(page("Other", "<p>other</p>")),
+    });
+    let a_url = server.url("/hold/a");
+    let b_url = server.url("/b");
+    let c_url = server.url("/c");
+    guest
+        .call(
+            "view.create",
+            json!({
+                "view": 2,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "url": a_url,
+                "javascriptEnabled": true
+            }),
+        )
+        .expect("view.create with initial url");
+    server.wait_seen("/hold/a", 1, Duration::from_secs(5));
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 2, "url": b_url}))
+        .expect("replacement load");
+    assert_eq!(reply["url"], json!(b_url), "{reply}");
+    assert_eq!(reply["title"], json!("B page"), "{reply}");
+    wait_finished(&guest, 2, &b_url, "B page", Duration::from_secs(5));
+    server.release("/hold/a");
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 2, "url": c_url}))
+        .expect("barrier load");
+    assert_eq!(reply["url"], json!(c_url), "{reply}");
+    assert_eq!(reply["title"], json!("C page"), "{reply}");
+    wait_finished(&guest, 2, &c_url, "C page", Duration::from_secs(5));
+    let finished = events_for(&guest, 2, "navigation.finished");
+    let urls: Vec<Value> = finished.iter().map(|ev| ev["url"].clone()).collect();
+    assert_eq!(urls, vec![json!(b_url), json!(c_url)], "{finished:?}");
+    assert!(finished
+        .iter()
+        .all(|ev| ev["url"] != json!(a_url) && ev["title"] != json!("A page")));
+    assert!(
+        events_for(&guest, 2, "navigation.failed").is_empty(),
+        "{:?}",
+        guest.events()
+    );
+    let all = nav_events(&guest, 2, 0);
+    let b_commit = all
+        .iter()
+        .position(|ev| ev["event"] == json!("navigation.committed") && ev["url"] == json!(b_url))
+        .expect("B commit");
+    let b_finish = all
+        .iter()
+        .position(|ev| ev["event"] == json!("navigation.finished") && ev["url"] == json!(b_url))
+        .expect("B finish");
+    assert!(b_commit < b_finish, "{all:?}");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn deferred_popup_replacement_wire_result_and_events() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "deferred_popup_replacement_wire_result_and_events",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("prep");
+    let server = NavServer::start(|path, _| match path {
+        "/hold/popup-a" => hold_html(page("Popup A", "<p>popup a</p>")),
+        "/popup-b" => html(page("Popup B", "<h1 id=h>Popup B</h1>")),
+        "/popup-c" => html(page("Popup C", "<h1 id=h>Popup C</h1>")),
+        _ => html(page("Other", "<p>other</p>")),
+    });
+    guest
+        .call(
+            "view.settings",
+            json!({"view": 1, "settings": {
+                "supportMultipleWindows": true,
+                "javascriptEnabled": true
+            }}),
+        )
+        .expect("opener settings");
+    guest
+        .call(
+            "view.loadData",
+            json!({
+                "view": 1,
+                "mime": "text/html",
+                "encoding": "utf8",
+                "data": page("Opener", "<p id=o>opener</p>")
+            }),
+        )
+        .expect("load opener");
+    wait_eval_contains(
+        &guest,
+        1,
+        "document.getElementById('o') ? document.getElementById('o').textContent : ''",
+        "opener",
+    );
+    let a_url = server.url("/hold/popup-a");
+    let b_url = server.url("/popup-b");
+    let c_url = server.url("/popup-c");
+    assert_eq!(
+        eval_view(&guest, 1, &format!("String(window.open('{a_url}'))")),
+        "[object Window]"
+    );
+    let event = guest
+        .wait_event("newWindow", Duration::from_secs(5))
+        .expect("newWindow event");
+    assert_eq!(event["url"], json!(a_url), "{event}");
+    let target = event["targetId"].as_str().expect("targetId").to_string();
+    guest
+        .call(
+            "view.create",
+            json!({
+                "view": 2,
+                "width": 900,
+                "height": 420,
+                "density": 2.625,
+                "targetId": target,
+                "javascriptEnabled": true
+            }),
+        )
+        .expect("adopt popup");
+    server.wait_seen("/hold/popup-a", 1, Duration::from_secs(5));
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 2, "url": b_url}))
+        .expect("popup replacement");
+    assert_eq!(reply["url"], json!(b_url), "{reply}");
+    assert_eq!(reply["title"], json!("Popup B"), "{reply}");
+    wait_finished(&guest, 2, &b_url, "Popup B", Duration::from_secs(5));
+    server.release("/hold/popup-a");
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 2, "url": c_url}))
+        .expect("popup barrier load");
+    assert_eq!(reply["url"], json!(c_url), "{reply}");
+    assert_eq!(reply["title"], json!("Popup C"), "{reply}");
+    wait_finished(&guest, 2, &c_url, "Popup C", Duration::from_secs(5));
+    let finished = events_for(&guest, 2, "navigation.finished");
+    let urls: Vec<Value> = finished.iter().map(|ev| ev["url"].clone()).collect();
+    assert_eq!(urls, vec![json!(b_url), json!(c_url)], "{finished:?}");
+    assert!(finished.iter().all(|ev| ev["url"] != json!(a_url)));
+    assert!(
+        events_for(&guest, 2, "navigation.failed").is_empty(),
+        "{:?}",
+        guest.events()
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
+fn stalled_interception_replacement_is_quiet() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "stalled_interception_replacement_is_quiet",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("sint");
+    let server = NavServer::start(|path, _| match path {
+        "/hold/intercepted" => hold_html(page("Intercepted A", "<p>a</p>")),
+        "/winner" => html(page("Winner", "<h1 id=h>Winner</h1>")),
+        "/after" => html(page("After", "<h1 id=h>After</h1>")),
+        _ => html(page("Other", "<p>other</p>")),
+    });
+    guest
+        .call("view.setInterceptAll", json!({"view": 1, "enabled": true}))
+        .expect("intercept all");
+    let a_url = server.url("/hold/intercepted");
+    let winner_url = server.url("/winner");
+    let after_url = server.url("/after");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let outcome = std::thread::scope(|scope| {
+        let tx = tx.clone();
+        let a_call = {
+            let guest = &guest;
+            let a_url = a_url.clone();
+            scope.spawn(move || {
+                let result = guest.call("view.loadUrl", json!({"view": 1, "url": a_url}));
+                let _ = tx.send(result);
+            })
+        };
+        server.wait_seen("/hold/intercepted", 1, Duration::from_secs(5));
+        wait_until("intercepted request", Duration::from_secs(5), || {
+            intercept_urls(&guest).contains(&a_url)
+        });
+        let winner = guest.call("view.loadUrl", json!({"view": 1, "url": winner_url}));
+        let loser = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result,
+            Err(error) => {
+                server.release("/hold/intercepted");
+                let _ = a_call.join();
+                panic!("superseded caller must wake while old request is held: {error}");
+            }
+        };
+        server.release("/hold/intercepted");
+        let _ = a_call.join();
+        (winner, loser)
+    });
+    let (winner, loser) = outcome;
+    let winner = winner.expect("winner load");
+    assert_eq!(winner["url"], json!(winner_url), "{winner}");
+    assert_eq!(winner["title"], json!("Winner"), "{winner}");
+    wait_finished(&guest, 1, &winner_url, "Winner", Duration::from_secs(5));
+    let loser = loser.expect_err("superseded caller must not succeed with another tuple");
+    assert_eq!(loser["code"], json!("NAVIGATION_ABORTED"), "{loser}");
+    assert!(
+        !loser.to_string().contains("Winner"),
+        "loser must not see winner tuple: {loser}"
+    );
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": after_url}))
+        .expect("barrier load");
+    assert_eq!(reply["url"], json!(after_url), "{reply}");
+    assert_eq!(reply["title"], json!("After"), "{reply}");
+    wait_finished(&guest, 1, &after_url, "After", Duration::from_secs(5));
+    let finished = events_for(&guest, 1, "navigation.finished");
+    let urls: Vec<Value> = finished.iter().map(|ev| ev["url"].clone()).collect();
+    assert_eq!(urls, vec![json!(winner_url), json!(after_url)], "{finished:?}");
+    assert!(
+        events_for(&guest, 1, "navigation.failed").is_empty(),
+        "{:?}",
+        guest.events()
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
+fn equal_url_overlap_isolates_callers() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "equal_url_overlap_isolates_callers",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("eurl");
+    let server = NavServer::start(|path, count| {
+        if path == "/same" && count == 1 {
+            hold_html(page("Loser", "<h1 id=h>Loser</h1>"))
+        } else if path == "/same" {
+            html(page("Winner", "<h1 id=h>Winner</h1>"))
+        } else {
+            html(page("After", "<h1 id=h>After</h1>"))
+        }
+    });
+    let same_url = server.url("/same");
+    let after_url = server.url("/after");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (winner, loser) = std::thread::scope(|scope| {
+        let tx = tx.clone();
+        let first = {
+            let guest = &guest;
+            let same_url = same_url.clone();
+            scope.spawn(move || {
+                let result = guest.call("view.loadUrl", json!({"view": 1, "url": same_url}));
+                let _ = tx.send(result);
+            })
+        };
+        server.wait_seen("/same", 1, Duration::from_secs(5));
+        let winner = guest.call("view.loadUrl", json!({"view": 1, "url": same_url}));
+        let loser = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result,
+            Err(error) => {
+                server.release("/same");
+                let _ = first.join();
+                panic!("superseded same-url caller must wake without old reply: {error}");
+            }
+        };
+        server.release("/same");
+        let _ = first.join();
+        (winner, loser)
+    });
+    let winner = winner.expect("second same-url load");
+    assert_eq!(winner["url"], json!(same_url), "{winner}");
+    assert_eq!(winner["title"], json!("Winner"), "{winner}");
+    wait_finished(&guest, 1, &same_url, "Winner", Duration::from_secs(5));
+    let loser = loser.expect_err("first caller must not receive the winner tuple");
+    assert_eq!(loser["code"], json!("NAVIGATION_ABORTED"), "{loser}");
+    assert!(!loser.to_string().contains("Winner"), "{loser}");
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": after_url}))
+        .expect("barrier load");
+    assert_eq!(reply["url"], json!(after_url), "{reply}");
+    assert_eq!(reply["title"], json!("After"), "{reply}");
+    wait_finished(&guest, 1, &after_url, "After", Duration::from_secs(5));
+    let finished = events_for(&guest, 1, "navigation.finished");
+    let pairs: Vec<(Value, Value)> = finished
+        .iter()
+        .map(|ev| (ev["url"].clone(), ev["title"].clone()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (json!(same_url), json!("Winner")),
+            (json!(after_url), json!("After")),
+        ],
+        "{finished:?}"
+    );
+    assert!(
+        events_for(&guest, 1, "navigation.failed").is_empty(),
+        "{:?}",
+        guest.events()
+    );
+    assert_eq!(
+        eval_view(&guest, 1, "document.getElementById('h') ? document.getElementById('h').textContent : ''"),
+        "After"
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
+fn late_superseded_load_failure_is_ignored() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "late_superseded_load_failure_is_ignored",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("lfail");
+    let server = NavServer::start(|path, _| match path {
+        "/partial/a" => HttpAction::PartialThenHold {
+            mime: "text/html",
+            prefix: "<!doctype html><html><head><title>A page</title></head><body><p id=a>A".to_string(),
+        },
+        "/b" => html(page("B page", "<h1 id=h>B page</h1>")),
+        "/c" => html(page("C page", "<h1 id=h>C page</h1>")),
+        _ => html(page("Other", "<p>other</p>")),
+    });
+    let a_url = server.url("/partial/a");
+    let b_url = server.url("/b");
+    let c_url = server.url("/c");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (b_result, a_result) = std::thread::scope(|scope| {
+        let tx = tx.clone();
+        let a_call = {
+            let guest = &guest;
+            let a_url = a_url.clone();
+            scope.spawn(move || {
+                let result = guest.call("view.loadUrl", json!({"view": 1, "url": a_url}));
+                let _ = tx.send(result);
+            })
+        };
+        server.wait_seen("/partial/a", 1, Duration::from_secs(5));
+        wait_until("A commit", Duration::from_secs(5), || {
+            events_for(&guest, 1, "navigation.committed")
+                .iter()
+                .any(|ev| ev["url"] == json!(a_url))
+        });
+        let b_result = guest.call("view.loadUrl", json!({"view": 1, "url": b_url}));
+        let a_result = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result,
+            Err(error) => {
+                server.release("/partial/a");
+                let _ = a_call.join();
+                panic!("superseded committed waiter must wake promptly: {error}");
+            }
+        };
+        server.release("/partial/a");
+        let _ = a_call.join();
+        (b_result, a_result)
+    });
+    let b_result = b_result.expect("replacement load");
+    assert_eq!(b_result["url"], json!(b_url), "{b_result}");
+    assert_eq!(b_result["title"], json!("B page"), "{b_result}");
+    wait_finished(&guest, 1, &b_url, "B page", Duration::from_secs(5));
+    let a_result = a_result.expect_err("superseded committed load must abort quietly");
+    assert_eq!(a_result["code"], json!("NAVIGATION_ABORTED"), "{a_result}");
+    assert!(!a_result.to_string().contains("B page"), "{a_result}");
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": c_url}))
+        .expect("barrier load");
+    assert_eq!(reply["url"], json!(c_url), "{reply}");
+    assert_eq!(reply["title"], json!("C page"), "{reply}");
+    wait_finished(&guest, 1, &c_url, "C page", Duration::from_secs(5));
+    let finished = events_for(&guest, 1, "navigation.finished");
+    let urls: Vec<Value> = finished.iter().map(|ev| ev["url"].clone()).collect();
+    assert_eq!(urls, vec![json!(b_url), json!(c_url)], "{finished:?}");
+    assert!(
+        events_for(&guest, 1, "navigation.failed").is_empty(),
+        "{:?}",
+        guest.events()
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
+fn malformed_current_load_reports_failure_and_keeps_document() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "malformed_current_load_reports_failure_and_keeps_document",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("mload");
+    let server = NavServer::start(|path, _| match path {
+        "/good" => html(page("Good page", "<h1 id=h>Good page</h1>")),
+        "/after" => html(page("After page", "<h1 id=h>After page</h1>")),
+        _ => html(page("Other", "<p>other</p>")),
+    });
+    let good_url = server.url("/good");
+    let after_url = server.url("/after");
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": good_url}))
+        .expect("good load");
+    assert_eq!(reply["url"], json!(good_url), "{reply}");
+    assert_eq!(reply["title"], json!("Good page"), "{reply}");
+    wait_finished(&guest, 1, &good_url, "Good page", Duration::from_secs(5));
+    let baseline = guest.events().len();
+    let error = guest
+        .call("view.loadUrl", json!({"view": 1, "url": "http://["}))
+        .expect_err("malformed url must fail");
+    assert_eq!(error["code"], json!("NAVIGATION_FAILED"), "{error}");
+    assert!(
+        error["message"].as_str().is_some_and(|message| !message.is_empty()),
+        "{error}"
+    );
+    assert_eq!(eval_view(&guest, 1, "document.title"), "Good page");
+    assert_eq!(eval_view(&guest, 1, "location.href"), good_url);
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": after_url}))
+        .expect("after malformed load");
+    assert_eq!(reply["url"], json!(after_url), "{reply}");
+    assert_eq!(reply["title"], json!("After page"), "{reply}");
+    wait_finished(&guest, 1, &after_url, "After page", Duration::from_secs(5));
+    let events = nav_events(&guest, 1, baseline);
+    let bad: Vec<Value> = events
+        .iter()
+        .filter(|ev| {
+            ev["event"] != json!("navigation.finished")
+                || ev["url"] != json!(after_url)
+        })
+        .filter(|ev| {
+            let url = ev["url"].as_str().unwrap_or("");
+            url.contains("http://[") || url.contains("chrome-error")
+                || ev["event"] == json!("navigation.failed")
+        })
+        .cloned()
+        .collect();
+    assert!(bad.is_empty(), "malformed load leaked events: {bad:?}");
+    let finished = events_for(&guest, 1, "navigation.finished");
+    let urls: Vec<Value> = finished.iter().map(|ev| ev["url"].clone()).collect();
+    assert_eq!(urls, vec![json!(good_url), json!(after_url)], "{finished:?}");
+    assert!(
+        events_for(&guest, 1, "navigation.failed").is_empty(),
+        "{:?}",
+        guest.events()
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
+fn fragment_navigation_wire_result_and_finish() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "fragment_navigation_wire_result_and_finish",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("frag");
+    let server = NavServer::start(|path, _| match path {
+        "/frag/page" => html(page("Fragment Page", "<h1 id=h>fragment page</h1>")),
+        _ => html(page("Other", "<p>other</p>")),
+    });
+    let base_url = server.url("/frag/page");
+    let fragment_url = format!("{base_url}#section");
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": base_url}))
+        .expect("base load");
+    assert_eq!(reply["url"], json!(base_url), "{reply}");
+    assert_eq!(reply["title"], json!("Fragment Page"), "{reply}");
+    wait_finished(&guest, 1, &base_url, "Fragment Page", Duration::from_secs(5));
+    let baseline = guest.events().len();
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": fragment_url}))
+        .expect("fragment load");
+    assert_eq!(reply["url"], json!(fragment_url), "{reply}");
+    assert_eq!(reply["title"], json!("Fragment Page"), "{reply}");
+    wait_finished(
+        &guest,
+        1,
+        &fragment_url,
+        "Fragment Page",
+        Duration::from_secs(5),
+    );
+    let events = nav_events(&guest, 1, baseline);
+    let commits: Vec<Value> = events
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.committed"))
+        .cloned()
+        .collect();
+    assert!(commits.is_empty(), "fragment must not commit: {commits:?}");
+    let started: Vec<Value> = events
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.started"))
+        .cloned()
+        .collect();
+    assert!(started.is_empty(), "fragment must not emit started: {started:?}");
+    let finished: Vec<Value> = events
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.finished"))
+        .cloned()
+        .collect();
+    assert_eq!(finished.len(), 1, "{events:?}");
+    assert_eq!(finished[0]["url"], json!(fragment_url), "{finished:?}");
+    assert_eq!(finished[0]["title"], json!("Fragment Page"), "{finished:?}");
+    assert!(
+        events.iter().all(|ev| ev["event"] != json!("navigation.failed")),
+        "{events:?}"
+    );
+    assert_eq!(eval_view(&guest, 1, "location.href"), fragment_url);
+    assert_eq!(eval_view(&guest, 1, "document.title"), "Fragment Page");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn spa_boot_navigation_keeps_live_route_and_title() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "spa_boot_navigation_keeps_live_route_and_title",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("spa");
+    let server = NavServer::start(|path, _| match path {
+        "/spa/a" => html(page("Page A", "<h1 id=h>Page A</h1>")),
+        "/spa/b" => html(
+            "<title>Old B</title>\
+             <h1 id=h>SPA B</h1>\
+             <script>history.replaceState(null, '', '/spa/home'); document.title = 'SPA B';</script>",
+        ),
+        _ => html(page("Other", "<p>other</p>")),
+    });
+    let first_url = server.url("/spa/a");
+    let second_url = server.url("/spa/b");
+    let live_url = server.url("/spa/home");
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": first_url}))
+        .expect("first load");
+    assert_eq!(reply["url"], json!(first_url), "{reply}");
+    assert_eq!(reply["title"], json!("Page A"), "{reply}");
+    wait_finished(&guest, 1, &first_url, "Page A", Duration::from_secs(5));
+    let baseline = guest.events().len();
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": second_url}))
+        .expect("spa boot load");
+    assert_eq!(reply["url"], json!(live_url), "{reply}");
+    assert_eq!(reply["title"], json!("SPA B"), "{reply}");
+    wait_finished(&guest, 1, &live_url, "SPA B", Duration::from_secs(5));
+    let events = nav_events(&guest, 1, baseline);
+    let finished: Vec<Value> = events
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.finished"))
+        .cloned()
+        .collect();
+    assert_eq!(finished.len(), 1, "{events:?}");
+    assert_eq!(finished[0]["url"], json!(live_url), "{finished:?}");
+    assert_eq!(finished[0]["title"], json!("SPA B"), "{finished:?}");
+    assert!(finished
+        .iter()
+        .all(|ev| ev["title"] != json!("Page A") && ev["title"] != json!("Old B")));
+    assert!(events.iter().all(|ev| {
+        ev["event"] != json!("navigation.failed")
+            && !(ev["event"] == json!("navigation.finished")
+                && ev["url"] == json!(second_url))
+    }));
+    assert_eq!(eval_view(&guest, 1, "location.href"), live_url);
+    assert_eq!(eval_view(&guest, 1, "document.title"), "SPA B");
+    assert_eq!(
+        eval_view(
+            &guest,
+            1,
+            "document.getElementById('h') ? document.getElementById('h').textContent : ''"
+        ),
+        "SPA B"
+    );
+    teardown(root, guest, g);
+}
+
+#[test]
+fn data_base_override_drives_wire_urls() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "data_base_override_drives_wire_urls",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("dbase");
+    let server = NavServer::start(|path, _| match path {
+        "/plain" => html(page("Plain", "<h1 id=h>Plain</h1>")),
+        _ => html(page("Other", "<p>other</p>")),
+    });
+    let data = page("Base Page", "<h1 id=h>Base Page</h1>");
+    let base_a = server.url("/base-a/index.html");
+    let base_b = server.url("/base-b/index.html");
+    let plain_url = server.url("/plain");
+    let baseline = guest.events().len();
+    let reply = guest
+        .call(
+            "view.loadData",
+            json!({
+                "view": 1,
+                "mime": "text/html",
+                "encoding": "utf8",
+                "data": data,
+                "baseUrl": base_a
+            }),
+        )
+        .expect("loadData base A");
+    assert_eq!(reply["url"], json!(base_a), "{reply}");
+    wait_finished(&guest, 1, &base_a, "Base Page", Duration::from_secs(5));
+    let reply = guest
+        .call(
+            "view.loadData",
+            json!({
+                "view": 1,
+                "mime": "text/html",
+                "encoding": "utf8",
+                "data": data,
+                "baseUrl": base_b
+            }),
+        )
+        .expect("loadData base B");
+    assert_eq!(reply["url"], json!(base_b), "{reply}");
+    wait_finished(&guest, 1, &base_b, "Base Page", Duration::from_secs(5));
+    let events = nav_events(&guest, 1, baseline);
+    let commits: Vec<Value> = events
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.committed"))
+        .map(|ev| ev["url"].clone())
+        .collect();
+    assert_eq!(commits, vec![json!(base_a), json!(base_b)], "{events:?}");
+    let finished: Vec<Value> = events
+        .iter()
+        .filter(|ev| ev["event"] == json!("navigation.finished"))
+        .cloned()
+        .collect();
+    let urls: Vec<Value> = finished.iter().map(|ev| ev["url"].clone()).collect();
+    assert_eq!(urls, vec![json!(base_a), json!(base_b)], "{finished:?}");
+    assert!(finished
+        .iter()
+        .all(|ev| ev["title"] == json!("Base Page")
+            && !ev["url"].as_str().unwrap_or("").starts_with("data:")));
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": plain_url}))
+        .expect("plain load after data bases");
+    assert_eq!(reply["url"], json!(plain_url), "{reply}");
+    assert_eq!(reply["title"], json!("Plain"), "{reply}");
+    wait_finished(&guest, 1, &plain_url, "Plain", Duration::from_secs(5));
+    assert_eq!(eval_view(&guest, 1, "location.href"), plain_url);
+    teardown(root, guest, g);
+}
+
+#[test]
+fn blocked_port_load_emits_no_finish_and_recovers() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "blocked_port_load_emits_no_finish_and_recovers",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("bport");
+    let server = NavServer::start(|path, _| match path {
+        "/ok" => html(page("Ok page", "<h1 id=h>Ok page</h1>")),
+        _ => html(page("Other", "<p>other</p>")),
+    });
+    let bad_url = "http://127.0.0.1:6000/".to_string();
+    let error = guest
+        .call("view.loadUrl", json!({"view": 1, "url": bad_url}))
+        .expect_err("blocked port must fail");
+    assert_eq!(error["code"], json!("NAVIGATION_FAILED"), "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("ERR_UNSAFE_PORT")),
+        "{error}"
+    );
+    let ok_url = server.url("/ok");
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": ok_url}))
+        .expect("recovery load");
+    assert_eq!(reply["url"], json!(ok_url), "{reply}");
+    assert_eq!(reply["title"], json!("Ok page"), "{reply}");
+    wait_finished(&guest, 1, &ok_url, "Ok page", Duration::from_secs(5));
+    let events = nav_events(&guest, 1, 0);
+    let finished = events_for(&guest, 1, "navigation.finished");
+    let urls: Vec<Value> = finished.iter().map(|ev| ev["url"].clone()).collect();
+    assert_eq!(urls, vec![json!(ok_url)], "{finished:?}");
+    let leaked: Vec<Value> = events
+        .iter()
+        .filter(|ev| {
+            ev["url"]
+                .as_str()
+                .is_some_and(|url| url.contains("6000") || url.contains("chrome-error"))
+        })
+        .cloned()
+        .collect();
+    assert!(leaked.is_empty(), "error page leaked events: {leaked:?}");
+    assert!(
+        events_for(&guest, 1, "navigation.failed").is_empty(),
+        "explicit load must use the command error: {:?}",
+        guest.events()
+    );
+    assert_eq!(eval_view(&guest, 1, "location.href"), ok_url);
+    assert_eq!(eval_view(&guest, 1, "document.title"), "Ok page");
+    teardown(root, guest, g);
+}
+
+#[test]
+fn child_frame_failure_does_not_fail_main_navigation() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "child_frame_failure_does_not_fail_main_navigation",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("cfail");
+    let closed = TcpListener::bind("127.0.0.1:0").expect("bind closed port");
+    let closed_port = closed.local_addr().expect("closed addr").port();
+    drop(closed);
+    let child_url = format!("http://127.0.0.1:{closed_port}/");
+    let server = NavServer::start(move |path, _| match path {
+        "/child" => html(page(
+            "Parent page",
+            &format!("<h1 id=h>Parent page</h1><iframe src='{child_url}'></iframe>"),
+        )),
+        _ => html(page("Other", "<p>other</p>")),
+    });
+    let url = server.url("/child");
+    let reply = guest
+        .call("view.loadUrl", json!({"view": 1, "url": url}))
+        .expect("main load with failing child frame");
+    assert_eq!(reply["url"], json!(url), "{reply}");
+    assert_eq!(reply["title"], json!("Parent page"), "{reply}");
+    wait_finished(&guest, 1, &url, "Parent page", Duration::from_secs(5));
+    let events = nav_events(&guest, 1, 0);
+    let finished = events_for(&guest, 1, "navigation.finished");
+    let urls: Vec<Value> = finished.iter().map(|ev| ev["url"].clone()).collect();
+    assert_eq!(urls, vec![json!(url)], "{finished:?}");
+    assert!(
+        events.iter().all(|ev| ev["event"] != json!("navigation.failed")),
+        "child frame failure must not fail the main frame: {events:?}"
+    );
+    assert_eq!(eval_view(&guest, 1, "document.title"), "Parent page");
+    teardown(root, guest, g);
+}
+
+const LINK_PAGE: &str = "<a id=empty href='/empty'>204</a>\
+    <a id=file href='/file'>file</a>\
+    <a id=denied href='/hold/denied'>denied</a>\
+    <a id=frag href='#clicked'>frag</a>";
+
+fn link_server() -> NavServer {
+    NavServer::start(|path, _| match path {
+        "/empty" => HttpAction::Head("204 No Content"),
+        "/file" => HttpAction::Head(
+            "200 OK\r\nContent-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=a.bin\r\nContent-Length: 0",
+        ),
+        // Held, so the app's answer always precedes the commit.
+        "/hold/denied" => hold_html(page("Denied", "<p>denied</p>")),
+        "/hold/slow" => hold_html(page("Slow", "<p>slow</p>")),
+        "/partial/stalled" => html(page(
+            "Stalled",
+            "<h1 id=h>stalled</h1><a id=frag href='#clicked'>frag</a><img src='/hold/img'>",
+        )),
+        "/hold/img" => hold_html(""),
+        "/own" => html(page("Own", "<h1 id=h>own</h1>")),
+        _ => html(page("Links", LINK_PAGE)),
+    })
+}
+
+/// Every `(event, url)` navigation event of view 1 since `from`.
+fn nav_pairs(guest: &WireGuest, from: usize) -> Vec<(String, String)> {
+    nav_events(guest, 1, from)
+        .iter()
+        .map(|ev| {
+            let name = ev["event"].as_str().unwrap_or("");
+            let code = if name == "navigation.failed" {
+                format!(" {}", ev["code"].as_str().unwrap_or(""))
+            } else {
+                String::new()
+            };
+            (
+                format!("{}{code}", name.trim_start_matches("navigation.")),
+                ev["url"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+fn pair(event: &str, url: &str) -> (String, String) {
+    (event.to_string(), url.to_string())
+}
+
+fn load_within(guest: &WireGuest, url: &str, limit: Duration) -> Result<Value, Value> {
+    let started = Instant::now();
+    let result = guest.call("view.loadUrl", json!({"view": 1, "url": url}));
+    assert!(
+        started.elapsed() < limit,
+        "{url} stalled for {:?}",
+        started.elapsed()
+    );
+    result
+}
+
+fn click(guest: &WireGuest, id: &str) {
+    eval_view(guest, 1, &format!("document.getElementById('{id}').click(); 'ok'"));
+}
+
+/// F3/F4/F7: a cross-document start that never commits leaves the old document
+/// usable. The next fragment load completes at once and in-page fragments still
+/// finish.
+#[test]
+fn uncommitted_navigation_keeps_document_for_fragments() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "uncommitted_navigation_keeps_document_for_fragments",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("nocommit");
+    let server = link_server();
+    let fast = Duration::from_secs(5);
+    let base = server.url("/page");
+    let denied = server.url("/hold/denied");
+    let deny_url = denied.clone();
+    guest.set_override_responder(move |url| url != deny_url);
+    load_within(&guest, &base, fast).expect("base load");
+    wait_finished(&guest, 1, &base, "Links", fast);
+    let frag_url = format!("{base}#clicked");
+    for (case, aborted) in [("empty", vec![]), ("file", vec![]), ("denied", vec![pair("failed ERR_ABORTED", &denied)])] {
+        let from = guest.events().len();
+        click(&guest, case);
+        if case == "denied" {
+            wait_until("denied link", fast, || !nav_pairs(&guest, from).is_empty());
+        } else {
+            server.wait_seen(&format!("/{case}"), 1, fast);
+        }
+        if case == "file" {
+            wait_until("download", fast, || {
+                guest.events().iter().skip(from).any(|ev| ev["event"] == json!("download.start"))
+            });
+        }
+        let target = format!("{base}#after-{case}");
+        let reply = load_within(&guest, &target, fast)
+            .unwrap_or_else(|e| panic!("fragment after {case}: {e}"));
+        assert_eq!(reply["url"], json!(target), "{reply}");
+        click(&guest, "frag");
+        wait_until("in-page fragment", fast, || {
+            nav_pairs(&guest, from).contains(&pair("finished", &frag_url))
+        });
+        let mut expected = aborted;
+        expected.push(pair("finished", &target));
+        expected.push(pair("finished", &frag_url));
+        assert_eq!(nav_pairs(&guest, from), expected, "{case}");
+    }
+
+    // The same responses to an explicit load: 204 finishes once, a download is
+    // silent, and both leave the document in place.
+    let empty = server.url("/empty");
+    for (path, mut expected) in [("/empty", vec![pair("failed ERR_ABORTED", &empty)]), ("/file", vec![])] {
+        let from = guest.events().len();
+        let error = load_within(&guest, &server.url(path), fast).expect_err("must not commit");
+        assert_eq!(error["code"], json!("NAVIGATION_ABORTED"), "{error}");
+        click(&guest, "frag");
+        expected.push(pair("finished", &frag_url));
+        wait_until("in-page fragment", fast, || {
+            nav_pairs(&guest, from).contains(&pair("finished", &frag_url))
+        });
+        assert_eq!(nav_pairs(&guest, from), expected, "{path}");
+    }
+    teardown(root, guest, g);
+}
+
+/// F1/F4/F5: fragment loads complete by the engine's own normalized URL, and
+/// in-page fragments keep finishing after them while path routes never do.
+#[test]
+fn fragment_urls_normalize_and_later_fragments_finish() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "fragment_urls_normalize_and_later_fragments_finish",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("fragnorm");
+    let server = link_server();
+    let fast = Duration::from_secs(5);
+    let base = server.url("/");
+    let origin = server.url("");
+    let from = guest.events().len();
+    load_within(&guest, &base, fast).expect("base load");
+    let mut expected = vec![pair("committed", &base), pair("finished", &base)];
+    for (requested, normalized) in [
+        (format!("{base}#a"), format!("{base}#a")),
+        (format!("{base}#my note"), format!("{base}#my%20note")),
+        (format!("{origin}#root"), format!("{base}#root")),
+        (
+            origin.replace("http://", "HTTP://") + "/./#\u{e9}",
+            format!("{base}#%C3%A9"),
+        ),
+    ] {
+        let reply = load_within(&guest, &requested, fast)
+            .unwrap_or_else(|e| panic!("fragment {requested}: {e}"));
+        assert_eq!(reply["url"], json!(normalized), "{reply}");
+        expected.push(pair("finished", &normalized));
+    }
+    let clicked = format!("{base}#clicked");
+    click(&guest, "frag");
+    expected.push(pair("finished", &clicked));
+    let route = server.url("/route");
+    eval_view(&guest, 1, "history.pushState(null, '', '/route'); 'ok'");
+    expected.push(pair("routeChanged", &route));
+    let hash = format!("{route}#h");
+    eval_view(&guest, 1, "history.pushState(null, '', '#h'); 'ok'");
+    expected.push(pair("finished", &hash));
+    wait_until("last fragment", fast, || {
+        nav_pairs(&guest, from).contains(&pair("finished", &hash))
+    });
+    assert_eq!(nav_pairs(&guest, from), expected);
+    teardown(root, guest, g);
+}
+
+/// F7: `stopLoading()` finishes the load once, before or after its commit.
+#[test]
+fn stop_loading_finishes_once_before_and_after_commit() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "stop_loading_finishes_once_before_and_after_commit",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("stopnav");
+    let server = link_server();
+    let fast = Duration::from_secs(5);
+    let base = server.url("/page");
+    load_within(&guest, &base, fast).expect("base load");
+    wait_finished(&guest, 1, &base, "Links", fast);
+    let stop_after = |url: &str, held: &str| {
+        std::thread::scope(|scope| {
+            let load = scope.spawn(|| load_within(&guest, url, Duration::from_secs(10)));
+            server.wait_seen(held, 1, fast);
+            guest.call("view.stop", json!({"view": 1})).expect("stop");
+            load.join().expect("load thread")
+        })
+    };
+
+    let slow = server.url("/hold/slow");
+    let from = guest.events().len();
+    let error = stop_after(&slow, "/hold/slow").expect_err("stopped before commit");
+    assert_eq!(error["code"], json!("NAVIGATION_ABORTED"), "{error}");
+    let frag = format!("{base}#kept");
+    load_within(&guest, &frag, fast).expect("fragment after stop");
+    // The finish event follows the reply on the wire.
+    wait_finished(&guest, 1, &frag, "Links", fast);
+    assert_eq!(
+        nav_pairs(&guest, from),
+        [pair("failed ERR_ABORTED", &slow), pair("finished", &frag)]
+    );
+
+    let stalled = server.url("/partial/stalled");
+    let from = guest.events().len();
+    let reply = stop_after(&stalled, "/hold/img").expect("stopped after commit");
+    assert_eq!(reply["url"], json!(stalled), "{reply}");
+    assert_eq!(reply["title"], json!("Stalled"), "{reply}");
+    let clicked = format!("{stalled}#clicked");
+    click(&guest, "frag");
+    wait_until("fragment after stop", fast, || {
+        nav_pairs(&guest, from).contains(&pair("finished", &clicked))
+    });
+    assert_eq!(
+        nav_pairs(&guest, from),
+        [
+            pair("committed", &stalled),
+            pair("finished", &stalled),
+            pair("finished", &clicked),
+        ]
+    );
+    teardown(root, guest, g);
+}
+
+/// `view.loadUrl(url); return true;`: cancelling the overridden link must not
+/// stop the load the app started in its place.
+#[test]
+fn overridden_link_keeps_the_apps_own_load() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "overridden_link_keeps_the_apps_own_load",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("ownload");
+    let server = link_server();
+    let fast = Duration::from_secs(5);
+    let base = server.url("/page");
+    let denied = server.url("/hold/denied");
+    let slow = server.url("/hold/slow");
+    load_within(&guest, &base, fast).expect("base load");
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+    let (answer_tx, answer_rx) = std::sync::mpsc::channel::<()>();
+    guest.set_override_responder(move |_| {
+        let _ = asked_tx.send(());
+        let _ = answer_rx.recv_timeout(Duration::from_secs(10));
+        false
+    });
+    let from = guest.events().len();
+    // Deferred: the responder blocks the guest's reader thread, so the script's
+    // own reply must be back before the link is followed.
+    eval_view(
+        &guest,
+        1,
+        "setTimeout(() => document.getElementById('denied').click(), 50); 'ok'",
+    );
+    asked_rx.recv_timeout(fast).expect("shouldOverride asked");
+    let reply = std::thread::scope(|scope| {
+        let load = scope.spawn(|| load_within(&guest, &slow, Duration::from_secs(10)));
+        server.wait_seen("/hold/slow", 1, fast);
+        answer_tx.send(()).expect("answer");
+        wait_until("override reported", fast, || {
+            nav_pairs(&guest, from).contains(&pair("failed ERR_ABORTED", &denied))
+        });
+        server.release("/hold/slow");
+        load.join().expect("load thread")
+    })
+    .expect("the app's own load must survive");
+    assert_eq!(reply["url"], json!(slow), "{reply}");
+    assert_eq!(eval_view(&guest, 1, "document.title"), "Slow");
+    teardown(root, guest, g);
+}
+
+/// Destroying a view while the engine still owes it replies must not hold the
+/// engine-wide frame gate: every other view on the Host pulls through it.
+#[test]
+fn destroying_a_busy_view_frees_the_frame_gate() {
+    if acos_test_support::require_prereq(
+        engine_test_enabled(),
+        "destroying_a_busy_view_frees_the_frame_gate",
+        "set ACOS_WEBVIEW_TEST=1 to run this heavy Chromium test",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let (root, g, guest) = setup("busygate");
+    let server = NavServer::start(|path, _| match path {
+        "/busy" => html(page(
+            "Busy",
+            "<script>const end = Date.now() + 8000; while (Date.now() < end) {}</script>",
+        )),
+        _ => html(page("Ok", "<p>ok</p>")),
+    });
+    let fast = Duration::from_secs(5);
+    load_within(&guest, &server.url("/ok"), fast).expect("load view 1");
+    guest.render(1);
+    guest
+        .call(
+            "view.create",
+            json!({"view": 2, "width": 900, "height": 420, "density": 2.625}),
+        )
+        .expect("view 2");
+    std::thread::scope(|scope| {
+        let url = server.url("/busy");
+        let load = scope.spawn({
+            let guest = &guest;
+            move || guest.call("view.loadUrl", json!({"view": 2, "url": url}))
+        });
+        wait_until("busy commit", fast, || {
+            !events_for(&guest, 2, "navigation.committed").is_empty()
+        });
+        // The new document's viewport and frame both wait for the busy page.
+        let frame = scope.spawn(|| guest.call("render", json!({"view": 2, "format": "png"})));
+        std::thread::sleep(Duration::from_millis(300));
+        guest
+            .call("view.destroy", json!({"view": 2}))
+            .expect("destroy");
+        let started = Instant::now();
+        guest.render(1);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "view 1 waited {:?} behind a destroyed view",
+            started.elapsed()
+        );
+        load.join().expect("load thread").expect_err("destroyed load");
+        frame.join().expect("frame thread").expect_err("destroyed frame");
+    });
     teardown(root, guest, g);
 }

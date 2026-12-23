@@ -1,6 +1,6 @@
 # SYSUI1 — system UI from guest system apps: the permission dialog (PARTIAL)
 
-Branch `sysui1` (from `modules` `7ad8dcb0`), 2026-11-17. All ART runs are private
+Branch `sysui1` (from `modules` `e8fea836`), 2026-11-17. All ART runs are private
 (`ACOS_RUNTIME_DIR=$PWD/.cache/rt-sysui1`, `ACOS_SESSION_SOCKET=$PWD/.cache/sysui1-session.sock`)
 and every one went through `tools/art-runtime/run-exclusive.sh --task SYSUI1` +
 `tools/guarded.sh`.

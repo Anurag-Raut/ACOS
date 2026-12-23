@@ -2,7 +2,7 @@ version: 1
 name: webview-files-disabled-served
 description: >-
   Negative twin for webview-files-disabled: with allowFileAccess=false the
-  file page cannot load; expecting file page finished fails.
+  file page cannot load; expecting its fetched companion data fails.
 app: fixtures/build/apps/webview-settings-probe.apk
 engine: native-preferred
 fallback: report-and-escalate
@@ -34,5 +34,5 @@ steps:
       timeout_ms: 8000
   - assert_text:
       selector: {id: status}
-      text: {contains: "file page finished file://"}
+      text: {contains: "fetch=companion data"}
       timeout_ms: 8000

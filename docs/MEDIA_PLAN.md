@@ -1,6 +1,6 @@
 # Media / Video & Audio Playback Plan (`ExoPlayer` / `MediaCodec` / `MediaPlayer` / `AudioTrack`)
 
-Status: M1-M8 are implemented (see `results/handoff/MEDIA-E2E/REPORT.md`); sections 1-2 keep the original recon measured on `main` (`4845327c6`), real ART (`acos verify --engine art`, API 34 `x86_64`). Roadmap item: Tier 2 #7 (`docs/ROADMAP.md`).
+Status: M1-M8 are implemented (see `results/handoff/MEDIA-E2E/REPORT.md`); sections 1-2 keep the original recon measured on `main` (`6ff3aabea`), real ART (`acos verify --engine art`, API 34 `x86_64`). Roadmap item: Tier 2 #7 (`docs/ROADMAP.md`).
 Probe sources (`media-probe`) stayed local in `/tmp/acos-media-spec/` (not committed); slice `M2` commits the framework-only fixture under `fixtures/apps/media-playback-probe/`.
 
 ---
@@ -33,7 +33,7 @@ All 33 APEX directories under `<sysroot>/system/apex/` are bind-mounted read-onl
 | `/vendor` media/audio configs | **No** | `/vendor` contains only `.no-fonts` (no `media_codecs_performance*.xml`, no `audio_policy_configuration.xml`, no vendor Audio/OMX HAL) |
 | `/dev/hwbinder` (`hwservicemanager`) | **No** | `crates/acos-binder-peer/native/binder_driver.c:2067` intercepts `/dev/binder`, `/dev/hwbinder`, and `/dev/vndbinder` onto the single `/dev/binder` `ServiceHost` socket, which does not serve `android.hidl.manager@1.0..1.2::IServiceManager`; `HidlServiceManagement::defaultServiceManager()` returns `null` |
 
-### 1.3 Empirical measurements (`media-probe` on real ART, `4845327c6`)
+### 1.3 Empirical measurements (`media-probe` on real ART, `6ff3aabea`)
 
 Measured with a framework-only APK (`dev.acos.probe.media`, targetSdk 34) exercising `AudioManager`, `AudioTrack`, `MediaCodecList`, `MediaCodec`, `MediaExtractor` (WAV & H.264/AAC MP4), `MediaMetadataRetriever`, and `MediaPlayer` with no modules attached:
 
@@ -211,7 +211,7 @@ Only `D1` and `D2` are open. Safe read-only `IAudioService` answers in `core` ar
 
 ## 7. Local Repro Summary
 
-All measurements taken on `main` (`4845327c6`) with `.cache/target/debug/acos` + `.cache/target/debug/acos-art` against `/tmp/acos-media-spec/media-probe.apk` (`dev.acos.probe.media`):
+All measurements taken on `main` (`6ff3aabea`) with `.cache/target/debug/acos` + `.cache/target/debug/acos-art` against `/tmp/acos-media-spec/media-probe.apk` (`dev.acos.probe.media`):
 
 ```text
 1796537121343  I AcosMediaProbe: am.getMode ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 50 (getMode)

@@ -16,7 +16,7 @@
 # nothing is committed but this script. Same toolchain as tools/build/build-apps.sh.
 set -euo pipefail
 
-SDK="${ANDROID_HOME:-/home/user/Android/Sdk}"
+SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
 BUILD_TOOLS_VERSION="${BUILD_TOOLS_VERSION:-35.0.0}"
 BT="$SDK/build-tools/$BUILD_TOOLS_VERSION"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
@@ -38,7 +38,7 @@ APPS_DIR="$ROOT/fixtures/apps"
 BUILD_DIR="$ROOT/fixtures/build/apps"
 SRC_DIR="$ROOT/fixtures/build/negative-src"
 APPEND_PY="$ROOT/tools/build/apk_append.py"
-KEYSTORE="$BUILD_DIR/debug.keystore"
+KEYSTORE="$BUILD_DIR/debug.p12"
 KEY_ALIAS="androiddebugkey"
 KEY_PASS="android"
 
@@ -51,7 +51,7 @@ for t in "$AAPT2" "$D8" "$ZIPALIGN" "$APKSIGNER"; do
 done
 [ -f "$ANDROID_JAR" ] || die "android.jar not found: $ANDROID_JAR"
 [ -f "$APPEND_PY" ] || die "helper not found: $APPEND_PY"
-[ -f "$KEYSTORE" ] || die "missing debug keystore; run tools/build/build-apps.sh first"
+[ -f "$KEYSTORE" ] || die "missing debug keystore ($KEYSTORE); run tools/build/build-apps.sh first"
 
 mkdir -p "$BUILD_DIR" "$SRC_DIR"
 

@@ -1,7 +1,7 @@
 # MERGE040F/G handoff
 
 Final verification of merge040g (= merge040e + visible `hardware_renderer_fallback` note + ENV_LOCK in the
-sandbox command tests + parityfix 7d2b9e324), run on ART with one consistent release build
+sandbox command tests + parityfix 196f70f03), run on ART with one consistent release build
 (`acos`, `acos-art`, `acos-netd`, `acos-webview` built in the same tree state; a mixed clean/dirty build makes the
 WebView gate refuse the broker as "built from other code").
 

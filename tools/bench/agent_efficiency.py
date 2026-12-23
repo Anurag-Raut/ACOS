@@ -9,6 +9,9 @@ import sys
 import time
 from pathlib import Path
 
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[2] / "tools/dev/main-root.sh")], text=True).strip())
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
@@ -200,7 +203,7 @@ def mcp_env(acos_bin, artifacts_dir, extra_roots=()):
     for key in ("ACOS_RUNTIME_DIR", "ACOS_SESSION_SOCKET", "ACOS_SESSION_DAEMON"):
         env.pop(key, None)
     if not env.get("ACOS_FONT_DIR"):
-        fallback = Path("/home/user/acos/.cache/boot/android-34/fonts")
+        fallback = MAIN_ROOT / ".cache/boot/android-34/fonts"
         if fallback.is_dir():
             env["ACOS_FONT_DIR"] = str(fallback)
     return env

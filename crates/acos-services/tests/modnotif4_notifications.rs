@@ -448,6 +448,7 @@ fn get_intent_sender_returns_a_sender_whose_send_starts_the_activity() {
             vec![intent],
             vec![None],
             None,
+            acos_services::ams::BroadcastSender::system(),
         )
         .expect("getIntentSender")
         .expect("a sender binder");

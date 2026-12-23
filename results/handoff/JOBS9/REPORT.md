@@ -1,6 +1,6 @@
 # JOBS9 + JOBS10 Handoff Report — Offline-Sync, WorkManager 2.9.1 Oracle, and Docs/Explorer
 
-Branch: `feat/jobs-j9-j10-oracle-docs` (from `main` `f11ca5747`)  
+Branch: `feat/jobs-j9-j10-oracle-docs` (from `main` `f4796374c`)  
 Date: 2026-12-06  
 Engine: Real Google ART (`acos verify --engine art`, API 34 x86_64, `fidelity: art-reference`)
 

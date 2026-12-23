@@ -1,8 +1,8 @@
 # REL1a handoff — installed ACOS (`ACOS_HOME`, `tools/release/install.sh`)
 
 **Worktree:** `/home/user/.paseo/worktrees/3oxa6xao/h4`
-**Branch:** `rel1a-install-layout` (from `main` = `389429a`)
-**Commits:** `eb4e266` (code) + the commit carrying this file (docs, `results/rel1a/`).
+**Branch:** `rel1a-install-layout` (from `main` = `e068c4d`)
+**Commits:** `10df506` (code) + the commit carrying this file (docs, `results/rel1a/`).
 **Date:** 2026-11-14. Not pushed, not merged.
 **Track:** REL1a. REL1b (in-process host lock, MCP registration, agent guide) is a
 different branch; `crates/acos-mcp` and `docs/MCP.md` were not touched here.

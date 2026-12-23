@@ -334,6 +334,19 @@ impl RunCgroup {
         })
     }
 
+    /// A run that never started, for tests of the loops that only sample it.
+    #[cfg(test)]
+    pub(crate) fn idle_for_test() -> Self {
+        Self {
+            limits: MemoryLimits::default(),
+            cg: PathBuf::new(),
+            info: PathBuf::new(),
+            oom_group: false,
+            peak_bytes: 0,
+            oom_kills: 0,
+        }
+    }
+
     pub fn limits(&self) -> MemoryLimits {
         self.limits
     }

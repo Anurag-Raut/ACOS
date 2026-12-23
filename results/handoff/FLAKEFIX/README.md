@@ -1,6 +1,6 @@
 # FLAKEFIX — `modfill-wifi` callback ordering race, fresh-worktree ART failure, and per-entry `logd` timestamps
 
-Branch `flakefix3` (completed from paused `flakefix2`), merged cleanly with `origin/modules` (`7dd03e50d`).
+Branch `flakefix3` (completed from paused `flakefix2`), merged cleanly with `origin/modules` (`524d28b25`).
 
 ## 1. Root causes and fixes
 
@@ -37,7 +37,7 @@ Branch `flakefix3` (completed from paused `flakefix2`), merged cleanly with `ori
   * `acos_cli::engine::art::tests::log_snapshot_keeps_each_entrys_own_capture_time`.
   * `acos_cli::verify::final_logd_merge_tests::merge_appends_only_the_missing_tail`.
 
-## 2. Verification results (merged HEAD with `origin/modules` `7dd03e50d`)
+## 2. Verification results (merged HEAD with `origin/modules` `524d28b25`)
 
 ### Crate test suites (`cargo test --release --offline`, `CARGO_PROFILE_RELEASE_DEBUG=0`, `CARGO_INCREMENTAL=0`)
 | Crate | Result | Notes |
@@ -49,7 +49,7 @@ Branch `flakefix3` (completed from paused `flakefix2`), merged cleanly with `ori
 | `acos-services` (affected) | **10/10 PASS** | `wifi_network_gate`, `w42_layer_lifetime`, `window_surface_layer` |
 
 ### ART scenario proof runs (`results/handoff/FLAKEFIX/run-batch.sh`, no `ACOS_ART_SYSROOT` override, private `ACOS_RUNTIME_DIR` + `ACOS_SESSION_SOCKET`, via `run-exclusive.sh`)
-| Scenario | Pre-merge (`a72255c9a`) | Merged HEAD (`6c6e07f1f`) | Median wall | Evidence |
+| Scenario | Pre-merge (`17ad422f5`) | Merged HEAD (`7c3cf6bcf`) | Median wall | Evidence |
 |---|---|---|---|---|
 | `modfill-wifi` | **30/30 PASS** | **30/30 PASS** | 13.81 s | `evidence/after-merged/modfill-wifi.json`, `modfill-wifi-logcat-excerpt.txt` |
 | `modfill-wifi-network-real` | **10/10 PASS** | **10/10 PASS** | 5.31 s | `evidence/after-merged/modfill-wifi-network-real.json` |

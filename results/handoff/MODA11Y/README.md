@@ -1,6 +1,6 @@
 # MODA11Y — the `accessibility` service module, first slice (ADR-0029)
 
-Branch `moda11y` (from `modules` = d5170146), 2026-11-16.
+Branch `moda11y` (from `modules` = 4e4ad4bd), 2026-11-16.
 
 ## Status
 

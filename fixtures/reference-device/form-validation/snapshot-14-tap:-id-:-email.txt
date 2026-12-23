@@ -14,7 +14,7 @@ Collapsed 53 Android helper nodes from the agent-facing text snapshot; use --raw
     @e12 [group]
       @e13 [group]
         @e14 [group]
-          @e15 [group] "., English, @, ?123, m, n, b, v, c, x, z, l, k, j, h, g, f, d, s, a, p, o, i, u, y, t, r, e, w, q, second@example.com, user@example.com"
+          @e15 [group] "., English, @, ?123, m, n, b, v, c, x, z, l, k, j, h, g, f, d, s, a, p, o, i, u, y, t, r, e, w, q, ada@example.org, ada@example.com"
             @e16 [group] [same label as parent]
               @e18 [group]
                 @e19 [group]

@@ -1,6 +1,6 @@
 # JOBS-J6-J7 Report — Constraint Evaluator, Readers, Backoff Bookkeeping & Periodic Re-arm
 
-- **Branch:** `feat/jobs-j6-j7-constraints-backoff` (base `main` at `80067befe`)
+- **Branch:** `feat/jobs-j6-j7-constraints-backoff` (base `main` at `07c63e1a4`)
 - **Plan Slices:** Slices J6 + J7 (`docs/BACKGROUND_JOBS_PLAN.md`)
 - **Off overhead:** `system.jobs` defaults to `off` (0 ms boot / 0 MiB RAM overhead preserved).
 

@@ -36,18 +36,101 @@ pub enum CdpError {
     Io(#[from] std::io::Error),
 }
 
+/// An ordered item in a per-target CDP stream: either a protocol event or the
+/// reply/fence of a navigation command kept in the same wire order.
+pub enum QueueItem {
+    Event(Value),
+    Fence(OrderedFence),
+    Ordered(OrderedReply),
+}
+
+/// Marks the dispatch point of an ordered navigation command in the stream,
+/// after every event already queued when the command was sent.
+pub struct OrderedFence {
+    pub id: u64,
+    pub command: String,
+}
+
+/// A navigation command reply queued at the reader and delivered in order by
+/// the pump.
+pub struct OrderedReply {
+    pub id: u64,
+    pub command: String,
+    pub outcome: Result<Value, CdpError>,
+    tx: Option<SyncSender<Result<Value, CdpError>>>,
+}
+
+impl OrderedReply {
+    pub fn deliver(self) {
+        let OrderedReply { outcome, tx, .. } = self;
+        if let Some(tx) = tx {
+            let _ = tx.send(outcome);
+        }
+    }
+
+    /// Take a reply for the pump, which owns settlement through `NavState`.
+    pub fn take_outcome(self) -> Result<Value, CdpError> {
+        self.outcome
+    }
+}
+
 /// Per-CDP-session event queue (flattened sessions get their own queue;
 /// browser-level events go to the `""` queue).
 #[derive(Default)]
 pub struct EventQueue {
-    inner: Mutex<VecDeque<Value>>,
+    inner: Mutex<VecDeque<QueueItem>>,
     cv: Condvar,
 }
 
 impl EventQueue {
     pub fn push(&self, event: Value) {
-        self.inner.lock().expect("event queue").push_back(event);
+        self.inner
+            .lock()
+            .expect("event queue")
+            .push_back(QueueItem::Event(event));
         self.cv.notify_all();
+    }
+
+    pub(crate) fn push_fence(&self, fence: OrderedFence) {
+        self.inner
+            .lock()
+            .expect("event queue")
+            .push_back(QueueItem::Fence(fence));
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn push_ordered(&self, reply: OrderedReply) {
+        self.inner
+            .lock()
+            .expect("event queue")
+            .push_back(QueueItem::Ordered(reply));
+        self.cv.notify_all();
+    }
+
+    fn remove_fence(&self, id: u64) {
+        let mut guard = self.inner.lock().expect("event queue");
+        guard.retain(|item| !matches!(item, QueueItem::Fence(fence) if fence.id == id));
+    }
+
+    pub fn pop_item(&self, timeout: Duration) -> Option<QueueItem> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.inner.lock().expect("event queue");
+        loop {
+            if let Some(item) = guard.pop_front() {
+                return Some(item);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let (next, _) = self.cv.wait_timeout(guard, left).expect("event queue wait");
+            guard = next;
+        }
+    }
+
+    pub fn drain_items(&self) -> Vec<QueueItem> {
+        let mut guard = self.inner.lock().expect("event queue");
+        guard.drain(..).collect()
     }
 
     /// Block until an event matching `pred` arrives or `timeout` elapses. Events
@@ -56,8 +139,13 @@ impl EventQueue {
         let deadline = Instant::now() + timeout;
         let mut guard = self.inner.lock().expect("event queue");
         loop {
-            if let Some(pos) = guard.iter().position(&pred) {
-                return guard.remove(pos);
+            if let Some(pos) = guard.iter().position(|item| match item {
+                QueueItem::Event(event) => pred(event),
+                _ => false,
+            }) {
+                if let Some(QueueItem::Event(event)) = guard.remove(pos) {
+                    return Some(event);
+                }
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -70,7 +158,10 @@ impl EventQueue {
 
     pub fn peek(&self, pred: impl Fn(&Value) -> bool) -> Option<Value> {
         let guard = self.inner.lock().expect("event queue");
-        guard.iter().find(|event| pred(event)).cloned()
+        guard.iter().find_map(|item| match item {
+            QueueItem::Event(event) if pred(event) => Some(event.clone()),
+            _ => None,
+        })
     }
 
     pub fn drain_matching(&self, pred: impl Fn(&Value) -> bool) -> Vec<Value> {
@@ -78,8 +169,11 @@ impl EventQueue {
         let mut out = Vec::new();
         let mut i = 0;
         while i < guard.len() {
-            if pred(&guard[i]) {
-                out.push(guard.remove(i).expect("index"));
+            let matches = matches!(&guard[i], QueueItem::Event(event) if pred(event));
+            if matches {
+                if let Some(QueueItem::Event(event)) = guard.remove(i) {
+                    out.push(event);
+                }
             } else {
                 i += 1;
             }
@@ -96,8 +190,16 @@ impl EventQueue {
     }
 }
 
-struct Pending {
-    tx: SyncSender<Result<Value, CdpError>>,
+enum Pending {
+    Direct {
+        session: String,
+        tx: SyncSender<Result<Value, CdpError>>,
+    },
+    Ordered {
+        command: String,
+        session: String,
+        tx: SyncSender<Result<Value, CdpError>>,
+    },
 }
 
 /// A request already on the wire whose reply has not been read yet.
@@ -105,6 +207,56 @@ pub struct PendingReply {
     pub id: u64,
     rx: Receiver<Result<Value, CdpError>>,
     pending: Arc<Mutex<HashMap<u64, Pending>>>,
+}
+
+/// A navigation request whose reply travels through the session's ordered CDP
+/// queue instead of resolving out of band.
+pub struct PendingOrderedReply {
+    pub id: u64,
+    pub command: String,
+    rx: Receiver<Result<Value, CdpError>>,
+    pending: Arc<Mutex<HashMap<u64, Pending>>>,
+}
+
+impl Drop for PendingOrderedReply {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.id);
+        }
+    }
+}
+
+impl PendingOrderedReply {
+    pub fn wait_shared(&self, timeout: Duration) -> Result<Value, CdpError> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                Err(CdpError::Timeout(timeout, format!("request {}", self.id)))
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(CdpError::PipeClosed),
+        }
+    }
+
+    pub fn try_wait(&self) -> Option<Result<Value, CdpError>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(CdpError::PipeClosed)),
+        }
+    }
+
+    pub fn wait(self, timeout: Duration) -> Result<Value, CdpError> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.remove(&self.id);
+                }
+                Err(CdpError::Timeout(timeout, format!("request {}", self.id)))
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(CdpError::PipeClosed),
+        }
+    }
 }
 
 impl Drop for PendingReply {
@@ -300,7 +452,13 @@ impl CdpClient {
         self.pending
             .lock()
             .expect("pending")
-            .insert(id, Pending { tx });
+            .insert(
+                id,
+                Pending::Direct {
+                    session: session.unwrap_or("").to_string(),
+                    tx,
+                },
+            );
         let mut msg = json!({"id": id, "method": method, "params": params});
         if let Some(s) = session {
             msg["sessionId"] = Value::String(s.to_string());
@@ -323,6 +481,72 @@ impl CdpClient {
         })
     }
 
+    /// Reserve a command id before the caller registers its navigation waiter.
+    pub fn reserve_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Send a navigation command whose reply is ordered with protocol events
+    /// in the session queue. A fence is queued before the command is written so
+    /// events already queued stay before it.
+    pub fn send_ordered(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Result<PendingOrderedReply, CdpError> {
+        if self.is_dead() {
+            return Err(CdpError::PipeClosed);
+        }
+        let id = self.reserve_id();
+        self.send_ordered_with_id(id, method, params, session)
+    }
+
+    /// Send an ordered navigation command with an id reserved before waiter
+    /// registration, so a fast reply cannot arrive before the caller owns it.
+    pub fn send_ordered_with_id(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Result<PendingOrderedReply, CdpError> {
+        if self.is_dead() {
+            return Err(CdpError::PipeClosed);
+        }
+        let reply = register_ordered(&self.pending, &self.queues, id, method, session);
+        let mut msg = json!({"id": id, "method": method, "params": params});
+        if let Some(s) = session {
+            msg["sessionId"] = Value::String(s.to_string());
+        }
+        let mut line = match serde_json::to_vec(&msg) {
+            Ok(line) => line,
+            Err(e) => {
+                self.cancel_ordered(id, session);
+                return Err(CdpError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    e,
+                )));
+            }
+        };
+        line.push(0);
+        {
+            let mut stdin = self.stdin.lock().expect("stdin");
+            if let Err(e) = stdin.write_all(&line).and_then(|()| stdin.flush()) {
+                self.cancel_ordered(id, session);
+                self.dead.store(true, Ordering::SeqCst);
+                return Err(CdpError::Io(e));
+            }
+        }
+        Ok(reply)
+    }
+
+    fn cancel_ordered(&self, id: u64, session: Option<&str>) {
+        self.pending.lock().expect("pending").remove(&id);
+        let queue = self.queue(session.unwrap_or(""));
+        queue.remove_fence(id);
+    }
+
     /// Blocking request/response with a timeout.
     pub fn call(
         &self,
@@ -339,7 +563,13 @@ impl CdpClient {
         self.pending
             .lock()
             .expect("pending")
-            .insert(id, Pending { tx });
+            .insert(
+                id,
+                Pending::Direct {
+                    session: session.unwrap_or("").to_string(),
+                    tx,
+                },
+            );
         let mut msg = json!({"id": id, "method": method, "params": params});
         if let Some(s) = session {
             msg["sessionId"] = Value::String(s.to_string());
@@ -386,22 +616,13 @@ impl CdpClient {
                 continue;
             };
             if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                let pending = self.pending.lock().expect("pending").remove(&id);
-                if let Some(p) = pending {
-                    let out = match msg.get("error") {
-                        Some(err) => Err(CdpError::Remote {
-                            method: err
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("error")
-                                .to_string(),
-                            message: err.to_string(),
-                        }),
-                        None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
-                    };
-                    let _ = p.tx.send(out);
-                }
+                route_reply(&self.pending, &self.queues, id, msg);
                 continue;
+            }
+            if msg.get("method").and_then(Value::as_str) == Some("Target.detachedFromTarget") {
+                if let Some(gone) = msg.pointer("/params/sessionId").and_then(Value::as_str) {
+                    fail_session(&self.pending, gone);
+                }
             }
             if msg.get("method").is_some() {
                 let session = msg
@@ -413,15 +634,7 @@ impl CdpClient {
             }
         }
         self.dead.store(true, Ordering::SeqCst);
-        // Unblock every waiter.
-        let mut pending = self.pending.lock().expect("pending");
-        for (_, p) in pending.drain() {
-            let _ = p.tx.send(Err(CdpError::PipeClosed));
-        }
-        drop(pending);
-        for q in self.queues.lock().expect("queues").values() {
-            q.push(json!({"method": "__pipe_closed__"}));
-        }
+        disconnect(&self.pending, &self.queues);
     }
 
     /// Stop the engine: the pipe's EOF ends the reader thread.
@@ -460,6 +673,143 @@ impl CdpClient {
             .lock()
             .map(|t| t.iter().cloned().collect::<Vec<_>>().join("\n"))
             .unwrap_or_default()
+    }
+}
+
+fn register_ordered(
+    pending: &Arc<Mutex<HashMap<u64, Pending>>>,
+    queues: &Arc<Mutex<HashMap<String, Arc<EventQueue>>>>,
+    id: u64,
+    command: &str,
+    session: Option<&str>,
+) -> PendingOrderedReply {
+    let session_key = session.unwrap_or("").to_string();
+    let queue = {
+        let mut guard = queues.lock().expect("queues");
+        Arc::clone(guard.entry(session_key.clone()).or_default())
+    };
+    let (tx, rx) = sync_channel(1);
+    pending.lock().expect("pending").insert(
+        id,
+        Pending::Ordered {
+            command: command.to_string(),
+            session: session_key,
+            tx,
+        },
+    );
+    queue.push_fence(OrderedFence {
+        id,
+        command: command.to_string(),
+    });
+    PendingOrderedReply {
+        id,
+        command: command.to_string(),
+        rx,
+        pending: Arc::clone(pending),
+    }
+}
+
+fn reply_outcome(msg: &Value, command: Option<&str>) -> Result<Value, CdpError> {
+    match msg.get("error") {
+        Some(err) => Err(CdpError::Remote {
+            method: command
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    err.get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("error")
+                        .to_string()
+                }),
+            message: err.to_string(),
+        }),
+        None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+    }
+}
+
+fn route_reply(
+    pending: &Arc<Mutex<HashMap<u64, Pending>>>,
+    queues: &Arc<Mutex<HashMap<String, Arc<EventQueue>>>>,
+    id: u64,
+    msg: Value,
+) {
+    let entry = pending.lock().expect("pending").remove(&id);
+    let Some(entry) = entry else {
+        return;
+    };
+    match entry {
+        Pending::Direct { tx, .. } => {
+            let _ = tx.send(reply_outcome(&msg, None));
+        }
+        Pending::Ordered {
+            command,
+            session,
+            tx,
+        } => {
+            let outcome = reply_outcome(&msg, Some(&command));
+            let queue = {
+                let mut guard = queues.lock().expect("queues");
+                Arc::clone(guard.entry(session).or_default())
+            };
+            queue.push_ordered(OrderedReply {
+                id,
+                command,
+                outcome,
+                tx: Some(tx),
+            });
+        }
+    }
+}
+
+/// Fail every request still waiting on a detached session. The engine never
+/// answers them, so a waiter would otherwise sit out its whole timeout, and one
+/// that holds the engine-wide frame gate would stall every view on the Host.
+fn fail_session(pending: &Arc<Mutex<HashMap<u64, Pending>>>, gone: &str) {
+    let mut guard = pending.lock().expect("pending");
+    let ids: Vec<u64> = guard
+        .iter()
+        .filter(|(_, entry)| match entry {
+            Pending::Direct { session, .. } | Pending::Ordered { session, .. } => session == gone,
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        if let Some(Pending::Direct { tx, .. } | Pending::Ordered { tx, .. }) = guard.remove(&id) {
+            let _ = tx.send(Err(CdpError::Remote {
+                method: "Target.detachedFromTarget".to_string(),
+                message: "session closed: its target detached".to_string(),
+            }));
+        }
+    }
+}
+
+fn disconnect(
+    pending: &Arc<Mutex<HashMap<u64, Pending>>>,
+    queues: &Arc<Mutex<HashMap<String, Arc<EventQueue>>>>,
+) {
+    let drained: Vec<Pending> = pending
+        .lock()
+        .expect("pending")
+        .drain()
+        .map(|(_, entry)| entry)
+        .collect();
+    for entry in drained {
+        match entry {
+            Pending::Direct { tx, .. } => {
+                let _ = tx.send(Err(CdpError::PipeClosed));
+            }
+            Pending::Ordered { tx, .. } => {
+                let _ = tx.send(Err(CdpError::PipeClosed));
+            }
+        }
+    }
+    let queues: Vec<Arc<EventQueue>> = queues
+        .lock()
+        .expect("queues")
+        .values()
+        .cloned()
+        .collect();
+    for queue in queues {
+        queue.push(json!({"method": "__pipe_closed__"}));
     }
 }
 
@@ -529,10 +879,22 @@ mod spawner {
 mod tests {
     use super::*;
 
-    fn pending_reply(id: u64) -> (PendingReply, Arc<Mutex<HashMap<u64, Pending>>>) {
+    type PendingMap = Arc<Mutex<HashMap<u64, Pending>>>;
+    type QueueMap = Arc<Mutex<HashMap<String, Arc<EventQueue>>>>;
+
+    fn pending_reply(id: u64) -> (PendingReply, PendingMap) {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (tx, rx) = sync_channel(1);
-        pending.lock().expect("pending").insert(id, Pending { tx });
+        pending
+            .lock()
+            .expect("pending")
+            .insert(
+                id,
+                Pending::Direct {
+                    session: "sess".to_string(),
+                    tx,
+                },
+            );
         (
             PendingReply {
                 id,
@@ -541,6 +903,26 @@ mod tests {
             },
             pending,
         )
+    }
+
+    fn ordered_maps() -> (PendingMap, QueueMap, Arc<EventQueue>) {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let queues: QueueMap = Arc::new(Mutex::new(HashMap::new()));
+        let queue = {
+            let mut guard = queues.lock().expect("queues");
+            Arc::clone(guard.entry("sess".to_string()).or_default())
+        };
+        (pending, queues, queue)
+    }
+
+    fn ordered_setup(id: u64) -> (PendingOrderedReply, PendingMap, QueueMap, Arc<EventQueue>) {
+        let (pending, queues, queue) = ordered_maps();
+        let reply = register_ordered(&pending, &queues, id, "Page.navigate", Some("sess"));
+        (reply, pending, queues, queue)
+    }
+
+    fn reply_message(id: u64, value: Value) -> Value {
+        json!({"id": id, "sessionId": "sess", "result": {"loaderId": value}})
     }
 
     #[test]
@@ -561,5 +943,144 @@ mod tests {
         assert!(pending.lock().expect("pending").contains_key(&10));
         drop(reply);
         assert!(!pending.lock().expect("pending").contains_key(&10));
+    }
+
+    #[test]
+    fn ordered_delivery_keeps_enqueue_order() {
+        let (pending, queues, queue) = ordered_maps();
+        queue.push(json!({"method": "pre"}));
+        let reply = register_ordered(&pending, &queues, 1, "Page.navigate", Some("sess"));
+        queue.push(json!({"method": "between"}));
+        route_reply(&pending, &queues, 1, reply_message(1, json!("L1")));
+        queue.push(json!({"method": "after"}));
+        let items = queue.drain_items();
+        let kinds: Vec<String> = items
+            .into_iter()
+            .map(|item| match item {
+                QueueItem::Event(event) => format!("event:{}", event["method"].as_str().unwrap()),
+                QueueItem::Fence(fence) => format!("fence:{}:{}", fence.id, fence.command),
+                QueueItem::Ordered(reply) => {
+                    assert_eq!(reply.id, 1);
+                    assert_eq!(reply.command, "Page.navigate");
+                    assert_eq!(reply.outcome.as_ref().unwrap()["loaderId"], "L1");
+                    format!("reply:{}:{}", reply.id, reply.command)
+                }
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "event:pre",
+                "fence:1:Page.navigate",
+                "event:between",
+                "reply:1:Page.navigate",
+                "event:after",
+            ]
+        );
+        drop(reply);
+    }
+
+    #[test]
+    fn delayed_reader_keeps_old_events_before_the_fence() {
+        let (pending, queues, queue) = ordered_maps();
+        queue.push(json!({"method": "old"}));
+        let reply = register_ordered(&pending, &queues, 2, "Page.navigate", Some("sess"));
+        route_reply(&pending, &queues, 2, reply_message(2, json!("L2")));
+        queue.push(json!({"method": "new"}));
+        let items = queue.drain_items();
+        let kinds: Vec<String> = items
+            .into_iter()
+            .map(|item| match item {
+                QueueItem::Event(event) => format!("event:{}", event["method"].as_str().unwrap()),
+                QueueItem::Fence(fence) => format!("fence:{}", fence.id),
+                QueueItem::Ordered(reply) => format!("reply:{}", reply.id),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["event:old", "fence:2", "reply:2", "event:new"]
+        );
+        drop(reply);
+    }
+
+    #[test]
+    fn ordered_reply_before_pump_waits_for_queue_consumption() {
+        let (reply, pending, queues, queue) = ordered_setup(3);
+        route_reply(&pending, &queues, 3, reply_message(3, json!("L3")));
+        assert!(!pending.lock().expect("pending").contains_key(&3));
+        assert!(matches!(
+            reply.wait_shared(Duration::from_millis(10)),
+            Err(CdpError::Timeout(..))
+        ));
+        let items = queue.drain_items();
+        let ordered = items
+            .into_iter()
+            .find_map(|item| match item {
+                QueueItem::Ordered(reply) => Some(reply),
+                _ => None,
+            })
+            .expect("ordered reply queued");
+        ordered.deliver();
+        let value = reply.try_wait().expect("delivered").expect("ok");
+        assert_eq!(value["loaderId"], "L3");
+    }
+
+    #[test]
+    fn stale_ordered_reply_after_drop_is_ignored() {
+        let (reply, pending, queues, queue) = ordered_setup(4);
+        drop(reply);
+        route_reply(&pending, &queues, 4, reply_message(4, json!("L4")));
+        let items = queue.drain_items();
+        assert!(items
+            .iter()
+            .any(|item| matches!(item, QueueItem::Fence(fence) if fence.id == 4)));
+        assert!(!items
+            .iter()
+            .any(|item| matches!(item, QueueItem::Ordered(_))));
+    }
+
+    #[test]
+    fn ordered_timeout_unregisters_pending_reply() {
+        let (reply, pending, queues, queue) = ordered_setup(5);
+        let err = reply.wait(Duration::from_millis(10)).expect_err("timeout");
+        assert!(matches!(err, CdpError::Timeout(..)));
+        assert!(!pending.lock().expect("pending").contains_key(&5));
+        route_reply(&pending, &queues, 5, reply_message(5, json!("L5")));
+        let items = queue.drain_items();
+        assert!(!items
+            .iter()
+            .any(|item| matches!(item, QueueItem::Ordered(_))));
+    }
+
+    #[test]
+    fn detached_session_fails_only_its_own_waiters() {
+        let (reply, pending, _queues, _queue) = ordered_setup(6);
+        fail_session(&pending, "other");
+        assert!(reply.try_wait().is_none());
+        fail_session(&pending, "sess");
+        assert!(matches!(
+            reply.try_wait(),
+            Some(Err(CdpError::Remote { message, .. })) if message.contains("session closed")
+        ));
+        assert!(pending.lock().expect("pending").is_empty());
+    }
+
+    #[test]
+    fn disconnect_wakes_ordered_waiter_immediately_without_pump() {
+        let (reply, pending, queues, queue) = ordered_setup(6);
+        let start = Instant::now();
+        disconnect(&pending, &queues);
+        let err = reply
+            .wait(Duration::from_secs(1))
+            .expect_err("disconnect must wake the ordered waiter");
+        assert!(matches!(err, CdpError::PipeClosed));
+        assert!(start.elapsed() < Duration::from_millis(500));
+        let items = queue.drain_items();
+        assert!(items
+            .iter()
+            .any(|item| matches!(item, QueueItem::Event(event) if event["method"] == "__pipe_closed__")));
+        assert!(!items
+            .iter()
+            .any(|item| matches!(item, QueueItem::Ordered(_))));
     }
 }

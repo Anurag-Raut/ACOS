@@ -1,7 +1,7 @@
 # FB6 handoff — agent feedback: the MCP cheat sheet, canonical tools, route rows, `fidelity: n/a`, logs, hints, JVM dumps
 
 Branch `fb6-agent-docs` in worktree
-`/home/user/.t3/worktrees/acos/t3-d41b3b08-5ea0b20149a5a9a9`, base `main` `74e4ee9`
+`/home/user/.t3/worktrees/acos/t3-d41b3b08-5ea0b20149a5a9a9`, base `main` `8cd4bf9`
 (v0.2.0). Track FB6. Source: `~/.claude/acos-feedback/ACOS_AGENT_FEEDBACK.md`
 entry 1 items 2, 4, 7, 9, 10, 11, 12; subagent items 9, 12, 13; the Triage
 section. Date 2026-11-15.

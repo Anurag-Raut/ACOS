@@ -6,7 +6,7 @@ Agent `be77ad75`, fresh, read-only. Asked by the orchestrator on three open call
 |---|---|---|
 | Q1 K5 compat changes | **Fix first.** App uid 10192: ship as default after gates. Software AndroidKeyStore: fix, then **opt-in**. Location/trust/restrictions: ship read paths after wire validation; mutation paths must fail explicitly. APK signing certs: fix first. | K5 continuation packet carries the full fix list (below). Not merged. |
 | Q2 forever-redrawing screens / 117 ms ripple wait | Owner recommendation: **explicit navigation-only fast (GR3 option 3 / H15 option B)**, with a strict refresh or fresh capture before any verdict. Keep content-stable confirmation (option A) experimental, not default. | Presented as decision 4 in docs/MORNING-2026-11-13.md. |
-| Q3 my guard 6301c06 | **Fix first:** `fast tap → back → assert` bypass (back kept ART's persistent fast mode and cleared the marker); pixel assertions were over-blocked. | Fixed in 95923bb (back/rotate force strict; assert_screenshot/assert_region take their own fresh strict capture). |
+| Q3 my guard 80ed2b7 | **Fix first:** `fast tap → back → assert` bypass (back kept ART's persistent fast mode and cleared the marker); pixel assertions were over-blocked. | Fixed in bb697ce (back/rotate force strict; assert_screenshot/assert_region take their own fresh strict capture). |
 
 ## Q1 detail (K5 fix list)
 

@@ -3,7 +3,10 @@
 import json, os, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
 
-REPO = Path("/home/user/acos")
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[3] / "tools/dev/main-root.sh")], text=True).strip())
+
+REPO = MAIN_ROOT
 APK = REPO / "fixtures/build/apps/counter.apk"
 ACOS = Path(os.environ.get("W60_ACOS", str(REPO / "target/release/acos")))
 OUT = Path(__file__).resolve().parent / "reps"

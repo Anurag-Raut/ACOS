@@ -108,6 +108,13 @@ pub enum FieldOp {
     /// A `writeParcelableList` argument: an int count then each element's
     /// class name + payload (`ClientTransaction.mCallbacks`).
     ParcelableList(&'static str),
+    /// `android.os.WorkSource.mChains`: an `int` pre-allocation count (`-1` for
+    /// null) followed, when non-negative, by a `writeParcelableList` (its own
+    /// `int` count plus class name + payload per element). `WorkSource.writeToParcel`
+    /// writes both ints on the wire (`WorkSource.java:1174-1178`), and
+    /// `WorkSource(Parcel)` reads the pre-allocation count before
+    /// `readParcelableList` reads the list count.
+    OptParcelableList(&'static str),
     /// The *static* `ComponentName.writeToParcel(ComponentName, Parcel)`: a null
     /// component is one null `String16` (no presence word), a non-null one is
     /// the package then the class as two `String16`s. The value is a
@@ -1433,6 +1440,14 @@ pub static SPECS: &[ParcelableSpec] = &[
         ],
         verification: Verification::Curated,
     },
+    // `com.android.internal.app.MessageSamplingConfig.writeToParcel`
+    // (API 34 framework dex): `writeInt(mSampledOpCode)`,
+    // `writeInt(mAcceptableLeftDistance)`, `writeLong(mExpirationTimeSinceBootMillis)`.
+    ParcelableSpec {
+        class: "com.android.internal.app.MessageSamplingConfig",
+        fields: &[FieldOp::Int, FieldOp::Int, FieldOp::Long],
+        verification: Verification::Full,
+    },
     ParcelableSpec {
         class: "android.net.Uri",
         // `Uri.writeToParcel`: an int type tag (StringUri=1, Opaque=2,
@@ -2130,7 +2145,7 @@ pub static SPECS: &[ParcelableSpec] = &[
     // `WifiInfo.writeToParcel` of the **image** (API 34). The AOSP `main`
     // source in the reference cache also writes `mVendorData` (`writeList`) as
     // the last field; the image's own dex does not, and the image is
-    // authoritative (BRIEF_COMMON wire-format rule).
+    // authoritative (docs/ENGINEERING_POLICY.md).
     ParcelableSpec {
         class: "android.net.wifi.WifiInfo",
         fields: &[
@@ -2587,6 +2602,32 @@ pub static SPECS: &[ParcelableSpec] = &[
         // against the image's `UserHandle(Parcel)`.
         verification: Verification::Curated,
     },
+    // `android.os.WorkSource.writeToParcel` (`WorkSource.java:1165-1179`):
+    // `mNum`, `int[] mUids`, `String[] mNames`, then the `mChains` pre-allocation
+    // count (`-1` for null) and, when non-null, `writeParcelableList(mChains)`.
+    // `WorkSource(Parcel)` (`:125-135`) reads the same shape. microG passes a
+    // `WorkSource` extra in the location service start Intent.
+    ParcelableSpec {
+        class: "android.os.WorkSource",
+        fields: &[
+            FieldOp::Int,                                                // mNum
+            FieldOp::IntArray,                                           // mUids
+            FieldOp::StringArray,                                        // mNames
+            FieldOp::OptParcelableList("android.os.WorkSource$WorkChain"), // mChains
+        ],
+        verification: Verification::Full,
+    },
+    // `android.os.WorkSource$WorkChain.writeToParcel` (`WorkSource.java:1097-1102`):
+    // `mSize`, `int[] mUids`, `String[] mTags`.
+    ParcelableSpec {
+        class: "android.os.WorkSource$WorkChain",
+        fields: &[
+            FieldOp::Int,         // mSize
+            FieldOp::IntArray,    // mUids
+            FieldOp::StringArray, // mTags
+        ],
+        verification: Verification::Full,
+    },
     ParcelableSpec {
         class: "android.media.AudioAttributes",
         fields: &[
@@ -2614,6 +2655,260 @@ pub fn spec_for(class: &str) -> Option<&'static ParcelableSpec> {
 #[must_use]
 pub fn has_codec(class: &str) -> bool {
     spec_for(class).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// `android.content.AttributionSource` proxy chains (MG4)
+// ---------------------------------------------------------------------------
+
+/// One decoded `android.content.AttributionSource` hop used by the AppOps
+/// proxy calls. `next` is `Some` only for the proxied hop of a one-hop chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributionSourceData {
+    /// `AttributionSourceState.pid`.
+    pub pid: i32,
+    /// `AttributionSourceState.uid`.
+    pub uid: i32,
+    /// `AttributionSourceState.packageName`.
+    pub package_name: Option<String>,
+    /// `AttributionSourceState.attributionTag`.
+    pub attribution_tag: Option<String>,
+    /// `AttributionSourceState.token`.
+    pub token: Option<acos_parcel::BinderId>,
+    /// First `next` hop, or `None` when the chain ends here.
+    pub next: Option<Box<AttributionSourceData>>,
+}
+
+const ATTRIBUTION_SOURCE_CLASS: &str = "android.content.AttributionSource";
+const ATTRIBUTION_SOURCE_STATE_CLASS: &str = "android.content.AttributionSourceState";
+const ATTRIBUTION_SOURCE_MAX_HOPS: usize = 2;
+
+/// Decode one `AttributionSource` value and reject malformed fields or chains
+/// longer than two hops before the AppOps service applies caller and grant
+/// checks. A missing `next` hop is returned as `next: None`; the proxy calls
+/// reject it as an unsupported chain.
+pub fn attribution_source_data(
+    value: &Value,
+) -> std::result::Result<AttributionSourceData, String> {
+    let parcelable = match value {
+        Value::TypedObject(p) | Value::Parcelable(p) | Value::NamedParcelable(p) => p,
+        other => return Err(format!("expected AttributionSource typed object, got {other:?}")),
+    };
+    parse_attribution_source(parcelable, ATTRIBUTION_SOURCE_CLASS, 1)
+}
+
+fn parse_attribution_source(
+    parcelable: &Parcelable,
+    expected_class: &str,
+    hop: usize,
+) -> std::result::Result<AttributionSourceData, String> {
+    if hop > ATTRIBUTION_SOURCE_MAX_HOPS {
+        return Err(format!(
+            "unsupported attribution chain: more than {ATTRIBUTION_SOURCE_MAX_HOPS} hops"
+        ));
+    }
+    let Parcelable::Ordered { class, values } = parcelable else {
+        return Err("unsupported attribution source: null or non-ordered payload".to_string());
+    };
+    if class != expected_class {
+        return Err(format!("expected {expected_class}, got {class}"));
+    }
+    if values.len() != 8 {
+        return Err(format!(
+            "{expected_class} has {} fields, expected 8",
+            values.len()
+        ));
+    }
+    let int_field = |index: usize, name: &str| -> std::result::Result<i32, String> {
+        match &values[index] {
+            Value::Int(v) => Ok(*v),
+            other => Err(format!("{expected_class}.{name} is not int: {other:?}")),
+        }
+    };
+    let str_field = |index: usize, name: &str| -> std::result::Result<Option<String>, String> {
+        match &values[index] {
+            Value::Str(v) | Value::Str8(v) => Ok(v.clone()),
+            other => Err(format!("{expected_class}.{name} is not string: {other:?}")),
+        }
+    };
+    let _size = int_field(0, "size")?;
+    let pid = int_field(1, "pid")?;
+    let uid = int_field(2, "uid")?;
+    let package_name = str_field(3, "packageName")?;
+    let attribution_tag = str_field(4, "attributionTag")?;
+    let token = match &values[5] {
+        Value::Binder(token) => *token,
+        other => return Err(format!("{expected_class}.token is not binder: {other:?}")),
+    };
+    match &values[6] {
+        Value::StringArray(_) => {}
+        other => {
+            return Err(format!(
+                "{expected_class}.renouncedPermissions is not StringArray: {other:?}"
+            ))
+        }
+    }
+    let next = match &values[7] {
+        Value::List(None) => None,
+        Value::List(Some(items)) if items.is_empty() => None,
+        Value::List(Some(items)) if items.len() == 1 => {
+            let nested = match &items[0] {
+                Value::Parcelable(p) | Value::TypedObject(p) | Value::NamedParcelable(p) => p,
+                other => {
+                    return Err(format!(
+                        "unsupported attribution chain: next element is not a parcelable ({other:?})"
+                    ))
+                }
+            };
+            let data = parse_attribution_source(
+                nested,
+                ATTRIBUTION_SOURCE_STATE_CLASS,
+                hop + 1,
+            )?;
+            Some(Box::new(data))
+        }
+        Value::List(Some(items)) => {
+            return Err(format!(
+                "unsupported attribution chain: {} next hops",
+                items.len()
+            ));
+        }
+        other => return Err(format!("{expected_class}.next is not a typed array: {other:?}")),
+    };
+    Ok(AttributionSourceData {
+        pid,
+        uid,
+        package_name,
+        attribution_tag,
+        token,
+        next,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `android.app.SyncNotedAppOp` (MG3 direct AppOps notes and starts)
+// ---------------------------------------------------------------------------
+
+/// `android.app.SyncNotedAppOp`: the reply of `IAppOpsService.noteOperation` /
+/// `startOperation`. Its `DataClass` payload is one flag byte, mode, op code
+/// and the two optional String16 fields the flag byte gates.
+pub const SYNC_NOTED_APP_OP_CLASS: &str = "android.app.SyncNotedAppOp";
+/// `SyncNotedAppOp.writeToParcel`: `mAttributionTag != null`.
+pub const SYNC_NOTED_APP_OP_TAG_FLAG: u8 = 0x04;
+/// `SyncNotedAppOp.writeToParcel`: `mPackageName != null`.
+pub const SYNC_NOTED_APP_OP_PACKAGE_FLAG: u8 = 0x08;
+const SYNC_NOTED_APP_OP_FLAGS: u8 = SYNC_NOTED_APP_OP_TAG_FLAG | SYNC_NOTED_APP_OP_PACKAGE_FLAG;
+/// `AppOpsManager._NUM_OP` in API 34: `SyncNotedAppOp` validates this range.
+const SYNC_NOTED_APP_OP_CODES: i32 = 148;
+
+/// Build the `android.app.SyncNotedAppOp` parcelable reply for the direct
+/// `IAppOpsService` note/start calls.
+#[must_use]
+pub fn sync_noted_app_op(
+    mode: i32,
+    code: i32,
+    attribution_tag: Option<&str>,
+    package_name: Option<&str>,
+) -> Parcelable {
+    let mut flags = 0u8;
+    if attribution_tag.is_some() {
+        flags |= SYNC_NOTED_APP_OP_TAG_FLAG;
+    }
+    if package_name.is_some() {
+        flags |= SYNC_NOTED_APP_OP_PACKAGE_FLAG;
+    }
+    Parcelable::ordered(
+        SYNC_NOTED_APP_OP_CLASS,
+        vec![
+            Value::Byte(flags as i8),
+            Value::Int(mode),
+            Value::Int(code),
+            Value::Str(attribution_tag.map(str::to_string)),
+            Value::Str(package_name.map(str::to_string)),
+        ],
+    )
+}
+
+fn read_sync_noted_app_op(parcel: &mut Parcel) -> Result<Parcelable> {
+    let flags = parcel.read_byte()? as u8;
+    if flags & !SYNC_NOTED_APP_OP_FLAGS != 0 {
+        return Err(bad(format!(
+            "SyncNotedAppOp has unknown flag bits 0x{flags:02x}"
+        )));
+    }
+    let mode = parcel.read_int32()?;
+    let code = parcel.read_int32()?;
+    if !(0..SYNC_NOTED_APP_OP_CODES).contains(&code) {
+        return Err(bad(format!("SyncNotedAppOp op code {code} is outside 0..147")));
+    }
+    let attribution_tag = if flags & SYNC_NOTED_APP_OP_TAG_FLAG != 0 {
+        Some(
+            parcel
+                .read_string16()?
+                .ok_or_else(|| bad("SyncNotedAppOp tag flag set but string is null"))?,
+        )
+    } else {
+        None
+    };
+    let package_name = if flags & SYNC_NOTED_APP_OP_PACKAGE_FLAG != 0 {
+        Some(
+            parcel
+                .read_string16()?
+                .ok_or_else(|| bad("SyncNotedAppOp package flag set but string is null"))?,
+        )
+    } else {
+        None
+    };
+    Ok(Parcelable::ordered(
+        SYNC_NOTED_APP_OP_CLASS,
+        vec![
+            Value::Byte(flags as i8),
+            Value::Int(mode),
+            Value::Int(code),
+            Value::Str(attribution_tag),
+            Value::Str(package_name),
+        ],
+    ))
+}
+
+fn write_sync_noted_app_op(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad("SyncNotedAppOp payload is not an ordered parcelable"));
+    };
+    if class != SYNC_NOTED_APP_OP_CLASS || values.len() != 5 {
+        return Err(bad(format!(
+            "expected {SYNC_NOTED_APP_OP_CLASS} with 5 fields, got {class} with {}",
+            values.len()
+        )));
+    }
+    let flags = expect_byte(&values[0])? as u8;
+    if flags & !SYNC_NOTED_APP_OP_FLAGS != 0 {
+        return Err(bad(format!(
+            "SyncNotedAppOp has unknown flag bits 0x{flags:02x}"
+        )));
+    }
+    let mode = expect_int(&values[1])?;
+    let code = expect_int(&values[2])?;
+    if !(0..SYNC_NOTED_APP_OP_CODES).contains(&code) {
+        return Err(bad(format!("SyncNotedAppOp op code {code} is outside 0..147")));
+    }
+    let attribution_tag = expect_str(&values[3])?;
+    let package_name = expect_str(&values[4])?;
+    if (flags & SYNC_NOTED_APP_OP_TAG_FLAG != 0) != attribution_tag.is_some()
+        || (flags & SYNC_NOTED_APP_OP_PACKAGE_FLAG != 0) != package_name.is_some()
+    {
+        return Err(bad("SyncNotedAppOp flags do not match string presence"));
+    }
+    parcel.write_byte(flags as i8);
+    parcel.write_int32(mode);
+    parcel.write_int32(code);
+    if let Some(tag) = attribution_tag {
+        parcel.write_string16(tag)?;
+    }
+    if let Some(package) = package_name {
+        parcel.write_string16(package)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2759,6 +3054,9 @@ pub fn read_payload(class: &str, parcel: &mut Parcel) -> Result<Parcelable> {
     if class == AUDIO_ATTRIBUTES_CLASS {
         return read_audio_attributes(parcel);
     }
+    if class == SYNC_NOTED_APP_OP_CLASS {
+        return read_sync_noted_app_op(parcel);
+    }
     // PIFILLIN: a `Location` travels in a `PendingIntent` fill-in's extras
     // (`LocationManager.KEY_LOCATION_CHANGED`), so the codec has to read and
     // write it. The layout lives in the `location` module next to the writer the
@@ -2833,6 +3131,9 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     }
     if class == AUDIO_ATTRIBUTES_CLASS {
         return write_audio_attributes(parcel, value);
+    }
+    if class == SYNC_NOTED_APP_OP_CLASS {
+        return write_sync_noted_app_op(parcel, value);
     }
     if class == crate::modules::location::LOCATION_CLASS {
         return crate::modules::location::write_location_value(parcel, value);
@@ -2964,6 +3265,39 @@ fn read_field(field: FieldOp, parcel: &mut Parcel) -> Result<Value> {
             if n < 0 {
                 Value::List(None)
             } else {
+                let n = n as usize;
+                if n > parcel.remaining() {
+                    return Err(ParcelError::BadLength {
+                        len: n,
+                        max: parcel.remaining(),
+                    }
+                    .into());
+                }
+                let mut out = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let name = parcel.read_string16()?;
+                    match name {
+                        None => out.push(Value::Parcelable(Parcelable::Null)),
+                        Some(actual) => {
+                            let _ = class;
+                            out.push(Value::Parcelable(read_payload(&actual, parcel)?));
+                        }
+                    }
+                }
+                Value::List(Some(out))
+            }
+        }
+        FieldOp::OptParcelableList(class) => {
+            let prealloc = parcel.read_int32()?;
+            if prealloc < 0 {
+                Value::List(None)
+            } else {
+                let n = parcel.read_int32()?;
+                if n < 0 {
+                    return Err(bad(format!(
+                        "optional parcelable list has a negative list count ({n})"
+                    )));
+                }
                 let n = n as usize;
                 if n > parcel.remaining() {
                     return Err(ParcelError::BadLength {
@@ -3409,6 +3743,28 @@ fn write_field(field: FieldOp, parcel: &mut Parcel, value: &Value) -> Result<()>
                 parcel.write_int32(
                     i32::try_from(items.len()).map_err(|_| bad("parcelable list too large"))?,
                 );
+                for item in items {
+                    let p = expect_parcelable(item)?;
+                    match p {
+                        Parcelable::Null => parcel.write_string16_opt(None)?,
+                        Parcelable::Ordered { class, .. } => {
+                            let _ = class;
+                            parcel.write_string16(class)?;
+                            write_payload(parcel, p)?;
+                        }
+                        Parcelable::Fd(_) => return Err(bad("parcelable list element is an fd")),
+                    }
+                }
+            }
+            _ => return Err(bad(format!("expected parcelable list, got {value:?}"))),
+        },
+        FieldOp::OptParcelableList(_class) => match value {
+            Value::List(None) | Value::Skipped => parcel.write_int32(-1),
+            Value::List(Some(items)) => {
+                let n =
+                    i32::try_from(items.len()).map_err(|_| bad("parcelable list too large"))?;
+                parcel.write_int32(n);
+                parcel.write_int32(n);
                 for item in items {
                     let p = expect_parcelable(item)?;
                     match p {
@@ -4344,6 +4700,56 @@ pub struct ClipShape {
     pub has_uri: bool,
     /// The first item has an `Intent`.
     pub has_intent: bool,
+    /// The first item's text (`None` when it carries no text).
+    pub text: Option<String>,
+    /// The first item's HTML text (`None` when it carries no HTML).
+    pub html: Option<String>,
+    /// The first item's `Uri` string (`None` when it carries no `Uri`).
+    pub uri: Option<String>,
+}
+
+/// Write a one-item `android.content.ClipData` payload (`writeToParcel` order,
+/// no `writeTypedObject` presence marker).
+pub fn write_clip_data(
+    parcel: &mut Parcel,
+    label: Option<&str>,
+    mime_type: &str,
+    text: Option<&str>,
+    html: Option<&str>,
+    uri: Option<&str>,
+) -> Result<()> {
+    write_field(
+        FieldOp::CharSequence,
+        parcel,
+        &Value::Str(label.map(str::to_string)),
+    )?;
+    parcel.write_int32(1);
+    parcel.write_string16(mime_type)?;
+    write_bundle(parcel, None)?;
+    parcel.write_int64(0);
+    parcel.write_bool(false);
+    parcel.write_int32(1);
+    write_bundle(parcel, Some(&crate::value::Bundle::new()))?;
+    parcel.write_int32(0);
+    parcel.write_int32(1);
+    write_field(
+        FieldOp::CharSequence,
+        parcel,
+        &Value::Str(text.map(str::to_string)),
+    )?;
+    parcel.write_string8_opt(html)?;
+    parcel.write_int32(0);
+    match uri {
+        Some(uri) => {
+            parcel.write_int32(1);
+            parcel.write_int32(URI_TYPE_STRING);
+            parcel.write_string8(uri)?;
+        }
+        None => parcel.write_int32(0),
+    }
+    parcel.write_int32(0);
+    parcel.write_int32(0);
+    Ok(())
 }
 
 /// [`skip_clip_data`] for the clipboard: the same reader, but an item that
@@ -4411,7 +4817,7 @@ fn read_clip_data(parcel: &mut Parcel, allow_payloads: bool) -> Result<ClipShape
         // `TextUtils.writeToParcel(item.mText, dest, flags)`: the same
         // `CharSequence` shape the parcelable codec already decodes.
         let text = read_field(FieldOp::CharSequence, parcel)?;
-        let _html = parcel.read_string8()?;
+        let html = parcel.read_string8()?;
         // The item's four `writeTypedObject` slots on this image (image dex
         // `ClipData.writeToParcel`: `mIntent`, `mUri`, `mActivityInfo`,
         // `mTextLinks` — there is no `IntentSender` slot, unlike the AOSP
@@ -4426,15 +4832,15 @@ fn read_clip_data(parcel: &mut Parcel, allow_payloads: bool) -> Result<ClipShape
             read_intent_at(parcel, 0)?;
         }
         let has_uri = parcel.read_int32()? != 0;
-        if has_uri {
+        let uri = if has_uri {
             if !allow_payloads {
                 return Err(unsupported_shape("non-null item payload"));
             }
             let uri_type = parcel.read_int32()?;
             match uri_type {
-                URI_TYPE_NULL => {}
+                URI_TYPE_NULL => None,
                 URI_TYPE_STRING | URI_TYPE_OPAQUE | URI_TYPE_HIERARCHICAL => {
-                    let _ = parcel.read_string8()?;
+                    parcel.read_string8()?
                 }
                 other => {
                     return Err(ServiceError::BadRequest {
@@ -4444,16 +4850,27 @@ fn read_clip_data(parcel: &mut Parcel, allow_payloads: bool) -> Result<ClipShape
                     })
                 }
             }
-        }
+        } else {
+            None
+        };
         for _ in 0..2 {
             if parcel.read_int32()? != 0 {
                 return Err(unsupported_shape("non-null item payload"));
             }
         }
         if index == 0 {
-            shape.has_text = matches!(text, Value::Str(Some(ref t)) if !t.is_empty());
+            shape.text = match text {
+                Value::Str(text) => text,
+                _ => None,
+            };
+            shape.has_text = shape
+                .text
+                .as_deref()
+                .is_some_and(|text| !text.is_empty());
             shape.has_uri = has_uri;
             shape.has_intent = has_intent;
+            shape.html = html;
+            shape.uri = uri;
         }
     }
     Ok(shape)
@@ -5591,7 +6008,7 @@ fn field_matches(field: FieldOp, call: &str) -> bool {
         FieldOp::Binder => call == "writeStrongBinder",
         FieldOp::TypedArray(_) => call == "writeTypedArray",
         FieldOp::Nested(_) => call == "writeParcelable",
-        FieldOp::ParcelableList(_) => call == "writeParcelableList",
+        FieldOp::ParcelableList(_) | FieldOp::OptParcelableList(_) => call == "writeParcelableList",
         FieldOp::Dynamic => call == "writeValue",
         FieldOp::PersistableBundle => {
             // `Parcel.writePersistableBundle`, or a direct nested
@@ -5710,6 +6127,15 @@ fn field_consumes(field: FieldOp, calls: &[String]) -> usize {
                 n += c;
             }
             n
+        }
+        FieldOp::OptParcelableList(_) => {
+            if first != "writeInt" {
+                return 0;
+            }
+            match calls.get(1).map(String::as_str) {
+                Some("writeParcelableList") => 2,
+                _ => 1,
+            }
         }
         FieldOp::CountedTyped(_) => {
             if first != "writeInt" {

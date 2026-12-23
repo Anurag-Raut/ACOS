@@ -33,7 +33,7 @@ measure_screenshot, survivors), tools/art-runtime/agent_loop.py (Daemon),
 results/art-runtime/evidence/P5/p5_loop.py (agent loop),
 results/art-runtime/evidence/P7/p7.py (M3 + fadvise eviction),
 results/art-runtime/evidence/P11/p11_measure.py (strict-settle false passes).
-Scratch is under /home/user/acos/.cache/h6/ and removed after each phase.
+Scratch is under <main checkout>/.cache/h6/ and removed after each phase.
 """
 
 from __future__ import annotations
@@ -50,6 +50,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[2] / "tools/dev/main-root.sh")], text=True).strip())
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -925,7 +928,7 @@ def daemon_prereqs(acos_bin, apk, kind):
         pasta = (os.environ.get("ACOS_SPIKE_NET_PASTA")
                  or os.environ.get("ACOS_NET_PASTA"))
         if not pasta:
-            candidates = [REPO / "libexec/pasta", Path("/home/user/acos/libexec/pasta")]
+            candidates = [REPO / "libexec/pasta", MAIN_ROOT / "libexec/pasta"]
             pasta = next((str(p) for p in candidates if p.is_file()), None)
             if not pasta:
                 pasta = shutil.which("pasta")

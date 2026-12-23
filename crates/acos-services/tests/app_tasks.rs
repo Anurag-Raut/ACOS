@@ -230,10 +230,12 @@ fn remove_task_resumes_the_lower_task_in_the_same_process() {
     atms.ams.tasks.push(Task {
         id: 10,
         activities: vec![lower],
+        ..Task::default()
     });
     atms.ams.tasks.push(Task {
         id: 11,
         activities: vec![upper],
+        ..Task::default()
     });
     atms.pending_lifecycle_calls.clear();
 
@@ -285,6 +287,7 @@ fn remove_task_destroys_a_multi_process_task_without_a_stray_resume() {
     atms.ams.tasks.push(Task {
         id: 20,
         activities: vec![bottom, top],
+        ..Task::default()
     });
     atms.pending_lifecycle_calls.clear();
 
@@ -331,10 +334,12 @@ fn remove_task_of_a_background_task_resumes_nothing() {
     atms.ams.tasks.push(Task {
         id: 40,
         activities: vec![background],
+        ..Task::default()
     });
     atms.ams.tasks.push(Task {
         id: 41,
         activities: vec![foreground],
+        ..Task::default()
     });
     atms.pending_lifecycle_calls.clear();
 
@@ -387,10 +392,12 @@ fn remove_task_finds_a_live_activity_below_a_finished_top_entry() {
     atms.ams.tasks.push(Task {
         id: 50,
         activities: vec![lower, dead],
+        ..Task::default()
     });
     atms.ams.tasks.push(Task {
         id: 51,
         activities: vec![upper],
+        ..Task::default()
     });
     atms.pending_lifecycle_calls.clear();
 
@@ -432,10 +439,12 @@ fn remove_task_clears_result_links_into_the_removed_task() {
     atms.ams.tasks.push(Task {
         id: 30,
         activities: vec![caller, callee],
+        ..Task::default()
     });
     atms.ams.tasks.push(Task {
         id: 31,
         activities: vec![other],
+        ..Task::default()
     });
     {
         let record = atms
@@ -516,10 +525,12 @@ fn remove_task_cancels_a_cross_task_result() {
     atms.ams.tasks.push(Task {
         id: 60,
         activities: vec![caller],
+        ..Task::default()
     });
     atms.ams.tasks.push(Task {
         id: 61,
         activities: vec![child],
+        ..Task::default()
     });
     {
         let record = atms
@@ -591,14 +602,17 @@ fn remove_task_drops_a_background_cross_task_result_without_resuming_or_stealing
     atms.ams.tasks.push(Task {
         id: 70,
         activities: vec![caller],
+        ..Task::default()
     });
     atms.ams.tasks.push(Task {
         id: 71,
         activities: vec![child],
+        ..Task::default()
     });
     atms.ams.tasks.push(Task {
         id: 72,
         activities: vec![foreground],
+        ..Task::default()
     });
     {
         let record = atms
@@ -668,14 +682,17 @@ fn remove_task_never_resumes_a_destroyed_cross_task_caller() {
     atms.ams.tasks.push(Task {
         id: 80,
         activities: vec![caller],
+        ..Task::default()
     });
     atms.ams.tasks.push(Task {
         id: 81,
         activities: vec![child],
+        ..Task::default()
     });
     atms.ams.tasks.push(Task {
         id: 82,
         activities: vec![foreground],
+        ..Task::default()
     });
     {
         let record = atms

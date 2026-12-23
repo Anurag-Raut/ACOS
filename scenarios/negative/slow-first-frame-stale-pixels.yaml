@@ -1,0 +1,43 @@
+# slow-first-frame negative twin: after the tap, the pixels are the second
+# screen (green). This scenario claims the first screen's red, so it must fail
+# with ASSERTION_FAILED. A pass here means a stale frame was bound to a new tree.
+version: 1
+name: slow-first-frame-stale-pixels
+description: >-
+  Negative: claims the first screen's pixels after the second screen opened.
+app: fixtures/build/apps/slow-first-frame.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+  - screenshot
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.slowfirstframe/.MainActivity
+      clear_state: true
+  - tap:
+      selector: {text: {exact: "Open second"}}
+  - assert_region:
+      x: 520
+      y: 900
+      w: 40
+      h: 20
+      hash: "85ad4aaa5810afbf1fe6370cbb6c61ed0e252be9cbf43d64fb9f13f39b1b897c"
+  - assert_text:
+      selector: {text: {exact: "Second screen"}}
+      text: {exact: "Second screen"}
+  - assert_no_crash: {}

@@ -1,7 +1,7 @@
 # RELGATE2 — v0.3.0 release gate, TIMING half
 
 Worktree `/home/user/.t3/worktrees/acos/t3-c216e10c-9ee2c3262751508a`, branch
-`relgate2` from `rel-030` (RC **`169bfa5e`**, version 0.3.0: RELGATE1 correctness
+`relgate2` from `rel-030` (RC **`ea1bf366`**, version 0.3.0: RELGATE1 correctness
 evidence + the refapp-lesson two-Back fix). No code was changed; this directory is
 evidence only. Parent record: `results/release/v0.3.0-gate/correctness/SUMMARY.md`
 (RELGATE1, correctness half).
@@ -71,7 +71,7 @@ because of three rows that cannot be classified; none of them is a false pass:
 | arm | source | version | `acos` sha256 |
 |---|---|---|---|
 | A | tag `v0.2.2` (ce14b888), `git archive` → `.cache/rg2/v022-src`, own target dir | `acos 0.2.2` | `5bc0904a6646b6988d911ba80c50a6a72278cb438f82252e1bb9d609ff3edd8c` |
-| B | `rel-030` HEAD `169bfa5e` in this worktree (`.cache/rg2-target`) | `acos 0.3.0` | `9f7b8c5d5dbe6d0dc0f5ae3b23e745bb01dc735808a8e83ec8385166210820b4` |
+| B | `rel-030` HEAD `ea1bf366` in this worktree (`.cache/rg2-target`) | `acos 0.3.0` | `9f7b8c5d5dbe6d0dc0f5ae3b23e745bb01dc735808a8e83ec8385166210820b4` |
 
 Driver `02-ab/run-ab.sh` (interleaved **per rep**: A latency+cold, A memory, B
 latency+cold, B memory — 12 lock acquisitions of `--exclusive` +
@@ -180,7 +180,7 @@ over 8 traversal(s)/0 ms … reason: placeholder-content`. Both reproduce on the
 post-reboot run (`01-matrix-postreboot/`), both are *errors*, never passes, and
 the expectation pin correctly refuses them (class `harness`, "a negative that
 fails for another reason proves nothing"). RELGATE1 recorded both as passing at
-`f162b2d9` with the same scenario (`04-scenarios-table.md`, launch
+`7ab60488` with the same scenario (`04-scenarios-table.md`, launch
 `bound: content-stable, elapsed_ms 353`), so the outcome depends on how much wall
 time the 8 traversals take: on a busy host the app's first frame arrives inside
 the sampling window; on this quiet host the 8 traversals cost ~0 ms and the

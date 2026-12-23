@@ -1,4 +1,4 @@
-# MPROC7 status (branch `mproc7`, base `mproc5c` @ `a3ff535b`)
+# MPROC7 status (branch `mproc7`, base `mproc5c` @ `28c8ec69`)
 
 **Every launch flavour in this brief is now a host-built `ClientTransaction`
 delivered on the existing transport, the way system_server does it

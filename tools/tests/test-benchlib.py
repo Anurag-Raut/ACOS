@@ -1356,6 +1356,28 @@ def test_churn_sampler_window_and_extras_compat():
            s.extras, [str(slice_dir / "run-5.scope")])
 
 
+def test_prune_screens_survives_parallel_agents():
+    import threading
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        errors = []
+
+        def agent(tag):
+            try:
+                for i in range(200):
+                    (root / ("%s-%d.png" % (tag, i))).write_bytes(b"x")
+                    bl.prune_screens(root, keep=2)
+            except Exception as exc:
+                errors.append(repr(exc))
+
+        threads = [threading.Thread(target=agent, args=(t,)) for t in "abcde"]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        check("prune_screens parallel agents", not errors, errors[:1])
+
+
 def test_prune_screens_caps_per_task_pngs():
     """TEETH: an unbounded per-task PNG dir is capped to --keep-screens."""
     with tempfile.TemporaryDirectory() as d:

@@ -1,15 +1,15 @@
 # FB5 — session hygiene, status list, absolute-path rule, per-rung ms, SERVELEAK3 follow-ups
 
 Track FB5 (owner priority: agent feedback). Branch `fb5-session-hygiene` in
-`.cache/wt-sl3`, cut from `serve-leak-3` (d624bc8, SERVELEAK3, **not modified**)
-and merged with `52beccf` (int-021, the v0.2.1 candidate).
+`.cache/wt-sl3`, cut from `serve-leak-3` (fbac7ce, SERVELEAK3, **not modified**)
+and merged with `42f9cce` (int-021, the v0.2.1 candidate).
 
 Evidence: `.cache/fb5/logs/` (live MCP transcript, both smoke runs),
 `.cache/fb5/gates-*.json`, `.cache/fb5/gate-art/<scenario>/`.
 
 ## 1. The merge
 
-`git merge --no-edit 52beccf` reported **one** conflicted file,
+`git merge --no-edit 42f9cce` reported **one** conflicted file,
 `crates/acos-cli/src/engine/art.rs` (two hunks). Both were kept, semantically:
 
 | hunk | serve-leak-3 side | int-021 side | resolution |
@@ -189,7 +189,7 @@ weakened and not touched.
 
 ## FB5b — fixes for the review above (idle-expiry ownership)
 
-Commits on `fb5-session-hygiene`: `17540cc` (fixes + tests), plus the
+Commits on `fb5-session-hygiene`: `3ff1580` (fixes + tests), plus the
 serveleak2 test follow-up. Evidence: `.cache/fb5b/logs/live.log`,
 `.cache/fb5b/logs/two-instance.log`, `.cache/fb5b/gates-*.json`,
 `.cache/fb5/cargo-test-fb5b.log`.

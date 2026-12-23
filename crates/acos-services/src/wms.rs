@@ -169,6 +169,7 @@ pub struct WmsState {
     /// The real compositor layer behind each `acos-wm` window surface handle
     /// (W5). Populated on the first `relayout` of a window.
     pub surface_layers: std::collections::HashMap<u64, SurfaceLayerBinding>,
+    added_ns: std::collections::HashMap<WindowId, i64>,
     /// Where an IME show/hide signals that it queued the app-visible insets
     /// callbacks (see [`crate::DeliveryWake`]).
     ///
@@ -231,6 +232,7 @@ impl WmsState {
             frames_published: 0,
             input: crate::input::InputDispatcher::new(),
             surface_layers: std::collections::HashMap::new(),
+            added_ns: std::collections::HashMap::new(),
             wake: None,
         }
     }
@@ -343,6 +345,7 @@ impl WmsState {
             if let Some(compositor) = self.compositor.clone() {
                 self.destroy_surface_layer(window, &compositor);
             }
+            self.added_ns.remove(&window);
             self.input.remove_window(window);
         }
         let windows = self.wm.close_session(session);
@@ -446,6 +449,26 @@ impl WmsState {
     #[must_use]
     pub const fn display(&self) -> DisplaySpec {
         self.wm.display
+    }
+
+    /// EMU: change the live display density (`wm density`). Same pixel frame,
+    /// new `densityDpi`/`density`, density-derived config status-bar strip and
+    /// `DisplayFacts::density_dpi`.
+    pub fn set_density(&mut self, density_dpi: u32) -> DisplaySpec {
+        let display = self.wm.display.with_density(density_dpi);
+        self.wm.display = display;
+        self.facts.density_dpi = display.density_dpi as i32;
+        display
+    }
+
+    /// EMU: set (or clear) the live display locale (`wm set-locale`).
+    pub fn set_locale(&mut self, locale: Option<String>) {
+        self.wm.set_locale(locale);
+    }
+
+    #[must_use]
+    pub fn locale(&self) -> Option<&str> {
+        self.wm.locale()
     }
 
     /// Set or update the multi-window bounds and windowing mode of `task_id`
@@ -652,8 +675,14 @@ impl WmsState {
         params: LayoutParams,
         requested_visible_types: i32,
     ) -> WmResult<AddWindowResult> {
-        self.wm
-            .add_to_display_as_user(session, window, params, requested_visible_types)
+        let added = self
+            .wm
+            .add_to_display_as_user(session, window, params, requested_visible_types)?;
+        if added.result == acos_wm::wms::ADD_OKAY {
+            self.added_ns
+                .insert(added.window, crate::display_events::now_ns());
+        }
+        Ok(added)
     }
 
     /// `IWindowSession.addToDisplayAsUser` (VM transport's current session).
@@ -748,6 +777,7 @@ impl WmsState {
     pub fn remove_for(&mut self, session: SessionId, window: WindowId) -> WmResult<()> {
         self.check_session_window(session, window)?;
         self.wm.remove(window)?;
+        self.added_ns.remove(&window);
         self.input.remove_window(window);
         // The remaining windows' `z` are relative stack positions and just
         // shifted; a stale one would route a touch to the wrong window.
@@ -859,6 +889,44 @@ impl WmsState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.set_layer_hidden(binding.handle, !visible)
+    }
+
+    /// The producer frame number of the newest UI buffer C1 stores for `window`
+    /// and composites, or `None` when it has none or is hidden. The layer comes
+    /// from the window's surface binding, because `placement.z` is only
+    /// republished on `relayout` and goes stale when another window is removed.
+    #[must_use]
+    pub fn window_stored_frame(
+        &self,
+        window: WindowId,
+        state: &crate::surface_client::SurfaceState,
+    ) -> Option<u64> {
+        let surface_handle = self.wm.windows.get(&window)?.surface_handle?;
+        let root = self.surface_layers.get(&surface_handle)?.handle;
+        if state.layer(root)?.hidden {
+            return None;
+        }
+        let layer = state.window_ui_layer(root).filter(|layer| !layer.hidden)?;
+        let buffer = layer.latest.as_ref()?;
+        (buffer.frame_number > 0 && buffer.width > 0 && buffer.height > 0)
+            .then_some(buffer.frame_number)
+    }
+
+    /// The windows of Guest App Process `tag`. A session whose process was never
+    /// recorded belongs to the primary process.
+    #[must_use]
+    pub fn process_windows(&self, tag: u32) -> Vec<WindowId> {
+        self.sessions
+            .values()
+            .filter(|entry| entry.process.unwrap_or(0) == tag)
+            .flat_map(|entry| self.session_windows(entry.id))
+            .collect()
+    }
+
+    /// Monotonic time `window` was added (0 when unknown).
+    #[must_use]
+    pub fn window_added_ns(&self, window: WindowId) -> i64 {
+        self.added_ns.get(&window).copied().unwrap_or(0)
     }
 
     /// `IWindowSession.finishDrawing`: records the drawing callback. It does
@@ -1550,5 +1618,41 @@ mod tests {
         assert_eq!(st.current_animator_scale(), 1.0);
         assert!(st.has_navigation_bar(0));
         assert!(st.is_in_touch_mode(0));
+    }
+
+    #[test]
+    fn live_locale_and_density_update_display_state() {
+        let mut st = WmsState::new_with_insets(InsetsMode::Carve);
+        assert_eq!(st.locale(), None);
+        assert_eq!(st.display().density_dpi, 420);
+        assert_eq!(st.facts.density_dpi, 420);
+
+        let dense = st.set_density(320);
+        assert_eq!(dense.density_dpi, 320);
+        assert_eq!(st.display().density_dpi, 320);
+        assert_eq!(st.facts.density_dpi, 320);
+        let cfg = st.wm.merged_configuration();
+        assert_eq!(cfg.global.density_dpi, 320);
+        assert_eq!(cfg.global.screen_width_dp, 540);
+        assert_eq!(cfg.global.screen_height_dp, 1200);
+
+        st.set_density(420);
+        assert_eq!(st.display().density_dpi, 420);
+        assert_eq!(st.facts.density_dpi, 420);
+        assert_eq!(st.wm.merged_configuration().global.density_dpi, 420);
+
+        st.set_locale(Some("ar-EG".to_string()));
+        assert_eq!(st.locale(), Some("ar-EG"));
+        let cfg = st.wm.merged_configuration();
+        assert_eq!(cfg.global.locale_list.as_deref(), Some("ar-EG"));
+        assert!(cfg.global.user_set_locale);
+        assert_eq!(cfg.global.screen_layout & 0xc0, 0x80, "RTL layout direction");
+
+        st.set_locale(None);
+        assert_eq!(st.locale(), None);
+        let cfg = st.wm.merged_configuration();
+        assert_eq!(cfg.global.locale_list.as_deref(), Some("en-US"));
+        assert!(!cfg.global.user_set_locale);
+        assert_eq!(cfg.global.screen_layout, REFERENCE_SCREEN_LAYOUT);
     }
 }

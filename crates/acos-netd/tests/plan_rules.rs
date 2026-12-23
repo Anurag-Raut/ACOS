@@ -283,6 +283,65 @@ fn session_shim_configures_then_execs_and_fails_closed() {
     assert!(shim.contains("no-veth") && shim.contains("no-default-route"));
 }
 
+/// Throughput caps compose with `netem` and stay per-session: downlink `tbf`
+/// on the relay veth, uplink `tbf` on the session's own veth peer.
+#[test]
+fn speed_caps_are_per_session_and_compose_with_delay() {
+    let a = net(1);
+    let rules = plan::down_shaping_rules(&a, 512, 0, 0, 0);
+    assert_eq!(rules.len(), 1, "{rules:?}");
+    assert!(
+        rules[0].starts_with("tc qdisc replace dev acosv1 root handle 1: tbf rate 512kbit burst "),
+        "{}",
+        rules[0]
+    );
+    assert!(
+        !rules[0].contains("acosv2"),
+        "shaping is per session: {}",
+        rules[0]
+    );
+    let combined = plan::down_shaping_rules(&a, 512, 120, 10, 2);
+    assert_eq!(combined.len(), 2, "{combined:?}");
+    assert!(combined[0].contains("root handle 1: tbf"));
+    assert_eq!(
+        combined[1],
+        "tc qdisc replace dev acosv1 parent 1:1 handle 10: netem delay 120ms 10ms loss 2%"
+    );
+    assert_eq!(
+        plan::netem_child_clear_rule(&a),
+        "tc qdisc del dev acosv1 parent 1:1 handle 10:"
+    );
+    let delay_only = plan::down_shaping_rules(&a, 0, 120, 10, 2);
+    assert_eq!(delay_only, vec![plan::netem_rule(&a, 120, 10, 2)]);
+    assert!(plan::down_shaping_rules(&a, 0, 0, 0, 0).is_empty());
+    let up = plan::up_shaping_rule(&a, 4242, 256);
+    assert!(
+        up.starts_with("nsenter -t 4242 -n -- tc qdisc replace dev acoss1 root handle 1: tbf rate 256kbit "),
+        "{up}"
+    );
+    assert_eq!(
+        plan::up_clear_rule(&a, 4242),
+        "nsenter -t 4242 -n -- tc qdisc del dev acoss1 root"
+    );
+    let req = Request::Speed {
+        session: "a".into(),
+        down_kbps: 512,
+        up_kbps: 256,
+    };
+    match proto::decode_request(&proto::encode(&req)).expect("speed request") {
+        Request::Speed {
+            session,
+            down_kbps,
+            up_kbps,
+        } => {
+            assert_eq!(session, "a");
+            assert_eq!(down_kbps, 512);
+            assert_eq!(up_kbps, 256);
+        }
+        other => panic!("wrong request: {other:?}"),
+    }
+}
+
 /// The wire format round-trips, and a failure code is explicit, not a silent
 /// success.
 #[test]

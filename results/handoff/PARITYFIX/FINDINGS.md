@@ -1,6 +1,6 @@
 # PARITYFIX — F1 and F2 resolved from the PARITY1 findings
 
-Branch `parityfix` = `parity1` (`4a9cf841`) + `modules` (`11ea5019`) merge + this
+Branch `parityfix` = `parity1` (`fcb03e46`) + `modules` (`380d5b84`) merge + this
 work. Phone **not attached** (`adb devices` empty at start and end), so no live
 replay was possible and no app was installed on or removed from the phone.
 

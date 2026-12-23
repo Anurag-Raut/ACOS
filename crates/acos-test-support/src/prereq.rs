@@ -141,11 +141,46 @@ extern "C" fn summary_hook() {
     let count = SKIPPED.load(Ordering::SeqCst);
     if count > 0 {
         eprintln!(
-            "SKIP SUMMARY: {count} test(s) skipped in this process because \
-             {} is set; the default path must show 0.",
+            "SKIP SUMMARY: {count} test(s) skipped in this process ({} or a private \
+             reference app that is absent); a full run must show 0.",
             active_opt_out()
         );
     }
+}
+
+/// The directory that holds the maintainers' private reference app.
+pub const REFAPP_ENV: &str = "ACOS_REFAPP_DIR";
+
+/// `file` of the private reference app, from `$ACOS_REFAPP_DIR` or
+/// `<checkout>/.cache/refapp`. See [`private_path`].
+pub fn refapp_file(file: &str, test: &str) -> Option<PathBuf> {
+    let dir = std::env::var_os(REFAPP_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::repo_root().join(".cache/refapp"));
+    private_path(dir.join(file), test)
+}
+
+/// `path` when it exists: an input that belongs to the private reference app.
+///
+/// The app is not published. Without `$ACOS_REFAPP_DIR`, a missing path is a
+/// printed, counted skip. With the variable set, it fails the test.
+pub fn private_path(path: PathBuf, test: &str) -> Option<PathBuf> {
+    if path.exists() {
+        return Some(path);
+    }
+    assert!(
+        std::env::var_os(REFAPP_ENV).is_none(),
+        "FAIL {test}: {REFAPP_ENV} is set but {} is missing",
+        path.display()
+    );
+    let count = SKIPPED.fetch_add(1, Ordering::SeqCst) + 1;
+    install_summary();
+    eprintln!(
+        "SKIP {test}: private reference app input {} is absent and {REFAPP_ENV} is not set \
+         [skip #{count} in this process]",
+        path.display()
+    );
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +273,28 @@ mod tests {
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn a_missing_private_input_skips_with_a_count_and_fails_when_required() {
+        let _env = env_lock();
+        let saved = std::env::var_os(REFAPP_ENV);
+        let missing = PathBuf::from("/nonexistent/acos-private-input");
+        std::env::remove_var(REFAPP_ENV);
+        let before = skipped_count();
+        let skipped = private_path(missing.clone(), "private");
+        let after = skipped_count();
+        let present = private_path(crate::repo_root(), "private");
+        std::env::set_var(REFAPP_ENV, "/nonexistent");
+        let required = std::panic::catch_unwind(|| private_path(missing, "private"));
+        match saved {
+            None => std::env::remove_var(REFAPP_ENV),
+            Some(value) => std::env::set_var(REFAPP_ENV, value),
+        }
+        assert_eq!(skipped, None);
+        assert_eq!(after, before + 1);
+        assert!(present.is_some());
+        assert!(required.is_err());
     }
 
     /// The opt-out is an explicit, spelled-out value; anything else (including

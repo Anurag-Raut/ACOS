@@ -31,7 +31,7 @@ export PATH="/opt/acos-iso/bin:$PATH"
 export ACOS_CGROUP_ROOT="$CGROUP_ROOT"
 export ACOS_CGROUP_BASE="$BASE"
 export ACOS_METRICS_ISOLATION=container
-export HOME="${HOME:-/home/user}"
-export ACOS_FONT_DIR="${ACOS_FONT_DIR:-/home/user/acos/.cache/boot/android-34/fonts}"
+export HOME="${HOME:?set HOME to the Host home}"
+export ACOS_FONT_DIR="${ACOS_FONT_DIR:?set ACOS_FONT_DIR, see run.sh}"
 
 exec setpriv --reuid="$UID_NUM" --regid="$GID_NUM" --clear-groups -- "$@"

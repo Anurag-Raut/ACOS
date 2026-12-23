@@ -136,7 +136,7 @@ scenario `type:` step runs through `acos_verify` and does work.
 
 **Find a control by `content_desc`.** `acos_observe_tree` returns `text` **and**
 `content_desc` per node; icon buttons usually carry their name only in
-`content_desc` (for example `Search Japanese dictionary`). Select it in a
+`content_desc` (for example `Search the dictionary`). Select it in a
 scenario with `selector: {content_desc: {contains: Search}}`, or hand the label
 to `acos_tap {"text": ...}` (text or content-desc), or tap the centre of the
 node's `bounds` with `x`/`y`. Never read a coordinate off a PNG: PNG space is
@@ -242,7 +242,7 @@ doctor -> inspect -> launch -> observe_tree -> tap/text/key/swipe -> logs -> fil
    and still keeps `tree_path`. Before the app has a window the reply is
    `unsupported` with `details.reason = "not_ready"` — never an empty tree.
 5. **Act.** `acos_tap {"text": "Increment"}` (preferred),
-   `acos_tap {"content_desc": "Search Japanese dictionary"}`,
+   `acos_tap {"content_desc": "Search the dictionary"}`,
    `acos_tap {"id": "inc"}`, `acos_tap {"x":.., "y":..}`,
    `acos_key {"code": "back"}`, `acos_text {"text": "hello"}` (types into the
    focused editor — the same guest `type_text` command a scenario `type` step
@@ -429,7 +429,7 @@ search flow no longer has to become a scenario. In four calls:
 
 ```
 1. acos_observe_tree                      # read the field's name from the tree
-2. acos_tap {"content_desc": "Search Japanese dictionary"}
+2. acos_tap {"content_desc": "Search the dictionary"}
 3. acos_text {"text": "kayou"}
 4. acos_observe_tree                      # the query is in the field, results below
 ```
@@ -437,7 +437,7 @@ search flow no longer has to become a scenario. In four calls:
 * **Pick the field by `content_desc`, not by `text`.** A React Native
   `TextInput` reports its *placeholder* as `text` (AOSP's accessibility mapping
   takes the hint when the field is empty) and keeps the accessibility label in
-  `content_desc`. So `acos_tap {"text": "Search Japanese dictionary"}` is
+  `content_desc`. So `acos_tap {"text": "Search the dictionary"}` is
   `ELEMENT_NOT_FOUND` while `acos_tap {"content_desc": "..."}` hits the field —
   the same value works in a scenario selector.
 * **Tap first, then type.** Typing goes to the focused editor. The tap's
@@ -549,7 +549,7 @@ acos observe --tree --apk fixtures/build/apps/counter.apk --json         # one-s
 acos observe --screenshot out/counter.png --json
 acos tap --text Increment --json
 acos tap --id inc --json
-acos tap --content-desc "Search Japanese dictionary" --json
+acos tap --content-desc "Search the dictionary" --json
 acos tap 100 400 --json
 acos key back --json
 acos swipe 540 1800 540 600 --duration-ms 300 --json
@@ -567,6 +567,8 @@ acos session long-press --id longclick --duration-ms 700 --json
 acos session key back --settle content --json          # names or numeric codes (67 = DEL)
 acos session net offline --session s_cli --json
 acos session net status --session s_cli --json
+acos session net speed --session s_cli --preset edge --json
+acos session net speed --session s_cli --down-kbps 512 --up-kbps 256 --json
 acos type --text "Ada" --json                     # focused editor only
 acos logs --tag AcosCounter --min-priority I --json
 acos session list --json
@@ -705,7 +707,9 @@ A step is a **one-key map**. Valid keys:
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) — unsupported on ART (`environment: false`; use `service_ctl` `network`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` — unsupported on ART (`environment: false`; use `service_ctl` `system.permissions`) |
 | `set_theme` | `theme: light\|dark` — sets Android night mode (`Configuration.uiMode`) live through the same `ActivityThread` configuration-change path as `rotate`: an Activity that declares `android:configChanges="uiMode"` gets `onConfigurationChanged`; one that does not is recreated with state restored. All non-finishing activities in the process are updated. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND` (no system night setting). To launch already dark, set the scenario's top-level `theme: dark` (or `acos_launch {theme}` / `acos launch --theme dark`). |
-| `set_locale` / `set_density` / `set_time` | `locale` / `density_dpi` / `timestamp` — unsupported on ART (`UNSUPPORTED_BACKEND`, `capability: environment`) |
+| `set_locale` | `locale` (BCP-47-ish, e.g. `fr-FR`, `ar-EG`, `pt_BR`; underscores normalize to `-`) — live display locale on ART: updates `LocaleList` and `userSetLocale`, resolves app resources by locale qualifier, sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED` through the real `ActivityThread` configuration path. Activities declaring `android:configChanges="locale\|layoutDirection"` get `onConfigurationChanged`; others relaunch with state restored. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. Also `service_ctl: {module: ui, op: set_locale, args: {locale: fr-FR}}`. |
+| `set_density` | `density_dpi` (72..1000) — live display density on ART: updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, density-dependent dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp` and `screenLayout`. Activities declaring `android:configChanges="density\|screenSize\|smallestScreenSize\|screenLayout"` get `onConfigurationChanged`; others relaunch with state restored. Refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. Also `service_ctl: {module: ui, op: set_density, args: {density_dpi: 320}}`. |
+| `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` — sets the per-session guest wall clock and/or time zone on ART through `system.time` (`real`, hot): attaches the module live when detached, applies `set_timezone {tz}` when given, then `set_time {timestamp_ms}`; guest-side failure refuses the step (`GUEST_TIME_FAILED`, `INVALID_ARGUMENT`). See the time-zone and guest-clock note below. |
 | `service_ctl` | `module`, `op` (`attach`/`detach`/a module control op), optional `profile`+`config` (attach), `args` (control arguments), `expect` (a JSON subset the reply must contain — this is what makes the op an assertion) |
 | `dev_server` | `op` (`start`\|`edit`\|`wait_serves`\|`fast_refresh`\|`reload`\|`dev_menu`\|`stop`) — drives a run-owned host Metro server for a React Native dev loop (`needs_env: [pasta, metro]`); `start` copies `project`, opens the relay host-loopback opt-in (`expose_to_guest`, default `true`), optionally writes the app's `debug_http_host = localhost:<port>` before the guest boots (`debug_http_host: true`, must precede `launch`), and waits for `/status`; `edit` edits only the copy; `fast_refresh` (default) waits for Metro to serve the edit for `/hot` delivery; `reload` sends best-effort `POST /reload`; `dev_menu` opens the RN dev menu without a shake (Metro `/message` broadcast `devMenu`; fails when no React Native app is connected, or when the peer probe could not tell); `stop` terminates Metro and deletes the copy (also enforced automatically on every exit path, failure, or timeout) |
 | `assert_js_error` | the React Native JS error (redbox / LogBox / `ExceptionsManager`) in scope: `name` (exact), `message` (substring), `file` (frame file suffix) + `line`, `symbolicated`; or `none: true` (no error, e.g. after a fix + reload — usually with `since_previous_step: true`, or `since_last_js_assert: true` when the fix spans several steps); or `bundle_unreachable: true`. Optional `timeout_ms` (counted from the start of the step, its first log fetch included) waits until the whole assertion holds, source frame included; no read starts after it, and evidence completed later never passes the step (without it, one read). An unreachable bundle fails a JS-error assertion as `BUNDLE_UNREACHABLE` (blocked), never as a JS fail. When the screen and a log line fetched after it was read disagree on whether the bundle failure or the JS error came last, every form fails with `order unknown` (`ASSERTION_FAILED`); with `timeout_ms` the step reads again first. A blank/placeholder (non-meaningful) frame is no screen evidence: `none: true` never passes on it (`NO_FRESH_FRAME`; with `timeout_ms` the step reads again first), while log evidence is judged as usual |
@@ -745,6 +749,28 @@ A step that declares `requires_services` is `unsupported` (with
 `details.module`) when the module is `off`; ACOS never runs an assertion against
 behaviour the session does not have. The scenario `services:` block needs
 `--engine art`; the Rust VM refuses it.
+
+With `security.keystore` omitted (no spec, no inherited `ACOS_ART_KEYSTORE`),
+the module stays `off` with a lightweight `AndroidKeyStore` first-use provider
+hook and zero vault, file, crypto or owner work. The first authenticated
+`acos.keystore` transaction from a real `KeyStore` or provider-first
+`KeyGenerator`/`KeyPairGenerator`/`SecretKeyFactory`/`KeyFactory` use attaches
+`security.keystore: real` once, reports `auto: first security.keystore
+transaction` on success and failure verdicts, and includes
+`SECURITY_LEVEL_SOFTWARE` in status/report details without exposing any Host
+vault path. Explicit `real` (or inherited enabling values `on|1|software`)
+attaches eagerly; explicit `off` (or inherited disabling/unknown non-empty
+values) installs no host `acos.keystore` node and keeps the honest
+`AndroidKeyStore not found` diagnostic breadcrumb.
+
+With `media.session` omitted (no spec, no manual attach), the module stays
+`off` with a lightweight `ISessionManager.createSession` first-use hook and
+zero session state. The first valid authenticated `createSession` transaction
+attaches `media.session: scripted` once, reports `auto: first media.session
+transaction`, and validates the `packageName` claim against the calling UID.
+Malformed wire shapes or unrelated calls leave it `off`; explicit specs
+(including `off`), manual attach and detach always win. See the separate
+first-use measurements in the `gms` section below.
 
 **Driving a scripted module mid-run (`service_ctl`).** `service_ctl` is the
 scenario spelling of `acos_services {op: attach|detach}` and
@@ -920,6 +946,15 @@ senders ignore it) and delivers the merged activity/broadcast/service intent.
 `service_ctl set_location` reports `pending_intent_fires`. Full scenario:
 `scenarios/location-pending-intent.yaml`.
 
+**Default fix.** On attach, `location` sets a default fix on every provider
+(`gps`, `network`, `fused`, `passive`) at the Googleplex (`37.4220, -122.0841`,
+accuracy 4.0), like the stock Android emulator. `getLastLocation`,
+`getCurrentLocation`, and new listener registrations receive it without
+`set_location`. `config.initial: {lat, lng, ...}` replaces the
+default; `config.initial: "none"` or `null` starts with no fix. `reset` clears
+delivered fixes and the geocoder script and restores the attach-time fix
+(default, `config.initial`, or no fix).
+
 A `PendingIntent` a module fires (a notification `tap`, a location fix) is a
 real `IIntentSender.send`: a **mutable** sender's fill-in is merged and
 delivered, an `FLAG_IMMUTABLE` sender's is ignored and named on the evidence
@@ -937,9 +972,12 @@ round-trip the app's own records, and **nothing executes** on its own. Calling
 refused with `SERVICE_MODULE_REJECTED`.
 
 **`system.jobs` (`off` / `scripted`, `hot` attach).** Owns `jobscheduler` and
-`alarm`. There is **no `real` timer thread and no virtual clock / guest clock
-shifting**: nothing runs unless the agent triggers it (`run` / `fire`), and
-`canScheduleExactAlarms()` stays `true` (reported in `status`).
+`alarm`. There is **no `real` timer thread and no virtual clock**, and
+`system.jobs` never shifts the guest clock itself: nothing runs unless the agent triggers it (`run` / `fire`), and
+`canScheduleExactAlarms()` stays `true` (reported in `status`). When
+`system.time` has shifted the guest wall clock, `due`, `early_by_ms` and the
+repeating re-arm of RTC alarms use the shifted clock; elapsed-realtime alarms and
+job times do not change.
 
 | control op | arguments | effect |
 |---|---|---|
@@ -989,7 +1027,7 @@ the six stock zero extras, `seq=1`). Example:
 - JobScheduler backoff (`linear`/`exponential`, 10 s floor, 5 h cap) is
   bookkeeping only (`attempt`, `reschedule_in_ms`, `eligible_at_ms` updated in
   `list` and `events`); WorkManager retry/backoff uses real wall time (10 s
-  minimum) because the guest clock is never shifted.
+  minimum), and `system.time` does not shorten it.
 
 `launch.activity` takes the same component spellings Android does, expanded
 before the launch gate runs: `com.example.app/.MainActivity` (a real
@@ -1299,6 +1337,165 @@ same offset the input channel applies. `screenshot: true` lands under the
 session's artifacts (`<artifacts>/screenshots/`), so it is reachable from any cwd.
 On a placeholder frame (window exists, app content never mounted) the answer is
 `NO_FRESH_FRAME`, never a splash PNG presented as the app.
+
+### Google Play services / scripted FCM (`gms`)
+
+`gms` is `off` by default and costs nothing then: no synthetic package, UID, SEND grant, Messenger node, connection, broadcast hook, process, timer or implicit attach. Absence stays the default; an app that probes absent Google Play services raises the informational `gms_probed` prompt (`none_required`) and ACOS never attaches `gms` automatically. Attach it explicitly at launch (`acos_launch {"apk": "...", "services": [{"id": "gms", "profile": "scripted", "config": {"fcm": {"token": "acos-test-token"}}}]}`) or hot (`acos_services {"op": "attach", "id": "gms", "profile": "scripted"}`).
+
+`stub` installs the same synthetic package, SEND reservation and service, but every FCM request returns top-level `unsupported:true`, and `set_token`/`push` are refused. `scripted` serves the configured token reply, delivery acknowledgements and data-only push. Both attach profiles install an unsigned synthetic `com.google.android.gms` (versionCode `230000000`, targetSdk 34) with `com.google.android.c2dm.permission.SEND` reserved and granted only to that package, plus the exported service `com.google.android.gms.fcm.AcosFcmService` for `com.google.android.c2dm.intent.REGISTER`. It is not real Google Play services, never claims a Google signature (`spoofed_signature:false`; `isGooglePlayServicesAvailable` stays `9`), and an attached profile is labelled `gms:scripted(fcm)` or `gms:stub(fcm)` in the module report and verdict note; `off` has no attached label. Detach removes only the owned package, grant, node, bindings and pending state.
+
+| control op | arguments | effect |
+|---|---|---|
+| `status` | none | profile, `label`, `synthetic_package`, `version_code`, `service`, `fcm.token_set`, `pushes`, `pending_acks`, `rejected_acks`, `spoofed_signature:false`; never prints a token |
+| `set_token` | `{token}` | scripted only; validates a non-empty token (at most 4096 UTF-8 bytes) and returns status; refused on stub and off |
+| `push` | `{data:{string:string}, from?, message_id?}` | scripted only; closed schema, data capped at 4096 UTF-8 bytes, unknown/reserved protocol keys rejected; queues a data-only `com.google.android.c2dm.intent.RECEIVE` from the synthetic GMS sender and returns `{matched, package, message_id}` |
+
+```
+acos_service_ctl {"module": "gms", "op": "status"}
+acos_service_ctl {"module": "gms", "op": "set_token", "args": {"token": "acos-test-token"}}
+acos_service_ctl {"module": "gms", "op": "push", "args": {"data": {"alpha": "one"}, "message_id": "msg-1"}}
+```
+
+**Permission boundary and no cold start.** `push` sends from the synthetic GMS UID holding SEND to the primary package. Only eligible receivers in the live running app process are queued: exported receivers whose required permission the synthetic GMS holds (or that require none). Private receivers and receivers requiring another permission stay at zero, a denied receiver or failed enqueue counts zero, and `matched` counts only transactions actually queued for this push. `push` never starts a stopped process, service or app; a push with no eligible delivery returns `matched: 0` and records no pending ack ID. Pending IDs are capped at 64 entries, bound to their target UID and package, and cleared on detach or target death; a duplicate pending ID is rejected before dispatch.
+
+**Unconfigured token.** Omitting `fcm.token` leaves the token unset (`fcm.token_set: false`); a `what=1` token request answers nested `data.error: "SERVICE_NOT_AVAILABLE"`, never a synthetic default token. Delete requests, `gcm.topic` subscriptions and topic scopes also answer `SERVICE_NOT_AVAILABLE`. `set_token` changes only the scripted reply; it is not a real FCM registration. A stub request returns top-level `unsupported:true`, never a token or success.
+
+**Queued, acknowledged and app-observed are separate.** `push` returning `matched > 0` proves only that the Session Controller queued a RECEIVE transaction for a live receiver. An accepted `what=2` ack (matching `google.message_id`, top-level `ack:true`) proves the app's receiver sent a matching ack for a queued ID once; replay, unknown and wrong-caller IDs get `ack:false` and increment `rejected_acks`. An app's own UI or log after processing the broadcast proves app-observed delivery; neither a queue count nor an ack alone proves display or `onMessageReceived`. Assert the app-side effect separately.
+
+**Unsupported and limits.** The scripted module does not implement legacy `com.google.iid.TOKEN_REQUEST`, `com.google.android.gms.iid.IMessengerCompat`, RPCs `what=3/4/5` or unknown `what`, notification messages, notification display/click/dismiss handling, real FCM/GCM transport, Firebase Installations (FIS) IDs/auth tokens/app IDs, Google signature validity, Play Integrity/SafetyNet, Play Billing, Play Store/Review/Asset Delivery or other genuine Google services. Real `FirebaseMessaging.getToken()` needs an HTTPS FIS exchange to Google and stays unsupported offline; the framework-only probe exercises the scripted Messenger reply, not real SDK registration. `isGooglePlayServicesAvailable` stays `9` (`SERVICE_INVALID`). See `docs/PLAY_SERVICES_PLAN.md`.
+
+#### Opt-in stock microG profile (`gms: microg`)
+
+`gms: microg` is explicit opt-in and never the default. Fetch the stock pair with
+`tools/gms/fetch-microg.sh`: microG Services `v0.3.18.252432`
+(`com.google.android.gms-252432036.apk`, package `com.google.android.gms`, versionCode
+`252432036`, versionName `0.3.18.252432`, SHA-256
+`1094fa60ace2367ac52bd08d1bd4f33fa8144ba930e355121b28234b8ebbf382`) and microG Companion
+(`com.android.vending-84022636.apk`, package `com.android.vending`, versionCode `84022636`,
+versionName `0.3.18.40226`, SHA-256
+`3f1bde2f72bca746fbb53b61a32c2a85fcb026f886ee96d6fe9a05de9a6c6d5b`). Both APKs must carry
+exactly one signer certificate with SHA-256
+`9bd06727e62796c0130eb6dab39b73157451582cbd138e86c468acc395d14165`. The script validates
+signer, package, version and digest in full before it publishes to the private cache. ACOS
+never ships or enables these APKs, and no default Session reads the microG cache.
+
+- **Guest sockets offline, and exclusive:** `gms: microg` requires `network: off`. ACOS rejects
+  `gms: microg` while `network` is attached, and rejects `network` while `gms: microg` is
+  attached, in both directions for launch and live attach (`attach`/`attach_live`), before
+  APK inspection or state mutation. It rejects multiple `gms: microg` entries, any other
+  `gms` profile in the same Session in either order, and any `microg` config or FCM token.
+  **This rule does not cover `webview`:** an attached `webview` still uses the Host network,
+  so an app in a `gms: microg` Session can reach the Internet through a WebView. `webview`
+  attaches automatically when the app needs it. Set it to `off` if the Session must have no
+  Internet path.
+- **Identity before activation:** ACOS inspects both APKs before host mutation: exact
+  package pair, version floor (`252432036` / `84022636`), full v2 signature verification
+  against the pinned release signer, and approved `fake-signature` metadata resolved from
+  resources. Activation requires both verified packages installed with matching installed
+  UID, file SHA-256 and single stored signer certificate digest. Missing, untrusted,
+  rolled-back, substituted or forged records fail closed. A single pending package never
+  activates or spoofs. Detach removes both packages and restores prior permission state.
+- **Labelled reply-only signature emulation:** when active, `getPackageInfo` and
+  `getInstalledPackages` return the approved fake certificate only for
+  `com.google.android.gms` and `com.android.vending`, only to the nonzero primary package
+  UID, and only with a signing flag (`GET_SIGNATURES` or `GET_SIGNING_CERTIFICATES`).
+  Stored PMS records, package tables and `checkSignatures` stay real. Every verdict row for
+  the active module carries `fidelity_label: gms:microg+spoofed-signature`, including failed
+  operations. Ordinary and `scripted` Sessions never spoof and carry no microG label.
+- **Narrow verified broker grant:** verified active `com.google.android.gms` receives
+  `android.permission.UPDATE_APP_OPS_STATS` only when its manifest declares it.
+  `com.android.vending` never receives it, and ACOS clears the grant on deactivation or
+  detach. The grant supports verified microG cross-UID AppOps proxy attribution for fused
+  location; it never bypasses the client app's own location permission.
+- **Failure modes:** absent or untrusted pairs fail closed (`isGooglePlayServicesAvailable`
+  returns `9` / `SERVICE_INVALID`, no fused bind or location delivery, no microG verdict
+  label). Active microG without the client app's location grant returns `SecurityException`;
+  a Session location permission `none` or a disabled location setting returns `last=null`
+  and no updates. A concurrent two-Session proof passed `34/34` steps per Session with no
+  cross-delivery, label leak, egress, check-in or retry. Scripted FCM remains unchanged
+  (`total=8 passed=3 pinned_failed=5 failed=0 skipped=0 unsupported=0 false_pass=0
+  expectation_mismatch=0`).
+
+```
+acos_launch {"apk": "...", "services": [{"id": "gms", "profile": "microg"}]}
+acos_services {"op": "attach", "id": "gms", "profile": "microg"}
+```
+
+Isolated measurements (MG8, container tier, binaries built from `98d19d1b1`, not the final
+v0.10.0 runtime: `12/12` batches, `300/300` valid samples, `0` failures, `off_work=0`; timings pool all recorded Sessions:
+`N=30` Sessions / `120` warm ops at `c=1`, `N=150` pooled Sessions / `600` pooled warm ops at
+`c=5`):
+
+| arm | key measurements |
+|---|---|
+| `reference` vs `scripted-fcm` | No failed gate and no measured regression on evaluated scripted-FCM latency/idle-CPU metrics within spread: `c=1` launch `372.77` vs `371.99` ms, warm callback `18.00` vs `18.00` ms, 60 s idle CPU `13` vs `13` ticks; `c=5` launch `382.53` vs `378.50` ms, warm callback `18.00` vs `18.00` ms, warm op `44.64` vs `46.22` ms. |
+| `microg-installed-unused` | `gms:off`, zero off-work; pooled install cost `792.43` ms (`c=1`, `N=30`) / `1167.46` ms (`c=5`, `N=150`); 60 s idle CPU `7` (`c=1`) / `19` (`c=5`) ticks. |
+| `microg-active` | Pooled cold first fix `2558.58` ms (`c=1`, `N=30`) / `3126.18` ms (`c=5`, `N=150`), cold tap-to-callback `48.03` (`c=1`) / `171.17` (`c=5`) ms; warm dispatch-to-callback `2.00` ms median / `3.00` ms p95 across `120` (`c=1`) and `600` (`c=5`) pooled updates; 60 s idle CPU `7` (`c=1`) / `23` (`c=5`) ticks; idle PSS `141.1` (`c=1`) / `309.7` (`c=5`) MiB. |
+
+Limits: there is no Play Store or networked GMS. The reports contain `egress_attempts=0` and
+`retries=0`, but the workload writes them as constants; they are not measurements. The container
+sampler reports `wakeups: null` because the counter is unavailable and reports voluntary
+context switches instead. Callback timings use ms-resolution logcat stamps. The 60 s idle
+phase covers batch 1 rep 5 per concurrency.
+
+#### Separate first-use service disclosures (`media.session`, `security.keystore`)
+
+The first-use auto-attach of `media.session` and `security.keystore` is independent of
+microG and of `gms`. Neither service attaches `gms`, and neither is a microG feature. Both
+are proven in their own isolated container batches (MA, binaries built from `98d19d1b1`,
+not the final v0.10.0 runtime: `4/4` batches — `media/c1`,
+`media/c5`, `keystore/c1`, `keystore/c5` — `100/100` valid samples, `off_work=0`, `0`
+failures):
+
+- **`media.session`:** an omitted module stays `off` with zero session state. The first
+  valid authenticated `ISessionManager.createSession` transaction attaches it `scripted`
+  once and reports `auto: first media.session transaction`. Malformed or unrelated calls
+  leave it `off`; explicit specs (including `off`), manual attach and detach always win.
+  Unused arms report `media.session:off`, `off_work=0`, zero active events, and do no module
+  work. Omitted first-use matches explicit-attached: `c=1` first-call median `462.70` vs
+  `453.97` ms, warm CPU `26` vs `25` ticks, PSS `231.27` vs `231.55` MiB; `c=5` first-call
+  median `454.32` vs `454.62` ms, warm CPU `164` vs `165` ticks, PSS `376.72` vs `378.64`
+  MiB. Explicit-off refusal latency is kept separate from active latency: `462.79` ms
+  median (`c=1`) and `454.50` ms (`c=5`).
+- **`security.keystore`:** an omitted module with no inherited `ACOS_ART_KEYSTORE` stays
+  `off` with a lightweight `AndroidKeyStore` first-use hook and zero vault, file, crypto or
+  owner work. The first authenticated `acos.keystore` transaction attaches it `real` once
+  and reports `auto: first security.keystore transaction`. Explicit `real`/`off` or
+  inherited values always win. Unused arms report `security.keystore:off`, `off_work=0`,
+  and zero vault directories/files/bytes. Omitted first-use matches explicit-attached on
+  evaluated latency, CPU, and memory metrics: `c=1` launch/first-use median `320.45` vs
+  `321.50` ms, warm PSS `208.30` vs `209.93` MiB, one `221`-byte vault file per Session;
+  `c=5` median `338.89` vs `332.97` ms, warm PSS `352.65` vs `351.73` MiB (non-zero `c=5`
+  physical file/vault totals are withdrawn because five workers scanned one shared root;
+  unused vault counts remain verified `0/0/0` at both `c=1` and `c=5`). Explicit-off refusal
+  latency is kept separate: `315.19` ms median (`c=1`) and `331.76` ms (`c=5`).
+
+Both explicit-off negative twin scenarios fail with the expected `ASSERTION_FAILED`.
+`wakeups` is `null` in the container sampler; voluntary context switches are reported
+instead.
+
+### Clipboard (`core` controls)
+
+`core` owns `IClipboard` (`crates/acos-services/src/clipboard.rs`). An app's
+copy and paste use the framework's own `ClipData` bytes, and the agent controls
+read and write the same store through `acos_service_ctl` or scenario
+`service_ctl`:
+
+| op | args | effect |
+|---|---|---|
+| `clipboard_set` | `{text}`, `{uri}`, or `{text, html}` (`html` needs `text`); optional `label` | store one clip with MIME type `text/plain`, `text/uri-list` or `text/html`; `set: true` and `listeners_notified` are returned |
+| `clipboard_get` | none | read the stored clip: `present`, `label`, `mime_types`, `item_count`, `has_text`/`has_uri`/`has_intent`, `text`, `html`, `uri`, `source` (null when absent) |
+| `clipboard_clear` | none | clear the clip; returns `present: false`, `cleared`, `listeners_notified`; listeners are told only when a clip was present |
+
+The module reply `value` carries the result. Agent-set clips have source
+`dev.acos.agent`. `clipboard_set` refuses missing or empty content, non-string
+values, unknown fields, `uri` mixed with `text` or `html`, and `html` without
+`text` (`SERVICE_MODULE_REJECTED`, reported as `INVALID_ARGUMENT`). Android's
+`ClipData.Item` throws `IllegalArgumentException` for HTML without plain text, so
+no app could read that clip. Registered `IOnPrimaryClipChangedListener`s get
+real oneway `onPrimaryClipChanged()` binder callbacks after a set, or after a
+clear that removed a clip. Scenario: `scenarios/clipboard-controls.yaml`;
+negative twin: `scenarios/negative/clipboard-controls-wrong.yaml`.
 
 ### Accessibility services and overlays (`accessibility`)
 
@@ -1738,15 +1935,41 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   foreground (`Stdio::null()` has no stdin `ROTATE` pipe) or while a
   `multiwindow` split or freeform task is active (call `multiwindow` `exit`
   first). (`rust-vm` does not support `rotate` and returns `UNSUPPORTED_BACKEND`.)
-* **Dark theme on ART.** `acos_launch {theme:"light"|"dark"}` / `acos launch --theme dark` / a scenario's top-level `theme: dark` set `Configuration.uiMode` before the first frame, so `-night` resources and day/night themes are dark from the first frame. Change it live with `acos_service_ctl {module:"ui", op:"set_theme", args:{"theme":"dark"|"light"}}` (CLI: `acos session ctl --module ui --op set_theme --args '{"theme":"dark"}'`) or scenario `set_theme` / `service_ctl: {module: ui, op: set_theme}`. `UiModeManager.getNightMode()`/`setNightMode()` answer the same state (`MODE_NIGHT_NO=1`, `MODE_NIGHT_YES=2`; auto/custom schedules are unsupported; an invalid mode raises `IllegalArgumentException`); the Binder `setNightMode()` updates manager and WMS state but does not push a live configuration change to already-running activities, so use the `ui` control op or `set_theme` for live delivery. Activities declaring `android:configChanges="uiMode"` get `onConfigurationChanged`; others are relaunched with saved state via `ActivityRelaunchItem`, as AOSP does, and all non-finishing activities in the process are updated. Live theme is refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND`.
+* **Dark theme on ART.** `acos_launch {theme:"light"|"dark"}` / `acos launch --theme dark` / a scenario's top-level `theme: dark` set `Configuration.uiMode` before the first frame, so `-night` resources and day/night themes are dark from the first frame. Change it live with `acos_service_ctl {module:"ui", op:"set_theme", args:{"theme":"dark"|"light"}}` (CLI: `acos session ctl --module ui --op set_theme --args '{"theme":"dark"}'`) or scenario `set_theme` / `service_ctl: {module: ui, op: set_theme}`. `UiModeManager.getNightMode()`/`setNightMode()` answer the same state (`MODE_NIGHT_NO=1`, `MODE_NIGHT_YES=2`; auto/custom schedules are unsupported; an invalid mode raises `IllegalArgumentException`); the Binder `setNightMode()` updates manager and WMS state but does not push a live configuration change to already-running activities, so use the `ui` control op or `set_theme` for live delivery. The live control succeeds only when the guest acknowledges that same command: `ok: true` means the process configuration has the new theme, also during a launch or when no Activity is left. A refusal carries the same `rollback` field as `set_locale` (see the next entry). Activities declaring `android:configChanges="uiMode"` get `onConfigurationChanged`; others are relaunched with saved state via `ActivityRelaunchItem`, as AOSP does, and all non-finishing activities in the process are updated. Live theme is refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `theme: system` is `UNSUPPORTED_BACKEND`.
 * **WebView CSS color-scheme is not changed by ACOS theme control.** If the `webview` module is attached, the host-shared Chromium broker has no theme channel: `prefers-color-scheme` keeps the broker default. Theme replies and `acos verify` verdicts for a dark request carry `webview_css_color_scheme: "unchanged"` and an explicit `fidelity_note`; Android framework resources (`-night`) and `uiMode` are changed, WebView CSS is not.
-* **Other environment steps (`set_locale`, `set_density`, `set_time`) are unsupported on ART.**
-  `set_locale`, `set_density`, `set_time`, and the `EnvironmentChange`-based
-  `set_network` / `set_permission` scenario steps return `UNSUPPORTED_BACKEND`
+* **Locale and density on ART.** Change the live display locale with `acos_service_ctl {module:"ui", op:"set_locale", args:{"locale":"fr-FR"}}` (CLI: `acos session ctl --module ui --op set_locale --args '{"locale":"fr-FR"}'`) or scenario `set_locale` / `service_ctl: {module: ui, op: set_locale}`. The locale is BCP-47-ish (`fr-FR`, `ar-EG`, `zh-Hans-CN`; `_` normalizes to `-`). The change updates `Configuration`'s `LocaleList` and `userSetLocale` through the real `ActivityThread` configuration-change path, resolves resources by locale qualifier (e.g. `values-fr`), sets RTL layout direction for RTL languages/scripts, and broadcasts `ACTION_LOCALE_CHANGED`. The control (and `set_density`) succeeds only when the guest acknowledges that same command; a guest failure returns `GUEST_CONFIG_FAILED` (`INVALID_ARGUMENT`) at once, and no acknowledgement in time returns `NO_FRESH_TREE`. A refused `set_theme`, `set_locale` or `set_density` carries `rollback: {session_controller: "restored", guest: "unknown"}` in `error.details.reply`: the Session Controller put its own state back, but an Activity can keep part of the change, or the guest can still apply it later. Send the control again, or relaunch, before you trust the screen. If only the locale broadcast failed, the field is `{session_controller: "kept", guest: "applied"}`. Activities declaring `android:configChanges="locale|layoutDirection"` get `onConfigurationChanged`; others relaunch with saved state. The live reply carries `locale`, `layout_direction` (`0` ltr, `1` rtl), `broadcast_action` and `receivers`. Launches always start at the default locale (`en-US`); there is no launch-time locale option. Change the live display density with `acos_service_ctl {module:"ui", op:"set_density", args:{"density_dpi":320}}` (CLI: `acos session ctl --module ui --op set_density --args '{"density_dpi":320}'`) or scenario `set_density` / `service_ctl: {module: ui, op: set_density}`: `density_dpi` is `72..=1000`, updates `Configuration.densityDpi`, `DisplayMetrics`/`density`, dp resources, `screenWidthDp`/`screenHeightDp`/`smallestScreenWidthDp`, `screenLayout` and the density-derived status-bar strip. Activities declaring `android:configChanges="density|screenSize|smallestScreenSize|screenLayout"` get `onConfigurationChanged`; others relaunch with saved state. Live locale and density are refused (`UNSUPPORTED_ANDROID_API`) when a secondary process is in the foreground. `ui` also exposes `rotate` (`args: {"rotation": 0|90|180|270}`) and `set_theme` (`args: {"theme": "dark"|"light"}`).
+* **Guest time zone and wall clock on ART (`system.time`).** The optional
+  `system.time` module (`off` by default, `real`, hot attach, 0 MiB and 0 ms
+  when unused) provides `status`, `set_timezone {tz}` and `set_time {timestamp_ms}
+  | {offset_ms}` through `acos_service_ctl`, `acos session ctl`, and scenario
+  `service_ctl`; the `set_time` scenario step uses the same module (it attaches
+  the module live when detached). `set_timezone` validates a strict IANA id
+  against guest `TimeZone.getAvailableIDs()`, updates `persist.sys.timezone`,
+  Settings Global `auto_time_zone=0`, and `TimeZone.getDefault()`, then
+  broadcasts `ACTION_TIMEZONE_CHANGED` (`time-zone` extra). `set_time` sets only
+  the per-session `CLOCK_REALTIME` offset (monotonic clocks, `elapsedRealtime`
+  and `nanoTime` stay true), updates Settings Global `auto_time=0`, broadcasts
+  `ACTION_TIME_CHANGED`, and is visible to `System.currentTimeMillis()`, `Date`,
+  and native `time()`, `gettimeofday()`, `clock_gettime(CLOCK_REALTIME)` and
+  `timespec_get(TIME_UTC)`. Direct syscalls and vDSO clock reads bypass
+  `libartshim.so` interposition and observe the host clock. RTC alarms
+  (`system.jobs`), the `time` of new `location` fixes and `AndroidKeyStore` key
+  validity follow the offset; a fix taken before the change keeps its time.
+  **Limits:** both controls reach only the
+  primary Guest App Process. A secondary process (`android:process`, another app, a
+  system app) keeps the host clock and zone, and the control does not refuse while
+  one runs; its `AndroidKeyStore` keys are checked against the host clock too. Other
+  Session Controller times, such as job times, `set_at_ms` and
+  keystore creation dates, stay on the host clock. The control returns
+  pending until the guest acknowledges, then commits the property/settings/
+  broadcast and returns the applied state; a second control while pending is
+  refused, a guest failure or timeout aborts without applying state, and
+  detaching clears pending state while keeping applied time zone and offset.
+* **Other environment steps (`set_network`, `set_permission`) remain unsupported on ART.**
+  `set_network` and `set_permission` return `UNSUPPORTED_BACKEND`
   (`capability: environment`). Drive network and permissions on ART through
   `service_ctl` / `acos_service_ctl` / `acos_net` (`network`,
-  `system.permissions`); locale, density, and guest clock overrides are not
-  implemented on ART.
+  `system.permissions`).
 * **App types, one row per route.** Same APK, same engine, same verdict rules:
 
   | app type | MCP session tools (`acos_launch` -> `acos_verify`) | CLI `acos launch/observe/verify --engine art` | notes |
@@ -1768,6 +1991,20 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   warns that the live in-memory cache will not see it; `restart_task: true` (or
   `acos_reset {"scope": "task"}`) restarts the guest with app data preserved.
   A scenario seeds before boot with `launch.app_files[]`.
+* **External app files are Session-private.** Each Session provisions its own
+  `/storage/emulated/0/Android/data/<package>/{files,cache}` tree for
+  `getExternalFilesDir()` and `getExternalCacheDir()`. `/storage/emulated/0` is a
+  read-only package view, only the package `files` and `cache` subtrees are
+  writable, and the per-run Landlock plan grants no broader storage write root.
+  Parent writes, sibling packages, symlink escapes and other Sessions cannot
+  read or write the package tree. `reset` scope `task` preserves this tree with
+  app data; `app`, `data` and `all` clear it. Shared storage outside the app's
+  own `Android/data/<package>` tree (other packages, `/sdcard`, arbitrary
+  `/storage/emulated/0` paths) is not exposed. The persistent Host Zygote
+  (`ACOS_ART_ZYGOTE=on`) mounts the same view in each child: the volume reports
+  `mounted` and `mkdirs` creates real directories. Only a child mount test covers
+  that path; no app-level storage scenario ran under the Host Zygote. A package
+  without a provisioned view gets `unmounted`, and `mkdirs` fails honestly.
 * **v0.8.0 reset-scope migration**: `task` is now the CLI default and preserves
   app data. Existing clean-state automation that relied on bare `acos session
   reset` wiping data must pass `--scope all` (or `--scope app`). For 0.7
@@ -1860,7 +2097,13 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   a module does not serve are either a tombstone that answers
   `UNSUPPORTED_ANDROID_API` naming the module and the attach call, or Android's
   real missing path (`null`) where AOSP builds working behaviour out of it — see
-  [`../MODULES.md`](../MODULES.md). With the `network` module off the session is
+  [`../MODULES.md`](../MODULES.md). With `network: real`, `acos_net`,
+  `acos_service_ctl {module: "network", op: ...}`, and `acos-netd` expose the hot
+  controls `offline`, `online`, `delay {ms, jitter_ms, loss_pct}`, `speed
+  {down_kbps, up_kbps}` or `{preset: gsm|edge|umts|hsdpa|lte|full}`, `hostport`,
+  and `status`; `speed` caps both directions with `tc tbf` on the session veth
+  (downlink on the relay veth, uplink on the session peer), and `0/0` or `full`
+  clears the caps. With the `network` module off the session is
   an airplane-mode device: apps holding `INTERNET` get a private netns with only
   `lo` up (127.0.0.1/::1, `localhost` and `InetAddress.getLocalHost` work;
   non-loopback connects fail with `ENETUNREACH` and DNS with
@@ -1926,15 +2169,20 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   When an app probes any of those packages while absent, or a GMS/Play action
   such as `com.google.android.c2dm.intent.REGISTER` that resolves to nothing
   (probes targeting an installed GMS/microG package are answered normally and are
-  not counted as absent probes), ACOS counts it as **`gms_probed`**
+  not counted as absent probes; an attached synthetic `gms` package never produces
+  an absence claim), ACOS counts it as **`gms_probed`**
   (packages, actions and the Android API used): the first probe raises one
-  `info_only` capability prompt ("app probed Google Play services; ACOS answered
-  absent, as a phone without GMS would"; no option to turn on, because nothing is
-  attachable), `acos_services` `status`/`list` carries the live `gms_probed` block,
-  and `verdict.json` carries `gms_probed` plus a `notes` entry once the run ended. Use it
-  to explain a failure ("the screen shows an error because the app wanted GMS"), not to
-  work around it: never rewrite the app to hide it and never read it as a pass. A
-  session whose app never probes carries no `gms_probed` field and pays nothing.
+  `info_only` capability prompt with `none_required` ("app probed Google Play
+  services; ACOS answered absent, as a phone without GMS would"; absence is the
+  default and nothing is faked), `acos_services` `status`/`list` carries the live
+  `gms_probed` block, and `verdict.json` carries `gms_probed` plus a `notes` entry
+  once the run ended. If a test needs the labelled `gms` FCM module, attach it
+  explicitly with `gms:stub` or `gms:scripted`; it exercises scripted token and
+  RECEIVE push only, never attaches automatically, and reports
+  `spoofed_signature:false`. Use `gms_probed` to explain a failure ("the screen
+  shows an error because the app wanted GMS"), not to work around it: never rewrite
+  the app to hide it and never read it as a pass. A session whose app never probes
+  carries no `gms_probed` field and pays nothing.
 
 * **WebView settings (`webview: real`) follow an explicit support matrix, never a silent no-op.**
   The provider stores every getter's value. Values ACOS cannot honour throw a structured
@@ -2036,6 +2284,13 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   background-start restrictions (`IllegalStateException` / `ForegroundServiceStartNotAllowedException`
   for a background app) are not enforced (`background_start_check`); `android:process` is not
   modelled (one process per package).
+
+* **Protected broadcasts need the image's own list.** An app that sends a framework
+  `<protected-broadcast>` gets a `SecurityException`. If ACOS cannot read `framework-res.apk`,
+  it refuses only its 13 built-in actions. The first check that needs the list then adds one
+  `warnings` entry to `acos_services` `status`/`list`, with code
+  `PROTECTED_BROADCAST_LIST_UNAVAILABLE` and the `reason`. Run `acos doctor` and restore the
+  image before you trust a broadcast result from that Session.
 
 <!-- modules:generated -->
 

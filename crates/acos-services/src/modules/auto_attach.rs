@@ -5,6 +5,14 @@ use crate::module::{ModuleConfig, ModuleSpec, Profile};
 use crate::modules::{accessibility, permissions, webview};
 use crate::permissions::{protection_bits, PermissionStore};
 
+/// The exact `auto` reason recorded when `media.session` attaches on its first
+/// valid `ISessionManager.createSession` transaction.
+pub const MEDIA_FIRST_USE_AUTO: &str = "first media.session transaction";
+
+/// The exact `auto` reason recorded when `security.keystore` attaches on its
+/// first authenticated `acos.keystore` transaction.
+pub const KEYSTORE_FIRST_USE_AUTO: &str = "first security.keystore transaction";
+
 pub fn dangerous_permission_reason(manifest: &Manifest) -> Option<String> {
     let declared_dangerous: Vec<&str> = manifest
         .permissions
@@ -178,6 +186,7 @@ mod tests {
             services: Vec::new(),
             receivers: Vec::new(),
             providers: Vec::new(),
+            protected_broadcasts: Vec::new(),
         }
     }
 

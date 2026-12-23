@@ -1,6 +1,6 @@
 # MPROC4 step 3b — the second guest process, proven on ART
 
-Branch `mproc4` (base `mproc3` @ `edc84490`). One run, no A/B.
+Branch `mproc4` (base `mproc3` @ `dae086f9`). One run, no A/B.
 
 ## What the run did
 

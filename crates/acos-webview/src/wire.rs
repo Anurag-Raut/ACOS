@@ -45,6 +45,7 @@ pub mod code {
     pub const VIEW_EXISTS: &str = "VIEW_EXISTS";
     pub const INVALID_VIEWPORT: &str = "INVALID_VIEWPORT";
     pub const NAVIGATION_FAILED: &str = "NAVIGATION_FAILED";
+    pub const NAVIGATION_ABORTED: &str = "NAVIGATION_ABORTED";
     pub const JS_EXCEPTION: &str = "JS_EXCEPTION";
     pub const TIMEOUT: &str = "TIMEOUT";
     pub const UNSUPPORTED: &str = "UNSUPPORTED";
@@ -380,6 +381,12 @@ mod tests {
             read_frame(&mut std::io::Cursor::new(bytes)),
             Err(WireError::BadFrame(_))
         ));
+    }
+
+    #[test]
+    fn navigation_aborted_is_a_distinct_error_code() {
+        assert_eq!(code::NAVIGATION_ABORTED, "NAVIGATION_ABORTED");
+        assert_ne!(code::NAVIGATION_ABORTED, code::NAVIGATION_FAILED);
     }
 
     #[test]

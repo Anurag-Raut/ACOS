@@ -1,6 +1,6 @@
 # BINDERREF3 — the last three callback sites, the §2a verdict, caller pid/uid
 
-Branch `binderref3` from `modules` (`45a1feab`). Worktree env per
+Branch `binderref3` from `modules` (`2306c090`). Worktree env per
 BRIEF_COMMON_0316 (`ACOS_FONT_DIR`, `.cache/boot/android-34`, `.cache/art`,
 `.cache/refapp`, `fixtures/build` hardlinked). Target dir `.cache/br3-target`.
 

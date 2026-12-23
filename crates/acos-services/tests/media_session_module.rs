@@ -4,8 +4,12 @@
 //! The app half (a real `MediaSession`, `MediaController` and
 //! `MediaSession.Callback`) is proven on ART by `scenarios/modfill-media.yaml`.
 
+use acos_parcel::registry::set_process_identity;
 use acos_parcel::{BinderId, Parcel};
-use acos_services::module::{ModuleConfig, ModuleRegistry, Profile};
+use acos_services::exception::{EX_ILLEGAL_ARGUMENT, EX_SECURITY};
+use acos_services::module::{
+    ModuleConfig, ModuleRegistry, ModuleSpec, Profile, SessionModules,
+};
 use acos_services::parcelable::{self, Scanner};
 use acos_services::value::{Bundle, Parcelable, Value as PV};
 use acos_services::{ServiceError, ServiceHost};
@@ -15,6 +19,23 @@ const MODULE: &str = "media.session";
 const MANAGER: &str = "android.media.session.ISessionManager";
 const SESSION: &str = "android.media.session.ISession";
 const CONTROLLER: &str = "android.media.session.ISessionController";
+const UID: u32 = 10_401;
+const PID: i32 = 4_100;
+const PACKAGE: &str = "dev.acos.fixtures.mediaprobe";
+
+fn bind_packages(host: &mut ServiceHost, entries: &[(u32, &str)]) {
+    let pms = host.pms_state().expect("pms state");
+    let mut state = pms.lock().expect("lock pms");
+    state.uid_packages = entries
+        .iter()
+        .map(|(uid, pkg)| (*uid as i32, (*pkg).to_string()))
+        .collect();
+}
+
+fn bind_session_identity(session: &mut SessionModules) {
+    set_process_identity(UID, PID);
+    bind_packages(session.host_mut(), &[(UID, PACKAGE)]);
+}
 
 #[test]
 fn the_media_parcelables_account_for_every_write_of_the_image_dex() {
@@ -93,7 +114,9 @@ fn transact_err(host: &mut ServiceHost, binder: BinderId, code: u32, mut data: P
 }
 
 fn start() -> (ServiceHost, ModuleRegistry) {
+    set_process_identity(UID, PID);
     let mut host = ServiceHost::standard();
+    bind_packages(&mut host, &[(UID, PACKAGE)]);
     let mut registry = ModuleRegistry::standard();
     registry
         .attach(&mut host, MODULE, Profile::Scripted, &ModuleConfig::default())
@@ -110,17 +133,48 @@ struct Created {
     session: BinderId,
 }
 
-fn create_session(host: &mut ServiceHost, callback: BinderId, tag: &str) -> Created {
-    let manager = host.check_service("media_session").unwrap().unwrap();
+fn create_session_request_package(
+    package: Option<&str>,
+    callback: BinderId,
+    tag: &str,
+    session_info: Option<&Bundle>,
+) -> Parcel {
     let mut data = token(MANAGER);
-    data.write_string16("dev.acos.fixtures.mediaprobe").unwrap();
+    match package {
+        Some(package) => data.write_string16(package).unwrap(),
+        None => data.write_string16_opt(None).unwrap(),
+    }
     data.write_strong_binder(callback);
     data.write_string16(tag).unwrap();
-    data.write_int32(0); // sessionInfo: null Bundle
+    match session_info {
+        Some(info) => {
+            data.write_int32(1);
+            parcelable::write_bundle(&mut data, Some(info)).unwrap();
+        }
+        None => data.write_int32(0),
+    }
     data.write_int32(0); // userId
-    let mut reply = transact(host, manager, 1, data);
+    data
+}
+
+fn create_session_request(callback: BinderId, tag: &str, session_info: Option<&Bundle>) -> Parcel {
+    create_session_request_package(Some(PACKAGE), callback, tag, session_info)
+}
+
+fn create_session_with_info(
+    host: &mut ServiceHost,
+    callback: BinderId,
+    tag: &str,
+    session_info: Option<&Bundle>,
+) -> Created {
+    let manager = host.check_service("media_session").unwrap().unwrap();
+    let mut reply = transact(host, manager, 1, create_session_request(callback, tag, session_info));
     let session = reply.read_strong_binder().unwrap().expect("an ISession binder");
     Created { session }
+}
+
+fn create_session(host: &mut ServiceHost, callback: BinderId, tag: &str) -> Created {
+    create_session_with_info(host, callback, tag, None)
 }
 
 fn controller_of(host: &mut ServiceHost, session: BinderId) -> BinderId {
@@ -374,7 +428,9 @@ fn a_destroyed_session_has_no_callback_to_reach() {
 
 #[test]
 fn a_stub_records_but_does_not_drive_and_unknown_things_are_refused() {
+    set_process_identity(UID, PID);
     let mut host = ServiceHost::standard();
+    bind_packages(&mut host, &[(UID, PACKAGE)]);
     let mut registry = ModuleRegistry::standard();
     registry
         .attach(&mut host, MODULE, Profile::Stub, &ModuleConfig::default())
@@ -432,6 +488,335 @@ fn unmodelled_calls_and_the_router_are_structured_unsupported() {
 }
 
 #[test]
+fn attached_bookkeeping_reports_profile_session_count_and_status_rows() {
+    let (mut host, mut registry) = start();
+    let row = |registry: &ModuleRegistry, field: &str| {
+        registry
+            .verdict_modules()
+            .into_iter()
+            .find(|row| row["id"] == MODULE)
+            .expect("media.session row")[field]
+            .clone()
+    };
+    let report = |registry: &ModuleRegistry| {
+        registry
+            .reports()
+            .into_iter()
+            .find(|report| report.id == MODULE)
+            .expect("media.session report")
+    };
+
+    let initial = report(&registry);
+    assert!(initial.attached);
+    assert_eq!(initial.profile, Some(Profile::Scripted));
+    let initial_reason = initial.reason.expect("attached report has a reason");
+    assert!(initial_reason.contains("scripted profile"), "{initial_reason}");
+    assert!(initial_reason.contains("0 session(s) so far"), "{initial_reason}");
+    assert_eq!(row(&registry, "profile"), "scripted");
+    assert_eq!(row(&registry, "state"), "attached");
+    assert_eq!(row(&registry, "fidelity"), "scripted");
+    assert!(row(&registry, "auto").is_null());
+    assert!(row(&registry, "reason")
+        .as_str()
+        .unwrap_or_default()
+        .contains("0 session(s) so far"));
+    let status = registry.status_json();
+    let module = status["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == MODULE)
+        .unwrap();
+    assert_eq!(module["attached"], true);
+    assert_eq!(module["profile"], "scripted");
+    assert!(module.get("auto").is_none());
+
+    create_session(&mut host, guest(41), "acos-music");
+    let after_create = report(&registry);
+    assert!(after_create
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("1 session(s) so far"));
+    assert!(row(&registry, "reason")
+        .as_str()
+        .unwrap_or_default()
+        .contains("1 session(s) so far"));
+
+    registry.detach(&mut host, MODULE).expect("detach");
+    let detached = report(&registry);
+    assert!(!detached.attached);
+    assert_eq!(detached.profile, None);
+    assert!(detached
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("module is off"));
+    assert_eq!(row(&registry, "profile"), "off");
+    assert_eq!(row(&registry, "state"), "off");
+    assert!(row(&registry, "auto").is_null());
+    let status = registry.status_json();
+    let module = status["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == MODULE)
+        .unwrap();
+    assert_eq!(module["attached"], false);
+    assert_eq!(module["profile"], "off");
+    let error = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .expect_err("detached control refuses");
+    assert!(error.to_string().contains("module is off"), "{error}");
+}
+
+#[test]
+fn controller_queue_title_extras_and_session_info_round_trip_and_notify_callbacks() {
+    let (mut host, mut registry) = start();
+    let info = {
+        let mut bundle = Bundle::new();
+        bundle.put("owner", PV::Str(Some("mediaprobe".into())));
+        bundle.put("code", PV::Int(34));
+        bundle
+    };
+    let created = create_session_with_info(&mut host, guest(41), "acos-music", Some(&info));
+    let controller = controller_of(&mut host, created.session);
+
+    // Null query values use the AIDL presence marker, never an invented value.
+    for code in [7u32, 8, 34, 35, 36] {
+        let mut reply = transact(&mut host, controller, code, token(CONTROLLER));
+        if code == 7 {
+            assert_eq!(reply.read_int32().unwrap(), 1, "sessionInfo present");
+            let back = parcelable::read_bundle(&mut reply).unwrap().unwrap();
+            assert_eq!(back.get("owner"), Some(&PV::Str(Some("mediaprobe".into()))));
+            assert_eq!(back.get("code"), Some(&PV::Int(34)));
+            assert_eq!(reply.data_position(), reply.data_size());
+        } else {
+            assert_eq!(reply.read_int32().unwrap(), 0, "code {code}: null");
+            assert_eq!(reply.data_position(), reply.data_size());
+        }
+    }
+
+    // setQueueTitle(CharSequence) then getQueueTitle().
+    let mut data = token(SESSION);
+    data.write_int32(1); // AIDL nullable presence
+    data.write_int32(1); // TextUtils: not Spanned
+    data.write_string8("Up Next").unwrap();
+    transact(&mut host, created.session, 13, data);
+    let mut reply = transact(&mut host, controller, 35, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 1, "queue title present");
+    assert_eq!(reply.read_int32().unwrap(), 1, "plain CharSequence");
+    assert_eq!(reply.read_string8().unwrap().as_deref(), Some("Up Next"));
+    assert_eq!(reply.data_position(), reply.data_size());
+
+    // A null CharSequence clears the title.
+    let mut data = token(SESSION);
+    data.write_int32(0);
+    transact(&mut host, created.session, 13, data);
+    let mut reply = transact(&mut host, controller, 35, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 0, "cleared queue title is null");
+    assert_eq!(reply.data_position(), reply.data_size());
+
+    // setExtras(Bundle) then getExtras().
+    let extras = {
+        let mut bundle = Bundle::new();
+        bundle.put("dev.acos.extra", PV::Str(Some("value".into())));
+        bundle.put("count", PV::Int(7));
+        bundle
+    };
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    parcelable::write_bundle(&mut data, Some(&extras)).unwrap();
+    transact(&mut host, created.session, 14, data);
+    let mut reply = transact(&mut host, controller, 36, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 1, "extras present");
+    let back = parcelable::read_bundle(&mut reply).unwrap().unwrap();
+    assert_eq!(back.get("dev.acos.extra"), Some(&PV::Str(Some("value".into()))));
+    assert_eq!(back.get("count"), Some(&PV::Int(7)));
+    assert_eq!(reply.data_position(), reply.data_size());
+
+    let state = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .unwrap();
+    assert!(state["sessions"][0]["queue_title"].is_null());
+    assert_eq!(state["sessions"][0]["extras"]["count"], 7);
+    assert_eq!(state["sessions"][0]["session_info"]["owner"], "mediaprobe");
+
+    // Controller callbacks receive queue-title and extras updates.
+    let listener = guest(77);
+    let mut data = token(CONTROLLER);
+    data.write_string16("com.other.app").unwrap();
+    data.write_strong_binder(listener);
+    transact(&mut host, controller, 3, data);
+
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_int32(1);
+    data.write_string8("Tracks").unwrap();
+    transact(&mut host, created.session, 13, data);
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    parcelable::write_bundle(&mut data, Some(&extras)).unwrap();
+    transact(&mut host, created.session, 14, data);
+
+    let deliveries = host.take_deliveries();
+    let title_update = deliveries
+        .iter()
+        .find(|d| d.target == listener && d.code == 6)
+        .expect("onQueueTitleChanged reaches the controller callback");
+    assert_eq!(
+        title_update.interface,
+        "android.media.session.ISessionControllerCallback"
+    );
+    assert_eq!(title_update.method, "onQueueTitleChanged");
+    let mut data = title_update.data.clone();
+    data.set_data_position(0);
+    data.enforce_interface("android.media.session.ISessionControllerCallback")
+        .unwrap();
+    assert_eq!(data.read_int32().unwrap(), 1);
+    assert_eq!(data.read_int32().unwrap(), 1);
+    assert_eq!(data.read_string8().unwrap().as_deref(), Some("Tracks"));
+    assert_eq!(data.data_position(), data.data_size());
+
+    let extras_update = deliveries
+        .iter()
+        .find(|d| d.target == listener && d.code == 7)
+        .expect("onExtrasChanged reaches the controller callback");
+    assert_eq!(
+        extras_update.interface,
+        "android.media.session.ISessionControllerCallback"
+    );
+    assert_eq!(extras_update.method, "onExtrasChanged");
+    let mut data = extras_update.data.clone();
+    data.set_data_position(0);
+    data.enforce_interface("android.media.session.ISessionControllerCallback")
+        .unwrap();
+    assert_eq!(data.read_int32().unwrap(), 1);
+    let back = parcelable::read_bundle(&mut data).unwrap().unwrap();
+    assert_eq!(back.get("count"), Some(&PV::Int(7)));
+    assert_eq!(data.data_position(), data.data_size());
+
+    // Clearing extras notifies the callback with a null presence marker.
+    let mut data = token(SESSION);
+    data.write_int32(0);
+    transact(&mut host, created.session, 14, data);
+    let deliveries = host.take_deliveries();
+    let clear = deliveries
+        .iter()
+        .find(|d| d.target == listener && d.code == 7)
+        .expect("cleared extras still notify");
+    let mut data = clear.data.clone();
+    data.set_data_position(0);
+    data.enforce_interface("android.media.session.ISessionControllerCallback")
+        .unwrap();
+    assert_eq!(data.read_int32().unwrap(), 0);
+    assert_eq!(data.data_position(), data.data_size());
+
+    let state = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .unwrap();
+    assert!(state["unsupported"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn first_use_module_row_reports_exact_auto_label_and_no_false_playback() {
+    let mut session = SessionModules::new();
+    session.attach(&[]).expect("default session attaches");
+    bind_session_identity(&mut session);
+    let row = |session: &SessionModules| {
+        session
+            .registry()
+            .verdict_modules()
+            .into_iter()
+            .find(|row| row["id"] == MODULE)
+            .expect("media.session row")
+    };
+    let untouched = row(&session);
+    assert_eq!(untouched["profile"], "off");
+    assert_eq!(untouched["state"], "off");
+    assert!(untouched["auto"].is_null());
+    assert!(untouched["details"].is_null());
+
+    let manager = session
+        .host_mut()
+        .check_service("media_session")
+        .unwrap()
+        .unwrap();
+    let mut reply = transact(
+        session.host_mut(),
+        manager,
+        1,
+        create_session_request(guest(41), "acos-music", None),
+    );
+    let created = reply.read_strong_binder().unwrap().expect("ISession");
+    let auto = row(&session);
+    assert_eq!(auto["profile"], "scripted");
+    assert_eq!(auto["state"], "attached");
+    assert_eq!(auto["fidelity"], "scripted");
+    assert_eq!(auto["auto"], "first media.session transaction");
+    assert!(auto["reason"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("1 session(s) so far"));
+    let state = session
+        .control(MODULE, "sessions", &json!({}))
+        .expect("scripted can read");
+    assert_eq!(state["sessions"][0]["tag"], "acos-music");
+    assert!(state["sessions"][0]["playback"].is_null());
+    assert!(state["sessions"][0]["metadata"].is_null());
+    assert!(state["sessions"][0]["queue_title"].is_null());
+    assert!(state["sessions"][0]["commands"].as_array().unwrap().is_empty());
+    assert_eq!(session.host().descriptor_of(created), Some(SESSION));
+
+    // Explicit off keeps the refusal and records no auto label.
+    let mut off = SessionModules::new();
+    off.attach(&[ModuleSpec::new(MODULE, Profile::Off)])
+        .expect("explicit off attaches");
+    bind_session_identity(&mut off);
+    let off_row = off
+        .registry()
+        .verdict_modules()
+        .into_iter()
+        .find(|row| row["id"] == MODULE)
+        .expect("media.session row");
+    assert_eq!(off_row["profile"], "off");
+    assert_eq!(off_row["state"], "off");
+    assert!(off_row["auto"].is_null());
+    let manager = off
+        .host_mut()
+        .check_service("media_session")
+        .unwrap()
+        .unwrap();
+    let mut data = create_session_request(guest(42), "off", None);
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    let error = off
+        .host_mut()
+        .transact(manager, 1, &mut data, &mut reply, 0)
+        .expect_err("explicit off refuses createSession");
+    assert!(
+        matches!(error, ServiceError::ModuleUnavailable { module: MODULE, .. }),
+        "{error:?}"
+    );
+
+    // Explicit scripted is attached but carries no auto label.
+    let mut scripted = SessionModules::new();
+    scripted
+        .attach(&[ModuleSpec::new(MODULE, Profile::Scripted)])
+        .expect("scripted attaches");
+    bind_session_identity(&mut scripted);
+    let scripted_row = scripted
+        .registry()
+        .verdict_modules()
+        .into_iter()
+        .find(|row| row["id"] == MODULE)
+        .expect("media.session row");
+    assert_eq!(scripted_row["profile"], "scripted");
+    assert_eq!(scripted_row["state"], "attached");
+    assert!(scripted_row["auto"].is_null());
+}
+
+#[test]
 fn detach_returns_the_tombstone_and_a_held_session_answers_module_off() {
     let (mut host, mut registry) = start();
     let created = create_session(&mut host, guest(41), "acos-music");
@@ -455,5 +840,280 @@ fn detach_returns_the_tombstone_and_a_held_session_answers_module_off() {
             ServiceError::ModuleUnavailable { .. } | ServiceError::UnknownBinder { .. }
         ),
         "{error:?}"
+    );
+}
+
+#[test]
+fn create_session_rejects_null_empty_foreign_and_shared_uid_claims() {
+    let (mut host, mut registry) = start();
+    let manager = host.check_service("media_session").unwrap().unwrap();
+    let reject = |host: &mut ServiceHost, mut data: Parcel, expected: i32| {
+        data.set_data_position(0);
+        let mut reply = Parcel::new();
+        let error = host
+            .transact(manager, 1, &mut data, &mut reply, 0)
+            .expect_err("unauthenticated createSession must fail");
+        assert_eq!(error.exception_code(), expected, "{error:?}");
+    };
+
+    // Null and empty package names are malformed arguments.
+    reject(
+        &mut host,
+        create_session_request_package(None, guest(51), "null", None),
+        EX_ILLEGAL_ARGUMENT,
+    );
+    reject(
+        &mut host,
+        create_session_request_package(Some(""), guest(52), "empty", None),
+        EX_ILLEGAL_ARGUMENT,
+    );
+
+    // A foreign package for this uid is a security refusal.
+    reject(
+        &mut host,
+        create_session_request_package(Some("dev.acos.fixtures.other"), guest(53), "foreign", None),
+        EX_SECURITY,
+    );
+
+    // A shared uid with two packages is ambiguous and must be refused.
+    bind_packages(
+        &mut host,
+        &[(UID, PACKAGE), (UID, "dev.acos.fixtures.second")],
+    );
+    reject(
+        &mut host,
+        create_session_request_package(Some(PACKAGE), guest(54), "ambiguous", None),
+        EX_SECURITY,
+    );
+    reject(
+        &mut host,
+        create_session_request_package(Some("dev.acos.fixtures.second"), guest(55), "ambiguous2", None),
+        EX_SECURITY,
+    );
+
+    // No failed claim created or recorded a session.
+    let state = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .unwrap();
+    assert!(state["sessions"].as_array().unwrap().is_empty());
+
+    // The default process identity with pid 0 is refused too.
+    bind_packages(&mut host, &[(UID, PACKAGE)]);
+    set_process_identity(UID, 0);
+    reject(
+        &mut host,
+        create_session_request_package(Some(PACKAGE), guest(56), "no-pid", None),
+        EX_SECURITY,
+    );
+    set_process_identity(UID, PID);
+
+    // Restoring the single authenticated package lets createSession succeed.
+    let created = create_session(&mut host, guest(57), "authentic");
+    assert_eq!(host.descriptor_of(created.session), Some(SESSION));
+    let state = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .unwrap();
+    assert_eq!(state["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(state["sessions"][0]["tag"], "authentic");
+}
+
+#[test]
+fn launch_pending_intent_round_trips_overwrites_and_clears() {
+    let (mut host, mut registry) = start();
+    let created = create_session(&mut host, guest(41), "acos-music");
+    let controller = controller_of(&mut host, created.session);
+    let first = guest(58);
+    let second = guest(59);
+
+    // Initially unset: a null PendingIntent is one presence word.
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 0, "initial launch intent is null");
+    assert_eq!(reply.data_position(), reply.data_size());
+
+    // A published PendingIntent round-trips its IIntentSender binder.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(first);
+    transact(&mut host, created.session, 7, data);
+    assert_eq!(host.held_refs(first), 1);
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 1, "present marker");
+    assert_eq!(reply.read_strong_binder().unwrap(), Some(first));
+    assert_eq!(reply.data_position(), reply.data_size());
+
+    // Re-setting the same sender does not drop and re-take the reference.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(first);
+    transact(&mut host, created.session, 7, data);
+    assert_eq!(host.held_refs(first), 1);
+    assert!(host.take_released_binders().is_empty());
+
+    // Overwriting with a second sender releases the first reference.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(second);
+    transact(&mut host, created.session, 7, data);
+    assert_eq!(host.held_refs(first), 0);
+    assert_eq!(host.held_refs(second), 1);
+    assert_eq!(host.take_released_binders(), vec![first]);
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 1);
+    assert_eq!(reply.read_strong_binder().unwrap(), Some(second));
+
+    // Null clears the stored sender and releases its reference.
+    let mut data = token(SESSION);
+    data.write_int32(0);
+    transact(&mut host, created.session, 7, data);
+    assert_eq!(host.held_refs(second), 0);
+    assert_eq!(host.take_released_binders(), vec![second]);
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 0);
+    assert_eq!(reply.data_position(), reply.data_size());
+    let state = registry
+        .control(&mut host, MODULE, "sessions", &json!({}))
+        .unwrap();
+    assert!(
+        state["sessions"][0]["ignored"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "setLaunchPendingIntent is a recorded write, not ignored: {state}"
+    );
+}
+
+#[test]
+fn launch_pending_intent_rejects_malformed_payloads_without_mutating_state() {
+    let (mut host, _registry) = start();
+    let created = create_session(&mut host, guest(41), "acos-music");
+    let controller = controller_of(&mut host, created.session);
+    let stored = guest(58);
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(stored);
+    transact(&mut host, created.session, 7, data);
+
+    // present == 1 with a null IIntentSender binder is malformed.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder_opt(None);
+    let error = transact_err(&mut host, created.session, 7, data);
+    assert!(
+        matches!(
+            error,
+            ServiceError::BadRequest { interface: ref iface, ref method, .. }
+                if iface == SESSION && method == "setLaunchPendingIntent"
+        ),
+        "{error:?}"
+    );
+
+    // Any presence marker other than 0 or 1 is malformed.
+    let mut data = token(SESSION);
+    data.write_int32(2);
+    let error = transact_err(&mut host, created.session, 7, data);
+    assert!(
+        matches!(
+            error,
+            ServiceError::BadRequest { interface: ref iface, ref method, .. }
+                if iface == SESSION && method == "setLaunchPendingIntent"
+        ),
+        "{error:?}"
+    );
+
+    // Neither refusal replaced or cleared the stored sender.
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 1);
+    assert_eq!(reply.read_strong_binder().unwrap(), Some(stored));
+}
+
+#[test]
+fn destroy_session_releases_and_clears_launch_pending_intent() {
+    let (mut host, _registry) = start();
+    let callback = guest(41);
+    let created = create_session(&mut host, callback, "acos-music");
+    let controller = controller_of(&mut host, created.session);
+    let pending = guest(58);
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(pending);
+    transact(&mut host, created.session, 7, data);
+    assert_eq!(host.held_refs(pending), 1);
+
+    transact(&mut host, created.session, 8, token(SESSION));
+    assert_eq!(host.held_refs(callback), 0);
+    assert_eq!(host.held_refs(pending), 0);
+    let released = host.take_released_binders();
+    assert!(
+        released.contains(&callback) && released.contains(&pending),
+        "{released:?}"
+    );
+    let mut reply = transact(&mut host, controller, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 0, "destroyed session has no launch intent");
+    assert_eq!(reply.data_position(), reply.data_size());
+}
+
+#[test]
+fn shared_launch_pending_intent_stays_held_until_last_session_releases() {
+    let (mut host, _registry) = start();
+    let session_a = create_session(&mut host, guest(41), "acos-music-a");
+    let session_b = create_session(&mut host, guest(42), "acos-music-b");
+    let ctrl_b = controller_of(&mut host, session_b.session);
+    let shared = guest(58);
+    let replacement = guest(59);
+
+    for session in [session_a.session, session_b.session] {
+        let mut data = token(SESSION);
+        data.write_int32(1);
+        data.write_strong_binder(shared);
+        transact(&mut host, session, 7, data);
+    }
+    assert_eq!(host.held_refs(shared), 1);
+
+    // Replacing A's sender must keep `shared` held while B still owns it.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(replacement);
+    transact(&mut host, session_a.session, 7, data);
+    assert_eq!(host.held_refs(shared), 1);
+    assert!(
+        !host.take_released_binders().contains(&shared),
+        "replacing A must not release B's shared launch PendingIntent"
+    );
+
+    // Re-bind A to `shared`, then clear A to null: B still keeps it held.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(shared);
+    transact(&mut host, session_a.session, 7, data);
+    let mut data = token(SESSION);
+    data.write_int32(0);
+    transact(&mut host, session_a.session, 7, data);
+    assert_eq!(host.held_refs(shared), 1);
+    assert!(
+        !host.take_released_binders().contains(&shared),
+        "clearing A must not release B's shared launch PendingIntent"
+    );
+
+    // Re-bind A to `shared`, then destroy A: B still keeps it held and returns it.
+    let mut data = token(SESSION);
+    data.write_int32(1);
+    data.write_strong_binder(shared);
+    transact(&mut host, session_a.session, 7, data);
+    transact(&mut host, session_a.session, 8, token(SESSION));
+    assert_eq!(host.held_refs(shared), 1);
+    assert!(
+        !host.take_released_binders().contains(&shared),
+        "destroying A must not release B's shared launch PendingIntent"
+    );
+    let mut reply = transact(&mut host, ctrl_b, 8, token(CONTROLLER));
+    assert_eq!(reply.read_int32().unwrap(), 1);
+    assert_eq!(reply.read_strong_binder().unwrap(), Some(shared));
+
+    // Destroying B (the last live owner) finally releases `shared`.
+    transact(&mut host, session_b.session, 8, token(SESSION));
+    assert_eq!(host.held_refs(shared), 0);
+    assert!(
+        host.take_released_binders().contains(&shared),
+        "destroying the last owner must release the shared launch PendingIntent"
     );
 }

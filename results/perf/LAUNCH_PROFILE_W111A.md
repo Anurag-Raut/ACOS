@@ -1,6 +1,6 @@
 # W111-A — launch clinit lifting + RSS accounting
 
-**Status:** measured. Release build in a clean worktree of `2c9fdb8`
+**Status:** measured. Release build in a clean worktree of `de5ab09`
 (`.cache/wt-w111a`, `CARGO_TARGET_DIR=.cache/target-w111a`,
 `CARGO_PROFILE_DEV_DEBUG=0`), fixture `fixtures/build/apps/counter.apk`, real
 corelib, warm on-disk boot cache. Raw artifacts:

@@ -1,4 +1,4 @@
-# RELGATE4 A/B — v0.3.0 (tag 02421e17b) vs v0.4.0 RC (origin/modules afad66858)
+# RELGATE4 A/B — v0.3.0 (tag 5ffb773fa) vs v0.4.0 RC (origin/modules 4f4e18a9f)
 
 Generated from `ab-compare.json`. 3 interleaved reps, `--exclusive` lock, `--reps 20 --fast-reps 40`: n = 60 strict / 120 fast samples per metric per arm, memory n = 3 fresh-core pairs per arm.
 

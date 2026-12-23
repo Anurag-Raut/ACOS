@@ -1,6 +1,6 @@
 # PROCUID — a real per-app uid on real ART (AOSP's package model), plus a bind-only spawn
 
-Resumed from the WIP commit `8b37769b` on `procuid` (base `04a82807`, BINDERPID; see
+Resumed from the WIP commit `64f96c26` on `procuid` (base `fa180a1e`, BINDERPID; see
 `results/handoff/BINDERPID/README.md` §5–6, whose "architectural wall" this track
 closes). Worktree env per BRIEF_COMMON_0316; private `ACOS_RUNTIME_DIR` /
 `ACOS_SESSION_SOCKET`, `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`, every ART run through
@@ -146,7 +146,7 @@ What each field proves:
 * B has `process-start` + `onBind` and **no activity** line: its process exists
   because of the bind alone (both 01 and 02).
 
-**Fail-before, on the same probe** (BINDERPID, base `04a82807`,
+**Fail-before, on the same probe** (BINDERPID, base `fa180a1e`,
 `results/handoff/BINDERPID/README.md` §5): proc-b reported
 `uid=10192 … uid-pkg=dev.acos.fixtures.proca … self=0` — its own process running
 as A's uid, resolving A's package and answering with A's grant.
@@ -174,7 +174,7 @@ Evidence that it is not this track:
 
 | run | result | file |
 |---|---|---|
-| `refapp-backstack` at the **base** commit `04a82807` (before PROCUID's changes) | same `tap: strict settle timed out (newer-store)`, 2 steps | `refapp-base/binderpid-base-1.log` |
+| `refapp-backstack` at the **base** commit `fa180a1e` (before PROCUID's changes) | same `tap: strict settle timed out (newer-store)`, 2 steps | `refapp-base/binderpid-base-1.log` |
 | the same again (retry) | same, reason `queue` | `refapp-base/binderpid-base-2.log` |
 | **`refapp-home`** at this HEAD — a sibling scenario with one package, no extra APK, no proc-a/proc-b, the default fixture uid, the identical first tap | same `tap: strict settle timed out (newer-store)`, 2 steps | `refapp-base/refapp-home-control.log` |
 | `refapp-backstack` at this HEAD | same | `scenarios/09-refapp-backstack/` |

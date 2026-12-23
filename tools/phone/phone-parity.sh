@@ -9,7 +9,7 @@
 # status and navigation bars masked.
 #
 # Rules (enforced here, never overridable):
-#   * only the named serial is touched (`ACOS_DEVICE`, default PHONE_SERIAL);
+#   * only the named serial is touched (`ACOS_DEVICE`, required);
 #   * only the `dev.acos.fixtures.*` fixture is installed/uninstalled;
 #   * no device setting is changed (no `settings put`, no `svc`, no reboot);
 #   * work is done in a scratch directory that is removed on exit.
@@ -32,7 +32,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SERIAL="${ACOS_DEVICE:-PHONE_SERIAL}"
+SERIAL="${ACOS_DEVICE:-}"
+[ -n "$SERIAL" ] || { echo "phone-parity: ACOS_DEVICE is not set to an adb serial; SKIPPED (no false pass)" >&2; exit 3; }
 APK="${1:-${ACOS_PHONE_APK:-$ROOT/fixtures/build/apps/counter.apk}}"
 PKG="dev.acos.fixtures.counter"
 ACTIVITY="$PKG/.MainActivity"

@@ -519,14 +519,31 @@ optional `settle` argument (`strict` default, `fast` navigation,
   never a promise about a later message.
 * **`fast`** — for navigation and for any look at an animating screen. The
   engine snapshots the tree *before* the input is published, then binds the
-  first probe tree that differs from that baseline and the first C1 store
-  after that probe sample. A framework animation (for example a Button
+  newest probe tree that differs from that baseline, under the frame rule below.
+  A framework animation (for example a Button
   ripple) that keeps storing frames no longer gates the reply, so the returned
   frame **may be mid-animation**. If no tree change is observed within the
   bounded window (`ACOSLAUNCH_FAST_WINDOW_MS`, default 100 ms = two 50 ms
   probe periods), the fast rule's own `quiet-fallback` runs and the reply
   reports `state_changed: false`; fast never claims a change it did not
   observe in the tree. `fast` is immediate and is never assertion evidence.
+
+**The frame rule (all modes).** A reply binds a tree to pixels only when each
+visible, non-empty window of that tree has its own stored frame, from a draw at
+or after the tree sample. The guest reports how many buffers each window queued
+and whether a draw is still due; the Session Controller compares that with the
+frame number C1 stored for the same window. A store of another window, of a
+closing window or of a `SurfaceView` proves nothing. A window that is hidden or
+has no area needs no frame. While the rule is not met, the wait continues to its
+normal deadline. A timeout then names the cause in `settle.reason`:
+
+| `settle.reason` | meaning |
+|---|---|
+| `window-undrawn` | a visible window of the tree has no frame yet |
+| `window-frame-behind` | a visible window has only a frame from before the tree |
+| `window-opened-since-sample` | the app drew a window that is newer than the tree |
+| `foreground-process-changed` | another process took the foreground and has drawn |
+| `window-draws-unreported` | the guest sample carries no usable window facts |
 
 Every input reply carries a `settle` object (also copied into
 `timing.input`):
@@ -640,7 +657,13 @@ Both tree verbs accept P1's `settle` argument:
   If the newest sample predates that store, the host asks the guest for an
   immediate probe (out of its 50 ms cadence) and waits a bounded 750 ms. A fast
   tree may be mid-animation and is never assertion evidence; if no fresh sample
-  arrives the reply is `NO_FRESH_TREE`, never the old tree.
+  arrives the reply is `NO_FRESH_TREE`, never the old tree. A fast tree does not
+  wait for the frame rule of §8.6.1.
+
+When the frame rule is not met for the returned tree (a fast tree, or a strict
+timeout), `settle` also has `frame_bound: false` and `frame_block` with one of
+the reasons of §8.6.1. A tree-only reply then has no `buffer_generation` or
+`frame_number`: no stored frame shows that tree.
 
 A strict tree request uses the event rule from §8.6.1: it waits for a fresh
 settled sample after request entry (`bound:"strict-event"`,
@@ -851,7 +874,8 @@ that bound it. A content settle reply is
 object is written into `steps/<i>-<kind>.json` (`settle`). A timeout carries
 `settled:false`, `bound:"content-timeout"`, the last signature and
 `reason:"content-not-stable"`, and the step fails `TIMEOUT` like any other
-settle timeout.
+settle timeout. `reason:"content-window-not-in-frame"` means that the content is
+stable, but the display holds no frame of one of its windows.
 
 **Pixel assertions stay honest.** A screenshot comparison, a region pixel check
 or any other frame/pixel claim cannot be justified by content stability. In
@@ -1157,10 +1181,10 @@ A step is a **one-key map**. Valid keys:
 | `reset` | `scope: task\|app\|data\|all` |
 | `set_network` | `offline`, `rules[]` (`method`,`url`,`status`,`headers`,`body`,`delay_ms`,`times`) |
 | `set_permission` | `permission`, `state: grant\|deny\|revoke\|reset` |
-| `set_locale` | `locale` (`en-US`, `pt_BR`) |
-| `set_density` | `density_dpi` (72..1000) |
+| `set_locale` | `locale` (`en-US`, `pt_BR`) — ART live locale, layout direction and `ACTION_LOCALE_CHANGED` broadcast across non-finishing activities |
+| `set_density` | `density_dpi` (72..1000) — ART live display density, metrics and configuration update across non-finishing activities |
 | `set_theme` | `theme: light\|dark` (ART; live uiMode change across non-finishing activities) or `system` (refused) |
-| `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` |
+| `set_time` | `timestamp` (RFC 3339 UTC), optional `timezone` — ART via `system.time` (auto-attaches live when detached); applies timezone then clock and broadcasts `TIMEZONE_CHANGED` then `TIME_SET` |
 | `call_activity_method` | optional — only debuggable/source-owned builds with an injected hook |
 
 Explicitly **not** in the format: `sleep`. `wait_for` and assertions are
@@ -2037,7 +2061,7 @@ time and checks that the matching **capability** is switched on first:
 | `reset` | `reset` | `reset` |
 | `environment` | `set_network`, `set_permission`, `set_locale`, `set_density`, `set_theme`, `set_time` | `configure` |
 
-On the ART backend `environment` is enabled for `set_theme` (`light`/`dark`); the other `EnvironmentChange` steps still return `UNSUPPORTED_BACKEND`. Live theme changes update every non-finishing activity in the process: `android:configChanges="uiMode"` activities receive `onConfigurationChanged`, others are relaunched with state restored. `UiModeManager.setNightMode()` through Binder updates manager and WMS state but does not push a configuration change to already-running activities; drive live delivery through `service_ctl: {module: ui, op: set_theme}` / `acos_service_ctl` or `set_theme`. When `webview` is attached and dark is requested, the verdict carries `webview_css_color_scheme: "unchanged"` and a `fidelity_note` because Chromium `prefers-color-scheme` is not changed.
+On the ART backend `environment` is enabled for `set_theme` (`light`/`dark`), `set_locale`, `set_density`, and `set_time`; `set_network` and `set_permission` still return `UNSUPPORTED_BACKEND`. Live configuration changes use the same `ActivityThread` path and update every non-finishing activity in the process: activities declaring the matching `android:configChanges` bits receive `onConfigurationChanged`; others are relaunched with state restored. `set_locale` updates `LocaleList` and `userSetLocale`, resolves locale-qualified resources, sets RTL layout direction, and broadcasts `ACTION_LOCALE_CHANGED`; `set_density` updates `densityDpi`, `DisplayMetrics`, dp resources and display size/layout fields. Both succeed only when the guest acknowledges that same command; a guest failure returns `GUEST_CONFIG_FAILED` (`INVALID_ARGUMENT`) with the host state rolled back. Live locale, density, and theme are refused (`UNSUPPORTED_ANDROID_API`) while a secondary process is in the foreground. `UiModeManager.setNightMode()` through Binder updates manager and WMS state but does not push a configuration change to already-running activities; drive live delivery through `service_ctl: {module: ui, op: set_theme}` / `acos_service_ctl` or `set_theme`. `acos_service_ctl {module: ui}` exposes `set_theme`, `rotate`, `set_locale` (`args: {"locale": "fr-FR"}`), and `set_density` (`args: {"density_dpi": 320}`). When `webview` is attached and dark is requested, the verdict carries `webview_css_color_scheme: "unchanged"` and a `fidelity_note` because Chromium `prefers-color-scheme` is not changed. `set_time` uses the optional `system.time` module (`real`, hot attach, off by default, zero cost when unused): it attaches the module live when detached, applies optional `set_timezone {tz}` then `set_time {timestamp_ms}`, and fails with `GUEST_TIME_FAILED` (`INVALID_ARGUMENT`) if the guest refuses or times out. The control updates `persist.sys.timezone`, `auto_time_zone=0`/`auto_time=0`, `TimeZone.getDefault()`, broadcasts `ACTION_TIMEZONE_CHANGED` then `ACTION_TIME_CHANGED`, and shifts only the per-session `CLOCK_REALTIME` (Java and native libc realtime calls; monotonic clocks unchanged). Direct syscalls and vDSO reads are not interposed and keep the host clock. RTC alarms and new `location` fix times follow the shift. Only the primary Guest App Process is shifted; secondary processes keep the host clock and zone.
 
 A method that is not implemented returns `BackendError::Unsupported`; the
 executor turns that into `status: unsupported`, code `UNSUPPORTED_BACKEND`, with

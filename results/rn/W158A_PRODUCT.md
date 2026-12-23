@@ -1,6 +1,6 @@
 # W158-A — the React Native bridge becomes a library session: structured tree, in-place tap, honest `UNSUPPORTED_RN_*`
 
-Worktree `.cache/wt-w158a` (detached HEAD `80cb4f5`, the W155-A commit) built with
+Worktree `.cache/wt-w158a` (detached HEAD `0abc26c`, the W155-A commit) built with
 `CARGO_TARGET_DIR=.cache/target-w158a`, `CARGO_PROFILE_DEV_DEBUG=0`,
 `CARGO_BUILD_JOBS=2`, through `tools/guarded.sh`. Changes are uncommitted; nothing
 was committed. Scratch worktree to be deleted.
@@ -98,7 +98,7 @@ main looper instead:
 No Flutter (`flutter_*`), counter-M2 or boot-cache file was touched; no
 `acos-wm` source changed.
 
-**Baseline note.** Committed HEAD `80cb4f5` does not build: `acos-vm`'s
+**Baseline note.** Committed HEAD `0abc26c` does not build: `acos-vm`'s
 `fwk_annotations`/`native_mem` modules are private but `javabridge.rs` re-exports
 through them (the W153-A leftover the W157-A report documented). The worktree
 applied the two `pub(crate)` changes to build; they are **excluded** from the
@@ -182,7 +182,7 @@ Evidence: `results/rn/w162a-rn-session.json`. The library e2e
 `crates/acos-runtime/tests/rn_product.rs` still passes and now also reports the
 nested tree (`149` registered natives in that confined child).
 
-### 6.4 Acceptance (W162-A worktree, clean HEAD `b467193`)
+### 6.4 Acceptance (W162-A worktree, clean HEAD `215d33a`)
 
 | check | result |
 |---|---|

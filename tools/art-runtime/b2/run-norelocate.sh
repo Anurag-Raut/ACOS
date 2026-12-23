@@ -4,7 +4,7 @@
 # keeps the uncompressed image file-backed/shared instead of relocated-private.
 # Stock dalvikvm64 only; nothing here touches product code.
 set -euo pipefail
-ROOT=/home/user/acos
+ROOT="$(bash "$(dirname "${BASH_SOURCE[0]}")/../../dev/main-root.sh")"
 S="$ROOT/.cache/art/sysroot"
 WORK="$ROOT/.cache/b2/artroot"
 IMG="$ROOT/.cache/b2/image"

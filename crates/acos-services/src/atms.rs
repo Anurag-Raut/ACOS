@@ -294,6 +294,66 @@ pub const PRIMARY_PROCESS_TAG: u32 = 0;
 /// `ActivityThread` arrive with this bit set; host-minted binder ids do not.
 const GUEST_JAVA_BINDER_TAG: u64 = 1 << 32;
 
+/// API 34 `ActivityInfo.SCREEN_ORIENTATION_*` values.
+pub const SCREEN_ORIENTATION_UNSET: i32 = -2;
+/// Default when no orientation was requested.
+pub const SCREEN_ORIENTATION_UNSPECIFIED: i32 = -1;
+/// Fixed landscape.
+pub const SCREEN_ORIENTATION_LANDSCAPE: i32 = 0;
+/// Fixed portrait.
+pub const SCREEN_ORIENTATION_PORTRAIT: i32 = 1;
+/// User preference.
+pub const SCREEN_ORIENTATION_USER: i32 = 2;
+/// Activity behind this one.
+pub const SCREEN_ORIENTATION_BEHIND: i32 = 3;
+/// Sensor orientation.
+pub const SCREEN_ORIENTATION_SENSOR: i32 = 4;
+/// No sensor orientation.
+pub const SCREEN_ORIENTATION_NOSENSOR: i32 = 5;
+/// Sensor landscape.
+pub const SCREEN_ORIENTATION_SENSOR_LANDSCAPE: i32 = 6;
+/// Sensor portrait.
+pub const SCREEN_ORIENTATION_SENSOR_PORTRAIT: i32 = 7;
+/// Reverse landscape.
+pub const SCREEN_ORIENTATION_REVERSE_LANDSCAPE: i32 = 8;
+/// Reverse portrait.
+pub const SCREEN_ORIENTATION_REVERSE_PORTRAIT: i32 = 9;
+/// Full sensor orientation.
+pub const SCREEN_ORIENTATION_FULL_SENSOR: i32 = 10;
+/// User landscape.
+pub const SCREEN_ORIENTATION_USER_LANDSCAPE: i32 = 11;
+/// User portrait.
+pub const SCREEN_ORIENTATION_USER_PORTRAIT: i32 = 12;
+/// Full user orientation.
+pub const SCREEN_ORIENTATION_FULL_USER: i32 = 13;
+/// Locked to the current rotation.
+pub const SCREEN_ORIENTATION_LOCKED: i32 = 14;
+
+/// Whether `requested_orientation` is a valid API 34 orientation constant.
+///
+/// `SCREEN_ORIENTATION_UNSET` (-2) is an internal sentinel, not an app request;
+/// the accepted values are `-1..=14`.
+#[must_use]
+pub fn is_valid_requested_orientation(requested_orientation: i32) -> bool {
+    (SCREEN_ORIENTATION_UNSPECIFIED..=SCREEN_ORIENTATION_LOCKED)
+        .contains(&requested_orientation)
+}
+
+/// One resolved orientation target queued for a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrientationTarget {
+    /// Process tag that owns the activity token.
+    pub process_tag: u32,
+    /// Activity token whose requested orientation changed.
+    pub token: u64,
+    /// The saved API 34 orientation constant.
+    pub requested_orientation: i32,
+    /// Resolved Surface rotation (`0..=3`).
+    pub rotation: u8,
+    /// Monotonic publication generation.
+    pub generation: u64,
+}
+
 /// MPROC5/SYSUI4: one `IApplicationThread` lifecycle call queued for a
 /// specific process's app thread.
 ///
@@ -465,6 +525,10 @@ pub struct ReceiverRegistration {
     pub package: String,
     /// `receiverId` (arg 3) on the WithFeature form; empty otherwise.
     pub receiver_id: String,
+    /// Authenticated caller UID (`Binder.getCallingUid()`).
+    pub uid: u32,
+    /// Sender permission required by the registration.
+    pub required_permission: Option<String>,
     /// `registerReceiver…` flags (arg 8 / arg 6): `RECEIVER_EXPORTED` etc.
     pub flags: i32,
     /// `IntentFilter.actions`.
@@ -499,6 +563,16 @@ pub struct ReceiverRegistration {
     pub order: i32,
 }
 
+/// U4: one host-provided process-death hook (ATMS state stays `Debug`).
+#[derive(Clone)]
+struct ProcessDeathHook(std::sync::Arc<dyn Fn(u32) + Send + Sync>);
+
+impl std::fmt::Debug for ProcessDeathHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProcessDeathHook")
+    }
+}
+
 /// The mini-ATMS state machine.
 #[derive(Debug)]
 pub struct AtmsState {
@@ -527,6 +601,26 @@ pub struct AtmsState {
     /// target binder. Kept typed as well as encoded so a superseded pause/stop
     /// can be withdrawn before it is sent (SYSUI4).
     pub pending_lifecycle_calls: Vec<PendingLifecycleCall>,
+    /// Current display rotation (`Surface.ROTATION_*`, `0..=3`).
+    pub display_rotation: u8,
+    /// User rotation preference (`0..=3`).
+    pub user_rotation: u8,
+    /// Whether sensor rotation is enabled (`Settings.System.ACCELEROMETER_ROTATION`).
+    pub accelerometer_rotation: bool,
+    /// Proposed sensor rotation, or `None` when no sensor proposal is available.
+    pub sensor_rotation: Option<u8>,
+    /// Requested orientation per activity token.
+    pub activity_orientations: std::collections::BTreeMap<u64, i32>,
+    /// Tokens whose current request came from an app call to the setter.
+    explicit_orientation_requests: std::collections::BTreeSet<u64>,
+    /// Last lifecycle-derived top plan `(token, request, rotation)`.
+    orientation_top_plan: Option<(u64, i32, u8)>,
+    /// Next orientation target generation.
+    pub orientation_generation: u64,
+    /// Orientation targets staged while the state lock is held.
+    pub pending_orientation_targets: Vec<OrientationTarget>,
+    /// Shared orientation queue, published after the state lock is dropped.
+    pub orientation_targets: Arc<Mutex<std::collections::VecDeque<OrientationTarget>>>,
     /// MPROC5: the activity that was the session's top **before** the current
     /// one (`tag`, token). When the top finishes, stock resumes the activity
     /// below it in the task stack; ACOS keeps one task per process, so the
@@ -563,6 +657,9 @@ pub struct AtmsState {
     /// module applies its own record changes; the sender table and the activity
     /// start stay here.
     pub system_ui_result_sink: crate::host::SystemUiResultSinkSlot,
+    /// U4: host hook run when a process dies, before the activity below is
+    /// resumed, so dead window input state is gone before the survivor relayouts.
+    process_death_hook: Option<ProcessDeathHook>,
     /// Logical clock (ms) advanced per event; the VM supplies the real clock.
     clock_ms: u64,
     /// Next event seq.
@@ -617,11 +714,22 @@ impl AtmsState {
             tops: std::collections::BTreeMap::new(),
             previous_top: None,
             pending_lifecycle_calls: Vec::new(),
+            display_rotation: 0,
+            user_rotation: 0,
+            accelerometer_rotation: true,
+            sensor_rotation: None,
+            activity_orientations: std::collections::BTreeMap::new(),
+            explicit_orientation_requests: std::collections::BTreeSet::new(),
+            orientation_top_plan: None,
+            orientation_generation: 0,
+            pending_orientation_targets: Vec::new(),
+            orientation_targets: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             top_process: None,
             pending_reverse_calls: Vec::new(),
             granted_permissions: vec!["android.permission.INTERNET".into()],
             runtime_permissions: None,
             system_ui_result_sink: crate::host::SystemUiResultSinkSlot::default(),
+            process_death_hook: None,
             clock_ms: 1,
             next_seq: 1,
             controller_binder: 0,
@@ -699,16 +807,46 @@ impl AtmsState {
             .push(Event::log(seq, ts, tag.to_string(), level, message));
     }
 
-    /// Record a dynamic receiver registration.
+    /// Record a validated dynamic receiver registration.
     ///
     /// Stock `ActivityManagerService.registerReceiverWithFeature` looks the
     /// filter up against the sticky-broadcast store and answers the matching
-    /// `Intent` (or `null`). ACOS keeps no sticky broadcasts, so the reply is
-    /// `null` — the same thing a device with no matching sticky broadcast
-    /// answers — and the registration is recorded here. Re-registering the same
-    /// `IIntentReceiver` replaces the previous record, exactly like
-    /// `AMS.unregisterReceiver` + register would.
-    pub fn register_receiver(&mut self, registration: ReceiverRegistration) {
+    /// `Intent` (or `null`). A null receiver performs the query without
+    /// creating a record.
+    pub fn register_receiver(
+        &mut self,
+        registration: ReceiverRegistration,
+    ) -> Result<Option<crate::ams::IntentFacts>> {
+        let receiver = registration.receiver;
+        let detail = describe_receiver(&registration);
+        let sticky = self.ams.install_dynamic_receiver(
+            receiver,
+            &registration.package,
+            registration.uid,
+            registration.required_permission.clone(),
+            filter_facts(&registration),
+            registration.flags,
+        )?;
+        if receiver == 0 {
+            return Ok(sticky);
+        }
+        if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
+            eprintln!("ACOSATMS receiver-registered {detail}");
+        }
+        self.receiver_registrations
+            .retain(|r| r.receiver != receiver);
+        self.receiver_registrations.push(registration);
+        self.refs.hold(acos_parcel::BinderId(receiver));
+        self.log_event(
+            "ActivityManagerReceiver",
+            acos_protocol::LogLevel::Debug,
+            detail,
+        );
+        Ok(sticky)
+    }
+
+    /// Record an already accepted legacy registration without wire validation.
+    pub fn register_accepted_receiver(&mut self, registration: ReceiverRegistration) {
         let receiver = registration.receiver;
         if receiver == 0 {
             return;
@@ -717,22 +855,18 @@ impl AtmsState {
         if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
             eprintln!("ACOSATMS receiver-registered {detail}");
         }
-        // The whole `IntentFilter` decides matching (`IntentFilter.match`), so
-        // the AMS record carries every fact the guest registered — to
-        // `register_receiver` the registration would be action+category only,
-        // and a filter that declares a scheme or a MIME type would then match
-        // broadcasts it must not.
-        self.ams
-            .register_receiver_with_filter(receiver, &registration.package, filter_facts(&registration), registration.flags);
+        self.ams.install_accepted_receiver(
+            receiver,
+            &registration.package,
+            registration.uid,
+            registration.required_permission.clone(),
+            filter_facts(&registration),
+            registration.flags,
+        );
         self.receiver_registrations
             .retain(|r| r.receiver != receiver);
         self.receiver_registrations.push(registration);
-        if receiver != 0 {
-            // A registration *is* a strong reference on the guest's
-            // `IIntentReceiver` (a re-registration of the same binder is not a
-            // second one).
-            self.refs.hold(acos_parcel::BinderId(receiver));
-        }
+        self.refs.hold(acos_parcel::BinderId(receiver));
         self.log_event(
             "ActivityManagerReceiver",
             acos_protocol::LogLevel::Debug,
@@ -878,11 +1012,45 @@ impl AtmsState {
     /// `ProcessRecord`; the tag's records (top-of-task, its activities) go with
     /// it, so the process list stops reporting it and a later `startActivity`
     /// for its package is a spawn again.
+    /// U4: install the host window-input cleanup run on process death.
+    pub fn set_process_death_hook(
+        &mut self,
+        hook: std::sync::Arc<dyn Fn(u32) + Send + Sync>,
+    ) {
+        self.process_death_hook = Some(ProcessDeathHook(hook));
+    }
+
     pub fn process_died(&mut self, tag: u32) {
+        if let Some(hook) = &self.process_death_hook {
+            (hook.0)(tag);
+        }
         let before = self.processes.len();
+        let was_top = self.tops.contains_key(&tag)
+            || self
+                .top_process
+                .as_ref()
+                .is_some_and(|top| top.load(std::sync::atomic::Ordering::Relaxed) == tag);
         self.processes.retain(|p| p.tag != tag);
         self.tops.remove(&tag);
         self.activities.retain(|a| process_tag_of(a.token) != tag);
+        let live_tokens: std::collections::BTreeSet<u64> =
+            self.activities.iter().map(|a| a.token).collect();
+        self.activity_orientations
+            .retain(|token, _| live_tokens.contains(token));
+        self.explicit_orientation_requests
+            .retain(|token| live_tokens.contains(token));
+        self.pending_orientation_targets
+            .retain(|target| live_tokens.contains(&target.token));
+        self.orientation_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|target| live_tokens.contains(&target.token));
+        if self
+            .orientation_top_plan
+            .is_some_and(|(token, _, _)| !live_tokens.contains(&token))
+        {
+            self.orientation_top_plan = None;
+        }
         // MPROC7: the launcher serves the **foreground process's** probe sample.
         // When the process it published dies (idle kill, crash), that tag has no
         // samples left, so a tree reply would wait forever on a stale sample
@@ -906,6 +1074,22 @@ impl AtmsState {
         }
         if self.processes.len() != before {
             self.emit(LifecycleState::ProcessKilled, None);
+        }
+        // U4: when the top process dies, its activities leave the stack and
+        // the activity below resumes, exactly as when the top finishes.
+        if was_top {
+            self.resume_below_after_process_death(tag);
+        }
+        // U4: process death is a lifecycle change. Recompute the top live
+        // request and publish any restoration target now: the launcher calls
+        // this directly when it reaps or idle-kills a secondary guest.
+        self.recompute_orientation_for_top();
+        let pending = std::mem::take(&mut self.pending_orientation_targets);
+        if !pending.is_empty() {
+            self.orientation_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(pending);
         }
     }
 
@@ -1278,12 +1462,14 @@ impl AtmsState {
 
     /// Ensure an activity record exists, creating it in `Uncreated`.
     pub fn ensure_activity(&mut self, token: u64, activity: &str) -> &mut ActivityRecord {
-        if let Some(index) = self.activities.iter().position(|a| a.token == token) {
-            &mut self.activities[index]
+        let index = if let Some(index) = self.activities.iter().position(|a| a.token == token) {
+            index
         } else {
             self.activities.push(ActivityRecord::new(token, activity));
-            self.activities.last_mut().expect("just pushed")
-        }
+            self.activities.len() - 1
+        };
+        self.seed_activity_orientation(token);
+        &mut self.activities[index]
     }
 
     /// Apply a transition to the activity `token`, rejecting illegal moves.
@@ -1482,14 +1668,17 @@ impl AtmsState {
         };
         if let Some(old) = placeholder {
             self.activities.retain(|a| a.token != old);
+            self.forget_activity_orientation(old);
         }
         self.activities
             .retain(|a| a.token != FIXTURE_ACTIVITY_TOKEN);
+        self.forget_activity_orientation(FIXTURE_ACTIVITY_TOKEN);
         let mut adopted = ActivityRecord::new(token, name.clone());
         if let Some(task_id) = adopted_task {
             adopted.task_id = task_id;
         }
         self.activities.push(adopted);
+        self.seed_activity_orientation(token);
         self.log_event(
             "ActivityManagerAdopt",
             acos_protocol::LogLevel::Debug,
@@ -1502,6 +1691,42 @@ impl AtmsState {
             "adopted token={token:#x} activity={name} placeholder={placeholder:?} guest_tagged={guest_binder}"
         ));
         true
+    }
+
+    /// Record the caller of a start that depends on it before it runs: a
+    /// `NEW_TASK | CLEAR_TASK` start, or one with `START_FLAG_ONLY_IF_NEEDED`.
+    ///
+    /// An activity that starts another from `onCreate` has reported no callback
+    /// yet, so its task does not hold it: the clear would miss it, and it could
+    /// not be compared with the started component. The start's `resultTo` names it.
+    ///
+    /// An adoption can use up a pending launch, so a start with a flag word ACOS
+    /// refuses fails here, before it changes anything.
+    fn adopt_start_caller(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        args: &[Value],
+    ) -> Result<()> {
+        const NEW_TASK_CLEAR_TASK: i32 = 0x1000_8000;
+        let Some(positions) = crate::ams::start_activity_args(interface, &method.name) else {
+            return Ok(());
+        };
+        let Some(intent_flags) = args
+            .get(positions.intent)
+            .and_then(crate::ams::intent_from_value)
+            .map(|intent| intent.flags)
+        else {
+            return Ok(());
+        };
+        let start_flags = args.get(positions.flags).and_then(Value::as_int).unwrap_or(0);
+        crate::ams::check_start_flags(start_flags, intent_flags)?;
+        if intent_flags & NEW_TASK_CLEAR_TASK == NEW_TASK_CLEAR_TASK
+            || start_flags & crate::ams::START_FLAG_ONLY_IF_NEEDED != 0
+        {
+            self.adopt_activity(binder_u64(args.get(positions.result_to)));
+        }
+        Ok(())
     }
 
     /// Index of the record for `token`, adopting a guest-minted token first.
@@ -1518,6 +1743,388 @@ impl AtmsState {
             component: "atms",
             detail: format!("no activity for token {token:#x}"),
         })
+    }
+
+    /// Initialize the saved orientation of `token` from its manifest entry.
+    fn seed_activity_orientation(&mut self, token: u64) {
+        if token == 0 || self.activity_orientations.contains_key(&token) {
+            return;
+        }
+        if let Some(orientation) = self
+            .activity_component(token)
+            .and_then(|(package, class)| {
+                self.ams
+                    .manifests
+                    .activity_orientation_opt(&package, &class)
+            })
+        {
+            self.activity_orientations.insert(token, orientation);
+        }
+    }
+
+    /// Drop every orientation record for an activity that no longer exists.
+    fn forget_activity_orientation(&mut self, token: u64) {
+        self.activity_orientations.remove(&token);
+        self.explicit_orientation_requests.remove(&token);
+        self.discard_queued_orientation_for(token);
+        if self
+            .orientation_top_plan
+            .is_some_and(|(planned, _, _)| planned == token)
+        {
+            self.orientation_top_plan = None;
+        }
+    }
+
+    /// Drop queued orientation work for a released token (pending and shared).
+    fn discard_queued_orientation_for(&mut self, token: u64) {
+        self.pending_orientation_targets
+            .retain(|target| target.token != token);
+        self.orientation_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|target| target.token != token);
+    }
+
+    /// The saved request for `token`, else its manifest orientation, else
+    /// `SCREEN_ORIENTATION_UNSPECIFIED`.
+    fn current_requested_orientation(&self, token: u64) -> i32 {
+        if let Some(orientation) = self.activity_orientations.get(&token) {
+            return *orientation;
+        }
+        self.activity_component(token)
+            .and_then(|(package, class)| {
+                self.ams
+                    .manifests
+                    .activity_orientation_opt(&package, &class)
+            })
+            .unwrap_or(SCREEN_ORIENTATION_UNSPECIFIED)
+    }
+
+    /// The focused activity token among live records.
+    fn focused_live_token(&self) -> Option<u64> {
+        let is_live = |record: &ActivityRecord| {
+            record.token != FIXTURE_ACTIVITY_TOKEN
+                && !record.finished
+                && record.lifecycle != ActivityLifecycle::Destroyed
+        };
+        if let Some(tag) = self.top_process_tag() {
+            if let Some(token) = self.tops.get(&tag).copied() {
+                if self
+                    .activities
+                    .iter()
+                    .any(|record| record.token == token && is_live(record))
+                {
+                    return Some(token);
+                }
+            }
+        }
+        self.activities
+            .iter()
+            .rev()
+            .find(|record| {
+                is_live(record)
+                    && (record.resumed || record.lifecycle == ActivityLifecycle::Resumed)
+            })
+            .map(|record| record.token)
+    }
+
+    /// The top activity's effective request, resolving `BEHIND` to the first
+    /// eligible live activity below it.
+    fn effective_requested_orientation(&self, token: u64) -> i32 {
+        let requested = self.current_requested_orientation(token);
+        if requested != SCREEN_ORIENTATION_BEHIND {
+            return requested;
+        }
+        let mut below = false;
+        for record in self.activities.iter().rev() {
+            if record.token == token {
+                below = true;
+                continue;
+            }
+            if !below {
+                continue;
+            }
+            let live = record.token != FIXTURE_ACTIVITY_TOKEN
+                && !record.finished
+                && record.lifecycle != ActivityLifecycle::Destroyed;
+            if !live {
+                continue;
+            }
+            let candidate = self.current_requested_orientation(record.token);
+            if !matches!(
+                candidate,
+                SCREEN_ORIENTATION_BEHIND
+                    | SCREEN_ORIENTATION_UNSPECIFIED
+                    | SCREEN_ORIENTATION_UNSET
+            ) {
+                return candidate;
+            }
+        }
+        SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    /// The live activity whose request is effective now, including while a
+    /// finishing top has not been replaced in `tops` yet.
+    fn top_live_orientation_token(&self) -> Option<u64> {
+        self.focused_live_token().or_else(|| {
+            self.activities
+                .iter()
+                .rev()
+                .find(|record| {
+                    record.token != FIXTURE_ACTIVITY_TOKEN
+                        && !record.finished
+                        && record.lifecycle != ActivityLifecycle::Destroyed
+                })
+                .map(|record| record.token)
+        })
+    }
+
+    /// Resolve an API 34 requested orientation against the current display and
+    /// user rotation state. Mirrors AOSP `DisplayRotation.rotationForOrientation`
+    /// without docks, lid, HDMI or VR overrides.
+    #[must_use]
+    pub fn resolve_orientation_rotation(&self, requested_orientation: i32) -> u8 {
+        const PORTRAIT: u8 = 0;
+        const LANDSCAPE: u8 = 1;
+        const UPSIDE_DOWN: u8 = 2;
+        const SEASCAPE: u8 = 3;
+
+        let last = if self.display_rotation <= SEASCAPE {
+            self.display_rotation
+        } else {
+            PORTRAIT
+        };
+        let user = if self.user_rotation <= SEASCAPE {
+            self.user_rotation
+        } else {
+            PORTRAIT
+        };
+        let sensor = self
+            .sensor_rotation
+            .filter(|rotation| *rotation <= SEASCAPE)
+            .unwrap_or(last);
+        let free = self.accelerometer_rotation;
+        let in_free_user_group = matches!(
+            requested_orientation,
+            SCREEN_ORIENTATION_USER
+                | SCREEN_ORIENTATION_UNSPECIFIED
+                | SCREEN_ORIENTATION_USER_LANDSCAPE
+                | SCREEN_ORIENTATION_USER_PORTRAIT
+                | SCREEN_ORIENTATION_FULL_USER
+        );
+        let in_sensor_group = matches!(
+            requested_orientation,
+            SCREEN_ORIENTATION_SENSOR
+                | SCREEN_ORIENTATION_FULL_SENSOR
+                | SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                | SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        );
+        let preferred = if requested_orientation == SCREEN_ORIENTATION_LOCKED {
+            Some(last)
+        } else if (free && in_free_user_group) || in_sensor_group {
+            let allow_180 = matches!(
+                requested_orientation,
+                SCREEN_ORIENTATION_FULL_SENSOR | SCREEN_ORIENTATION_FULL_USER
+            );
+            if sensor != UPSIDE_DOWN || allow_180 {
+                Some(sensor)
+            } else {
+                Some(last)
+            }
+        } else if !free
+            && !matches!(
+                requested_orientation,
+                SCREEN_ORIENTATION_NOSENSOR
+                    | SCREEN_ORIENTATION_LANDSCAPE
+                    | SCREEN_ORIENTATION_PORTRAIT
+                    | SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                    | SCREEN_ORIENTATION_REVERSE_PORTRAIT
+            )
+        {
+            Some(user)
+        } else {
+            None
+        };
+        let is_any_portrait = |rotation: u8| rotation == PORTRAIT || rotation == UPSIDE_DOWN;
+        let is_landscape = |rotation: u8| rotation == LANDSCAPE || rotation == SEASCAPE;
+        match requested_orientation {
+            SCREEN_ORIENTATION_PORTRAIT => preferred
+                .filter(|rotation| is_any_portrait(*rotation))
+                .unwrap_or(PORTRAIT),
+            SCREEN_ORIENTATION_LANDSCAPE => preferred
+                .filter(|rotation| is_landscape(*rotation))
+                .unwrap_or(LANDSCAPE),
+            SCREEN_ORIENTATION_REVERSE_PORTRAIT => preferred
+                .filter(|rotation| is_any_portrait(*rotation))
+                .unwrap_or(UPSIDE_DOWN),
+            SCREEN_ORIENTATION_REVERSE_LANDSCAPE => preferred
+                .filter(|rotation| is_landscape(*rotation))
+                .unwrap_or(SEASCAPE),
+            SCREEN_ORIENTATION_SENSOR_LANDSCAPE | SCREEN_ORIENTATION_USER_LANDSCAPE => {
+                if let Some(rotation) = preferred.filter(|rotation| is_landscape(*rotation)) {
+                    rotation
+                } else if is_landscape(last) {
+                    last
+                } else {
+                    LANDSCAPE
+                }
+            }
+            SCREEN_ORIENTATION_SENSOR_PORTRAIT | SCREEN_ORIENTATION_USER_PORTRAIT => {
+                if let Some(rotation) = preferred.filter(|rotation| is_any_portrait(*rotation)) {
+                    rotation
+                } else if is_any_portrait(last) {
+                    last
+                } else {
+                    PORTRAIT
+                }
+            }
+            _ => preferred.unwrap_or(PORTRAIT),
+        }
+    }
+
+    /// Stage one resolved target while the caller holds the state lock.
+    fn stage_orientation_target(&mut self, token: u64, requested_orientation: i32) {
+        let rotation = self.resolve_orientation_rotation(requested_orientation);
+        self.orientation_top_plan = Some((token, requested_orientation, rotation));
+        self.stage_orientation_target_resolved(token, requested_orientation, rotation);
+    }
+
+    fn stage_orientation_target_resolved(
+        &mut self,
+        token: u64,
+        requested_orientation: i32,
+        rotation: u8,
+    ) {
+        self.orientation_generation = self.orientation_generation.saturating_add(1);
+        let target = OrientationTarget {
+            process_tag: process_tag_of(token),
+            token,
+            requested_orientation,
+            rotation,
+            generation: self.orientation_generation,
+        };
+        self.log_event(
+            "ActivityRequestedOrientation",
+            acos_protocol::LogLevel::Debug,
+            format!(
+                "tag={} token={token:#x} requested={requested_orientation} rotation={rotation} generation={}",
+                target.process_tag, target.generation
+            ),
+        );
+        self.pending_orientation_targets.push(target);
+    }
+
+    /// Recompute the effective top live orientation after a lifecycle change.
+    ///
+    /// A non-default top request always produces a target so a relaunched or
+    /// newly resumed guest can apply its configuration. When no explicit
+    /// request applies, stage the AOSP-resolved rotation only if it differs
+    /// from the current display rotation.
+    fn recompute_orientation_for_top(&mut self) {
+        let Some(token) = self.top_live_orientation_token() else {
+            self.orientation_top_plan = None;
+            return;
+        };
+        let requested = self.effective_requested_orientation(token);
+        let fallback = matches!(
+            requested,
+            SCREEN_ORIENTATION_UNSPECIFIED | SCREEN_ORIENTATION_UNSET
+        );
+        let rotation = self.resolve_orientation_rotation(requested);
+        let plan = (token, requested, rotation);
+        let needed = !fallback || rotation != self.display_rotation % 4;
+        if !needed || self.orientation_top_plan == Some(plan) {
+            return;
+        }
+        self.orientation_top_plan = Some(plan);
+        self.stage_orientation_target_resolved(token, requested, rotation);
+    }
+
+    /// `IActivityClientController.setRequestedOrientation(IBinder token, int)`.
+    ///
+    /// Validates the token, the caller identity and the API 34 constant, saves
+    /// the per-token request, and stages a resolved target only when the token
+    /// is the focused live activity.
+    pub fn set_requested_orientation(
+        &mut self,
+        token: u64,
+        requested_orientation: i32,
+        caller_uid: u32,
+        caller_pid: i32,
+    ) -> Result<()> {
+        let index = self.ensure_known(token)?;
+        let record = &self.activities[index];
+        if record.finished || record.lifecycle == ActivityLifecycle::Destroyed {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: format!("activity token {token:#x} is not live"),
+            });
+        }
+        if !self.token_accessible(token, caller_uid, caller_pid) {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!(
+                    "caller uid {caller_uid} pid {caller_pid} cannot access activity token {token:#x}"
+                ),
+            ));
+        }
+        if !is_valid_requested_orientation(requested_orientation) {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                format!(
+                    "invalid requested orientation {requested_orientation}; expected -1..=14"
+                ),
+            ));
+        }
+        self.activity_orientations
+            .insert(token, requested_orientation);
+        self.explicit_orientation_requests.insert(token);
+        if self.focused_live_token() == Some(token) {
+            let fallback = matches!(
+                requested_orientation,
+                SCREEN_ORIENTATION_UNSPECIFIED | SCREEN_ORIENTATION_UNSET
+            );
+            let rotation = self.resolve_orientation_rotation(requested_orientation);
+            if !fallback
+                || rotation != self.display_rotation % 4
+                || self.orientation_top_plan != Some((token, requested_orientation, rotation))
+            {
+                self.stage_orientation_target(token, requested_orientation);
+            }
+        }
+        Ok(())
+    }
+
+    /// `IActivityClientController.getRequestedOrientation(IBinder token)`.
+    ///
+    /// Returns `SCREEN_ORIENTATION_UNSPECIFIED` for a null, unknown, finished
+    /// or destroyed token. A live record owned by a foreign caller is a
+    /// security error.
+    pub fn requested_orientation(
+        &mut self,
+        token: u64,
+        caller_uid: u32,
+        caller_pid: i32,
+    ) -> Result<i32> {
+        if token == 0 {
+            return Ok(SCREEN_ORIENTATION_UNSPECIFIED);
+        }
+        let Ok(index) = self.ensure_known(token) else {
+            return Ok(SCREEN_ORIENTATION_UNSPECIFIED);
+        };
+        let record = &self.activities[index];
+        if record.finished || record.lifecycle == ActivityLifecycle::Destroyed {
+            return Ok(SCREEN_ORIENTATION_UNSPECIFIED);
+        }
+        if !self.token_accessible(token, caller_uid, caller_pid) {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!(
+                    "caller uid {caller_uid} pid {caller_pid} cannot access activity token {token:#x}"
+                ),
+            ));
+        }
+        Ok(self.current_requested_orientation(token))
     }
 
     /// Report `activityResumed`.
@@ -1546,13 +2153,25 @@ impl AtmsState {
                 // A repeated report (the framework sends one per resume): the
                 // record is already where it belongs.
                 self.activities[index].resumed = true;
-                self.top_of_task(token);
+                if !self.activities[index].finished {
+                    self.top_of_task(token);
+                }
+                self.enqueue_pending_finishes();
+                self.recompute_orientation_for_top();
                 return Ok(());
             }
             _ => {}
         }
         self.transition(token, Transition::Resume)?;
-        self.top_of_task(token);
+        // A finishing activity (one cleared while its launch was still running)
+        // can report a late resume; it never takes the top from its successor.
+        if !self.activities[index].finished {
+            self.top_of_task(token);
+        }
+        // A launch that a task clear overtook is only destroyable now that its
+        // real token is known.
+        self.enqueue_pending_finishes();
+        self.recompute_orientation_for_top();
         Ok(())
     }
 
@@ -1639,14 +2258,69 @@ impl AtmsState {
             .unwrap_or_else(|| process_tag_of(token))
     }
 
-    /// Queue `ResumeActivityItem` for any existing stopped/paused tasks brought
-    /// to front by `NEW_TASK` / `launch_home`.
+    /// Queue the lifecycle items a start left behind: the teardown of the
+    /// activities it cleared ([`Self::enqueue_pending_finishes`]), then
+    /// `ResumeActivityItem` for any existing stopped/paused tasks brought to
+    /// front by `NEW_TASK` / `launch_home`.
     pub fn enqueue_pending_resumes(&mut self) {
+        self.enqueue_pending_finishes();
         let resumes = self.ams.take_pending_resumes();
         for token in resumes {
             let tag = self.activity_tag(token);
             self.withdraw_pending_pause_stop(tag, token);
             self.queue_lifecycle(tag, token, ClientTransactionItem::ResumeActivity);
+        }
+    }
+
+    /// Tear down the activities a `NEW_TASK | CLEAR_TASK` start cleared.
+    ///
+    /// Same items as [`Self::remove_task`], bottom to top: a resumed activity gets
+    /// `PauseActivityItem(finished)` first, then each gets
+    /// `DestroyActivityItem(finished)`. Nothing below is resumed and the
+    /// orientation is not recomputed, because the launch that cleared the task
+    /// supplies the next top; its `activityResumed` does both. Result links to or
+    /// from a cleared activity are dropped, so its destroy cannot resume a caller
+    /// over the new root.
+    fn enqueue_pending_finishes(&mut self) {
+        for token in self.ams.take_pending_finishes() {
+            let tag = self.activity_tag(token);
+            let Some(record) = self.activities.iter_mut().find(|a| a.token == token) else {
+                self.log_event(
+                    "ActivityManagerLifecycle",
+                    acos_protocol::LogLevel::Warn,
+                    format!("tag={tag} token={token:#x} cleared from its task but never created"),
+                );
+                continue;
+            };
+            let destroyed = record.lifecycle == ActivityLifecycle::Destroyed;
+            let resumed = record.resumed || record.lifecycle == ActivityLifecycle::Resumed;
+            record.finished = true;
+            record.result_to = 0;
+            for other in &mut self.activities {
+                if other.result_to == token {
+                    other.result_to = 0;
+                }
+            }
+            self.tops.retain(|_, top| *top != token);
+            self.previous_top = self.previous_top.filter(|(_, top)| *top != token);
+            self.discard_queued_orientation_for(token);
+            if destroyed {
+                continue;
+            }
+            self.withdraw_pending_pause_stop(tag, token);
+            if resumed {
+                self.queue_lifecycle(
+                    tag,
+                    token,
+                    ClientTransactionItem::PauseActivity { finished: true },
+                );
+            }
+            self.queue_lifecycle(
+                tag,
+                token,
+                ClientTransactionItem::DestroyActivity { finished: true },
+            );
+            self.mark_process_active(tag);
         }
     }
 
@@ -1719,6 +2393,41 @@ impl AtmsState {
         // clock starts now (the resumed one is active).
         self.mark_process_active(next_tag);
         self.mark_process_active(finished_tag);
+        self.recompute_orientation_for_top();
+    }
+
+    /// U4: when the top process dies, its activities are gone; resume the
+    /// surviving activity below it across processes (stock task-stack top
+    /// replacement). Same shape as [`Self::resume_below_after_finish`].
+    fn resume_below_after_process_death(&mut self, dead_tag: u32) {
+        let alive = |token: u64| {
+            self.activities
+                .iter()
+                .any(|a| a.token == token && !a.finished && a.lifecycle != ActivityLifecycle::Destroyed)
+        };
+        let next = self
+            .previous_top
+            .filter(|(tag, token)| *tag != dead_tag && alive(*token))
+            .or_else(|| {
+                self.activities
+                    .iter()
+                    .rev()
+                    .find(|a| {
+                        process_tag_of(a.token) != dead_tag
+                            && !a.finished
+                            && a.lifecycle != ActivityLifecycle::Destroyed
+                    })
+                    .map(|a| (process_tag_of(a.token), a.token))
+            });
+        let Some((next_tag, next)) = next else {
+            return;
+        };
+        self.previous_top = None;
+        self.withdraw_pending_pause_stop(next_tag, next);
+        self.queue_lifecycle(next_tag, next, ClientTransactionItem::ResumeActivity);
+        self.tops.insert(next_tag, next);
+        self.publish_top(next_tag);
+        self.mark_process_active(next_tag);
     }
 
     /// Report `activityIdle` (launch complete).
@@ -1788,9 +2497,23 @@ impl AtmsState {
     pub fn activity_destroyed(&mut self, token: u64) -> Result<()> {
         self.ensure_known(token)?;
         self.transition(token, Transition::Destroy)?;
+        self.discard_queued_orientation_for(token);
         // MPROC7: the activity is gone; the result it set (if any) is final and
         // goes to the caller's own app thread.
         self.deliver_result(token);
+        // While its task still waits for a launch, the activity below is not the
+        // next top: the launched activity's `activityResumed` recomputes.
+        let replaced = self.ams.activities.iter().any(|a| {
+            a.token == token
+                && self
+                    .ams
+                    .pending_launches
+                    .iter()
+                    .any(|l| l.task_id == a.task_id)
+        });
+        if !replaced {
+            self.recompute_orientation_for_top();
+        }
         Ok(())
     }
 
@@ -1957,11 +2680,19 @@ impl AtmsState {
                 return Err(e);
             }
         };
+        // `ActivityRecord.finishIfPossible`: a second finish request (an app that
+        // finishes itself after a start that already cleared its task) is a no-op.
+        if self.activities[index].finished {
+            return Ok(());
+        }
         self.activities[index].finished = true;
         self.activities[index].result_code = result_code;
         if result_data.is_some() {
             self.activities[index].result_data = result_data;
         }
+        // U4: the finishing activity releases its queued orientation work, and
+        // the effective top request is recomputed immediately.
+        self.discard_queued_orientation_for(token);
         // SYSUI1: the permission dialog's answer. The controller system app sets
         // an `ACTION`-less result Intent carrying the AOSP extras
         // (`EXTRA_REQUEST_PERMISSIONS_NAMES` + `EXTRA_REQUEST_PERMISSIONS_RESULTS`)
@@ -2008,6 +2739,7 @@ impl AtmsState {
             // records).
             self.resume_below_after_finish(token);
         }
+        self.recompute_orientation_for_top();
         Ok(())
     }
 
@@ -2136,6 +2868,7 @@ impl AtmsState {
         self.tops.insert(tag, caller);
         self.publish_top(tag);
         self.mark_process_active(tag);
+        self.recompute_orientation_for_top();
     }
 
     /// SYSUI4: withdraw queued-but-unsent pause/stop items for `token`.
@@ -2364,6 +3097,51 @@ impl AtmsState {
             }
         }
         ids
+    }
+
+    /// Resolve `IActivityClientController.getCallingPackage(IBinder token)`.
+    ///
+    /// Mirrors AOSP `ActivityClientController.getCallingPackage`: checks that
+    /// `token` refers to a live activity owned by the caller (when a non-zero
+    /// caller identity is active), follows `result_to` to the live calling
+    /// activity, and returns that caller's package name. Never substitutes the
+    /// callee or any supplied package.
+    #[must_use]
+    pub fn calling_package(&self, token: u64, caller_uid: u32, caller_pid: i32) -> Option<String> {
+        if token == 0 || !self.token_accessible(token, caller_uid, caller_pid) {
+            return None;
+        }
+        let record = self.activities.iter().find(|a| a.token == token)?;
+        if record.finished || record.lifecycle == ActivityLifecycle::Destroyed {
+            return None;
+        }
+        let result_to = record.result_to;
+        if result_to == 0 || result_to == token {
+            return None;
+        }
+        let caller = self.activities.iter().find(|a| a.token == result_to)?;
+        if caller.finished || caller.lifecycle == ActivityLifecycle::Destroyed {
+            return None;
+        }
+        self.activity_package(result_to)
+            .filter(|package| !package.is_empty())
+    }
+
+    fn token_accessible(&self, token: u64, caller_uid: u32, caller_pid: i32) -> bool {
+        if caller_uid == 0
+            || caller_uid == acos_parcel::UNAUTHENTICATED_UID
+            || caller_pid <= 0
+        {
+            return false;
+        }
+        let owner_tag = process_tag_of(token);
+        let Some(owner) = self.processes.iter().find(|p| p.tag == owner_tag) else {
+            return false;
+        };
+        if owner.uid <= 0 || owner.pid <= 0 {
+            return false;
+        }
+        owner.uid as u32 == caller_uid && owner.pid == caller_pid
     }
 
     fn activity_package(&self, token: u64) -> Option<String> {
@@ -2735,26 +3513,50 @@ pub enum AtmsInterface {
     ClientController,
 }
 
+pub(crate) struct InjectedBroadcast {
+    pub matched: i32,
+    pub deliveries: Vec<crate::host::PendingDelivery>,
+    pub manifest_receivers: Vec<crate::ams::PendingManifestReceiver>,
+}
+
+pub(crate) struct BroadcastCandidates {
+    pub dynamic: Vec<crate::ams::PendingReceiver>,
+    pub manifest: Vec<crate::ams::PendingManifestReceiver>,
+}
+
 /// `IActivityManager` / `IActivityTaskManager` / `IActivityClientController`.
 pub struct AtmsService {
     interface: AtmsInterface,
     state: Arc<Mutex<AtmsState>>,
     wiring: Wiring,
+    orientation_targets: Arc<Mutex<std::collections::VecDeque<OrientationTarget>>>,
 }
 
 impl AtmsService {
     /// Wrap shared ATMS state.
     #[must_use]
     pub fn new(interface: AtmsInterface, state: Arc<Mutex<AtmsState>>, wiring: Wiring) -> Self {
-        if let Ok(mut state) = state.lock() {
-            state.controller_binder = wiring.controller.0;
-            state.provider_binder = wiring.content_provider.0;
-        }
+        let orientation_targets = {
+            if let Ok(mut state) = state.lock() {
+                state.controller_binder = wiring.controller.0;
+                state.provider_binder = wiring.content_provider.0;
+                Arc::clone(&state.orientation_targets)
+            } else {
+                Arc::new(Mutex::new(std::collections::VecDeque::new()))
+            }
+        };
         Self {
             interface,
             state,
             wiring,
+            orientation_targets,
         }
+    }
+
+    /// Shared queue of resolved orientation targets for the process loop.
+    #[must_use]
+    pub fn orientation_targets(&self) -> Arc<Mutex<std::collections::VecDeque<OrientationTarget>>> {
+        Arc::clone(&self.orientation_targets)
     }
 
     /// `IActivityManager.getContentProvider` / `getContentProviderExternal`.
@@ -3021,6 +3823,32 @@ impl AtmsService {
         state.ams.manifests.remove_package(package)
     }
 
+    /// Refuse a synthetic host manifest that collides in the activity table.
+    pub fn check_synthetic_manifest(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+        uid: i32,
+    ) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        state.ams.manifests.check_synthetic_manifest(manifest, uid)
+    }
+
+    /// Seed a synthetic host manifest in the activity manifest table.
+    pub fn seed_synthetic_manifest(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+        uid: i32,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.ams.manifests.add_synthetic_manifest(manifest, uid)
+    }
+
+    /// Remove a synthetic manifest only when its uid matches.
+    pub fn remove_synthetic_manifest(&mut self, package: &str, uid: i32) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.ams.manifests.remove_package_if_uid(package, uid)
+    }
+
     /// Replay a previously missed intent saved by `CapabilityPromptState`
     /// once the missing module (e.g. `system.settings`) has been attached.
     pub fn replay_saved_intent(&mut self, intent_id: u64) -> Result<i32> {
@@ -3076,9 +3904,66 @@ impl AtmsService {
         intent: &crate::ams::IntentFacts,
     ) -> Result<(i32, Vec<crate::host::PendingDelivery>)> {
         let mut state = self.state.lock().unwrap();
-        let matched = state.ams.broadcast(intent, 0, 0, None)?;
-        let deliveries = take_receiver_deliveries(&mut state);
+        let before = state.ams.pending_receivers.len();
+        let matched = state.ams.broadcast(
+            intent,
+            0,
+            0,
+            None,
+            &crate::ams::BroadcastSender::system(),
+        )?;
+        let new_dynamic = state.ams.pending_receivers.split_off(before);
+        let deliveries = encode_receiver_deliveries(&mut state, new_dynamic);
         Ok((matched, deliveries))
+    }
+
+    /// Deliver a broadcast with an explicit authenticated sender.
+    pub(crate) fn inject_broadcast_from_candidates(
+        &mut self,
+        sender: &crate::ams::BroadcastSender,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<BroadcastCandidates> {
+        let mut state = self.state.lock().unwrap();
+        let dynamic_before = state.ams.pending_receivers.len();
+        let manifest_before = state.ams.pending_manifest_receivers.len();
+        state.ams.broadcast(intent, 0, 0, None, sender)?;
+        let dynamic = state.ams.pending_receivers.split_off(dynamic_before);
+        let manifest = state.ams.pending_manifest_receivers.split_off(manifest_before);
+        Ok(BroadcastCandidates { dynamic, manifest })
+    }
+
+    pub(crate) fn inject_broadcast_from(
+        &mut self,
+        sender: &crate::ams::BroadcastSender,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<InjectedBroadcast> {
+        let mut state = self.state.lock().unwrap();
+        let dynamic_before = state.ams.pending_receivers.len();
+        let manifest_before = state.ams.pending_manifest_receivers.len();
+        let matched = state.ams.broadcast(intent, 0, 0, None, sender)?;
+        let new_dynamic = state.ams.pending_receivers.split_off(dynamic_before);
+        let new_manifest = state.ams.pending_manifest_receivers.split_off(manifest_before);
+        let deliveries = encode_receiver_deliveries(&mut state, new_dynamic);
+        let mut manifest_receivers = Vec::new();
+        for receiver in new_manifest {
+            if state.attached_thread_for_package(&receiver.package).is_none() {
+                state.log_event(
+                    "ActivityManagerBroadcast",
+                    acos_protocol::LogLevel::Warn,
+                    format!(
+                        "manifest receiver {}/{} not delivered: no running process for the package",
+                        receiver.package, receiver.class
+                    ),
+                );
+            } else {
+                manifest_receivers.push(receiver);
+            }
+        }
+        Ok(InjectedBroadcast {
+            matched,
+            deliveries,
+            manifest_receivers,
+        })
     }
 
     /// Record a dynamic receiver registration that the runtime's AMS already
@@ -3093,7 +3978,7 @@ impl AtmsService {
         flags: i32,
     ) {
         let mut state = self.state.lock().unwrap();
-        state.register_receiver(receiver_registration_from_parts(
+        state.register_accepted_receiver(receiver_registration_from_parts(
             receiver, package, actions, categories, flags,
         ));
     }
@@ -3224,16 +4109,15 @@ fn drain_lifecycle_deliveries(state: &mut AtmsState) -> Vec<crate::host::Pending
     deliveries
 }
 
-fn take_receiver_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDelivery> {
-    let queued = state.ams.take_pending_receivers();
+fn encode_receiver_deliveries(
+    state: &mut AtmsState,
+    queued: Vec<crate::ams::PendingReceiver>,
+) -> Vec<crate::host::PendingDelivery> {
     let mut deliveries = Vec::new();
     for receiver in queued {
         match receiver.receiver_delivery() {
             Ok(delivery) => deliveries.push(delivery),
             Err(error) => {
-                // A delivery the host cannot encode is a dropped broadcast: it
-                // must be visible (stderr + the module log), never a silent
-                // success for the caller.
                 if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
                     eprintln!(
                         "ACOSATMS receiver-delivery-failed receiver={:#x} {error}",
@@ -3249,6 +4133,11 @@ fn take_receiver_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDe
         }
     }
     deliveries
+}
+
+fn take_receiver_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDelivery> {
+    let queued = state.ams.take_pending_receivers();
+    encode_receiver_deliveries(state, queued)
 }
 
 pub struct AppTaskService {
@@ -3334,21 +4223,15 @@ impl ServiceObject for AppTaskService {
     }
 }
 
-impl ServiceObject for AtmsService {
-    fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
-        let expected = match self.interface {
-            AtmsInterface::ActivityManager => "android.app.IActivityManager",
-            AtmsInterface::ActivityTaskManager => "android.app.IActivityTaskManager",
-            AtmsInterface::ClientController => "android.app.IActivityClientController",
-        };
-        if interface != expected {
-            return Err(ServiceError::UnsupportedAndroidApi {
-                interface: interface.to_string(),
-                code: method.code,
-                method: method.name.clone(),
-            });
-        }
-        let mut state = self.state.lock().unwrap();
+impl AtmsService {
+    /// Dispatch one transaction while the caller holds the ATMS state lock.
+    fn call_locked(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        args: &[Value],
+        state: &mut AtmsState,
+    ) -> Result<CallResult> {
         if std::env::var_os("ACOS_ATMS_TRACE").is_some() {
             let token = binder_u64(args.first());
             let known = state.activities.iter().any(|a| a.token == token);
@@ -3457,33 +4340,27 @@ impl ServiceObject for AtmsService {
                     .map(|b| b.0)
                     .unwrap_or(0);
                 let filter = args.get(filter_index).and_then(Value::as_parcelable);
+                let required_permission = args
+                    .get(filter_index + 1)
+                    .and_then(Value::as_str)
+                    .filter(|permission| !permission.is_empty())
+                    .map(str::to_string);
                 let flags = args.get(flags_index).and_then(Value::as_int).unwrap_or(0);
-                let registration = receiver_registration(
+                let mut registration = receiver_registration(
                     receiver,
                     package,
                     receiver_id.to_string(),
                     flags,
                     filter,
                 );
-                let parsed_filter = filter_facts(&registration);
-                let stickies = state.ams.matching_sticky_broadcasts(&parsed_filter);
-                let reply_intent = stickies
-                    .first()
-                    .map(crate::ams::IntentFacts::to_parcelable)
+                registration.uid = acos_parcel::calling_uid();
+                registration.required_permission = required_permission;
+                let sticky = state.register_receiver(registration)?;
+                let reply_intent = sticky
+                    .map(|intent| intent.to_parcelable())
                     .unwrap_or(Parcelable::Null);
                 if receiver != 0 {
-                    state.register_receiver(registration);
-                    for sticky in stickies {
-                        state.ams.pending_receivers.push(crate::ams::PendingReceiver {
-                            receiver,
-                            intent: sticky,
-                            result_code: 0,
-                            result_data: None,
-                            ordered: false,
-                            initial_sticky: true,
-                        });
-                    }
-                    deliveries.extend(take_receiver_deliveries(&mut state));
+                    deliveries.extend(take_receiver_deliveries(state));
                 }
                 vec![Value::TypedObject(reply_intent)]
             }
@@ -3526,7 +4403,7 @@ impl ServiceObject for AtmsService {
                     "getContentProvider",
                     authority,
                     caller,
-                    &mut state,
+                    state,
                 );
                 vec![match holder {
                     Some(h) => Value::TypedObject(h),
@@ -3542,7 +4419,7 @@ impl ServiceObject for AtmsService {
                     "getContentProviderExternal",
                     authority,
                     caller,
-                    &mut state,
+                    state,
                 );
                 vec![match holder {
                     Some(h) => Value::TypedObject(h),
@@ -3709,9 +4586,7 @@ impl ServiceObject for AtmsService {
                 Vec::new()
             }
             (AtmsInterface::ClientController, "activityRelaunched") => Vec::new(),
-            // K2/R3: read-only activity queries. The requested orientation
-            // is whatever the manifest asked for, defaulting to
-            // `SCREEN_ORIENTATION_UNSPECIFIED` (-1) like a real ActivityRecord.
+            // K2/R3: read-only activity query.
             (AtmsInterface::ClientController, "getTaskForActivity") => {
                 let token = binder_u64(args.first());
                 vec![Value::Int(state.task_for_token(token))]
@@ -3734,8 +4609,37 @@ impl ServiceObject for AtmsService {
                     values: vec![Value::Parcelable(info)],
                 }]
             }
+            (AtmsInterface::ClientController, "getCallingPackage") => {
+                let token = binder_u64(args.first());
+                let package = state.calling_package(
+                    token,
+                    acos_parcel::calling_uid(),
+                    acos_parcel::calling_pid(),
+                );
+                vec![Value::Str(package)]
+            }
+            (AtmsInterface::ClientController, "setRequestedOrientation") => {
+                let token = binder_u64(args.first());
+                let requested = args
+                    .get(1)
+                    .and_then(Value::as_int)
+                    .unwrap_or(SCREEN_ORIENTATION_UNSET);
+                state.set_requested_orientation(
+                    token,
+                    requested,
+                    acos_parcel::calling_uid(),
+                    acos_parcel::calling_pid(),
+                )?;
+                Vec::new()
+            }
             (AtmsInterface::ClientController, "getRequestedOrientation") => {
-                vec![Value::Int(-1)]
+                let token = binder_u64(args.first());
+                let requested = state.requested_orientation(
+                    token,
+                    acos_parcel::calling_uid(),
+                    acos_parcel::calling_pid(),
+                )?;
+                vec![Value::Int(requested)]
             }
             (AtmsInterface::ClientController, "willActivityBeVisible") => {
                 vec![Value::Bool(true)]
@@ -3746,6 +4650,7 @@ impl ServiceObject for AtmsService {
                     .and_then(Value::as_binder)
                     .map(|b| process_tag_of(b.0))
                     .or(Some(PRIMARY_PROCESS_TAG));
+                state.adopt_start_caller(interface, method, args)?;
                 let Some(result) = crate::ams::dispatch_with_caller(
                     &mut state.ams,
                     interface,
@@ -3795,8 +4700,8 @@ impl ServiceObject for AtmsService {
                             .collect::<Vec<_>>()
                     );
                 }
-                deliveries.extend(take_receiver_deliveries(&mut state));
-                deliveries.extend(drain_lifecycle_deliveries(&mut state));
+                deliveries.extend(take_receiver_deliveries(state));
+                deliveries.extend(drain_lifecycle_deliveries(state));
                 return Ok(CallResult {
                     reply: result.reply,
                     deliveries,
@@ -3810,7 +4715,7 @@ impl ServiceObject for AtmsService {
         // queued with the tag they belong to, because on a device every one of
         // them goes to **that** activity's own app thread, never to "the"
         // attached process.
-        deliveries.extend(drain_lifecycle_deliveries(&mut state));
+        deliveries.extend(drain_lifecycle_deliveries(state));
         if let Some(app_thread) = state
             .processes
             .iter()
@@ -3864,6 +4769,32 @@ impl ServiceObject for AtmsService {
         }
         let _ = parcelable::has_codec("android.app.servertransaction.ClientTransaction");
         Ok(CallResult { reply, deliveries })
+    }
+}
+
+impl ServiceObject for AtmsService {
+    fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
+        let expected = match self.interface {
+            AtmsInterface::ActivityManager => "android.app.IActivityManager",
+            AtmsInterface::ActivityTaskManager => "android.app.IActivityTaskManager",
+            AtmsInterface::ClientController => "android.app.IActivityClientController",
+        };
+        if interface != expected {
+            return Err(ServiceError::UnsupportedAndroidApi {
+                interface: interface.to_string(),
+                code: method.code,
+                method: method.name.clone(),
+            });
+        }
+        let state = Arc::clone(&self.state);
+        let mut guard = state.lock().unwrap();
+        let result = self.call_locked(interface, method, args, &mut guard);
+        let pending = std::mem::take(&mut guard.pending_orientation_targets);
+        drop(guard);
+        if result.is_ok() && !pending.is_empty() {
+            self.orientation_targets.lock().unwrap().extend(pending);
+        }
+        result
     }
 
     fn drain_events(&mut self) -> Vec<Event> {
@@ -4025,6 +4956,8 @@ fn receiver_registration_from_parts(
         receiver,
         package: package.to_string(),
         receiver_id: String::new(),
+        uid: acos_parcel::calling_uid(),
+        required_permission: None,
         flags,
         actions,
         categories,

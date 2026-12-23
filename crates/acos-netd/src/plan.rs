@@ -297,13 +297,10 @@ pub fn session_online_cmds(net: &SessionNet, netns_pid: u32) -> Vec<String> {
     )]
 }
 
-/// Latency/loss: a `netem` qdisc on the session's veth inside the relay netns.
-///
-/// `netem` shapes the *relay* end of the session's veth, so the delay applies to
-/// that session's traffic only and nothing in the guest participates.
+/// `netem` parameters shared by the root and child qdisc rules.
 #[must_use]
-pub fn netem_rule(net: &SessionNet, delay_ms: u32, jitter_ms: u32, loss_pct: u32) -> String {
-    let mut args = format!("tc qdisc replace dev {} root netem", net.veth);
+pub fn netem_args(delay_ms: u32, jitter_ms: u32, loss_pct: u32) -> String {
+    let mut args = String::new();
     if delay_ms > 0 {
         args.push_str(&format!(" delay {delay_ms}ms"));
         if jitter_ms > 0 {
@@ -316,10 +313,98 @@ pub fn netem_rule(net: &SessionNet, delay_ms: u32, jitter_ms: u32, loss_pct: u32
     args
 }
 
+/// `netem` shaping on the session's veth inside the relay netns. It is a child
+/// of the root `tbf` qdisc when a downlink cap is also active.
+#[must_use]
+pub fn netem_rule(net: &SessionNet, delay_ms: u32, jitter_ms: u32, loss_pct: u32) -> String {
+    format!(
+        "tc qdisc replace dev {} root netem{}",
+        net.veth,
+        netem_args(delay_ms, jitter_ms, loss_pct)
+    )
+}
+
+/// `netem` as the child of the root token-bucket filter on the relay veth.
+#[must_use]
+pub fn netem_child_rule(net: &SessionNet, delay_ms: u32, jitter_ms: u32, loss_pct: u32) -> String {
+    format!(
+        "tc qdisc replace dev {} parent 1:1 handle 10: netem{}",
+        net.veth,
+        netem_args(delay_ms, jitter_ms, loss_pct)
+    )
+}
+
+/// Token-bucket parameters for a `kbps` cap. Burst is one 1600-byte quantum
+/// (20 ms at 640 kbps, so higher caps scale up). Limit holds at least 256 KiB
+/// and at least four bursts, so a bursty sender is paced instead of tail-dropped.
+#[must_use]
+pub fn tbf_args(kbps: u32) -> String {
+    let rate_bytes = u64::from(kbps) * 125;
+    let burst = (rate_bytes / 50).max(1600);
+    let limit = (burst * 4).max(256 * 1024);
+    format!("tbf rate {kbps}kbit burst {burst} limit {limit}")
+}
+
+/// Downlink cap/queue on the relay end of the session veth. The root `tbf`
+/// shapes relay-to-guest traffic; `netem` stays a child when delay/loss are
+/// also active.
+#[must_use]
+pub fn down_shaping_rules(
+    net: &SessionNet,
+    down_kbps: u32,
+    delay_ms: u32,
+    jitter_ms: u32,
+    loss_pct: u32,
+) -> Vec<String> {
+    let netem = delay_ms > 0 || loss_pct > 0;
+    if down_kbps == 0 {
+        return if netem {
+            vec![netem_rule(net, delay_ms, jitter_ms, loss_pct)]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut rules = vec![format!(
+        "tc qdisc replace dev {} root handle 1: {}",
+        net.veth,
+        tbf_args(down_kbps)
+    )];
+    if netem {
+        rules.push(netem_child_rule(net, delay_ms, jitter_ms, loss_pct));
+    }
+    rules
+}
+
+/// Remove only the `netem` child, keeping the root `tbf` cap. Replacing the
+/// root `tbf` in place does not: the kernel keeps its existing child qdisc.
+///
+/// Run it **before** the root rule. A `tbf` whose child was deleted drops every
+/// packet (`noop_qdisc`) until the next root change gives it a default FIFO.
+#[must_use]
+pub fn netem_child_clear_rule(net: &SessionNet) -> String {
+    format!("tc qdisc del dev {} parent 1:1 handle 10:", net.veth)
+}
+
 /// Remove the shaping qdisc, restoring the session to the unshaped relay.
 #[must_use]
 pub fn netem_clear_rule(net: &SessionNet) -> String {
     format!("tc qdisc del dev {} root", net.veth)
+}
+
+/// Uplink cap on the session end of the veth, inside the session's own netns.
+#[must_use]
+pub fn up_shaping_rule(net: &SessionNet, netns_pid: u32, up_kbps: u32) -> String {
+    format!(
+        "nsenter -t {netns_pid} -n -- tc qdisc replace dev {} root handle 1: {}",
+        net.peer,
+        tbf_args(up_kbps)
+    )
+}
+
+/// Remove the uplink cap qdisc from the session's veth peer.
+#[must_use]
+pub fn up_clear_rule(net: &SessionNet, netns_pid: u32) -> String {
+    format!("nsenter -t {netns_pid} -n -- tc qdisc del dev {} root", net.peer)
 }
 
 /// Host-port opt-in, part 1: **every** session starts with the host's loopback

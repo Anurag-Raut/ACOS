@@ -1,6 +1,6 @@
 # `libcore.io.Linux` native audit + `OsConstants`
 
-Task: W25-B. HEAD `40f075c`. Scope: `android.system.OsConstants.initConstants` and the
+Task: W25-B. HEAD `f1b0876`. Scope: `android.system.OsConstants.initConstants` and the
 `libcore.io.Linux` native surface (the file/process/socket shim behind
 `android.system.Os` and `java.io`).
 

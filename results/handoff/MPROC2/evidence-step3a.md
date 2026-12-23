@@ -1,6 +1,6 @@
 # MPROC2 step 3a evidence — tagged, multi-connection binder peer
 
-Branch `mproc2`, base `mproc1` @ `22e20911`. Commit: this one.
+Branch `mproc2`, base `mproc1` @ `9a813680`. Commit: this one.
 
 ## What changed
 

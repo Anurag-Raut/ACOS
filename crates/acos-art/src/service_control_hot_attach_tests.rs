@@ -1248,6 +1248,318 @@ public final class ConcurrentRecordDriver {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The real launch and finish handoff of `LaunchMain`, with a fake
+    /// `ActivityThread` behind `LifecycleStage`.
+    #[test]
+    fn launch_main_finish_handoff_never_overwrites_a_newer_foreground() {
+        let Some((run, stdout, stderr)) = run_launch_main_driver(
+            "FinishHandoffDriver",
+            r#"package dev.acos.art;
+import android.os.IBinder;
+import java.io.FileOutputStream;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+
+public final class FinishHandoffDriver {
+    static IBinder binder(final String name) {
+        return (IBinder) Proxy.newProxyInstance(IBinder.class.getClassLoader(),
+                new Class<?>[]{IBinder.class}, new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method m, Object[] args) {
+                        switch (m.getName()) {
+                            case "toString": return name;
+                            case "equals": return proxy == args[0];
+                            case "hashCode": return System.identityHashCode(proxy);
+                            default: return null;
+                        }
+                    }
+                });
+    }
+
+    /** Records the queued items; an item takes effect when it is queued. */
+    static class Stage implements LaunchMain.LifecycleStage {
+        final List<String> items = new ArrayList<String>();
+        final Set<IBinder> destroyed = new HashSet<IBinder>();
+        final Set<IBinder> finishing = new HashSet<IBinder>();
+        IBinder resumed;
+
+        @Override
+        public synchronized void schedule(IBinder token, String item) {
+            items.add(token + " " + item);
+            if ("resume".equals(item)) resumed = token;
+            else if (token == resumed) resumed = null;
+            if ("destroy".equals(item)) destroyed.add(token);
+        }
+
+        @Override
+        public synchronized void launch(Object tx) {
+            items.add(tx + " launch");
+            resumed = (IBinder) tx;
+        }
+
+        @Override
+        public boolean runOnMain(Runnable read) {
+            read.run();
+            return true;
+        }
+
+        @Override
+        public synchronized boolean isDestroyed(IBinder token) {
+            return destroyed.contains(token);
+        }
+
+        @Override
+        public synchronized boolean isFinishing(IBinder token) {
+            return finishing.contains(token);
+        }
+
+        @Override
+        public boolean isResumed(IBinder token) {
+            synchronized (this) {
+                return resumed == token;
+            }
+        }
+    }
+
+    static final IBinder A = binder("A");
+    static final IBinder B = binder("B");
+    static final IBinder C = binder("C");
+
+    /** A fresh guest where each of `stack` was launched over the one before it. */
+    static Stage start(Stage stage, IBinder... stack) throws Throwable {
+        LaunchMain.sLifecycleStage = stage;
+        LaunchMain.sFinishPrevious.clear();
+        synchronized (LaunchMain.sForegroundLock) {
+            LaunchMain.sCurrentToken = null;
+            LaunchMain.sRetiredTokens.clear();
+        }
+        for (IBinder token : stack) LaunchMain.launchOverCurrent(token, token);
+        stage.items.clear();
+        return stage;
+    }
+
+    static void finish(Stage stage, IBinder token) throws Throwable {
+        stage.finishing.add(token);
+        LaunchMain.runFinishSequence(token);
+    }
+
+    static void expect(Stage stage, IBinder foreground, String... items) {
+        if (LaunchMain.currentToken() != foreground || !stage.items.equals(Arrays.asList(items))) {
+            throw new AssertionError("foreground " + LaunchMain.currentToken() + " items "
+                    + stage.items + ", expected " + foreground + " " + Arrays.asList(items));
+        }
+    }
+
+    public static void main(String[] args) throws Throwable {
+        // The ordinary finish: A is redrawn before B stops.
+        Stage stage = start(new Stage(), A, B);
+        finish(stage, B);
+        expect(stage, A, "B pause-finished", "A resume", "B stop", "B destroy");
+
+        // Nothing below B is live.
+        stage = start(new Stage(), A, B);
+        stage.destroyed.add(A);
+        finish(stage, B);
+        expect(stage, null, "B pause-finished", "B stop", "B destroy");
+
+        // A is live, B is already destroyed: no item, whoever is the foreground.
+        for (IBinder[] stack : new IBinder[][]{{A, B, C}, {A, B}}) {
+            stage = start(new Stage(), stack);
+            stage.destroyed.add(B);
+            finish(stage, B);
+            expect(stage, stack[stack.length - 1]);
+        }
+
+        // C already replaced B (B may be stopped: no second pause restarts it).
+        stage = start(new Stage(), A, B, C);
+        finish(stage, B);
+        expect(stage, C, "B stop", "B destroy");
+        // C finishes later: A is the nearest live Activity below it.
+        stage.items.clear();
+        finish(stage, C);
+        expect(stage, A, "C pause-finished", "A resume", "C stop", "C destroy");
+
+        // B and C finish together, C's handoff first.
+        stage = start(new Stage(), A, B, C);
+        stage.finishing.add(B);
+        finish(stage, C);
+        finish(stage, B);
+        expect(stage, A, "C pause-finished", "A resume", "C stop", "C destroy",
+                "B stop", "B destroy");
+
+        // The same without a live Activity below: C stays.
+        stage = start(new Stage(), A, B, C);
+        stage.destroyed.add(A);
+        finish(stage, B);
+        expect(stage, C, "B stop", "B destroy");
+
+        // C arrives while B's pause runs, after the handoff saw B as the owner.
+        stage = start(new Stage() {
+            boolean launched;
+
+            @Override
+            public boolean isResumed(IBinder token) {
+                if (token == B && !launched && items.contains("B pause-finished")) {
+                    launched = true;
+                    try {
+                        LaunchMain.launchOverCurrent(C, C);
+                    } catch (Throwable t) {
+                        throw new AssertionError(t);
+                    }
+                }
+                return super.isResumed(token);
+            }
+        }, A, B);
+        finish(stage, B);
+        expect(stage, C, "B pause-finished", "B pause-for-launch", "C launch", "B stop", "B destroy");
+
+        // C races the handoff from another thread, with and without a live A.
+        for (int round = 0; round < 400; round++) {
+            final Stage race = start(new Stage(), A, B);
+            boolean dead = round % 2 == 0;
+            if (dead) race.destroyed.add(A);
+            final CyclicBarrier go = new CyclicBarrier(2);
+            final Throwable[] failed = new Throwable[1];
+            Thread launcher = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        go.await();
+                        LaunchMain.launchOverCurrent(C, C);
+                    } catch (Throwable t) {
+                        failed[0] = t;
+                    }
+                }
+            });
+            launcher.start();
+            go.await();
+            finish(race, B);
+            launcher.join();
+            if (failed[0] != null) throw failed[0];
+            List<String> items = race.items;
+            int launch = items.indexOf("C launch");
+            int resume = items.indexOf("A resume");
+            if (LaunchMain.currentToken() != C || race.resumed != C || resume > launch
+                    || (dead && resume >= 0)
+                    || items.indexOf("B destroy") != items.lastIndexOf("B destroy")
+                    || items.indexOf("B stop") < 0
+                    || items.indexOf("B destroy") < items.indexOf("B stop")) {
+                throw new AssertionError("round " + round + ": foreground "
+                        + LaunchMain.currentToken() + " items " + items);
+            }
+        }
+
+        // B4: B finishes while C is pausing, after C selected B as its resume target.
+        // With live A: C skips retired B and resumes A; B is never resumed; one teardown each.
+        stage = start(new Stage() {
+            boolean finishedB;
+
+            @Override
+            public boolean isResumed(IBinder token) {
+                if (token == C && !finishedB && items.contains("C pause-finished")) {
+                    finishedB = true;
+                    try {
+                        finish(this, B);
+                    } catch (Throwable t) {
+                        throw new AssertionError(t);
+                    }
+                }
+                return super.isResumed(token);
+            }
+        }, A, B, C);
+        finish(stage, C);
+        expect(stage, A, "C pause-finished", "B stop", "B destroy",
+                "A resume", "C stop", "C destroy");
+
+        // B4 without a live A: C clears foreground instead of resuming retired B or dead A.
+        stage = start(new Stage() {
+            boolean finishedB;
+
+            @Override
+            public boolean isResumed(IBinder token) {
+                if (token == C && !finishedB && items.contains("C pause-finished")) {
+                    finishedB = true;
+                    try {
+                        finish(this, B);
+                    } catch (Throwable t) {
+                        throw new AssertionError(t);
+                    }
+                }
+                return super.isResumed(token);
+            }
+        }, A, B, C);
+        stage.destroyed.add(A);
+        finish(stage, C);
+        expect(stage, null, "C pause-finished", "B stop", "B destroy", "C stop", "C destroy");
+
+        // B4 concurrent race: finish(B) and finish(C) overlap on two threads, with and without live A.
+        for (int round = 0; round < 400; round++) {
+            final Stage race = start(new Stage(), A, B, C);
+            boolean deadA = round % 2 == 0;
+            if (deadA) race.destroyed.add(A);
+            final CyclicBarrier go = new CyclicBarrier(2);
+            final Throwable[] failed = new Throwable[1];
+            Thread finishB = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        go.await();
+                        finish(race, B);
+                    } catch (Throwable t) {
+                        failed[0] = t;
+                    }
+                }
+            });
+            finishB.start();
+            go.await();
+            finish(race, C);
+            finishB.join();
+            if (failed[0] != null) throw failed[0];
+            List<String> items = race.items;
+            IBinder expectedFg = deadA ? null : A;
+            int bResume = items.indexOf("B resume");
+            int bDestroy = items.indexOf("B destroy");
+            int bStop = items.indexOf("B stop");
+            int cDestroy = items.indexOf("C destroy");
+            int cStop = items.indexOf("C stop");
+            int aResume = items.indexOf("A resume");
+            boolean ok = LaunchMain.currentToken() == expectedFg
+                    && race.resumed == expectedFg
+                    && (deadA ? aResume < 0 : aResume >= 0)
+                    && bStop >= 0 && bDestroy > bStop && bDestroy == items.lastIndexOf("B destroy")
+                    && cStop >= 0 && cDestroy > cStop && cDestroy == items.lastIndexOf("C destroy")
+                    && (bResume < 0 || (bResume < bDestroy && items.indexOf("B pause-finished") > bResume));
+            if (!ok) {
+                throw new AssertionError("B4 race round " + round + " (deadA=" + deadA + "): fg="
+                        + LaunchMain.currentToken() + " items=" + items);
+            }
+        }
+
+        try (FileOutputStream fo = new FileOutputStream(args[0]);
+             FileOutputStream fe = new FileOutputStream(args[1])) {
+            fo.write("ok\n".getBytes("UTF-8"));
+        }
+    }
+}
+"#,
+        ) else {
+            return;
+        };
+        assert!(
+            run.status.success(),
+            "FinishHandoffDriver failed:\nstdout={stdout}\nstderr={stderr}\nproc_err={}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(stdout, "ok\n");
+    }
+
     #[test]
     fn launch_main_routes_results_only_to_a_captured_requester() {
         let src = include_str!("../guest/java/dev/acos/art/LaunchMain.java");

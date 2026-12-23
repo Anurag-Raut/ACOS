@@ -37,7 +37,7 @@ unset ACOS_ALLOW_ART_SKIP ACOS_ALLOW_TEST_SKIP
 # gate with them skipped is not a pass (HYG4). Costs ~25 s in debug.
 export ACOS_SNAPSHOT_FULL_REAL=${ACOS_SNAPSHOT_FULL_REAL:-1}
 
-# A private runtime dir and session socket for every run (BRIEF_COMMON_0316,
+# A private runtime dir and session socket for every run (the agent test rules,
 # HYG4): the daemon tests must never reach the owner's ~/.local daemon or the
 # shared /tmp/acos-<uid> fallback. The socket path must fit SUN_LEN (107 bytes).
 rt_dir="$wt/.cache/rt-$task"

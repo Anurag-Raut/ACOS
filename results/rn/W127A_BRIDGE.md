@@ -1,6 +1,6 @@
 # W127-A — Real main-thread Looper, `ReactChoreographer`, and the RN bridge past `initializeBridge`
 
-Worktree `.cache/wt-w127a` (clean detached HEAD `1aead8a`), built to
+Worktree `.cache/wt-w127a` (clean detached HEAD `9a8e647`), built to
 `.cache/target-w127a` with `CARGO_PROFILE_DEV_DEBUG=0` via `tools/guarded.sh`.
 Changes are uncommitted; copy-back checked with `git apply --check` on the main
 tree. Nothing was committed.

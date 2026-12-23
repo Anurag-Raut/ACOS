@@ -1,7 +1,7 @@
 # MPROC0 design note (v0.4.0 foundation 3)
 
 Status: design + step 1 (multi-package PMS) implemented on branch `mproc0`.
-Written from the code at `main` (`3c2e0750`), not from the plan text.
+Written from the code at `main` (`5789a68c`), not from the plan text.
 
 ## 1. How a session launches its single app process today
 

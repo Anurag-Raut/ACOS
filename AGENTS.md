@@ -26,7 +26,7 @@ Use these exact terms across code, docs, and commit messages (see [`docs/interna
 | Crate | Responsibility |
 |---|---|
 | `crates/acos-art` | ART launcher, `bwrap` mini-Android sysroot, `artshim.c` userspace `/dev/binder` LD_PRELOAD shim, `LaunchMain.java` guest harness, production Zygote (`zygote_prod`), live view producer |
-| `crates/acos-services` | Per-session Rust Android system services (`core` + 32 attachable modules, `ModuleRegistry::standard()`, AMS/ATMS/PMS/WMS/IME/Content/Settings/Permissions/Notifications/Sensors/Location/etc.) |
+| `crates/acos-services` | Per-session Rust Android system services (`core` + 34 attachable modules, `ModuleRegistry::standard()`, AMS/ATMS/PMS/WMS/IME/Content/Settings/Permissions/Notifications/Sensors/Location/etc.) |
 | `crates/acos-wm` | C1 software compositor, window z-order layers, insets (`report` default), frame capture |
 | `crates/acos-binder-peer` | Userspace Binder protocol bridge (`BC_*`/`BR_*` peer) between guest `artshim.so` and Session Controller |
 | `crates/acos-parcel` / `crates/acos-aidl` | Android Binder `Parcel` wire codec and AIDL definitions |
@@ -66,22 +66,25 @@ Commit what the product needs to build, run and be understood. Nothing else.
 
 - **Yes:** source code, build scripts, test code, scenarios, fixture app **sources**, docs, and **one `.md` report per task** under `results/` (e.g. `results/handoff/<TASK>/REPORT.md`, release notes, gate READMEs).
 - **No binaries or images.** Generate them at build or test time instead (example: the camera test frames come from `acos_services::modules::camera::write_test_frames`, written to `fixtures/build/` by `tools/build/build-apps.sh`). APKs, jars, `.so`, zips and fonts are build output.
-- **No run output.** `repro.sh`, `artifacts/` folders, `verdict.json`, logcat/log/JSON/TXT captures, frames, screenshots and generated benchmark tables stay local. Summarise what matters in the task's `.md` report, quote the key numbers, and archive raw evidence outside git (the lead keeps `~/acos-evidence/`).
+- **No run output.** `repro.sh`, `artifacts/` folders, `verdict.json`, logcat/log/JSON/TXT captures, frames, screenshots and generated benchmark tables stay local. Summarise what matters in the task's `.md` report, quote the key numbers, and archive raw evidence outside git.
 - **No one-off scripts under `results/`.** If a script is worth keeping, it belongs in `tools/<topic>/` with a README line.
-- **Exceptions** need the owner's approval and a line in `tools/verify/layout-allow.txt`.
+- **No private data.** Use neutral or relative paths, `example.com` addresses, and fixture app names. Tests that need the unpublished RefApp build skip loudly without `ACOS_REFAPP_DIR`.
+- **Exceptions** need a maintainer's approval and a line in `tools/verify/layout-allow.txt`.
 
-`tools/verify/check-layout.sh` enforces this for every file a branch adds (rule 6), and the `repo layout` GitHub check runs it on every PR. Run it before you push.
+`tools/verify/check-layout.sh` enforces this for every file a branch adds (rule 6), and the `repo layout` GitHub check runs it on every PR. It also runs `tools/verify/check-private.py`, which rejects home paths, email addresses, and names from the untracked `~/.config/acos/private-names.txt`. `tools/verify/public-exclude.txt` lists the folders that stay out of the public snapshot. Run the check before you push.
+
+The hooks in `.githooks/` run the same check on every commit, commit message and push, and scan staged changes for secrets with `gitleaks`. `source tools/dev/agent-env.sh` turns them on for all worktrees of the clone. If a hook stops you, remove the private data. Never use `--no-verify`. Commit with your GitHub noreply address.
 
 ## Working rules & verification
 
-0. **One feature, one PR (owner rule).** Implement each feature end to end in a single PR; do not split it into multi-PR slices. Record each release's metrics under `results/metrics/` (see Documentation).
+0. **One feature, one PR (maintainer rule).** Implement each feature end to end in a single PR; do not split it into multi-PR slices. Record each release's metrics under `results/metrics/` (see Documentation).
 
 1. **AOSP-first reuse ladder ([`docs/ENGINEERING_POLICY.md`](docs/ENGINEERING_POLICY.md)):** Reuse stock AOSP binaries and libraries by default. Before guessing Android wire formats or behavior, read the local read-only AOSP reference checkout ([`docs/AOSP_REFERENCE.md`](docs/AOSP_REFERENCE.md)) and [`docs/IMAGE_ABI_NOTEBOOK.md`](docs/IMAGE_ABI_NOTEBOOK.md).
 2. **Honesty invariants (zero false passes):**
    - Never fabricate a `pass` when a step timed out, an API is missing, or a frame did not settle.
    - Unattached services must answer with structured `UNSUPPORTED_ANDROID_API` (or Android's honest missing-service path), never silent fake success.
    - Keep verdicts, fidelity labels, and settle records exact (ADR-0032).
-3. **Host safety (ADR-0018):** Never exceed 90% Host RAM (target ≤ 85%). Wrap heavy builds, tests, and guest runs with `tools/guard/guarded.sh --mem <limit> --time <secs> -- <cmd>`. Never use `sudo` or privileged containers.
+3. **Host safety (ADR-0018):** Never exceed 90% Host RAM (target ≤ 85%). Wrap heavy builds, tests, and guest runs with `tools/guard/guarded.sh --mem <limit> --time <secs> -- <cmd>`. Never use `sudo` or privileged containers. One exception: the isolated metrics runner `tools/bench/isolated/run.sh` may use `docker run --privileged`, with pinned CPUs and fixed memory, so every metrics run is repeatable and free of host noise. Use it only for metrics.
 4. **Shared compiler cache (`sccache`):** Before building in any worktree, run:
    ```bash
    source tools/dev/agent-env.sh

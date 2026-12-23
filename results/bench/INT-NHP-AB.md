@@ -1,8 +1,8 @@
 # Integration A/B: int-nhp (NET1 + H13B + PHONE-REF-1) vs main — 2026-11-14
 
 Interleaved, 5 reps per arm, `acos-bench.sh --reps 1 --groups "a:latency:8G:300"`, both arms under the
-2-slot lock with `--exclusive`. Main arm = main 863def1 binaries (wt-abmain2; parity with 0c0b322 shown in
-the int-sew7 A/B). Branch = int-nhp f6c418d. Medians of the per-rep p50s; gate = +5 % and +2 ms.
+2-slot lock with `--exclusive`. Main arm = main 79f996a binaries (wt-abmain2; parity with 6e98d35 shown in
+the int-sew7 A/B). Branch = int-nhp a510693. Medians of the per-rep p50s; gate = +5 % and +2 ms.
 
 | metric | main | int-nhp | Δ |
 |---|---:|---:|---:|

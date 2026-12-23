@@ -1,6 +1,6 @@
 # BINDERREF4 — the strong/detached stub probe, the rooting trace, and the measured JavaBBinder edge
 
-Branch `binderref4` from `binderref3` (`a0024b71`). Worktree env per
+Branch `binderref4` from `binderref3` (`ad059c21`). Worktree env per
 BRIEF_COMMON_0316 (private `ACOS_RUNTIME_DIR=/run/user/1000/binderref4`,
 private `ACOS_SESSION_SOCKET`, every ART run under
 `tools/art-runtime/run-exclusive.sh --task BINDERREF4` + `tools/guarded.sh`).

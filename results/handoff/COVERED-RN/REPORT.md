@@ -4,7 +4,7 @@
 
 | Item | Result |
 |---|---|
-| Branch | `v080/covered-rn` (base `origin/release/0.8.0` `40789b5dc`) |
+| Branch | `v080/covered-rn` (base `origin/release/0.8.0` `b865a217e`) |
 | Fix | Guest accepts a React Native `CompositeBackgroundDrawable` as a rectangular opaque cover only when reflection proves an opaque unrounded `BackgroundDrawable` (or allowlisted `originalBackground`) fills full bounds |
 | Files | `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `scenarios/refapp-covered-screens.yaml`, `scenarios/negative/refapp-covered-screens-wrong.yaml`, new `covered-screens-rn-rounded-card` positive/negative scenarios, new `fixtures/apps/rn-covered-card` Metro fixture source |
 | RefApp before | 52 visible compact nodes, `occluded_hidden: 0` (old Home visible) |

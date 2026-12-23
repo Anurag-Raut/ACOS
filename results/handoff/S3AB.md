@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-13 ~09:50 UTC (handoff written after the last measurement attempt)
 **Worktree:** `/home/user/.paseo/worktrees/3oxa6xao/s3ab`
-**Branch:** `fix-s3ab-reset`, based on `main` `6301c06` (`verify: an assertion bound to a settle: fast input frame fails closed`)
+**Branch:** `fix-s3ab-reset`, based on `main` `80ed2b7` (`verify: an assertion bound to a settle: fast input frame fails closed`)
 **State:** **no commit has been made**, **nothing pushed/merged**. All work is in the working tree.
 **Reading order:** this file first, then `results/bench/S3ab.md` (checkpoint 1), then the diffs and evidence listed below. Checkpoint 1 is now partially stale: it describes an `ADD_FLAG_APP_VISIBLE` experiment that was later **reverted** (it broke T03 pixels); see §2.4/§3.
 
@@ -690,7 +690,7 @@ what the task brief's "first failure reported" rule needs.
    any commit. `results/bench/S3ab-evidence/` and `tools/bench/s3ab_repro.py`
    are intended to be committed; `out/` is not.
 9. **No commits were made.** Everything is reviewable in the worktree. The
-   branch is still exactly `6301c06` + working-tree changes.
+   branch is still exactly `80ed2b7` + working-tree changes.
 
 ---
 

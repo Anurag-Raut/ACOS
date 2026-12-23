@@ -1,21 +1,21 @@
 # MERGE040B — the five v0.4.0 module tracks merged into `modules`
 
-Branch `merge040b` from `modules` @ `473859c2` (merge040a + MERGEFIX2 + sysui4).
+Branch `merge040b` from `modules` @ `4cfc3ca8` (merge040a + MERGEFIX2 + sysui4).
 One commit per merge, in the brief's order; each conflict resolved to **one**
 implementation per seam. Then one behaviour fix and one merge-artifact fix,
 both found by the acceptance corpus. This file is the conflict table + intent,
 then the verification, then the two things the merge surfaced.
 
 ```
-473859c2 modules (merge040a + MERGEFIX2 + sysui4)     <- base
-404b799c MERGE040B(1/5) wvtap         0faabef0
-94b9bb8c MERGE040B(2/5) scenhyg       8b3afbdd
-aed14fa1 MERGE040B(3/5) launchextras  dd16c852
-12b2689a MERGE040B(4/5) binderref4    162d86a0       (contains binderref3 a0024b71)
-71f27e3c MERGE040B(5/5) procuid       bfd5292c       (contains binderpid)
-e7976c02 MERGE040B: the primary record's uid is unknown at attach (test)
-c7236c42 MERGE040B: a declared dangerous permission is not an install-time grant
-659e224d MERGE040B: one webview tap implementation (WVFAIR's), not a hybrid  <- HEAD
+4cfc3ca8 modules (merge040a + MERGEFIX2 + sysui4)     <- base
+faf7bcc8 MERGE040B(1/5) wvtap         f713d064
+b0618437 MERGE040B(2/5) scenhyg       f7e3ff9c
+e54f6cc2 MERGE040B(3/5) launchextras  a08244f9
+42e41336 MERGE040B(4/5) binderref4    b078b374       (contains binderref3 ad059c21)
+cd03cfc4 MERGE040B(5/5) procuid       2dfec1a9       (contains binderpid)
+23ce0bd7 MERGE040B: the primary record's uid is unknown at attach (test)
+e04a6816 MERGE040B: a declared dangerous permission is not an install-time grant
+6827d532 MERGE040B: one webview tap implementation (WVFAIR's), not a hybrid  <- HEAD
 ```
 
 `cargo check --workspace --all-targets`: green after every merge
@@ -56,7 +56,7 @@ mechanism the merged tree measures 3/3 with, and the 150 ms wait is subsumed
 because both acks are already waited for *after* both events). My first
 resolution kept both halves (WVFAIR's two pulls **and** SCENHYG's trailing
 render — three pulls per tap) and webview-probe rep 2 of 3 failed at
-`assert_text text=="tapped"`. Fixed to one implementation (`659e224d`); the
+`assert_text text=="tapped"`. Fixed to one implementation (`6827d532`); the
 file is now byte-identical to `modules`' and webview-probe/fair are 3/3 + 3/3.
 SCENHYG's rationale is not lost: §2.1 of this file and the scenario comment in
 `scenarios/webview-probe.yaml` keep the 4/10 → 2/10 → 3/3 history.
@@ -133,7 +133,7 @@ an unknown sender are intact in `acos-binder-peer/src/protocol.rs`.
 
 ### 2.1 `sysui1-permission-allow`: a declared dangerous permission answered GRANTED
 
-`c7236c42`. After the merge the scenario failed at its first assertion —
+`e04a6816`. After the merge the scenario failed at its first assertion —
 `state before: CAMERA=0 LOCATION=0` instead of `-1`.
 
 Cause, traced on both trees (`MERGE040B_TRACE_UID`, launcher stderr): the
@@ -142,11 +142,11 @@ guest's `checkSelfPermission` reaches `IActivityManager.checkPermission` →
 → (package row matches) → `PermissionStore::check()`. `check()` answered from
 **`install_time`**, which is the manifest's `<uses-permission>` list — a
 *request*, not a grant — so `is_declared("android.permission.CAMERA")` granted
-it. On `473859c2` the same call had a **denied entry** for both permissions in
+it. On `4cfc3ca8` the same call had a **denied entry** for both permissions in
 the table (so the entry branch answered `-1`) and the fallback was never
 reached; with procuid's uid path the first check arrives with an empty entry
 table and the fallback decided the answer. (Reproduced: the `modules` tree at
-`473859c2`, built in a scratch worktree, passes; the merged tree fails.)
+`4cfc3ca8`, built in a scratch worktree, passes; the merged tree fails.)
 
 Fix: the one place the answer is decided now knows AOSP's rule —
 `permission_catalog::PERMISSIONS` is exactly the platform's dangerous set
@@ -158,7 +158,7 @@ install-time grant. Unit test
 
 ### 2.2 `webview-probe`: one implementation per seam, not two
 
-`659e224d`, see §1.2. The hybrid (WVFAIR's pulls + SCENHYG's trailing render)
+`6827d532`, see §1.2. The hybrid (WVFAIR's pulls + SCENHYG's trailing render)
 failed 1/3; the one implementation passes 3/3 + fair 3/3.
 
 ### 2.3 The all-caps `INCREMENT` label GLSPIKE2 reported — not present here
@@ -188,7 +188,7 @@ through `tools/art-runtime/run-exclusive.sh --task MERGE040B`.
 | the four above again after the two fixes | pass (128) | `15-test-post-fix.log` |
 | ART corpus, 35 runs | 34 pass, 1 expected `unsupported` | `art/*/art/verdict.json` |
 | `tools/run-matrix.sh --no-build` | false_pass 0, infra_timeout 0, unclassified 0, negative_correct 32/32, step_timeout 3 | `16-matrix-no-build.log`, `matrix.json` |
-| `tools/check-tree-clean.sh` | clean | `check-tree-clean: clean (659e224d, 0 tracked change(s))` |
+| `tools/check-tree-clean.sh` | clean | `check-tree-clean: clean (6827d532, 0 tracked change(s))` |
 
 The matrix ran with `--allow-contaminated` (another agent's release build had
 loadavg1 > 4); every row is labelled `verdict_eligible=false`, so **no timing

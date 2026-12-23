@@ -1,6 +1,6 @@
 # ZPROD1 handoff — the production zygote, Phase 1
 
-Branch `zygote-prod-1` off `main` `863def1`. Design: `docs/decisions/2026-11-14-zygote-prod.md`.
+Branch `zygote-prod-1` off `main` `79f996a`. Design: `docs/decisions/2026-11-14-zygote-prod.md`.
 Measurement + evidence: `results/art-runtime/ZPROD1.md`, `results/art-runtime/ZPROD1/`,
 `EXPERIMENTS.md` §E2.17.
 

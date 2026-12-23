@@ -1,7 +1,7 @@
 # GR3 — RefApp flows on real ART: the screens past Home, the animating-screen wall, and the probe wake
 
 Implementer task. Worktree `/home/user/.paseo/worktrees/3oxa6xao/gr3`, branch
-`refapp-gr3-flows`, off `main` `10778f9`. APK read-only:
+`refapp-gr3-flows`, off `main` `f6a81c4`. APK read-only:
 `/home/user/acos/.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk`
 (sha256 `e04c7ffc…`). No RefApp source, bundle, asset or APK was modified; nothing in
 `~/Projects/refapp` was touched, checked out, built or run. No secrets were read.

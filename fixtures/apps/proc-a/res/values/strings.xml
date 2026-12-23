@@ -7,4 +7,5 @@
     <string name="start_svc_b">Start svc B</string>
     <string name="stop_svc_b">Stop svc B</string>
     <string name="idle">A</string>
+    <string name="state_inc">State +1</string>
 </resources>

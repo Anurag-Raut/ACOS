@@ -1,4 +1,4 @@
-# Item 3 — every scenario in scenarios/ via `acos verify --engine art` (RC f162b2d9, release)
+# Item 3 — every scenario in scenarios/ via `acos verify --engine art` (RC 7ab60488, release)
 
 | scenario | expected | got | error code | steps | verdict path | as declared |
 |---|---|---|---|---|---|---|

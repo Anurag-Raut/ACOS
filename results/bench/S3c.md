@@ -6,7 +6,7 @@ found by S3 (E3.4); this packet closes it and rewrites the numbers it touched.
 
 | what | value |
 |---|---|
-| branch / commit | `bench-s3c-sampler` off `main` `5cae694` |
+| branch / commit | `bench-s3c-sampler` off `main` `b6b502e` |
 | binary | `target/release/acos`, sha256 `7fb5e56064d3…` (release, **unchanged main build**: before/after is a *paired sampler* comparison, see §1) |
 | lock | `tools/art-runtime/run-exclusive.sh --task s3c -- tools/guarded.sh --mem 8G --time 400 -- …`; one acquisition per rep, all < 400 s |
 | scratch | `.cache/s3c/**` (156 KB total: JSONs only, no PNGs) |

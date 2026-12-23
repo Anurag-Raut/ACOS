@@ -7,18 +7,15 @@ import android.widget.TextView;
 /**
  * The APK vehicle for the K5b probe.
  *
- * <p>It exists so the *app-session* path (`acos launch --engine art` through
- * LaunchMain) can be measured: with no keystore requested, a real app session
- * must keep the honest `AndroidKeyStore not found` failure (item 3), and with
- * the shim installed by LaunchMain the same activity can run the fidelity suite.
+ * <p>It exists so the *app-session* path (`acos-art launch` / `acos launch`
+ * through LaunchMain) is measured: with no keystore requested, a real app
+ * session keeps the honest `AndroidKeyStore not found` failure, and with
+ * `security.keystore:real` attached the same activity runs the fidelity suite.
  *
- * <p>The mode is read from `ACOS_ART_KEYPROBE_MODE`. The session daemon fixes a
- * guest's environment when the daemon starts, so a *per-call* mode cannot be
- * delivered through `acos launch`; the suite therefore uses the plain
- * `acos-art run` guest for the parameterised modes (see
- * `tools/keystore-k5b/run.sh`) and this activity for the default-off evidence.
- * The default mode is `default_off`, which is exactly what an app session with
- * no keystore configured must observe.
+ * <p>The mode is read from `ACOS_ART_KEYPROBE_MODE` (forwarded by
+ * `acos-art launch`); with no mode set it selects `launch_fidelity` when
+ * LaunchMain installed `AndroidKeyStore` and `default_off` otherwise. The
+ * guarded K5b driver is `tools/keystore-k5b/run.sh`.
  */
 public final class MainActivity extends Activity {
     @Override
@@ -27,7 +24,12 @@ public final class MainActivity extends Activity {
         TextView v = new TextView(this);
         v.setId(android.R.id.text1);
         setContentView(v);
-        String mode = System.getenv("ACOS_ART_KEYPROBE_MODE");
+        String extra = getIntent() == null ? null
+                : getIntent().getStringExtra("keystore_mode");
+        String mode = extra;
+        if (mode == null || mode.trim().isEmpty()) {
+            mode = System.getenv("ACOS_ART_KEYPROBE_MODE");
+        }
         if (mode == null || mode.trim().isEmpty()) {
             mode = java.security.Security.getProvider("AndroidKeyStore") != null
                     ? "launch_fidelity" : "default_off";

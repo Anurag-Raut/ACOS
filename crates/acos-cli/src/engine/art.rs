@@ -439,6 +439,8 @@ pub struct ArtSession {
     /// evidence.
     animations: &'static str,
     theme: &'static str,
+    /// Live display locale set through `ui.set_locale`; `None` is the launch default.
+    locale: Option<String>,
     display_override: Option<acos_services::display::DisplayOverride>,
     /// MPROC1: the extra APKs this session installed beside the launched one,
     /// as the caller named them. Launch-time: a live session cannot gain a
@@ -2464,7 +2466,7 @@ impl ArtSession {
         // wait, so a launcher that dies before it publishes `<plan>/<tag>/argv`
         // reports *why* instead of the engine waiting out the 180 s contract
         // timeout with only the keeper's log (measured: `acos serve`'s bench
-        // cohort, where the session dir pushed `sock/peer.sock` past `sun_path`
+        // cohort, where the session dir pushed `peer/peer.sock` past `sun_path`
         // and the launcher printed `io: path must be shorter than SUN_LEN` and
         // exited, invisible to the engine).
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
@@ -2708,6 +2710,7 @@ impl ArtSession {
             insets,
             animations,
             theme,
+            locale: None,
             display_override,
             extra_apks: extra_apks.to_vec(),
             idle_kill_seconds,
@@ -3351,6 +3354,12 @@ impl ArtSession {
         self.theme
     }
 
+    /// The live display locale set through `ui.set_locale`, if any.
+    #[must_use]
+    pub fn locale(&self) -> Option<&str> {
+        self.locale.as_deref()
+    }
+
     pub fn display_override(&self) -> Option<acos_services::display::DisplayOverride> {
         self.display_override
     }
@@ -3367,25 +3376,144 @@ impl ArtSession {
         op: &str,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, BackendError> {
-        if op != "set_theme" {
+        match op {
+            "set_theme" => {
+                let theme = args
+                    .get("theme")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| BackendError::Failed {
+                        code: acos_protocol::ErrorCode::InvalidArgument,
+                        detail: "ui.set_theme needs `args: {\"theme\": \"dark\"|\"light\"}`"
+                            .to_string(),
+                    })?;
+                let mut reply = self.set_theme(theme)?;
+                if let Some(object) = reply.as_object_mut() {
+                    object.insert("module".into(), serde_json::json!("ui"));
+                    object.insert("op".into(), serde_json::json!("set_theme"));
+                    object.remove("tree");
+                }
+                Ok(reply)
+            }
+            "rotate" => {
+                let degrees = args
+                    .get("rotation")
+                    .and_then(|value| value.as_u64())
+                    .ok_or_else(|| BackendError::Failed {
+                        code: acos_protocol::ErrorCode::InvalidArgument,
+                        detail: "ui.rotate needs `args: {\"rotation\": 0|90|180|270}`".to_string(),
+                    })?;
+                let quarter = match degrees {
+                    0 => 0u8,
+                    90 => 1,
+                    180 => 2,
+                    270 => 3,
+                    other => {
+                        return Err(BackendError::Failed {
+                            code: acos_protocol::ErrorCode::InvalidArgument,
+                            detail: format!(
+                                "ui.rotate rotation must be 0, 90, 180 or 270 degrees (got {other})"
+                            ),
+                        })
+                    }
+                };
+                self.rotate(quarter)?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "module": "ui",
+                    "op": "rotate",
+                    "rotation": degrees,
+                    "width": self.width,
+                    "height": self.height,
+                }))
+            }
+            "set_locale" => {
+                let locale = args
+                    .get("locale")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| BackendError::Failed {
+                        code: acos_protocol::ErrorCode::InvalidArgument,
+                        detail: "ui.set_locale needs `args: {\"locale\": \"fr-FR\"}`".to_string(),
+                    })?;
+                let mut reply = self.set_locale(locale)?;
+                if let Some(object) = reply.as_object_mut() {
+                    object.insert("module".into(), serde_json::json!("ui"));
+                    object.insert("op".into(), serde_json::json!("set_locale"));
+                    object.remove("tree");
+                }
+                Ok(reply)
+            }
+            "set_density" => {
+                let density = args
+                    .get("density_dpi")
+                    .and_then(|value| value.as_u64())
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| BackendError::Failed {
+                        code: acos_protocol::ErrorCode::InvalidArgument,
+                        detail:
+                            "ui.set_density needs `args: {\"density_dpi\": 72..1000}`".to_string(),
+                    })?;
+                let mut reply = self.set_density(density)?;
+                if let Some(object) = reply.as_object_mut() {
+                    object.insert("module".into(), serde_json::json!("ui"));
+                    object.insert("op".into(), serde_json::json!("set_density"));
+                    object.remove("tree");
+                }
+                Ok(reply)
+            }
+            other => Err(BackendError::Failed {
+                code: acos_protocol::ErrorCode::InvalidArgument,
+                detail: format!(
+                    "ui control op {other:?} does not exist (ops: set_theme, rotate, set_locale, set_density)"
+                ),
+            }),
+        }
+    }
+
+    /// Update the live display locale through the same ART configuration path
+    /// as `ui.set_theme`, then bind a fresh tree.
+    pub fn set_locale(&mut self, locale: &str) -> Result<serde_json::Value, BackendError> {
+        let normalized = acos_wm::wms::normalize_locale(locale.trim()).ok_or_else(|| {
+            BackendError::Failed {
+                code: acos_protocol::ErrorCode::InvalidArgument,
+                detail: format!(
+                    "locale must be a BCP-47-ish tag such as fr-FR or ar-EG (got {locale:?})"
+                ),
+            }
+        })?;
+        let reply = self.command(serde_json::json!({
+            "cmd": "set_locale",
+            "locale": normalized,
+        }))?;
+        self.locale = Some(normalized);
+        let settle = if self.settle_mode == "fast" {
+            "fast"
+        } else {
+            "strict"
+        };
+        self.request_tree_with(settle, true)?;
+        Ok(reply)
+    }
+
+    /// Update the live display density (`densityDpi`) through the ART
+    /// configuration path, then bind a fresh tree.
+    pub fn set_density(&mut self, density_dpi: u32) -> Result<serde_json::Value, BackendError> {
+        if !(72..=1000).contains(&density_dpi) {
             return Err(BackendError::Failed {
                 code: acos_protocol::ErrorCode::InvalidArgument,
-                detail: format!("ui control op {op:?} does not exist (ops: set_theme)"),
+                detail: format!("density_dpi must be in 72..=1000 (got {density_dpi})"),
             });
         }
-        let theme = args
-            .get("theme")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| BackendError::Failed {
-                code: acos_protocol::ErrorCode::InvalidArgument,
-                detail: "ui.set_theme needs `args: {\"theme\": \"dark\"|\"light\"}`".to_string(),
-            })?;
-        let mut reply = self.set_theme(theme)?;
-        if let Some(object) = reply.as_object_mut() {
-            object.insert("module".into(), serde_json::json!("ui"));
-            object.insert("op".into(), serde_json::json!("set_theme"));
-            object.remove("tree");
-        }
+        let reply = self.command(serde_json::json!({
+            "cmd": "set_density",
+            "density_dpi": density_dpi,
+        }))?;
+        self.density = density_dpi;
+        let settle = if self.settle_mode == "fast" {
+            "fast"
+        } else {
+            "strict"
+        };
+        self.request_tree_with(settle, true)?;
         Ok(reply)
     }
 
@@ -5641,6 +5769,17 @@ impl ArtSession {
                 return Err(error);
             }
             let bound_probe = self.last_reply_probe_seq;
+            let frame_block = self
+                .last_tree_settle
+                .as_ref()
+                .and_then(|settle| settle.get("frame_block"))
+                .and_then(serde_json::Value::as_str);
+            if frame_block.is_some_and(|reason| reason != "window-frame-behind") {
+                if started.elapsed().as_millis() as u64 >= timeout_ms {
+                    return Err(self.content_timeout(window, started, CONTENT_WINDOW_NOT_IN_FRAME));
+                }
+                continue;
+            }
             let bound_tree = self.require_cached_tree()?;
             let bound_signature = content_signature(&bound_tree);
             if !window.binds_settled_content(bound_signature, bound_probe) {
@@ -5681,6 +5820,12 @@ impl ArtSession {
             format!(
                 "settle content: a traversal could not be proven fresh (no `probe_seq`, or a                  sample at/below the floor {}), so the content window has no evidence;                  after {traversals} proven traversal(s) / {elapsed_ms} ms",
                 window.next_floor()
+            )
+        } else if reason == CONTENT_WINDOW_NOT_IN_FRAME {
+            format!(
+                "settle content: the UI tree is stable, but a window of it has no frame in the \
+                 display after {traversals} proven traversal(s) / {elapsed_ms} ms, so the pixels \
+                 do not show this tree"
             )
         } else {
             format!(
@@ -6407,6 +6552,10 @@ impl ArtSession {
     }
 }
 
+/// Content-settle timeout reason: the content is stable, but the display holds
+/// no frame of one of its windows.
+const CONTENT_WINDOW_NOT_IN_FRAME: &str = "content-window-not-in-frame";
+
 /// REL3A: refuse a capture whose bound frame was only content-settled.
 ///
 /// `settle: content` proves the UI tree's text/nodes/state stopped changing; it
@@ -6517,6 +6666,54 @@ impl SessionBackend for ArtSession {
                     "theme `system` is not supported: ACOS has no system night-mode setting; use `light` or `dark`",
                 )),
             },
+            EnvironmentChange::Time(setup) => {
+                let timestamp_ms =
+                    acos_protocol::scenario::parse_rfc3339_utc_ms(&setup.timestamp)
+                        .ok_or_else(|| BackendError::Failed {
+                            code: acos_protocol::ErrorCode::InvalidArgument,
+                            detail: format!(
+                                "set_time timestamp {:?} is not an RFC 3339 UTC value (e.g. 2026-11-10T10:00:00Z)",
+                                setup.timestamp
+                            ),
+                        })?;
+                if let Some(timezone) = &setup.timezone {
+                    acos_protocol::scenario::validate_timezone_id(timezone).map_err(
+                        |reason| BackendError::Failed {
+                            code: acos_protocol::ErrorCode::InvalidArgument,
+                            detail: format!("set_time timezone: {reason}"),
+                        },
+                    )?;
+                }
+                let module_id = acos_protocol::scenario::TIME_MODULE_ID;
+                let attached = self.modules.iter().any(|row| {
+                    row.get("id").and_then(|v| v.as_str()) == Some(module_id)
+                        && row.get("state").and_then(|v| v.as_str()) == Some("attached")
+                });
+                if !attached {
+                    self.service_op(serde_json::json!({
+                        "op": "attach",
+                        "id": module_id,
+                        "profile": "real",
+                    }))?;
+                }
+                if let Some(timezone) = &setup.timezone {
+                    self.service_op(serde_json::json!({
+                        "op": "ctl",
+                        "id": module_id,
+                        "ctl_op": "set_timezone",
+                        "args": {"tz": timezone},
+                    }))?;
+                }
+                self.service_op(serde_json::json!({
+                    "op": "ctl",
+                    "id": module_id,
+                    "ctl_op": "set_time",
+                    "args": {"timestamp_ms": timestamp_ms},
+                }))?;
+                Ok(())
+            }
+            EnvironmentChange::Locale(setup) => self.set_locale(&setup.locale).map(|_| ()),
+            EnvironmentChange::Density(setup) => self.set_density(setup.density_dpi).map(|_| ()),
             _ => Err(BackendError::unsupported(
                 "environment",
                 format!(

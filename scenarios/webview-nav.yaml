@@ -1,0 +1,66 @@
+version: 1
+name: webview-nav
+description: >-
+  Real WebView callback order through the webview-probe nav arm: a titled first
+  asset page, a second asset page whose inline script changes the route and
+  title during load, an explicit same-document fragment, and a genuine missing
+  asset error. Assert one finish for each real completion with the final route
+  and title, no error for the fragment, and the stock failed-load order: one
+  error, then one finish, both carrying the attempted URL.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: nav}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "nav finish#1 url=file:///android_asset/test.html title=acos asset page"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "nav finish#2 url=file:///android_asset/nav.html#/home title=acos nav route"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "nav finish#3 url=file:///android_asset/nav.html#detail title=acos nav route"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "nav error#1 url=file:///android_asset/nav-missing.html code=-2"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "nav finish#4 url=file:///android_asset/nav-missing.html"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "nav summary finishes=4 errors=1"}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "nav done"}
+      timeout_ms: 20000

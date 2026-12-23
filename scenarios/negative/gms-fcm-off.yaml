@@ -1,0 +1,55 @@
+version: 1
+name: gms-fcm-off
+description: >-
+  With gms off, gms-fcm-probe still receives its same-UID control broadcast,
+  but demanding a successful push must fail with INVALID_ARGUMENT and no push
+  delivery.
+app: fixtures/build/apps/gms-fcm-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - ui.offscreen
+  - ui.text
+services:
+  - id: gms
+    profile: off
+expectation: non_pass
+expectation_reason: >-
+  Calling service_ctl push on gms while its profile is off must be rejected
+  with INVALID_ARGUMENT / SERVICE_MODULE_REJECTED and must not deliver a
+  push or report fake success.
+expect_error: {code: INVALID_ARGUMENT}
+budgets:
+  memory_mib: 512
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.gmsfcm/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "control receiver=exported count=1"}}
+      timeout_ms: 30000
+  - wait_for:
+      selector: {text: {contains: "control receiver=private count=1"}}
+      timeout_ms: 30000
+  - wait_for:
+      selector: {text: {contains: "control receiver=missing_grant count=1"}}
+      timeout_ms: 30000
+  - service_ctl:
+      module: gms
+      op: push
+      args:
+        data: {alpha: one, beta: two}
+        from: test-sender
+        message_id: push-msg-1
+      expect:
+        ok: true
+        id: gms
+        op: push
+        value:
+          matched: 1
+          package: dev.acos.fixtures.gmsfcm
+          message_id: push-msg-1

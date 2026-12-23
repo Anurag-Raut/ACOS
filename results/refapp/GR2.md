@@ -1,7 +1,7 @@
 # GR2 — RefApp past onboarding on real ART: the press *does* run; three ACOS walls behind it
 
 Implementer/debugger task. Worktree `/home/user/.paseo/worktrees/3oxa6xao/gr2`, branch
-`refapp-gr2-onboarding`, off `main` `5b8189b` (GR1 merged). Same APK as GR1, read-only:
+`refapp-gr2-onboarding`, off `main` `26b7abb` (GR1 merged). Same APK as GR1, read-only:
 `/home/user/acos/.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk`
 (sha256 `e04c7ffc…`). No RefApp source, bundle, asset or APK was modified; nothing in
 `~/Projects/refapp` was touched, checked out, built or run.
@@ -204,7 +204,7 @@ $ cat …/runs/<id>/app-data/com.refapp/shared_prefs/refapp_settings.xml
 |---|---|
 | `cargo test --release --offline -p acos-cli -p acos-art -p acos-services` | **rc=0**, 65 test binaries, **552 passed / 0 failed** (`out/tests`, log in `.cache/gr2/tests.log`) |
 | `acos verify --engine art scenarios/refapp-home.yaml` (before the selector change) | **rc=0**, 14/14 steps, `artifact_validation ok` (`.cache/gr2/verify1/verdict.json`) |
-| the seven mandatory gates | **not re-run**: this branch changes no product code (`git diff 5b8189b -- crates/ tools/` is empty) — two documents, one evidence directory and one scenario step's selector. Gate baselines are unaffected by a scenario file no gate loads. The earlier gates on `main` (`results/refapp/GR1-gates.txt`) stand. |
+| the seven mandatory gates | **not re-run**: this branch changes no product code (`git diff 26b7abb -- crates/ tools/` is empty) — two documents, one evidence directory and one scenario step's selector. Gate baselines are unaffected by a scenario file no gate loads. The earlier gates on `main` (`results/refapp/GR1-gates.txt`) stand. |
 | the updated scenario (selector change) | queued behind the host ART lock for this whole session (≥ 6 concurrent agents; the queue never drained inside the budget). The change is *reasoned, not yet re-verified as a whole run*: the selector it now uses (`content_desc {exact: Analytics}`) is the node at `[516,2151][690,2316]`, and a tap at that node's centre was proven to select the tab (run5, `refapp-analytics-broken.png`). **A clean run of the scenario is the first thing to do next** — and it can still fail on W6 (the +1080 px layout flake), which is exactly why the fix order in §4 is W6 first. |
 
 An honest note on the green verdict: it is a real pass *for the run it describes* (14 steps, 14

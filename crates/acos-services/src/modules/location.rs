@@ -100,6 +100,13 @@
 //!
 //! ## What is scripted, and what is not implemented
 //!
+//! * On attach, every provider starts with a default fix at the Googleplex
+//!   (`37.4220, -122.0841`, accuracy 4.0), like the stock Android emulator.
+//!   `getLastLocation`, `getCurrentLocation`, and new listener registrations
+//!   receive it without `set_location`.
+//!   `config.initial` replaces the default; `config.initial: "none"` or `null`
+//!   starts with no fix. `reset` clears delivered fixes and the geocoder script
+//!   and restores the attach-time fix.
 //! * Every fix the module ever delivers is recorded (provider, lat/lng,
 //!   accuracy, timestamps) and summarised in [`ModuleReport::reason`], so a
 //!   verdict can cite what the session actually received.
@@ -124,7 +131,7 @@
 //!   `onLocationChanged` payload instead of a fired sender.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -265,6 +272,13 @@ pub mod mask {
 
 /// The four providers an API-34 phone publishes.
 pub const PROVIDERS: [&str; 4] = ["gps", "network", "fused", "passive"];
+
+/// The stock Android emulator default fix at the Googleplex.
+pub const DEFAULT_LATITUDE: f64 = 37.4220;
+/// The stock Android emulator default longitude at the Googleplex.
+pub const DEFAULT_LONGITUDE: f64 = -122.0841;
+/// Accuracy of the built-in default fix, in metres.
+pub const DEFAULT_ACCURACY: f32 = 4.0;
 
 /// `LocationFudger.MIN_ACCURACY_M` (`fudger/LocationFudger.java:35`).
 const COARSE_MIN_ACCURACY_M: f32 = 200.0;
@@ -648,6 +662,9 @@ pub struct LocationState {
     /// registered `ILocationListener`/one-shot callback, released when the
     /// registration goes away or the module detaches — `crate::refs`).
     pub refs: crate::refs::GuestRefs,
+    /// The guest's wall-clock offset (`ServiceHost::guest_clock_offset_ms`):
+    /// `Location.getTime()` must agree with the app's own clock.
+    pub clock_offset_ms: Arc<AtomicI64>,
 }
 
 impl std::fmt::Debug for LocationState {
@@ -697,6 +714,7 @@ impl LocationState {
             last_error: None,
             one_shot: Vec::new(),
             refs: crate::refs::GuestRefs::new(),
+            clock_offset_ms: Arc::default(),
         }
     }
 
@@ -1192,7 +1210,7 @@ const CONTROL_OPS: [ControlOp; 9] = [
     },
     ControlOp {
         name: "reset",
-        args: "none — clears delivered fixes and the geocoder script",
+        args: "none — clears delivered fixes and geocoder, restores the attach-time fix",
     },
 ];
 
@@ -1201,7 +1219,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "location: scripted providers, fixes, tracks and geocoder (no GPS in a sandbox)",
+        summary: "location: scripted providers, default Googleplex fix, tracks and geocoder (no GPS in a sandbox)",
         services: &[ServiceProvide {
             name: SERVICE_NAME,
             descriptor: DESCRIPTOR,
@@ -1243,6 +1261,14 @@ pub struct LocationModule {
     /// dropped).
     fire: Option<crate::host::FireSender>,
     profile: Profile,
+    initial_fix: InitialFix,
+}
+
+#[derive(Clone, Debug)]
+enum InitialFix {
+    Default,
+    None,
+    Custom(Fix),
 }
 
 impl LocationModule {
@@ -1254,6 +1280,7 @@ impl LocationModule {
             last_stamp: Stamp::new(),
             fire: None,
             profile: Profile::Off,
+            initial_fix: InitialFix::Default,
         }
     }
 
@@ -1585,8 +1612,9 @@ pub struct LocationService {
 
 impl LocationService {
     /// The node in its **off** state: what `core` publishes for a device with
-    /// location off. It answers `isGeocodeAvailable` false and the structured
-    /// "not attached" error for every provider call, and serves no fix.
+    /// location off. It answers `isGeocodeAvailable`, `isProviderEnabledForUser`
+    /// and `isLocationEnabledForUser` false, returns the structured "not
+    /// attached" error for provider data calls, and serves no fix.
     #[must_use]
     pub fn off() -> Self {
         Self {
@@ -1676,24 +1704,43 @@ impl LocationService {
         self.filled
     }
 
-    /// The off node's answer: the framework's disabled-device truth.
-    fn off_transact(code: u32, reply: &mut Parcel) -> Result<bool> {
-        if code == codes::IS_GEOCODE_AVAILABLE {
-            // `Geocoder.isPresent()` asks this ahead of every geocode call; a
-            // device with no geocoder provider answers false.
-            write_no_exception(reply);
-            reply.write_int32(0);
-            return Ok(true);
+    /// The off node's answer: the framework's disabled-device truth. A phone
+    /// with location off still answers the enabled-status queries false while
+    /// every provider data call stays `UNSUPPORTED_ANDROID_API`.
+    fn off_transact(code: u32, data: &mut Parcel, reply: &mut Parcel) -> Result<bool> {
+        match code {
+            codes::IS_GEOCODE_AVAILABLE => {
+                // `Geocoder.isPresent()` asks this ahead of every geocode call; a
+                // device with no geocoder provider answers false.
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            codes::IS_PROVIDER_ENABLED_FOR_USER => {
+                // A phone with location off answers `false` for every provider.
+                let _provider = data.read_string16()?;
+                let _user = data.read_int32()?;
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            codes::IS_LOCATION_ENABLED_FOR_USER => {
+                // A phone with location off answers `false` for every user.
+                let _user = data.read_int32()?;
+                write_no_exception(reply);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            _ => Err(ServiceError::UnsupportedAndroidApi {
+                interface: DESCRIPTOR.to_string(),
+                code,
+                method: format!(
+                    "{MODULE_ID}: the location module is not attached; the `location` name answers \
+                     the disabled-device node (a phone with location off). Attach it: {}",
+                    crate::module::attach_call(MODULE_ID, Profile::Scripted)
+                ),
+            }),
         }
-        Err(ServiceError::UnsupportedAndroidApi {
-            interface: DESCRIPTOR.to_string(),
-            code,
-            method: format!(
-                "{MODULE_ID}: the location module is not attached; the `location` name answers \
-                 the disabled-device node (a phone with location off). Attach it: {}",
-                crate::module::attach_call(MODULE_ID, Profile::Scripted)
-            ),
-        })
     }
 
     fn lock(&self) -> MutexGuard<'_, LocationState> {
@@ -1888,7 +1935,7 @@ impl ServiceObject for LocationService {
             // A detached (or never attached) node answers the disabled device
             // state on the very same binder: a guest that cached the proxy gets
             // the honest answer, never a stale success and never a dead handle.
-            return Self::off_transact(code, reply);
+            return Self::off_transact(code, data, reply);
         }
         match code {
             // @nullable Location getLastLocation(String, LastLocationRequest,
@@ -2015,6 +2062,10 @@ impl ServiceObject for LocationService {
                             "enabled": enabled,
                             "reason": "registration",
                         }));
+                    }
+                    if let Some(fix) = state.permitted_last(&provider) {
+                        state.pending.push(location_delivery(listener, &fix));
+                        state.record(&fix, "listener");
                     }
                 }
                 write_no_exception(reply);
@@ -2383,6 +2434,7 @@ impl ServiceObject for LocationService {
         let stamp = self.stamp.clone();
         {
             let mut state = self.lock();
+            let clock_offset_ms = state.clock_offset_ms.load(Ordering::Relaxed);
             loop {
                 let Some(track) = state.track.as_mut() else {
                     break;
@@ -2396,7 +2448,7 @@ impl ServiceObject for LocationService {
                     state.track = None;
                     break;
                 };
-                fix.time_ms = now_stamp().0;
+                fix.time_ms = now_stamp().0.saturating_add(clock_offset_ms);
                 let interval = track.interval;
                 let repeat = track.repeat;
                 let total = track.points.len();
@@ -2524,8 +2576,46 @@ fn optional_f64(args: &Value, key: &str) -> Result<Option<f64>> {
     }
 }
 
-/// Build a [`Fix`] from a control payload.
-fn fix_from_json(args: &Value, default_provider: &str) -> Result<Fix> {
+fn apply_initial_fix(state: &mut LocationState, initial: &InitialFix) {
+    match initial {
+        InitialFix::Default => {
+            let clock_offset_ms = state.clock_offset_ms.load(Ordering::Relaxed);
+            for name in PROVIDERS {
+                if let Some(provider) = state.providers.get_mut(name) {
+                    let mut fix =
+                        Fix::now(name, DEFAULT_LATITUDE, DEFAULT_LONGITUDE, DEFAULT_ACCURACY);
+                    fix.time_ms = fix.time_ms.saturating_add(clock_offset_ms);
+                    provider.last = Some(fix);
+                }
+            }
+        }
+        InitialFix::None => {
+            for provider in state.providers.values_mut() {
+                provider.last = None;
+            }
+        }
+        InitialFix::Custom(fix) => {
+            for provider in state.providers.values_mut() {
+                provider.last = None;
+            }
+            if let Some(provider) = state.providers.get_mut(fix.provider.as_str()) {
+                provider.last = Some(fix.clone());
+            }
+        }
+    }
+}
+
+fn initial_fix_from_config(config: &ModuleConfig, clock_offset_ms: i64) -> Result<InitialFix> {
+    match config.get("initial") {
+        None => Ok(InitialFix::Default),
+        Some(Value::Null) => Ok(InitialFix::None),
+        Some(Value::String(text)) if text == "none" => Ok(InitialFix::None),
+        Some(initial) => Ok(InitialFix::Custom(fix_from_json(initial, "gps", clock_offset_ms)?)),
+    }
+}
+
+/// Build a [`Fix`] from a control payload, stamped with the guest's wall clock.
+fn fix_from_json(args: &Value, default_provider: &str, clock_offset_ms: i64) -> Result<Fix> {
     let latitude = require_f64(args, "lat")?;
     let longitude = require_f64(args, "lng")?;
     if !(-90.0..=90.0).contains(&latitude) {
@@ -2567,7 +2657,7 @@ fn fix_from_json(args: &Value, default_provider: &str) -> Result<Fix> {
         altitude: optional_f64(args, "altitude")?,
         speed: optional_f32(args, "speed")?,
         bearing: optional_f32(args, "bearing")?,
-        time_ms,
+        time_ms: time_ms.saturating_add(clock_offset_ms),
         elapsed_realtime_ns,
         mock: args.get("mock").and_then(Value::as_bool).unwrap_or(false),
     })
@@ -2695,6 +2785,7 @@ impl Module for LocationModule {
         };
         let mut state = LocationState::enabled(location_enabled, permission);
         state.profile = Some(profile);
+        state.clock_offset_ms = Arc::clone(host.guest_clock_offset_ms());
         let enabled_providers = config.string_array("providers");
         if !enabled_providers.is_empty() {
             for name in &enabled_providers {
@@ -2723,12 +2814,11 @@ impl Module for LocationModule {
         if let Some(geocoder) = config.get("geocoder") {
             state.geocoder = Some(geocoder_from_json(geocoder)?);
         }
-        if let Some(initial) = config.get("initial") {
-            let fix = fix_from_json(initial, "gps")?;
-            if let Some(provider) = state.providers.get_mut(fix.provider.as_str()) {
-                provider.last = Some(fix);
-            }
-        }
+        let initial_fix = initial_fix_from_config(
+            config,
+            state.clock_offset_ms.load(Ordering::Relaxed),
+        )?;
+        apply_initial_fix(&mut state, &initial_fix);
         // The attached state replaces the module's own, so a second attach
         // always starts from the config (never from a stale session).
         let state = Arc::new(Mutex::new(state));
@@ -2758,6 +2848,7 @@ impl Module for LocationModule {
         self.last_stamp = stamp;
         self.fire = fire;
         self.profile = profile;
+        self.initial_fix = initial_fix;
         Ok(())
     }
 
@@ -2790,6 +2881,7 @@ impl Module for LocationModule {
         self.last_stamp = Stamp::new();
         self.fire = None;
         self.profile = Profile::Off;
+        self.initial_fix = InitialFix::Default;
         Ok(())
     }
 
@@ -2800,9 +2892,10 @@ impl Module for LocationModule {
                 detail: format!("module is off, so {op:?} was not applied"),
             });
         }
+        let clock_offset_ms = self.lock().clock_offset_ms.load(Ordering::Relaxed);
         match op {
             "set_location" => {
-                let fix = fix_from_json(args, "gps")?;
+                let fix = fix_from_json(args, "gps", clock_offset_ms)?;
                 let stored = {
                     let mut state = self.lock();
                     if !state.providers.contains_key(fix.provider.as_str()) {
@@ -2861,7 +2954,7 @@ impl Module for LocationModule {
                 }
                 let mut fixes = Vec::new();
                 for point in points {
-                    fixes.push(fix_from_json(point, default_provider)?);
+                    fixes.push(fix_from_json(point, default_provider, clock_offset_ms)?);
                 }
                 let label = args
                     .get("label")
@@ -3055,10 +3148,12 @@ impl Module for LocationModule {
             }
             "delivered" => Ok(self.delivered_json()),
             "reset" => {
+                let initial_fix = self.initial_fix.clone();
                 let mut state = self.lock();
                 state.delivered.clear();
                 state.delivered_count = 0;
                 state.geocoder = None;
+                apply_initial_fix(&mut state, &initial_fix);
                 Ok(json!({"reset": true}))
             }
             other => Err(ServiceError::ModuleRejected {

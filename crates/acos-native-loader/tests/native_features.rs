@@ -74,7 +74,7 @@ fn log_lines_are_captured_by_the_sink() {
 /// cargo target dir. Returns `None` (skip loudly) when no NDK is installed.
 fn build_testjmp() -> Option<std::path::PathBuf> {
     let ndk = std::env::var("ANDROID_NDK_HOME")
-        .unwrap_or_else(|_| "/home/user/Android/Sdk/ndk/27.1.12297006".to_string());
+        .unwrap_or_else(|_| format!("{}/Android/Sdk/ndk/27.1.12297006", std::env::var("HOME").unwrap_or_default()));
     let cc = std::path::PathBuf::from(&ndk)
         .join("toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang");
     let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/native/testjmp.c");

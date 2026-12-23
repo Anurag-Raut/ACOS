@@ -1,0 +1,60 @@
+version: 1
+name: media-session-first-use
+description: >-
+  media-probe with no media.session service spec: the first valid
+  ISessionManager.createSession auto-attaches media.session as scripted with
+  `auto: first media.session transaction`. The app checks the returned
+  controller ownership, reads null state/queue/title/extras through
+  ISessionController (getSessionInfo returns the framework's empty Bundle), and
+  releases the session cleanly.
+app: fixtures/build/apps/media-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mediaprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Create"}}
+  - wait_for:
+      selector: {text: {contains: "CREATE ok tag=acos-music pkg=dev.acos.fixtures.mediaprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Controller"}}
+  - wait_for:
+      selector:
+        text:
+          contains: "CTL state=null pos=-1 actions=0 title=null artist=null duration=-1 queueTitle=null queue=null extras=null sessionInfo=0"
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Release"}}
+  - wait_for:
+      selector: {text: {contains: "RELEASE ok session=released"}}
+      timeout_ms: 20000
+  - assert_log:
+      tag: mediaprobe
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - "CREATE ok tag=acos-music pkg=dev.acos.fixtures.mediaprobe"
+        - "CTL state=null pos=-1 actions=0 title=null artist=null duration=-1 queueTitle=null queue=null extras=null sessionInfo=0"
+        - "RELEASE ok session=released"
+  - assert_no_crash: {}

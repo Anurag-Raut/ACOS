@@ -1,6 +1,6 @@
 # HYGMERGE4 — HYG4 merge into `modules` (v0.4.0 blocker)
 
-Branch `hygmerge4n` from `hygmerge3` (`592c32f6a`, carrying `hyg4` + HYGMERGE2/3 fixes `4d2033cdb`, `48e281385`, `d41e04df0`), merged with `origin/modules` (`80f8bff79`) at `c52730cf3`.
+Branch `hygmerge4n` from `hygmerge3` (`80dae63a9`, carrying `hyg4` + HYGMERGE2/3 fixes `d115c454f`, `fa938e3b4`, `e0551232f`), merged with `origin/modules` (`a5f5a825d`) at `65f483ec9`.
 
 **Status: PASS (all acceptance gates green except the documented runner limitation in §2; audit 0; tree clean).**
 
@@ -24,7 +24,7 @@ Branch `hygmerge4n` from `hygmerge3` (`592c32f6a`, carrying `hyg4` + HYGMERGE2/3
   `seed_data(&scratch)` copies the warm `.cache/art/data` directory, whose cached `acos.properties` predated current `Props::for_launch()` defaults (e.g., `ro.vndk.version=34` and software-GL properties). When `acos-art run --data <scratch/data>` starts on the host, `ArtRoot::ensure_data()` (`crates/acos-art/src/lib.rs:452`) legitimately refreshes `<data>/acos.properties` via `Props::for_launch()?.write(...)` (`publish_atomic`, `crates/acos-art/src/lib.rs:236-274`) *before* spawning the sandbox.
 - **Guest protection is real and intact:**
   `Sandbox::command` binds `/data/acos.properties` read-only (`--ro-bind`, verified by unit test at `crates/acos-art/src/lib.rs:2802-2812`), and in the canary run `Canary.java` reads each protected file (`READ <path>`) and attempts to open it for append (`FileOutputStream(p, true)`), asserting `DENIED <path>` and `!WROTE <path>`. Even in the earlier HYG4 failure log, all guest assertions (`READ`, `DENIED`, `!WROTE`) already passed for `/data/acos.properties` — only the host `before`/`after` md5 comparison tripped on the launcher's own host-side regeneration.
-- **Fix already landed on `origin/modules` (`f4c6b9978`, merged at `c52730cf3`):**
+- **Fix already landed on `origin/modules` (`4621b7dbe`, merged at `65f483ec9`):**
   `crates/acos-art/tests/cleanup.rs:887-889` calls `acos_art::Props::for_launch()?.write(&data.join("acos.properties"))` *before* taking the `before` md5 snapshot. `publish_atomic` then observes identical bytes during `ensure_data()`, while `/data/acos.properties` remains in the protected set for both guest `READ`/`DENIED`/`!WROTE` checks and host `before == after` md5 checks alongside `/data/system/environ/classpath`, `/data/shim/libartshim.so`, `/data/app/guest/classes.dex`, `/linkerconfig/ld.config.txt` (and `/data/img/x86_64/boot.art` when a boot image is staged).
 
 ## 2. `spike_net_boundary` & Product `relay` Arm
@@ -67,7 +67,7 @@ SILENT-SKIP SITES: 0
 
 ### Merge fix applied in HYGMERGE4
 
-- `7f9d1cb9c` (`crates/acos-runtime/tests/services_t38.rs`): after merging `origin/modules`, `MODFILL` (`ab401c966`) wired `IClipboard.setPrimaryClip` directly through `ClipboardService::raw_transact` (`read_clip_shape`) on the VM-free `ServiceHost`. Passing `null_obj()` (`present == 0`) now returns `SERVICE_BAD_REQUEST` (`"clip is null"`) instead of the pre-MODFILL stub `UNSUPPORTED_ANDROID_API`. Updated `clipboard_set_primary_clip_without_a_vm_is_a_structured_error` to assert `codes::SERVICE_BAD_REQUEST` and `"clip is null"`, then re-ran the full `acos-runtime` gate (121 passed, 0 failed).
+- `fd5f9efea` (`crates/acos-runtime/tests/services_t38.rs`): after merging `origin/modules`, `MODFILL` (`32e63e3d0`) wired `IClipboard.setPrimaryClip` directly through `ClipboardService::raw_transact` (`read_clip_shape`) on the VM-free `ServiceHost`. Passing `null_obj()` (`present == 0`) now returns `SERVICE_BAD_REQUEST` (`"clip is null"`) instead of the pre-MODFILL stub `UNSUPPORTED_ANDROID_API`. Updated `clipboard_set_primary_clip_without_a_vm_is_a_structured_error` to assert `codes::SERVICE_BAD_REQUEST` and `"clip is null"`, then re-ran the full `acos-runtime` gate (121 passed, 0 failed).
 
 ### All 12 per-crate gates (`tools/art-runtime/test-crates.sh`, `--no-fail-fast`)
 
@@ -83,7 +83,7 @@ Documented opt-outs excluded by `test-crates.sh` from `tools/test-prereq-optouts
 | 6 | `acos-mcp` | 169 | 0 | 0 | 0 | 0 | PASS |
 | 7 | `acos-protocol` | 132 | 0 | 0 | 0 | 0 | PASS |
 | 8 | `acos-render` | 128 | 0 | 0 | 0 | 0 | PASS |
-| 9 | `acos-runtime` | 121 | 0 | 10 | 0 | 0 | PASS (re-run after `7f9d1cb9c`) |
+| 9 | `acos-runtime` | 121 | 0 | 10 | 0 | 0 | PASS (re-run after `fd5f9efea`) |
 | 10 | `acos-services` | 741 | 0 | 2 | 0 | 0 | PASS |
 | 11 | `acos-vm` | 217 | 0 | 0 | 0 | 0 | PASS |
 | 12 | `acos-webview` | 40 | 0 | 0 | 8 | 0 | PASS |
@@ -97,11 +97,11 @@ Additional completeness checks run through `tools/art-runtime/test-crates.sh`:
 
 `tools/check-tree-clean.sh`: `check-tree-clean: clean` (0 tracked changes from test runs).
 
-## Commits on `hygmerge4n` (since `origin/modules` `80f8bff79`)
+## Commits on `hygmerge4n` (since `origin/modules` `a5f5a825d`)
 
-- `hygmerge3` (`592c32f6a`) — `hyg4` + HYGMERGE2/3 fixes (`4d2033cdb`, `48e281385`, `d41e04df0`)
-- `c52730cf3` — `Merge origin/modules into hygmerge4n`
-- `7f9d1cb9c` — `HYGMERGE4: update services_t38 null-ClipData assertion for MODFILL wire-path clipboard`
+- `hygmerge3` (`80dae63a9`) — `hyg4` + HYGMERGE2/3 fixes (`d115c454f`, `fa938e3b4`, `e0551232f`)
+- `65f483ec9` — `Merge origin/modules into hygmerge4n`
+- `fd5f9efea` — `HYGMERGE4: update services_t38 null-ClipData assertion for MODFILL wire-path clipboard`
 - (this commit) — `HYGMERGE4: evidence README`
 
 ## Resource Usage & Cleanup

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Stops a commit message that holds private data.
+exec python3 "$(dirname "$0")/check-private.py" --message "$(realpath "$1")"

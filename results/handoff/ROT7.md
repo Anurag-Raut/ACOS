@@ -1,6 +1,6 @@
 # ROT7 — `back` reaches the framework's real back path (server half), and what is left
 
-**Branch:** `art-back-1` (off `int-021` `52beccf` = v0.2.1 candidate incl. ROT6)
+**Branch:** `art-back-1` (off `int-021` `42f9cce` = v0.2.1 candidate incl. ROT6)
 **Worktree:** `/home/user/acos/.cache/wt-rot7`, target `.cache/rot7-target`
 **Date:** 2026-11-15
 **Status:** **PARTIAL — the Activity really finishes (measured, full destroy
@@ -203,7 +203,7 @@ same `back` step first.
 # ROT8 — `back` binds on the settled empty window forest (`window-gone`); B→A resumes A first
 
 **Status: see the acceptance table below (filled from the measured runs).** Commits on `art-back-1`
-after `99a65f1`.
+after `1c825d0`.
 
 ## What changed
 

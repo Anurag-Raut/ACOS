@@ -137,8 +137,8 @@ enabling it globally made apps send accessibility events on every tap.
 
 ### Measurement (release builds, medians of 3 invocations)
 
-Baseline = `origin/release/0.9.0` without W9 (`4f9a7c2ff`); after = W9
-(`0a487b968`); gated = this fix. Commands (each under `run-exclusive.sh
+Baseline = `origin/release/0.9.0` without W9 (`c6f5bc680`); after = W9
+(`351d1a612`); gated = this fix. Commands (each under `run-exclusive.sh
 --task W9M --exclusive` + `guarded.sh --mem 12G`):
 
 ```bash

@@ -1,7 +1,7 @@
 # SE2 handoff — `settle: content` (ADR-0026 decision 3), and RefApp Backlog G3e
 
 Branch `settle-se2-content-stable` (worktree `/home/user/.paseo/worktrees/3oxa6xao/k5`,
-base `main` `0c0b322`). Track SE2. Date 2026-11-14.
+base `main` `6e98d35`). Track SE2. Date 2026-11-14.
 
 ## 1. What shipped
 

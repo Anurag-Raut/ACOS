@@ -428,7 +428,7 @@ fn live_apk(name: &str) -> PathBuf {
     if local.is_file() {
         return local;
     }
-    PathBuf::from("/home/user/acos/fixtures/build/apps")
+    acos_test_support::main_checkout().join("fixtures/build/apps")
         .join(format!("{name}.apk"))
 }
 

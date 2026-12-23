@@ -1,6 +1,6 @@
 # GPUSPIKE — Waydroid's Mesa on the host GPU inside the ACOS guest
 
-Branch `gpuspike` from `glspike4` (`ffb485af`), 2026-11-18. Private
+Branch `gpuspike` from `glspike4` (`c8c42ebd`), 2026-11-18. Private
 `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET` per run (`.cache/gpur-<arm>`),
 `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`, every ART run through
 `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh`, release binaries in

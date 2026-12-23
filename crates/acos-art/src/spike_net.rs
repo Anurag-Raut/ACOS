@@ -300,7 +300,8 @@ fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// The relay arm's command: `acos-netd run <name> -- <bwrap argv...>`.
+/// The relay arm's command: `acos-netd run <name> --token-file <path>
+/// [--pid-file <path>] -- bwrap argv...`.
 ///
 /// Why a proxy process instead of asking the supervisor from here: the guest is
 /// spawned by the relay supervisor (it owns the user namespace that holds the
@@ -315,12 +316,17 @@ pub fn relay_wrap(
     bwrap_argv: &[std::ffi::OsString],
     session_id: &str,
     token_file: &Path,
+    pid_file: Option<&Path>,
 ) -> Command {
     let mut c = Command::new(netd_bin());
     c.arg("run");
     c.arg(net_session_name(session_id));
     c.arg("--token-file");
     c.arg(token_file);
+    if let Some(path) = pid_file {
+        c.arg("--pid-file");
+        c.arg(path);
+    }
     c.arg("--");
     // `bwrap` is the program: `bwrap_argv` is its *argument list*, so the
     // program name has to be prepended here (exactly as `wrap` does).
@@ -334,16 +340,42 @@ pub fn relay_join_wrap(
     bwrap_argv: &[std::ffi::OsString],
     target: &str,
     token_file: &Path,
+    pid_file: Option<&Path>,
 ) -> Command {
     let mut c = Command::new(netd_bin());
     c.arg("join");
     c.arg(target);
     c.arg("--token-file");
     c.arg(token_file);
+    if let Some(path) = pid_file {
+        c.arg("--pid-file");
+        c.arg(path);
+    }
     c.arg("--");
     c.arg("bwrap");
     c.args(bwrap_argv);
     c
+}
+
+/// The host path where a relay session's `acos-netd` proxy publishes the
+/// supervisor's guest PID (the ancestor of the guest process). The file lives
+/// in the run's private relay directory, never inside a guest mount source.
+#[must_use]
+pub fn guest_pid_file(relay_dir: &Path) -> PathBuf {
+    relay_dir.join("net-guest.pid")
+}
+
+/// The host path of a relay session's join token, in the same private relay
+/// directory as the guest PID file.
+#[must_use]
+pub fn join_token_file(relay_dir: &Path) -> PathBuf {
+    relay_dir.join("net-join.token")
+}
+
+/// True when this session uses the relay arm (network enabled and selected).
+#[must_use]
+pub fn relay_arm_active() -> bool {
+    enabled() && matches!(arm(), Ok(acos_netd::client::Arm::Relay))
 }
 
 /// Wrap a bwrap argv in `pasta` + the boundary shim.

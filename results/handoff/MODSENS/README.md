@@ -1,8 +1,8 @@
 # MODSENS — the `sensors` service module (v0.4.0), evidence
 
-Branch `modsens`, based on `modules` at `ec1724cf` (MOD0+MOD1, the module
+Branch `modsens`, based on `modules` at `3f967920` (MOD0+MOD1, the module
 framework tip when this track was dispatched), 2026-11-16. `modules` has since
-advanced (`d5170146`, the layer1 merge); a trial merge into that tip conflicts
+advanced (`4e4ad4bd`, the layer1 merge); a trial merge into that tip conflicts
 only in two append-only files (`EXPERIMENTS.md`, `tools/fetch-aosp-reference.sh`)
 — resolve by keeping both sides.
 

@@ -777,7 +777,7 @@ the override is actually installed; then `loadApp` takes the Paper branch,
 `ReactDelegate.createRootView()` builds a real `ReactRootView`, and
 `startReactApplication` / `ReactInstanceManager` become reachable.
 
-### Acceptance (clean worktree `.cache/w184a` at HEAD 501250a)
+### Acceptance (clean worktree `.cache/w184a` at HEAD 509da83)
 
 | check | result |
 |---|---|

@@ -59,7 +59,7 @@ steps:
       module: location
       op: attach
       profile: scripted
-      config: {permissions: fine}
+      config: {permissions: fine, initial: "none"}
   - tap: {selector: {id: check}}
   - wait_for:
       selector: {id: state, text: {contains: "state=ready providers=fused,gps,network,passive"}}

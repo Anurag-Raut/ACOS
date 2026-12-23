@@ -1,14 +1,14 @@
 # A11YNATIVE2 — a11y-probe green on ART: screenshot, gestures, label case
 
-Branch `a11ynative2` (from `a11ynative` @ `511a74f0`, which is `modules` @ `7c4317ab`
+Branch `a11ynative2` (from `a11ynative` @ `c9987865`, which is `modules` @ `0b1dc333`
 + the A11YNATIVE work), worktree `.t3/worktrees/acos/t3-04d8599f-aa13af09980146e7`,
-2026-11-16. `modules` was merged again at the end (`bcc5f8db`, BINDERREF2), and the
+2026-11-16. `modules` was merged again at the end (`db8271d9`, BINDERREF2), and the
 probe was re-run on the merged tree — that run is the evidence below.
 
 ## Status
 
 **DONE for the four briefed items.** `scenarios/a11y-probe.yaml` **passes on ART
-end to end (15/15 steps)**, on the merged tree **at branch HEAD `d0571ab0` (the same code as `d233c135`; the only commit after it is this evidence)**, and
+end to end (15/15 steps)**, on the merged tree **at branch HEAD `5b6f38bf` (the same code as `304bc1dd`; the only commit after it is this evidence)**, and
 `cargo test -p acos-services -p acos-wm` is green. One item is closed **with a wall** (`takeScreenshot`'s
 app-side *pixel* read, §4): everything the framework can hand an app is asserted
 in the guest, and the missing piece is a GPU, not a wire format.
@@ -18,10 +18,10 @@ in the guest, and the missing piece is a GPU, not a wire format.
 | 1. `takeScreenshot` guest delivery (success + codes 3/4/6) | **DONE** — three wire bugs found and fixed; the app's own `TakeScreenshotCallback` runs |
 | 2. swipe scrolls the `ScrollView` | **DONE at the cause** (display refresh rate); residual pacing gap documented in §3 |
 | 3. text case (`getText` vs drawn label) | **DONE** — both APIs are correct and identical here; exact-case assertions restored |
-| 4. merge `modules`, re-run | **DONE** — merged (`bcc5f8db`), probe passes on the merged tree |
+| 4. merge `modules`, re-run | **DONE** — merged (`db8271d9`), probe passes on the merged tree |
 
 Evidence: `results/handoff/A11YNATIVE2/head-run/` — the ART run on the exact
-branch HEAD (`d0571ab0`, same code as `d233c135`, after `modules` @ `bcc5f8db` was merged), using the
+branch HEAD (`5b6f38bf`, same code as `304bc1dd`, after `modules` @ `db8271d9` was merged), using the
 **shared** sysroot (no private shim needed by the probe any more) — and
 `results/handoff/A11YNATIVE2/host-trace.log`, the host's `ACOS_TRACE_FILE` of
 the same run.
@@ -271,7 +271,7 @@ New/updated tests in `crates/acos-services/tests/a11ynative.rs`:
 ## 8. Environment
 
 Target `.cache/a11y-target` (dev/test debug=0, incremental off; release for the
-`acos`/`acos-art` binaries). `modules` (`bcc5f8db`) merged into the branch; the
+`acos`/`acos-art` binaries). `modules` (`db8271d9`) merged into the branch; the
 one conflict (`A11yState`) was the union of the a11y screenshot/gesture fields
 and BINDERREF2's `refs` registry. Every ART run went through
 `tools/art-runtime/run-exclusive.sh --task A11YNATIVE2` with `tools/guarded.sh

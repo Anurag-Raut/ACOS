@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Emu Config Probe</string>
+    <string name="label">emu-config</string>
+    <string name="greeting">Hello</string>
+    <string name="request_landscape">Request landscape</string>
+    <string name="start_relaunch">Start Relaunch</string>
+    <string name="relaunch_label">relaunch</string>
+    <string name="increment">Increment</string>
+    <string name="request_portrait">Request portrait</string>
+</resources>

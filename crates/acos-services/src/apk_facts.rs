@@ -34,7 +34,7 @@ use std::time::SystemTime;
 use acos_apk::Apk;
 
 use crate::manifest_resolve::{
-    budget_of, resolve_from_dom, LaunchBudget, LauncherActivity, LauncherError,
+    budget_of, launcher_needs_resources, resolve_from_dom_with_resources, LaunchBudget, LauncherActivity, LauncherError,
 };
 use crate::pms::{labels_from_manifest, ManifestLabels};
 
@@ -196,12 +196,18 @@ fn facts_of(path: &Path, apk: &Apk) -> LaunchFacts {
     let budget = budget_of(apk);
     // One AXML parse feeds both consumers; `Apk::manifest()` would parse it twice.
     let dom = apk.manifest_dom();
+    // Parsing `resources.arsc` costs up to tens of milliseconds on a large app, so
+    // only an app whose launcher choice depends on it pays for it.
+    let resources = match &dom {
+        Ok(doc) if launcher_needs_resources(doc) => apk.resources().ok().flatten(),
+        _ => None,
+    };
     let launcher = match &dom {
-        Ok(doc) => resolve_from_dom(doc),
+        Ok(doc) => resolve_from_dom_with_resources(doc, resources.as_ref()),
         Err(e) => Err(LauncherError::Manifest(format!("{}: {e}", path.display()))),
     };
     let labels = match &dom {
-        Ok(doc) => acos_apk::manifest::Manifest::parse(doc)
+        Ok(doc) => acos_apk::manifest::Manifest::parse_with_resources(doc, resources.as_ref())
             .map(|m| labels_from_manifest(&m))
             .map_err(|e| format!("manifest: {e}")),
         Err(e) => Err(format!("manifest: {e}")),

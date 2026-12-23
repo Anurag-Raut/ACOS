@@ -1,6 +1,6 @@
 # REL3B review fixes (REL3B2)
 
-Branch: `rel3b-review-fixes`, based on `rel3b` HEAD `9521f6ed`
+Branch: `rel3b-review-fixes`, based on `rel3b` HEAD `d3ed4053`
 (`rel3b` itself was checked out in another t3 worktree, so this work forks it;
 fast-forward `rel3b` to this tip to land it).
 

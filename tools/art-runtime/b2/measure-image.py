@@ -25,10 +25,13 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path("/home/user/acos")
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[3] / "tools/dev/main-root.sh")], text=True).strip())
+
+ROOT = MAIN_ROOT
 ART = ROOT / "target/release/acos-art"
 OUT = ROOT / ".cache/b2/probe"
-SDK = Path(os.environ.get("ANDROID_SDK_ROOT", "/home/user/Android/Sdk"))
+SDK = Path(os.environ.get("ANDROID_SDK_ROOT", os.path.expanduser("~/Android/Sdk")))
 ANDROID_JAR = SDK / "platforms/android-34/android.jar"
 D8 = SDK / "build-tools/34.0.0/d8"
 SRC = ROOT / "research/b2/HeapProbe.java"

@@ -1,0 +1,31 @@
+version: 1
+name: shared-prefs-main-handler
+description: Background SharedPreferences.apply delivers one retained-listener callback on the main Looper and none after unregister.
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.compatcalls/.MainActivity
+      intent_action: dev.acos.fixtures.compatcalls.SHARED_PREFS_MAIN_HANDLER
+      clear_state: true
+  - wait_for:
+      selector:
+        id: tasks_report
+        text: {contains: "prefs ok "}
+      timeout_ms: 20000
+  - assert_log:
+      tag: W2Probe
+      patterns:
+        - '^prefs_cb key=probe_first main=true after_unregister=false$'
+        - '^prefs ok total=1 main=1 worker=0 after_unregister=0 first_delivered=true$'
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "prefs ok total=1 main=1 worker=0 after_unregister=0 first_delivered=true"}
+  - assert_no_crash: {}

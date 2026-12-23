@@ -1,6 +1,6 @@
 # PIFILLIN — `Intent.fillIn`, the intent-carrying fire path, and the location `PendingIntent` form
 
-Branch `pifillin`, created from `modules` @ `46831a9e` (MODLOC3), 2026-11-16.
+Branch `pifillin`, created from `modules` @ `7ef6198c` (MODLOC3), 2026-11-16.
 Implementation only; the orchestrator reviews and merges. Private
 `ACOS_RUNTIME_DIR` + `ACOS_SESSION_SOCKET` (`.cache/pifillin-run`,
 `.cache/pifillin-runtime`), every ART run through `tools/art-runtime/run-exclusive.sh`

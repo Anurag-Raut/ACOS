@@ -308,6 +308,11 @@ pub const DECLARED_INTERFACES: &[&str] = &[
     // `onRequestFinish()` runs `Activity.finish()`. Decoded from the image, so
     // the reverse delivery uses the framework's own transaction code.
     "android.app.IRequestFinishCallback",
+    // CW-3: `AppWidgetManager.getInstance` answers null without `appwidget`,
+    // and `WallpaperManager` has no `sGlobals` without `wallpaper` (this image
+    // sets `config_enableWallpaperService`); apps dereference both.
+    "com.android.internal.appwidget.IAppWidgetService",
+    "android.app.IWallpaperManager",
 ];
 
 /// `(interface -> AIDL method names)` referenced by the measured work-lists.

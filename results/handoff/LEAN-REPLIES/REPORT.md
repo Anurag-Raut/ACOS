@@ -88,7 +88,7 @@ omits `changes`, `verbose:true` keeps the full `target.hit.node` and
 
 ## Merge update (settle-input + webview-settings + small-fixes)
 
-Merged `origin/release/0.8.0` again (`e18b3bc2d`) into the branch. The
+Merged `origin/release/0.8.0` again (`0e4050b47`) into the branch. The
 `serve.rs` conflict was resolved by keeping the settle-input `check_expect_change`
 call on swipe (inside the branch's `until`/plain-swipe structure), its
 `state_changed`/settle-timeout delivery evidence, and the small-fixes `logs`

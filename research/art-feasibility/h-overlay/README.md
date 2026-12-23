@@ -4,7 +4,7 @@ E4H (`results/art-feasibility/E4H.md`, finding 3) left one real divergence: the
 `Button` renders `INCREMENT` here and `Increment` on the device, because the
 emulator applies a **static resource overlay** over `android` and our `Theme`
 resolution does not. ACOS-VM solved it in its own `AssetManager`
-(`crates/acos-framework-natives`, commit `dbaf79b`, `results/parity/W198A.md`).
+(`crates/acos-framework-natives`, commit `177fce3`, `results/parity/W198A.md`).
 This directory answers the same question for the *stock* path: **real
 `libandroid_runtime` `AssetManager`/`ApkAssets` on ART, no ACOS resource code and
 no hardcoded attribute** — and it works: `SSIM 0.99196 → 0.99685`, `Button#inc`

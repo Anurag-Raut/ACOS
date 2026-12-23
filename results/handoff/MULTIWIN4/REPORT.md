@@ -1,6 +1,6 @@
 # MULTIWIN4 — freeform task bounds (`WINDOWING_MODE_FREEFORM = 5`)
 
-Slice 4 of `docs/MULTIWINDOW_PLAN.md`, one PR from `main` `77f50a6d8`.
+Slice 4 of `docs/MULTIWINDOW_PLAN.md`, one PR from `main` `e566b7e19`.
 
 ## What changed
 

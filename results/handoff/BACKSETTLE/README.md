@@ -1,6 +1,6 @@
 # BACKSETTLE — a host-recorded window-forest change is settle evidence
 
-Branch `backsettle` from `scenhyg` (`8b3afbdd`). Resumed after the host
+Branch `backsettle` from `scenhyg` (`f7e3ff9c`). Resumed after the host
 power-off in `/home/user/.t3/worktrees/acos/t3-6219a35a-eb2ef407add7c3f9`
 (the first session's worktree `t3-bcd8bf0a-…` no longer exists; its
 pre-change diagnostics are the committed `diag/` tree). Target
@@ -134,7 +134,7 @@ negative still asserts a wrong text after a real Back.
 | ART: `rel3h-unhandled-input` (pass), `rel3h-unhandled-input-expect-change` (fail), `rel3h2-expect-handled-false` (pass), `rel3h2-expect-handled-true` (fail) | `runs/…` | pass 4/4, fail `ASSERTION_FAILED`, pass 4/4, fail `INPUT_NOT_HANDLED` — declared outcome each |
 | ART: `touchdisp-dispatch-probe`, `touchdisp-gesture`, `touchdisp-posted-side-effect` | `runs/…` | `pass` 4/4, 3/3, 5/5 |
 | `tools/run-matrix.sh` (33 rows: counter + every `scenarios/negative/*.yaml`) | `matrix.json`, `matrix.tsv`, `matrix.log` | **false_pass 0, infra_timeout 0, all 5 gates true**, 32/32 negatives correct, host gate **ok** (`verdict_eligible: true`) |
-| M8 counter fast indicative 5-rep A/B (base `8b3afbdd` vs backsettle) | `bench/` (`run-ab.sh`, `bench.log`) | see §5 |
+| M8 counter fast indicative 5-rep A/B (base `f7e3ff9c` vs backsettle) | `bench/` (`run-ab.sh`, `bench.log`) | see §5 |
 
 ## 5. Results
 
@@ -210,7 +210,7 @@ measured `pixels_changed` for `expect_change`.
 
 ### 5.5 Bench — `bench/`, `bench.log`
 
-`run-ab.sh`: 5 reps, arms **interleaved** (base `8b3afbdd` then backsettle per
+`run-ab.sh`: 5 reps, arms **interleaved** (base `f7e3ff9c` then backsettle per
 rep), `--bundle latency --reps 20 --fast-reps 40` (ADR-0028 counts), one shared
 slot per acquisition — **indicative**, the release-gate A/B is the bench
 owner's. 200 fast samples per arm. `bench/ab-compare.txt`:

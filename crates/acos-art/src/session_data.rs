@@ -37,9 +37,61 @@ pub fn zygote_data_path(key_dir: &str, tag: u32) -> io::Result<PathBuf> {
     Ok(sessions_root()?.join(zygote_data_name(key_dir, tag)))
 }
 
+/// Host-side root of a Session's private emulated volume.
+///
+/// It is a sibling of the Session's `/data/app-data` root so mounting the
+/// package-scoped view never exposes the package tree (or a sibling package)
+/// through `/storage/emulated/0`.
+pub fn storage_root_for(app_data: &Path) -> PathBuf {
+    let name = app_data
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "session".to_string());
+    app_data.with_file_name(format!("{name}.storage"))
+}
+
+/// Host-side private software-keystore vault for a Session's app-data root.
+///
+/// The vault is a sibling of `app_data`, never a child: the guest sandbox binds
+/// `app_data` at `/data/app-data`, so this directory is outside every guest
+/// mount, Landlock rule and run-directory crash retention. It is created lazily
+/// with mode `0700` by the `security.keystore` owner service and contains only
+/// `0600` files.
+pub fn keystore_vault_root_for(app_data: &Path) -> PathBuf {
+    let name = app_data
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "session".to_string());
+    app_data.with_file_name(format!("{name}.keystore-vault"))
+}
+
+pub fn validate_package_name(package: &str) -> io::Result<()> {
+    if package.is_empty()
+        || package.len() > 255
+        || package.starts_with('.')
+        || package == "."
+        || package == ".."
+        || !package
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid package name {package:?}"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn remove_session_path(path: &Path) -> io::Result<()> {
-    remove_tree(path)?;
-    remove_file_if_exists(&owner_path(path))
+    let path_result = remove_tree(path);
+    let storage_result = remove_tree(&storage_root_for(path));
+    let vault_result = remove_tree(&keystore_vault_root_for(path));
+    let owner_result = remove_file_if_exists(&owner_path(path));
+    path_result?;
+    storage_result?;
+    vault_result?;
+    owner_result
 }
 
 pub fn ensure_sessions_root_at(data: &Path) -> io::Result<PathBuf> {
@@ -171,8 +223,42 @@ pub fn dir_owner_is_live(path: &Path) -> bool {
 
 pub struct SessionData {
     path: PathBuf,
-    tag: String,
+    storage: PathBuf,
     armed: bool,
+}
+
+/// A package-scoped private emulated storage tree provisioned under the
+/// Session's storage root. Newly created directories are removed on drop unless
+/// [`PackageStorage::commit`] is called, so a failed launcher build leaves no
+/// partial view behind.
+#[derive(Debug)]
+pub struct PackageStorage {
+    pub view_root: PathBuf,
+    pub files: PathBuf,
+    pub cache: PathBuf,
+    created: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl PackageStorage {
+    pub fn commit(mut self) -> Self {
+        self.committed = true;
+        self
+    }
+}
+
+impl Drop for PackageStorage {
+    fn drop(&mut self) {
+        if !self.committed {
+            rollback_created_dirs(&self.created);
+        }
+    }
+}
+
+fn rollback_created_dirs(created: &[PathBuf]) {
+    for path in created.iter().rev() {
+        let _ = fs::remove_dir(path);
+    }
 }
 
 impl SessionData {
@@ -191,22 +277,55 @@ impl SessionData {
                 format!("{} is outside {}", path.display(), root.display()),
             ));
         }
+        validate_owned_private_root(&root)?;
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid session path {}", path.display()),
+                )
+            })?
+            .to_string();
+        let storage = storage_root_for(&path);
         if clear_existing {
             remove_tree(&path)?;
             remove_file_if_exists(&owner_path(&path))?;
+            remove_tree(&storage)?;
+            remove_tree(&keystore_vault_root_for(&path))?;
         }
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
-        let mut data = SessionData {
-            path,
-            tag: tag.to_string(),
-            armed: true,
-        };
-        if let Err(error) = write_owner(&data.path, &data.tag) {
-            data.armed = false;
-            let _ = remove_tree(&data.path);
-            let _ = remove_file_if_exists(&owner_path(&data.path));
+        let path = create_new_private_child(&root, &name)?;
+        if let Err(error) = write_owner(&path, tag) {
+            let _ = remove_tree(&path);
+            let _ = remove_file_if_exists(&owner_path(&path));
             return Err(error);
         }
+        let storage_name = storage
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid storage path {}", storage.display()),
+                )
+            })?
+            .to_string();
+        let mut created = Vec::new();
+        let storage = match ensure_private_child(&root, &storage_name, true, &mut created) {
+            Ok(storage) => storage,
+            Err(error) => {
+                let _ = remove_tree(&path);
+                let _ = remove_file_if_exists(&owner_path(&path));
+                rollback_created_dirs(&created);
+                return Err(error);
+            }
+        };
+        let data = SessionData {
+            path,
+            storage,
+            armed: true,
+        };
         fs::set_permissions(&data.path, fs::Permissions::from_mode(0o700))?;
         validate_owned_private_root(&data.path)?;
         Ok(data)
@@ -214,10 +333,32 @@ impl SessionData {
 
     pub fn attach(path: PathBuf, tag: &str) -> io::Result<Self> {
         validate_owned_private_root(&path)?;
-        write_owner(&path, tag)?;
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} has no parent directory", path.display()),
+            )
+        })?;
+        let storage = storage_root_for(&path);
+        let storage_name = storage
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid storage path {}", storage.display()),
+                )
+            })?
+            .to_string();
+        let mut created = Vec::new();
+        let storage = ensure_private_child(parent, &storage_name, false, &mut created)?;
+        if let Err(error) = write_owner(&path, tag) {
+            rollback_created_dirs(&created);
+            return Err(error);
+        }
         Ok(SessionData {
             path,
-            tag: tag.to_string(),
+            storage,
             armed: true,
         })
     }
@@ -226,17 +367,61 @@ impl SessionData {
         &self.path
     }
 
+    pub fn storage_path(&self) -> &Path {
+        &self.storage
+    }
+
     pub fn clear_contents(&self) -> io::Result<()> {
         remove_tree(&self.path)?;
-        fs::DirBuilder::new().mode(0o700).create(&self.path)?;
+        remove_tree(&self.storage)?;
+        remove_tree(&keystore_vault_root_for(&self.path))?;
+        let parent = self.path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} has no parent directory", self.path.display()),
+            )
+        })?;
+        let name = self
+            .path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid session path {}", self.path.display()),
+                )
+            })?;
+        let storage_name = self
+            .storage
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid storage path {}", self.storage.display()),
+                )
+            })?;
+        create_new_private_child(parent, name)?;
+        let mut created = Vec::new();
+        if let Err(error) = ensure_private_child(parent, storage_name, true, &mut created) {
+            let _ = remove_tree(&self.path);
+            rollback_created_dirs(&created);
+            return Err(error);
+        }
         fs::set_permissions(&self.path, fs::Permissions::from_mode(0o700))?;
         validate_owned_private_root(&self.path)
     }
 
     pub fn remove(mut self) -> io::Result<()> {
         self.armed = false;
-        remove_tree(&self.path)?;
-        remove_file_if_exists(&owner_path(&self.path))
+        let path_result = remove_tree(&self.path);
+        let storage_result = remove_tree(&self.storage);
+        let vault_result = remove_tree(&keystore_vault_root_for(&self.path));
+        let owner_result = remove_file_if_exists(&owner_path(&self.path));
+        path_result?;
+        storage_result?;
+        vault_result?;
+        owner_result
     }
 }
 
@@ -244,7 +429,68 @@ impl Drop for SessionData {
     fn drop(&mut self) {
         if self.armed {
             let _ = remove_tree(&self.path);
+            let _ = remove_tree(&self.storage);
+            let _ = remove_tree(&keystore_vault_root_for(&self.path));
             let _ = remove_file_if_exists(&owner_path(&self.path));
+        }
+    }
+}
+
+/// Provision the package-scoped view under the Session's private emulated
+/// volume:
+///
+/// ```text
+/// <app_data>.storage/<package>/Android/data/<package>/{files,cache}
+/// ```
+///
+/// Only that package view is mounted into the guest, so a sibling package is
+/// unreachable even read-only. Every component is created/opened without
+/// following symlinks and must be a 0700 directory owned by this user.
+pub fn provision_package_storage(app_data: &Path, package: &str) -> io::Result<PackageStorage> {
+    validate_package_name(package)?;
+    validate_owned_private_root(app_data)?;
+    let parent = app_data.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", app_data.display()),
+        )
+    })?;
+    let storage = storage_root_for(app_data);
+    let storage_name = storage
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid storage path {}", storage.display()),
+            )
+        })?
+        .to_string();
+    let mut created = Vec::new();
+    let result = (|| -> io::Result<PackageStorage> {
+        let storage_root = ensure_private_child(parent, &storage_name, false, &mut created)?;
+        let package_root = ensure_private_child(&storage_root, package, true, &mut created)?;
+        let android = ensure_private_child(&package_root, "Android", true, &mut created)?;
+        let data = ensure_private_child(&android, "data", true, &mut created)?;
+        let app = ensure_private_child(&data, package, true, &mut created)?;
+        let files = ensure_private_child(&app, "files", true, &mut created)?;
+        let cache = ensure_private_child(&app, "cache", true, &mut created)?;
+        Ok(PackageStorage {
+            view_root: package_root,
+            files,
+            cache,
+            created: Vec::new(),
+            committed: false,
+        })
+    })();
+    match result {
+        Ok(mut storage) => {
+            storage.created = created;
+            Ok(storage)
+        }
+        Err(error) => {
+            rollback_created_dirs(&created);
+            Err(error)
         }
     }
 }
@@ -273,6 +519,60 @@ pub fn sweep_stale_sessions_at(data: &Path) -> io::Result<usize> {
         {
             continue;
         }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let is_vault = file_name.ends_with(".keystore-vault");
+        if let Some(base_name) = file_name
+            .strip_suffix(".storage")
+            .or_else(|| file_name.strip_suffix(".keystore-vault"))
+        {
+            let base = root.join(base_name);
+            if base.exists() {
+                // The normal base-directory branch owns this Session's
+                // cleanup and removes its storage and owner together.
+                continue;
+            }
+            // Interrupted cleanup can leave only `.storage`/`.keystore-vault`
+            // and `.owner`. A live owner still protects them; a dead owner is
+            // stale immediately. Without an owner file, require the age gate.
+            let owner = owner_path(&base);
+            let stale = if owner.is_file() {
+                !dir_owner_is_live(&base)
+            } else {
+                fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .is_some_and(|age| age >= Duration::from_secs(60))
+            };
+            if stale {
+                match remove_tree(&path) {
+                    Ok(()) => {
+                        // Keep a dead owner marker until every orphan sibling
+                        // (storage and vault) for this Session is gone, so the
+                        // second sibling sees the same dead-owner decision.
+                        if !storage_root_for(&base).exists()
+                            && !keystore_vault_root_for(&base).exists()
+                        {
+                            let _ = remove_file_if_exists(&owner);
+                        }
+                        removed += 1;
+                    }
+                    Err(error) => {
+                        if is_vault {
+                            eprintln!(
+                                "acos-art: janitor could not remove a stale session vault: {error}"
+                            );
+                        } else {
+                            eprintln!(
+                                "acos-art: janitor could not remove session storage {}: {error}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         let owner = owner_path(&path);
         let stale = if owner.is_file() {
             !dir_owner_is_live(&path)
@@ -284,8 +584,21 @@ pub fn sweep_stale_sessions_at(data: &Path) -> io::Result<usize> {
                 .is_some_and(|age| age >= Duration::from_secs(60))
         };
         if stale {
+            let storage = storage_root_for(&path);
+            let vault = keystore_vault_root_for(&path);
             match remove_tree(&path) {
                 Ok(()) => {
+                    if let Err(error) = remove_tree(&storage) {
+                        eprintln!(
+                            "acos-art: janitor could not remove session storage {}: {error}",
+                            storage.display()
+                        );
+                    }
+                    if let Err(error) = remove_tree(&vault) {
+                        eprintln!(
+                            "acos-art: janitor could not remove a stale session vault: {error}"
+                        );
+                    }
                     let _ = remove_file_if_exists(&owner);
                     removed += 1;
                 }
@@ -343,29 +656,72 @@ pub fn open_dir_at(parent: RawFd, name: &str) -> io::Result<OwnedFd> {
     Ok(owned)
 }
 
-pub fn create_dir_nofollow(parent: &Path, name: &str) -> io::Result<PathBuf> {
-    validate_owned_private_root(parent)?;
-    let pfd = open_dir_nofollow(parent)?;
-    let cname = c_name(name)?;
-    let rc = unsafe { libc::mkdirat(pfd.as_raw_fd(), cname.as_ptr(), 0o700) };
-    if rc != 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error);
-        }
-    }
-    let child = open_dir_at(pfd.as_raw_fd(), name)?;
-    let mode = fd_mode(child.as_raw_fd())?;
+fn validate_private_child_mode(path: &Path, fd: RawFd) -> io::Result<()> {
+    let mode = fd_mode(fd)?;
     if mode & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!(
-                "{} has group/other permissions {mode:o}",
-                parent.join(name).display()
-            ),
+            format!("{} has group/other permissions {mode:o}", path.display()),
         ));
     }
-    Ok(parent.join(name))
+    Ok(())
+}
+
+/// Create or open one owned private child directory without following
+/// symlinks. Newly created paths are pushed to `created` for rollback.
+fn ensure_private_child(
+    parent: &Path,
+    name: &str,
+    parent_must_be_private: bool,
+    created: &mut Vec<PathBuf>,
+) -> io::Result<PathBuf> {
+    if parent_must_be_private {
+        validate_owned_private_root(parent)?;
+    } else {
+        validate_owned_dir(parent)?;
+    }
+    let pfd = open_dir_nofollow(parent)?;
+    let cname = c_name(name)?;
+    let path = parent.join(name);
+    let child = match open_dir_at(pfd.as_raw_fd(), name) {
+        Ok(fd) => fd,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let rc = unsafe { libc::mkdirat(pfd.as_raw_fd(), cname.as_ptr(), 0o700) };
+            if rc != 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+            } else {
+                created.push(path.clone());
+            }
+            open_dir_at(pfd.as_raw_fd(), name)?
+        }
+        Err(error) => return Err(error),
+    };
+    validate_private_child_mode(&path, child.as_raw_fd())?;
+    Ok(path)
+}
+
+/// Create a brand-new private child directory under a private parent without
+/// following symlinks; an existing entry is an error.
+fn create_new_private_child(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    validate_owned_private_root(parent)?;
+    let pfd = open_dir_nofollow(parent)?;
+    let cname = c_name(name)?;
+    let path = parent.join(name);
+    let rc = unsafe { libc::mkdirat(pfd.as_raw_fd(), cname.as_ptr(), 0o700) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let child = open_dir_at(pfd.as_raw_fd(), name)?;
+    validate_private_child_mode(&path, child.as_raw_fd())?;
+    Ok(path)
+}
+
+pub fn create_dir_nofollow(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    let mut created = Vec::new();
+    ensure_private_child(parent, name, true, &mut created)
 }
 
 pub fn create_dir_nofollow_at(parent: RawFd, name: &str) -> io::Result<OwnedFd> {
@@ -503,6 +859,18 @@ mod tests {
         let dead = root.join("dead");
         fs::DirBuilder::new().mode(0o700).create(&live).unwrap();
         fs::DirBuilder::new().mode(0o700).create(&dead).unwrap();
+        let live_storage = storage_root_for(&live);
+        let dead_storage = storage_root_for(&dead);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&live_storage)
+            .unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dead_storage)
+            .unwrap();
+        fs::write(live_storage.join("keep"), b"x").unwrap();
+        fs::write(dead_storage.join("gone"), b"x").unwrap();
         let start = process_start(std::process::id()).unwrap();
         fs::write(
             owner_path(&live),
@@ -514,10 +882,220 @@ mod tests {
             format!("pid={}\nstart=not-the-same\ntag=dead\n", std::process::id()),
         )
         .unwrap();
-        assert_eq!(sweep_stale_sessions_at(&dir).unwrap(), 1);
+        // Orphan storage sibling, old enough to be swept, and a fresh one.
+        let old_orphan = root.join("orphan-old.storage");
+        let new_orphan = root.join("orphan-new.storage");
+        for orphan in [&old_orphan, &new_orphan] {
+            fs::DirBuilder::new().mode(0o700).create(orphan).unwrap();
+        }
+        let old = SystemTime::now()
+            .checked_sub(Duration::from_secs(300))
+            .unwrap();
+        fs::File::open(&old_orphan)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(sweep_stale_sessions_at(&dir).unwrap(), 2);
         assert!(live.is_dir(), "live owner data must stay");
+        assert!(live_storage.is_dir(), "live session storage must stay");
+        assert!(live_storage.join("keep").is_file());
         assert!(!dead.exists(), "dead owner data must be swept");
+        assert!(!dead_storage.exists(), "dead owner storage must be swept");
         assert!(!owner_path(&dead).exists());
+        assert!(!old_orphan.exists(), "old orphan storage must be swept");
+        assert!(new_orphan.is_dir(), "fresh orphan storage must stay");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweeper_removes_orphan_storage_with_dead_owner_and_keeps_live_owner() {
+        let dir = scratch("sweep-orphan-owner");
+        let root = dir.join("session-data");
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let dead_base = root.join("dead-orphan");
+        let live_base = root.join("live-orphan");
+        let dead_storage = storage_root_for(&dead_base);
+        let dead_vault = keystore_vault_root_for(&dead_base);
+        let live_storage = storage_root_for(&live_base);
+        let live_vault = keystore_vault_root_for(&live_base);
+        for path in [&dead_storage, &dead_vault, &live_storage, &live_vault] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+            fs::write(path.join("record"), b"x").unwrap();
+        }
+        let start = process_start(std::process::id()).unwrap();
+        fs::write(
+            owner_path(&dead_base),
+            format!(
+                "pid={}\nstart=not-the-same\ntag=dead-orphan\n",
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            owner_path(&live_base),
+            format!(
+                "pid={}\nstart={start}\ntag=live-orphan\n",
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        // No base directory exists for either Session: an interrupted cleanup
+        // removed app-data before removing `.owner` and storage.
+        assert!(!dead_base.exists());
+        assert!(!live_base.exists());
+        assert_eq!(sweep_stale_sessions_at(&dir).unwrap(), 2);
+        assert!(
+            !dead_storage.exists() && !dead_vault.exists(),
+            "dead-owner orphan storage and vault must be swept"
+        );
+        assert!(
+            !owner_path(&dead_base).exists(),
+            "dead-owner orphan marker must be swept with its storage"
+        );
+        assert!(
+            live_storage.is_dir() && live_vault.is_dir(),
+            "live-owner orphan storage and vault must stay"
+        );
+        assert!(
+            owner_path(&live_base).is_file(),
+            "live-owner orphan marker must stay"
+        );
+        assert!(!dead_base.exists() && !live_base.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn plant_keystore_vault(session_path: &Path) -> PathBuf {
+        let vault = keystore_vault_root_for(session_path);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&vault)
+            .unwrap();
+        let record = vault.join("0000000000000001.key");
+        fs::write(&record, b"vault-record").unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(vault
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".keystore-vault"));
+        vault
+    }
+
+    #[test]
+    fn sweeper_removes_dead_and_orphan_keystore_vaults() {
+        let dir = scratch("sweep-vault");
+        let root = dir.join("session-data");
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let live = root.join("live");
+        let dead = root.join("dead");
+        fs::DirBuilder::new().mode(0o700).create(&live).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dead).unwrap();
+        let live_vault = keystore_vault_root_for(&live);
+        let dead_vault = keystore_vault_root_for(&dead);
+        for vault in [&live_vault, &dead_vault] {
+            fs::DirBuilder::new().mode(0o700).create(vault).unwrap();
+            fs::write(vault.join("record.key"), b"x").unwrap();
+        }
+        let start = process_start(std::process::id()).unwrap();
+        fs::write(
+            owner_path(&live),
+            format!("pid={}\nstart={start}\ntag=live\n", std::process::id()),
+        )
+        .unwrap();
+        fs::write(
+            owner_path(&dead),
+            format!("pid={}\nstart=not-the-same\ntag=dead\n", std::process::id()),
+        )
+        .unwrap();
+        let old_orphan = root.join("orphan-old.keystore-vault");
+        let new_orphan = root.join("orphan-new.keystore-vault");
+        for orphan in [&old_orphan, &new_orphan] {
+            fs::DirBuilder::new().mode(0o700).create(orphan).unwrap();
+            fs::write(orphan.join("record.key"), b"x").unwrap();
+        }
+        let old = SystemTime::now()
+            .checked_sub(Duration::from_secs(300))
+            .unwrap();
+        fs::File::open(&old_orphan)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(sweep_stale_sessions_at(&dir).unwrap(), 2);
+        assert!(live.is_dir(), "live session data must stay");
+        assert!(
+            live_vault.is_dir() && live_vault.join("record.key").is_file(),
+            "live session vault must stay"
+        );
+        assert!(!dead.exists(), "dead owner data must be swept");
+        assert!(!dead_vault.exists(), "dead owner vault must be swept");
+        assert!(!old_orphan.exists(), "old orphan vault must be swept");
+        assert!(new_orphan.is_dir(), "fresh orphan vault must stay");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keystore_vault_is_removed_by_app_reset_remove_and_drop() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("vault-lifecycle");
+        let previous = std::env::var_os("ACOS_ART_DATA");
+        std::env::set_var("ACOS_ART_DATA", &dir);
+        let root = sessions_root().unwrap();
+
+        let a = SessionData::create_at(root.join("session-a"), "a", true).unwrap();
+        let a_vault = plant_keystore_vault(a.path());
+        assert_eq!(a_vault, keystore_vault_root_for(a.path()));
+        assert_eq!(a_vault.parent(), a.path().parent());
+        assert!(!a_vault.starts_with(a.path()));
+        a.clear_contents().unwrap();
+        assert!(a.path().is_dir() && a.storage_path().is_dir());
+        assert!(
+            !a_vault.exists(),
+            "app/data reset (`clear_contents`) must clear the keystore vault"
+        );
+        let a_vault = plant_keystore_vault(a.path());
+        let a_path = a.path().to_path_buf();
+        a.remove().unwrap();
+        assert!(!a_path.exists());
+        assert!(!a_vault.exists(), "session remove must clear the keystore vault");
+
+        let b = SessionData::create_at(root.join("session-b"), "b", true).unwrap();
+        let b_vault = plant_keystore_vault(b.path());
+        let b_path = b.path().to_path_buf();
+        drop(b);
+        assert!(!b_path.exists());
+        assert!(!b_vault.exists(), "dropping SessionData must clear the keystore vault");
+
+        // A fresh create with clear_existing=false preserves an existing vault
+        // sibling; create_at(..., true) clears it before recreating the Session.
+        let c_path = root.join("session-c");
+        let c_vault = plant_keystore_vault(&c_path);
+        let c = SessionData::create_at(c_path.clone(), "c", false).unwrap();
+        assert!(
+            c_vault.is_dir() && c_vault.join("0000000000000001.key").is_file(),
+            "non-clearing create must preserve the vault"
+        );
+        let attached = SessionData::attach(c_path.clone(), "c2").unwrap();
+        assert!(
+            c_vault.is_dir(),
+            "attaching to an existing Session must preserve the vault"
+        );
+        drop(attached);
+        drop(c);
+        assert!(!c_vault.exists(), "dropping the Session clears the vault");
+
+        let d_path = root.join("session-d");
+        let d_vault = plant_keystore_vault(&d_path);
+        let d = SessionData::create_at(d_path.clone(), "d", true).unwrap();
+        assert!(
+            !d_vault.exists(),
+            "create_at(clear_existing=true) must clear a stale vault"
+        );
+        drop(d);
+
+        match previous {
+            Some(value) => std::env::set_var("ACOS_ART_DATA", value),
+            None => std::env::remove_var("ACOS_ART_DATA"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -560,6 +1138,152 @@ mod tests {
             "{error}"
         );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        match previous {
+            Some(value) => std::env::set_var("ACOS_ART_DATA", value),
+            None => std::env::remove_var("ACOS_ART_DATA"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_storage_is_nofollow_scoped_and_rolls_back_uncommitted() {
+        let dir = scratch("package-storage");
+        let parent = dir.join("data");
+        fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
+        let app_data = parent.join("app-data");
+        fs::DirBuilder::new().mode(0o700).create(&app_data).unwrap();
+        let outside = dir.join("outside");
+        fs::DirBuilder::new().mode(0o700).create(&outside).unwrap();
+
+        let uncommitted = provision_package_storage(&app_data, "com.example.a").unwrap();
+        let storage_root = storage_root_for(&app_data);
+        assert!(uncommitted.view_root.is_dir());
+        assert!(uncommitted.files.is_dir());
+        assert!(uncommitted.cache.is_dir());
+        let mode = fs::metadata(&uncommitted.files).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        drop(uncommitted);
+        assert!(
+            !storage_root.exists(),
+            "uncommitted provisioning must roll back created dirs"
+        );
+
+        let committed = provision_package_storage(&app_data, "com.example.a")
+            .unwrap()
+            .commit();
+        assert!(committed.view_root.is_dir());
+        assert_eq!(
+            committed.view_root,
+            storage_root.join("com.example.a")
+        );
+        drop(committed);
+        assert!(
+            storage_root.join("com.example.a").is_dir(),
+            "committed provisioning must remain"
+        );
+
+        for bad in ["", ".", "..", "a/b", "has space", "bad\\slash", "bad:colon"] {
+            assert!(
+                provision_package_storage(&app_data, bad).is_err(),
+                "bad package {bad:?} must be refused"
+            );
+        }
+        // A symlink planted where the package view belongs must fail without
+        // touching its target, and must not leave a partial package tree.
+        symlink(&outside, storage_root.join("com.link")).unwrap();
+        assert!(provision_package_storage(&app_data, "com.link").is_err());
+        assert!(!outside.join("Android").exists());
+        // A symlink deeper in the chain fails and rolls back earlier dirs.
+        let deep_root = storage_root.join("com.deep");
+        fs::DirBuilder::new().mode(0o700).create(&deep_root).unwrap();
+        symlink(&outside, deep_root.join("Android")).unwrap();
+        assert!(provision_package_storage(&app_data, "com.deep").is_err());
+        assert!(!outside.join("data").exists());
+        assert!(
+            !deep_root.join("data").exists(),
+            "partial tree after a failed chain must roll back"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_data_creates_distinct_roots_attaches_storage_and_resets_cleanly() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("session-storage");
+        let previous = std::env::var_os("ACOS_ART_DATA");
+        std::env::set_var("ACOS_ART_DATA", &dir);
+        let root = sessions_root().unwrap();
+        let a = SessionData::create_at(root.join("session-a"), "a", true).unwrap();
+        let b = SessionData::create_at(root.join("session-b"), "b", true).unwrap();
+        assert_ne!(a.path(), b.path());
+        assert_ne!(a.storage_path(), b.storage_path());
+        assert_eq!(a.storage_path(), storage_root_for(a.path()));
+        assert!(a.storage_path().is_dir());
+        assert!(b.storage_path().is_dir());
+        fs::write(a.path().join("app-file"), b"a").unwrap();
+        fs::write(b.path().join("app-file"), b"b").unwrap();
+        fs::write(a.storage_path().join("media"), b"a").unwrap();
+        fs::write(b.storage_path().join("media"), b"b").unwrap();
+
+        a.clear_contents().unwrap();
+        assert!(a.path().is_dir());
+        assert!(a.storage_path().is_dir());
+        assert!(!a.path().join("app-file").exists());
+        assert!(!a.storage_path().join("media").exists());
+        assert_eq!(fs::read(b.path().join("app-file")).unwrap(), b"b");
+        assert_eq!(fs::read(b.storage_path().join("media")).unwrap(), b"b");
+
+        let b_path = b.path().to_path_buf();
+        let b_storage = b.storage_path().to_path_buf();
+        b.remove().unwrap();
+        assert!(!b_path.exists());
+        assert!(!b_storage.exists());
+        assert!(!owner_path(&b_path).exists());
+
+        let a_path = a.path().to_path_buf();
+        let a_storage = a.storage_path().to_path_buf();
+        drop(a);
+        assert!(!a_path.exists());
+        assert!(!a_storage.exists());
+
+        let c_path = create_new_private_child(&root, "session-c").unwrap();
+        let attached = SessionData::attach(c_path.clone(), "c").unwrap();
+        assert_eq!(attached.storage_path(), storage_root_for(&c_path));
+        assert!(attached.storage_path().is_dir());
+        drop(attached);
+        assert!(!c_path.exists());
+        assert!(!storage_root_for(&c_path).exists());
+
+        match previous {
+            Some(value) => std::env::set_var("ACOS_ART_DATA", value),
+            None => std::env::remove_var("ACOS_ART_DATA"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_at_refuses_symlinked_storage_sibling_without_following() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("session-storage-link");
+        let previous = std::env::var_os("ACOS_ART_DATA");
+        std::env::set_var("ACOS_ART_DATA", &dir);
+        let root = sessions_root().unwrap();
+        let path = root.join("linked");
+        let outside = dir.join("outside");
+        fs::DirBuilder::new().mode(0o700).create(&outside).unwrap();
+        symlink(&outside, storage_root_for(&path)).unwrap();
+        let error = SessionData::create_at(path.clone(), "t", false)
+            .err()
+            .expect("symlinked storage sibling must be refused");
+        assert!(
+            error.kind() == io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(libc::ELOOP)
+                || error.raw_os_error() == Some(libc::ENOTDIR),
+            "{error}"
+        );
+        assert!(!path.exists(), "failed creation must not leave the session root");
+        assert!(!owner_path(&path).exists());
+        assert!(outside.is_dir());
         match previous {
             Some(value) => std::env::set_var("ACOS_ART_DATA", value),
             None => std::env::remove_var("ACOS_ART_DATA"),

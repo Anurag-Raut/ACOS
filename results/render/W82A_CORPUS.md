@@ -1,10 +1,10 @@
 # W82-A / W85-A — widget corpus: ListView/EditText/Button/CheckBox/Switch/Radio/Progress/AlertDialog/Toast/text
 
-**Original corpus (W82-A):** clean git worktree of `9291b39` (`.cache/wt-w82a`),
+**Original corpus (W82-A):** clean git worktree of `15a0ae0` (`.cache/wt-w82a`),
 `CARGO_TARGET_DIR=.cache/target-w82a`, `CARGO_PROFILE_DEV_DEBUG=0`. Corpus +
 reference capture + thresholds only; no renderer code changed.
 
-**Renderer fixes (W85-A):** clean git worktree of `4561f70` (`.cache/wt-w85a`),
+**Renderer fixes (W85-A):** clean git worktree of `2369e92` (`.cache/wt-w85a`),
 `CARGO_TARGET_DIR=.cache/target-w85a`, `CARGO_PROFILE_DEV_DEBUG=0`. The
 specified-but-not-done renderer fixes below were implemented, measured and the
 thresholds tightened. Nothing committed.
@@ -130,7 +130,7 @@ tools/diff-dexprogs.sh --corelib real                        -> 27 pass / 0 fail
 
 # W90-A — residual-scene fidelity round (text + ListView + Snackbar)
 
-Clean git worktree of `7f89fbc` (`.cache/wt-w90a`),
+Clean git worktree of `89e4383` (`.cache/wt-w90a`),
 `CARGO_TARGET_DIR=.cache/target-w90a`, `CARGO_PROFILE_DEV_DEBUG=0`. No VM /
 native / runtime / MCP code touched (`acos-render` + corpus scenes/tests only).
 

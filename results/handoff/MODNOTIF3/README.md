@@ -1,6 +1,6 @@
 # MODNOTIF3 — the `Notification` parcel codec (PARTIAL: item 1 of 4)
 
-Branch `modnotif3` from `modnotif2` (`2240731b`). This commit lands **step 1** of the four
+Branch `modnotif3` from `modnotif2` (`cb4f446c`). This commit lands **step 1** of the four
 the brief ordered, because steps 2-4 depend on it: a `notify()` that cannot be *decoded* is
 the fake progress MODNOTIF2 §4 refused to ship. Steps 2-4 are named below with their exact
 next action; nothing was half-built and no assertion was weakened.
@@ -57,7 +57,7 @@ marshaling scratch list of the intents that were already written field-by-field 
 | `codec-tests.txt` | the parcelable test binary's list |
 | `full-suite.txt` | `cargo test -p acos-services`: **48/48 test binaries ok, 0 failed** (the shared `read_field` change does not disturb any existing codec) |
 | `notify-request.txt` | `cargo test -p acos-services --test modnotif3_notify` — a real `enqueueNotificationWithTag` request decodes through `ServiceHost` and the decoded notification re-encodes byte-for-byte |
-| `before-codec.txt` | the same test against `2240731b`: `UnsupportedParcelable { class: "android.app.Notification" }` (0 passed, 2 failed) |
+| `before-codec.txt` | the same test against `cb4f446c`: `UnsupportedParcelable { class: "android.app.Notification" }` (0 passed, 2 failed) |
 
 The decode path the codec exists for is proven at the wire level in
 `crates/acos-services/tests/modnotif3_notify.rs`: the request bytes the framework proxy writes

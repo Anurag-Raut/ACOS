@@ -272,6 +272,9 @@ pub struct WindowManager {
     pub task_activity: BTreeMap<i32, String>,
     pub focused_task: Option<i32>,
     pub ui_mode: i32,
+    /// Live display locale (`wm set-locale`), or `None` for the reference
+    /// `en-US` configuration. Stored in normalized BCP-47 form.
+    pub locale: Option<String>,
 }
 
 impl WindowManager {
@@ -296,6 +299,7 @@ impl WindowManager {
             task_activity: BTreeMap::new(),
             focused_task: None,
             ui_mode: 0x11,
+            locale: None,
         }
     }
 
@@ -550,8 +554,12 @@ impl WindowManager {
     ) -> Result<RelayoutResult> {
         let display = self.display;
         let task = self.task_for_window(window);
-        let merged =
-            merged_configuration_for_task_with_ui_mode(&display, task.as_ref(), self.ui_mode);
+        let merged = merged_configuration_for_task_with_ui_mode_and_locale(
+            &display,
+            task.as_ref(),
+            self.ui_mode,
+            self.locale.as_deref(),
+        );
         let record = self
             .windows
             .get_mut(&window)
@@ -1052,11 +1060,20 @@ impl WindowManager {
     /// `overrideConfig` line.
     #[must_use]
     pub fn merged_configuration(&self) -> MergedConfiguration {
-        reference_merged_configuration_with_ui_mode(&self.display, self.ui_mode)
+        reference_merged_configuration_with_locale(&self.display, self.ui_mode, self.locale.as_deref())
     }
 
     pub fn set_ui_mode(&mut self, ui_mode: i32) {
         self.ui_mode = ui_mode;
+    }
+
+    pub fn set_locale(&mut self, locale: Option<String>) {
+        self.locale = locale;
+    }
+
+    #[must_use]
+    pub fn locale(&self) -> Option<&str> {
+        self.locale.as_deref()
     }
 
     /// `WindowManagerService.addWindowToken(token, TYPE_ACCESSIBILITY_OVERLAY,
@@ -1857,6 +1874,116 @@ pub const fn screen_layout_for_dp(long_size_dp: i32, short_size_dp: i32) -> i32 
     0x40 /* LAYOUTDIR_LTR */ | size | long_bits
 }
 
+/// Normalize a BCP-47-ish locale tag (`fr-FR`, `ar-EG`, `en_US` -> `en-US`).
+///
+/// Returns `None` for a tag that is not 2..=35 bytes, has an empty or oversized
+/// subtag, contains non-alphanumeric characters, or starts with a language
+/// subtag that is not 2-3 ASCII letters.
+#[must_use]
+pub fn normalize_locale(raw: &str) -> Option<String> {
+    let replaced = raw.replace('_', "-");
+    if !(2..=35).contains(&replaced.len()) {
+        return None;
+    }
+    let mut parts = replaced.split('-');
+    let language = parts.next()?;
+    if !(2..=3).contains(&language.len())
+        || !language.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let mut out = language.to_ascii_lowercase();
+    for part in parts {
+        if part.is_empty()
+            || part.len() > 8
+            || !part.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+        let canonical = if part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let mut chars = part.chars();
+            let first = chars.next()?.to_ascii_uppercase();
+            format!("{first}{}", chars.as_str().to_ascii_lowercase())
+        } else if (part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            part.to_ascii_uppercase()
+        } else {
+            part.to_ascii_lowercase()
+        };
+        out.push('-');
+        out.push_str(&canonical);
+    }
+    Some(out)
+}
+
+/// Whether a locale tag selects a right-to-left script (AOSP
+/// `TextUtils.getLayoutDirectionFromLocale` -> `View.LAYOUT_DIRECTION_RTL`).
+#[must_use]
+pub fn locale_is_rtl(locale: &str) -> bool {
+    let mut parts = locale.split('-');
+    let language = parts.next().unwrap_or("").to_ascii_lowercase();
+    const RTL_LANGUAGES: &[&str] = &[
+        "ar", "he", "iw", "fa", "ur", "ps", "sd", "ug", "yi", "ji", "dv", "ckb", "arc", "syr",
+        "nqo",
+    ];
+    if RTL_LANGUAGES.contains(&language.as_str()) {
+        return true;
+    }
+    for part in parts {
+        if part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let script = part.to_ascii_lowercase();
+            return matches!(
+                script.as_str(),
+                "arab"
+                    | "hebr"
+                    | "thaa"
+                    | "syrc"
+                    | "nkoo"
+                    | "adlm"
+                    | "rohg"
+                    | "mand"
+                    | "samr"
+                    | "mend"
+                    | "yezi"
+                    | "armi"
+                    | "avst"
+                    | "phnx"
+                    | "phli"
+                    | "phlp"
+                    | "phlv"
+                    | "prti"
+                    | "sarb"
+                    | "narb"
+                    | "nabt"
+                    | "hatr"
+                    | "elym"
+                    | "mani"
+                    | "sogo"
+                    | "sogd"
+                    | "chrs"
+                    | "orkh"
+                    | "khar"
+                    | "lydi"
+                    | "cprt"
+                    | "hung"
+            );
+        }
+    }
+    false
+}
+
+/// `Configuration.screenLayout` with an explicit layout-direction bit.
+#[must_use]
+pub const fn screen_layout_for_dp_with_dir(
+    long_size_dp: i32,
+    short_size_dp: i32,
+    rtl: bool,
+) -> i32 {
+    let layout_dir = if rtl { 0x80 } else { 0x40 };
+    (screen_layout_for_dp(long_size_dp, short_size_dp) & !0xc0) | layout_dir
+}
+
 /// The reference display's `screenLayout` (`0x62`).
 pub const REFERENCE_SCREEN_LAYOUT: i32 = screen_layout_for_dp(842, 411);
 
@@ -1867,16 +1994,34 @@ pub fn reference_merged_configuration(display: &DisplaySpec) -> MergedConfigurat
 }
 
 #[must_use]
-pub fn reference_merged_configuration_with_ui_mode(
+pub fn reference_merged_configuration_with_locale(
     display: &DisplaySpec,
     ui_mode: i32,
+    locale: Option<&str>,
 ) -> MergedConfiguration {
+    let frozen = !display.insets_mode.is_report()
+        && display.rotation == 0
+        && display.density_dpi == crate::display::DENSITY_DPI;
+    let width_dp = if frozen { 411 } else { display.screen_width_dp() };
+    let height_dp = if frozen { 842 } else { display.screen_height_dp() };
+    let smallest_dp = width_dp.min(height_dp);
+    let (long_dp, short_dp) = if width_dp >= height_dp {
+        (width_dp, height_dp)
+    } else {
+        (height_dp, width_dp)
+    };
+    let rtl = locale.is_some_and(locale_is_rtl);
+    let screen_layout = if locale.is_none() && frozen {
+        REFERENCE_SCREEN_LAYOUT
+    } else {
+        screen_layout_for_dp_with_dir(long_dp, short_dp, rtl)
+    };
     let cfg = Configuration {
         font_scale: 1.0,
         mcc: 310,
         mnc: 260,
-        locale_list: Some("en-US".to_string()),
-        user_set_locale: false,
+        locale_list: Some(locale.unwrap_or("en-US").to_string()),
+        user_set_locale: locale.is_some(),
         touchscreen: 3,     // TOUCHSCREEN_FINGER
         keyboard: 2,        // KEYBOARD_QWERTY
         keyboard_hidden: 1, // KEYBOARDHIDDEN_YES
@@ -1884,45 +2029,20 @@ pub fn reference_merged_configuration_with_ui_mode(
         navigation: 1, // NAVIGATION_DPAD
         navigation_hidden: 1,
         orientation: if display.is_landscape() { 2 } else { 1 },
-        screen_layout: REFERENCE_SCREEN_LAYOUT, // ldltr nrml long (measured `display.txt`)
+        screen_layout,
         color_mode: 0,                          // HDR_UNDEFINED / sRGB
         ui_mode,
         // W7: under `report` the configuration describes the full display,
         // exactly like the device (`sw432dp w432dp h960dp` on the Moto G35 at
         // 400 dpi). `carve` keeps the measured API-34 application-area values
         // so the frozen baselines are unchanged.
-        screen_width_dp: if display.insets_mode.is_report() || display.rotation != 0 {
-            display.screen_width_dp()
-        } else {
-            411
-        },
-        screen_height_dp: if display.insets_mode.is_report() || display.rotation != 0 {
-            display.screen_height_dp()
-        } else {
-            842
-        },
-        smallest_screen_width_dp: if display.insets_mode.is_report() || display.rotation != 0 {
-            display.screen_width_dp().min(display.screen_height_dp())
-        } else {
-            411
-        },
+        screen_width_dp: width_dp,
+        screen_height_dp: height_dp,
+        smallest_screen_width_dp: smallest_dp,
         density_dpi: display.density_dpi as i32,
-        compat_screen_width_dp: if display.insets_mode.is_report() || display.rotation != 0 {
-            display.screen_width_dp()
-        } else {
-            411
-        },
-        compat_screen_height_dp: if display.insets_mode.is_report() || display.rotation != 0 {
-            display.screen_height_dp()
-        } else {
-            842
-        },
-        compat_smallest_screen_width_dp: if display.insets_mode.is_report() || display.rotation != 0
-        {
-            display.screen_width_dp().min(display.screen_height_dp())
-        } else {
-            411
-        },
+        compat_screen_width_dp: width_dp,
+        compat_screen_height_dp: height_dp,
+        compat_smallest_screen_width_dp: smallest_dp,
         window_configuration: WindowConfiguration {
             bounds: display.frame,
             app_bounds: Some(display.window_frame()),
@@ -1944,6 +2064,14 @@ pub fn reference_merged_configuration_with_ui_mode(
         override_config: cfg.clone(),
         merged: cfg,
     }
+}
+
+#[must_use]
+pub fn reference_merged_configuration_with_ui_mode(
+    display: &DisplaySpec,
+    ui_mode: i32,
+) -> MergedConfiguration {
+    reference_merged_configuration_with_locale(display, ui_mode, None)
 }
 
 /// Per-task `MergedConfiguration` (`docs/MULTIWINDOW_PLAN.md` §4.1).
@@ -1968,7 +2096,17 @@ pub fn merged_configuration_for_task_with_ui_mode(
     task: Option<&TaskRecord>,
     ui_mode: i32,
 ) -> MergedConfiguration {
-    let base = reference_merged_configuration_with_ui_mode(display, ui_mode);
+    merged_configuration_for_task_with_ui_mode_and_locale(display, task, ui_mode, None)
+}
+
+#[must_use]
+pub fn merged_configuration_for_task_with_ui_mode_and_locale(
+    display: &DisplaySpec,
+    task: Option<&TaskRecord>,
+    ui_mode: i32,
+    locale: Option<&str>,
+) -> MergedConfiguration {
+    let base = reference_merged_configuration_with_locale(display, ui_mode, locale);
     let Some(task) = task.filter(|t| t.is_multi_window()) else {
         return base;
     };
@@ -2068,6 +2206,56 @@ mod tests {
         assert_eq!(wm.merged_configuration().global.ui_mode, 0x11);
         wm.set_ui_mode(0x21);
         assert_eq!(wm.merged_configuration().global.ui_mode, 0x21);
+    }
+
+    #[test]
+    fn locale_and_density_update_merged_configuration() {
+        let display = DisplaySpec::reference_with_insets(InsetsMode::Carve);
+        assert_eq!(normalize_locale("fr_FR"), Some("fr-FR".to_string()));
+        assert_eq!(normalize_locale("ar-eg"), Some("ar-EG".to_string()));
+        assert_eq!(normalize_locale("zh-hans-cn"), Some("zh-Hans-CN".to_string()));
+        assert_eq!(normalize_locale("x"), None);
+        assert_eq!(normalize_locale("e"), None);
+        assert_eq!(normalize_locale("en--US"), None);
+        assert_eq!(normalize_locale("english-US"), None);
+        assert!(locale_is_rtl("ar-EG"));
+        assert!(locale_is_rtl("he"));
+        assert!(locale_is_rtl("az-Arab"));
+        assert!(!locale_is_rtl("fr-FR"));
+        assert!(!locale_is_rtl("en-US"));
+
+        let fr = reference_merged_configuration_with_locale(&display, 0x11, Some("fr-FR"));
+        assert_eq!(fr.global.locale_list.as_deref(), Some("fr-FR"));
+        assert_eq!(fr.override_config.locale_list.as_deref(), Some("fr-FR"));
+        assert_eq!(fr.merged.locale_list.as_deref(), Some("fr-FR"));
+        assert!(fr.global.user_set_locale);
+        assert_eq!(fr.global.screen_layout, REFERENCE_SCREEN_LAYOUT);
+
+        let ar = reference_merged_configuration_with_locale(&display, 0x11, Some("ar-EG"));
+        assert_eq!(ar.global.screen_layout & 0xc0, 0x80, "LAYOUTDIR_RTL");
+        assert_eq!(ar.global.screen_layout & 0x2f, REFERENCE_SCREEN_LAYOUT & 0x2f);
+
+        let dense = display.with_density(320);
+        assert_eq!(dense.density_dpi, 320);
+        assert_eq!(dense.screen_width_dp(), 540);
+        assert_eq!(dense.screen_height_dp(), 1200);
+        let dense_cfg = reference_merged_configuration(&dense);
+        assert_eq!(dense_cfg.global.density_dpi, 320);
+        assert_eq!(dense_cfg.global.screen_width_dp, 540);
+        assert_eq!(dense_cfg.global.screen_height_dp, 1200);
+        assert_eq!(dense_cfg.global.smallest_screen_width_dp, 540);
+        assert_eq!(dense_cfg.global.screen_layout, 0x63);
+
+        let land = display.rotated(1).with_density(320);
+        assert_eq!(land.bars.status_bar_config.height(), land.config_status_bar_height());
+        assert_eq!(land.bars.status_bar_config.height(), 48);
+
+        let mut wm = WindowManager::new(display);
+        wm.set_locale(Some("ar-EG".to_string()));
+        assert_eq!(wm.locale(), Some("ar-EG"));
+        assert_eq!(wm.merged_configuration().global.screen_layout & 0xc0, 0x80);
+        wm.set_locale(None);
+        assert_eq!(wm.merged_configuration().global.screen_layout, REFERENCE_SCREEN_LAYOUT);
     }
 
     #[test]

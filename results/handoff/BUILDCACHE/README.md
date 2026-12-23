@@ -6,7 +6,7 @@ cache, wired in exactly one place (`tools/agent-env.sh`, documented in
 plus the correctness checks for the two ways a shared cache can serve a stale
 artifact (changed source, build fingerprint).
 
-Branch: `buildcache` (from `modules` @ `aaf518bf8`).
+Branch: `buildcache` (from `modules` @ `4499fced4`).
 
 ## 1. What is installed
 

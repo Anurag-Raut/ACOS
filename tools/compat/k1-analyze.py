@@ -18,6 +18,11 @@ import os
 import re
 import sys
 from collections import Counter, defaultdict
+import subprocess
+from pathlib import Path
+
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[2] / "tools/dev/main-root.sh")], text=True).strip())
 
 # Honest rungs. "Application.onCreate" is split into entered/completed because
 # a real-world app can be instantiated and then throw inside onCreate: the
@@ -221,9 +226,9 @@ def stage_of(rep, first_failure_step=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--corpus", default=os.environ.get("ACOS_K1_CORPUS",
-                                                       "/home/user/acos/.cache/corpus/k1"))
+                                                       str(MAIN_ROOT / ".cache/corpus/k1")))
     ap.add_argument("--run", default=os.environ.get("ACOS_K1_RUN",
-                                                    "/home/user/acos/.cache/k1/runs"))
+                                                    str(MAIN_ROOT / ".cache/k1/runs")))
     ap.add_argument("--json", default="results/compat/k1-results.json")
     ap.add_argument("--markdown", action="store_true")
     args = ap.parse_args()

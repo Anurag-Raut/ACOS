@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # REL3D end-to-end: two real builds, one socket.
 #
-#   old = rel-030 @ 064f568d   (the pre-REL3D daemon: no identity protocol)
+#   old = rel-030 @ 09a34fa1   (the pre-REL3D daemon: no identity protocol)
 #   new = rel3d    @ <branch>  (identity in hello/ping, refusal + replacement)
 #
 # Proves:

@@ -1,6 +1,6 @@
-# FB3 A/B: final 57c3c91 vs 05ba66b base (interleaved, 3 reps per arm)
+# FB3 A/B: final 06293e3 vs e8916bf base (interleaved, 3 reps per arm)
 
-Replaces the draft `FB3-ab-compare.md`, which compared 0ed96bf against itself and is wrong.
+Replaces the draft `FB3-ab-compare.md`, which compared 74e7bfd against itself and is wrong.
 
 ## Method
 
@@ -8,13 +8,13 @@ Replaces the draft `FB3-ab-compare.md`, which compared 0ed96bf against itself an
   `ACOS_BENCH_TASK=FB3`, alternating **B A B A B A** ordering as run (`bench/bench-run.log`),
   one run per arm per rep, 20 latency reps per run. Each run reports
   `Noisy phases: 0/1`.
-* Arm **A** = final FB3 build, commit `57c3c91` (binary sha256 `15bc0fe7…`, built in
-  `.cache/g3f1-target`). Arm **B** = base build of `05ba66b` in its own linked worktree
+* Arm **A** = final FB3 build, commit `06293e3` (binary sha256 `15bc0fe7…`, built in
+  `.cache/g3f1-target`). Arm **B** = base build of `e8916bf` in its own linked worktree
   (binary sha256 `d316068c…`), with only the `executor.rs` compile repair copied in (no FB3
   code; `strings | grep "must be a boolean"` = 0 in B, 1 in A).
 * Two data-handling corrections to the raw bench output, both applied before scoring:
-  1. The bench JSON `commit` field is the worktree HEAD, so it reads `57c3c91` for both
-     arms. Arm B's binary is `05ba66b`; `merge-samples.py` rewrites the field to match the binary.
+  1. The bench JSON `commit` field is the worktree HEAD, so it reads `06293e3` for both
+     arms. Arm B's binary is `e8916bf`; `merge-samples.py` rewrites the field to match the binary.
   2. The bench baseline JSON carries no raw samples. `merge-samples.py` copies each rep's
      raw values (`run-*/rep-1/latency.json`, `samples[key].values`, 20 per rep per metric)
      into the baseline JSON so `tools/bench/ab-compare.py` can compute the pooled
@@ -30,13 +30,13 @@ Raw: `bench/A{1,2,3}.json`, `bench/B{1,2,3}.json` (bench output), `bench/A{1,2,3
 
 ## Result (`tools/bench/ab-compare.py --a B*.lat.json --b A*.lat.json`)
 
-# 05ba66b base (a) vs FB3 final 57c3c91 (b) -- lattice-aware A/B (PERF-REL3)
+# e8916bf base (a) vs FB3 final 06293e3 (b) -- lattice-aware A/B (PERF-REL3)
 
-Arms: 05ba66b base (a) = 3 file(s) [05ba66b, 05ba66b, 05ba66b]; FB3 final 57c3c91 (b) = 3 file(s) [57c3c91, 57c3c91, 57c3c91]
+Arms: e8916bf base (a) = 3 file(s) [e8916bf, e8916bf, e8916bf]; FB3 final 06293e3 (b) = 3 file(s) [06293e3, 06293e3, 06293e3]
 
 ## 1. Old gate -- medians of per-rep p50s (unchanged rule)
 
-| metric | 05ba66b base (a) | FB3 final 57c3c91 (b) | delta | delta % | threshold | verdict |
+| metric | e8916bf base (a) | FB3 final 06293e3 (b) | delta | delta % | threshold | verdict |
 |---|---:|---:|---:|---:|---:|---|
 | M4 warm launch (strict) | 305.98 | 306.28 | 0.30 | +0.1% | ±5.00% / 2.00 | within-noise |
 | M4 warm launch (fast) | 155.72 | 155.62 | -0.10 | -0.1% | ±5.00% / 2.00 | within-noise |
@@ -56,7 +56,7 @@ Arms: 05ba66b base (a) = 3 file(s) [05ba66b, 05ba66b, 05ba66b]; FB3 final 57c3c9
 
 ## 2. Pooled 5 %-trimmed mean, and 3. frame-slot shares
 
-| metric | n 05ba66b base (a)/FB3 final 57c3c91 (b) | 05ba66b base (a) trimmed | FB3 final 57c3c91 (b) trimmed | delta | delta % | frame ms | first slot 05ba66b base (a)/FB3 final 57c3c91 (b) | slot shares 05ba66b base (a) | slot shares FB3 final 57c3c91 (b) | verdict |
+| metric | n e8916bf base (a)/FB3 final 06293e3 (b) | e8916bf base (a) trimmed | FB3 final 06293e3 (b) trimmed | delta | delta % | frame ms | first slot e8916bf base (a)/FB3 final 06293e3 (b) | slot shares e8916bf base (a) | slot shares FB3 final 06293e3 (b) | verdict |
 |---|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|
 | M4 warm launch (fast) | 60/60 | 161.47 | 158.85 | -2.62 | -1.6% | 16.39 | 55%/58% | 0:55% 1:42% 2:3% | 0:58% 1:35% 2:5% 3:2% | within-noise |
 | M6 reset -> first correct screen (fast) | 60/60 | 201.97 | 202.18 | +0.21 | +0.1% | 16.67 | 3%/2% | 0:3% 1:48% 2:48% | 0:2% 1:48% 2:48% 3:2% | within-noise |

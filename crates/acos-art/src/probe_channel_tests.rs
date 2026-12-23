@@ -20,7 +20,7 @@
 //!   host's `GUEST_PROBE_FIFO`.
 
 use super::*;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -162,6 +162,445 @@ fn the_forked_child_installs_the_probe_fifo_as_stdin_before_its_sandbox() {
         cohort.contains("z4ProbeStdin(sessions, k);"),
         "the Z4 cohort path installs the probe channel too"
     );
+}
+
+/// A Host Zygote keeper initialises `LaunchMain` before it forks, so the
+/// protocol duplicates must be made in `main` (which runs in the child, on the
+/// session's own fd 1 / fd 2) and before any app code can `dup2` over them.
+#[test]
+fn the_launch_guest_duplicates_its_protocol_streams_after_the_fork_and_before_app_code() {
+    let src = include_str!("../guest/java/dev/acos/art/LaunchMain.java");
+    assert!(src.contains("static java.io.PrintStream sOrigOut = System.out;"));
+    assert!(src.contains("static java.io.PrintStream sOrigErr = System.err;"));
+    assert_eq!(src.matches(" = dupProtocolStream(").count(), 2);
+    let main_body = src
+        .split("public static void main(String[] args) {")
+        .nth(1)
+        .expect("LaunchMain.main exists");
+    let run_at = main_body.find("run(t0);").expect("main calls run");
+    for call in [
+        "sOrigOut = dupProtocolStream(java.io.FileDescriptor.out, sOrigOut);",
+        "sOrigErr = dupProtocolStream(java.io.FileDescriptor.err, sOrigErr);",
+    ] {
+        let at = main_body.find(call).expect("main duplicates the stream");
+        assert!(at < run_at, "`{call}` runs before app code");
+    }
+}
+
+fn identity_sample(seq: u64, session: &str, tag: u32, generation: u64) -> ProbeSample {
+    ProbeSample {
+        seq,
+        tree: serde_json::json!({"nodes": []}),
+        at_ms: 1,
+        generation: 0,
+        session: Some(session.to_string()),
+        process_tag: Some(tag),
+        process_generation: Some(generation),
+        draw_ms: 0,
+        draw_seq: 0,
+        settled: false,
+        pending: Vec::new(),
+        infinite_animators: Vec::new(),
+        active_view_animations: Vec::new(),
+        changing_regions: Vec::new(),
+        window_gone: false,
+        windows: None,
+        animations_on: None,
+        window_cmd: None,
+        time_cmd: None,
+        locale_cmd: None,
+        density_cmd: None,
+        theme_cmd: None,
+        rotation: Some(0),
+        rotation_cmd: Some(RotationCmdCounters {
+            done: 1,
+            failed: 0,
+            error: String::new(),
+        }),
+    }
+}
+
+fn pipe_echo_channel() -> (
+    GuestProbeChannel,
+    std::process::Child,
+    std::process::ChildStdout,
+) {
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn cat");
+    let stdin = child.stdin.take().expect("cat stdin");
+    let stdout = child.stdout.take().expect("cat stdout");
+    (GuestProbeChannel::pipe(stdin), child, stdout)
+}
+
+/// U2: a ROTATE line reaches only the selected secondary's owned pipe; the
+/// primary control channel receives nothing.
+#[test]
+fn rotate_control_delivers_only_to_the_selected_secondary_channel() {
+    let (primary, mut primary_child, primary_out) = pipe_echo_channel();
+    let (mut secondary, mut secondary_child, secondary_out) = pipe_echo_channel();
+    let (primary_tx, primary_rx) = mpsc::channel();
+    let primary_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = BufReader::new(primary_out).read_to_string(&mut text);
+        let _ = primary_tx.send(text);
+    });
+    let (secondary_tx, secondary_rx) = mpsc::channel();
+    let secondary_reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(secondary_out).read_line(&mut line);
+        let _ = secondary_tx.send((result.is_ok(), line));
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    deliver_rotate_control(Some(&mut secondary), 1, deadline)
+        .expect("secondary rotate delivered");
+    drop(primary);
+
+    drop(secondary);
+    let (ok, line) = secondary_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("secondary reader returned");
+    assert!(ok, "secondary read succeeded");
+    assert_eq!(line, "ROTATE 1\n", "the secondary received the rotate line");
+    let primary_text = primary_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("primary reader returned");
+    assert!(primary_text.is_empty(), "primary received nothing: {primary_text:?}");
+    let _ = primary_child.kill();
+    let _ = primary_child.wait();
+    let _ = secondary_child.kill();
+    let _ = secondary_child.wait();
+    let _ = primary_reader.join();
+    let _ = secondary_reader.join();
+}
+
+/// U2: a primary sample cannot satisfy a secondary rotate even when sequence
+/// numbers collide, and the drain rejects a line whose process tag disagrees
+/// with the process that printed it.
+#[test]
+fn primary_and_secondary_tag_collision_cannot_mix_rotate_identity() {
+    let identity = RotateIdentity {
+        session: "session-u2".to_string(),
+        tag: 1,
+        generation: 7,
+    };
+    let primary = identity_sample(10, "session-u2", 0, 0);
+    let secondary = identity_sample(10, "session-u2", 1, 7);
+    assert!(!rotate_ack_sample(&primary, &identity, Some(0), 0));
+    assert!(rotate_ack_sample(&secondary, &identity, Some(7), 0));
+    assert!(!rotate_ack_sample(&secondary, &identity, Some(8), 0));
+
+    let state = Arc::new(std::sync::Mutex::new(ProbeState::default()));
+    {
+        let mut guard = state.lock().unwrap();
+        guard.session_id = "session-u2".to_string();
+        guard.process_instances.insert(1, 7);
+    }
+    let wrong_tag = "ACOSPROBE {\"seq\":1,\"tree\":{\"nodes\":[]},\"session\":\"session-u2\",\
+                     \"process_tag\":0,\"generation\":0}\n";
+    drain_tee_lines(
+        wrong_tag.as_bytes(),
+        4096,
+        &PathBuf::new(),
+        Arc::clone(&state),
+        None,
+        1,
+        7,
+    );
+    let guard = state.lock().unwrap();
+    assert!(guard.by_process.get(&1).is_none(), "wrong process tag dropped");
+    assert_eq!(guard.identity_rejects, 1);
+}
+
+/// U2: stale acknowledgements (old seq or old instance) never satisfy the
+/// wait; a fresh sample from the intended session/tag/generation does.
+#[test]
+fn stale_rotate_acknowledgement_is_rejected() {
+    let identity = RotateIdentity {
+        session: "session-u2".to_string(),
+        tag: 1,
+        generation: 7,
+    };
+    let stale = identity_sample(10, "session-u2", 1, 7);
+    assert!(!rotate_ack_sample(&stale, &identity, Some(7), 10));
+    let old_instance = identity_sample(11, "session-u2", 1, 6);
+    assert!(!rotate_ack_sample(&old_instance, &identity, Some(7), 10));
+    let wrong_session = identity_sample(11, "other-session", 1, 7);
+    assert!(!rotate_ack_sample(&wrong_session, &identity, Some(7), 10));
+    let fresh = identity_sample(11, "session-u2", 1, 7);
+    assert!(rotate_ack_sample(&fresh, &identity, Some(7), 10));
+
+    let state = Arc::new(std::sync::Mutex::new(ProbeState::default()));
+    {
+        let mut guard = state.lock().unwrap();
+        guard.session_id = "session-u2".to_string();
+        guard.process_instances.insert(1, 7);
+        guard.by_process.insert(1, stale);
+    }
+    let expectation = RotateExpectation {
+        identity: identity.clone(),
+        rotation: 0,
+        after_seq: 10,
+        after_done: 0,
+        after_failed: 0,
+    };
+    let result = wait_for_rotate_sample(
+        &state,
+        &expectation,
+        Instant::now() + Duration::from_millis(60),
+        || None,
+    );
+    assert!(matches!(result, RotateWait::Timeout), "stale sample timed out");
+
+    let drain = "ACOSPROBE {\"seq\":11,\"tree\":{\"nodes\":[]},\"session\":\"session-u2\",\
+                 \"process_tag\":1,\"generation\":7,\"rotation\":0,\
+                 \"rotation_cmd\":{\"done\":1,\"failed\":0,\"error\":\"\"}}\n";
+    drain_tee_lines(
+        drain.as_bytes(),
+        4096,
+        &PathBuf::new(),
+        Arc::clone(&state),
+        None,
+        1,
+        7,
+    );
+    let result = wait_for_rotate_sample(
+        &state,
+        &expectation,
+        Instant::now() + Duration::from_millis(60),
+        || None,
+    );
+    match result {
+        RotateWait::Fresh(sample) => {
+            assert_eq!(sample.seq, 11);
+            assert_eq!(sample.process_generation, Some(7));
+            assert_eq!(sample.session.as_deref(), Some("session-u2"));
+        }
+        other => panic!("expected fresh sample, got {other:?}"),
+    }
+}
+
+/// U3: a fresh identity sample only acknowledges the requested rotation when
+/// the guest's rotation matches, its done counter advanced, and no new failure
+/// was recorded. A stale rotation, an un-incremented done counter, or a guest
+/// failure can never satisfy the ack.
+#[test]
+fn rotation_ack_requires_new_rotation_done_counter_and_no_guest_failure() {
+    let identity = RotateIdentity {
+        session: "session-u3".to_string(),
+        tag: 0,
+        generation: 0,
+    };
+    let expectation = RotateExpectation {
+        identity,
+        rotation: 1,
+        after_seq: 10,
+        after_done: 3,
+        after_failed: 0,
+    };
+    let mut sample = identity_sample(11, "session-u3", 0, 0);
+    // Stale rotation (same seq/done): pending, never applied.
+    sample.rotation = Some(0);
+    sample.rotation_cmd = Some(RotationCmdCounters {
+        done: 4,
+        failed: 0,
+        error: String::new(),
+    });
+    assert_eq!(
+        rotate_ack_result(&sample, &expectation, Some(0)),
+        RotateAck::Pending
+    );
+    // Correct rotation but the command counter did not advance: pending.
+    sample.rotation = Some(1);
+    sample.rotation_cmd = Some(RotationCmdCounters {
+        done: 3,
+        failed: 0,
+        error: String::new(),
+    });
+    assert_eq!(
+        rotate_ack_result(&sample, &expectation, Some(0)),
+        RotateAck::Pending
+    );
+    // A new guest failure is reported with its own detail.
+    sample.rotation = Some(0);
+    sample.rotation_cmd = Some(RotationCmdCounters {
+        done: 4,
+        failed: 1,
+        error: "relaunch failed".to_string(),
+    });
+    assert_eq!(
+        rotate_ack_result(&sample, &expectation, Some(0)),
+        RotateAck::Failed("relaunch failed".to_string())
+    );
+    // Matching rotation, incremented done, no failed increment: applied.
+    sample.rotation = Some(1);
+    sample.rotation_cmd = Some(RotationCmdCounters {
+        done: 4,
+        failed: 0,
+        error: String::new(),
+    });
+    assert_eq!(
+        rotate_ack_result(&sample, &expectation, Some(0)),
+        RotateAck::Applied
+    );
+    // A sample that is not newer than the request cannot ack it at all.
+    sample.seq = 10;
+    assert_eq!(
+        rotate_ack_result(&sample, &expectation, Some(0)),
+        RotateAck::Pending
+    );
+}
+
+/// U3: a same-rotation no-op still completes the guest command and produces a
+/// fresh sample at the requested rotation, so it is a valid acknowledgement.
+#[test]
+fn same_rotation_noop_acknowledges_with_advanced_done_counter() {
+    let identity = RotateIdentity {
+        session: "session-u3".to_string(),
+        tag: 0,
+        generation: 0,
+    };
+    let expectation = RotateExpectation {
+        identity,
+        rotation: 1,
+        after_seq: 5,
+        after_done: 2,
+        after_failed: 0,
+    };
+    let mut sample = identity_sample(6, "session-u3", 0, 0);
+    sample.rotation = Some(1);
+    sample.rotation_cmd = Some(RotationCmdCounters {
+        done: 3,
+        failed: 0,
+        error: String::new(),
+    });
+    assert_eq!(
+        rotate_ack_result(&sample, &expectation, Some(0)),
+        RotateAck::Applied
+    );
+}
+
+/// U3: stale or wrong-size C1 frames are rejected as rotation binding; only a
+/// newer generation whose newest frame matches the rotated display bounds
+/// counts as the bound frame.
+#[test]
+fn stale_or_wrong_size_frame_is_rejected_for_rotation() {
+    assert!(!rotated_frame_bound(4, Some((1080, 2400)), 4, (2400, 1080)));
+    assert!(!rotated_frame_bound(5, Some((1080, 2400)), 4, (2400, 1080)));
+    assert!(!rotated_frame_bound(5, None, 4, (2400, 1080)));
+    assert!(!rotated_frame_bound(4, Some((2400, 1080)), 4, (2400, 1080)));
+    assert!(rotated_frame_bound(5, Some((2400, 1080)), 4, (2400, 1080)));
+}
+
+/// U2: missing and closed writers are refused before the WMS action runs.
+#[test]
+fn missing_or_closed_rotate_writer_is_refused_before_wms_changes() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut applied = false;
+    let missing = rotate_after_control(None, 1, deadline, || {
+        applied = true;
+    });
+    assert_eq!(missing, Err(RotateControlError::MissingWriter));
+    assert!(!applied, "WMS action did not run without a writer");
+
+    let (write_end, read_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    read_end.shutdown(std::net::Shutdown::Read).unwrap();
+    let write_end = std::fs::File::from(std::os::fd::OwnedFd::from(write_end));
+    let mut channel = GuestProbeChannel::fifo(write_end);
+    let mut applied = false;
+    let closed = rotate_after_control(Some(&mut channel), 1, deadline, || {
+        applied = true;
+    });
+    assert!(
+        matches!(closed, Err(RotateControlError::Closed(_))),
+        "expected closed writer refusal, got {closed:?}"
+    );
+    assert!(!applied, "WMS action did not run with a closed writer");
+}
+
+/// U2: child death before a fresh rotated sample is reported as Exited, not
+/// mislabeled as a timeout or a fresh acknowledgement.
+#[test]
+fn rotate_wait_reports_child_death_without_a_fresh_sample() {
+    let identity = RotateIdentity {
+        session: "session-u2".to_string(),
+        tag: 1,
+        generation: 7,
+    };
+    let state = Arc::new(std::sync::Mutex::new(ProbeState::default()));
+    state.lock().unwrap().process_instances.insert(1, 7);
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("exit 3")
+        .spawn()
+        .expect("spawn exiting child");
+    let expectation = RotateExpectation {
+        identity: identity.clone(),
+        rotation: 1,
+        after_seq: 0,
+        after_done: 0,
+        after_failed: 0,
+    };
+    let result = wait_for_rotate_sample(
+        &state,
+        &expectation,
+        Instant::now() + Duration::from_secs(2),
+        || child.try_wait().ok().flatten(),
+    );
+    match result {
+        RotateWait::Exited(status) => assert_eq!(status.code(), Some(3)),
+        other => panic!("expected child exit, got {other:?}"),
+    }
+}
+
+/// U2: drain keeps legacy lines without identity fields, rejects mismatched
+/// session/tag/generation and an old drain instance, and records the rejects.
+#[test]
+fn probe_drain_rejects_mismatched_or_old_instance_identity() {
+    let state = Arc::new(std::sync::Mutex::new(ProbeState::default()));
+    {
+        let mut guard = state.lock().unwrap();
+        guard.session_id = "session-u2".to_string();
+        guard.process_instances.insert(1, 7);
+    }
+    let lines = concat!(
+        "ACOSPROBE {\"seq\":1,\"tree\":{\"nodes\":[]},\"session\":\"session-u2\",\"process_tag\":1,\"generation\":7}\n",
+        "ACOSPROBE {\"seq\":2,\"tree\":{\"nodes\":[]},\"session\":\"bad-session\",\"process_tag\":1,\"generation\":7}\n",
+        "ACOSPROBE {\"seq\":3,\"tree\":{\"nodes\":[]},\"session\":\"session-u2\",\"process_tag\":1,\"generation\":6}\n",
+        "ACOSPROBE {\"seq\":4,\"tree\":{\"nodes\":[]}}\n"
+    );
+    drain_tee_lines(
+        lines.as_bytes(),
+        4096,
+        &PathBuf::new(),
+        Arc::clone(&state),
+        None,
+        1,
+        7,
+    );
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.identity_rejects, 2);
+    let sample = guard.by_process.get(&1).expect("legacy line accepted");
+    assert_eq!(sample.seq, 4);
+    assert!(sample.session.is_none());
+    drop(guard);
+
+    // An old drain thread (instance 6) is rejected even if its line is legacy.
+    let old_thread = "ACOSPROBE {\"seq\":5,\"tree\":{\"nodes\":[]}}\n";
+    drain_tee_lines(
+        old_thread.as_bytes(),
+        4096,
+        &PathBuf::new(),
+        Arc::clone(&state),
+        None,
+        1,
+        6,
+    );
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.identity_rejects, 3);
+    assert_eq!(guard.by_process.get(&1).unwrap().seq, 4);
 }
 
 #[test]

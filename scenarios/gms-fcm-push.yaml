@@ -1,0 +1,111 @@
+# G3: scripted GMS data-only push on real ART. The framework-only fixture
+# proves all three manifest RECEIVE receivers accept a same-UID control
+# broadcast first, then only the exported SEND-protected receiver gets the
+# push. That receiver shows the exact ID, payload and receiver counts and
+# sends two what=2 acks from the receiver path (first accepted, replay false).
+version: 1
+name: gms-fcm-push
+description: >-
+  gms-fcm-probe on ART with scripted gms: a same-UID control reaches all
+  three RECEIVE receivers, then a scripted push reaches only the exported
+  SEND receiver, which logs the exact data payload and receiver counts and
+  sends a matching ack (true) followed by a replay ack (false).
+app: fixtures/build/apps/gms-fcm-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - ui.offscreen
+  - ui.text
+services:
+  - id: gms
+    profile: scripted
+    config:
+      fcm:
+        token: first-token-abc123
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.gmsfcm/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "control receiver=exported count=1"}}
+      timeout_ms: 30000
+  - wait_for:
+      selector: {text: {contains: "control receiver=private count=1"}}
+      timeout_ms: 30000
+  - wait_for:
+      selector: {text: {contains: "control receiver=missing_grant count=1"}}
+      timeout_ms: 30000
+  - wait_for:
+      selector: {text: {contains: "connected=true component=com.google.android.gms/com.google.android.gms.fcm.AcosFcmService descriptor=android.os.IMessenger"}}
+      timeout_ms: 30000
+  - service_ctl:
+      module: gms
+      op: push
+      args:
+        data: {alpha: one, beta: two}
+        from: test-sender
+        message_id: push-msg-1
+      expect:
+        ok: true
+        id: gms
+        op: push
+        value:
+          matched: 1
+          package: dev.acos.fixtures.gmsfcm
+          message_id: push-msg-1
+  - wait_for:
+      selector: {text: {contains: "push id=push-msg-1 from=test-sender data=alpha=one,beta=two exported=1 private=0 missing_grant=0"}}
+      timeout_ms: 30000
+  - wait_for:
+      selector: {text: {contains: "ack req=201 ack=true"}}
+      timeout_ms: 30000
+  - wait_for:
+      selector: {text: {contains: "ack req=202 ack=false"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "push id=push-msg-1 from=test-sender data=alpha=one,beta=two exported=1 private=0 missing_grant=0"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "ack req=201 ack=true"}
+  - assert_text:
+      selector: {id: report}
+      text: {contains: "ack req=202 ack=false"}
+  - service_ctl:
+      module: gms
+      op: status
+      expect:
+        ok: true
+        id: gms
+        op: status
+        value:
+          profile: scripted
+          pushes: 1
+          pending_acks: 0
+          rejected_acks: 1
+  - assert_log:
+      tag: AcosGmsFcm
+      since_previous_step: false
+      timeout_ms: 5000
+      patterns:
+        - '^control receiver=exported count=1$'
+        - '^control receiver=private count=1$'
+        - '^control receiver=missing_grant count=1$'
+  - assert_log:
+      tag: AcosGmsFcm
+      since_previous_step: false
+      timeout_ms: 5000
+      ordered: true
+      patterns:
+        - '^push id=push-msg-1 from=test-sender data=alpha=one,beta=two exported=1 private=0 missing_grant=0$'
+        - '^ack req=201 ack=true$'
+        - '^ack req=202 ack=false$'
+  - assert_no_crash:
+      timeout_ms: 5000

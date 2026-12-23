@@ -1,6 +1,6 @@
 # BINDERPID — a binder transaction's sender identity (pid + uid), on ART
 
-Branch `binderpid` from `binderref3` (`a0024b71`). Worktree env per
+Branch `binderpid` from `binderref3` (`ad059c21`). Worktree env per
 BRIEF_COMMON_0316 (`ACOS_FONT_DIR`, `.cache/boot/android-34`, `.cache/art`,
 `.cache/refapp`, `fixtures/build` hardlinked). Target dir `.cache/br3-target`.
 Private `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET`, `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`,

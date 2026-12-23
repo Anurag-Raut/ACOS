@@ -1,0 +1,62 @@
+# W28: the RefApp **debug** APK launch row, on the W26 service fixes + the W28
+# `android.content.IntentFilter` codec / AMS registerReceiverWithFeature fake.
+#
+# Derived from `scenarios/w26-refapp-debug-launch.yaml` (same APK, same steps)
+# with one change: the launch target is the fully-qualified activity name
+# `com.refapp.app.MainActivity` rather than the `.MainActivity` shorthand. The
+# static manifest assertion in the verify path compares the unresolved
+# `package/.Class` string against the parsed manifest's `package/Class` list and
+# reports ASSERTION_FAILED for the shorthand even though the activity exists
+# (W28 evidence `W28-refapp-debug-verify.json`). The launch path itself resolves
+# both forms (`acos-art launch --until activity-resumed` with the shorthand
+# reaches `lifecycle=onCreate,onStart,onResume`).
+#
+# `.cache/refapp/refapp-x86_64-debug-launcherpatch-aligned.apk` is W25's
+# diagnostic APK: the original file's launcher entry is an `<activity-alias>`;
+# exactly one binary-XML edit turns the enabled alias into a plain
+# `<activity android:name="com.refapp.app.MainActivity">`, plus `zipalign`.
+# The original artifact is untouched (owner repo ~/Projects/refapp is read-only).
+version: 1
+name: w28-refapp-debug-launch
+description: >-
+  Launch RefApp (com.refapp, RN 0.86 + Hermes + Compose + ML Kit, debug x86_64)
+  from the manifest-patched diagnostic APK on real ART, with the W26
+  sensorservice/notifyDexLoad/handleApplicationWtf fixes and the W28
+  IntentFilter codec + receiver registration in the service layer.
+app: .cache/refapp/debug-launcherpatch.apk
+engine: native-preferred
+fallback: report-only
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.text
+# SCENHYG: declared honestly. This debug RefApp APK predates the shipped image build and no longer starts; the live RefApp coverage is scenarios/refapp-*.yaml. The launch ends
+# before the first frame (GUEST_EXITED), which is a structured error, not a pass;
+# the scenario pins that code so it cannot go red for something unrelated.
+expectation: non_pass
+expectation_reason: >-
+  The APK cannot start on this image (GUEST_EXITED before the first frame); the
+  scenario proves the structured refusal, never a pass.
+expect_error: {code: APP_CRASHED}
+budgets:
+  memory_mib: 2048
+  wall_ms: 300000
+steps:
+  - launch:
+      activity: com.refapp.app.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {class: android.widget.FrameLayout}
+      timeout_ms: 90000
+
+  - capture:
+      name: refapp-first-frame
+      format: png
+      fresh: true

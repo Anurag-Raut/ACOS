@@ -1,7 +1,7 @@
 # GR1 — RefApp (RN 0.86.3 / Fabric / Hermes) on ACOS real-ART
 
 Implementer/debugger task. Worktree `/home/user/.paseo/worktrees/3oxa6xao/gr1`, branch
-`refapp-gr1-rn-art` (off `main` `bf70bb7`). RefApp APK (release, x86_64, unsigned, `dev` `f344272`):
+`refapp-gr1-rn-art` (off `main` `c8d0a8c`). RefApp APK (release, x86_64, unsigned, `dev` `f344272`):
 `/home/user/acos/.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk`
 (sha256 `e04c7ffc…`, never modified — all runs use it read-only).
 

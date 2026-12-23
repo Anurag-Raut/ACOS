@@ -1,6 +1,6 @@
 # M2 next blockers — after the VectorDrawable tree
 
-Base: clean worktree of HEAD `9519f11` at `.cache/wt-w105a`
+Base: clean worktree of HEAD `2b70c21` at `.cache/wt-w105a`
 (`CARGO_TARGET_DIR=.cache/target-w105a`, `CARGO_PROFILE_DEV_DEBUG=0`).
 This is offline analysis plus codec/handler work; it does not commit and it does
 not touch `lifecycle.rs`, `session_pool.rs`/boot cache, or `natives/mod.rs` /

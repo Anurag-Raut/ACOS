@@ -25,20 +25,20 @@ Why a passing run means zero missing prerequisites: a missing prerequisite now
 not evidence, because libtest captures `eprintln!` from passing tests. The count
 is printed for completeness; the verdict comes from `test result`.
 
-## 2. Converted crates (one commit each; HEAD 88b9dc042)
+## 2. Converted crates (one commit each; HEAD d1d9b5665)
 
 | commit | crate | what changed | tests | evidence |
 |---|---|---|---|---|
-| e2208eaaf | acos-test-support | prereq unit tests serialised on a lock (they raced on env + counter); `require_some`; opt-out name printed is the one set | 10 passed | `acos-test-support.log` |
-| 8eb52ebde | acos-apk | 5 sites: differential_aapt2, fixture_apk, native_extract, w31 (real-APK cases), corpus editor | with protocol: 189 passed | `acos-apk-acos-protocol.log` |
-| d979eb010 | acos-protocol | RefApp timing test | (above) | (above) |
-| fbd8d130a | acos-sandbox | 2 Landlock tests | 15 passed | `acos-sandbox.log` |
-| 298bfa85b | acos-native-loader | setjmp test (NDK) | 56 passed | `acos-native-loader.log` |
-| 47ed38ffc | acos-verify | 3 fixture tests | 159 passed | `acos-verify.log` |
-| 8d14f7ac6 | acos-arm64 | `skip()` → require_prereq; **real confined launch runs** (qemu + guard built, see §5) | 12 passed (incl. `dynamic_aarch64_bionic_guest_runs_confined`) | `acos-arm64.log` |
-| 9b928e6ab | acos-mcp | flutter/native/rn session presence checks | 169 passed, gate SKIP COUNT 0 | `acos-mcp-gate.log` |
-| 491840d80 | acos-framework-natives | **partial**: fuzz_mutation only (22 sites remain) | 41 passed | `acos-framework-natives.log` |
-| d059319fd, 88b9dc042 | tools | gate excludes only documented opt-outs; `audit-silent-skips.sh` + allowlist | — | — |
+| 966c86a5e | acos-test-support | prereq unit tests serialised on a lock (they raced on env + counter); `require_some`; opt-out name printed is the one set | 10 passed | `acos-test-support.log` |
+| 929a9779c | acos-apk | 5 sites: differential_aapt2, fixture_apk, native_extract, w31 (real-APK cases), corpus editor | with protocol: 189 passed | `acos-apk-acos-protocol.log` |
+| cb165e462 | acos-protocol | RefApp timing test | (above) | (above) |
+| 3acd96706 | acos-sandbox | 2 Landlock tests | 15 passed | `acos-sandbox.log` |
+| f7f3a6f3f | acos-native-loader | setjmp test (NDK) | 56 passed | `acos-native-loader.log` |
+| 05a62bd66 | acos-verify | 3 fixture tests | 159 passed | `acos-verify.log` |
+| 3c9b22b85 | acos-arm64 | `skip()` → require_prereq; **real confined launch runs** (qemu + guard built, see §5) | 12 passed (incl. `dynamic_aarch64_bionic_guest_runs_confined`) | `acos-arm64.log` |
+| b33f94a1e | acos-mcp | flutter/native/rn session presence checks | 169 passed, gate SKIP COUNT 0 | `acos-mcp-gate.log` |
+| e5ce9bf88 | acos-framework-natives | **partial**: fuzz_mutation only (22 sites remain) | 41 passed | `acos-framework-natives.log` |
+| ac56e7f04, d1d9b5665 | tools | gate excludes only documented opt-outs; `audit-silent-skips.sh` + allowlist | — | — |
 
 Loud-failure demo on the real arm64 test (`prereq-fails-loudly.log`): with
 `ACOS_QEMU_AARCH64` pointing at a missing file the default run is

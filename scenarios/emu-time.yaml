@@ -1,0 +1,80 @@
+# EMU-C: system.time per-session timezone and CLOCK_REALTIME offset on real ART.
+# The fixture logs TimeZone.getDefault, a formatted local date, auto_time and
+# auto_time_zone settings, dynamic TIMEZONE_CHANGED/TIME_CHANGED receiver counts
+# and order, wall-clock jump count, and Java/native clock agreement. The first
+# set_time step attaches system.time live, sets Asia/Tokyo and 2035-06-15T12:34:56Z
+# (21:34 in Tokyo), then service_ctl set_time moves the clock to 2040-01-02T03:04:05Z.
+version: 1
+name: emu-time
+description: >-
+  time-probe on ART proves system.time set_timezone and set_time drive
+  persist.sys.timezone, TimeZone.getDefault, auto_time/auto_time_zone settings,
+  TIMEZONE_CHANGED then TIME_CHANGED in order, and Java/native realtime clocks
+  while monotonic clocks stay true.
+app: fixtures/build/apps/time-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.timeprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: label}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: label}
+      text: {regex: '^tz=[^ ]+ date=[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} auto_tz=1 auto_t=1 tz_rx=0 time_rx=0 order=none jumps=0 java_ok=true native_ok=true mono_ok=true$'}
+  - set_time:
+      timestamp: "2035-06-15T12:34:56Z"
+      timezone: Asia/Tokyo
+  - wait_for:
+      selector: {id: label}
+      text: {regex: '^tz=Asia/Tokyo date=2035-06-15 21:34 auto_tz=0 auto_t=0 tz_rx=1 time_rx=1 order=TZ,TIME jumps=1 java_ok=true native_ok=true mono_ok=true$'}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: label}
+      text: {regex: '^tz=Asia/Tokyo date=2035-06-15 21:34 auto_tz=0 auto_t=0 tz_rx=1 time_rx=1 order=TZ,TIME jumps=1 java_ok=true native_ok=true mono_ok=true$'}
+  - service_ctl:
+      module: system.time
+      op: set_time
+      args: {timestamp_ms: 2209086245000}
+      expect:
+        ok: true
+        id: system.time
+        op: set_time
+        value:
+          timezone: Asia/Tokyo
+          auto_time: 0
+          broadcasts_dispatched: [android.intent.action.TIME_SET]
+  - wait_for:
+      selector: {id: label}
+      text: {regex: '^tz=Asia/Tokyo date=2040-01-02 12:04 auto_tz=0 auto_t=0 tz_rx=1 time_rx=2 order=TZ,TIME,TIME jumps=2 java_ok=true native_ok=true mono_ok=true$'}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: label}
+      text: {regex: '^tz=Asia/Tokyo date=2040-01-02 12:04 auto_tz=0 auto_t=0 tz_rx=1 time_rx=2 order=TZ,TIME,TIME jumps=2 java_ok=true native_ok=true mono_ok=true$'}
+  - assert_log:
+      tag: AcosTimeProbe
+      since_previous_step: false
+      timeout_ms: 5000
+      ordered: true
+      patterns:
+        - '^onCreate$'
+        - '^label tz=[^ ]+ date=[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} auto_tz=1 auto_t=1 tz_rx=0 time_rx=0 order=none jumps=0 java_ok=true native_ok=true mono_ok=true$'
+        - '^tz_rx count=1 extra=Asia/Tokyo default=Asia/Tokyo$'
+        - '^time_rx count=1$'
+        - '^label tz=Asia/Tokyo date=2035-06-15 21:34 auto_tz=0 auto_t=0 tz_rx=1 time_rx=1 order=TZ,TIME jumps=1 java_ok=true native_ok=true mono_ok=true$'
+        - '^time_rx count=2$'
+        - '^label tz=Asia/Tokyo date=2040-01-02 12:04 auto_tz=0 auto_t=0 tz_rx=1 time_rx=2 order=TZ,TIME,TIME jumps=2 java_ok=true native_ok=true mono_ok=true$'
+  - assert_no_crash:
+      allow_anr: false

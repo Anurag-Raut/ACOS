@@ -1,8 +1,8 @@
 # REL3I2 (v0.3.0) — IME Back (sender link) + dialog Back ack
 
-Branch `rel3i2` off `rel3i` (`853f2be2`), then `git merge rel-030`
-(`7168439c`, PERF3/REL3D/REL3K2/MERGEINTEG with `StepResult.attempts` and the
-regenerated schemas) — merged clean, `HEAD` `491b937c`. Worktree
+Branch `rel3i2` off `rel3i` (`f541ef06`), then `git merge rel-030`
+(`85937f42`, PERF3/REL3D/REL3K2/MERGEINTEG with `StepResult.attempts` and the
+regenerated schemas) — merged clean, `HEAD` `36a30ac0`. Worktree
 `.t3/worktrees/acos/t3-768008df-cf406afeda8d2316`. Every ART run through
 `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh`; builds in
 `$WT/.cache/rel3i2-target` (`CARGO_PROFILE_DEV_DEBUG=0`,

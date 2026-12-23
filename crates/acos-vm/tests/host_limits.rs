@@ -40,7 +40,7 @@ fn compile_busy_loop() -> Option<PathBuf> {
         return Some(dex);
     }
     let javac = which("javac")?;
-    let sdk = std::env::var("ANDROID_HOME").unwrap_or_else(|_| "/home/user/Android/Sdk".to_string());
+    let sdk = std::env::var("ANDROID_HOME").unwrap_or_else(|_| format!("{}/Android/Sdk", std::env::var("HOME").unwrap_or_default()));
     let d8 = PathBuf::from(format!("{sdk}/build-tools/35.0.0/d8"));
     let android_jar = PathBuf::from(format!("{sdk}/platforms/android-34/android.jar"));
     if !d8.is_file() || !android_jar.is_file() {

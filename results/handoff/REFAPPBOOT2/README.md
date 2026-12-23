@@ -1,7 +1,7 @@
 # REFAPPBOOT2 — the RefApp bubble, end to end: app broadcasts reach their receivers, and the accessibility service is bound by the enable set
 
-Branch `refappboot2`, from `refappboot` @ `9297db9c` (REFAPPBOOT's work) merged
-with `modules` @ `7ad8dcb0` (MERGE030-era modules: PIFILLIN, BINDERREF2,
+Branch `refappboot2`, from `refappboot` @ `1cf30283` (REFAPPBOOT's work) merged
+with `modules` @ `e8fea836` (MERGE030-era modules: PIFILLIN, BINDERREF2,
 MPROC8, WV8). Worktree `.t3/worktrees/acos/t3-091c4459-ee524c3df993464c`,
 2026-11-17. Private `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET` under
 `.cache/refappboot2-run`, every ART run through

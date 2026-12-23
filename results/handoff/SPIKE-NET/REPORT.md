@@ -203,7 +203,7 @@ beyond noise), the recommendation is:
 
 ## 10. Session 2 verdicts
 
-Branch `t3/spike-net-session-2-gate` (base `4638d9f4`, session 1's work). Everything is
+Branch `t3/spike-net-session-2-gate` (base `bad57c56`, session 1's work). Everything is
 still gated on `ACOS_SPIKE_NET=1`; with the flag unset the sandbox flags, the seccomp
 program and the connectivity bits are the previous ones.
 
@@ -301,7 +301,7 @@ is an `xtables-nft-multi` exec), one DNS responder thread in the launcher.
 
 ## 11. Session 3 verdicts (app-level proof, parity, and the A/B)
 
-Branch `t3/spike-net-session-2-gate`, base `9cac941f`, commits `d05ce3cb` (app-level
+Branch `t3/spike-net-session-2-gate`, base `9e858d7d`, commits `8d4941cc` (app-level
 proof + parity) and the report commit. Everything still gated on `ACOS_SPIKE_NET=1`;
 with the flag unset the sandbox flags, the seccomp program, the connectivity bits and
 the `LinkProperties` bytes are the previous ones.
@@ -391,7 +391,7 @@ arm as well as the on arm:
 | `RuntimeError: reference tree is not the count-0 screen: count='0' nodes=14` | `phase_cold` | **open** — stored reference tree no longer matches the rendering |
 
 These are not this spike's regressions: `git diff main HEAD -- tools/bench` is empty, so
-`main` (`a9d351b2`) fails identically, and nothing has run the bench since the
+`main` (`0fd1504e`) fails identically, and nothing has run the bench since the
 zygote-owner commits. Closing the last two means re-baselining a reference tree and
 redefining "settled" — rel3/PERF-REL3 decisions, and re-baselining to make a gate pass is
 exactly what the rules forbid.

@@ -1,6 +1,6 @@
 # W109-A — `acos launch counter.apk` launch profile
 
-**Status:** measured. Release build in a clean worktree of `791f14d`
+**Status:** measured. Release build in a clean worktree of `05a3e9b`
 (`.cache/wt-w109a`, `CARGO_TARGET_DIR=.cache/target-w109a`,
 `CARGO_PROFILE_DEV_DEBUG=0`), fixture
 `fixtures/build/apps/counter.apk`, real corelib, warm boot cache (the default
@@ -136,7 +136,7 @@ cumulative boot time. It is now 0.08 ms, as expected.
 A/B alternating order per round, unprofiled. Raw per-round samples in
 `results/bench/w109a-launch.json`.
 
-| Metric | before (pristine `791f14d`) | after (W109-A) | Δ |
+| Metric | before (pristine `05a3e9b`) | after (W109-A) | Δ |
 |---|---:|---:|---:|
 | launch wall, p50 | 821 ms | **809 ms** | −1.5 % |
 | launch wall, min | 799 ms | **797 ms** | — |

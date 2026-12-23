@@ -52,6 +52,10 @@
 //      `BR_DECREFS` for that object, `DEAD_OBJECT` for a later transaction to
 //      the wire, and a new node (rooted again) when the object is exported
 //      again (`F_REF` -> the kernel's `binder_dec_node`).
+//  12. a deferred release for a wire whose delivery is still queued is retried
+//      only after that delivery drains: it must not spin and starve the queue.
+//      Two deferred releases run in FIFO turn order: A releases while B's
+//      delivery remains queued, then B releases once after its delivery.
 //
 // Every check prints `ok N - name` or `not ok N - name: detail`; the last line
 // is `RESULT failures=<n>`.
@@ -257,7 +261,13 @@ static int g_binder_fd;
 // FLAKEFIX2: a `oneway` delivery with this code is "handled" slowly (the looper
 // thread that received it does not read again for 200 ms), and the one with the
 // next code records whether that handling had finished when it was delivered.
-enum { CODE_SLOW = 900, CODE_AFTER = 901, CODE_STUCK = 910, CODE_BEHIND = 911 };
+enum {
+    CODE_SLOW = 900,
+    CODE_AFTER = 901,
+    CODE_STUCK = 910,
+    CODE_BEHIND = 911,
+    CODE_STUCK_LONG = 912
+};
 static volatile int g_stuck_done;
 static volatile int g_behind_saw_stuck_done = -1;
 static volatile int g_slow_done;
@@ -299,6 +309,15 @@ static int seen_copy(uint32_t cmd, struct seen* out, int max) {
     pthread_mutex_lock(&g_seen_mu);
     for (int i = 0; i < g_nseen && n < max; i++)
         if (g_seen[i].cmd == cmd) out[n++] = g_seen[i];
+    pthread_mutex_unlock(&g_seen_mu);
+    return n;
+}
+
+/// Copy every recorded command in arrival order out of `g_seen`.
+static int seen_copy_all(struct seen* out, int max) {
+    int n = 0;
+    pthread_mutex_lock(&g_seen_mu);
+    for (int i = 0; i < g_nseen && n < max; i++) out[n++] = g_seen[i];
     pthread_mutex_unlock(&g_seen_mu);
     return n;
 }
@@ -402,6 +421,9 @@ static int guest_read(int fd) {
                     g_after_saw_slow_done = g_slow_done;
                 } else if (tr.code == CODE_STUCK) {
                     msleep(900);
+                    g_stuck_done = 1;
+                } else if (tr.code == CODE_STUCK_LONG) {
+                    msleep(1300);
                     g_stuck_done = 1;
                 } else if (tr.code == CODE_BEHIND) {
                     g_behind_saw_stuck_done = g_stuck_done;
@@ -1068,6 +1090,77 @@ int main(void) {
         got = wait_for_txns(1, 3000);
         snprintf(detail, sizeof(detail), "delivered=%d", got);
         check(got == 1, "the re-exported node receives callbacks", detail);
+        free_all_txn_buffers();
+        seen_flush(0);
+    }
+
+    // 12. deferred node releases must not livelock the delivery loop and must
+    //     run FIFO per turn: while both looper threads are busy, queue deliveries
+    //     to `wa` then `wb`, and defer the host's releases in the same order.
+    //     After `wa`'s delivery, `wa` must release while `wb`'s delivery remains
+    //     queued; `wb` then releases exactly once after its own delivery. A
+    //     stack drain that stopped at the blocked `wb` entry used to defer the
+    //     ready `wa` release until after `wb` drained.
+    {
+        static int dw_a, db_a, dw_b, db_b;
+        uint32_t wa = 0, wb = 0;
+        guest_transact_with_binder(fd, (uint64_t)(uintptr_t)&dw_a, (uint64_t)(uintptr_t)&db_a,
+                                   &wa);
+        guest_transact_with_binder(fd, (uint64_t)(uintptr_t)&dw_b, (uint64_t)(uintptr_t)&db_b,
+                                   &wb);
+        free_all_txn_buffers();
+        seen_flush(0);
+        enum { CODE_RETRY_A = 920, CODE_RETRY_B = 921 };
+        peer_txn_flags(wa, CODE_STUCK, 600, E3G_TF_ORDERED);
+        msleep(30);
+        peer_txn_flags(wa, CODE_STUCK_LONG, 601, E3G_TF_ORDERED);
+        msleep(280); // both loopers are now inside their stuck handlers
+        peer_txn_flags(wa, CODE_RETRY_A, 602, E3G_TF_ORDERED);
+        peer_txn_flags(wb, CODE_RETRY_B, 603, E3G_TF_ORDERED);
+        peer_ref(wa, REF_RELEASE);
+        peer_ref(wb, REF_RELEASE);
+        msleep(30); // let the reader thread process both deferred release frames
+        int saw_a = 0, saw_b = 0, released_a = 0, released_b = 0;
+        int release_a_idx = -1, txn_b_idx = -1, release_b_idx = -1;
+        for (int waited = 0; waited < 5000; waited += 10) {
+            struct seen events[128];
+            int nevents = seen_copy_all(events, 128);
+            saw_a = saw_b = 0;
+            released_a = released_b = 0;
+            release_a_idx = txn_b_idx = release_b_idx = -1;
+            for (int i = 0; i < nevents; i++) {
+                if (events[i].cmd == BR_TRANSACTION) {
+                    if (events[i].code == CODE_RETRY_A) saw_a = 1;
+                    if (events[i].code == CODE_RETRY_B) {
+                        saw_b = 1;
+                        if (txn_b_idx < 0) txn_b_idx = i;
+                    }
+                } else if (events[i].cmd == BR_RELEASE) {
+                    if (events[i].ptr == (uint64_t)(uintptr_t)&dw_a) {
+                        released_a++;
+                        if (release_a_idx < 0) release_a_idx = i;
+                    }
+                    if (events[i].ptr == (uint64_t)(uintptr_t)&dw_b) {
+                        released_b++;
+                        if (release_b_idx < 0) release_b_idx = i;
+                    }
+                }
+            }
+            int ordered = release_a_idx >= 0 && txn_b_idx >= 0 && release_b_idx >= 0 &&
+                          release_a_idx < txn_b_idx && txn_b_idx < release_b_idx;
+            if (saw_a && saw_b && released_a == 1 && released_b == 1 && ordered) break;
+            msleep(10);
+        }
+        int ordered = release_a_idx >= 0 && txn_b_idx >= 0 && release_b_idx >= 0 &&
+                      release_a_idx < txn_b_idx && txn_b_idx < release_b_idx;
+        snprintf(detail, sizeof(detail),
+                 "delivered A=%d B=%d, released A=%d B=%d, order A_rel=%d B_txn=%d B_rel=%d",
+                 saw_a, saw_b, released_a, released_b, release_a_idx, txn_b_idx, release_b_idx);
+        check(saw_a && saw_b && released_a == 1 && released_b == 1,
+              "both deferred node releases run exactly once without livelocking the delivery loop",
+              detail);
+        check(ordered,
+              "a ready deferred release runs before a later blocked delivery drains, FIFO", detail);
         free_all_txn_buffers();
         seen_flush(0);
     }

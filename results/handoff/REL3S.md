@@ -1,6 +1,6 @@
 # REL3S — swipe/scroll on the real-ART engine
 
-Branch `rel3s` (base `rel-030` `cec9c358`); **REL3S2** (branch `rel3s2`) finished
+Branch `rel3s` (base `rel-030` `80e13503`); **REL3S2** (branch `rel3s2`) finished
 and ran the ART proof and the scenario steps. Track REL3S of
 `docs/PLAN_2026-11-16.md` (v0.3.0). Feedback entry 9/10
 (`~/.claude/acos-feedback/ACOS_AGENT_FEEDBACK.md`): an agent could not scroll a

@@ -2,14 +2,16 @@ use acos_parcel::{BinderId, Parcel};
 use acos_services::ams::{Extra, IntentFacts, ReceiverFilter};
 use acos_services::module::{ModuleConfig, ModuleRegistry, Profile, SessionModules};
 use acos_services::modules::battery::{
-    ACTION_BATTERY_CHANGED, ACTION_BATTERY_LOW, ACTION_BATTERY_OKAY, ACTION_DEVICE_STORAGE_LOW,
-    ACTION_DEVICE_STORAGE_OK, ACTION_POWER_CONNECTED, ACTION_POWER_DISCONNECTED,
-    BATTERY_HEALTH_GOOD, BATTERY_PLUGGED_AC, BATTERY_PLUGGED_NONE, BATTERY_PROPERTIES_DESCRIPTOR,
+    next_battery_level_low, should_send_battery_low, ACTION_BATTERY_CHANGED, ACTION_BATTERY_LOW,
+    ACTION_BATTERY_OKAY, ACTION_DEVICE_STORAGE_LOW, ACTION_DEVICE_STORAGE_OK,
+    ACTION_POWER_CONNECTED, ACTION_POWER_DISCONNECTED, BATTERY_HEALTH_GOOD,
+    BATTERY_LOW_CLOSE_WARNING_BUMP, BATTERY_LOW_CLOSE_WARNING_LEVEL, BATTERY_LOW_WARNING_LEVEL,
+    BATTERY_PLUGGED_AC, BATTERY_PLUGGED_NONE, BATTERY_PROPERTIES_DESCRIPTOR,
     BATTERY_PROPERTIES_SERVICE, BATTERY_PROPERTY_CAPACITY, BATTERY_PROPERTY_CHARGE_COUNTER,
     BATTERY_PROPERTY_CURRENT_NOW, BATTERY_PROPERTY_STATUS, BATTERY_STATS_DESCRIPTOR,
     BATTERY_STATS_SERVICE, BATTERY_STATUS_CHARGING, BATTERY_STATUS_DISCHARGING,
-    BATTERY_STATUS_FULL, EXTRA_BATTERY_LOW, EXTRA_CHARGE_COUNTER, EXTRA_CHARGING_STATUS,
-    EXTRA_CYCLE_COUNT, EXTRA_HEALTH, EXTRA_INVALID_CHARGER, EXTRA_LEVEL,
+    BATTERY_STATUS_FULL, BATTERY_STATUS_UNKNOWN, EXTRA_BATTERY_LOW, EXTRA_CHARGE_COUNTER,
+    EXTRA_CHARGING_STATUS, EXTRA_CYCLE_COUNT, EXTRA_HEALTH, EXTRA_INVALID_CHARGER, EXTRA_LEVEL,
     EXTRA_MAX_CHARGING_CURRENT, EXTRA_MAX_CHARGING_VOLTAGE, EXTRA_PLUGGED, EXTRA_PRESENT,
     EXTRA_SCALE, EXTRA_STATUS, EXTRA_TEMPERATURE, EXTRA_VOLTAGE, MODULE_ID,
 };
@@ -544,4 +546,202 @@ fn closed_schema_rejects_unknown_args_and_invalid_ranges() {
     reg.attach(&mut bare_host, MODULE_ID, Profile::Scripted, &ModuleConfig::default())
         .unwrap();
     reg.detach(&mut bare_host, MODULE_ID).unwrap();
+}
+
+fn attach_scripted(config: serde_json::Value) -> (ServiceHost, ModuleRegistry) {
+    let mut session = SessionModules::new();
+    session.attach(&[]).expect("attach core");
+    let (mut host, mut registry) = session.into_parts();
+    let cfg = ModuleConfig::from_json(MODULE_ID, &config).expect("battery config");
+    registry
+        .attach_live(&mut host, MODULE_ID, Profile::Scripted, &cfg)
+        .expect("attach system.battery:scripted");
+    (host, registry)
+}
+
+fn set_battery(
+    host: &mut ServiceHost,
+    registry: &mut ModuleRegistry,
+    args: serde_json::Value,
+) -> serde_json::Value {
+    registry
+        .control(host, MODULE_ID, "set", &args)
+        .expect("set battery state")
+}
+
+#[test]
+fn aosp_low_enters_only_unplugged_and_status_known_at_warning_level() {
+    assert_eq!(BATTERY_LOW_WARNING_LEVEL, 20);
+    assert_eq!(BATTERY_LOW_CLOSE_WARNING_BUMP, 5);
+    assert_eq!(BATTERY_LOW_CLOSE_WARNING_LEVEL, 25);
+
+    let (mut host, mut registry) = attach_scripted(json!({}));
+    let at_warning = set_battery(&mut host, &mut registry, json!({"level": 20}));
+    assert_eq!(at_warning["battery_low"], true);
+    assert_eq!(at_warning["sent_low"], true);
+    assert_eq!(
+        at_warning["broadcasts_dispatched"],
+        json!([ACTION_BATTERY_CHANGED, ACTION_BATTERY_LOW])
+    );
+    let sticky = call_register_receiver(&mut host, None, &[ACTION_BATTERY_CHANGED])
+        .expect("sticky low battery intent");
+    assert_eq!(
+        sticky.extras.get(EXTRA_BATTERY_LOW),
+        Some(&Extra::Bool(true))
+    );
+
+    let (mut plugged_host, mut plugged_registry) =
+        attach_scripted(json!({"charging": true, "level": 20}));
+    let plugged_status = plugged_registry
+        .control(&mut plugged_host, MODULE_ID, "status", &serde_json::Value::Null)
+        .expect("status");
+    assert_eq!(plugged_status["battery_low"], false);
+    assert_eq!(plugged_status["sent_low"], false);
+
+    let (mut high_host, mut high_registry) = attach_scripted(json!({}));
+    let above_warning = set_battery(&mut high_host, &mut high_registry, json!({"level": 21}));
+    assert_eq!(above_warning["battery_low"], false);
+    assert_eq!(above_warning["sent_low"], false);
+    assert_eq!(
+        above_warning["broadcasts_dispatched"],
+        json!([ACTION_BATTERY_CHANGED])
+    );
+}
+
+#[test]
+fn aosp_hysteresis_keeps_low_and_withholds_okay_until_close_level() {
+    let (mut host, mut registry) = attach_scripted(json!({}));
+    let low = set_battery(&mut host, &mut registry, json!({"level": 20}));
+    assert_eq!(low["battery_low"], true);
+    assert_eq!(low["sent_low"], true);
+
+    let at_warning_plus_one = set_battery(&mut host, &mut registry, json!({"level": 21}));
+    assert_eq!(at_warning_plus_one["battery_low"], true);
+    assert_eq!(at_warning_plus_one["sent_low"], true);
+    assert_eq!(
+        at_warning_plus_one["broadcasts_dispatched"],
+        json!([ACTION_BATTERY_CHANGED])
+    );
+    let sticky = call_register_receiver(&mut host, None, &[ACTION_BATTERY_CHANGED])
+        .expect("sticky hysteresis intent");
+    assert_eq!(
+        sticky.extras.get(EXTRA_BATTERY_LOW),
+        Some(&Extra::Bool(true))
+    );
+
+    let still_low = set_battery(&mut host, &mut registry, json!({"level": 24}));
+    assert_eq!(still_low["battery_low"], true);
+    assert_eq!(
+        still_low["broadcasts_dispatched"],
+        json!([ACTION_BATTERY_CHANGED])
+    );
+
+    let closed = set_battery(&mut host, &mut registry, json!({"level": 25}));
+    assert_eq!(closed["battery_low"], false);
+    assert_eq!(closed["sent_low"], false);
+    assert_eq!(
+        closed["broadcasts_dispatched"],
+        json!([ACTION_BATTERY_CHANGED, ACTION_BATTERY_OKAY])
+    );
+    let sticky_closed = call_register_receiver(&mut host, None, &[ACTION_BATTERY_CHANGED])
+        .expect("sticky closed low intent");
+    assert_eq!(
+        sticky_closed.extras.get(EXTRA_BATTERY_LOW),
+        Some(&Extra::Bool(false))
+    );
+}
+
+#[test]
+fn aosp_okay_at_close_level_requires_a_previous_low() {
+    let (mut host, mut registry) = attach_scripted(json!({}));
+    let closed_without_low = set_battery(&mut host, &mut registry, json!({"level": 25}));
+    assert_eq!(closed_without_low["battery_low"], false);
+    assert_eq!(closed_without_low["sent_low"], false);
+    assert_eq!(
+        closed_without_low["broadcasts_dispatched"],
+        json!([ACTION_BATTERY_CHANGED])
+    );
+
+    let low = set_battery(&mut host, &mut registry, json!({"level": 10}));
+    assert_eq!(low["battery_low"], true);
+    assert_eq!(low["sent_low"], true);
+    let closed_after_low = set_battery(&mut host, &mut registry, json!({"level": 25}));
+    assert_eq!(closed_after_low["battery_low"], false);
+    assert_eq!(closed_after_low["sent_low"], false);
+    assert_eq!(
+        closed_after_low["broadcasts_dispatched"],
+        json!([ACTION_BATTERY_CHANGED, ACTION_BATTERY_OKAY])
+    );
+}
+
+#[test]
+fn aosp_plug_clears_low_without_okay_and_keeps_sent_low_until_close() {
+    let (mut host, mut registry) = attach_scripted(json!({}));
+    let low = set_battery(&mut host, &mut registry, json!({"level": 20}));
+    assert_eq!(low["battery_low"], true);
+    assert_eq!(low["sent_low"], true);
+
+    let plugged = set_battery(&mut host, &mut registry, json!({"charging": true}));
+    assert_eq!(plugged["charging"], true);
+    assert_eq!(plugged["level"], 20);
+    assert_eq!(plugged["battery_low"], false);
+    assert_eq!(plugged["sent_low"], true);
+    assert_eq!(
+        plugged["broadcasts_dispatched"],
+        json!([ACTION_BATTERY_CHANGED, ACTION_POWER_CONNECTED])
+    );
+    let sticky_plugged = call_register_receiver(&mut host, None, &[ACTION_BATTERY_CHANGED])
+        .expect("sticky plugged intent");
+    assert_eq!(
+        sticky_plugged.extras.get(EXTRA_BATTERY_LOW),
+        Some(&Extra::Bool(true))
+    );
+
+    let still_charging = set_battery(&mut host, &mut registry, json!({"level": 24}));
+    assert_eq!(still_charging["battery_low"], false);
+    assert_eq!(still_charging["sent_low"], true);
+    assert_eq!(
+        still_charging["broadcasts_dispatched"],
+        json!([ACTION_BATTERY_CHANGED])
+    );
+
+    let closed_charging = set_battery(&mut host, &mut registry, json!({"level": 25}));
+    assert_eq!(closed_charging["battery_low"], false);
+    assert_eq!(closed_charging["sent_low"], false);
+    assert_eq!(
+        closed_charging["broadcasts_dispatched"],
+        json!([ACTION_BATTERY_CHANGED, ACTION_BATTERY_OKAY])
+    );
+}
+
+#[test]
+fn aosp_status_unknown_never_enters_low_or_sends_low() {
+    assert!(!next_battery_level_low(
+        false,
+        false,
+        BATTERY_STATUS_UNKNOWN,
+        0,
+        false
+    ));
+    assert!(!next_battery_level_low(
+        false,
+        false,
+        BATTERY_STATUS_UNKNOWN,
+        20,
+        false
+    ));
+    assert!(!should_send_battery_low(
+        false,
+        BATTERY_STATUS_UNKNOWN,
+        10,
+        true,
+        80
+    ));
+    assert!(next_battery_level_low(
+        false,
+        false,
+        BATTERY_STATUS_DISCHARGING,
+        20,
+        false
+    ));
 }

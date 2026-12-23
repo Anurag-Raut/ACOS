@@ -16,7 +16,7 @@ const MODULE: &str = "net.wifi";
 const DESCRIPTOR: &str = "android.net.wifi.IWifiManager";
 
 // ---------------------------------------------------------------------------
-// Wire formats: the image dex is the authority (BRIEF_COMMON wire-format rule)
+// Wire formats: the image dex is the authority (docs/ENGINEERING_POLICY.md)
 // ---------------------------------------------------------------------------
 
 /// Every `writeToParcel` the module emits is a spec row, and every row accounts

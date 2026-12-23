@@ -1,7 +1,7 @@
 # SE2b handoff — SE2's `settle: content` review fixes (branch `settle-se2-content-stable`)
 
 Worktree `/home/user/.paseo/worktrees/3oxa6xao/s3ab`, track SE2b, 2026-11-14.
-Base `7837894` (SE2). Commits: `4ecaea8`, `cd8b644`, `…`.
+Base `7837894` (SE2). Commits: `6570d0b`, `1baf62e`, `…`.
 
 A read-only review of the SE2 landing returned **DO-NOT-MERGE** with nine
 findings. All nine are fixed, each with a test that fails before the fix. One
@@ -84,8 +84,8 @@ navigation settle. Reference scenario wall **3.11 s → 1.33 s**.
 # SE2c — second (fresh) review pass: MERGE-WITH-FIXES, all three fixed
 
 Worktree `/home/user/.t3/worktrees/acos/t3-d41b3b08-5ea0b20149a5a9a9`, branch
-`settle-se2-content-stable`, base `04292df` (SE2b) merged with `main`
-`c517a76`. Scratch `.cache/se2c`, target `.cache/se2c-target`. Same EXPERIMENTS
+`settle-se2-content-stable`, base `24ad968` (SE2b) merged with `main`
+`5988add`. Scratch `.cache/se2c`, target `.cache/se2c-target`. Same EXPERIMENTS
 number: **E13.16c**.
 
 ## 1. Findings, fixes, tests

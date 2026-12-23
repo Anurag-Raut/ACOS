@@ -1,6 +1,6 @@
 # Slice J3a Report: Sticky Broadcast Store + `system.battery` Module
 
-**Branch:** `feat/jobs-j3a-battery` (based on `main` @ `d5a7138f7`)
+**Branch:** `feat/jobs-j3a-battery` (based on `main` @ `54e981440`)
 
 ## Summary
 

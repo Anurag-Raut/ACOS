@@ -4,8 +4,8 @@ This directory holds the executable fixture corpus used to build and
 differentially verify the ACOS Rust DEX/APK tooling.
 
 Everything here is synthetic and authored for ACOS (Apache-2.0); no
-third-party APKs are redistributed. The legacy APKs under
-`/home/user/Work/android-container/helper/build/` are referenced
+third-party APKs are redistributed. Legacy APKs in
+`$ACOS_LEGACY_APK_DIR` are referenced
 read-only by env-gated tests and are never copied into the repo.
 
 ## Layout

@@ -1,6 +1,6 @@
 # WV8 — WebView: module + integrate
 
-Branch `wv8` from `wv7` @ `52af3ead`; `modules` (`a97d71b1`, PIFILLIN, BINDERREF2,
+Branch `wv8` from `wv7` @ `b826decc`; `modules` (`76a340b1`, PIFILLIN, BINDERREF2,
 A11YNATIVE2, NET6) merged in after the merge regression was fixed.
 
 Status: **DONE** — the `webview` module exists and the scenario passes on real ART
@@ -12,11 +12,11 @@ page (pixel check below).
 
 | sha | one line |
 |---|---|
-| `6ccd867f` | one PMS factory, one runtime-permission table (the wv7 merge regression) |
-| `94ef9351` | merge `modules` into the WebView branch (resolutions, both sides kept) |
-| `e2003a64` | the `webview` module (ADR-0029) — provider package + lazy broker at launch |
-| `d08e42e6` | the viewport arms (`useWideViewPort` / `loadWithOverviewMode`), measured |
-| `fee249de` | `webview-probe` passes on ART with the module attached, both viewport arms |
+| `f25d5d99` | one PMS factory, one runtime-permission table (the wv7 merge regression) |
+| `61e9bb23` | merge `modules` into the WebView branch (resolutions, both sides kept) |
+| `373c9e4a` | the `webview` module (ADR-0029) — provider package + lazy broker at launch |
+| `f86833c6` | the viewport arms (`useWideViewPort` / `loadWithOverviewMode`), measured |
+| `8c0e184c` | `webview-probe` passes on ART with the module attached, both viewport arms |
 
 ## 2. The merge regression (fixed first, per the brief)
 
@@ -137,8 +137,8 @@ and the scenario says so.
 | `cargo test -p acos-services` | **PASS** (153 lib + every integration binary, incl. `modnotif2_permissions` 4/4 and the new `webview_module` 6/6 + kit row) | command in §8 |
 | `cargo test -p acos-art` | **PASS** (169 lib + 11 integration binaries) | command in §8 |
 | `cargo test -p acos-webview` | **PASS** (17 lib, `gate_engine`, `gate_lazy` 3, `gate_cost`, `engine_gate`, `engine_bare`, `wv8_viewport` 2 — the engine tests opted in with `ACOS_WEBVIEW_TEST=1`) | command in §8 |
-| `git merge modules`, both sides kept | **DONE** — `94ef9351` (`SessionMain` native lists, `IntentFacts` `mime_type`+`identifier`, `AudioAttributes` + `Location` codecs beside REL3P2's, extra-APK key/annotate call sites) | commit |
-| wv7's broken `acos-runtime` test fixed on the way | `parcelable_java.rs::package_info_arrays_value` was truncated by wv7's own merge (unclosed delimiter, the file did not compile); restored whole | commit `94ef9351` |
+| `git merge modules`, both sides kept | **DONE** — `61e9bb23` (`SessionMain` native lists, `IntentFacts` `mime_type`+`identifier`, `AudioAttributes` + `Location` codecs beside REL3P2's, extra-APK key/annotate call sites) | commit |
+| wv7's broken `acos-runtime` test fixed on the way | `parcelable_java.rs::package_info_arrays_value` was truncated by wv7's own merge (unclosed delimiter, the file did not compile); restored whole | commit `61e9bb23` |
 | `webview-probe` on ART with the module attached by `services:` | **PASS**, 19/19 steps, `verify: pass` | `evidence/pass/verdict.json`, `evidence/pass/steps/`, `evidence/pass/logcat.txt` |
 | pixel check: the WebView region holds the page | **PASS** — region `x0 y420 w900 h560`: 475 colours, 7 158 dark glyph pixels, 33 037 px changed between the first-frame and post-tap captures (WV6 measured 95.9 % dark / 2 colours for the black-region defect) | `evidence/pixels.json`, `evidence/region-A-first.png`, `evidence/region-A-tapped.png`, `evidence/pass/acos-tapped-frame.png` |
 | viewport arms through the guest | **PASS** — `A viewport -> "343x1.00"`, `B viewport#0 -> "640x0.54"`, `B viewport#1 -> "980x0.35"`, `B viewport#2 -> "343x1.00"` | `evidence/pass/logcat.txt` |

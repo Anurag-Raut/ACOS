@@ -39,7 +39,7 @@ use std::os::unix::io::RawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -661,6 +661,8 @@ struct SecondarySpec {
     app_flags: i64,
     /// The `<activity android:configChanges>` bitmask.
     config_changes: u32,
+    /// Per-class `android:theme` table (`class=resourceId`, comma separated).
+    activity_themes: String,
     /// `ApplicationInfo.labelRes` / literal for the application.
     app_label: (u32, String),
     /// `ActivityInfo.labelRes` / literal for the launched activity.
@@ -677,9 +679,15 @@ struct SecondarySpec {
 /// A running secondary process.
 struct SecondaryGuest {
     spec: SecondarySpec,
+    /// Keeps this process's host-only peer socket directory alive.
+    _peer_sock_dir: ShortSocketDir,
     child: std::process::Child,
     cgroup: crate::cgroup::RunCgroup,
     pid: i32,
+    /// U2: the secondary process's own stdin control pipe. The primary guest
+    /// keeps its `guest_stdin`; a secondary owns this writer and closes it when
+    /// the process is reaped, killed or shut down.
+    control: Option<GuestProbeChannel>,
     stdout_eof: Arc<std::sync::atomic::AtomicBool>,
     /// Guest stderr tail (a dead process's reason is evidence).
     stderr: Arc<std::sync::Mutex<TailBuffer>>,
@@ -711,9 +719,8 @@ struct SecondaryShared {
     /// Session socket directory (bound at `/dev/socket`; both guests share it,
     /// so both write to the same logd).
     sockets: PathBuf,
-    /// The peer socket file (bound at `/data/acos-launch.sock`); every guest
-    /// connects to the **same** peer.
-    sock: PathBuf,
+    /// Shared registry of per-process authorized peer listeners.
+    listeners: acos_binder_peer::AuthorizedListeners,
     /// Static-RRO idmaps (guest paths, `,`-separated; empty = none).
     overlays: String,
     /// Resume budget forwarded to the guest (W27).
@@ -734,15 +741,25 @@ struct SecondaryShared {
     /// Value to forward as `ACOS_ART_KEYSTORE` (from `security.keystore` module
     /// spec or legacy env fallback when the module spec omits it).
     keystore_env: Option<String>,
+    /// U2: the session identity bound to secondary probe samples and rotate
+    /// acknowledgements.
+    control_session: String,
+    /// U3: current display rotation a late-spawned process boots at.
+    rotation: Arc<AtomicU8>,
     media_shim: Option<PathBuf>,
     media_session_props: Option<PathBuf>,
     app_data: PathBuf,
     net_session: Option<String>,
     net_join_token_file: Option<PathBuf>,
     net_join_token_cache: Arc<Mutex<Option<String>>>,
+    relay_root: PathBuf,
 }
 
 impl SecondaryShared {
+    fn relay_dir(&self, tag: u32) -> PathBuf {
+        self.relay_root.join(format!("tag-{tag}"))
+    }
+
     fn load_join_token(&self) -> Result<String> {
         if let Some(token) = self
             .net_join_token_cache
@@ -821,12 +838,16 @@ impl SecondaryShared {
         spec: &SecondarySpec,
         app_meta: &str,
         providers: &str,
+        peer_sock: &Path,
     ) -> Result<std::process::Command> {
         let mut sb = self.root.sandbox();
         if let Some(image) = &self.image {
             sb.with_image(Some(image.clone()));
         }
         sb.run_root(&spec.run_root);
+        let relay_dir = self.relay_dir(spec.tag);
+        crate::secure_private_dir(&relay_dir).map_err(Error::Io)?;
+        sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(&relay_dir)));
         sb.app_data(&self.app_data);
         // UID: this process carries **its package's** uid (AOSP allocates one
         // per installed package), not the session's. A spawn whose package has
@@ -866,7 +887,7 @@ impl SecondaryShared {
         // The **same** sockets directory as the primary (both guests write to
         // the session's logd) and the **same** peer socket file.
         sb.rw_bind(&self.sockets, "/dev/socket");
-        sb.rw_bind(&self.sock, "/data/acos-launch.sock");
+        sb.rw_bind(peer_sock, "/data/acos-launch.sock");
         if self.media_shim.is_some() {
             sb.env(
                 "LD_PRELOAD",
@@ -886,6 +907,8 @@ impl SecondaryShared {
         // delivery to it (and only to it).
         sb.env("ACOS_PROCESS_TAG", &spec.tag.to_string());
         sb.env("ACOS_PROCESS_NAME", &spec.package);
+        sb.env("ACOS_CONTROL_SESSION", &self.control_session);
+        sb.env("ACOS_CONTROL_GENERATION", &spec.instance.to_string());
         // CR1FIX2 #3: test-only seam, a splash-style fixture waits this long between
         // `super.onCreate()` and `finish()`. Unset in normal runs (no delay).
         if let Ok(v) = std::env::var("ACOS_TEST_FINISH_DELAY_MS") {
@@ -901,9 +924,14 @@ impl SecondaryShared {
         }
         sb.env("ACOSLAUNCH_SCREEN_LAYOUT", &self.screen_layout.to_string());
         sb.env(
+            "ACOSLAUNCH_INITIAL_ROTATION",
+            &self.rotation.load(Ordering::Relaxed).to_string(),
+        );
+        sb.env(
             "ACOSLAUNCH_CONFIG_CHANGES",
             &spec.config_changes.to_string(),
         );
+        sb.env("ACOSLAUNCH_ACTIVITY_THEMES", &spec.activity_themes);
         sb.env("ACOS_ANIMATIONS", self.animations);
         sb.env("ACOSLAUNCH_THEME", self.theme);
         if !app_meta.is_empty() {
@@ -932,6 +960,25 @@ impl SecondaryShared {
     }
 }
 
+/// Per-class `android:theme` table for the guest's `ActivityInfo.theme`:
+/// `class=resourceId` pairs from the parsed manifest. Declared activities with
+/// no theme stay `class=0` so `ActivityInfo.getThemeResource()` falls back to
+/// `ApplicationInfo.theme`; a launcher alias adds its component under the
+/// target's theme.
+fn activity_theme_table(
+    launcher: &acos_services::manifest_resolve::LauncherActivity,
+) -> String {
+    let mut entries = launcher.activity_themes.clone();
+    if !entries.iter().any(|(class, _)| class == &launcher.component) {
+        entries.push((launcher.component.clone(), launcher.theme));
+    }
+    entries
+        .iter()
+        .map(|(class, theme)| format!("{class}={theme}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// True when a raw `ACOS_ART_KEYSTORE` value enables `SoftwareKeyStore` in the
 /// guest (`LaunchMain.java` accepts `on`, `1`, or `software`, case-insensitive).
 fn keystore_env_enables_software(raw: &str) -> bool {
@@ -942,11 +989,14 @@ fn keystore_env_enables_software(raw: &str) -> bool {
 /// Reconcile an inherited `ACOS_ART_KEYSTORE` environment variable into the
 /// effective module spec list before attachment and report collection.
 ///
-/// When `specs` omits `security.keystore` and `inherited` enables the guest
-/// provider (`on`, `1`, `software`), appends `security.keystore` with
-/// `Profile::Real` so the module registry, launch reply, and `status` control
-/// agree with guest availability. Explicit specs (including `profile: off`) are
-/// preserved untouched.
+/// When `specs` omits `security.keystore`, an inherited enabling value
+/// (`on`, `1`, `software`) appends `Profile::Real` so the module registry,
+/// launch reply, and `status` control agree with guest availability. Any other
+/// non-empty inherited value (for example `off`, `0`, `false` or an unknown
+/// value) appends `Profile::Off`, so the host installs no `acos.keystore`
+/// lightweight first-use node and the guest keeps the honest diagnostic-off
+/// path. A blank or absent variable leaves the omitted default: the
+/// lightweight first-use hook. Explicit specs always win untouched.
 fn reconcile_inherited_keystore_module(
     specs: &mut Vec<acos_services::module::ModuleSpec>,
     inherited: Option<&str>,
@@ -955,18 +1005,27 @@ fn reconcile_inherited_keystore_module(
     if acos_services::modules::keystore::requested_profile(specs).is_some() {
         return;
     }
-    if inherited.is_some_and(keystore_env_enables_software) {
-        specs.push(ModuleSpec {
-            id: acos_services::modules::keystore::MODULE_ID.to_string(),
-            profile: Profile::Real,
-            config: ModuleConfig::default(),
-            auto: None,
-        });
-    }
+    let Some(value) = inherited.map(str::trim).filter(|value| !value.is_empty()) else {
+        return;
+    };
+    let profile = if keystore_env_enables_software(value) {
+        Profile::Real
+    } else {
+        Profile::Off
+    };
+    specs.push(ModuleSpec {
+        id: acos_services::modules::keystore::MODULE_ID.to_string(),
+        profile,
+        config: ModuleConfig::default(),
+        auto: None,
+    });
 }
 
 /// Resolve the guest `ACOS_ART_KEYSTORE` env value from the session's module
-/// specs, preserving explicit `off` override over any inherited host variable.
+/// specs: `real` -> `on` (eager provider), explicit `off` -> `off` (diagnostic
+/// off provider, overriding any inherited variable), omitted default ->
+/// `None` (the guest's lightweight first-use provider hook, unless an inherited
+/// legacy value is forwarded).
 fn resolve_keystore_env(
     specs: &[acos_services::module::ModuleSpec],
     inherited: Option<&str>,
@@ -974,7 +1033,7 @@ fn resolve_keystore_env(
     use acos_services::module::Profile;
     match acos_services::modules::keystore::requested_profile(specs) {
         Some(Profile::Real) => Some("on".to_string()),
-        Some(_) => None,
+        Some(_) => Some("off".to_string()),
         None => inherited
             .map(str::trim)
             .filter(|v| !v.is_empty())
@@ -1004,12 +1063,41 @@ fn spawn_secondary(
     // A respawn reuses the tag's tree: a result left for the dead instance must
     // never reach the new one.
     remove_stale_results(&secondary_staging(&spec.run_root))?;
-    let mut cmd = shared.command(spec, app_meta, providers)?;
+    let Some(uid) = spec.uid else {
+        return Err(Error::Layout(format!(
+            "process tag {}: the package manager allocated no uid for {}",
+            spec.tag, spec.package
+        )));
+    };
+    // Each process gets its own host-only listener, mounted alone at
+    // `/data/acos-launch.sock` in that process's sandbox.
+    let peer_sock_dir = ShortSocketDir::new_named("peer").map_err(Error::Io)?;
+    let peer_sock = peer_sock_dir
+        .0
+        .join(format!("peer-tag-{}.sock", spec.tag));
+    let listener = listen(&peer_sock.to_string_lossy()).map_err(Error::Io)?;
+    unsafe {
+        let flags = libc::fcntl(listener, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(listener, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            let e = std::io::Error::last_os_error();
+            libc::close(listener);
+            return Err(Error::Io(e));
+        }
+    }
+    let mut cmd = shared.command(spec, app_meta, providers, &peer_sock)?;
     let argv = format!("{cmd:?}");
+    let relay_pid_file = crate::spike_net::relay_arm_active()
+        .then(|| crate::spike_net::guest_pid_file(&shared.relay_dir(spec.tag)));
+    if let Some(path) = &relay_pid_file {
+        if let Err(error) = remove_stale_guest_pid(path) {
+            unsafe { libc::close(listener) };
+            return Err(error);
+        }
+    }
     let scope_info = std::fs::canonicalize(&spec.run_root)
         .unwrap_or_else(|_| spec.run_root.clone())
         .join("cgroup");
-    let (mut child, cgroup) = crate::cgroup::spawn_scoped(
+    let spawn_result = crate::cgroup::spawn_scoped(
         crate::cgroup::MemoryLimits::from_env()?,
         scope_info,
         &cmd,
@@ -1039,12 +1127,41 @@ fn spawn_secondary(
                 });
             }
             c.process_group(0);
-            c.stdin(Stdio::null())
+            c.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
         },
-    )?;
+    );
+    let (mut child, cgroup) = match spawn_result {
+        Ok(value) => value,
+        Err(error) => {
+            unsafe { libc::close(listener) };
+            return Err(error);
+        }
+    };
+    let listener_pid = if let Some(path) = &relay_pid_file {
+        match wait_guest_pid(&mut child, path) {
+            Ok(pid) => pid,
+            Err(error) => {
+                unsafe { libc::close(listener) };
+                cgroup.kill();
+                return Err(error);
+            }
+        }
+    } else {
+        child.id() as i32
+    };
     let pid = child.id() as i32;
+    shared.listeners.register(
+        listener,
+        spec.tag,
+        spec.package.clone(),
+        uid as u32,
+        Some(listener_pid),
+    );
+    // U2: the secondary's stdin is its owned control channel. Keep the writer
+    // here; it is closed explicitly when this process exits or is killed.
+    let control = child.stdin.take().map(GuestProbeChannel::pipe);
     let stdout_eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Both streams are drained for the process's whole life: a guest that
     // prints must never block on a full pipe, and its probe lines
@@ -1080,9 +1197,11 @@ fn spawn_secondary(
     );
     Ok(SecondaryGuest {
         spec: spec.clone(),
+        _peer_sock_dir: peer_sock_dir,
         child,
         cgroup,
         pid,
+        control,
         stdout_eof,
         stderr: stderr_sink,
         argv: vec![argv],
@@ -1180,6 +1299,10 @@ fn build_secondary_spec(
         config_changes: launcher
             .as_ref()
             .map_or(0, |l| l.config_changes.max(0) as u32),
+        activity_themes: launcher
+            .as_ref()
+            .map(activity_theme_table)
+            .unwrap_or_default(),
         app_label: labels
             .as_ref()
             .map(|l| {
@@ -1321,6 +1444,7 @@ impl SecondaryPool {
                     guest.cgroup.kill();
                     let _ = guest.child.kill();
                     let _ = guest.child.wait();
+                    drop(guest.control.take());
                     self.atms
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1343,6 +1467,7 @@ impl SecondaryPool {
                 guest.cgroup.kill();
                 let _ = guest.child.kill();
                 let _ = guest.child.wait();
+                drop(guest.control.take());
                 self.atms
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1597,6 +1722,7 @@ impl SecondaryPool {
             guest.cgroup.kill();
             let _ = guest.child.kill();
             let _ = guest.child.wait();
+            drop(guest.control.take());
             // MPROC7: the launcher killed it, so the launcher removes the
             // activity manager's `ProcessRecord` (the peer will also observe the
             // socket close, but the table must not depend on that).
@@ -1625,6 +1751,67 @@ impl SecondaryPool {
         killed
     }
 
+    /// U4: stop a secondary guest that stayed alive at an old rotation while
+    /// it had no live Activity. The next launch must boot at the restored
+    /// Session rotation instead of reusing the guest's stale rotation state.
+    fn kill_stale_idle_rotation(
+        &mut self,
+        live: &acos_services::registry::LiveHandles,
+        probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+        rotation: u8,
+    ) -> Vec<serde_json::Value> {
+        let rotation = rotation % 4;
+        let stale: Vec<(u32, String, i32)> = {
+            let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+            self.guests
+                .iter()
+                .filter_map(|(tag, guest)| {
+                    let live_activity = atms.activities.iter().any(|record| {
+                        acos_services::atms::process_tag_of(record.token) == *tag
+                            && !record.finished
+                            && record.lifecycle
+                                != acos_services::atms::ActivityLifecycle::Destroyed
+                    });
+                    if live_activity {
+                        return None;
+                    }
+                    let guest_rotation = process_probe_sample(probe_state, *tag)
+                        .and_then(|sample| sample.rotation)?;
+                    (guest_rotation != rotation)
+                        .then(|| (*tag, guest.spec.package.clone(), guest.pid))
+                })
+                .collect()
+        };
+        let mut killed = Vec::new();
+        for (tag, package, pid) in stale {
+            let Some(mut guest) = self.guests.remove(&tag) else {
+                continue;
+            };
+            guest.cgroup.kill();
+            let _ = guest.child.kill();
+            let _ = guest.child.wait();
+            drop(guest.control.take());
+            self.atms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .process_died(tag);
+            let record = serde_json::json!({
+                "tag": tag,
+                "package": package,
+                "pid": pid,
+                "reason": "orientation-stale",
+                "rotation": rotation,
+            });
+            eprintln!(
+                "acos-art: launch: stale rotation kill tag={tag} ({package}, pid {pid}) at rotation {rotation}"
+            );
+            self.records.push(record.clone());
+            self.kills.push(record.clone());
+            killed.push(record);
+        }
+        killed
+    }
+
     /// Reap a process that ended by itself and record why (a secondary guest
     /// that crashed must be visible, never mistaken for a running one).
     fn reap(&mut self, probe_state: &Arc<std::sync::Mutex<ProbeState>>) -> Vec<serde_json::Value> {
@@ -1633,6 +1820,8 @@ impl SecondaryPool {
         for (tag, guest) in &mut self.guests {
             match guest.child.try_wait() {
                 Ok(Some(status)) => {
+                    // U2: an exited process cannot receive control commands.
+                    drop(guest.control.take());
                     let stderr = guest.stderr.lock().map(|b| b.to_text()).unwrap_or_default();
                     let deadline = Instant::now() + Duration::from_millis(500);
                     let guest_crash = loop {
@@ -1724,6 +1913,7 @@ impl SecondaryPool {
             guest.cgroup.kill();
             let _ = guest.child.kill();
             let _ = guest.child.wait();
+            drop(guest.control.take());
             eprintln!("acos-art: launch: secondary process tag={tag} stopped (session end)");
         }
     }
@@ -1765,6 +1955,20 @@ fn provider_spec_of(state: &acos_services::pms::PmsState) -> String {
 /// The per-session half of [`launch`].///
 /// `prebuilt` is `Some` only in a child of the ZM2 host template: the child
 /// installs its own APK into its private CoW copy of that empty service graph.
+/// Removes a plain launch's temporary keystore vault when the launch returns,
+/// including paths that retain the run tree for a guest crash.
+struct KeystoreVaultGuard {
+    path: Option<PathBuf>,
+}
+
+impl Drop for KeystoreVaultGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = crate::session_data::remove_tree(&path);
+        }
+    }
+}
+
 pub(crate) fn launch_session(
     root: &ArtRoot,
     opts: &LaunchOpts,
@@ -1811,12 +2015,16 @@ pub(crate) fn launch_session(
         Some(d) => root.run_dir_at(&d.join("run"), "launch")?,
         None => root.new_run_dir("launch")?,
     };
-    let app_data = match std::env::var_os(ENV_APP_DATA_DIR).map(PathBuf::from) {
-        Some(path) if !path.as_os_str().is_empty() => {
-            crate::session_data::validate_owned_private_root(&path)?;
-            path
+    let app_data_from_env = match std::env::var_os(ENV_APP_DATA_DIR).map(PathBuf::from) {
+        Some(path) if !path.as_os_str().is_empty() => Some(path),
+        _ => None,
+    };
+    let app_data = match &app_data_from_env {
+        Some(path) => {
+            crate::session_data::validate_owned_private_root(path)?;
+            path.clone()
         }
-        _ => {
+        None => {
             let path = run.dir("app-data");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
             crate::session_data::validate_owned_private_root(&path)?;
@@ -1849,6 +2057,33 @@ pub(crate) fn launch_session(
     let source_apk = acos_services::apk_facts::open_shared(&opts.apk)
         .map_err(|e| Error::Layout(format!("app APK: open {}: {e}", opts.apk.display())))?;
     acos_services::modules::auto_attach::auto_attach_specs(&source_apk, &mut module_specs);
+    // K2A/K4: `security.keystore:real` (and the omitted default's first-use
+    // hook) gets a Session-private host vault outside every guest bind mount.
+    // A Session-managed app-data path owns its vault through `SessionData`; a
+    // plain run keeps the vault as a sibling of the run tree (never inside
+    // crash retention) and removes it on every launch return. The path is
+    // computed without creating anything: omitted default creates zero vault
+    // work until the first real transaction. Explicit `off` gets no path and
+    // no host `acos.keystore` node. The launcher always overwrites any
+    // requested path in explicit specs.
+    let keystore_vault = if !acos_services::modules::keystore::explicit_off(&module_specs) {
+        let base = app_data_from_env
+            .as_deref()
+            .unwrap_or_else(|| run.path());
+        let vault = crate::session_data::keystore_vault_root_for(base);
+        acos_services::modules::keystore::inject_vault_dir(&mut module_specs, &vault)
+            .map_err(|error| Error::Layout(format!("services: {error}")))?;
+        Some(vault)
+    } else {
+        None
+    };
+    let _keystore_vault_guard = KeystoreVaultGuard {
+        path: if app_data_from_env.is_none() {
+            keystore_vault.clone()
+        } else {
+            None
+        },
+    };
     // WV8: the `webview` module owns the session's WebView socket and the
     // provider package. With it `off` (the default) neither exists, which is
     // Android's own "no WebView provider" path: no `com.android.webview` in the
@@ -2263,8 +2498,30 @@ pub(crate) fn launch_session(
     crate::stage("props-logd");
 
     // --- peer (in-process, real ServiceHost) -------------------------------
-    let sock = sockets.0.join("peer.sock");
+    // Direct launches use a host-only directory per process and mount only
+    // that process's socket file at `/data/acos-launch.sock`. A zygote session
+    // keeps its primary listener in its own private sibling directory
+    // (`<session>/peer`), never inside `sock/` which secondary processes
+    // mount at `/dev/socket`.
+    let direct_peer_sock_dir = if session_dir.is_some() {
+        None
+    } else {
+        Some(ShortSocketDir::new_named("peer").map_err(Error::Io)?)
+    };
+    let session_peer_sock_dir = match &session_dir {
+        Some(dir) => Some(
+            ShortSocketDir::at(&dir.join("peer")).map_err(Error::Io)?,
+        ),
+        None => None,
+    };
+    let sock = match (&session_peer_sock_dir, &direct_peer_sock_dir) {
+        (Some(dir), _) => dir.0.join("peer.sock"),
+        (None, Some(dir)) => dir.0.join("peer-tag-0.sock"),
+        (None, None) => return Err(Error::Layout("missing peer socket directory".into())),
+    };
     let _ = fs::remove_file(&sock);
+    let authorized_listeners =
+        acos_binder_peer::AuthorizedListeners::new().map_err(Error::Io)?;
     let listener = listen(&sock.to_string_lossy()).map_err(Error::Io)?;
     // A guest that dies before connecting (fail-closed guard, SIGSYS audit)
     // leaves a blocking `accept()` with no peer to finish it. Make the listener
@@ -2308,6 +2565,7 @@ pub(crate) fn launch_session(
         }
         None => acos_services::module::SessionModules::new(),
     };
+    session_modules.set_keystore_vault(keystore_vault.clone());
     session_modules
         .attach(&module_specs)
         .map_err(|error| Error::Layout(format!("services: {error}")))?;
@@ -2465,6 +2723,16 @@ pub(crate) fn launch_session(
     };
     let (peer_host, live, peer_registry, primary_uid, primary_internet, session_has_home) =
         live_handles;
+    {
+        let wms = Arc::clone(&live.wms);
+        let input = live.input.clone();
+        live.atms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_process_death_hook(Arc::new(move |_tag| {
+                reconcile_dead_window_input(&wms, &input);
+            }));
+    }
     live.wms
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2493,6 +2761,21 @@ pub(crate) fn launch_session(
     let settle_change = Arc::new(ProbeWake::default());
     let settle_change_for_peer = Arc::clone(&settle_change);
     let prompts_for_peer = Arc::clone(&live.prompts);
+    let shared_rotation = Arc::new(AtomicU8::new(
+        live.wms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .display()
+            .rotation
+            % 4,
+    ));
+    let shared_rotation_for_serve = Arc::clone(&shared_rotation);
+    let orientation_queue_for_peer = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.orientation_targets)
+    };
+    let (orientation_tx, orientation_rx) = mpsc::sync_channel::<()>(1);
+    let listeners_for_peer = authorized_listeners.clone();
     let peer_thread = std::thread::spawn(move || {
         let summary = (|| -> std::io::Result<PeerSummary> {
             // The real ServiceHost, with its package manager pointed at the APK
@@ -2500,6 +2783,7 @@ pub(crate) fn launch_session(
             // `getApplicationInfo` and must get the real package, not the
             // hello-views fixture (and never a fabricated null).
             let mut peer = Peer::with_host(peer_host, Some(peer_log));
+            peer.set_enforce_authorized_processes(true);
             let mut peer_registry = peer_registry;
             // MPROC2 step 3a + ADR-0029 item 4 in one loop: the session serves N
             // tagged driver connections (one per app process) and the launcher's
@@ -2589,6 +2873,13 @@ pub(crate) fn launch_session(
             let last_live_prompt_seq = std::sync::atomic::AtomicU64::new(0);
             let notify_settle = || {
                 settle_change_for_peer.notify();
+                if !orientation_queue_for_peer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+                {
+                    let _ = orientation_tx.try_send(());
+                }
                 if let Some(view) = LIVE_VIEW.get() {
                     if view.has_subscribers() {
                         let last = last_live_prompt_seq.load(std::sync::atomic::Ordering::Relaxed);
@@ -2613,9 +2904,9 @@ pub(crate) fn launch_session(
                     }
                 }
             };
-            let served = acos_binder_peer::serve::serve_with_control(
+            let served = acos_binder_peer::serve::serve_with_authorized_listeners(
                 &mut peer,
-                listener,
+                listeners_for_peer,
                 &peer_stop,
                 Some(&mut sink),
                 Some(control_wake_fd),
@@ -2900,10 +3191,50 @@ pub(crate) fn launch_session(
             v
         }
     };
+    let net_session_id =
+        std::env::var(crate::spike_net::SESSION_ID_ENV).ok().filter(|id| !id.is_empty());
+    // U2: every guest of this session receives the same control session id.
+    // Without a published id, use a launcher-local fallback that still differs
+    // across sessions.
+    let control_session = net_session_id
+        .clone()
+        .unwrap_or_else(|| format!("launch-{}", std::process::id()));
     // Z4 research seam: publish this session's contract for the zygote. The
     // directory already exists (the driver prepared it); the guest argv is one
     // argument per line (the 15 production arguments).
     if let Some(dir) = &session_dir {
+        let Some(uid) = primary_uid else {
+            return Err(Error::Layout(format!(
+                "session primary package {package} has no package-manager uid"
+            )));
+        };
+        authorized_listeners.register(listener, 0, package.clone(), uid, None);
+        // Host Zygote primary binding: the keeper writes the forked child PID
+        // only after `spawn`; this watcher reads the private `expected_pid`
+        // file, updates the listener atomically, and acknowledges before the
+        // host publishes `binds` (which is what lets the child continue toward
+        // its peer connection). No connection can be admitted before this.
+        let expected_path = dir.join("expected_pid");
+        let ack_path = dir.join("expected_pid.ack");
+        let ack_tmp = dir.join("expected_pid.ack.tmp");
+        let _ = fs::remove_file(&expected_path);
+        let _ = fs::remove_file(&ack_path);
+        let watch_listeners = authorized_listeners.clone();
+        let watch_stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !watch_stop.load(Ordering::Acquire) {
+                if let PrivatePid::Valid(pid) = read_private_pid_file(&expected_path) {
+                    if watch_listeners.bind_expected_pid(0, pid) {
+                        let tmp = ack_tmp.clone();
+                        if write_private_file(&tmp, format!("{pid}\n").as_bytes()).is_ok() {
+                            let _ = fs::rename(&tmp, &ack_path);
+                        }
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
         write_zygote_session(
             dir,
             &run,
@@ -2913,6 +3244,7 @@ pub(crate) fn launch_session(
             &out,
             &package,
             &guest_args,
+            &control_session,
         )?;
     }
     // MPROC4 step 3b: one `SecondarySpec` per installed extra package. These
@@ -2925,11 +3257,9 @@ pub(crate) fn launch_session(
         secondary_specs.push(build_secondary_spec(tag, extra, run.path(), &out));
     }
     let keystore_env = resolve_keystore_env(&module_specs, inherited_keystore.as_deref());
-    let net_session_id =
-        std::env::var(crate::spike_net::SESSION_ID_ENV).ok().filter(|id| !id.is_empty());
     let net_join_token_file = net_session_id
         .as_ref()
-        .map(|_| run.path().join("session/net-join.token"));
+        .map(|_| crate::spike_net::join_token_file(run.relay_dir()));
     let secondary_shared = SecondaryShared {
         root: root.clone(),
         image: boot_image.as_ref().map(|image| image.dir.clone()),
@@ -2939,7 +3269,7 @@ pub(crate) fn launch_session(
         gralloc: shims.gralloc.clone(),
         native_lib_root: native_lib_root.clone(),
         sockets: sockets.0.clone(),
-        sock: sock.clone(),
+        listeners: authorized_listeners.clone(),
         overlays: overlays.guest_arg(),
         resume_ms,
         geometry: [
@@ -2957,12 +3287,15 @@ pub(crate) fn launch_session(
             .chain(extras.iter().map(|e| (e.staged.clone(), e.guest_path.clone())))
             .collect(),
         keystore_env: keystore_env.clone(),
+        control_session: control_session.clone(),
+        rotation: Arc::clone(&shared_rotation),
         media_shim: media_shim.clone(),
         media_session_props: media_session_props.clone(),
         app_data: app_data.clone(),
         net_session: net_session_id.clone(),
         net_join_token_file: net_join_token_file.clone(),
         net_join_token_cache: Arc::new(Mutex::new(None)),
+        relay_root: run.relay_dir().to_path_buf(),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -2986,6 +3319,7 @@ pub(crate) fn launch_session(
         sb.with_image(Some(image.dir.clone()));
     }
     sb.run_root(run.path());
+    sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(run.relay_dir())));
     sb.app_data(&app_data);
     // UID: this guest runs as the launched package's uid (AOSP: one uid per
     // installed package, shared by that package's processes). The secondary
@@ -3111,6 +3445,8 @@ pub(crate) fn launch_session(
     // (`spawn <tag>`), never from this env.
     sb.env("ACOS_PROCESS_TAG", "0");
     sb.env("ACOS_PROCESS_NAME", &package);
+    sb.env("ACOS_CONTROL_SESSION", &control_session);
+    sb.env("ACOS_CONTROL_GENERATION", "0");
     sb.env("ACOSLAUNCH_RESUME_MS", &resume_ms.to_string());
     // LAUNCHEXTRAS: the host-built Intent bytes, unmarshalled by the guest's
     // first `LaunchActivityItem` (never rebuilt there from loose fields).
@@ -3170,6 +3506,10 @@ pub(crate) fn launch_session(
         "ACOSLAUNCH_SCREEN_LAYOUT",
         &acos_services::wms::REFERENCE_SCREEN_LAYOUT.to_string(),
     );
+    sb.env(
+        "ACOSLAUNCH_INITIAL_ROTATION",
+        &shared_rotation.load(Ordering::Relaxed).to_string(),
+    );
     // ROT2: the Activity's `android:configChanges` bitmask, resolved from the
     // binary manifest the way `PackageParser.getActivityConfigChanges` builds it
     // (declared bits + the forced `CONFIG_MCC|CONFIG_MNC`). `LaunchMain` puts it
@@ -3196,6 +3536,11 @@ pub(crate) fn launch_session(
         })
         .unwrap_or_default();
     sb.env("ACOSLAUNCH_ACTIVITY_CONFIG_CHANGES", &activity_config_changes);
+    let activity_themes = launcher
+        .as_ref()
+        .map(activity_theme_table)
+        .unwrap_or_default();
+    sb.env("ACOSLAUNCH_ACTIVITY_THEMES", &activity_themes);
     if std::env::var_os("E3G_DEBUG").is_some() {
         sb.env("E3G_DEBUG", "1");
     }
@@ -3370,11 +3715,13 @@ pub(crate) fn launch_session(
     // scale beyond the app-side animator scale.
     sb.env("ACOS_ANIMATIONS", opts.animations.as_str());
     sb.env("ACOSLAUNCH_THEME", theme);
-    // K5 / ADR-0029 `security.keystore`: `real` enables the software
-    // AndroidKeyStore JCA provider (`ACOS_ART_KEYSTORE=on`); explicit `off`
-    // suppresses any inherited host env; omitting the module preserves legacy
-    // `ACOS_ART_KEYSTORE` env compatibility and defaults to `off` (honest
-    // `AndroidKeyStore not found` + diagnostic log breadcrumb).
+    // K5 / K4 / ADR-0029 `security.keystore`: `real` enables the software
+    // AndroidKeyStore JCA provider eagerly (`ACOS_ART_KEYSTORE=on`); explicit
+    // `off` forwards `off` (diagnostic-off provider) and suppresses inherited
+    // host env; omitting the module leaves the variable unset so the guest
+    // installs only the lightweight first-use provider hook (honest
+    // `AndroidKeyStore not found` until a real authenticated use attaches the
+    // module). An inherited legacy non-empty value is forwarded as before.
     if let Some(v) = &keystore_env {
         sb.env(acos_services::modules::keystore::KEYSTORE_ENV, v);
     }
@@ -3425,6 +3772,11 @@ pub(crate) fn launch_session(
         (Some(_), None) => sb.command("/system/bin/sleep", &["1800".to_string()])?,
         _ => sb.command(dalvik, &argv)?,
     };
+    let relay_pid_file = crate::spike_net::relay_arm_active()
+        .then(|| crate::spike_net::guest_pid_file(run.relay_dir()));
+    if let Some(path) = &relay_pid_file {
+        remove_stale_guest_pid(path)?;
+    }
     crate::stage("guest-exec");
     let started = Instant::now();
     // S5: a proven memory/pids cgroup scope, and the guest seccomp filter
@@ -3476,6 +3828,25 @@ pub(crate) fn launch_session(
         },
     )?;
     let pid = child.id() as i32;
+    if session_dir.is_none() {
+        let Some(uid) = primary_uid else {
+            return Err(Error::Layout(format!(
+                "primary package {package} has no package-manager uid"
+            )));
+        };
+        let listener_pid = if let Some(path) = &relay_pid_file {
+            match wait_guest_pid(&mut child, path) {
+                Ok(pid) => pid,
+                Err(error) => {
+                    cgroup.kill();
+                    return Err(error);
+                }
+            }
+        } else {
+            pid
+        };
+        authorized_listeners.register(listener, 0, package.clone(), uid, Some(listener_pid));
+    }
     crate::stage("guest-spawned");
     // Bounded capture (R1): a guest that loops on printf costs at most the cap.
     let cap = stream_cap_from_env();
@@ -3487,8 +3858,9 @@ pub(crate) fn launch_session(
     // `top_process` Arc nothing ever writes. Every session then served the
     // primary process's sample, so a cross-process launch (`mproc3`) never saw
     // the second process's window and its log/probe lines looked absent.
-    let probe_state = Arc::new(std::sync::Mutex::new(ProbeState::for_session(
+    let probe_state = Arc::new(std::sync::Mutex::new(ProbeState::for_session_with_id(
         Arc::clone(&live.top_process),
+        control_session,
     )));
     // PERF4: the probe state uses the wake the peer thread already signals, so
     // one condvar covers both fact sources (a parsed guest sample and an applied
@@ -3622,6 +3994,9 @@ pub(crate) fn launch_session(
             // MPROC4 step 3b: the session's secondary processes.
             &mut secondary_pool,
             spawn_rx,
+            // U3: the shared display rotation and orientation request wake.
+            shared_rotation_for_serve,
+            orientation_rx,
             // MPROC5c: the idle kill's timeout (`0` disables it).
             Duration::from_secs(opts.idle_kill_secs),
         );
@@ -4310,7 +4685,7 @@ struct ClearTextOutcome {
     error: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct ProbeSample {
     seq: u64,
     tree: serde_json::Value,
@@ -4320,6 +4695,11 @@ struct ProbeSample {
     /// for a fast tree only when this is at least the generation that was
     /// current when the request started (P3b invalidation rule).
     generation: u64,
+    /// U2: guest-emitted process identity. `None` for legacy lines that did not
+    /// carry the fields.
+    session: Option<String>,
+    process_tag: Option<u32>,
+    process_generation: Option<u64>,
     /// P11 event mode: guest wall clock of the last draw and its ordinal. The
     /// host binds a settled sample to a draw at/after the gesture publish and
     /// requires the sample to stay on the same draw for one confirmation
@@ -4336,12 +4716,25 @@ struct ProbeSample {
     /// destroyed and no window root is attached (`settle.window_gone`). The
     /// tree of such a sample is an empty window forest.
     window_gone: bool,
+    /// The sampled windows and their own draw state, for [`sample_bind_block`].
+    /// `None` when the guest did not report them.
+    windows: Option<acos_services::window_bind::SampledWindows>,
     /// P12: the guest's applied animation state (`None` if it did not report).
     animations_on: Option<bool>,
     /// CR1FIX #20: the guest's `window_cmd` counters at the START of this
     /// sample's tree walk: host WINDOW commands it has finished processing, and
     /// how many of those failed. `None` when the guest did not report.
     window_cmd: Option<WindowCmdCounters>,
+    time_cmd: Option<GuestCmdCounters>,
+    /// The guest's finished/failed LOCALE, DENSITY and THEME command counters.
+    locale_cmd: Option<GuestCmdCounters>,
+    density_cmd: Option<GuestCmdCounters>,
+    theme_cmd: Option<GuestCmdCounters>,
+    /// U3: the rotation the guest had applied when it walked this sample.
+    rotation: Option<u8>,
+    /// U3: the guest's finished/failed ROTATE command counters at the start of
+    /// this sample's tree walk, and the last failure detail.
+    rotation_cmd: Option<RotationCmdCounters>,
 }
 
 /// CR1FIX #20: the guest's count of finished (and failed) WINDOW commands.
@@ -4349,6 +4742,14 @@ struct ProbeSample {
 struct WindowCmdCounters {
     done: u64,
     failed: u64,
+}
+
+/// U3: the guest's count of finished/failed ROTATE commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RotationCmdCounters {
+    done: u64,
+    failed: u64,
+    error: String,
 }
 
 /// CR1FIX #20: whether a probe sample proves the guest applied the first
@@ -4377,6 +4778,130 @@ fn window_ack(sample: &ProbeSample, sent: u64, failed_seen: u64) -> WindowAck {
         }
         _ => WindowAck::Pending,
     }
+}
+
+/// The guest's count of finished (and failed) TIME, LOCALE or DENSITY commands.
+/// `error` describes the newest finished command and is empty on success.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GuestCmdCounters {
+    done: u64,
+    failed: u64,
+    error: String,
+}
+
+impl GuestCmdCounters {
+    fn parse(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            done: value.get("done")?.as_u64()?,
+            failed: value.get("failed")?.as_u64()?,
+            error: value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CmdAck {
+    Pending,
+    Applied,
+    Failed(String),
+}
+
+fn cmd_ack(counters: Option<&GuestCmdCounters>, sent: u64, failed_seen: u64) -> CmdAck {
+    match counters {
+        Some(c) if c.done >= sent => {
+            if c.failed > failed_seen {
+                CmdAck::Failed(c.error.clone())
+            } else {
+                CmdAck::Applied
+            }
+        }
+        _ => CmdAck::Pending,
+    }
+}
+
+/// The guest's post-apply sample, or why a live LOCALE/DENSITY/THEME change was
+/// refused: a session error code and its text.
+type ConfigAck = std::result::Result<ProbeSample, (&'static str, String)>;
+
+/// Send one LOCALE, DENSITY or THEME line to the guest and wait for *its own*
+/// acknowledgement. Only the command's done/failed counter (`counters`) proves
+/// the guest processed it: a newer probe from an animation or a wake does not.
+/// Returns the post-apply sample, or the refusal the caller must roll back on.
+fn send_config_command(
+    writer: &mut dyn std::io::Write,
+    line: &str,
+    sent: &mut u64,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    counters: fn(&ProbeSample) -> Option<&GuestCmdCounters>,
+    mut exited: impl FnMut() -> Option<std::process::ExitStatus>,
+    wait: Duration,
+) -> ConfigAck {
+    writeln!(writer, "{line}")
+        .and_then(|()| writer.flush())
+        .map_err(|err| {
+            (
+                "NO_GUEST_CONTROL",
+                format!("writing `{line}` to the guest failed: {err}"),
+            )
+        })?;
+    *sent += 1;
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
+        if let Some(sample) = command_ack_probe(probe_state, 0) {
+            // A failure of an earlier, timed-out command must not be charged to
+            // this one, so the newest command's own `error` decides.
+            if let Some(c) = counters(&sample).filter(|c| c.done >= *sent) {
+                if c.error.is_empty() {
+                    return Ok(sample);
+                }
+                return Err((
+                    "GUEST_CONFIG_FAILED",
+                    format!("the guest failed to apply `{line}`: {}", c.error),
+                ));
+            }
+        }
+        if let Some(status) = exited() {
+            return Err((
+                "GUEST_EXITED",
+                format!("the guest exited before it acknowledged `{line}`: {status}"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err((
+        "NO_FRESH_TREE",
+        format!("the guest published no probe sample acknowledging `{line}`"),
+    ))
+}
+
+/// The refusal of a live LOCALE/DENSITY/THEME change. The Session Controller
+/// restored its own state; nobody checked the guest, which may have applied part
+/// of the change or may still apply it after the wait ended.
+fn config_refusal(cmd: &str, code: &str, error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false, "cmd": cmd, "code": code, "error": error,
+        "rollback": {"session_controller": "restored", "guest": "unknown"},
+    })
+}
+
+/// Apply a live display change to the WMS, run `send`, and restore the previous
+/// WMS state when the guest did not acknowledge the change.
+fn with_wms_rollback<S>(
+    wms: &std::sync::Mutex<acos_services::wms::WmsState>,
+    apply: impl FnOnce(&mut acos_services::wms::WmsState) -> S,
+    restore: impl FnOnce(&mut acos_services::wms::WmsState, S),
+    send: impl FnOnce() -> ConfigAck,
+) -> ConfigAck {
+    let previous = apply(&mut wms.lock().unwrap_or_else(|e| e.into_inner()));
+    let result = send();
+    if result.is_err() {
+        restore(&mut wms.lock().unwrap_or_else(|e| e.into_inner()), previous);
+    }
+    result
 }
 
 /// P9: the launcher's event-driven wake channel for the startup loop.
@@ -4471,6 +4996,9 @@ struct GuestLaunchRecord {
 
 #[derive(Default)]
 struct ProbeState {
+    /// U2: this session's control identity. Empty in legacy unit fixtures that
+    /// only parse lines without identity fields.
+    session_id: String,
     latest: Option<ProbeSample>,
     /// MPROC5: one sample per app process tag. A session can run several
     /// guests, each printing its own probe lines with its own sequence counter,
@@ -4542,6 +5070,9 @@ struct ProbeState {
     wakes_sent: u64,
     wake_failures: u64,
     stale_samples: u64,
+    /// U2: guest samples rejected because their session, process tag or
+    /// process generation did not match the active process.
+    identity_rejects: u64,
     stall_pending_ms: Option<u64>,
     commit_text_results: std::collections::BTreeMap<u64, CommitTextOutcome>,
     next_commit_text_seq: u64,
@@ -4569,6 +5100,16 @@ impl ProbeState {
             top_process,
             ..Self::default()
         }
+    }
+
+    fn for_session_with_id(
+        top_process: Arc<std::sync::atomic::AtomicU32>,
+        session_id: String,
+    ) -> Self {
+        let mut state = Self::for_session(top_process);
+        state.session_id = session_id;
+        state.process_instances.insert(0, 0);
+        state
     }
 
     /// The tag this state treats as foreground.
@@ -4764,18 +5305,34 @@ fn guest_exit_reply(
     status: Option<std::process::ExitStatus>,
     extra: serde_json::Value,
 ) -> serde_json::Value {
+    guest_exit_reply_for(cmd, error, probe_state, 0, 0, None, status, extra)
+}
+
+/// U2: an exited process's structured failure reply. The crash record is
+/// matched to this process tag and instance; a secondary uses its own stdout
+/// EOF flag instead of the primary's.
+fn guest_exit_reply_for(
+    cmd: &str,
+    error: String,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    tag: u32,
+    instance: u64,
+    stdout_eof: Option<&std::sync::atomic::AtomicBool>,
+    status: Option<std::process::ExitStatus>,
+    extra: serde_json::Value,
+) -> serde_json::Value {
     let deadline = Instant::now() + Duration::from_millis(500);
     let crash = loop {
         let state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
         let crash = state
             .guest_launch
-            .get(&0)
-            .filter(|record| record.instance == 0)
+            .get(&tag)
+            .filter(|record| record.instance == instance)
             .map(|record| record.line.clone());
-        if crash.is_some()
-            || state.stdout_eof.load(std::sync::atomic::Ordering::Acquire)
-            || Instant::now() >= deadline
-        {
+        let eof = stdout_eof
+            .map(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            .unwrap_or_else(|| state.stdout_eof.load(std::sync::atomic::Ordering::Acquire));
+        if crash.is_some() || eof || Instant::now() >= deadline {
             break crash;
         }
         drop(state);
@@ -5171,6 +5728,137 @@ impl Drop for ShortSocketDir {
     }
 }
 
+/// Write one private control file (mode `0600`) with no symlink following.
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Remove a stale relay guest PID file before a new proxy starts. Absence is
+/// expected; any other failure fails closed so a readable stale file cannot win.
+fn remove_stale_guest_pid(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+enum PrivatePid {
+    Missing,
+    Valid(i32),
+    Invalid(String),
+}
+
+/// Read a positive PID from a private `0600` regular control file owned by
+/// this uid. One no-follow open serves both the metadata check and the read,
+/// so a concurrent rename cannot make a valid file look invalid.
+fn read_private_pid_file(path: &Path) -> PrivatePid {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return PrivatePid::Missing;
+        }
+        Err(error) => {
+            return PrivatePid::Invalid(format!("cannot open: {error}"));
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => return PrivatePid::Invalid(format!("cannot stat: {error}")),
+    };
+    if !meta.is_file() {
+        return PrivatePid::Invalid("not a regular file".into());
+    }
+    if meta.uid() != unsafe { libc::getuid() } {
+        return PrivatePid::Invalid("not owned by this user".into());
+    }
+    if meta.mode() & 0o077 != 0 {
+        return PrivatePid::Invalid("file mode is not private".into());
+    }
+    let mut text = String::new();
+    if let Err(error) = file.read_to_string(&mut text) {
+        return PrivatePid::Invalid(format!("cannot read: {error}"));
+    }
+    match text.trim().parse::<i32>() {
+        Ok(pid) if pid > 0 => PrivatePid::Valid(pid),
+        _ => PrivatePid::Invalid("not a positive PID".into()),
+    }
+}
+
+/// Bounded wait for the relay proxy's guest PID file. Fail closed on proxy exit,
+/// timeout, or an invalid published file; kill the proxy and its cgroup on
+/// failure so a session is never left half-started.
+fn wait_guest_pid(child: &mut std::process::Child, path: &Path) -> Result<i32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match read_private_pid_file(path) {
+            PrivatePid::Valid(pid) => match child.try_wait() {
+                Ok(None) => return Ok(pid),
+                Ok(Some(status)) => {
+                    return Err(Error::Layout(format!(
+                        "relay proxy exited before guest pid {} was accepted: {status}",
+                        path.display()
+                    )));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::Io(error));
+                }
+            },
+            PrivatePid::Invalid(reason) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Layout(format!(
+                    "relay proxy published an invalid guest pid file {}: {reason}",
+                    path.display()
+                )));
+            }
+            PrivatePid::Missing => {}
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(Error::Layout(format!(
+                    "relay proxy exited before publishing guest pid {}: {status}",
+                    path.display()
+                )));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Io(error));
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Layout(format!(
+                "relay proxy did not publish guest pid {} within 10s",
+                path.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Z4 (research seam, off by default): publish this session's contract so the
 /// shared zygote can fork a child that binds exactly this session's writable
 /// root, sockets and importer socket. Written last, atomically: a zygote that
@@ -5185,6 +5873,7 @@ fn write_zygote_session(
     out: &Path,
     package: &str,
     guest_args: &[String],
+    control_session: &str,
 ) -> Result<()> {
     fs::create_dir_all(dir)?;
     let doc = serde_json::json!({
@@ -5208,6 +5897,13 @@ fn write_zygote_session(
         argv.push_str(a);
         argv.push('\n');
     }
+    // The forked zygote child inherits the keeper's environment, so its probe
+    // identity cannot come from the keeper. Carry this session's control
+    // identity after the production arguments for `LaunchMain.main`.
+    argv.push_str(control_session);
+    argv.push('\n');
+    argv.push_str("0\n");
+    argv.push_str("0\n");
     let tmp = dir.join("argv.tmp");
     fs::write(&tmp, argv)?;
     fs::rename(&tmp, dir.join("argv"))?;
@@ -5420,6 +6116,75 @@ fn unsupported_configuration_result(opts: &LaunchOpts, package: &str) -> LaunchR
     }
 }
 
+/// Read the per-window draw state of one probe line. `None` when the line does
+/// not carry it or an entry is malformed, so nothing binds on a guess.
+fn sampled_windows(
+    line: &serde_json::Value,
+    process: u32,
+) -> Option<acos_services::window_bind::SampledWindows> {
+    use acos_services::window_bind::{SampledWindows, WindowContent, WindowDraw};
+    let windows = line
+        .get("window_draws")?
+        .as_array()?
+        .iter()
+        .map(|window| {
+            Some(WindowDraw {
+                layer: i32::try_from(window.get("layer")?.as_i64()?).ok()?,
+                content: match window.get("content")?.as_str()? {
+                    "hidden" => WindowContent::Hidden,
+                    "empty" => WindowContent::Empty,
+                    "visible" => WindowContent::Visible,
+                    _ => return None,
+                },
+                queued: window.get("queued")?.as_u64()?,
+                replaced: usize::try_from(window.get("replaced")?.as_u64()?).ok()?,
+                pending: window.get("pending")?.as_bool()?,
+                surface_ns: window.get("surface_ns")?.as_i64()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(SampledWindows {
+        process,
+        walk_ns: line.get("walk_ns")?.as_i64()?,
+        windows,
+    })
+}
+
+/// Why this sample's tree may not be bound to C1's current pixels, or `None`
+/// when it may. This is the one freshness rule of the fast, quiet-fallback,
+/// strict and observe paths; see [`acos_services::window_bind`].
+fn sample_bind_block(
+    live: &acos_services::registry::LiveHandles,
+    sample: &ProbeSample,
+) -> Option<&'static str> {
+    read_bound(live, sample, |_| ()).0
+}
+
+/// Check `sample` with [`sample_bind_block`]'s rule and read C1 under the same
+/// compositor lock. A window that closes after the check can therefore not
+/// change the pixels or the metadata a reply pairs with the tree. The
+/// foreground tag is read under that lock too: a process that took the
+/// foreground and drew while this waited must be seen.
+fn read_bound<T>(
+    live: &acos_services::registry::LiveHandles,
+    sample: &ProbeSample,
+    read: impl FnOnce(&acos_services::surface_client::SurfaceState) -> T,
+) -> (Option<&'static str>, T) {
+    let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+    let foreground = live
+        .top_process
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let block = match &sample.windows {
+        Some(windows) => {
+            acos_services::window_bind::tree_bind_block(windows, foreground, &wms, &state)
+        }
+        None => Some("window-draws-unreported"),
+    };
+    drop(wms);
+    (block, read(&state))
+}
+
 fn latest_probe(state: &Arc<std::sync::Mutex<ProbeState>>) -> Option<ProbeSample> {
     let state = state.lock().unwrap_or_else(|e| e.into_inner());
     let top = state.top_process.load(std::sync::atomic::Ordering::Relaxed);
@@ -5430,6 +6195,20 @@ fn latest_probe(state: &Arc<std::sync::Mutex<ProbeState>>) -> Option<ProbeSample
         // Before ATMS has a top (startup), the newest sample of any process is
         // the only one there is; tag 0 is the launched app.
         .or_else(|| state.latest.clone())
+}
+
+/// Read the foreground process tag and its own newest sample sequence under one
+/// lock, with no fallback to another process's sample. Pacing for a switched
+/// tag must never compare against a sample that process does not own.
+fn foreground_probe_seq(state: &Arc<std::sync::Mutex<ProbeState>>) -> (u32, u64) {
+    let state = state.lock().unwrap_or_else(|e| e.into_inner());
+    let top = state.top_process.load(std::sync::atomic::Ordering::Relaxed);
+    let seq = state
+        .by_process
+        .get(&top)
+        .map(|sample| sample.seq)
+        .unwrap_or(0);
+    (top, seq)
 }
 
 fn command_ack_probe(
@@ -5684,6 +6463,19 @@ fn drain_tee_lines<R: std::io::Read>(
                 let seq = value.get("seq").and_then(|v| v.as_u64());
                 let tree = value.get("tree");
                 if let (Some(seq), Some(tree)) = (seq, tree) {
+                    // U2: optional process identity carried by the guest line.
+                    // Legacy lines without these fields remain accepted; when
+                    // present they must match this session and active process.
+                    let session = value
+                        .get("session")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let process_tag = value
+                        .get("process_tag")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32);
+                    let process_generation =
+                        value.get("generation").and_then(|v| v.as_u64());
                     // The root list (`windows`) belongs to the sample; carry it
                     // inside the tree so evidence and step replies can show the
                     // z-order without a second protocol field.
@@ -5795,6 +6587,7 @@ fn drain_tee_lines<R: std::io::Read>(
                         .and_then(|v| v.get("window_gone"))
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let windows = sampled_windows(&value, process_tag.unwrap_or(tag));
                     // P12: the guest is the authority on what it applied.
                     let animations_on = value
                         .get("animations")
@@ -5806,10 +6599,46 @@ fn drain_tee_lines<R: std::io::Read>(
                             failed: c.get("failed")?.as_u64()?,
                         })
                     });
+                    let time_cmd = value.get("time_cmd").and_then(GuestCmdCounters::parse);
+                    let locale_cmd = value.get("locale_cmd").and_then(GuestCmdCounters::parse);
+                    let density_cmd = value.get("density_cmd").and_then(GuestCmdCounters::parse);
+                    let theme_cmd = value.get("theme_cmd").and_then(GuestCmdCounters::parse);
+                    let rotation = value
+                        .get("rotation")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|r| u8::try_from(r).ok())
+                        .filter(|r| *r <= 3);
+                    let rotation_cmd = value.get("rotation_cmd").and_then(|c| {
+                        Some(RotationCmdCounters {
+                            done: c.get("done")?.as_u64()?,
+                            failed: c.get("failed")?.as_u64()?,
+                            error: c
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        })
+                    });
                     if let Some(on) = animations_on {
                         set_animations_state(on);
                     }
                     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                    // U2: bind the sample to this Session and active process
+                    // instance. A stale drain thread from a dead instance, a
+                    // mismatched session or a wrong process tag is dropped.
+                    let session_ok = match session.as_deref() {
+                        None => true,
+                        Some(s) => state.session_id.is_empty() || s == state.session_id,
+                    };
+                    let tag_ok = process_tag.is_none_or(|t| t == tag);
+                    let active_instance = state.process_instances.get(&tag).copied();
+                    let generation_ok = active_instance.is_none_or(|active| active == instance)
+                        && process_generation
+                            .is_none_or(|g| g == active_instance.unwrap_or(instance));
+                    if !(session_ok && tag_ok && generation_ok) {
+                        state.identity_rejects = state.identity_rejects.saturating_add(1);
+                        continue;
+                    }
                     // MPROC7: rebase a (re)spawned process's own counter so the
                     // session's probe sequence stays monotonic across a respawn.
                     let raw_seq = seq;
@@ -5853,6 +6682,9 @@ fn drain_tee_lines<R: std::io::Read>(
                             tree,
                             at_ms,
                             generation,
+                            session,
+                            process_tag,
+                            process_generation,
                             draw_ms,
                             draw_seq,
                             settled,
@@ -5861,8 +6693,15 @@ fn drain_tee_lines<R: std::io::Read>(
                             active_view_animations,
                             changing_regions,
                             window_gone,
+                            windows,
                             animations_on,
                             window_cmd,
+                            time_cmd,
+                            locale_cmd,
+                            density_cmd,
+                            theme_cmd,
+                            rotation,
+                            rotation_cmd,
                         };
                         state.by_process.insert(tag, sample.clone());
                         // `latest` stays the newest sample of **any** process; it
@@ -5955,7 +6794,8 @@ struct Capture {
     width: u32,
     height: u32,
     md5: String,
-    fnv1a: u64,
+    pixels_fnv1a: u64,
+    pixel_hash: u128,
     non_zero_pixels: usize,
     path: PathBuf,
     bytes: usize,
@@ -5978,7 +6818,7 @@ impl Capture {
             "width": self.width,
             "height": self.height,
             "png_bytes": self.bytes,
-            "pixels_fnv1a": format!("{:016x}", self.fnv1a),
+            "pixels_fnv1a": format!("{:016x}", self.pixels_fnv1a),
             "non_zero_pixels": self.non_zero_pixels,
         })
     }
@@ -5995,11 +6835,20 @@ fn capture_c1(
         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
         state.capture_latest()
     };
+    m5_trace("art.capture_composite", t_capture, m5_now_us(), "");
+    write_capture(frame, dir, seq)
+}
+
+/// Write an already captured C1 frame as a PNG and return it with its evidence.
+fn write_capture(
+    frame: Option<acos_services::surface_client::FrameCapture>,
+    dir: &Path,
+    seq: &mut u64,
+) -> std::io::Result<Option<Capture>> {
     let Some(frame) = frame else {
         return Ok(None);
     };
     let t_encode = m5_now_us();
-    m5_trace("art.capture_composite", t_capture, t_encode, "");
     fs::create_dir_all(dir)?;
     *seq += 1;
     let path = dir.join(format!(
@@ -6012,8 +6861,13 @@ fn capture_c1(
     // the write+MD5 that used to cost ~11 ms over 9.5 MB is now ~0.1 ms over
     // ~80 KB and the encode is the only part left to overlap. `content_hash`
     // is still the MD5 of exactly the bytes in this file.
-    let (bytes, md5, encode_us, write_us, hash_us) =
-        encode_write_and_hash(frame.width, frame.height, frame.stride, &frame.rgba, &path)?;
+    let (pixels_fnv1a, encoded) = std::thread::scope(|scope| {
+        let fnv = scope.spawn(|| acos_services::frame_hash::fnv1a_pixels(&frame.rgba).0);
+        let encoded =
+            encode_write_and_hash(frame.width, frame.height, frame.stride, &frame.rgba, &path);
+        (fnv.join().expect("fnv1a thread"), encoded)
+    });
+    let (bytes, md5, encode_us, write_us, hash_us) = encoded?;
     let t_end = m5_now_us();
     m5_trace(
         "art.png_encode",
@@ -6028,7 +6882,7 @@ fn capture_c1(
         t_encode + hash_us as u128,
         "in_process=1",
     );
-    m5_trace("art.capture_total", t_capture, t_end, "");
+    m5_trace("art.capture_total", t_encode, t_end, "");
     if p3_enabled() {
         p3_trace(
             "art",
@@ -6037,7 +6891,7 @@ fn capture_c1(
             t_encode + hash_us as u128,
             "in_process=1",
         );
-        p3_trace("art", "art.capture_total", t_capture, t_end, "");
+        p3_trace("art", "art.capture_total", t_encode, t_end, "");
     }
     // ZM2 quick-win knob (off by default): trim after a capture. W1's default
     // mmap threshold already returns the frame buffers on free, so this is now
@@ -6059,7 +6913,8 @@ fn capture_c1(
         width: frame.width,
         height: frame.height,
         md5,
-        fnv1a: frame.fnv1a,
+        pixels_fnv1a,
+        pixel_hash: frame.pixel_hash,
         non_zero_pixels: frame.non_zero_pixels,
         path,
         bytes,
@@ -7153,8 +8008,8 @@ fn write_session_evidence(out: &Path, evidence: &[serde_json::Value]) {
 ///
 /// `strict` is the unchanged quiet-window rule and stays the default for
 /// assertions and pixel checks. `fast` is the navigation mode approved by the
-/// owner: bind the first probe tree that differs from the pre-action baseline,
-/// then the first C1 store after that probe sample. A fast frame may therefore
+/// owner: bind the newest probe tree that differs from the pre-action baseline
+/// once C1 holds its windows' own frames ([`sample_bind_block`]). A fast frame may therefore
 /// be mid-animation; its reply says so (`mode`, `bound`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettleMode {
@@ -7366,71 +8221,24 @@ impl WindowForest {
 /// Read the host's window forest: the LAYER1 stack plus the top window's stored
 /// frame.
 fn window_forest(live: &acos_services::registry::LiveHandles) -> WindowForest {
-    let order: Vec<u64> = {
-        let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
-        wms.wm
-            .layer_stack()
-            .ordered()
-            .iter()
-            .map(|entry| entry.window)
-            .collect()
-    };
-    let (top_frame, generation) = {
-        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-        let top_z = order.len().checked_sub(1).map(|index| index as i32);
-        let frame = top_z.and_then(|z| top_window_frame(&state, z));
-        (frame, state.latest_generation())
-    };
+    let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+    let order: Vec<u64> = wms
+        .wm
+        .layer_stack()
+        .ordered()
+        .iter()
+        .map(|entry| entry.window)
+        .collect();
+    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+    let top_frame = order
+        .last()
+        .and_then(|window| wms.window_stored_frame(*window, &state));
+    let generation = state.latest_generation();
     WindowForest {
         order,
         top_frame,
         generation,
     }
-}
-
-/// BACKSETTLE: the newest **complete** buffer stored for the top window's layer
-/// subtree - the frame the host composites on top of the display.
-///
-/// The window's own `SurfaceControl` layer carries the WMS placement
-/// (`placement.z` is the LAYER1 stack index) but the pixels arrive on its BLAST
-/// child layers, so the frame is looked up in the subtree rather than on the
-/// root record alone. A hidden layer is not composited and a layer without a
-/// stored buffer has no frame, so `None` here means "no frame the host could
-/// have composited" - the placeholder this rule must never bind.
-fn top_window_frame(state: &acos_services::surface_client::SurfaceState, top_z: i32) -> Option<u64> {
-    let root = state
-        .layers()
-        .find(|layer| !layer.hidden && layer.placement.map(|placement| placement.z) == Some(top_z))?;
-    let mut subtree = vec![root.handle.0];
-    // Walk the parent links until no new child appears (BLAST children are
-    // direct, a deeper buffer chain is followed too).
-    loop {
-        let mut grew = false;
-        for layer in state.layers() {
-            let handle = layer.handle.0;
-            if subtree.contains(&handle) {
-                continue;
-            }
-            if layer.parent.is_some_and(|parent| subtree.contains(&parent.0)) {
-                subtree.push(handle);
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    state
-        .layers()
-        .filter(|layer| !layer.hidden && subtree.contains(&layer.handle.0))
-        .filter_map(|layer| {
-            layer.latest.as_ref().and_then(|buffer| {
-                (buffer.frame_number > 0 && buffer.width > 0 && buffer.height > 0)
-                    .then_some((layer.latest_generation, buffer.frame_number))
-            })
-        })
-        .max_by_key(|(generation, _)| *generation)
-        .map(|(_, frame)| frame)
 }
 
 /// BACKSETTLE: settle on a host-recorded window-forest change.
@@ -7639,13 +8447,15 @@ enum SettleEnd {
 /// pixel checks use.
 ///
 /// **`fast`** (P1 navigation mode, approved by the owner): the baseline tree is
-/// snapshotted *before* the input is published. The first probe sample whose
-/// tree differs from it is the commit sample; the first C1 store after that
-/// sample is the bound frame. A ripple that keeps storing frames afterwards no
+/// snapshotted *before* the input is published. The newest probe sample whose
+/// tree differs from it is the commit sample; it binds once each of its windows
+/// has its own frame in C1 ([`sample_bind_block`]). A ripple that keeps storing frames afterwards no
 /// longer gates the reply (W59). If no tree change is seen within a bounded
 /// window (`ACOSLAUNCH_FAST_WINDOW_MS`, default 100 ms = two probe periods), the strict quiet rule
 /// takes over and the reply reports `state_changed:false`: a fast observation
-/// never claims a change it did not see.
+/// never claims a change it did not see. Only the newest sample can bind: a held
+/// one can describe windows that are gone. While it is blocked, the wait asks
+/// the guest for a sample, because a traversal without a buffer sends none.
 ///
 /// **P10**: the guest probe is event-driven (view dirty -> one sample after the
 /// frame), so an *idle* screen no longer produces a sample every 50 ms. The
@@ -7697,11 +8507,11 @@ fn wait_for_event_settled(
     cgroup: &mut crate::cgroup::RunCgroup,
     live: &acos_services::registry::LiveHandles,
     probe_state: &Arc<std::sync::Mutex<ProbeState>>,
-    guest_stdin: &mut Option<GuestProbeChannel>,
+    ctx: &mut SettleContext<'_>,
     deadline: Instant,
     min_generation: u64,
     min_probe_seq: u64,
-    previous_fnv: Option<u64>,
+    previous_hash: Option<u128>,
     publish_epoch_ms: u64,
     // G3f1: the tree the caller has already bound. When present, a sample may
     // be the settle's candidate only if the guest's tree differs from it, so
@@ -7718,11 +8528,6 @@ fn wait_for_event_settled(
     // shortcut (see [`UnhandledSettleGate`]), so a sample taken before the UI
     // thread ran the handler can never bind. `None` = not an unhandled input.
     unhandled_ack_floor: Option<u64>,
-    // REL3H: the newest C1 capture's pixel hash **at publish**, used only when
-    // the caller has no pre-action capture of its own (`previous_fnv: None`,
-    // e.g. after a `pixels:false` launch). The unhandled-input branch measures
-    // `pixels_changed` against it instead of inventing a value.
-    entry_fnv: Option<u64>,
     // REL3I3: `(delivered token, removal mark)`. A dialog's Back destroys the
     // window it was delivered to: the app never traverses (its views are
     // unchanged), so no guest draw follows the press, while the composite still
@@ -7739,10 +8544,6 @@ fn wait_for_event_settled(
     // away from that baseline may settle the step as `window_reshown` (see
     // [`WindowReshownGate`]). `None` keeps every other caller byte-identical.
     window_reshown: Option<WindowForest>,
-    mut spawner: Option<(
-        &Arc<std::sync::Mutex<std::collections::VecDeque<acos_services::ams::ProcessSpawnRequest>>>,
-        &mut SecondaryPool,
-    )>,
 ) -> SettleEnd {
     let confirm = Duration::from_millis(env_u64("ACOS_STRICT_SETTLE_CONFIRM_MS", 24));
     // Owner decision (2026-11-12): the pixel-unchanged guard is OFF by default.
@@ -7791,9 +8592,7 @@ fn wait_for_event_settled(
     // sample has not moved since the previous request, and at a lower cadence;
     // an idle screen still gets a sample, a drawing one uses its own events.
     let wake_ms = env_u64("ACOS_STRICT_SETTLE_WAKE_MS", 50);
-    let mut last_requested_seq = latest_probe(probe_state)
-        .map(|sample| sample.seq)
-        .unwrap_or(0);
+    let (mut last_requested_top, mut last_requested_seq) = foreground_probe_seq(probe_state);
     // ROT8b: was the window forest already empty when the request began?
     let entry_tree_empty = latest_probe(probe_state)
         .map(|sample| {
@@ -7839,7 +8638,7 @@ fn wait_for_event_settled(
                 .unwrap_or_default()
         ),
     );
-    let entry_wake = request_guest_probe_reset(guest_stdin, probe_state);
+    let entry_wake = ctx.request_probe(live, probe_state, true);
     trace_host(
         probe_state,
         &format!(
@@ -7847,11 +8646,7 @@ fn wait_for_event_settled(
         ),
     );
     loop {
-        drain_pending_spawns(
-            spawner.as_mut().map(|(q, s)| (*q, &mut **s)),
-            probe_state,
-            &live.compositor,
-        );
+        ctx.drain_spawns(probe_state, &live.compositor);
         let (unsupported_seq, marker) = latest_unsupported(probe_state);
         if unsupported_seq > unsupported_baseline {
             return SettleEnd::Unsupported(marker.unwrap_or(serde_json::Value::Null));
@@ -7976,6 +8771,11 @@ fn wait_for_event_settled(
                     // (the caller still holds exactly this tree). Keep waiting;
                     // the guest's own dirty-draw events drive the next sample.
                     last_reason = "tree-unchanged".to_string();
+                } else if let Some(reason) = (sample.settled || await_tree.is_some())
+                    .then(|| sample_bind_block(live, sample))
+                    .flatten()
+                {
+                    last_reason = reason.to_string();
                 } else if await_tree.is_some() {
                     // G3f1: the tree changed; it is a valid content bind once the
                     // draw behind it has been committed to C1 (a store at/after
@@ -8041,13 +8841,13 @@ fn wait_for_event_settled(
                     // pre-action capture exactly like the shipped rule measures
                     // it, so `expect_change: true` still has to earn its pass on
                     // this bind (`false` fails it).
-                    let pixels_changed = match previous_fnv {
+                    let pixels_changed = match previous_hash {
                         None => true,
                         Some(previous) => {
                             let current = {
                                 let state =
                                     live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                                state.capture_latest().map(|c| c.fnv1a)
+                                state.capture_latest().map(|c| c.pixel_hash)
                             };
                             current != Some(previous) && current.is_some()
                         }
@@ -8117,7 +8917,7 @@ fn wait_for_event_settled(
                         // fail that claim on a measured `false` rather than a
                         // hard-coded one. No pre-action capture (a tree request)
                         // keeps the established conservative `true` = no claim.
-                        let pixels_changed = match previous_fnv.or(entry_fnv) {
+                        let pixels_changed = match previous_hash {
                             None => true,
                             Some(previous) => {
                                 let current = {
@@ -8125,7 +8925,7 @@ fn wait_for_event_settled(
                                         .compositor
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    state.capture_latest().map(|c| c.fnv1a)
+                                    state.capture_latest().map(|c| c.pixel_hash)
                                 };
                                 current != Some(previous) && current.is_some()
                             }
@@ -8170,7 +8970,7 @@ fn wait_for_event_settled(
             }
         }
         if let Some(sample) = valid {
-            let pixels_changed = match previous_fnv {
+            let pixels_changed = match previous_hash {
                 // No pre-action capture to compare with (e.g. tree request or
                 // the first action): report the conservative `true`; no pixel
                 // claim is made.
@@ -8178,7 +8978,7 @@ fn wait_for_event_settled(
                 Some(previous) => {
                     let current = {
                         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|c| c.fnv1a)
+                        state.capture_latest().map(|c| c.pixel_hash)
                     };
                     current != Some(previous) && current.is_some()
                 }
@@ -8277,9 +9077,15 @@ fn wait_for_event_settled(
         // guest fallback used to hide that bug; H4's 5 s fallback exposes it
         // (a type/tap leaves the main queue pending and strict settle needs a
         // fresh sample after the queue drains).
-        let current_probe_seq = latest_probe(probe_state)
-            .map(|sample| sample.seq)
-            .unwrap_or(last_requested_seq);
+        let (current_top, current_probe_seq) = foreground_probe_seq(probe_state);
+        if current_top != last_requested_top {
+            // A foreground-process switch changes which process's counter a
+            // wake request must pace. The new top's newest sample can be older
+            // than the previous top's sequence, so compare/pace per foreground
+            // process instead of keeping the old last_requested_seq.
+            last_requested_top = current_top;
+            last_requested_seq = 0;
+        }
         if current_probe_seq > last_requested_seq {
             last_requested_seq = current_probe_seq;
             last_wake = Instant::now();
@@ -8287,7 +9093,7 @@ fn wait_for_event_settled(
         if last_wake.elapsed() >= Duration::from_millis(wake_ms)
             && current_probe_seq == last_requested_seq
         {
-            let written = request_guest_probe(guest_stdin, probe_state);
+            let written = ctx.request_probe(live, probe_state, false);
             trace_host(
                 probe_state,
                 &format!(
@@ -8321,12 +9127,12 @@ fn wait_for_event_settled(
             // no candidate sample was valid. Recompute against the pre-action
             // capture; a tree request has no pre-action capture and reports
             // `true` (no pixel claim).
-            let pixels_changed = last_pixels_changed.unwrap_or_else(|| match previous_fnv {
+            let pixels_changed = last_pixels_changed.unwrap_or_else(|| match previous_hash {
                 None => true,
                 Some(previous) => {
                     let current = {
                         let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|c| c.fnv1a)
+                        state.capture_latest().map(|c| c.pixel_hash)
                     };
                     current != Some(previous) && current.is_some()
                 }
@@ -8375,11 +9181,11 @@ fn wait_for_settled_observation(
     cgroup: &mut crate::cgroup::RunCgroup,
     live: &acos_services::registry::LiveHandles,
     probe_state: &Arc<std::sync::Mutex<ProbeState>>,
-    guest_stdin: &mut Option<GuestProbeChannel>,
+    ctx: &mut SettleContext<'_>,
     deadline: Instant,
     min_generation: u64,
     min_probe_seq: u64,
-    previous_fnv: Option<u64>,
+    previous_hash: Option<u128>,
     mode: SettleMode,
     baseline_probe: Option<ProbeSample>,
     publish_epoch_ms: u64,
@@ -8389,10 +9195,8 @@ fn wait_for_settled_observation(
     await_tree: Option<&serde_json::Value>,
     // REL3H/REL3H2: the gesture's own acks said nothing consumed it (input
     // verbs only; every tree/launch caller passes `None`), with the probe
-    // sequence that was current when the last ack arrived, and the pixel hash the
-    // unhandled branch measures against when the caller has no capture of its own.
+    // sequence that was current when the last ack arrived.
     unhandled_ack_floor: Option<u64>,
-    entry_fnv: Option<u64>,
     // REL3I3: `(delivered token, removal mark)` for an input action. When the
     // window this input went to is removed during the wait, the removal is the
     // draw (the composite changes with no guest traversal), so the step may bind
@@ -8401,10 +9205,6 @@ fn wait_for_settled_observation(
     window_removal: Option<(acos_parcel::BinderId, u64)>,
     // BACKSETTLE: see [`wait_for_event_settled`].
     window_reshown: Option<WindowForest>,
-    mut spawner: Option<(
-        &Arc<std::sync::Mutex<std::collections::VecDeque<acos_services::ams::ProcessSpawnRequest>>>,
-        &mut SecondaryPool,
-    )>,
 ) -> SettleEnd {
     if mode == SettleMode::Strict {
         return wait_for_event_settled(
@@ -8412,21 +9212,19 @@ fn wait_for_settled_observation(
             cgroup,
             live,
             probe_state,
-            guest_stdin,
+            ctx,
             deadline,
             min_generation,
             min_probe_seq,
-            previous_fnv,
+            previous_hash,
             publish_epoch_ms,
             await_tree,
             unhandled_ack_floor,
-            entry_fnv,
             window_removal,
             window_reshown,
-            spawner,
         );
     }
-    // ---- fast (P1): first probe tree that differs from the pre-action baseline.
+    // ---- fast (P1): newest probe tree that differs from the pre-action baseline.
     // Its 150 ms fallback below only runs when the fast window expired with no
     // observed change; it is labelled `quiet-fallback`, never `strict-quiet`.
     let quiet = Duration::from_millis(150);
@@ -8436,7 +9234,9 @@ fn wait_for_settled_observation(
     let mut last_generation = min_generation;
     let mut last_change = Instant::now();
     let mut last_change_ms = host_ms();
-    let mut first_change_probe: Option<ProbeSample> = None;
+    let mut first_change_ms: Option<u64> = None;
+    let mut traced_block: Option<&'static str> = None;
+    let mut blocked_since: Option<(u64, Instant)> = None;
     let (unsupported_baseline, _) = latest_unsupported(probe_state);
     let mut last_wake = Instant::now();
     // PERF4: the session's own change signal (see [`wait_for_change`]) and the
@@ -8445,11 +9245,7 @@ fn wait_for_settled_observation(
     let wake = settle_wake(probe_state);
     let mut seen = 0u64;
     loop {
-        drain_pending_spawns(
-            spawner.as_mut().map(|(q, s)| (*q, &mut **s)),
-            probe_state,
-            &live.compositor,
-        );
+        ctx.drain_spawns(probe_state, &live.compositor);
         // A structured guest marker is more informative than the generic
         // "no fresh frame" timeout, and it is the only honest result for an
         // Android API the launcher does not implement yet.
@@ -8485,7 +9281,7 @@ fn wait_for_settled_observation(
             && last_change.elapsed() >= quiet
             && last_wake.elapsed() >= Duration::from_millis(20)
         {
-            request_guest_probe(guest_stdin, probe_state);
+            ctx.request_probe(live, probe_state, false);
             last_wake = Instant::now();
         }
         // Fast mode binds the guest's own post-input tree sample. The baseline
@@ -8495,56 +9291,49 @@ fn wait_for_settled_observation(
             (Some(baseline), Some(sample)) => sample.tree != baseline.tree,
             _ => false,
         };
-        if tree_changed && first_change_probe.is_none() {
-            first_change_probe = probe.clone();
+        if let (true, None, Some(sample)) = (tree_changed, first_change_ms, &probe) {
+            first_change_ms = Some(sample.at_ms.saturating_sub(publish_epoch_ms));
         }
-        let first_change_ms = first_change_probe
-            .as_ref()
-            .map(|sample| sample.at_ms.saturating_sub(publish_epoch_ms));
         let frame_ms = |store_ms: u64| store_ms.checked_sub(publish_epoch_ms);
-        // The commit store: the C1 buffer the sample is bound to must be at
-        // least as new as the state the sample's tree describes.
-        //
-        // The shipped rule is *observation order* — a store the host saw after
-        // the sample (`last_change_ms > commit.at_ms`). That is satisfied by
-        // whichever store happens to be noticed next, and with the fixed poll a
-        // build that notices the sample's own store in time has to wait for the
-        // **following** frame: measured, the same loop resolves `frame_ms` 16 or
-        // 29 depending on which side of a poll tick the store landed
-        // (diagnosis/tap-split-*.txt).
-        //
-        // PERF4 adds the precise form of the same fact, from what the sample
-        // reports: `generation` is C1's store counter when the host parsed the
-        // sample and `draw_seq` is the guest's `ViewTreeObserver.OnDraw` counter.
-        // When they are **equal** every draw so far has been stored and nothing
-        // else was, so store #draw_seq is the buffer of the very draw this tree
-        // was taken at — the tree and the frame describe one UI state, which is
-        // the property the observation-order rule approximates. It can never bind
-        // an earlier sample: it requires a draw newer than the pre-publish one,
-        // with its own buffer already in C1.
-        //
-        // Anything the equality cannot prove (a store without a draw, a draw
-        // whose buffer has not landed, no draw counter on the sample) falls back
-        // to the shipped rule exactly.
-        let own_draw_stored = match &first_change_probe {
-            Some(commit) => {
-                sample_own_draw_is_stored(commit, baseline_probe.as_ref(), last_change_ms)
-            }
-            None => false,
-        };
-        let committed_store = first_change_probe
+        let block = probe
             .as_ref()
-            .map(|commit| last_change_ms > commit.at_ms || own_draw_stored)
-            .unwrap_or(false);
-        let committed_now = mode == SettleMode::Fast
-            && committed_store
-            && first_change_probe
+            .and_then(|sample| sample_bind_block(live, sample));
+        if block != traced_block {
+            traced_block = block;
+            trace_host(
+                probe_state,
+                &format!(
+                    "settle fast block={} gen={generation} probe_seq={}",
+                    block.unwrap_or("none"),
+                    probe.as_ref().map(|p| p.seq).unwrap_or(0)
+                ),
+            );
+        }
+        match (&probe, block) {
+            (Some(sample), Some(_)) => match blocked_since {
+                Some((seq, since)) if seq == sample.seq => {
+                    if since.elapsed() >= Duration::from_millis(20)
+                        && last_wake.elapsed() >= Duration::from_millis(20)
+                    {
+                        ctx.request_probe(live, probe_state, false);
+                        last_wake = Instant::now();
+                    }
+                }
+                _ => blocked_since = Some((sample.seq, Instant::now())),
+            },
+            _ => blocked_since = None,
+        }
+        let acted = generation > min_generation
+            || window_removal
+                .is_some_and(|(token, mark)| live.input.window_removed_since(token, mark));
+        let committed_now = tree_changed
+            && block.is_none()
+            && acted
+            && probe
                 .as_ref()
-                .map(|commit| commit.seq > min_probe_seq)
-                .unwrap_or(false)
-            && generation > min_generation;
+                .is_some_and(|sample| sample.seq > min_probe_seq);
         if committed_now {
-            let commit = first_change_probe.expect("committed without a probe");
+            let commit = probe.expect("committed without a probe");
             let timing = SettleTiming {
                 mode,
                 first_change_ms,
@@ -8561,13 +9350,12 @@ fn wait_for_settled_observation(
                 probe_state,
                 &format!(
                     "settle fast ready gen={generation} probe_seq={} first_change_ms={} frame_ms={} \
-                     commit_gen={} draw_seq={} own_draw={}",
+                     commit_gen={} draw_seq={}",
                     commit.seq,
                     first_change_ms.unwrap_or(0),
                     timing.frame_ms.unwrap_or(0),
                     commit.generation,
-                    commit.draw_seq,
-                    own_draw_stored
+                    commit.draw_seq
                 ),
             );
             return SettleEnd::Settled(Settled {
@@ -8589,7 +9377,8 @@ fn wait_for_settled_observation(
                     ),
                 );
             }
-            if generation > min_generation
+            if block.is_none()
+                && generation > min_generation
                 && probe
                     .as_ref()
                     .map(|p| p.seq > min_probe_seq)
@@ -8597,12 +9386,12 @@ fn wait_for_settled_observation(
                 && last_change.elapsed() >= quiet
                 && probe_after
             {
-                let pixels_changed = match previous_fnv {
+                let pixels_changed = match previous_hash {
                     None => true,
                     Some(previous) => {
                         let current = {
                             let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                            state.capture_latest().map(|c| c.fnv1a)
+                            state.capture_latest().map(|c| c.pixel_hash)
                         };
                         current != Some(previous) && current.is_some()
                     }
@@ -8650,7 +9439,7 @@ fn wait_for_settled_observation(
                     state_changed: Some(false),
                     bound: "timeout",
                     rule: None,
-                    reason: None,
+                    reason: block.map(str::to_string),
                     pixels_changed: None,
                     task_finished: false,
                     window_reshown: None,
@@ -8667,46 +9456,6 @@ fn wait_for_settled_observation(
         // counter), so the eager wake is a win here.
         wait_for_change(&wake, &mut seen);
     }
-}
-
-/// PERF4: does the store the fast settle is about to bind hold the buffer of the
-/// very draw this sample's tree was taken at?
-///
-/// The shipped rule is *observation order*: a C1 store the host saw **after**
-/// the sample. That is satisfied by whichever store is noticed next, and because
-/// a draw's own buffer is stored before the probe sample describing it is
-/// parsed, it always binds the *following* frame. Measured: the same loop
-/// resolves `frame_ms` 16 or 29 ms depending on which side of a poll tick the
-/// store landed (`results/handoff/PERF4/diagnosis/tap-split-*.txt`).
-///
-/// The sample already reports the two facts that make the precise statement
-/// possible: `generation` is C1's store counter when the host parsed it and
-/// `draw_seq` is the guest's `ViewTreeObserver.OnDraw` counter. All three must
-/// hold, or the caller keeps the shipped rule:
-///
-/// * `generation >= draw_seq` — every draw so far has been stored (a session may
-///   store more than it draws, never fewer), so the sample's own draw has a
-///   buffer in C1;
-/// * `last_change_ms >= draw_ms` — the store the host holds arrived after that
-///   draw's own wall clock (`draw_ms` comes from the same clock), so it is not a
-///   pre-draw buffer left behind;
-/// * `draw_seq > baseline.draw_seq` (or no baseline) — the sample's draw is newer
-///   than the pre-publish one, so the tree cannot predate the gesture.
-///
-/// With all three the tree and the bound frame describe one UI state, which is
-/// the property the observation-order rule approximates; nothing here can bind a
-/// sample taken before the action.
-fn sample_own_draw_is_stored(
-    commit: &ProbeSample,
-    baseline: Option<&ProbeSample>,
-    last_change_ms: u64,
-) -> bool {
-    commit.draw_seq > 0
-        && commit.generation >= commit.draw_seq
-        && last_change_ms >= commit.draw_ms
-        && baseline
-            .map(|b| commit.draw_seq > b.draw_seq)
-            .unwrap_or(true)
 }
 
 /// Is this probe sample usable for a fast tree request that started when C1 was
@@ -9033,6 +9782,883 @@ impl std::io::Write for GuestProbeChannel {
     }
 }
 
+/// U2: one process's control identity for a rotate acknowledgement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RotateIdentity {
+    session: String,
+    tag: u32,
+    generation: u64,
+}
+
+/// The newest probe sample published by one process tag, if any.
+fn process_probe_sample(
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+    tag: u32,
+) -> Option<ProbeSample> {
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_process
+        .get(&tag)
+        .cloned()
+}
+
+/// U2: true only when a guest sample proves a rotate was applied by the
+/// intended active process instance after the request sequence.
+fn rotate_ack_sample(
+    sample: &ProbeSample,
+    identity: &RotateIdentity,
+    active_instance: Option<u64>,
+    after_seq: u64,
+) -> bool {
+    sample.seq > after_seq
+        && sample.session.as_deref() == Some(identity.session.as_str())
+        && sample.process_tag == Some(identity.tag)
+        && sample.process_generation == Some(identity.generation)
+        && active_instance == Some(identity.generation)
+}
+
+/// U3: what one ROTATE acknowledgement must prove: fresh sample sequence and
+/// process identity (U2), the requested rotation, an incremented guest command
+/// counter, and no new guest failure.
+#[derive(Clone, Debug)]
+struct RotateExpectation {
+    identity: RotateIdentity,
+    rotation: u8,
+    after_seq: u64,
+    after_done: u64,
+    after_failed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RotateAck {
+    Pending,
+    Applied,
+    Failed(String),
+}
+
+/// U3: classify one process sample against the pending rotate expectation.
+fn rotate_ack_result(
+    sample: &ProbeSample,
+    expectation: &RotateExpectation,
+    active_instance: Option<u64>,
+) -> RotateAck {
+    if !rotate_ack_sample(
+        sample,
+        &expectation.identity,
+        active_instance,
+        expectation.after_seq,
+    ) {
+        return RotateAck::Pending;
+    }
+    let Some(cmd) = &sample.rotation_cmd else {
+        return RotateAck::Pending;
+    };
+    if cmd.failed > expectation.after_failed {
+        return RotateAck::Failed(cmd.error.clone());
+    }
+    if sample.rotation == Some(expectation.rotation) && cmd.done > expectation.after_done {
+        RotateAck::Applied
+    } else {
+        RotateAck::Pending
+    }
+}
+
+#[derive(Debug)]
+enum RotateWait {
+    Fresh(ProbeSample),
+    Failed(String),
+    Exited(std::process::ExitStatus),
+    Timeout,
+}
+
+/// U2/U3: wait for a fresh probe sample from the target process that proves
+/// the requested rotation was applied (or reports the guest's own failure).
+/// A stale sample, another process's sample, an old instance's sample or a
+/// sample from before the command's counter increment cannot satisfy the
+/// acknowledgement. Child exit is polled through `poll_exit`, so a secondary
+/// death is observed without holding a borrow on its control channel.
+fn wait_for_rotate_sample<F>(
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+    expectation: &RotateExpectation,
+    deadline: Instant,
+    mut poll_exit: F,
+) -> RotateWait
+where
+    F: FnMut() -> Option<std::process::ExitStatus>,
+{
+    loop {
+        let verdict = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard.process_instances.get(&expectation.identity.tag).copied();
+            guard
+                .by_process
+                .get(&expectation.identity.tag)
+                .map(|sample| (sample.clone(), rotate_ack_result(sample, expectation, active)))
+        };
+        if let Some((sample, ack)) = verdict {
+            match ack {
+                RotateAck::Applied => return RotateWait::Fresh(sample),
+                RotateAck::Failed(error) => return RotateWait::Failed(error),
+                RotateAck::Pending => {}
+            }
+        }
+        if let Some(status) = poll_exit() {
+            return RotateWait::Exited(status);
+        }
+        if Instant::now() >= deadline {
+            return RotateWait::Timeout;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RotateControlError {
+    MissingWriter,
+    Closed(String),
+    WriteFailed(String),
+}
+
+impl RotateControlError {
+    fn detail(&self) -> String {
+        match self {
+            Self::MissingWriter => "the target process has no owned control writer".to_string(),
+            Self::Closed(detail) => format!("the target control channel is closed: {detail}"),
+            Self::WriteFailed(detail) => format!("writing ROTATE to the target failed: {detail}"),
+        }
+    }
+}
+
+/// U2: write one `ROTATE` line to the selected process's owned control channel.
+/// A missing or closed writer is an error, never a silent drop.
+fn deliver_rotate_control(
+    writer: Option<&mut GuestProbeChannel>,
+    rotation: u8,
+    deadline: Instant,
+) -> std::result::Result<(), RotateControlError> {
+    let Some(writer) = writer else {
+        return Err(RotateControlError::MissingWriter);
+    };
+    let line = format!("ROTATE {rotation}\n");
+    match writer.write_line_until(line.as_bytes(), deadline) {
+        Ok(()) => Ok(()),
+        Err((_written, err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+            Err(RotateControlError::Closed(err.to_string()))
+        }
+        Err((_written, err)) => Err(RotateControlError::WriteFailed(err.to_string())),
+    }
+}
+
+/// U2: apply the WMS change only after the control line reached the target.
+/// Missing or closed writers therefore leave WMS untouched.
+fn rotate_after_control<T, F>(
+    writer: Option<&mut GuestProbeChannel>,
+    rotation: u8,
+    deadline: Instant,
+    apply: F,
+) -> std::result::Result<T, RotateControlError>
+where
+    F: FnOnce() -> T,
+{
+    deliver_rotate_control(writer, rotation, deadline)?;
+    Ok(apply())
+}
+
+/// U3: whether the newest C1 frame proves a real rotation change landed: the
+/// store generation advanced past the pre-change floor and the newest frame
+/// layer's bounds are the rotated display frame (a stale or old-size frame is
+/// not a bound rotated frame).
+fn rotated_frame_bound(
+    generation: u64,
+    newest_dims: Option<(u32, u32)>,
+    floor: u64,
+    target: (u32, u32),
+) -> bool {
+    generation > floor && newest_dims == Some(target)
+}
+
+/// U3: the selected process's owned control writer and liveness probe for one
+/// rotate. Borrowing one enum keeps the primary and secondary paths identical
+/// without holding a borrow across the wait loop.
+enum RotateChannel<'a> {
+    Primary {
+        writer: &'a mut Option<GuestProbeChannel>,
+        child: &'a mut std::process::Child,
+    },
+    Secondary {
+        guest: &'a mut SecondaryGuest,
+    },
+}
+
+impl RotateChannel<'_> {
+    fn writer(&mut self) -> &mut Option<GuestProbeChannel> {
+        match self {
+            Self::Primary { writer, .. } => writer,
+            Self::Secondary { guest } => &mut guest.control,
+        }
+    }
+
+    fn poll_exit(&mut self) -> Option<std::process::ExitStatus> {
+        match self {
+            Self::Primary { child, .. } => child.try_wait().ok().flatten(),
+            Self::Secondary { guest } => guest.child.try_wait().ok().flatten(),
+        }
+    }
+}
+
+/// U3: the host-side geometry one rotation can change, snapshotted so a failed
+/// request rolls every owner back together.
+#[derive(Clone, Copy)]
+struct RotateGeometry {
+    display: acos_wm::DisplaySpec,
+    facts_width: i32,
+    facts_height: i32,
+    atms_display_rotation: u8,
+    atms_user_rotation: u8,
+    shared_rotation: u8,
+}
+
+fn rotate_geometry_snapshot(
+    live: &acos_services::registry::LiveHandles,
+    shared_rotation: &AtomicU8,
+) -> RotateGeometry {
+    let (display, facts_width, facts_height) = {
+        let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        (wms.display(), wms.facts.width, wms.facts.height)
+    };
+    let (atms_display_rotation, atms_user_rotation) = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        (atms.display_rotation, atms.user_rotation)
+    };
+    RotateGeometry {
+        display,
+        facts_width,
+        facts_height,
+        atms_display_rotation,
+        atms_user_rotation,
+        shared_rotation: shared_rotation.load(Ordering::Relaxed),
+    }
+}
+
+fn restore_rotate_geometry(
+    live: &acos_services::registry::LiveHandles,
+    shared_rotation: &AtomicU8,
+    geometry: RotateGeometry,
+) {
+    {
+        let mut wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        wms.wm.display = geometry.display;
+        wms.facts.width = geometry.facts_width;
+        wms.facts.height = geometry.facts_height;
+    }
+    {
+        let mut atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        atms.display_rotation = geometry.atms_display_rotation;
+        atms.user_rotation = geometry.atms_user_rotation;
+    }
+    shared_rotation.store(geometry.shared_rotation, Ordering::Relaxed);
+}
+
+#[derive(Debug)]
+struct RotateApplied {
+    identity: RotateIdentity,
+    rotation: u8,
+    display: acos_wm::DisplaySpec,
+    sample: ProbeSample,
+    frame_seq: u64,
+}
+
+#[derive(Debug)]
+struct RotateApplyFailure {
+    code: &'static str,
+    message: String,
+    guest_error: Option<String>,
+    rolled_back: bool,
+    identity: RotateIdentity,
+    rotation: u8,
+    attempted_display: acos_wm::DisplaySpec,
+    restored_display: acos_wm::DisplaySpec,
+    probe_seq: Option<u64>,
+    frame_seq: Option<u64>,
+    exit_status: Option<std::process::ExitStatus>,
+}
+
+/// U3: apply one rotation to the selected process and the host display.
+///
+/// This is the single operation shared by the CLI `rotate` control op and
+/// app-originated orientation requests: refuse a missing/closed writer before
+/// changing geometry, send `ROTATE`, rotate WMS/ATMS/shared rotation, wait for
+/// a fresh probe sample proving the guest applied it, and require the newest
+/// C1 frame to be newer than the pre-change generation and match the rotated
+/// frame bounds. Any failure after the geometry changed restores every host
+/// owner and reports `rolled_back` with the guest's own failure detail.
+fn apply_rotate_for_process(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    shared_rotation: &AtomicU8,
+    channel: &mut RotateChannel<'_>,
+    foreground: u32,
+    identity: RotateIdentity,
+    rotation: u8,
+    frame_wait: Duration,
+    host_control: bool,
+) -> std::result::Result<RotateApplied, RotateApplyFailure> {
+    let rotation = rotation % 4;
+    let snapshot = rotate_geometry_snapshot(live, shared_rotation);
+    let multiwindow = live
+        .wms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .multi_window_active();
+    if multiwindow {
+        return Err(RotateApplyFailure {
+            code: "UNSUPPORTED_ANDROID_API",
+            message: "rotate while a multiwindow split or freeform task is active is not \
+                      implemented; call the multiwindow `exit` control op before rotating"
+                .to_string(),
+            guest_error: None,
+            rolled_back: false,
+            identity,
+            rotation,
+            attempted_display: snapshot.display,
+            restored_display: snapshot.display,
+            probe_seq: process_probe_sample(probe_state, foreground).map(|p| p.seq),
+            frame_seq: Some(latest_generation(live)),
+            exit_status: None,
+        });
+    }
+    let before = process_probe_sample(probe_state, foreground);
+    let after_seq = before.as_ref().map(|p| p.seq).unwrap_or(0);
+    let after_done = before
+        .as_ref()
+        .and_then(|p| p.rotation_cmd.as_ref())
+        .map(|c| c.done)
+        .unwrap_or(0);
+    let after_failed = before
+        .as_ref()
+        .and_then(|p| p.rotation_cmd.as_ref())
+        .map(|c| c.failed)
+        .unwrap_or(0);
+    let frame_floor = latest_generation(live);
+    let write_deadline = Instant::now() + Duration::from_millis(500);
+    if let Err(error) = deliver_rotate_control(channel.writer().as_mut(), rotation, write_deadline) {
+        return Err(RotateApplyFailure {
+            code: "NO_GUEST_CONTROL",
+            message: format!(
+                "rotate for foreground process {foreground} was refused before WMS changed: {}",
+                error.detail()
+            ),
+            guest_error: None,
+            rolled_back: false,
+            identity,
+            rotation,
+            attempted_display: snapshot.display,
+            restored_display: snapshot.display,
+            probe_seq: before.as_ref().map(|p| p.seq),
+            frame_seq: Some(frame_floor),
+            exit_status: None,
+        });
+    }
+    let changed = snapshot.display.rotation % 4 != rotation;
+    let display = {
+        let mut wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        let display = wms.rotate(rotation);
+        drop(wms);
+        {
+            let mut atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+            atms.display_rotation = rotation;
+            if host_control {
+                atms.user_rotation = rotation;
+            }
+        }
+        shared_rotation.store(rotation, Ordering::Relaxed);
+        display
+    };
+    let expectation = RotateExpectation {
+        identity: identity.clone(),
+        rotation,
+        after_seq,
+        after_done,
+        after_failed,
+    };
+    let deadline = Instant::now() + frame_wait;
+    let wait = wait_for_rotate_sample(probe_state, &expectation, deadline, || channel.poll_exit());
+    match wait {
+        RotateWait::Fresh(sample) => {
+            if changed {
+                let target_width = u32::try_from(display.frame.width().max(0)).unwrap_or(0);
+                let target_height = u32::try_from(display.frame.height().max(0)).unwrap_or(0);
+                loop {
+                    let (generation, dims) = {
+                        let state = live
+                            .compositor
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        (
+                            state.latest_generation(),
+                            state
+                                .newest_frame_layer()
+                                .map(|(_, buffer)| (buffer.width, buffer.height)),
+                        )
+                    };
+                    if rotated_frame_bound(
+                        generation,
+                        dims,
+                        frame_floor,
+                        (target_width, target_height),
+                    ) {
+                        return Ok(RotateApplied {
+                            identity,
+                            rotation,
+                            display,
+                            sample,
+                            frame_seq: generation,
+                        });
+                    }
+                    if let Some(status) = channel.poll_exit() {
+                        restore_rotate_geometry(live, shared_rotation, snapshot);
+                        return Err(RotateApplyFailure {
+                            code: "GUEST_EXITED",
+                            message: format!(
+                                "foreground process {foreground} exited before it published a rotated frame: {status}"
+                            ),
+                            guest_error: None,
+                            rolled_back: true,
+                            identity,
+                            rotation,
+                            attempted_display: display,
+                            restored_display: snapshot.display,
+                            probe_seq: Some(sample.seq),
+                            frame_seq: Some(generation),
+                            exit_status: Some(status),
+                        });
+                    }
+                    if Instant::now() >= deadline {
+                        restore_rotate_geometry(live, shared_rotation, snapshot);
+                        return Err(RotateApplyFailure {
+                            code: "NO_FRESH_TREE",
+                            message: format!(
+                                "the target process published no fresh C1 frame at the rotated bounds \
+                                 {target_width}x{target_height} (C1 generation {generation}, floor {frame_floor}, newest frame {dims:?})"
+                            ),
+                            guest_error: None,
+                            rolled_back: true,
+                            identity,
+                            rotation,
+                            attempted_display: display,
+                            restored_display: snapshot.display,
+                            probe_seq: Some(sample.seq),
+                            frame_seq: Some(generation),
+                            exit_status: None,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let frame_seq = latest_generation(live);
+            Ok(RotateApplied {
+                identity,
+                rotation,
+                display,
+                sample,
+                frame_seq,
+            })
+        }
+        RotateWait::Failed(error) => {
+            restore_rotate_geometry(live, shared_rotation, snapshot);
+            Err(RotateApplyFailure {
+                code: "GUEST_ROTATE_FAILED",
+                message: format!("the guest failed to apply rotation {rotation}: {error}"),
+                guest_error: Some(error),
+                rolled_back: changed,
+                identity,
+                rotation,
+                attempted_display: display,
+                restored_display: snapshot.display,
+                probe_seq: process_probe_sample(probe_state, foreground).map(|p| p.seq),
+                frame_seq: Some(latest_generation(live)),
+                exit_status: None,
+            })
+        }
+        RotateWait::Exited(status) => {
+            restore_rotate_geometry(live, shared_rotation, snapshot);
+            Err(RotateApplyFailure {
+                code: "GUEST_EXITED",
+                message: format!(
+                    "foreground process {foreground} exited before it published a rotated probe: {status}"
+                ),
+                guest_error: None,
+                rolled_back: changed,
+                identity,
+                rotation,
+                attempted_display: display,
+                restored_display: snapshot.display,
+                probe_seq: process_probe_sample(probe_state, foreground).map(|p| p.seq),
+                frame_seq: Some(latest_generation(live)),
+                exit_status: Some(status),
+            })
+        }
+        RotateWait::Timeout => {
+            restore_rotate_geometry(live, shared_rotation, snapshot);
+            Err(RotateApplyFailure {
+                code: "NO_FRESH_TREE",
+                message: "the target process published no probe sample at the rotated size"
+                    .to_string(),
+                guest_error: None,
+                rolled_back: changed,
+                identity,
+                rotation,
+                attempted_display: display,
+                restored_display: snapshot.display,
+                probe_seq: process_probe_sample(probe_state, foreground).map(|p| p.seq),
+                frame_seq: Some(latest_generation(live)),
+                exit_status: None,
+            })
+        }
+    }
+}
+
+/// U3: one app-originated orientation target waiting for its process to spawn.
+struct DeferredOrientation {
+    target: acos_services::atms::OrientationTarget,
+    deadline: Instant,
+}
+
+fn take_orientation_targets(live: &acos_services::registry::LiveHandles) -> Vec<acos_services::atms::OrientationTarget> {
+    let queue = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.orientation_targets)
+    };
+    let targets = queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect();
+    targets
+}
+
+fn orientation_queue_pending(live: &acos_services::registry::LiveHandles) -> bool {
+    let queue = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.orientation_targets)
+    };
+    let pending = !queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    pending
+}
+
+fn orientation_token_is_live(
+    live: &acos_services::registry::LiveHandles,
+    token: u64,
+) -> bool {
+    let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+    atms.activities.iter().any(|record| {
+        record.token == token
+            && !record.finished
+            && record.lifecycle != acos_services::atms::ActivityLifecycle::Destroyed
+    })
+}
+
+/// U4: a killed process's window session can close before the host input
+/// dispatcher observes the removal. Drop input tokens for windows that no
+/// longer exist and move focus to the surviving WMS focus before restoring an
+/// orientation on that process, or publishing focus would write to the dead
+/// window's closed channel.
+fn reconcile_dead_window_input(
+    wms: &std::sync::Arc<std::sync::Mutex<acos_services::wms::WmsState>>,
+    input: &acos_services::window_session::input_dispatch::InputHost,
+) {
+    let (windows, focus) = {
+        let wms = wms.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            wms.wm
+                .windows
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<u64>>(),
+            wms.wm.focus,
+        )
+    };
+    let live_tokens = input.live_tokens();
+    let mut dispatch = input
+        .state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dead: Vec<acos_parcel::BinderId> = live_tokens
+        .into_iter()
+        .filter_map(|text| {
+            u64::from_str_radix(text.trim_start_matches("0x"), 16)
+                .ok()
+                .map(acos_parcel::BinderId)
+        })
+        .filter(|token| !windows.contains(&token.0))
+        .collect();
+    for token in dead {
+        dispatch.remove(token);
+    }
+    if let Err(error) = dispatch.set_focus(focus.map(acos_parcel::BinderId)) {
+        eprintln!("acos-art: launch: input focus sync failed: {error}");
+    }
+}
+
+fn active_orientation_process_tags(
+    live: &acos_services::registry::LiveHandles,
+    secondary: &SecondaryPool,
+) -> Vec<u32> {
+    let mut tags = std::collections::BTreeSet::new();
+    {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        for record in &atms.activities {
+            if record.finished
+                || record.lifecycle == acos_services::atms::ActivityLifecycle::Destroyed
+            {
+                continue;
+            }
+            let tag = acos_services::atms::process_tag_of(record.token);
+            if tag == 0 || secondary.guests.contains_key(&tag) {
+                tags.insert(tag);
+            }
+        }
+    }
+    tags.into_iter().collect()
+}
+
+/// Reconcile newly queued orientation targets with deferred work and select the
+/// effective highest-generation target.
+///
+/// A deferred target is reconsidered on every drain even when the queue is
+/// empty, so a process that spawns later receives its rotation without another
+/// `setRequestedOrientation` call. A newer published generation supersedes
+/// older deferred work; released tokens are dropped silently; expired deferred
+/// entries emit timeout evidence. Returns the target to apply, or `None` when
+/// nothing is ready or the effective target is still waiting for its process.
+fn select_orientation_target(
+    queued: Vec<acos_services::atms::OrientationTarget>,
+    token_is_live: impl Fn(u64) -> bool,
+    process_spawned: impl Fn(u32) -> bool,
+    deferred: &mut std::collections::BTreeMap<u32, DeferredOrientation>,
+    evidence: &mut Vec<serde_json::Value>,
+    now: Instant,
+) -> Option<acos_services::atms::OrientationTarget> {
+    // U4: a released token's deferred work is stale, not a timeout failure.
+    let released: Vec<u32> = deferred
+        .iter()
+        .filter(|(_, item)| !token_is_live(item.target.token))
+        .map(|(tag, _)| *tag)
+        .collect();
+    for tag in released {
+        deferred.remove(&tag);
+    }
+    let expired: Vec<u32> = deferred
+        .iter()
+        .filter(|(_, item)| now >= item.deadline)
+        .map(|(tag, _)| *tag)
+        .collect();
+    for tag in expired {
+        if let Some(item) = deferred.remove(&tag) {
+            let record = serde_json::json!({
+                "cmd": "orientation",
+                "event": "orientation",
+                "ok": false,
+                "code": "ORIENTATION_DEFERRED_TIMEOUT",
+                "error": "the requested process did not spawn before the orientation deadline",
+                "rolled_back": false,
+                "process_tag": tag,
+                "token": item.target.token,
+                "requested_orientation": item.target.requested_orientation,
+                "rotation": item.target.rotation,
+                "generation": item.target.generation,
+            });
+            eprintln!(
+                "acos-art: orientation: process {tag} did not spawn before the deadline for token={:#x} rotation={}",
+                item.target.token, item.target.rotation
+            );
+            evidence.push(record);
+        }
+    }
+    let fresh: Vec<acos_services::atms::OrientationTarget> = queued
+        .into_iter()
+        .filter(|target| token_is_live(target.token))
+        .collect();
+    let newest_fresh = fresh.iter().map(|target| target.generation).max();
+    if let Some(newest) = newest_fresh {
+        deferred.retain(|_, item| item.target.generation > newest);
+    }
+    let effective = fresh
+        .into_iter()
+        .chain(deferred.values().map(|item| item.target))
+        .max_by_key(|target| target.generation)?;
+    let target_tag = effective.process_tag;
+    let deferred_match = deferred
+        .get(&target_tag)
+        .is_some_and(|item| item.target.generation == effective.generation);
+    if target_tag != 0 && !process_spawned(target_tag) {
+        if !deferred_match {
+            deferred.insert(
+                target_tag,
+                DeferredOrientation {
+                    target: effective,
+                    deadline: now + Duration::from_secs(10),
+                },
+            );
+        }
+        return None;
+    }
+    deferred.remove(&target_tag);
+    deferred.retain(|_, item| item.target.generation > effective.generation);
+    Some(effective)
+}
+
+/// U3: drain app-originated orientation requests and apply the effective
+/// (highest-generation) one to every active process. Requests for a secondary
+/// process that has not spawned yet are deferred up to 10 s and reported when
+/// they expire. Returns whether a target was applied.
+fn drain_orientation_requests(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    shared_rotation: &AtomicU8,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    primary_child: &mut std::process::Child,
+    secondary: &mut SecondaryPool,
+    deferred: &mut std::collections::BTreeMap<u32, DeferredOrientation>,
+    evidence: &mut Vec<serde_json::Value>,
+    frame_wait: Duration,
+) -> bool {
+    reconcile_dead_window_input(&live.wms, &live.input);
+    let targets = take_orientation_targets(live);
+    let Some(effective) = select_orientation_target(
+        targets,
+        |token| orientation_token_is_live(live, token),
+        |tag| tag == 0 || secondary.guests.contains_key(&tag),
+        deferred,
+        evidence,
+        Instant::now(),
+    ) else {
+        return false;
+    };
+    let target_tag = effective.process_tag;
+    let mut tags = active_orientation_process_tags(live, secondary);
+    if !tags.contains(&target_tag)
+        && (target_tag == 0 || secondary.guests.contains_key(&target_tag))
+    {
+        tags.push(target_tag);
+    }
+    tags.sort_by_key(|tag| (*tag != target_tag, *tag));
+    for tag in tags {
+        let generation = if tag == 0 {
+            0
+        } else {
+            secondary
+                .guests
+                .get(&tag)
+                .map(|guest| guest.spec.instance)
+                .unwrap_or(0)
+        };
+        let session = probe_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_id
+            .clone();
+        let identity = RotateIdentity {
+            session,
+            tag,
+            generation,
+        };
+        let result = if tag == 0 {
+            let mut channel = RotateChannel::Primary {
+                writer: guest_stdin,
+                child: primary_child,
+            };
+            apply_rotate_for_process(
+                live,
+                probe_state,
+                shared_rotation,
+                &mut channel,
+                tag,
+                identity,
+                effective.rotation,
+                frame_wait,
+                false,
+            )
+        } else {
+            let Some(guest) = secondary.guests.get_mut(&tag) else {
+                continue;
+            };
+            let mut channel = RotateChannel::Secondary { guest };
+            apply_rotate_for_process(
+                live,
+                probe_state,
+                shared_rotation,
+                &mut channel,
+                tag,
+                identity,
+                effective.rotation,
+                frame_wait,
+                false,
+            )
+        };
+        match result {
+            Ok(applied) => {
+                evidence.push(serde_json::json!({
+                    "cmd": "orientation",
+                    "event": "orientation",
+                    "ok": true,
+                    "process_tag": tag,
+                    "requested_process_tag": target_tag,
+                    "token": effective.token,
+                    "requested_orientation": effective.requested_orientation,
+                    "rotation": applied.rotation,
+                    "generation": effective.generation,
+                    "probe_seq": applied.sample.seq,
+                    "frame_seq": applied.frame_seq,
+                    "width": applied.display.frame.width(),
+                    "height": applied.display.frame.height(),
+                }));
+            }
+            Err(failure) => {
+                let record = serde_json::json!({
+                    "cmd": "orientation",
+                    "event": "orientation",
+                    "ok": false,
+                    "code": failure.code,
+                    "error": failure.message,
+                    "guest_error": failure.guest_error,
+                    "rolled_back": failure.rolled_back,
+                    "process_tag": tag,
+                    "requested_process_tag": target_tag,
+                    "token": effective.token,
+                    "requested_orientation": effective.requested_orientation,
+                    "rotation": failure.rotation,
+                    "generation": effective.generation,
+                    "probe_seq": failure.probe_seq,
+                    "frame_seq": failure.frame_seq,
+                    "width": failure.attempted_display.frame.width(),
+                    "height": failure.attempted_display.frame.height(),
+                    "effective_rotation": failure.restored_display.rotation,
+                });
+                eprintln!(
+                    "acos-art: orientation: process {tag} request token={:#x} requested={} rotation={} failed: {} ({}, rolled_back={})",
+                    effective.token,
+                    effective.requested_orientation,
+                    failure.rotation,
+                    failure.message,
+                    failure.code,
+                    failure.rolled_back
+                );
+                evidence.push(record);
+                if failure.rolled_back || tag == target_tag {
+                    break;
+                }
+            }
+        }
+    }
+    secondary.kill_stale_idle_rotation(live, probe_state, shared_rotation.load(Ordering::Relaxed));
+    true
+}
+
 /// The FIFO name a zygote child opens for its demand-probe channel. Kept here
 /// so the guest source and this writer cannot drift (`ZygoteApp.z4ProbeStdin`).
 pub(crate) const GUEST_PROBE_FIFO: &str = "probe.fifo";
@@ -9066,14 +10692,11 @@ fn open_guest_probe_fifo(dir: &Path) -> Result<std::fs::File> {
 /// be written (a closed guest stdin, a dead reader) must not be silent — the
 /// caller traces it, and the demand-probe channel's health is part of the
 /// timeout evidence instead of a guess.
-fn write_guest_probe(
-    stdin: &mut Option<GuestProbeChannel>,
+fn write_guest_channel(
+    writer: &mut GuestProbeChannel,
     state: &Arc<std::sync::Mutex<ProbeState>>,
     line: &[u8],
 ) -> bool {
-    let Some(writer) = stdin.as_mut() else {
-        return true;
-    };
     let written = writer
         .write_line_until(line, Instant::now() + Duration::from_millis(100))
         .is_ok();
@@ -9085,6 +10708,83 @@ fn write_guest_probe(
     }
     drop(guard);
     written
+}
+
+fn write_guest_probe(
+    stdin: &mut Option<GuestProbeChannel>,
+    state: &Arc<std::sync::Mutex<ProbeState>>,
+    line: &[u8],
+) -> bool {
+    let Some(writer) = stdin.as_mut() else {
+        return true;
+    };
+    write_guest_channel(writer, state, line)
+}
+
+/// U2: the control channels an interactive settle may wake. The primary keeps
+/// `guest_stdin`; when ATMS publishes a secondary foreground tag, the demand
+/// probe must go to that process's owned control pipe, never the primary's.
+struct SettleContext<'a> {
+    guest_stdin: &'a mut Option<GuestProbeChannel>,
+    secondary: &'a mut SecondaryPool,
+    pending_spawns: Option<
+        &'a Arc<
+            std::sync::Mutex<std::collections::VecDeque<acos_services::ams::ProcessSpawnRequest>>,
+        >,
+    >,
+}
+
+impl SettleContext<'_> {
+    fn request_probe(
+        &mut self,
+        live: &acos_services::registry::LiveHandles,
+        probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+        reset: bool,
+    ) -> bool {
+        let line: &[u8] = if reset {
+            b"PROBE RESET\n"
+        } else {
+            b"PROBE\n"
+        };
+        let foreground = live
+            .top_process
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if foreground == 0 {
+            return write_guest_probe(self.guest_stdin, probe_state, line);
+        }
+        let Some(writer) = self
+            .secondary
+            .guests
+            .get_mut(&foreground)
+            .and_then(|guest| guest.control.as_mut())
+        else {
+            let mut state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.wake_failures = state.wake_failures.saturating_add(1);
+            return false;
+        };
+        write_guest_channel(writer, probe_state, line)
+    }
+
+    fn drain_spawns(
+        &mut self,
+        probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+        compositor: &Arc<std::sync::Mutex<acos_services::surface_client::SurfaceState>>,
+    ) {
+        let Some(queue) = self.pending_spawns else {
+            return;
+        };
+        loop {
+            let next = queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            let Some(request) = next else {
+                break;
+            };
+            self.secondary
+                .spawn(&request, probe_state, Arc::clone(compositor));
+        }
+    }
 }
 
 fn request_guest_probe(
@@ -9502,7 +11202,7 @@ fn wait_for_fast_tree(
     cgroup: &mut crate::cgroup::RunCgroup,
     live: &acos_services::registry::LiveHandles,
     probe_state: &Arc<std::sync::Mutex<ProbeState>>,
-    guest_stdin: &mut Option<GuestProbeChannel>,
+    ctx: &mut SettleContext<'_>,
     deadline: Instant,
     min_probe_seq: u64,
 ) -> FastTreeEnd {
@@ -9539,7 +11239,7 @@ fn wait_for_fast_tree(
         }
         if !requested {
             requested = true;
-            request_guest_probe_reset(guest_stdin, probe_state);
+            ctx.request_probe(live, probe_state, true);
             trace_host(probe_state, "fast-tree requested an immediate guest probe");
         }
         if Instant::now() >= deadline {
@@ -9640,6 +11340,8 @@ enum ServeEvent {
     /// process. The launcher owns the processes, so the request is handled on
     /// this thread like any other session event.
     SpawnWake,
+    /// U3: the peer published an app-originated orientation request.
+    OrientationWake,
 }
 
 /// VIEW1a: the live-view frame source.
@@ -10215,6 +11917,166 @@ fn rollback_paired_enter_split(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn abort_pending_time(control: &ServiceControl) {
+    let _ = control.submit(
+        serde_json::json!({"op": "time_abort"}),
+        Duration::from_secs(10),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_time_guest_commands(
+    mut reply: serde_json::Value,
+    guest_commands: &[acos_services::GuestCommand],
+    control: &ServiceControl,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    child: &mut std::process::Child,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    time_cmds_sent: &mut u64,
+    time_failed_seen: &mut u64,
+    frame_wait: Duration,
+) -> serde_json::Value {
+    use std::io::Write;
+    if guest_commands.iter().any(|command| !command.is_time()) {
+        abort_pending_time(control);
+        return serde_json::json!({
+            "ok": false,
+            "cmd": "services",
+            "code": "UNSUPPORTED_ANDROID_API",
+            "error": "a single control reply queued both time and window GuestCommands; time controls cannot be combined with window commands",
+        });
+    }
+    for command in guest_commands {
+        let process = command.process();
+        if process != 0 {
+            abort_pending_time(control);
+            return serde_json::json!({
+                "ok": false,
+                "cmd": "services",
+                "code": "UNSUPPORTED_ANDROID_API",
+                "error": format!(
+                    "guest command `{}` targets secondary process {process}; time controls are delivered only to the primary guest process",
+                    command.control_line()
+                ),
+            });
+        }
+    }
+    let Some(writer) = guest_stdin.as_mut() else {
+        abort_pending_time(control);
+        return serde_json::json!({
+            "ok": false,
+            "cmd": "services",
+            "code": "NO_GUEST_CONTROL",
+            "error": "the guest has no stdin control pipe for time GuestCommand",
+        });
+    };
+    for command in guest_commands {
+        if let Err(err) =
+            writeln!(writer, "{}", command.control_line()).and_then(|()| writer.flush())
+        {
+            abort_pending_time(control);
+            return serde_json::json!({
+                "ok": false,
+                "cmd": "services",
+                "code": "GUEST_IO",
+                "error": format!("failed writing time guest command: {err}"),
+            });
+        }
+        *time_cmds_sent += 1;
+    }
+    let deadline = Instant::now() + frame_wait;
+    let mut applied = false;
+    let mut exited: Option<serde_json::Value> = None;
+    let mut failed: Option<String> = None;
+    while Instant::now() < deadline {
+        if let Some(sample) = command_ack_probe(probe_state, 0) {
+            match cmd_ack(sample.time_cmd.as_ref(), *time_cmds_sent, *time_failed_seen) {
+                CmdAck::Pending => {}
+                CmdAck::Applied => {
+                    applied = true;
+                    break;
+                }
+                CmdAck::Failed(error) => {
+                    *time_failed_seen = sample
+                        .time_cmd
+                        .map(|c| c.failed)
+                        .unwrap_or(*time_failed_seen);
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            exited = Some(guest_exit_reply(
+                "services",
+                format!("the guest exited before it acknowledged the time control: {status}"),
+                probe_state,
+                Some(status),
+                serde_json::json!({}),
+            ));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(exit_reply) = exited {
+        abort_pending_time(control);
+        return exit_reply;
+    }
+    if let Some(error) = failed {
+        abort_pending_time(control);
+        return serde_json::json!({
+            "ok": false,
+            "cmd": "services",
+            "code": "GUEST_TIME_FAILED",
+            "error": format!("the guest failed to apply the time control: {error}"),
+        });
+    }
+    if !applied {
+        abort_pending_time(control);
+        return serde_json::json!({
+            "ok": false,
+            "cmd": "services",
+            "code": "NO_FRESH_TREE",
+            "error": "the guest published no probe sample acknowledging the time control",
+        });
+    }
+    match control.submit(
+        serde_json::json!({"op": "time_commit"}),
+        Duration::from_secs(10),
+    ) {
+        Some(ServiceControlReply {
+            reply: commit, ..
+        }) => {
+            if commit.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                if let Some(obj) = reply.as_object_mut() {
+                    if let Some(value) = commit.get("value") {
+                        obj.insert("value".into(), value.clone());
+                    }
+                    if let Some(attached) = commit.get("attached") {
+                        obj.insert("attached".into(), attached.clone());
+                    }
+                    if let Some(modules) = commit.get("modules") {
+                        obj.insert("modules".into(), modules.clone());
+                    }
+                }
+                reply
+            } else {
+                abort_pending_time(control);
+                commit
+            }
+        }
+        None => {
+            abort_pending_time(control);
+            serde_json::json!({
+                "ok": false,
+                "cmd": "services",
+                "code": "SERVICE_CONTROL_TIMEOUT",
+                "error": "the peer thread did not answer time_commit within 10 s",
+            })
+        }
+    }
+}
+
 fn interactive_serve(
     density_dpi: u32,
     boot_image: &crate::boot_image::BootImageReport,
@@ -10248,6 +12110,10 @@ fn interactive_serve(
     // the peer thread hands over.
     secondary: &mut SecondaryPool,
     spawn_rx: mpsc::Receiver<acos_services::ams::ProcessSpawnRequest>,
+    // U3: current display rotation shared with late-spawned guests, and the
+    // peer's wake channel for app-originated orientation requests.
+    shared_rotation: Arc<AtomicU8>,
+    orientation_rx: mpsc::Receiver<()>,
     // MPROC5c: how long a lazily spawned process may hold nothing before it is
     // killed (stock cached-process policy); `0` disables the kill.
     idle_kill: Duration,
@@ -10269,6 +12135,11 @@ fn interactive_serve(
     // failed-command count already reported to the host.
     let mut window_cmds_sent: u64 = 0;
     let mut window_failed_seen: u64 = 0;
+    let mut time_cmds_sent: u64 = 0;
+    let mut time_failed_seen: u64 = 0;
+    let mut locale_cmds_sent: u64 = 0;
+    let mut density_cmds_sent: u64 = 0;
+    let mut theme_cmds_sent: u64 = 0;
     let mut pending_split_focus: Option<(String, String)> = None;
     let startup_deadline = started + startup_budget;
     // P9: the drain thread signals this on every parsed probe sample, so the
@@ -10281,6 +12152,11 @@ fn interactive_serve(
     // where no frame ever follows it.
     let mut skipped_frame = SkippedTraversalFrameBudget::new(SKIPPED_TRAVERSAL_NO_FRAME_BUDGET);
     let mut marker_text: Option<String> = None;
+    let frame_wait = Duration::from_secs(env_u64("ACOSLAUNCH_FRAME_WAIT_SECS", 15));
+    // U3: app-originated orientation requests are drained during startup and
+    // live use, independent of CLI input.
+    let mut deferred_orientations: std::collections::BTreeMap<u32, DeferredOrientation> =
+        std::collections::BTreeMap::new();
     // Startup: the real Activity is resumed, the guest probe has produced a
     // sample, and C1 has stored at least one buffer. Ready means all three.
     loop {
@@ -10317,6 +12193,17 @@ fn interactive_serve(
             }
         }
         cgroup.sample();
+        drain_orientation_requests(
+            live,
+            probe_state,
+            shared_rotation.as_ref(),
+            &mut guest_stdin,
+            child,
+            secondary,
+            &mut deferred_orientations,
+            &mut evidence,
+            frame_wait,
+        );
         let marker_path = staging.join("activity-resumed.marker");
         let marker = marker_path.is_file();
         // Read the marker once it carries the evidence field (a partial read is
@@ -10331,6 +12218,11 @@ fn interactive_serve(
         let probe = latest_probe(probe_state);
         let generation = latest_generation(live);
         if marker && probe.is_some() && generation > 0 {
+            // U3: never publish ready while a startup orientation request is
+            // still unread; a request published after the drain above runs now.
+            if orientation_queue_pending(live) {
+                continue;
+            }
             break;
         }
         // S3a/S3PERF: the guest reported a skipped first traversal and no live
@@ -10486,6 +12378,16 @@ fn interactive_serve(
 
     // stdin -> channel, so the loop is event-driven (H4: no 100 ms idle poll).
     let (ctx, crx) = mpsc::channel::<ServeEvent>();
+    {
+        let orientation_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            while orientation_rx.recv().is_ok() {
+                if orientation_ctx.send(ServeEvent::OrientationWake).is_err() {
+                    return;
+                }
+            }
+        });
+    }
     let stdin_ctx = ctx.clone();
     std::thread::spawn(move || {
         use std::io::BufRead;
@@ -10566,9 +12468,8 @@ fn interactive_serve(
     let session_deadline =
         Instant::now() + Duration::from_secs(env_u64("ACOSLAUNCH_SESSION_SECS", 900));
     let ack_wait = Duration::from_millis(env_u64("ACOS_INPUT_ACK_MS", 2500));
-    let frame_wait = Duration::from_secs(env_u64("ACOSLAUNCH_FRAME_WAIT_SECS", 15));
     let clean: bool;
-    let mut last_capture_fnv: Option<u64> = None;
+    let mut last_capture_hash: Option<u128> = None;
     let mut panel_touch = PanelTouchState::default();
     loop {
         CURRENT_REQUEST_ID.store(0, std::sync::atomic::Ordering::Release);
@@ -10578,11 +12479,37 @@ fn interactive_serve(
         for record in secondary.reap(probe_state) {
             evidence.push(record);
         }
+        drain_orientation_requests(
+            live,
+            probe_state,
+            shared_rotation.as_ref(),
+            &mut guest_stdin,
+            child,
+            secondary,
+            &mut deferred_orientations,
+            &mut evidence,
+            frame_wait,
+        );
         // MPROC5c: the idle kill runs before every wait, and the wait itself is
         // bounded by the next idle deadline, so an idle process is killed on
         // time without a polling timer.
+        let mut idle_killed = false;
         for record in secondary.idle_kill(idle_kill, &live.atms, &live.wms) {
             evidence.push(record);
+            idle_killed = true;
+        }
+        if idle_killed && orientation_queue_pending(live) {
+            drain_orientation_requests(
+                live,
+                probe_state,
+                shared_rotation.as_ref(),
+                &mut guest_stdin,
+                child,
+                secondary,
+                &mut deferred_orientations,
+                &mut evidence,
+                frame_wait,
+            );
         }
         let mut wait = deadline_left;
         if !idle_kill.is_zero() {
@@ -10595,6 +12522,13 @@ fn interactive_serve(
                 wait = wait.min(deadline.saturating_duration_since(Instant::now()));
             }
         }
+        if let Some(deadline) = deferred_orientations
+            .values()
+            .map(|item| item.deadline)
+            .min()
+        {
+            wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+        }
         let line = match crx.recv_timeout(wait) {
             Ok(ServeEvent::SpawnWake) => {
                 drain_pending_spawns(
@@ -10604,6 +12538,7 @@ fn interactive_serve(
                 );
                 continue;
             }
+            Ok(ServeEvent::OrientationWake) => continue,
             Ok(ServeEvent::Line(line)) => line,
             Ok(ServeEvent::ChildExited) => {
                 if let Some(d) = dog {
@@ -10753,12 +12688,17 @@ fn interactive_serve(
                 let probe = if mode == SettleMode::Fast {
                     let deadline = Instant::now()
                         + request_settle_timeout(&request, Duration::from_millis(750));
+                    let mut ctx = SettleContext {
+                        guest_stdin: &mut guest_stdin,
+                        secondary,
+                        pending_spawns: Some(&pending_spawns),
+                    };
                     match wait_for_fast_tree(
                         child,
                         cgroup,
                         live,
                         probe_state,
-                        &mut guest_stdin,
+                        &mut ctx,
                         deadline,
                         min_probe_seq,
                     ) {
@@ -10811,12 +12751,17 @@ fn interactive_serve(
                     // Strict (default): bind the tree and the pixels to the same
                     // settled state. P12b: `settle_timeout_ms` bounds the wait;
                     // a timeout still returns the latest tree (settled:false).
+                    let mut ctx = SettleContext {
+                        guest_stdin: &mut guest_stdin,
+                        secondary,
+                        pending_spawns: Some(&pending_spawns),
+                    };
                     let settled = wait_for_settled_observation(
                         child,
                         cgroup,
                         live,
                         probe_state,
-                        &mut guest_stdin,
+                        &mut ctx,
                         Instant::now()
                             + request_settle_timeout(&request, Duration::from_millis(1500)),
                         0,
@@ -10832,8 +12777,6 @@ fn interactive_serve(
                         None,
                         None,
                         None,
-                        None,
-                        Some((&pending_spawns, secondary)),
                     );
                     match settled {
                         SettleEnd::Settled(settled) => {
@@ -10988,6 +12931,23 @@ fn interactive_serve(
                         );
                     }
                 }
+                let (block, (bound_frame, bound_meta)) = read_bound(live, &probe, |state| {
+                    if want_pixels {
+                        (state.capture_latest(), None)
+                    } else {
+                        (None, state.latest_frame_metadata())
+                    }
+                });
+                if let Some(reason) = block {
+                    if let Some(map) = settle_json.as_object_mut() {
+                        map.insert("frame_bound".into(), serde_json::json!(false));
+                        map.insert("frame_block".into(), serde_json::json!(reason));
+                        if strict_event {
+                            map.insert("settled".into(), serde_json::json!(false));
+                            map.insert("bound".into(), serde_json::json!("timeout"));
+                        }
+                    }
+                }
                 if !want_pixels {
                     // Metadata-only frame identity: no buffer clone, no PNG
                     // encode/write, no md5 (P3: that capture was 34.5 ms of the
@@ -11001,10 +12961,6 @@ fn interactive_serve(
                     // host-side logical frame id; the bound C1 buffer is named by
                     // `buffer_generation`/`frame_number` below.
                     captures += 1;
-                    let meta = {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.latest_frame_metadata()
-                    };
                     let mut reply = serde_json::json!({
                         "ok": true,
                         "cmd": "tree",
@@ -11019,8 +12975,8 @@ fn interactive_serve(
                         // buffer this probe is bound to.
                         "frame_seq": captures,
                     });
-                    if let Some(meta) = meta {
-                        let map = reply.as_object_mut().expect("tree reply is an object");
+                    let map = reply.as_object_mut().expect("tree reply is an object");
+                    if let Some(meta) = bound_meta.filter(|_| block.is_none()) {
                         map.insert(
                             "buffer_generation".into(),
                             serde_json::json!(meta.generation),
@@ -11068,9 +13024,9 @@ fn interactive_serve(
                         "probe_seq": probe.seq,
                     }));
                 } else {
-                    match capture_c1(live, frames_dir, &mut captures) {
+                    match write_capture(bound_frame, frames_dir, &mut captures) {
                         Ok(Some(capture)) => {
-                            last_capture_fnv = Some(capture.fnv1a);
+                            last_capture_hash = Some(capture.pixel_hash);
                             let mut reply = capture.fields();
                             let map = reply.as_object_mut().expect("capture fields are an object");
                             map.insert("ok".into(), serde_json::json!(true));
@@ -11133,7 +13089,7 @@ fn interactive_serve(
             }
             "screenshot" => match capture_c1(live, frames_dir, &mut captures) {
                 Ok(Some(capture)) => {
-                    last_capture_fnv = Some(capture.fnv1a);
+                    last_capture_hash = Some(capture.pixel_hash);
                     let mut reply = capture.fields();
                     let map = reply.as_object_mut().expect("capture fields are an object");
                     map.insert("ok".into(), serde_json::json!(true));
@@ -11583,60 +13539,37 @@ fn interactive_serve(
                     acos_services::declared::MODE_NIGHT_NO
                 };
                 let ui_mode = acos_services::declared::ui_mode_for_night_mode(night_mode);
-                let previous_ui_mode = live
-                    .wms
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .wm
-                    .ui_mode;
-                let (previous_night_mode, previous_custom_night_mode_type) = {
-                    let state = live
+                let previous_night = {
+                    let mut state = live
                         .uimode
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    (state.night_mode, state.custom_night_mode_type)
+                    let previous = (state.night_mode, state.custom_night_mode_type);
+                    state.set_night_mode(night_mode);
+                    previous
                 };
-                live.wms
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .wm
-                    .set_ui_mode(ui_mode);
-                live.uimode
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .set_night_mode(night_mode);
-                let before = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
-                {
-                    use std::io::Write;
-                    let _ = writeln!(writer, "THEME {next_theme}");
-                    let _ = writer.flush();
-                }
-                let deadline = Instant::now() + frame_wait;
-                let mut fresh = None;
-                let mut replied = false;
-                while Instant::now() < deadline {
-                    if let Some(sample) = latest_probe(probe_state) {
-                        if sample.seq > before {
-                            fresh = Some(sample);
-                            break;
-                        }
-                    }
-                    if let Ok(Some(status)) = child.try_wait() {
-                        let reply = serde_json::json!({
-                            "ok": false, "cmd": cmd, "code": "GUEST_EXITED",
-                            "error": format!(
-                                "the guest exited before it published a themed probe: {status}"
-                            ),
-                        });
-                        protocol_write(&reply);
-                        evidence.push(reply);
-                        replied = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                match fresh {
-                    Some(sample) => {
+                let outcome = with_wms_rollback(
+                    &live.wms,
+                    |wms| {
+                        let previous = wms.wm.ui_mode;
+                        wms.wm.set_ui_mode(ui_mode);
+                        previous
+                    },
+                    |wms, previous| wms.wm.set_ui_mode(previous),
+                    || {
+                        send_config_command(
+                            writer,
+                            &format!("THEME {next_theme}"),
+                            &mut theme_cmds_sent,
+                            probe_state,
+                            |sample| sample.theme_cmd.as_ref(),
+                            || child.try_wait().ok().flatten(),
+                            frame_wait,
+                        )
+                    },
+                );
+                match outcome {
+                    Ok(sample) => {
                         current_theme = next_theme;
                         secondary.shared.theme = next_theme;
                         let mut reply = serde_json::json!({
@@ -11656,41 +13589,235 @@ fn interactive_serve(
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
-                    None => {
-                        live.wms
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .wm
-                            .set_ui_mode(previous_ui_mode);
+                    Err((code, error)) => {
                         {
                             let mut state = live
                                 .uimode
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            state.night_mode = previous_night_mode;
-                            state.custom_night_mode_type = previous_custom_night_mode_type;
+                            (state.night_mode, state.custom_night_mode_type) = previous_night;
                         }
-                        if !replied {
+                        let reply = config_refusal(cmd, code, &error);
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                }
+            }
+            "set_locale" => {
+                let Some(tag) = request
+                    .get("locale")
+                    .and_then(|v| v.as_str())
+                    .and_then(acos_wm::wms::normalize_locale)
+                else {
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "BAD_REQUEST",
+                        "error": "set_locale needs a BCP-47-ish `locale` string (e.g. fr-FR)",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                };
+                let foreground = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
+                if foreground != 0 {
+                    let reply = serde_json::json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "code": "UNSUPPORTED_ANDROID_API",
+                        "error": format!(
+                            "set_locale targets foreground secondary process {foreground}; \
+                             locale is not delivered to secondary processes"
+                        ),
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                }
+                let Some(writer) = guest_stdin.as_mut() else {
+                    let reply = serde_json::json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "code": "NO_GUEST_CONTROL",
+                        "error": "the guest has no stdin control pipe for locale",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                };
+                let rtl = acos_wm::wms::locale_is_rtl(&tag);
+                let outcome = with_wms_rollback(
+                    &live.wms,
+                    |wms| {
+                        let previous = wms.locale().map(str::to_string);
+                        wms.set_locale(Some(tag.clone()));
+                        previous
+                    },
+                    |wms, previous| wms.set_locale(previous),
+                    || {
+                        send_config_command(
+                            writer,
+                            &format!("LOCALE {tag}"),
+                            &mut locale_cmds_sent,
+                            probe_state,
+                            |sample| sample.locale_cmd.as_ref(),
+                            || child.try_wait().ok().flatten(),
+                            frame_wait,
+                        )
+                    },
+                );
+                match outcome {
+                    Ok(sample) => {
+                        let broadcast =
+                            control.submit(serde_json::json!({"op": "locale_changed"}), Duration::from_secs(10));
+                        let broadcast_ok = match &broadcast {
+                            Some(ServiceControlReply { reply: b, .. }) => {
+                                b.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                            }
+                            None => false,
+                        };
+                        if broadcast_ok {
+                            let b = &broadcast.as_ref().expect("checked Some").reply;
+                            let mut reply = serde_json::json!({
+                                "ok": true, "cmd": cmd,
+                                "locale": tag,
+                                "layout_direction": if rtl { 1 } else { 0 },
+                                "probe_seq": sample.seq,
+                                "frame_seq": latest_generation(live),
+                                "tree": sample.tree,
+                            });
+                            if let Some(action) = b.get("action") {
+                                reply["broadcast_action"] = action.clone();
+                            }
+                            if let Some(receivers) = b.get("receivers") {
+                                reply["receivers"] = receivers.clone();
+                            }
+                            protocol_write(&reply);
+                            evidence.push(reply);
+                        } else {
+                            let (code, error) = match &broadcast {
+                                Some(ServiceControlReply { reply: b, .. }) => (
+                                    b.get("code")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("INTERNAL")
+                                        .to_string(),
+                                    b.get("error")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("locale_changed broadcast failed")
+                                        .to_string(),
+                                ),
+                                None => (
+                                    "SERVICE_CONTROL_TIMEOUT".to_string(),
+                                    "the peer thread did not answer locale_changed within 10 s"
+                                        .to_string(),
+                                ),
+                            };
                             let reply = serde_json::json!({
-                                "ok": false, "cmd": cmd, "code": "NO_FRESH_TREE",
-                                "error": "the guest published no probe sample after the theme change",
-                                "rolled_back": true,
+                                "ok": false, "cmd": cmd, "code": code, "error": error,
+                                "locale": tag,
+                                "layout_direction": if rtl { 1 } else { 0 },
+                                "probe_seq": sample.seq,
+                                "frame_seq": latest_generation(live),
+                                "tree": sample.tree,
+                                "rollback": {"session_controller": "kept", "guest": "applied"},
                             });
                             protocol_write(&reply);
                             evidence.push(reply);
                         }
                     }
+                    Err((code, error)) => {
+                        let reply = config_refusal(cmd, code, &error);
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                }
+            }
+            "set_density" => {
+                let Some(dpi) = request
+                    .get("density_dpi")
+                    .and_then(|v| v.as_i64())
+                    .filter(|dpi| (72..=1000).contains(dpi))
+                    .map(|dpi| dpi as u32)
+                else {
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "BAD_REQUEST",
+                        "error": "set_density needs integer `density_dpi` in 72..=1000",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                };
+                let foreground = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
+                if foreground != 0 {
+                    let reply = serde_json::json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "code": "UNSUPPORTED_ANDROID_API",
+                        "error": format!(
+                            "set_density targets foreground secondary process {foreground}; \
+                             density is not delivered to secondary processes"
+                        ),
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                }
+                let Some(writer) = guest_stdin.as_mut() else {
+                    let reply = serde_json::json!({
+                        "ok": false, "cmd": cmd, "code": "NO_GUEST_CONTROL",
+                        "error": "the guest has no stdin control pipe for density",
+                    });
+                    protocol_write(&reply);
+                    evidence.push(reply);
+                    continue;
+                };
+                let outcome = with_wms_rollback(
+                    &live.wms,
+                    |wms| {
+                        let previous = (wms.wm.display, wms.facts.density_dpi);
+                        wms.set_density(dpi);
+                        previous
+                    },
+                    |wms, (display, density_dpi)| {
+                        wms.wm.display = display;
+                        wms.facts.density_dpi = density_dpi;
+                    },
+                    || {
+                        send_config_command(
+                            writer,
+                            &format!("DENSITY {dpi}"),
+                            &mut density_cmds_sent,
+                            probe_state,
+                            |sample| sample.density_cmd.as_ref(),
+                            || child.try_wait().ok().flatten(),
+                            frame_wait,
+                        )
+                    },
+                );
+                match outcome {
+                    Ok(sample) => {
+                        let reply = serde_json::json!({
+                            "ok": true, "cmd": cmd,
+                            "density_dpi": dpi,
+                            "probe_seq": sample.seq,
+                            "frame_seq": latest_generation(live),
+                            "tree": sample.tree,
+                        });
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
+                    Err((code, error)) => {
+                        let reply = config_refusal(cmd, code, &error);
+                        protocol_write(&reply);
+                        evidence.push(reply);
+                    }
                 }
             }
             "rotate" | "panel_rotate" => {
-                // ROT3: a display rotation is a WMS operation plus a
-                // configuration change in the guest. The host rotates the
-                // live `WmsState` display first (so every later `relayout`
-                // reply carries the new frame + MergedConfiguration), then
-                // asks the guest to build the new `Configuration` and let
-                // `ActivityThread.handleConfigurationChanged` decide
-                // relaunch vs `onConfigurationChanged` from the manifest's
-                // real `ActivityInfo.configChanges`.
+                // ROT3/U3: one shared display-rotation operation for the CLI op
+                // and app-originated orientation requests. The helper refuses a
+                // missing/closed writer before changing geometry, sends ROTATE,
+                // rotates WMS/ATMS/shared state, waits for a fresh guest ack and
+                // binds a newer C1 frame at the rotated bounds; any failure after
+                // the change rolls the geometry back and reports it.
                 let rotation = request
                     .get("rotation")
                     .and_then(|v| v.as_i64())
@@ -11715,119 +13842,142 @@ fn interactive_serve(
                     evidence.push(reply);
                     continue;
                 };
-                // Secondary processes run with `Stdio::null()` and cannot
-                // receive `ROTATE` over the primary guest's stdin pipe. Refuse
-                // before mutating `WmsState` so display geometry stays
-                // consistent with the foreground process.
                 let foreground = live.top_process.load(std::sync::atomic::Ordering::Relaxed);
-                if foreground != 0 {
-                    let reply = serde_json::json!({
-                        "ok": false,
-                        "cmd": cmd,
-                        "code": "UNSUPPORTED_ANDROID_API",
-                        "error": format!(
-                            "rotate targets foreground secondary process {foreground}; \
-                             rotation is not delivered to secondary processes"
-                        ),
-                    });
-                    protocol_write(&reply);
-                    evidence.push(reply);
-                    continue;
-                }
-                if live
-                    .wms
+                let session = probe_state
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .multi_window_active()
-                {
-                    let reply = serde_json::json!({
-                        "ok": false,
-                        "cmd": cmd,
-                        "code": "UNSUPPORTED_ANDROID_API",
-                        "error": "rotate while a multiwindow split or freeform task is active is not \
-                                  implemented; call the multiwindow `exit` control op before rotating",
-                    });
-                    protocol_write(&reply);
-                    evidence.push(reply);
-                    continue;
-                }
-                let Some(writer) = guest_stdin.as_mut() else {
-                    let reply = serde_json::json!({
-                        "ok": false,
-                        "cmd": cmd,
-                        "code": "NO_GUEST_CONTROL",
-                        "error": "the guest has no stdin control pipe for rotate",
-                    });
-                    protocol_write(&reply);
-                    evidence.push(reply);
-                    continue;
-                };
-                let display = live
-                    .wms
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .rotate(rotation as u8);
-                let before = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
-                {
-                    use std::io::Write;
-                    let _ = writeln!(writer, "ROTATE {rotation}");
-                    let _ = writer.flush();
-                }
-                // The reply is bound to a *new* probe sample: the guest posts
-                // the rotation on its main looper and emits one sample at the
-                // new size, so a sample older than the request can never back
-                // the answer.
-                let deadline = Instant::now() + frame_wait;
-                let mut fresh = None;
-                let mut replied = false;
-                while Instant::now() < deadline {
-                    if let Some(sample) = latest_probe(probe_state) {
-                        if sample.seq > before {
-                            fresh = Some(sample);
-                            break;
-                        }
-                    }
-                    if let Ok(Some(status)) = child.try_wait() {
-                        let reply = guest_exit_reply(
-                            cmd,
-                            format!("the guest exited before it published a rotated probe: {status}"),
-                            probe_state,
-                            Some(status),
-                            serde_json::json!({}),
-                        );
+                    .unwrap_or_else(|e| e.into_inner())
+                    .session_id
+                    .clone();
+                let (generation, secondary_eof) = if foreground == 0 {
+                    (0u64, None)
+                } else {
+                    let Some(guest) = secondary.guests.get(&foreground) else {
+                        let reply = serde_json::json!({
+                            "ok": false, "cmd": cmd, "code": "NO_GUEST_CONTROL",
+                            "error": format!(
+                                "foreground process {foreground} has no running secondary guest for rotate"
+                            ),
+                            "session": session,
+                            "process_tag": foreground,
+                            "tree_process": foreground,
+                        });
                         protocol_write(&reply);
                         evidence.push(reply);
-                        replied = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                match fresh {
-                    Some(sample) => {
+                        continue;
+                    };
+                    (guest.spec.instance, Some(Arc::clone(&guest.stdout_eof)))
+                };
+                let identity = RotateIdentity {
+                    session,
+                    tag: foreground,
+                    generation,
+                };
+                let result = if foreground == 0 {
+                    let mut channel = RotateChannel::Primary {
+                        writer: &mut guest_stdin,
+                        child,
+                    };
+                    apply_rotate_for_process(
+                        live,
+                        probe_state,
+                        shared_rotation.as_ref(),
+                        &mut channel,
+                        foreground,
+                        identity,
+                        rotation as u8,
+                        frame_wait,
+                        true,
+                    )
+                } else {
+                    let guest = secondary
+                        .guests
+                        .get_mut(&foreground)
+                        .expect("foreground guest checked above");
+                    let mut channel = RotateChannel::Secondary { guest };
+                    apply_rotate_for_process(
+                        live,
+                        probe_state,
+                        shared_rotation.as_ref(),
+                        &mut channel,
+                        foreground,
+                        identity,
+                        rotation as u8,
+                        frame_wait,
+                        true,
+                    )
+                };
+                match result {
+                    Ok(applied) => {
                         let reply = serde_json::json!({
                             "ok": true, "cmd": cmd,
+                            "session": applied.identity.session,
+                            "process_tag": foreground,
+                            "tree_process": foreground,
+                            "generation": applied.identity.generation,
                             "rotation": rotation,
-                            "width": display.frame.width(),
-                            "height": display.frame.height(),
-                            "probe_seq": sample.seq,
-                            "frame_seq": latest_generation(live),
-                            "tree": sample.tree,
+                            "width": applied.display.frame.width(),
+                            "height": applied.display.frame.height(),
+                            "probe_seq": applied.sample.seq,
+                            "frame_seq": applied.frame_seq,
+                            "tree": applied.sample.tree,
                         });
                         protocol_write(&reply);
                         evidence.push(reply);
                     }
-                    None => {
-                        // No fresh sample: the rotation did not reach the
-                        // guest (no reader, or the guest refused). Fail closed
-                        // with a structured error, never a pass.
-                        if !replied {
-                            let reply = serde_json::json!({
-                                "ok": false, "cmd": cmd, "code": "NO_FRESH_TREE",
-                                "error": "the guest published no probe sample at the rotated size",
-                            });
-                            protocol_write(&reply);
-                            evidence.push(reply);
-                        }
+                    Err(failure) => {
+                        let reply = match failure.code {
+                            "UNSUPPORTED_ANDROID_API" => serde_json::json!({
+                                "ok": false,
+                                "cmd": cmd,
+                                "code": failure.code,
+                                "error": failure.message,
+                            }),
+                            "NO_GUEST_CONTROL" => serde_json::json!({
+                                "ok": false,
+                                "cmd": cmd,
+                                "code": failure.code,
+                                "error": failure.message,
+                                "session": failure.identity.session,
+                                "process_tag": foreground,
+                                "tree_process": foreground,
+                                "generation": failure.identity.generation,
+                            }),
+                            "GUEST_EXITED" => guest_exit_reply_for(
+                                cmd,
+                                failure.message.clone(),
+                                probe_state,
+                                foreground,
+                                failure.identity.generation,
+                                secondary_eof.as_deref(),
+                                failure.exit_status,
+                                serde_json::json!({
+                                    "session": failure.identity.session,
+                                    "process_tag": foreground,
+                                    "tree_process": foreground,
+                                    "generation": failure.identity.generation,
+                                    "rotation": rotation,
+                                    "rolled_back": failure.rolled_back,
+                                }),
+                            ),
+                            _ => serde_json::json!({
+                                "ok": false,
+                                "cmd": cmd,
+                                "code": failure.code,
+                                "error": failure.message,
+                                "session": failure.identity.session,
+                                "process_tag": foreground,
+                                "tree_process": foreground,
+                                "generation": failure.identity.generation,
+                                "rotation": rotation,
+                                "width": failure.attempted_display.frame.width(),
+                                "height": failure.attempted_display.frame.height(),
+                                "rolled_back": failure.rolled_back,
+                                "guest_error": failure.guest_error,
+                                "effective_rotation": failure.restored_display.rotation,
+                            }),
+                        };
+                        protocol_write(&reply);
+                        evidence.push(reply);
                     }
                 }
             }
@@ -12103,7 +14253,22 @@ fn interactive_serve(
                             .get("ok")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        if reply_ok && !guest_commands.is_empty() {
+                        if reply_ok
+                            && guest_commands.iter().any(acos_services::GuestCommand::is_time)
+                        {
+                            reply = handle_time_guest_commands(
+                                reply,
+                                &guest_commands,
+                                control,
+                                probe_state,
+                                child,
+                                &mut guest_stdin,
+                                &mut time_cmds_sent,
+                                &mut time_failed_seen,
+                                frame_wait,
+                            );
+                            reply
+                        } else if reply_ok && !guest_commands.is_empty() {
                             paired_enter_split = is_paired_enter_split(&svc_id, &request, &reply);
                             let mut dispatch_err: Option<serde_json::Value> = None;
                             for command in &guest_commands {
@@ -12424,10 +14589,34 @@ fn interactive_serve(
                         continue;
                     }
                 }
-                let baseline_probe = latest_probe(probe_state);
-                let publish_epoch_ms = host_ms();
+                // The pixels `settle.pixels_changed` is measured against. A strict
+                // input whose session has no capture yet (a `pixels:false`
+                // launch) takes one here, so the claim is always measured. Every
+                // later action compares with the capture before it. `fast` makes
+                // no pixel claim and pays nothing. A store between the capture and
+                // the publish time is not the action's change, so the capture is
+                // repeated; a screen that never holds still leaves no baseline,
+                // and an unmeasured change is refused as evidence.
+                let mut captures_left = 3;
+                let (baseline_hash, baseline_probe, publish_epoch_ms, g0) = loop {
+                    let first = (mode == SettleMode::Strict && last_capture_hash.is_none())
+                        .then(|| {
+                            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+                            (state.latest_generation(), state.capture_latest())
+                        });
+                    captures_left -= 1;
+                    let baseline_probe = latest_probe(probe_state);
+                    let publish_epoch_ms = host_ms();
+                    let g0 = latest_generation(live);
+                    let baseline_hash = match first {
+                        None => last_capture_hash,
+                        Some((generation, frame)) if generation == g0 => frame.map(|f| f.pixel_hash),
+                        Some(_) if captures_left > 0 => continue,
+                        Some(_) => None,
+                    };
+                    break (baseline_hash, baseline_probe, publish_epoch_ms, g0);
+                };
                 let p0 = baseline_probe.as_ref().map(|p| p.seq).unwrap_or(0);
-                let g0 = latest_generation(live);
                 let prompt_cursor = live
                     .prompts
                     .lock()
@@ -12464,16 +14653,6 @@ fn interactive_serve(
                         ack_wait.as_millis()
                     ),
                 );
-                // PERF4: the fallback pre-action pixels are NOT captured here.
-                // They used to be, and the cost was a full composite of the
-                // display (`capture_latest`: every visible layer's buffer copied
-                // and hashed, 1080x2400) on every action whose caller had no
-                // capture of its own — i.e. every tap after a `pixels:false`
-                // reply, which is the whole M8 form loop and any agent that does
-                // not ask for pixels. Measured on the bench's form-fast loop:
-                // 8.7-9.2 ms per tap (`diagnosis/tap-split-*.txt`), the entire
-                // v0.3.0 M8 regression. See `unhandled_entry_fnv` below for where
-                // the value is taken now and why moving it changes nothing.
                 if cmd == "key" {
                     if let Some(reply) = key_code.and_then(|code| recents_key_reply(cmd, code)) {
                         protocol_write(&reply);
@@ -12767,60 +14946,65 @@ fn interactive_serve(
                         .map(|sample| sample.seq)
                         .unwrap_or(p0)
                 });
-                // REL3H's fallback pre-action pixels, taken here instead of at
-                // publish (PERF4; see the publish site for the measured 9 ms).
-                //
-                // What the value is for: the unhandled-input branch reports
-                // `pixels_changed` against it instead of inventing one, so an
-                // `expect_change: true` claim on a tap nothing consumed fails on
-                // a *measured* false. The branch can only bind a sample whose
-                // draw predates the publish (that is what makes the gesture
-                // unhandled: no draw followed it), so when no C1 store has
-                // landed since `g0` the composite in C1 is still the pre-action
-                // screen, byte for byte — the same value the old code captured
-                // before publishing, just read later. If a store *did* land, the
-                // pre-action screen is gone; the old comparison would then have
-                // reported a change by construction (current != entry, unless a
-                // redraw reproduced the same pixels), and `None` makes the branch
-                // report exactly that: the conservative `true`, no claim.
-                // The capture is skipped entirely when the branch cannot be
-                // reached (fast mode never sets `unhandled_ack_floor`; a handled
-                // gesture never does) and when the caller supplied its own
-                // pre-action capture.
-                let entry_fnv = match (unhandled_ack_floor, last_capture_fnv) {
-                    (Some(_), None) if latest_generation(live) == g0 => {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|capture| capture.fnv1a)
-                    }
-                    _ => None,
-                };
                 // BACKSETTLE: the window forest as it is **now** - every ack of
                 // this gesture has arrived (the collect above returned), so a
                 // top-window change observed later is this gesture's, and one
-                // that already happened is not. Strict inputs only: `fast` is a
-                // navigation rule that never binds a frame.
+                // that already happened is not. Strict inputs only: `fast` has
+                // no re-show rule.
                 let window_reshown = (mode == SettleMode::Strict).then(|| window_forest(live));
-                let settled = wait_for_settled_observation(
-                    child,
-                    cgroup,
-                    live,
-                    probe_state,
-                    &mut guest_stdin,
-                    Instant::now() + settle_timeout,
-                    g0,
-                    p0,
-                    last_capture_fnv,
-                    mode,
-                    baseline_probe,
-                    publish_epoch_ms,
-                    None,
-                    unhandled_ack_floor,
-                    entry_fnv,
-                    (!is_home_key && injected.token.0 != 0)
-                        .then_some((injected.token, removal_mark)),
-                    window_reshown,
-                    Some((&pending_spawns, secondary)),
-                );
+                let mut ctx = SettleContext {
+                    guest_stdin: &mut guest_stdin,
+                    secondary,
+                    pending_spawns: Some(&pending_spawns),
+                };
+                let settle_deadline = Instant::now() + settle_timeout;
+                let (settled, bound_frame) = loop {
+                    let settled = wait_for_settled_observation(
+                        child,
+                        cgroup,
+                        live,
+                        probe_state,
+                        &mut ctx,
+                        settle_deadline,
+                        g0,
+                        p0,
+                        baseline_hash,
+                        mode,
+                        baseline_probe.clone(),
+                        publish_epoch_ms,
+                        None,
+                        unhandled_ack_floor,
+                        (!is_home_key && injected.token.0 != 0)
+                            .then_some((injected.token, removal_mark)),
+                        window_reshown.clone(),
+                    );
+                    let mut bound = match settled {
+                        SettleEnd::Settled(bound) if !bound.timing.task_finished => bound,
+                        other => break (other, None),
+                    };
+                    let (block, frame) =
+                        read_bound(live, &bound.probe, |state| state.capture_latest());
+                    let Some(reason) = block else {
+                        if mode == SettleMode::Strict {
+                            bound.timing.pixels_changed = baseline_hash
+                                .zip(frame.as_ref())
+                                .map(|(before, frame)| frame.pixel_hash != before);
+                        }
+                        break (SettleEnd::Settled(bound), frame);
+                    };
+                    if Instant::now() >= settle_deadline {
+                        let end = SettleEnd::Timeout {
+                            generation: bound.generation,
+                            probe_seq: bound.probe.seq,
+                            timing: SettleTiming {
+                                bound: "timeout",
+                                reason: Some(reason.to_string()),
+                                ..bound.timing
+                            },
+                        };
+                        break (end, None);
+                    }
+                };
                 let (settled_probe, g1, p1, settle_timing) = match settled {
                     SettleEnd::Settled(settled) => (
                         Some(settled.probe.clone()),
@@ -12977,7 +15161,7 @@ fn interactive_serve(
                     };
                     let mut reply = match &capture {
                         Some(capture) => {
-                            last_capture_fnv = Some(capture.fnv1a);
+                            last_capture_hash = Some(capture.pixel_hash);
                             capture.fields()
                         }
                         None => serde_json::json!({
@@ -13039,7 +15223,7 @@ fn interactive_serve(
                     evidence.push(reply);
                     continue;
                 }
-                let capture = match capture_c1(live, frames_dir, &mut captures) {
+                let capture = match write_capture(bound_frame, frames_dir, &mut captures) {
                     // ROT8b: a finished task never publishes a capture, even if
                     // the compositor still holds a stale buffer of the
                     // destroyed window (it would be the dead window's pixels
@@ -13133,7 +15317,7 @@ fn interactive_serve(
                         continue;
                     }
                 };
-                last_capture_fnv = Some(capture.fnv1a);
+                last_capture_hash = Some(capture.pixel_hash);
                 let probe = settled_probe.expect("settled probe checked above");
                 let mut reply = capture.fields();
                 let map = reply.as_object_mut().expect("capture fields are an object");
@@ -14047,6 +16231,11 @@ fn service_request(
                     obj.insert("started_services".into(), started);
                 }
             }
+            if let Some(warning) = peer.host_mut().protected_broadcast_warning() {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("warnings".into(), serde_json::json!([warning]));
+                }
+            }
             Ok(body)
         }
         "attach" => {
@@ -14238,6 +16427,17 @@ fn service_request(
         // broadcast -a <package>.RELOAD_APP_ACTION` is on a device. The count
         // of receivers is the answer: zero means the app has no RN dev support
         // registered (a release build, or not React Native), never a success.
+        "locale_changed" => {
+            let action = "android.intent.action.LOCALE_CHANGED".to_string();
+            peer.host_mut()
+                .broadcast_intent(&acos_services::ams::IntentFacts::action(action.clone()))
+                .map(|receivers| {
+                    serde_json::json!({
+                        "action": action,
+                        "receivers": receivers,
+                    })
+                })
+        }
         "rn_reload" => {
             let Some(package) = request
                 .get("package")
@@ -14311,6 +16511,32 @@ fn service_request(
                     "modules": modules.verdict_modules(),
                 })
             })
+        }
+        "time_commit" | "time_abort" => {
+            let ctl_op = if op == "time_commit" {
+                acos_services::modules::time::COMMIT_TIME_OP
+            } else {
+                acos_services::modules::time::ABORT_TIME_OP
+            };
+            modules
+                .control(
+                    peer.host_mut(),
+                    acos_services::modules::time::MODULE_ID,
+                    ctl_op,
+                    &serde_json::Value::Null,
+                )
+                .map(|value| {
+                    serde_json::json!({
+                        "id": acos_services::modules::time::MODULE_ID,
+                        "op": "ctl",
+                        "value": value,
+                        "attached": modules.attached().iter().map(|(id, profile)| serde_json::json!({
+                            "id": id,
+                            "profile": profile.as_str(),
+                        })).collect::<Vec<_>>(),
+                        "modules": modules.verdict_modules(),
+                    })
+                })
         }
         "multiwindow_rollback" => modules.control(
             peer.host_mut(),
@@ -14939,6 +17165,12 @@ mod rel3h_unhandled_input_tests;
 #[path = "backsettle_tests.rs"]
 mod backsettle_tests;
 
+/// The one freshness rule, driven through the real settle loops: which windows
+/// of a guest tree must have their own stored frame before the tree is bound.
+#[cfg(test)]
+#[path = "window_bind_tests.rs"]
+mod window_bind_tests;
+
 /// REFAPPE2E: the final logd dump keeps the sink's absolute ordinals.
 #[cfg(test)]
 #[path = "final_logd_tests.rs"]
@@ -14980,6 +17212,18 @@ mod wait_for_alarm_completion_tests;
 #[cfg(test)]
 #[path = "network_join_tests.rs"]
 mod network_join_tests;
+
+#[cfg(test)]
+#[path = "relay_pid_tests.rs"]
+mod relay_pid_tests;
+
+#[cfg(test)]
+#[path = "activity_theme_tests.rs"]
+mod activity_theme_tests;
+
+#[cfg(test)]
+#[path = "orientation_deferred_tests.rs"]
+mod orientation_deferred_tests;
 
 #[cfg(test)]
 #[path = "seccomp_bind_tests.rs"]

@@ -1,6 +1,6 @@
 # ARTGC — bounded artifacts without losing evidence
 
-**Branch:** `artgc-retention` off `main` `389429a`
+**Branch:** `artgc-retention` off `main` `e068c4d`
 **Worktree:** `/home/user/.paseo/worktrees/3oxa6xao/k5`
 **Experiment:** `EXPERIMENTS.md` E9.3
 **Date:** 2026-11-15

@@ -57,7 +57,7 @@ Key MCP observations:
 - `path:"../outside.xml"` and `host_path:"/etc/passwd"` both return `UNSAFE_PATH`.
 - `acos_launch` with `app_files` on an already-live session returns `INVALID_ARGUMENT` and names `acos_files`/`replace:true`.
 
-## Review fix round (head 1eb81593b -> this branch)
+## Review fix round (head 4f4038630 -> this branch)
 
 | Finding | Fix | Proof |
 |---|---|---|

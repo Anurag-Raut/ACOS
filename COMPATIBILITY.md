@@ -18,7 +18,7 @@ level**, **ABI** and **date**. `verified` on *decode* is not `verified` on
 *execute*. The legacy ACVM results are **not** ACOS results and are not recorded
 here.
 
-> **As of 2026-11-10 (HEAD `9426b5b` + working tree): static DEX/APK analysis is
+> **As of 2026-11-10 (HEAD `01d2639` + working tree): static DEX/APK analysis is
 > verified; the 25 console `dexprogs` execute on the real Android 14 core library
 > (`art-reference`); framework boot reaches `bindApplication` + a real
 > `ClientTransaction`; Activity callbacks, frames, UI tree and input are still
@@ -132,8 +132,9 @@ where the framework path executes and `none` where it has never run.
 | app/Activity lifecycle + Task/back stack | partial — `attachApplication`/`bindApplication` delivered, no `onCreate` | `results/m2/M2_LOG.md`; `results/m2/boot-release.json` |
 | `Intent` / resolution | partial | `crates/acos-runtime/src/client_transaction.rs` |
 | resources / configuration / `DisplayInfo` | partial | `crates/acos-runtime/src/display_java.rs` + `tests/display.rs` (working tree) |
-| storage (files, `SharedPreferences`, SQLite) | partial | VFS + `MemoryIntArray` (`results/m2/M2_LOG.md`); Settings provider in `results/services/REPORT.md` |
+| storage (internal files, `SharedPreferences`, SQLite, app-private external `files`/`cache`) | partial — app-private external storage is Session-private and Landlock-scoped, on direct launches and under the persistent Host Zygote; shared storage outside `/storage/emulated/0/Android/data/<package>` is not exposed. For the Host Zygote, only a child mount test covers the mounts and denials; no app-level storage scenario ran there | `results/handoff/V0100/REPORT.md` §X and §X1Z; `scenarios/external-app-files.yaml`; VFS + `MemoryIntArray` (`results/m2/M2_LOG.md`); Settings provider in `results/services/REPORT.md` |
 | permissions | partial | PMS objects in `results/services/REPORT.md` |
+| AppOps (`IAppOpsService`) | partial — `checkOperation`, `checkOperationRaw`, `checkAudioOperation`, `checkPackage` and `shouldCollectNotes` use API-34 op metadata, switched coarse/fine/sensor rules, the live permission grant table, UID/package validation and Android 14 r75 collection policy. Direct `noteOperation`/`startOperation`/`finishOperation` use the same checks and return `android.app.SyncNotedAppOp`; allowed starts are tracked by owner and token until a matching finish, and denial grants nothing. Proxy `noteProxyOperation`/`startProxyOperation`/`finishProxyOperation` decode one-hop `AttributionSource` chains, validate the proxy caller with Android 14 r75 `verifyIncomingProxyUid`, reject unsupported chains and untrusted skip requests, resolve both actor grant modes, track both allowed starts atomically and remove them on a matching finish. Mode mutation, watchers and history remain rejected with `UNSUPPORTED_ANDROID_API`; no app-op note collection or callback delivery is claimed | `crates/acos-services/tests/appops_checks.rs`; `crates/acos-services/tests/appops_direct_notes.rs`; `crates/acos-services/tests/appops_proxy_notes.rs`; `scenarios/appops-location.yaml`; `results/handoff/V0100/REPORT.md` §MG2, §MG3, §MG4 |
 | Binder/services/providers/broadcast | partial — instructions are decoded from the real DEX; one process-global transport | `results/services/REPORT.md`; `results/bench/MEMORY_PROFILE.md` §5 |
 | View system / layout / measurement | partial (renderer). No live Activity tree | `results/render/README.md` |
 | rendering (offscreen, text, images, frame lifecycle) | partial (renderer). No framework-bound frame | `results/render/README.md`; `crates/acos-runtime/src/frame_handoff.rs` |

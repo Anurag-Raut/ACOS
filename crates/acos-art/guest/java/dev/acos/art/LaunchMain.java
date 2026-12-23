@@ -119,9 +119,15 @@ public final class LaunchMain {
     static final long[] sProbeDeltas = new long[PROBE_TARGET_FRAMES];
     static volatile long sProbeFirst;
     static volatile long sProbeLast;
-    /** Original process stdout/stderr before app stream redirection to logcat. */
-    static final java.io.PrintStream sOrigOut = System.out;
-    static final java.io.PrintStream sOrigErr = System.err;
+    /**
+     * The harness protocol streams (stdout/stderr of this session). {@link #main}
+     * replaces them with private duplicates of fd 1 / fd 2, so app code that
+     * {@code dup2()}s those descriptors cannot take the protocol with it. The
+     * duplicates must not be made in this initializer: a Host Zygote keeper runs
+     * it before the fork, when fd 1 / fd 2 are still the keeper's own log.
+     */
+    static java.io.PrintStream sOrigOut = System.out;
+    static java.io.PrintStream sOrigErr = System.err;
     /**
      * The one lock that serialises every byte reaching {@link #sOrigOut} /
      * {@link #sOrigErr}: the redirected {@code System.out}/{@code System.err}
@@ -204,8 +210,38 @@ public final class LaunchMain {
         }
     }
 
+    /**
+     * A stream on a private close-on-exec duplicate of {@code fd}. Returns
+     * {@code fallback}, and says so on it, if the descriptor cannot be
+     * duplicated; a half-made duplicate is closed.
+     */
+    private static java.io.PrintStream dupProtocolStream(
+            java.io.FileDescriptor fd, java.io.PrintStream fallback) {
+        java.io.FileDescriptor dup = null;
+        try {
+            dup = android.system.Os.dup(fd);
+            android.system.Os.fcntlInt(dup, android.system.OsConstants.F_SETFD,
+                    android.system.OsConstants.FD_CLOEXEC);
+            return new java.io.PrintStream(new FileOutputStream(dup), false, "UTF-8");
+        } catch (Throwable t) {
+            if (dup != null) {
+                try {
+                    android.system.Os.close(dup);
+                } catch (Throwable ignored) {
+                }
+            }
+            fallback.println("ACOSLAUNCH WARN protocol stream not duplicated: " + t);
+            fallback.flush();
+            return fallback;
+        }
+    }
+
     public static void main(String[] args) {
         long t0 = System.currentTimeMillis();
+        // Before any app code or app library, and after a Host Zygote fork: the
+        // child's fd 1 / fd 2 are its own session's by now.
+        sOrigOut = dupProtocolStream(java.io.FileDescriptor.out, sOrigOut);
+        sOrigErr = dupProtocolStream(java.io.FileDescriptor.err, sOrigErr);
         if (args.length < 3) {
             System.out.println("ACOSLAUNCH {\"outcome\":\"crash\",\"code\":\"BAD_ARGS\"}");
             System.exit(2);
@@ -246,6 +282,18 @@ public final class LaunchMain {
         }
         if (args.length > 14 && args[14] != null && args[14].trim().length() > 0) {
             sAppFlagsSource = args[14].trim();
+        }
+        // Host Zygote children inherit the keeper's environment, but the
+        // session's control identity belongs to its own launcher. The session
+        // contract appends it after the production arguments.
+        if (args.length > 15 && args[15] != null && args[15].length() > 0) {
+            sControlSession = args[15];
+        }
+        if (args.length > 16 && args[16] != null && args[16].trim().length() > 0) {
+            sControlProcessTag = envLongValue(args[16], sControlProcessTag);
+        }
+        if (args.length > 17 && args[17] != null && args[17].trim().length() > 0) {
+            sControlGeneration = envLongValue(args[17], sControlGeneration);
         }
         // W27: the resume budget is configurable. The host picks a documented
         // default from the APK shape and forwards it; an explicit value from
@@ -290,18 +338,23 @@ public final class LaunchMain {
         // A device's zygote installs the AndroidKeyStore provider once, before
         // any app process exists (ZygoteInit.warmUpJcaProviders). ACOS starts
         // dalvikvm64 directly, so the software provider is installed here —
-        // before app code, which is where the platform has it. Session-private
-        // storage: keys live under this run's /data/app-data only.
+        // before app code, which is where the platform has it.
         //
-        // OPT-IN: the provider is a compatibility shim (exportable software
-        // keys, no KeyInfo/attestation claims), not device security. It is off
-        // unless `ACOS_ART_KEYSTORE=on` so a normal run keeps the honest
-        // "AndroidKeyStore not found" failure until the K5b fix list lands.
+        // Three modes (K4):
+        //  - explicit real / legacy enabling (`on|1|software`): eager real
+        //    provider backed by the Session-private vault (ACOS_ART_KEYSTORE=on).
+        //  - explicit off (ACOS_ART_KEYSTORE=off): diagnostic-off provider only,
+        //    `AndroidKeyStore not found` plus the loud logcat breadcrumb.
+        //  - omitted default (unset/empty/auto): lightweight first-use provider
+        //    hook with zero vault/Binder/crypto work until the app really uses
+        //    AndroidKeyStore; then it attaches the real provider once.
         try {
             String ks = System.getenv("ACOS_ART_KEYSTORE");
             String mode = ks == null ? "" : ks.trim();
             if ("on".equalsIgnoreCase(mode) || "1".equals(mode) || "software".equalsIgnoreCase(mode)) {
                 SoftwareKeyStore.install("/data/app-data/" + sPkg);
+            } else if (mode.length() == 0 || "auto".equalsIgnoreCase(mode)) {
+                SoftwareKeyStore.installFirstUse("/data/app-data/" + sPkg);
             } else {
                 SoftwareKeyStore.installDiagnosticOff();
             }
@@ -686,6 +739,7 @@ public final class LaunchMain {
 
     static void run(long t0) throws Throwable {
         registerNatives();
+        initInitialRotation();
         installRuntimeDiagnostics();
         disableWindowRenderer();
         new File(sOut).mkdirs();
@@ -825,6 +879,24 @@ public final class LaunchMain {
             throw e.getCause() != null ? e.getCause() : e;
         }
         System.out.println("ACOSLAUNCH MARK attach-returned startSeq=" + seq);
+        // ActivityThread.main sets sMainThreadHandler once after attach() so
+        // background callers (e.g. SharedPreferencesImpl.EditorImpl.notifyListeners)
+        // can post to the main Looper (AOSP ActivityThread.java:8581-8583).
+        // Preserve any handler already initialized by attach().
+        Field fMainThreadHandler = at.getDeclaredField("sMainThreadHandler");
+        fMainThreadHandler.setAccessible(true);
+        if (fMainThreadHandler.get(null) == null) {
+            Method getHandler = at.getDeclaredMethod("getHandler");
+            getHandler.setAccessible(true);
+            Object mainHandler = getHandler.invoke(thread);
+            if (mainHandler == null) {
+                throw new IllegalStateException("ActivityThread.getHandler() == null");
+            }
+            fMainThreadHandler.set(null, mainHandler);
+            System.out.println("ACOSLAUNCH MARK main-thread-handler initialized");
+        } else {
+            System.out.println("ACOSLAUNCH MARK main-thread-handler preserved");
+        }
         if (System.getenv("ACOSLAUNCH_PROBE") != null) probeDisplayInfoParcel();
 
         // The framework's own main-thread message tracing (`Looper.setMessageLogging`,
@@ -847,6 +919,9 @@ public final class LaunchMain {
                         && "activity-resumed".equals(sUntil)
                         && sActivity != null;
         installTopFinishHook();
+        // U3: read control lines before the watcher runs, so a ROTATE sent
+        // during startup/attach is consumed even before the first traversal.
+        startControlReader(null);
 
         // The bindApplication H message is already posted; run the real main
         // looper. The watcher acts as the AMS side of the protocol: it waits for
@@ -1108,6 +1183,228 @@ public final class LaunchMain {
             sProbeWake.notifyAll();
         }
     }
+
+    static final java.util.concurrent.atomic.AtomicLong sTimeCmdDone =
+            new java.util.concurrent.atomic.AtomicLong();
+    static final java.util.concurrent.atomic.AtomicLong sTimeCmdFailed =
+            new java.util.concurrent.atomic.AtomicLong();
+    static volatile String sTimeCmdError = "";
+    static volatile long sTimeOffsetMs = 0;
+
+    // U3: rotation command counters. A probe sample reports the guest's own
+    // count of finished/failed ROTATE commands at the start of its walk, the
+    // same ack rule WINDOW/TIME already use. The count is bumped only after the
+    // configuration dispatch (or the same-rotation no-op) completed, and the
+    // current rotation travels with every sample.
+    static final java.util.concurrent.atomic.AtomicLong sRotationCmdDone =
+            new java.util.concurrent.atomic.AtomicLong();
+    static final java.util.concurrent.atomic.AtomicLong sRotationCmdFailed =
+            new java.util.concurrent.atomic.AtomicLong();
+    static volatile String sRotationCmdError = "";
+    static volatile int sPendingRotationTarget = -1;
+    static volatile boolean sRotationRetryArmed = false;
+    static volatile boolean sControlReaderStarted = false;
+
+    static void rotationCmdFinished(boolean failed, String error) {
+        if (failed) {
+            sRotationCmdError = error == null ? "" : error;
+            sRotationCmdFailed.incrementAndGet();
+        } else {
+            sRotationCmdError = "";
+        }
+        sRotationCmdDone.incrementAndGet();
+        sDirtyAtMs = 0;
+        sTreeDirty.set(true);
+        synchronized (sProbeWake) {
+            sProbeRequested = true;
+            sProbeWake.notifyAll();
+        }
+    }
+
+    /** Finished/failed counters for one kind of live configuration command. */
+    static final class ConfigCmd {
+        long done;
+        long failed;
+        String error = "";
+
+        /**
+         * Count one finished LOCALE, DENSITY or THEME command (`error` null on success),
+         * print its `<name>-done`/`<name>-failed` mark and wake the probe, whose
+         * next sample carries the counters to the host as the acknowledgement.
+         */
+        void finish(String name, String detail, String failure) {
+            synchronized (this) {
+                done++;
+                if (failure != null) failed++;
+                error = failure == null ? "" : failure;
+            }
+            System.out.println("ACOSLAUNCH MARK " + name + (failure == null ? "-done " : "-failed ")
+                    + detail + (failure == null ? "" : " " + failure));
+            System.out.flush();
+            sDirtyAtMs = 0;
+            sTreeDirty.set(true);
+            synchronized (sProbeWake) {
+                sProbeRequested = true;
+                sProbeWake.notifyAll();
+            }
+        }
+
+        synchronized String json() {
+            return "{\"done\":" + done + ",\"failed\":" + failed
+                    + ",\"error\":\"" + jesc(error) + "\"}";
+        }
+    }
+
+    static final ConfigCmd sLocaleCmd = new ConfigCmd();
+    static final ConfigCmd sDensityCmd = new ConfigCmd();
+    static final ConfigCmd sThemeCmd = new ConfigCmd();
+
+    static void timeCmdFinished(boolean failed, String error) {
+        if (failed) {
+            sTimeCmdError = error == null ? "" : error;
+            sTimeCmdFailed.incrementAndGet();
+        } else {
+            sTimeCmdError = "";
+        }
+        sTimeCmdDone.incrementAndGet();
+        sDirtyAtMs = 0;
+        sTreeDirty.set(true);
+        synchronized (sProbeWake) {
+            sProbeRequested = true;
+            sProbeWake.notifyAll();
+        }
+    }
+
+    static String systemPropertyGet(java.lang.reflect.Method get, String key) {
+        try {
+            Object value = get.invoke(null, key, "");
+            return value == null ? "" : String.valueOf(value);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    static void installTimeZoneSupplier(java.lang.reflect.Method get) {
+        try {
+            Class<?> hooks = Class.forName("dalvik.system.RuntimeHooks");
+            java.util.function.Supplier<String> supplier = new java.util.function.Supplier<String>() {
+                @Override
+                public String get() {
+                    return systemPropertyGet(get, "persist.sys.timezone");
+                }
+            };
+            hooks.getMethod("setTimeZoneIdSupplier", java.util.function.Supplier.class)
+                    .invoke(null, supplier);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void markTimeFailed(String message) {
+        String safe = message == null ? "" : message.replace('\n', ' ').replace('\r', ' ');
+        System.out.println("ACOSLAUNCH MARK time-failed " + safe);
+        System.out.flush();
+        timeCmdFinished(true, safe);
+    }
+
+    static void applyTimeZoneCommand(String tz) {
+        String oldTz = "";
+        String oldConfidence = "";
+        String oldDefaultId = "";
+        boolean propsChanged = false;
+        try {
+            if (tz == null || tz.isEmpty()) {
+                throw new IllegalArgumentException("timezone id is empty");
+            }
+            boolean known = false;
+            for (String id : java.util.TimeZone.getAvailableIDs()) {
+                if (id.equals(tz)) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                throw new IllegalArgumentException("unknown IANA timezone id: " + tz);
+            }
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            java.lang.reflect.Method get = sp.getMethod("get", String.class, String.class);
+            java.lang.reflect.Method set = sp.getMethod("set", String.class, String.class);
+            oldTz = systemPropertyGet(get, "persist.sys.timezone");
+            oldConfidence = systemPropertyGet(get, "persist.sys.timezone_confidence");
+            oldDefaultId = java.util.TimeZone.getDefault().getID();
+            installTimeZoneSupplier(get);
+            set.invoke(null, "persist.sys.timezone", tz);
+            propsChanged = true;
+            set.invoke(null, "persist.sys.timezone_confidence", "100");
+            String readBack = systemPropertyGet(get, "persist.sys.timezone");
+            if (!tz.equals(readBack)) {
+                throw new IllegalStateException("persist.sys.timezone readback was '" + readBack
+                        + "', expected '" + tz + "'");
+            }
+            String confidenceBack = systemPropertyGet(get, "persist.sys.timezone_confidence");
+            if (!"100".equals(confidenceBack)) {
+                throw new IllegalStateException("persist.sys.timezone_confidence readback was '"
+                        + confidenceBack + "', expected '100'");
+            }
+            java.util.TimeZone.setDefault(null);
+            String applied = java.util.TimeZone.getDefault().getID();
+            if (!tz.equals(applied)) {
+                java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone(tz));
+                applied = java.util.TimeZone.getDefault().getID();
+            }
+            if (!tz.equals(applied)) {
+                throw new IllegalStateException("TimeZone.getDefault().getID() is '" + applied
+                        + "' after setting '" + tz + "'");
+            }
+            timeCmdFinished(false, "");
+        } catch (Throwable t) {
+            if (propsChanged) {
+                try {
+                    Class<?> sp = Class.forName("android.os.SystemProperties");
+                    java.lang.reflect.Method set = sp.getMethod("set", String.class, String.class);
+                    set.invoke(null, "persist.sys.timezone", oldTz);
+                    set.invoke(null, "persist.sys.timezone_confidence", oldConfidence);
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                if (!oldDefaultId.isEmpty()) {
+                    java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone(oldDefaultId));
+                }
+            } catch (Throwable ignored) {
+            }
+            markTimeFailed(String.valueOf(unwrap(t)));
+        }
+    }
+
+    static void applyTimeCommand(String argument) {
+        try {
+            long offsetMs;
+            try {
+                offsetMs = Long.parseLong(argument);
+            } catch (Throwable bad) {
+                throw new IllegalArgumentException("TIME needs an integer offset_ms, got '" + argument + "'");
+            }
+            long oldOffset = sTimeOffsetMs;
+            long before = System.currentTimeMillis();
+            int rc = RenderNat.setTimeOffset(offsetMs);
+            if (rc != 1) {
+                throw new IllegalStateException("RenderNat.setTimeOffset returned " + rc
+                        + " (libartshim clock offset hook unavailable)");
+            }
+            long after = System.currentTimeMillis();
+            double expectedDelta = (double) offsetMs - (double) oldOffset;
+            double actualDelta = (double) after - (double) before;
+            if (Math.abs(actualDelta - expectedDelta) > 2000.0) {
+                RenderNat.setTimeOffset(oldOffset);
+                throw new IllegalStateException("clock offset verify failed: expected delta "
+                        + expectedDelta + " ms, observed " + actualDelta + " ms");
+            }
+            sTimeOffsetMs = offsetMs;
+            timeCmdFinished(false, "");
+        } catch (Throwable t) {
+            markTimeFailed(String.valueOf(unwrap(t)));
+        }
+    }
     /**
      * SETTLE5: the probe channel's own liveness facts, so a host that waits for
      * a sample can never be left guessing whether its wake reached the guest.
@@ -1145,6 +1442,10 @@ public final class LaunchMain {
     static volatile long sDirtyAtMs = 0;
     static volatile long sViewGeneration = 0;
     /** Roots whose ViewTreeObserver already has our listeners (identity map). */
+    static java.lang.reflect.Method sNextFrameNumber;
+    /** UI thread only. */
+    static final java.util.WeakHashMap<View, LastDraw> sLastDraws =
+            new java.util.WeakHashMap<View, LastDraw>();
     static final java.util.IdentityHashMap<View, Boolean> sWatchedRoots =
             new java.util.IdentityHashMap<View, Boolean>();
 
@@ -1780,6 +2081,123 @@ public final class LaunchMain {
         }
     }
 
+    /** Buffers the `Surface` with native pointer `ptr` has queued so far. */
+    static long queuedFrames(long ptr) throws Exception {
+        if (ptr == 0) return 0;
+        if (sNextFrameNumber == null) {
+            sNextFrameNumber = Class.forName("android.view.Surface")
+                    .getDeclaredMethod("nativeGetNextFrameNumber", long.class);
+            sNextFrameNumber.setAccessible(true);
+        }
+        return Math.max(0, (Long) sNextFrameNumber.invoke(null, ptr) - 1);
+    }
+
+    /** The newest draw of one window root, recorded before it posts its buffer. */
+    static final class LastDraw {
+        /** `Surface` generation the draw went to. */
+        final int surface;
+        /** Frame number of the draw's buffer. */
+        final long frame;
+        /** Monotonic time of the first recorded draw to that `Surface`. */
+        final long sinceNs;
+
+        LastDraw(int surface, long frame, long sinceNs) {
+            this.surface = surface;
+            this.frame = frame;
+            this.sinceNs = sinceNs;
+        }
+    }
+
+    /**
+     * Remember which buffer the draw that starts now will post. `ViewRootImpl`
+     * posts one only for a dirty area, an animation or a moved accessibility
+     * focus. The record outlives the
+     * `Surface`: a relayout can replace it after the draw and redraw nothing.
+     */
+    static void recordDraw(View root) throws Exception {
+        Object vr = viewRootOf(root);
+        if (((android.graphics.Rect) get(vr, "mDirty")).isEmpty()
+                && !Boolean.TRUE.equals(get(vr, "mIsAnimating"))) {
+            java.lang.reflect.Method focusDirty =
+                    vr.getClass().getDeclaredMethod("isAccessibilityFocusDirty");
+            focusDirty.setAccessible(true);
+            if (!(Boolean) focusDirty.invoke(vr)) return;
+        }
+        int surface = (Integer) get(get(vr, "mSurface"), "mGenerationId");
+        LastDraw last = sLastDraws.get(root);
+        long since = last != null && last.surface == surface ? last.sinceNs : System.nanoTime();
+        sLastDraws.put(root,
+                new LastDraw(surface, queuedFrames(surfacePointer(vr)) + 1, since));
+    }
+
+    /** The native pointer of the window's `Surface`, or 0 when it has none. */
+    static long surfacePointer(Object vr) {
+        Object ptr = get(get(vr, "mSurface"), "mNativeObject");
+        return ptr instanceof Long ? (Long) ptr : 0;
+    }
+
+    /**
+     * One `window_draws` entry: which layer the window draws to, how many
+     * buffers it queued, and whether the tree is ahead of the last one. The
+     * Session Controller compares it with the buffers C1 stores
+     * (`acos_services::window_bind`). A traversal with nothing to lay out or
+     * redraw is not a pending draw: it posts no buffer. A scroll moves the tree at
+     * once and redraws on the next frame, so it is pending until then. `mAppVisible`
+     * is not used: it is false between the first traversal and the first draw of
+     * every new window, and the Session Controller never hides an app. When the current `Surface` is empty
+     * and no draw is due, the screen still shows the last draw to an earlier
+     * `Surface`: the entry then names that frame and counts the replacements. A
+     * window that this method cannot read
+     * throws, so the sample carries no entries and never binds.
+     */
+    static String windowDrawJson(View root) throws Exception {
+        Object vr = viewRootOf(root);
+        if (vr == null) {
+            return "{\"layer\":-1,\"content\":\"visible\",\"queued\":0"
+                    + ",\"pending\":true,\"replaced\":0,\"surface_ns\":0}";
+        }
+        boolean first = Boolean.TRUE.equals(get(vr, "mFirst"));
+        boolean scheduled = Boolean.TRUE.equals(get(vr, "mTraversalScheduled"));
+        boolean shown = root.getVisibility() == View.VISIBLE;
+        boolean hiding = !shown && scheduled && !first
+                && Integer.valueOf(View.VISIBLE).equals(get(vr, "mViewVisibility"));
+        boolean detached = !Boolean.TRUE.equals(get(vr, "mAdded"))
+                || Boolean.TRUE.equals(get(vr, "mRemoved"))
+                || Boolean.TRUE.equals(get(vr, "mStopped"));
+        String content = "visible";
+        if (detached || (!shown && !hiding)) {
+            content = "hidden";
+        } else if (!first && !scheduled
+                && ((Integer) get(vr, "mWidth") <= 0 || (Integer) get(vr, "mHeight") <= 0)) {
+            content = "empty";
+        }
+        Object control = get(vr, "mSurfaceControl");
+        int layer = (Integer) control.getClass().getMethod("getLayerId").invoke(control);
+        long ptr = surfacePointer(vr);
+        long queued = queuedFrames(ptr);
+        boolean redraw = !((android.graphics.Rect) get(vr, "mDirty")).isEmpty()
+                || Boolean.TRUE.equals(get(vr, "mFullRedrawNeeded"))
+                || Boolean.TRUE.equals(get(vr, "mLayoutRequested"));
+        boolean scrolled = Boolean.TRUE.equals(get(get(vr, "mAttachInfo"), "mViewScrollChanged"))
+                && Boolean.TRUE.equals(get(get(vr, "mInvalidateOnAnimationRunnable"), "mPosted"));
+        boolean pending = first || hiding || ptr == 0 || (scheduled && redraw) || scrolled;
+        int surface = (Integer) get(get(vr, "mSurface"), "mGenerationId");
+        LastDraw last = sLastDraws.get(root);
+        int replaced = 0;
+        long since = 0;
+        if (last != null && last.surface == surface) {
+            since = last.sinceNs;
+        } else if (queued == 0 && !pending && last != null) {
+            replaced = surface - last.surface;
+            queued = last.frame;
+            since = last.sinceNs;
+        } else if (queued == 0) {
+            since = System.nanoTime();
+        }
+        return "{\"layer\":" + layer + ",\"content\":\"" + content + "\",\"queued\":" + queued
+                + ",\"pending\":" + pending + ",\"replaced\":" + replaced + ",\"surface_ns\":" + since + "}";
+    }
+
     /** Register the dirty listeners on one window root, once. */
     static void watchRoot(final View root) {
         if (root == null) return;
@@ -1803,6 +2221,11 @@ public final class LaunchMain {
                     // draw's own wall clock travels with every event-mode sample.
                     sLastDrawMs = System.currentTimeMillis();
                     sDrawSeq++;
+                    try {
+                        recordDraw(root);
+                    } catch (Throwable t) {
+                        probeError("record-draw", sDrawSeq, "", t);
+                    }
                     markTreeDirty();
                 }
             });
@@ -1815,6 +2238,10 @@ public final class LaunchMain {
 
                         @Override
                         public void onWindowDetached() {
+                            synchronized (sWatchedRoots) {
+                                sWatchedRoots.remove(root);
+                            }
+                            sLastDraws.remove(root);
                             markTreeDirty();
                         }
                     });
@@ -2031,37 +2458,37 @@ public final class LaunchMain {
     static int sBasePanelW = -1;
     static int sBasePanelH = -1;
 
-    static Configuration rotatedConfiguration(int rotation) {
+    static void applyPanelGeometryForRotation(int rotation) {
         if (sBasePanelW < 0) {
             sBasePanelW = PANEL_W;
             sBasePanelH = PANEL_H;
         }
-        boolean odd = (rotation % 2) != 0;
+        boolean odd = ((rotation % 4) + 4) % 4 % 2 != 0;
         PANEL_W = odd ? sBasePanelH : sBasePanelW;
         PANEL_H = odd ? sBasePanelW : sBasePanelH;
         APP_W = PANEL_W;
         APP_H = REPORT_INSETS ? PANEL_H : PANEL_H - STATUS_INSET - NAV_INSET;
+    }
+
+    /** U3: boot at the host's current display rotation (late-spawned process). */
+    static void initInitialRotation() {
+        if (sBasePanelW < 0) {
+            sBasePanelW = PANEL_W;
+            sBasePanelH = PANEL_H;
+        }
+        int want = envInt("ACOSLAUNCH_INITIAL_ROTATION", 0);
+        sRotation = ((want % 4) + 4) % 4;
+        applyPanelGeometryForRotation(sRotation);
+    }
+
+    static Configuration rotatedConfiguration(int rotation) {
+        applyPanelGeometryForRotation(rotation);
         Configuration cfg = displayConfiguration();
         cfg.orientation = PANEL_W > PANEL_H
                 ? Configuration.ORIENTATION_LANDSCAPE
                 : Configuration.ORIENTATION_PORTRAIT;
-        android.graphics.Rect bounds = new android.graphics.Rect(0, 0, PANEL_W, PANEL_H);
-        // `Configuration.windowConfiguration` and `WindowConfiguration`'s
-        // setters are `@hide`, so they are reached by reflection (same as every
-        // other internal field on this path).
-        Object wc = get(cfg, "windowConfiguration");
-        if (wc != null) {
-            android.graphics.Rect app = REPORT_INSETS
-                    ? new android.graphics.Rect(0, 0, PANEL_W, PANEL_H)
-                    : new android.graphics.Rect(0, STATUS_INSET, PANEL_W, PANEL_H - NAV_INSET);
-            try {
-                wc.getClass().getMethod("setBounds", android.graphics.Rect.class).invoke(wc, bounds);
-                wc.getClass().getMethod("setAppBounds", android.graphics.Rect.class).invoke(wc, app);
-                wc.getClass().getMethod("setMaxBounds", android.graphics.Rect.class).invoke(wc, bounds);
-            } catch (Throwable t) {
-                System.out.println("ACOSLAUNCH MARK rotate-window-configuration-failed " + unwrap(t));
-            }
-        }
+        // `displayConfiguration()` populates `windowConfiguration` bounds,
+        // appBounds, and maxBounds from the rotated PANEL_W/PANEL_H.
         return cfg;
     }
 
@@ -2131,10 +2558,49 @@ public final class LaunchMain {
      * relayout on the (possibly new) resumed Activity's decor and publish one
      * probe sample at the new size. This is the rotation's bound frame.
      */
+    /**
+     * U3: report each live window's requested visible types to WMS after a
+     * display rotation. An existing window keeps its old InsetsState until the
+     * guest reports again; refreshing before the forced relayout makes
+     * in-place configuration changes receive the rotated system bars.
+     */
+    static void refreshWindowInsetsAfterRotation(Object thread) {
+        if (thread == null) return;
+        try {
+            Object activities = get(thread, "mActivities");
+            if (!(activities instanceof java.util.Map)) return;
+            for (Object rec : ((java.util.Map<?, ?>) activities).values()) {
+                Object act = get(rec, "activity");
+                if (act == null || Boolean.TRUE.equals(get(act, "mFinished"))) continue;
+                try {
+                    Object window = act.getClass().getMethod("getWindow").invoke(act);
+                    Object decor = window.getClass().getMethod("getDecorView").invoke(window);
+                    if (!(decor instanceof View)) continue;
+                    Object vr = windowRoot(decor);
+                    if (vr == null) continue;
+                    Object controller = get(vr, "mInsetsController");
+                    Object host = get(controller, "mHost");
+                    Object requested = get(controller, "mReportedRequestedVisibleTypes");
+                    if (host == null || !(requested instanceof Integer)) continue;
+                    java.lang.reflect.Method update = host.getClass()
+                            .getMethod("updateRequestedVisibleTypes", int.class);
+                    update.setAccessible(true);
+                    update.invoke(host, ((Integer) requested).intValue());
+                } catch (Throwable t) {
+                    System.out.println("ACOSLAUNCH MARK rotate-insets-refresh-failed "
+                            + unwrap(t));
+                }
+            }
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK rotate-insets-refresh-failed " + unwrap(t));
+        }
+    }
+
     static void finishRotation(int target, boolean relaunch, String rung, int handled) {
         Object activity = null;
         try {
             Object thread = sThread;
+            refreshWindowInsetsAfterRotation(thread);
             activity = thread == null ? null : resumedActivity(thread);
             if (activity != null) {
                 Object window = activity.getClass().getMethod("getWindow").invoke(activity);
@@ -2155,13 +2621,10 @@ public final class LaunchMain {
         } catch (Throwable t) {
             System.out.println("ACOSLAUNCH MARK rotate-relayout-failed " + unwrap(t));
         }
-        // One sample at the new size backs the host's reply.
-        sDirtyAtMs = 0;
-        sTreeDirty.set(true);
-        synchronized (sProbeWake) {
-            sProbeRequested = true;
-            sProbeWake.notifyAll();
-        }
+        // One sample at the new size backs the host's reply. The command
+        // counter is bumped before the sample is emitted so a sample that
+        // claims done>=N really walked the rotated tree.
+        rotationCmdFinished(false, "");
         System.out.println("ACOSLAUNCH MARK rotate rotation=" + target
                 + " relaunch=" + relaunch + " via=" + rung
                 + " handled=0x" + Integer.toHexString(handled)
@@ -2204,13 +2667,12 @@ public final class LaunchMain {
                 + " relaunch=" + relaunch + " via=" + rung
                 + " handled=0x" + Integer.toHexString(handled)
                 + " activity=" + (activity == null ? "<none>" : activity.getClass().getName()));
-        System.out.flush();
+        sThemeCmd.finish("theme", "theme=" + theme, null);
     }
 
     static void applyTheme(String want) {
         if (!"dark".equalsIgnoreCase(want) && !"light".equalsIgnoreCase(want)) {
-            System.out.println("ACOSLAUNCH MARK theme-bad-arg theme=" + want);
-            System.out.flush();
+            sThemeCmd.finish("theme", "theme=" + want, "THEME needs dark or light");
             return;
         }
         final int target = "dark".equalsIgnoreCase(want)
@@ -2218,6 +2680,8 @@ public final class LaunchMain {
                 : (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO);
         final int nightMask = Configuration.UI_MODE_NIGHT_MASK;
         final int themeBits = android.content.pm.ActivityInfo.CONFIG_UI_MODE;
+        final int previousUiMode = sUiMode;
+        Configuration previous = null;
         try {
             Object thread = sThread;
             if (thread == null) throw new IllegalStateException("no ActivityThread");
@@ -2232,7 +2696,7 @@ public final class LaunchMain {
             int currentNight = cfg != null
                     ? (cfg.uiMode & nightMask)
                     : (sUiMode & nightMask);
-            if (currentNight == (target & nightMask)) {
+            if (currentNight == (target & nightMask) && sThemeCmd.error.isEmpty()) {
                 sUiMode = target;
                 final String fTheme = "dark".equalsIgnoreCase(want) ? "dark" : "light";
                 new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
@@ -2243,6 +2707,7 @@ public final class LaunchMain {
                 });
                 return;
             }
+            previous = new Configuration(cfg != null ? cfg : displayConfiguration());
             sUiMode = target;
             if (cfg == null) {
                 cfg = displayConfiguration();
@@ -2260,10 +2725,7 @@ public final class LaunchMain {
                 throw new IllegalStateException("no ActivityThread.mActivities map");
             }
             java.util.Map<?, ?> map = (java.util.Map<?, ?>) activities;
-            Object currentRecord = sCurrentToken == null ? null : map.get(sCurrentToken);
-            if (currentRecord == null) {
-                throw new IllegalStateException("no ActivityClientRecord for token");
-            }
+            final IBinder currentToken = currentToken();
             java.util.ArrayList<Object[]> pairs = new java.util.ArrayList<Object[]>();
             for (java.util.Map.Entry<?, ?> entry : map.entrySet()) {
                 Object rec = entry.getValue();
@@ -2338,7 +2800,7 @@ public final class LaunchMain {
                         rotationBitsStatic = prevBits;
                     }
                     Object lifecycleItem =
-                            token == sCurrentToken ? lifecycleRequestForRecord(r) : null;
+                            token == currentToken ? lifecycleRequestForRecord(r) : null;
                     java.util.ArrayList<Object> callbacks = new java.util.ArrayList<Object>();
                     callbacks.add(item);
                     setPrivateField(ctxCls, tx, "mActivityCallbacks", callbacks);
@@ -2363,7 +2825,7 @@ public final class LaunchMain {
                     hac.invoke(thread, args);
                     rung = "handleActivityConfigurationChanged";
                 }
-                if (token == sCurrentToken) {
+                if (token == currentToken || currentRung.isEmpty()) {
                     currentRelaunch = relaunch;
                     currentRung = rung;
                     currentHandled = handled;
@@ -2380,9 +2842,423 @@ public final class LaunchMain {
                 }
             });
         } catch (Throwable t) {
-            System.out.println("ACOSLAUNCH MARK theme-failed theme=" + want + " " + unwrap(t));
             t.printStackTrace(System.out);
-            System.out.flush();
+            sUiMode = previousUiMode;
+            try {
+                if (previous != null) {
+                    setFieldForce(Configuration.class, previous, "seq", 0);
+                    Class.forName("android.app.ActivityThread")
+                            .getMethod("handleConfigurationChanged", Configuration.class, int.class)
+                            .invoke(sThread, previous, 0);
+                }
+            } catch (Throwable restore) {
+                System.out.println("ACOSLAUNCH MARK theme-restore-failed " + unwrap(restore));
+            }
+            sThemeCmd.finish("theme", "theme=" + want, String.valueOf(unwrap(t)));
+        }
+    }
+
+    /** Invoke a framework method by name, including package-private declarations. */
+    static Object invokeHidden(Object target, String name, Class<?>[] types, Object... args)
+            throws Throwable {
+        for (Class<?> c = target.getClass(); c != null; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Method m = c.getDeclaredMethod(name, types);
+                m.setAccessible(true);
+                try {
+                    return m.invoke(target, args);
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    throw e.getCause() != null ? e.getCause() : e;
+                }
+            } catch (NoSuchMethodException ignored) {
+            }
+        }
+        throw new NoSuchMethodException(target.getClass().getName() + "." + name);
+    }
+
+    static Configuration currentGlobalConfiguration(Object thread) throws Throwable {
+        Object cc = get(thread, "mConfigurationController");
+        if (cc != null) {
+            Object cfg = invokeHidden(cc, "getConfiguration", new Class<?>[0]);
+            if (cfg instanceof Configuration) return (Configuration) cfg;
+        }
+        return displayConfiguration();
+    }
+
+    static final int LOCALE_CHANGE_BITS =
+            android.content.pm.ActivityInfo.CONFIG_LOCALE
+                    | android.content.pm.ActivityInfo.CONFIG_LAYOUT_DIRECTION;
+    static final int DENSITY_CHANGE_BITS =
+            android.content.pm.ActivityInfo.CONFIG_DENSITY
+                    | android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE
+                    | android.content.pm.ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE
+                    | android.content.pm.ActivityInfo.CONFIG_SCREEN_LAYOUT;
+
+    /** Result for the activity whose token is the session's resumed activity. */
+    static final class LiveConfigResult {
+        boolean relaunch;
+        String rung = "";
+        int handled;
+    }
+
+    /**
+     * Deliver a live Configuration change the way `ActivityThread` receives one
+     * from AMS: update the process configuration, then for each live activity
+     * either relaunch (`ActivityRelaunchItem` in a `ClientTransaction`) or
+     * report `handleActivityConfigurationChanged`, based on the manifest's real
+     * `configChanges` bits.
+     */
+    static LiveConfigResult dispatchLiveConfiguration(Object thread, Configuration cfg,
+            Configuration overrideDelta, int changeBits) throws Throwable {
+        Class<?> at = Class.forName("android.app.ActivityThread");
+        java.lang.reflect.Method hcc =
+                at.getMethod("handleConfigurationChanged", Configuration.class, int.class);
+        hcc.invoke(thread, cfg, 0);
+        Object activities = get(thread, "mActivities");
+        if (!(activities instanceof java.util.Map)) {
+            throw new IllegalStateException("no ActivityThread.mActivities map");
+        }
+        java.util.Map<?, ?> map = (java.util.Map<?, ?>) activities;
+        java.util.ArrayList<Object[]> pairs = new java.util.ArrayList<Object[]>();
+        for (java.util.Map.Entry<?, ?> entry : map.entrySet()) {
+            Object rec = entry.getValue();
+            Object act = get(rec, "activity");
+            if (act == null) continue;
+            if (Boolean.TRUE.equals(get(act, "mFinished"))) continue;
+            pairs.add(new Object[]{entry.getKey(), rec});
+        }
+        java.util.Collections.sort(pairs, new java.util.Comparator<Object[]>() {
+            @Override
+            public int compare(Object[] a, Object[] b) {
+                return Integer.compare(activityLaunchRank(a[0]), activityLaunchRank(b[0]));
+            }
+        });
+        Object windowInfo = newWindowInfo();
+        java.lang.reflect.Method hac = findHandleActivityConfigChanged(at);
+        LiveConfigResult result = new LiveConfigResult();
+        for (int index = 0; index < pairs.size(); index++) {
+            Object token = pairs.get(index)[0];
+            Object r = pairs.get(index)[1];
+            Object ai = get(r, "activityInfo");
+            int handled = 0;
+            if (ai != null) {
+                try {
+                    java.lang.reflect.Method g = ai.getClass().getMethod("getRealConfigChanged");
+                    handled = (Integer) g.invoke(ai);
+                } catch (Throwable t) {
+                    System.out.println("ACOSLAUNCH MARK config-getRealConfigChanged-failed "
+                            + unwrap(t));
+                }
+            }
+            Object existingOverride = get(r, "overrideConfig");
+            Configuration override;
+            if ((changeBits & rotationBitsStatic) == rotationBitsStatic) {
+                // A display rotation replaces the full global configuration.
+                // The host's window relayout can leave a full old-display
+                // configuration in `r.overrideConfig`; applying that stale
+                // override on top of the rotated global config would relaunch
+                // the Activity into the old orientation. Start a fresh empty
+                // override for the rotated configuration.
+                override = new Configuration();
+                override.setTo(new Configuration());
+            } else if (existingOverride instanceof Configuration) {
+                override = new Configuration((Configuration) existingOverride);
+            } else {
+                override = new Configuration();
+                override.setTo(new Configuration());
+            }
+            override.updateFrom(overrideDelta);
+            setFieldForce(Configuration.class, override, "seq", 0);
+            boolean relaunch = (handled & changeBits) != changeBits;
+            String rung;
+            if (relaunch) {
+                Class<?> merged = Class.forName("android.util.MergedConfiguration");
+                java.lang.reflect.Constructor<?> mergedCtor =
+                        merged.getConstructor(Configuration.class, Configuration.class);
+                mergedCtor.setAccessible(true);
+                Object mergedConfig = mergedCtor.newInstance(cfg, override);
+                Class<?> ctxCls =
+                        Class.forName("android.app.servertransaction.ClientTransaction");
+                Class<?> iatCls = Class.forName("android.app.IApplicationThread");
+                Class<?> relaunchCls =
+                        Class.forName("android.app.servertransaction.ActivityRelaunchItem");
+                Object tx = ctxCls.getMethod("obtain", iatCls, IBinder.class)
+                        .invoke(null, sClient, token);
+                int prevBits = rotationBitsStatic;
+                rotationBitsStatic = changeBits;
+                Object item;
+                try {
+                    item = obtainRelaunchItem(relaunchCls, (IBinder) token, mergedConfig,
+                            windowInfo);
+                } finally {
+                    rotationBitsStatic = prevBits;
+                }
+                Object lifecycleItem =
+                        token == currentToken() ? lifecycleRequestForRecord(r) : null;
+                java.util.ArrayList<Object> callbacks = new java.util.ArrayList<Object>();
+                callbacks.add(item);
+                setPrivateField(ctxCls, tx, "mActivityCallbacks", callbacks);
+                setPrivateField(ctxCls, tx, "mLifecycleStateRequest", lifecycleItem);
+                setPrivateFieldIfPresent(ctxCls, tx, "mTransactionItems", callbacks);
+                scheduleLocal(tx);
+                rung = "ActivityRelaunchItem(ClientTransaction)";
+            } else {
+                if (hac == null) {
+                    throw new IllegalStateException(
+                            "ActivityThread.handleActivityConfigurationChanged is absent from "
+                                    + "this image");
+                }
+                hac.setAccessible(true);
+                Object[] args = relaunchArgs(hac, r, override, windowInfo);
+                Class<?>[] params = hac.getParameterTypes();
+                for (int i = 0; i < params.length; i++) {
+                    if (params[i] == boolean.class) {
+                        args[i] = Boolean.TRUE;
+                    }
+                }
+                hac.invoke(thread, args);
+                rung = "handleActivityConfigurationChanged";
+            }
+            if (token == currentToken() || result.rung.isEmpty()) {
+                result.relaunch = relaunch;
+                result.rung = rung;
+                result.handled = handled;
+            }
+        }
+        return result;
+    }
+
+    static Object forceRelayoutAndProbe(String tag) {
+        Object activity = null;
+        try {
+            Object thread = sThread;
+            activity = thread == null ? null : resumedActivity(thread);
+            if (activity != null) {
+                Object window = activity.getClass().getMethod("getWindow").invoke(activity);
+                Object decor = window.getClass().getMethod("getDecorView").invoke(window);
+                if (decor instanceof View) {
+                    Object vr = null;
+                    try {
+                        vr = decor.getClass().getMethod("getViewRootImpl").invoke(decor);
+                    } catch (Throwable ignored) {
+                    }
+                    if (vr != null) {
+                        setFieldForce(vr.getClass(), vr, "mForceNextWindowRelayout", Boolean.TRUE);
+                    }
+                    ((View) decor).requestLayout();
+                }
+            }
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK " + tag + "-relayout-failed " + unwrap(t));
+        }
+        sDirtyAtMs = 0;
+        sTreeDirty.set(true);
+        synchronized (sProbeWake) {
+            sProbeRequested = true;
+            sProbeWake.notifyAll();
+        }
+        return activity;
+    }
+
+    static void finishLocale(String locale, boolean relaunch, String rung, int handled) {
+        Object activity = forceRelayoutAndProbe("locale");
+        System.out.println("ACOSLAUNCH MARK locale locale=" + locale
+                + " layout_direction=" + (localeIsRtl(locale) ? 1 : 0)
+                + " relaunch=" + relaunch + " via=" + rung
+                + " handled=0x" + Integer.toHexString(handled)
+                + " activity=" + (activity == null ? "<none>" : activity.getClass().getName()));
+        sLocaleCmd.finish("locale", "locale=" + locale, null);
+    }
+
+    static void finishDensity(int dpi, boolean relaunch, String rung, int handled) {
+        Object activity = forceRelayoutAndProbe("density");
+        System.out.println("ACOSLAUNCH MARK density density_dpi=" + dpi
+                + " relaunch=" + relaunch + " via=" + rung
+                + " handled=0x" + Integer.toHexString(handled)
+                + " activity=" + (activity == null ? "<none>" : activity.getClass().getName()));
+        sDensityCmd.finish("density", "density_dpi=" + dpi, null);
+    }
+
+    static void applyLocale(String want) {
+        final String tag = want == null ? "" : want.trim();
+        if (tag.isEmpty()) {
+            sLocaleCmd.finish("locale", "locale=", "LOCALE needs a language tag");
+            return;
+        }
+        final String previous = sLocale;
+        try {
+            Object thread = sThread;
+            if (thread == null) throw new IllegalStateException("no ActivityThread");
+            Configuration current = currentGlobalConfiguration(thread);
+            android.os.LocaleList targetList = android.os.LocaleList.forLanguageTags(tag);
+            String currentTags = current.getLocales().toLanguageTags();
+            String targetTags = targetList.toLanguageTags();
+            if (currentTags.equals(targetTags)) {
+                sLocale = tag;
+                final String fTag = tag;
+                new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                    @Override
+                    public void run() {
+                        finishLocale(fTag, false, "noop", 0);
+                    }
+                });
+                return;
+            }
+            sLocale = tag;
+            Configuration cfg = new Configuration(current);
+            cfg.setLocales(targetList);
+            setFieldForce(Configuration.class, cfg, "userSetLocale", Boolean.TRUE);
+            setFieldForce(Configuration.class, cfg, "seq", 0);
+            Configuration delta = new Configuration();
+            delta.setLocales(targetList);
+            setFieldForce(Configuration.class, delta, "userSetLocale", Boolean.TRUE);
+            LiveConfigResult result = dispatchLiveConfiguration(thread, cfg, delta,
+                    LOCALE_CHANGE_BITS);
+            final String fTag = tag;
+            final boolean fRelaunch = result.relaunch;
+            final String fRung = result.rung;
+            final int fHandled = result.handled;
+            new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    finishLocale(fTag, fRelaunch, fRung, fHandled);
+                }
+            });
+        } catch (Throwable t) {
+            sLocale = previous;
+            t.printStackTrace(System.out);
+            sLocaleCmd.finish("locale", "locale=" + tag, String.valueOf(unwrap(t)));
+        }
+    }
+
+    static void setDefaultDensityFallback(int dpi) {
+        try {
+            java.lang.reflect.Field f =
+                    android.util.DisplayMetrics.class.getDeclaredField("DENSITY_DEVICE");
+            f.setAccessible(true);
+            f.setInt(null, dpi);
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK density-device-dpi-failed " + unwrap(t));
+        }
+        try {
+            Class<?> bmp = Class.forName("android.graphics.Bitmap");
+            java.lang.reflect.Method m = bmp.getMethod("setDefaultDensity", int.class);
+            m.setAccessible(true);
+            m.invoke(null, dpi);
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK density-bitmap-dpi-failed " + unwrap(t));
+        }
+    }
+
+    static void refreshDisplayInfoForDensity() throws Throwable {
+        byte[] display = buildDisplayInfoReply();
+        pushReplyTemplate("android.hardware.display.IDisplayManager", 1, display);
+        Class<?> dmg = Class.forName("android.hardware.display.DisplayManagerGlobal");
+        Object global = dmg.getMethod("getInstance").invoke(null);
+        if (global != null) {
+            try {
+                invokeHidden(global, "disableLocalDisplayInfoCaches", new Class<?>[0]);
+            } catch (Throwable t) {
+                System.out.println("ACOSLAUNCH MARK density-cache-failed " + unwrap(t));
+            }
+            try {
+                Object cache = get(global, "mDisplayInfoCache");
+                if (cache instanceof android.util.SparseArray) {
+                    ((android.util.SparseArray<?>) cache).clear();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            java.lang.reflect.Method m =
+                    dmg.getDeclaredMethod("invalidateLocalDisplayInfoCaches");
+            m.setAccessible(true);
+            m.invoke(null);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Set the process default density and the display info the framework reads. */
+    static void applyDisplayDensity(Object thread, int dpi) throws Throwable {
+        DENSITY_DPI = dpi;
+        try {
+            Object cc = get(thread, "mConfigurationController");
+            if (cc == null) throw new IllegalStateException("no mConfigurationController");
+            invokeHidden(cc, "updateDefaultDensity", new Class<?>[]{int.class}, dpi);
+        } catch (Throwable t) {
+            setDefaultDensityFallback(dpi);
+        }
+        refreshDisplayInfoForDensity();
+    }
+
+    static void applyDensity(int dpi) {
+        if (dpi < 72 || dpi > 1000) {
+            sDensityCmd.finish("density", "density_dpi=" + dpi, "DENSITY needs 72..=1000 dpi");
+            return;
+        }
+        final int previous = DENSITY_DPI;
+        try {
+            Object thread = sThread;
+            if (thread == null) throw new IllegalStateException("no ActivityThread");
+            Configuration current = currentGlobalConfiguration(thread);
+            if (current.densityDpi == dpi && DENSITY_DPI == dpi) {
+                final int fDpi = dpi;
+                new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                    @Override
+                    public void run() {
+                        finishDensity(fDpi, false, "noop", 0);
+                    }
+                });
+                return;
+            }
+            applyDisplayDensity(thread, dpi);
+            int wDp = dp(PANEL_W);
+            int hDp = dp(PANEL_H);
+            int smallest = Math.min(wDp, hDp);
+            int longDp = Math.max(wDp, hDp);
+            int shortDp = Math.min(wDp, hDp);
+            int layout = screenLayoutForDp(longDp, shortDp, localeIsRtl(sLocale));
+            Configuration cfg = new Configuration(current);
+            cfg.densityDpi = dpi;
+            cfg.screenWidthDp = wDp;
+            cfg.screenHeightDp = hDp;
+            cfg.smallestScreenWidthDp = smallest;
+            setFieldForce(Configuration.class, cfg, "compatScreenWidthDp", wDp);
+            setFieldForce(Configuration.class, cfg, "compatScreenHeightDp", hDp);
+            setFieldForce(Configuration.class, cfg, "compatSmallestScreenWidthDp", smallest);
+            cfg.screenLayout = layout;
+            setFieldForce(Configuration.class, cfg, "seq", 0);
+            Configuration delta = new Configuration();
+            delta.densityDpi = dpi;
+            delta.screenWidthDp = wDp;
+            delta.screenHeightDp = hDp;
+            delta.smallestScreenWidthDp = smallest;
+            setFieldForce(Configuration.class, delta, "compatScreenWidthDp", wDp);
+            setFieldForce(Configuration.class, delta, "compatScreenHeightDp", hDp);
+            setFieldForce(Configuration.class, delta, "compatSmallestScreenWidthDp", smallest);
+            delta.screenLayout = layout;
+            LiveConfigResult result = dispatchLiveConfiguration(thread, cfg, delta,
+                    DENSITY_CHANGE_BITS);
+            final int fDpi = dpi;
+            final boolean fRelaunch = result.relaunch;
+            final String fRung = result.rung;
+            final int fHandled = result.handled;
+            new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    finishDensity(fDpi, fRelaunch, fRung, fHandled);
+                }
+            });
+        } catch (Throwable t) {
+            t.printStackTrace(System.out);
+            // The host rolls its display back; the guest must report the same one.
+            try {
+                if (DENSITY_DPI != previous) applyDisplayDensity(sThread, previous);
+            } catch (Throwable restore) {
+                System.out.println("ACOSLAUNCH MARK density-restore-failed " + unwrap(restore));
+            }
+            DENSITY_DPI = previous;
+            sDensityCmd.finish("density", "density_dpi=" + dpi, String.valueOf(unwrap(t)));
         }
     }
 
@@ -2478,7 +3354,7 @@ public final class LaunchMain {
                 }
             }
         }
-        IBinder tokenArg = sCurrentToken;
+        IBinder tokenArg = currentToken();
         for (Object o : objects) {
             if (o instanceof IBinder) {
                 tokenArg = (IBinder) o;
@@ -2507,6 +3383,65 @@ public final class LaunchMain {
                     | android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE
                     | android.content.pm.ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE;
 
+    static boolean hasLiveActivityRecords(Object thread) {
+        if (thread == null) return false;
+        Object activities = get(thread, "mActivities");
+        if (!(activities instanceof java.util.Map)) return false;
+        for (Object rec : ((java.util.Map<?, ?>) activities).values()) {
+            Object act = get(rec, "activity");
+            if (act != null && !Boolean.TRUE.equals(get(act, "mFinished"))) return true;
+        }
+        return false;
+    }
+
+    static void requestProbeSample() {
+        sDirtyAtMs = 0;
+        sTreeDirty.set(true);
+        synchronized (sProbeWake) {
+            sProbeRequested = true;
+            sProbeWake.notifyAll();
+        }
+    }
+
+    /** U3: hold a rotation requested before the ActivityThread/record exists. */
+    static void queuePendingRotation(final int target) {
+        sPendingRotationTarget = target;
+        System.out.println("ACOSLAUNCH MARK rotate-queued rotation=" + target);
+        System.out.flush();
+        if (sRotationRetryArmed) return;
+        sRotationRetryArmed = true;
+        final android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
+        final long deadline = System.currentTimeMillis() + 10000L;
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                int pending = sPendingRotationTarget;
+                if (pending < 0) {
+                    sRotationRetryArmed = false;
+                    return;
+                }
+                if (System.currentTimeMillis() >= deadline) {
+                    sPendingRotationTarget = -1;
+                    sRotationRetryArmed = false;
+                    String msg = "no live Activity record before rotate deadline";
+                    System.out.println("ACOSLAUNCH MARK rotate-failed rotation=" + pending
+                            + " error=" + msg);
+                    System.out.flush();
+                    rotationCmdFinished(true, msg);
+                    return;
+                }
+                if (hasLiveActivityRecords(sThread)) {
+                    sPendingRotationTarget = -1;
+                    sRotationRetryArmed = false;
+                    applyRotation(pending);
+                    return;
+                }
+                main.postDelayed(this, 16L);
+            }
+        }, 16L);
+    }
+
+    /** U3: apply one resolved rotation to every live Activity in this process. */
     static void applyRotation(int want) {
         final int target = ((want % 4) + 4) % 4;
         final int rotationBits =
@@ -2514,152 +3449,65 @@ public final class LaunchMain {
                         | android.content.pm.ActivityInfo.CONFIG_SCREEN_LAYOUT
                         | android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE
                         | android.content.pm.ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE;
+        Object thread = sThread;
+        if (thread == null || !hasLiveActivityRecords(thread)) {
+            queuePendingRotation(target);
+            return;
+        }
+        if (target == sRotation) {
+            // Same-rotation request: no lifecycle callback, no relaunch. The
+            // command still completes and produces a fresh sample at target.
+            requestProbeSample();
+            rotationCmdFinished(false, "");
+            System.out.println("ACOSLAUNCH MARK rotate rotation=" + target
+                    + " relaunch=false via=noop handled=0x0 panel="
+                    + PANEL_W + "x" + PANEL_H);
+            System.out.flush();
+            return;
+        }
+        final int prevRotation = sRotation;
+        final int prevPanelW = PANEL_W;
+        final int prevPanelH = PANEL_H;
+        final int prevAppW = APP_W;
+        final int prevAppH = APP_H;
         try {
-            Object thread = sThread;
-            if (thread == null) throw new IllegalStateException("no ActivityThread");
             Configuration cfg = rotatedConfiguration(target);
             sRotation = target;
-            Class<?> at = Class.forName("android.app.ActivityThread");
-            java.lang.reflect.Method hcc =
-                    at.getMethod("handleConfigurationChanged", Configuration.class, int.class);
-            hcc.invoke(thread, cfg, 0);
-            Object r = null;
-            Object activities = get(thread, "mActivities");
-            if (activities instanceof java.util.Map && sCurrentToken != null) {
-                r = ((java.util.Map<?, ?>) activities).get(sCurrentToken);
-            }
-            if (r == null) {
-                throw new IllegalStateException("no ActivityClientRecord for token");
-            }
-            Object ai = get(r, "activityInfo");
-            int handled = 0;
-            if (ai != null) {
-                // `ActivityInfo.getRealConfigChanged()` is `@hide`.
-                try {
-                    java.lang.reflect.Method g = ai.getClass().getMethod("getRealConfigChanged");
-                    handled = (Integer) g.invoke(ai);
-                } catch (Throwable t) {
-                    System.out.println("ACOSLAUNCH MARK rotate-getRealConfigChanged-failed "
-                            + unwrap(t));
-                }
-            }
-            boolean relaunch = (handled & rotationBits) != rotationBits;
-            String rung = relaunch ? "relaunch" : "config-change";
-            Class<?> rec = Class.forName("android.app.ActivityThread$ActivityClientRecord");
-            // The window-info argument class differs across the 14 tag and
-            // this image (`android.window.ActivityWindowInfo` is absent from
-            // the boot image), so the relaunch/configuration entry points are
-            // *discovered* by name and their arguments filled by type. A null
-            // window-info is what AOSP's own local paths pass when there is
-            // none to report.
-            Object windowInfo = newWindowInfo();
-            if (relaunch) {
-                // ROT4: the *AMS* side of a relaunch, which ROT3 was missing.
-                //
-                // `scheduleRelaunchActivity(IBinder)` cannot be used with this
-                // Activity: it calls `scheduleRelaunchActivityIfPossible`,
-                // whose first guard is
-                // `... || r.token instanceof Binder -> return`, and this
-                // Activity is attached with a local `Binder` token (the same
-                // guard `ActivityGroup` activities hit). So nothing was ever
-                // put on `mRelaunchingActivities`, and
-                // `handleRelaunchActivity` then aborted at its own guard
-                // ("activity not relaunching") and returned:
-                // `handleRelaunchActivityInner` (pause -> stop(saveState) ->
-                // destroy -> launch(state restored)) never ran. The tree kept
-                // the old instance, which is why the count survived a
-                // "relaunch" that delivered no lifecycle callbacks.
-                //
-                // The framework's entry point for the caller that *does* own
-                // the record (AMS, and here the local test harness) is
-                // `prepareRelaunchActivity`: it creates the relaunch record on
-                // `mRelaunchingActivities` and returns it, which is exactly
-                // what `handleRelaunchActivity` resolves the token against.
-                Class<?> pta =
-                        Class.forName("android.app.servertransaction.PendingTransactionActions");
-                java.lang.reflect.Constructor<?> ctor = pta.getDeclaredConstructor();
-                ctor.setAccessible(true);
-                Object actions = ctor.newInstance();
-                Class<?> merged = Class.forName("android.util.MergedConfiguration");
-                java.lang.reflect.Constructor<?> mergedCtor =
-                        merged.getConstructor(Configuration.class, Configuration.class);
-                mergedCtor.setAccessible(true);
-                // Empty override: `Configuration.updateFrom` treats an empty
-                // config as "no delta", the same as a null override.
-                Object mergedConfig = mergedCtor.newInstance(cfg, new Configuration());
-                // ROT4: deliver the relaunch the way AMS does — one stock
-                // `ClientTransaction` whose item is `ActivityRelaunchItem`,
-                // executed by the framework's own `TransactionExecutor` on the
-                // main thread. Its `preExecute` calls
-                // `ActivityThread.prepareRelaunchActivity` (which is what puts
-                // the record on `mRelaunchingActivities`); `execute` calls
-                // `handleRelaunchActivity`, whose inner path runs pause ->
-                // stop(saveState) -> destroy -> launch(state restored).
-                //
-                // Calling `handleRelaunchActivity` by hand (ROT3) is not enough:
-                // nothing was ever prepared on `mRelaunchingActivities` because
-                // `scheduleRelaunchActivity(token)` refuses a local `Binder`
-                // token (`r.token instanceof Binder` guard in
-                // `scheduleRelaunchActivityIfPossible`), so it aborted before
-                // any lifecycle callback. Driving the item itself keeps that
-                // ordering in the framework, not in this harness.
-                Class<?> ctxCls =
-                        Class.forName("android.app.servertransaction.ClientTransaction");
-                Class<?> iatCls = Class.forName("android.app.IApplicationThread");
-                Class<?> relaunchCls =
-                        Class.forName("android.app.servertransaction.ActivityRelaunchItem");
-                Class<?> resumeCls =
-                        Class.forName("android.app.servertransaction.ResumeActivityItem");
-                Object tx = ctxCls.getMethod("obtain", iatCls, IBinder.class)
-                        .invoke(null, sClient, sCurrentToken);
-                Object item = obtainRelaunchItem(relaunchCls, sCurrentToken, mergedConfig,
-                        windowInfo);
-                Object resumeItem = obtainResume(resumeCls);
-                java.util.ArrayList<Object> callbacks = new java.util.ArrayList<Object>();
-                callbacks.add(item);
-                setPrivateField(ctxCls, tx, "mActivityCallbacks", callbacks);
-                setPrivateField(ctxCls, tx, "mLifecycleStateRequest", resumeItem);
-                setPrivateFieldIfPresent(ctxCls, tx, "mTransactionItems", callbacks);
-                scheduleLocal(tx);
-                rung = "ActivityRelaunchItem(ClientTransaction)";
-            } else {
-                java.lang.reflect.Method hac = findMethod(
-                        at, "handleActivityConfigurationChanged",
-                        "android.app.ActivityThread$ActivityClientRecord");
-                if (hac == null) {
-                    throw new IllegalStateException(
-                            "ActivityThread.handleActivityConfigurationChanged is absent from "
-                                    + "this image");
-                }
-                hac.setAccessible(true);
-                // An empty override is not a zeroed Configuration (framework
-                // `Configuration.updateFrom` treats it as "no delta").
-                Configuration override = new Configuration();
-                override.setTo(new Configuration());
-                hac.invoke(thread, relaunchArgs(hac, r, override, windowInfo));
-                rung = "handleActivityConfigurationChanged";
-            }
-            // The transaction is *posted* to the same main looper this method
-            // runs on, so the relaunch executes after we return. Forcing the
-            // relayout and publishing the probe from a follow-up message means
-            // both happen on the **new** window: the previous ordering forced
-            // the old Activity's decor, and the relaunched window's first
-            // traversal was published as the rotation's frame (a transient
-            // layout that only the next input settled).
-            final int fTarget = target;
-            final boolean fRelaunch = relaunch;
-            final String fRung = rung;
-            final int fHandled = handled;
+            // Publish the new DisplayInfo (rotation + panel dimensions) before
+            // the framework builds the configuration for callbacks/relaunch.
+            refreshDisplayInfoForDensity();
+            refreshWindowInsetsAfterRotation(thread);
+            Configuration override = new Configuration();
+            override.setTo(new Configuration());
+            LiveConfigResult result = dispatchLiveConfiguration(
+                    thread, cfg, override, rotationBits);
+            final boolean fRelaunch = result.relaunch;
+            final String fRung = result.rung.isEmpty() ? "config-change" : result.rung;
+            final int fHandled = result.handled;
+            // The transaction is posted to the same main looper; publish the
+            // bound sample from a follow-up message so it walks the new window.
             new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
                 @Override
                 public void run() {
-                    finishRotation(fTarget, fRelaunch, fRung, fHandled);
+                    finishRotation(target, fRelaunch, fRung, fHandled);
                 }
             });
         } catch (Throwable t) {
-            System.out.println("ACOSLAUNCH MARK rotate-failed rotation=" + target + " " + unwrap(t));
+            sRotation = prevRotation;
+            PANEL_W = prevPanelW;
+            PANEL_H = prevPanelH;
+            APP_W = prevAppW;
+            APP_H = prevAppH;
+            try {
+                refreshDisplayInfoForDensity();
+            } catch (Throwable ignored) {
+            }
+            String msg = String.valueOf(unwrap(t));
+            System.out.println("ACOSLAUNCH MARK rotate-failed rotation=" + target
+                    + " error=" + msg);
             t.printStackTrace(System.out);
             System.out.flush();
+            rotationCmdFinished(true, msg);
         }
     }
 
@@ -2815,7 +3663,7 @@ public final class LaunchMain {
             Object thread = sThread;
             if (thread == null) throw new IllegalStateException("no ActivityThread");
             Object activities = get(thread, "mActivities");
-            IBinder token = sCurrentToken;
+            IBinder token = currentToken();
             Object record = null;
             if (target != null) {
                 Object[] found = findActivityRecord(target);
@@ -3479,20 +4327,16 @@ public final class LaunchMain {
         }
     }
 
-    static void startLiveProbe(final Object activity) {
-        final android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
-        final java.util.concurrent.atomic.AtomicBoolean pending =
-                new java.util.concurrent.atomic.AtomicBoolean(false);
-        // P10: register the dirty listeners before the first sample and force
-        // one immediately (the launch `ready` line waits for a probe sample).
-        try {
-            Object window = activity.getClass().getMethod("getWindow").invoke(activity);
-            Object decor = window.getClass().getMethod("getDecorView").invoke(window);
-            if (decor instanceof View) watchProbeRoots((View) decor);
-        } catch (Throwable ignored) {
+    static volatile Object sProbeControlActivity;
+
+    /** U3: the guest's stdin control reader, started before the watcher. */
+    static void startControlReader(final Object activity) {
+        if (activity != null) sProbeControlActivity = activity;
+        synchronized (sProbeWake) {
+            if (sControlReaderStarted) return;
+            sControlReaderStarted = true;
         }
-        sDirtyAtMs = 0;
-        sTreeDirty.set(true);
+        final android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
         // P3b: the host writes one `PROBE` line to the guest's stdin when a
         // fast tree needs a sample now. The control thread only wakes the
         // probe thread; it never walks or mutates the view tree itself.
@@ -3530,6 +4374,14 @@ public final class LaunchMain {
                                         + " pending_ms=" + gap + " wake=received");
                                 System.out.flush();
                             }
+                        } else if (word.equalsIgnoreCase("TIMEZONE")
+                                || word.toUpperCase().startsWith("TIMEZONE ")) {
+                            String tz = word.length() > 9 ? word.substring(9).trim() : "";
+                            applyTimeZoneCommand(tz);
+                        } else if (word.equalsIgnoreCase("TIME")
+                                || word.toUpperCase().startsWith("TIME ")) {
+                            String arg = word.length() > 5 ? word.substring(5).trim() : "";
+                            applyTimeCommand(arg);
                         } else if (word.toUpperCase().startsWith("ROTATE")) {
                             // ROT3: a display rotation. It must run on the main
                             // looper (configuration changes are a main-thread
@@ -3555,6 +4407,30 @@ public final class LaunchMain {
                                 @Override
                                 public void run() {
                                     applyTheme(want);
+                                }
+                            });
+                        } else if (word.toUpperCase().startsWith("LOCALE")) {
+                            final String want = word.length() > 6 ? word.substring(6).trim() : "";
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    applyLocale(want);
+                                }
+                            });
+                        } else if (word.toUpperCase().startsWith("DENSITY")) {
+                            final String raw = word.length() > 7 ? word.substring(7).trim() : "";
+                            final int dpi;
+                            try {
+                                dpi = Integer.parseInt(raw);
+                            } catch (Throwable bad) {
+                                sDensityCmd.finish("density", "line=" + word,
+                                        "DENSITY needs an integer dpi");
+                                continue;
+                            }
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    applyDensity(dpi);
                                 }
                             });
                         } else if (word.toUpperCase().startsWith("WINDOW ")) {
@@ -3672,7 +4548,7 @@ public final class LaunchMain {
                             main.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    clearTextOnMainThread(reqSeq, activity);
+                                    clearTextOnMainThread(reqSeq, sProbeControlActivity);
                                 }
                             });
                         } else if (word.toUpperCase().startsWith("COMMIT_TEXT")) {
@@ -3714,7 +4590,7 @@ public final class LaunchMain {
                             main.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    commitTextOnMainThread(reqSeq, text, activity);
+                                    commitTextOnMainThread(reqSeq, text, sProbeControlActivity);
                                 }
                             });
                         } else if (word.toUpperCase().startsWith("CANCEL_COMMIT_TEXT")) {
@@ -3755,6 +4631,23 @@ public final class LaunchMain {
         }, "acos-probe-control");
         control.setDaemon(true);
         control.start();
+    }
+
+    static void startLiveProbe(final Object activity) {
+        final android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
+        final java.util.concurrent.atomic.AtomicBoolean pending =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        // P10: register the dirty listeners before the first sample and force
+        // one immediately (the launch `ready` line waits for a probe sample).
+        try {
+            Object window = activity.getClass().getMethod("getWindow").invoke(activity);
+            Object decor = window.getClass().getMethod("getDecorView").invoke(window);
+            if (decor instanceof View) watchProbeRoots((View) decor);
+        } catch (Throwable ignored) {
+        }
+        sDirtyAtMs = 0;
+        sTreeDirty.set(true);
+        startControlReader(activity);
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -4010,6 +4903,14 @@ public final class LaunchMain {
         return fallback;
     }
 
+    static long envLongValue(String value, long fallback) {
+        try {
+            if (value != null && value.length() > 0) return Long.parseLong(value.trim());
+        } catch (Throwable ignored) {
+        }
+        return fallback;
+    }
+
     static void emitProbe(Object activity, long seq, String cause) throws Throwable {
         long probeStart = System.nanoTime();
         if (sDirtyWindowReset) {
@@ -4020,6 +4921,16 @@ public final class LaunchMain {
         // `done >= N` was walked after WINDOW command N had been applied.
         final long windowCmdDone = sWindowCmdDone.get();
         final long windowCmdFailed = sWindowCmdFailed.get();
+        final long timeCmdDone = sTimeCmdDone.get();
+        final long timeCmdFailed = sTimeCmdFailed.get();
+        final String timeCmdError = sTimeCmdError;
+        final long rotationCmdDone = sRotationCmdDone.get();
+        final long rotationCmdFailed = sRotationCmdFailed.get();
+        final String rotationCmdError = sRotationCmdError;
+        final int rotationAtSample = sRotation;
+        final String localeCmd = sLocaleCmd.json();
+        final String densityCmd = sDensityCmd.json();
+        final String themeCmd = sThemeCmd.json();
         Object window = activity.getClass().getMethod("getWindow").invoke(activity);
         Object decor = window.getClass().getMethod("getDecorView").invoke(window);
         if (!(decor instanceof View)) return;
@@ -4044,6 +4955,8 @@ public final class LaunchMain {
         if (gone) roots = java.util.Collections.emptyList();
         StringBuilder nodes = new StringBuilder(2048);
         StringBuilder windows = new StringBuilder(256);
+        StringBuilder draws = new StringBuilder(128);
+        boolean drawsKnown = true;
         // W31: the per-window node budget is a hard cap, so the sample must say
         // so. Before W31 a tree that stopped at the cap was reported as if it
         // were the whole hierarchy (`truncated` absent => false), which made a
@@ -4074,6 +4987,13 @@ public final class LaunchMain {
                     .append(",\"window\":\"").append(jesc(label)).append("\"")
                     .append(windowMeta(root, roots, labels));
             windows.append('}');
+            try {
+                if (draws.length() > 0) draws.append(',');
+                draws.append(windowDrawJson(root));
+            } catch (Throwable t) {
+                drawsKnown = false;
+                probeError("window-draw", seq, label, t);
+            }
             int[] budget = new int[]{PROBE_NODE_BUDGET};
             // Each root is built in its own buffer: a throw can never leave a
             // half-written object in the shared `nodes` array (W36: the missing
@@ -4122,6 +5042,9 @@ public final class LaunchMain {
                 if (nodes.length() > 0) nodes.append(',');
                 nodes.append(one);
             }
+            if (draws.length() > 0) draws.append(',');
+            draws.append("{\"layer\":-1,\"content\":\"visible\",\"queued\":0")
+                    .append(",\"pending\":true,\"replaced\":0,\"surface_ns\":0}");
         }
         // P10: a new window root (dialog/menu/popup) is registered for dirty
         // events here, on the main thread and outside any draw dispatch.
@@ -4139,12 +5062,29 @@ public final class LaunchMain {
         StringBuilder j = new StringBuilder(nodes.length() + 512);
         j.append("ACOSPROBE {\"seq\":").append(seq)
                 .append(",\"time\":").append(System.currentTimeMillis())
-                .append(",\"cause\":\"").append(cause).append('"')
+                .append(",\"cause\":\"").append(cause).append('"');
+        if (sControlSession != null && !sControlSession.isEmpty()) {
+            j.append(",\"session\":\"").append(jesc(sControlSession)).append('"');
+        }
+        j.append(",\"process_tag\":").append(sControlProcessTag)
+                .append(",\"generation\":").append(sControlGeneration)
                 .append(",\"view_generation\":").append(sViewGeneration)
                 .append(",\"window_cmd\":{\"done\":").append(windowCmdDone)
                 .append(",\"failed\":").append(windowCmdFailed).append('}')
+                .append(",\"time_cmd\":{\"done\":").append(timeCmdDone)
+                .append(",\"failed\":").append(timeCmdFailed)
+                .append(",\"error\":\"").append(jesc(timeCmdError)).append("\"}")
+                .append(",\"locale_cmd\":").append(localeCmd)
+                .append(",\"density_cmd\":").append(densityCmd)
+                .append(",\"theme_cmd\":").append(themeCmd)
+                .append(",\"rotation\":").append(rotationAtSample)
+                .append(",\"rotation_cmd\":{\"done\":").append(rotationCmdDone)
+                .append(",\"failed\":").append(rotationCmdFailed)
+                .append(",\"error\":\"").append(jesc(rotationCmdError)).append("\"}")
                 .append(",\"windows\":[").append(windows).append("]")
-                .append(",\"tree\":{\"nodes\":[").append(nodes).append(']')
+                .append(",\"walk_ns\":").append(probeStart);
+        if (drawsKnown) j.append(",\"window_draws\":[").append(draws).append(']');
+        j.append(",\"tree\":{\"nodes\":[").append(nodes).append(']')
                 .append(",\"window_count\":").append(z)
                 .append(",\"node_budget\":").append(PROBE_NODE_BUDGET)
                 .append(",\"truncated\":").append(truncated[0])
@@ -4413,6 +5353,11 @@ public final class LaunchMain {
      * `emit_us` on the probe line.
      */
     static final int PROBE_NODE_BUDGET = 2000;
+
+    /** U2: process control identity stamped on every probe sample. */
+    static String sControlSession = System.getenv("ACOS_CONTROL_SESSION");
+    static long sControlProcessTag = envLong("ACOS_PROCESS_TAG", 0);
+    static long sControlGeneration = envLong("ACOS_CONTROL_GENERATION", 0);
 
     /** H15: probe-diagnostic flag, set only by P10_PROBE_ANIM_TRACE=1. */
     static final boolean sAnimTrace = envLong("P10_PROBE_ANIM_TRACE", 0) != 0;
@@ -5779,8 +6724,24 @@ public final class LaunchMain {
     /** W38: the app's `IApplicationThread` interface object and its ActivityThread. */
     static Object sClient;
     static Object sThread;
-    /** W38: token of the activity on top of the guest stack (a real Binder). */
+    /**
+     * W38: token of the activity on top of the guest stack (a real Binder).
+     * Guarded by {@link #sForegroundLock}; read it with {@link #currentToken}.
+     */
     static IBinder sCurrentToken;
+    /**
+     * Serializes every change of the foreground Activity: a launch and a finish
+     * handoff each check the owner and queue their lifecycle items as one step.
+     * Nothing blocks while it is held (`scheduleTransaction` only posts).
+     */
+    static final Object sForegroundLock = new Object();
+
+    static IBinder currentToken() {
+        synchronized (sForegroundLock) {
+            return sCurrentToken;
+        }
+    }
+
     static final java.util.ArrayList<IBinder> sActivityLaunchOrder = new java.util.ArrayList<>();
 
     static void recordActivityToken(IBinder token) {
@@ -5945,7 +6906,7 @@ public final class LaunchMain {
             while (true) {
                 ResultTarget recorded = sResultRequesters.get(captureSeq);
                 if (recorded != null) return recorded;
-                if (requestCode < 0) return new ResultTarget(sCurrentToken, null, null);
+                if (requestCode < 0) return new ResultTarget(currentToken(), null, null);
                 if (sPendingStarts <= 0) {
                     return new ResultTarget(null, null, "requester-not-recorded");
                 }
@@ -6423,7 +7384,9 @@ public final class LaunchMain {
             }
             Object hostToken = get(launched, "mToken");
             if (hostToken instanceof IBinder) {
-                sCurrentToken = (IBinder) hostToken;
+                synchronized (sForegroundLock) {
+                    sCurrentToken = (IBinder) hostToken;
+                }
                 recordActivityToken((IBinder) hostToken);
                 // ROT6: the Activity is the top of the task and the last one, so
                 // when it finishes (`Activity.finish()`) the **server** owns the
@@ -6433,7 +7396,7 @@ public final class LaunchMain {
                 // `ActivityResultItem`. It starts here for a resumed Activity
                 // and for one that already finished inside `onCreate`: both owe
                 // the same destroy before the caller's result can be delivered.
-                startTopFinishWatcher(sCurrentToken);
+                startTopFinishWatcher((IBinder) hostToken);
             }
             boolean resumed = Boolean.TRUE.equals(get(launched, "mResumed"));
             boolean finishedDuringCreate = !resumed
@@ -6446,16 +7409,13 @@ public final class LaunchMain {
             releaseHostLaunchObservation();
             System.out.println("ACOSLAUNCH MARK host-transaction-resumed activity="
                     + launched.getClass().getName()
-                    + " token=" + (sCurrentToken == null ? "none" : "binder:"
-                            + Integer.toHexString(System.identityHashCode(sCurrentToken))));
+                    + " token=" + tokenName(hostToken));
             System.out.flush();
         } else {
             IBinder token = new android.os.Binder();
             try {
                 Object tx = buildLaunchTransaction(sClient, token, app, sActivity);
-                scheduleLocal(tx);
-                sCurrentToken = token;
-                recordActivityToken(token);
+                launchOverCurrent(token, tx);
                 // ROT6: the Activity was launched, so it is the top of the task and the
                 // last one: when the app finishes it (`Activity.finish()`), the *server*
                 // side owns the rest of the lifecycle. Start the watcher that delivers
@@ -7188,11 +8148,18 @@ public final class LaunchMain {
                 // `OutputConfiguration(Surface)` calls `SurfaceUtils.getSurface*`.
                 "register_android_hardware_camera2_CameraMetadata",
                 "register_android_hardware_camera2_utils_SurfaceUtils",
+                // U-fix: Open Camera 1.57 uses the Camera1 JNI surface
+                // (`android.hardware.Camera.getNumberOfCameras()`) on its
+                // launch path. The image's libandroid_runtime exports this
+                // registration and the camera service's off node answers zero
+                // cameras like a camera-less device.
+                "register_android_hardware_Camera",
                 "register_android_media_AudioAttributes",
                 "register_android_media_AudioDeviceAttributes",
                 "register_android_media_AudioEffectDescriptor",
                 "register_android_media_AudioProductStrategies",
                 "register_android_media_AudioSystem",
+                "register_android_media_AudioRecord",
                 "register_android_media_AudioTrack",
                 "register_android_media_AudioVolumeGroupChangeHandler",
                 "register_android_media_AudioVolumeGroups",
@@ -7466,6 +8433,8 @@ public final class LaunchMain {
     static int sUiMode = "dark".equalsIgnoreCase(env("ACOSLAUNCH_THEME", "light"))
             ? (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_YES)
             : (Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO);
+    /** Live display locale (`wm set-locale`), normalized BCP-47. */
+    static String sLocale = "en-US";
     /** Device pixels the app area occupies (`appWidth`/`appHeight`). */
     static int APP_W = PANEL_W;
     static int APP_H = REPORT_INSETS ? PANEL_H : PANEL_H - STATUS_INSET - NAV_INSET;
@@ -7493,19 +8462,131 @@ public final class LaunchMain {
         return (int) Math.round(px * 160.0 / (double) DENSITY_DPI);
     }
 
+    static boolean localeIsRtl(String tag) {
+        if (tag == null || tag.isEmpty()) return false;
+        String[] parts = tag.split("-");
+        String lang = parts[0].toLowerCase(java.util.Locale.ROOT);
+        switch (lang) {
+            case "ar":
+            case "he":
+            case "iw":
+            case "fa":
+            case "ur":
+            case "ps":
+            case "sd":
+            case "ug":
+            case "yi":
+            case "ji":
+            case "dv":
+            case "ckb":
+            case "arc":
+            case "syr":
+            case "nqo":
+                return true;
+            default:
+                break;
+        }
+        for (int i = 1; i < parts.length; i++) {
+            String p = parts[i];
+            if (p.length() == 4 && p.matches("[A-Za-z]{4}")) {
+                String script = p.toLowerCase(java.util.Locale.ROOT);
+                switch (script) {
+                    case "arab":
+                    case "hebr":
+                    case "thaa":
+                    case "syrc":
+                    case "nkoo":
+                    case "adlm":
+                    case "rohg":
+                    case "mand":
+                    case "samr":
+                    case "mend":
+                    case "yezi":
+                    case "armi":
+                    case "avst":
+                    case "phnx":
+                    case "phli":
+                    case "phlp":
+                    case "phlv":
+                    case "prti":
+                    case "sarb":
+                    case "narb":
+                    case "nabt":
+                    case "hatr":
+                    case "elym":
+                    case "mani":
+                    case "sogo":
+                    case "sogd":
+                    case "chrs":
+                    case "orkh":
+                    case "khar":
+                    case "lydi":
+                    case "cprt":
+                    case "hung":
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** `Configuration.screenLayout` size/long/layoutdir bits for a dp size. */
+    static int screenLayoutForDp(int longDp, int shortDp, boolean rtl) {
+        int size;
+        if (longDp < 470) {
+            size = 0x01;
+        } else if (longDp >= 960 && shortDp >= 720) {
+            size = 0x04;
+        } else if (longDp >= 640 && shortDp >= 480) {
+            size = 0x03;
+        } else {
+            size = 0x02;
+        }
+        boolean longEnough = longDp >= 470 && ((longDp * 3) / 5) >= (shortDp - 1);
+        int longBits = longEnough ? 0x20 : 0x10;
+        int dir = rtl ? 0x80 : 0x40;
+        return dir | size | longBits;
+    }
+
+    /**
+     * Populate display, app, and max bounds on a Configuration's
+     * WindowConfiguration from the current panel size and inset mode.
+     * Must not call rotatedConfiguration() (which calls displayConfiguration()).
+     */
+    static void applyDisplayBounds(Configuration cfg) {
+        Object wc = get(cfg, "windowConfiguration");
+        if (wc == null) {
+            return;
+        }
+        android.graphics.Rect bounds = new android.graphics.Rect(0, 0, PANEL_W, PANEL_H);
+        android.graphics.Rect app = REPORT_INSETS
+                ? new android.graphics.Rect(0, 0, PANEL_W, PANEL_H)
+                : new android.graphics.Rect(0, STATUS_INSET, PANEL_W, PANEL_H - NAV_INSET);
+        try {
+            wc.getClass().getMethod("setBounds", android.graphics.Rect.class).invoke(wc, bounds);
+            wc.getClass().getMethod("setAppBounds", android.graphics.Rect.class).invoke(wc, app);
+            wc.getClass().getMethod("setMaxBounds", android.graphics.Rect.class).invoke(wc, bounds);
+        } catch (Throwable t) {
+            System.out.println("ACOSLAUNCH MARK display-window-configuration-failed " + unwrap(t));
+        }
+    }
+
     static Configuration displayConfiguration() {
         Configuration cfg = new Configuration();
         cfg.densityDpi = DENSITY_DPI;
-        cfg.screenWidthDp = dp(PANEL_W);
-        cfg.screenHeightDp = dp(PANEL_H);
-        cfg.smallestScreenWidthDp = dp(Math.min(PANEL_W, PANEL_H));
-        cfg.orientation = Configuration.ORIENTATION_PORTRAIT;
+        int wDp = dp(PANEL_W);
+        int hDp = dp(PANEL_H);
+        cfg.screenWidthDp = wDp;
+        cfg.screenHeightDp = hDp;
+        cfg.smallestScreenWidthDp = Math.min(wDp, hDp);
+        cfg.orientation = PANEL_W > PANEL_H
+                ? Configuration.ORIENTATION_LANDSCAPE
+                : Configuration.ORIENTATION_PORTRAIT;
         cfg.fontScale = 1.0f;
-        cfg.setLocales(android.os.LocaleList.forLanguageTags("en-US"));
-        cfg.uiMode = sUiMode;
-        int layout = Configuration.SCREENLAYOUT_LAYOUTDIR_LTR
-                | Configuration.SCREENLAYOUT_SIZE_NORMAL
-                | Configuration.SCREENLAYOUT_LONG_YES;
+        int layout = screenLayoutForDp(Math.max(wDp, hDp), Math.min(wDp, hDp),
+                localeIsRtl(sLocale));
         String env = System.getenv("ACOSLAUNCH_SCREEN_LAYOUT");
         if (env != null) {
             try {
@@ -7515,6 +8596,13 @@ public final class LaunchMain {
             }
         }
         cfg.screenLayout = layout;
+        setFieldForce(Configuration.class, cfg, "compatScreenWidthDp", wDp);
+        setFieldForce(Configuration.class, cfg, "compatScreenHeightDp", hDp);
+        setFieldForce(Configuration.class, cfg, "compatSmallestScreenWidthDp",
+                cfg.smallestScreenWidthDp);
+        cfg.setLocales(android.os.LocaleList.forLanguageTags(sLocale));
+        cfg.uiMode = sUiMode;
+        applyDisplayBounds(cfg);
         return cfg;
     }
 
@@ -7615,6 +8703,13 @@ public final class LaunchMain {
     static Object providerList(ApplicationInfo ai) throws Throwable {
         java.util.List<android.content.pm.ProviderInfo> list =
                 new java.util.ArrayList<android.content.pm.ProviderInfo>();
+        // AOSP's `queryContentProviders` uses `STOCK_PM_FLAGS` without
+        // `GET_META_DATA`, so every provider's nested `ApplicationInfo.metaData`
+        // is null. Copying the full bind `ApplicationInfo` would repeat the
+        // application's meta-data inside each ProviderInfo and overflow the
+        // `publishContentProviders` binder transaction (1 MB).
+        ApplicationInfo providerAi = new ApplicationInfo(ai);
+        providerAi.metaData = null;
         String spec = System.getenv("ACOSLAUNCH_PROVIDERS");
         if (spec != null && spec.length() > 0) {
             for (String rec : spec.split("\n")) {
@@ -7630,7 +8725,7 @@ public final class LaunchMain {
                 pi.exported = "1".equals(f[3]);
                 pi.grantUriPermissions = f.length > 4 && "1".equals(f[4]);
                 pi.processName = sPkg;
-                pi.applicationInfo = ai;
+                pi.applicationInfo = providerAi;
                 pi.enabled = true;
                 int initOrder = 0;
                 if (f.length > 6 && f[6].length() > 0) {
@@ -7817,7 +8912,7 @@ public final class LaunchMain {
         setField(cls, info, "name", "Built-in Screen");
         setField(cls, info, "flags", 0);
         setField(cls, info, "type", 1);
-        setField(cls, info, "rotation", 0);
+        setField(cls, info, "rotation", sRotation);
         setField(cls, info, "modeId", 1);
         setField(cls, info, "defaultModeId", 1);
         // MPROC7: a real display always lists its modes. Without this array the
@@ -7835,7 +8930,9 @@ public final class LaunchMain {
         // (`supportedModes[0].getRefreshRate()`), and an accessibility service
         // samples `dispatchGesture` against it — a 60.0 here made the app report
         // `refresh_rate=60.0` where the framework's own constant is 60.000004.
-        Object mode = modeCtor.newInstance(1, PANEL_W, PANEL_H, REFRESH_RATE_HZ);
+        int modeW = sBasePanelW > 0 ? sBasePanelW : PANEL_W;
+        int modeH = sBasePanelH > 0 ? sBasePanelH : PANEL_H;
+        Object mode = modeCtor.newInstance(1, modeW, modeH, REFRESH_RATE_HZ);
         Object modes = java.lang.reflect.Array.newInstance(modeCls, 1);
         java.lang.reflect.Array.set(modes, 0, mode);
         setField(cls, info, "supportedModes", modes);
@@ -7909,7 +9006,6 @@ public final class LaunchMain {
      * uses when the manifest does not set them.
      */
     static int activityConfigChanges(String activity, boolean launcherEntry) {
-        if (launcherEntry) return (int) envLong("ACOSLAUNCH_CONFIG_CHANGES", 0);
         String table = System.getenv("ACOSLAUNCH_ACTIVITY_CONFIG_CHANGES");
         if (table != null) {
             for (String entry : table.split(",")) {
@@ -7922,7 +9018,31 @@ public final class LaunchMain {
                 }
             }
         }
+        if (launcherEntry) return (int) envLong("ACOSLAUNCH_CONFIG_CHANGES", 0);
         return android.content.pm.ActivityInfo.CONFIG_MCC | android.content.pm.ActivityInfo.CONFIG_MNC;
+    }
+
+    /**
+     * T2: the declared per-activity `android:theme` resource id from the
+     * manifest table (`ACOSLAUNCH_ACTIVITY_THEMES`). A missing entry or a
+     * declared `0` lets `ActivityInfo.getThemeResource()` fall back to
+     * `ApplicationInfo.theme`; `ApplicationInfo` itself stays unchanged.
+     */
+    static int activityTheme(String activity, boolean launcherEntry) {
+        String table = System.getenv("ACOSLAUNCH_ACTIVITY_THEMES");
+        if (table != null) {
+            for (String entry : table.split(",")) {
+                int eq = entry.lastIndexOf('=');
+                if (eq <= 0 || !entry.substring(0, eq).equals(activity)) continue;
+                try {
+                    return Integer.parseInt(entry.substring(eq + 1));
+                } catch (NumberFormatException bad) {
+                    break;
+                }
+            }
+            return 0;
+        }
+        return launcherEntry ? sAppTheme : 0;
     }
 
     static Object buildActivityInfoNamed(ApplicationInfo appInfo, String activity) throws Throwable {
@@ -7937,7 +9057,7 @@ public final class LaunchMain {
                 first && !sTargetActivity.isEmpty() ? sTargetActivity : null);
         setFieldForce(cls, ai, "permission", null);
         setFieldForce(cls, ai, "launchMode", 0);
-        setFieldForce(cls, ai, "theme", sAppTheme); // manifest theme; 0 = platform default
+        setFieldForce(cls, ai, "theme", activityTheme(activity, first));
         // W24: the activity's own `android:label` (unset when the manifest has
         // none, so `loadLabel` falls through to the application label exactly
         // as stock `ActivityInfo.loadLabel` does).
@@ -8177,26 +9297,15 @@ public final class LaunchMain {
         String pkg = cn.getPackageName();
         if (!sPkg.equals(pkg)) return false;
 
-        Class<?> ctxCls = Class.forName("android.app.servertransaction.ClientTransaction");
-        Class<?> pauseCls = Class.forName("android.app.servertransaction.PauseActivityItem");
-        IBinder previous = sCurrentToken;
-        if (previous != null) {
-            Object pauseItem = obtainPrimitiveItem(pauseCls, new boolean[]{false, false, false, false});
-            scheduleLocal(lifecycleTransaction(previous, pauseItem));
-            System.out.println("ACOSLAUNCH MARK activity-paused-for-launch token=binder:"
-                    + Integer.toHexString(System.identityHashCode(previous)) + " activity=" + activity);
-        }
         IBinder token = new android.os.Binder();
         ApplicationInfo appInfo = buildAppInfo();
         Object activityInfo = buildActivityInfoNamed(appInfo, activity);
         Configuration[] cfg = currentAndOverrideConfig(null);
         Object tx = buildLaunchTransactionForIntent(sClient, token, null, intent, activityInfo, cfg);
-        scheduleLocal(tx);
-        sCurrentToken = token;
-        recordActivityToken(token);
+        IBinder previous = launchOverCurrent(token, tx);
         if (previous != null) {
             startStopWatcher(token, previous);
-            startFinishWatcher(token, previous);
+            startFinishWatcher(token);
         }
         System.out.println("ACOSLAUNCH MARK start-activity-launched component=" + pkg + "/" + activity
                 + " token=binder:" + Integer.toHexString(System.identityHashCode(token))
@@ -8205,6 +9314,131 @@ public final class LaunchMain {
         System.out.flush();
         return true;
     }
+
+    /**
+     * Pause the foreground Activity, queue the launch `tx` of `token` over it and
+     * make `token` the foreground, as one step. Returns the Activity it replaced,
+     * or null.
+     */
+    static IBinder launchOverCurrent(IBinder token, Object tx) throws Throwable {
+        IBinder previous;
+        synchronized (sForegroundLock) {
+            previous = sCurrentToken;
+            if (previous != null) {
+                sLifecycleStage.schedule(previous, "pause-for-launch");
+                sFinishPrevious.put(token, previous);
+                sLocallyWatchedFinishes.add(token);
+            }
+            sLifecycleStage.launch(tx);
+            sCurrentToken = token;
+        }
+        recordActivityToken(token);
+        if (previous != null) {
+            System.out.println("ACOSLAUNCH MARK activity-paused-for-launch token="
+                    + tokenName(previous) + " by=" + tokenName(token));
+        }
+        return previous;
+    }
+
+    static String tokenName(Object token) {
+        return token == null ? "none"
+                : "binder:" + Integer.toHexString(System.identityHashCode(token));
+    }
+
+    /**
+     * What a launch and a finish handoff ask of `ActivityThread` (the host-JVM
+     * driver test replaces it).
+     */
+    interface LifecycleStage {
+        /** Queue one item: pause-for-launch, pause-finished, resume, stop, destroy. */
+        void schedule(IBinder token, String item) throws Throwable;
+
+        /** Queue a launch transaction. */
+        void launch(Object tx) throws Throwable;
+
+        /** Run `read` on the main thread; false when it did not run in time. */
+        boolean runOnMain(Runnable read) throws InterruptedException;
+
+        /** True also when `token` has no Activity. */
+        boolean isDestroyed(IBinder token) throws Throwable;
+
+        boolean isFinishing(IBinder token);
+
+        boolean isResumed(IBinder token);
+    }
+
+    static LifecycleStage sLifecycleStage = new LifecycleStage() {
+        @Override
+        public void schedule(IBinder token, String item) throws Throwable {
+            String name;
+            boolean[] args = {false};
+            switch (item) {
+                case "pause-for-launch":
+                    name = "PauseActivityItem";
+                    break;
+                case "pause-finished":
+                    name = "PauseActivityItem";
+                    args = new boolean[]{true, false, false};
+                    break;
+                case "resume":
+                    name = "ResumeActivityItem";
+                    break;
+                case "stop":
+                    name = "StopActivityItem";
+                    break;
+                case "destroy":
+                    name = "DestroyActivityItem";
+                    args = new boolean[]{true, false, false};
+                    break;
+                default:
+                    throw new IllegalArgumentException(item);
+            }
+            Class<?> cls = Class.forName("android.app.servertransaction." + name);
+            scheduleLocal(lifecycleTransaction(token, "resume".equals(item)
+                    ? obtainResume(cls) : obtainPrimitiveItem(cls, args)));
+        }
+
+        @Override
+        public void launch(Object tx) throws Throwable {
+            scheduleLocal(tx);
+        }
+
+        @Override
+        public boolean runOnMain(final Runnable read) throws InterruptedException {
+            final java.util.concurrent.CountDownLatch done =
+                    new java.util.concurrent.CountDownLatch(1);
+            new android.os.Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        read.run();
+                    } finally {
+                        done.countDown();
+                    }
+                }
+            });
+            return done.await(10, java.util.concurrent.TimeUnit.SECONDS);
+        }
+
+        @Override
+        public boolean isDestroyed(IBinder token) throws Throwable {
+            Object activity = activityForToken(token);
+            return activity == null || Boolean.TRUE.equals(
+                    activity.getClass().getMethod("isDestroyed").invoke(activity));
+        }
+
+        @Override
+        public boolean isFinishing(IBinder token) {
+            Object activity = activityForToken(token);
+            return activity != null && Boolean.TRUE.equals(get(activity, "mFinished"));
+        }
+
+        @Override
+        public boolean isResumed(IBinder token) {
+            Object activity = activityForToken(token);
+            return activity != null && Boolean.TRUE.equals(get(activity, "mResumed"));
+        }
+    };
 
     /** The live `Activity` object for a token, from `ActivityThread.mActivities`. */
     static Object activityForToken(IBinder token) {
@@ -8243,22 +9477,27 @@ public final class LaunchMain {
                     }
                     // Let `handleResumeActivity` and the first traversal finish.
                     Thread.sleep(200);
-                    synchronized (sFinishPrevious) {
-                        Object prevActivity = activityForToken(previous);
-                        Object currentActivity = activityForToken(token);
-                        if (sCurrentToken == previous
-                                || sPendingResumeTokens.contains(previous)
-                                || (prevActivity != null && Boolean.TRUE.equals(get(prevActivity, "mResumed")))
-                                || (sCurrentToken == token && currentActivity != null
-                                        && Boolean.TRUE.equals(get(currentActivity, "mFinished")))) {
-                            return;
+                    synchronized (sForegroundLock) {
+                        LifecycleStage stage = sLifecycleStage;
+                        if (sCurrentToken == token && stage.isFinishing(token)) return;
+                        // `previous` can be a trampoline that finished before its
+                        // own stop watcher ran: the ones below it stop here too.
+                        for (IBinder below = previous; below != null;
+                                below = sFinishPrevious.get(below)) {
+                            if (sCurrentToken == below || sPendingResumeTokens.contains(below)
+                                    || stage.isResumed(below)) {
+                                break;
+                            }
+                            Object covered = activityForToken(below);
+                            if (covered == null
+                                    || Boolean.TRUE.equals(get(covered, "mStopped"))) {
+                                continue;
+                            }
+                            stage.schedule(below, "stop");
+                            System.out.println("ACOSLAUNCH MARK activity-stopped-after-launch"
+                                    + " token=" + tokenName(below));
                         }
-                        Class<?> stopCls = Class.forName("android.app.servertransaction.StopActivityItem");
-                        Object stopItem = obtainPrimitiveItem(stopCls, new boolean[]{false});
-                        scheduleLocal(lifecycleTransaction(previous, stopItem));
                     }
-                    System.out.println("ACOSLAUNCH MARK activity-stopped-after-launch token=binder:"
-                            + Integer.toHexString(System.identityHashCode(previous)));
                     System.out.flush();
                 } catch (Throwable x) {
                     System.out.println("ACOSLAUNCH MARK stop-watcher-error " + x);
@@ -8297,19 +9536,25 @@ public final class LaunchMain {
     private static final java.util.Set<IBinder> sLocallyWatchedFinishes =
             java.util.Collections.synchronizedSet(new java.util.HashSet<IBinder>());
     /**
-     * CR1FIX #10: the Activity below each in-guest started Activity, kept while the
-     * local finish watcher may give up (it waits 60 s), so a LATE finish that falls
-     * through to the general dispatcher resumes the previous Activity just like the
-     * local path does.
+     * The Activity below each in-guest started Activity. An entry stays after the
+     * finish: a handoff walks down past the ones that are gone. CR1FIX #10: a LATE
+     * finish (the local watcher gives up after 60 s) uses it like the local path.
      */
-    private static final java.util.Map<IBinder, IBinder> sFinishPrevious =
+    static final java.util.Map<IBinder, IBinder> sFinishPrevious =
             java.util.Collections.synchronizedMap(new java.util.HashMap<IBinder, IBinder>());
     /**
      * Tracks a previous Activity token whose finish-handoff resume is in flight
      * so the stop guard avoids stopping it without updating `sCurrentToken` before
-     * resume scheduling succeeds.
+     * resume scheduling succeeds. Guarded by {@link #sForegroundLock}.
      */
     private static final java.util.Set<IBinder> sPendingResumeTokens =
+            new java.util.HashSet<IBinder>();
+    /**
+     * Tokens whose finish teardown has begun or completed, so a concurrent
+     * finish handoff never selects or resumes them. Guarded by
+     * {@link #sForegroundLock}.
+     */
+    static final java.util.Set<IBinder> sRetiredTokens =
             new java.util.HashSet<IBinder>();
     private static final java.util.Set<IBinder> sTopFinishHandled =
             java.util.Collections.synchronizedSet(new java.util.HashSet<IBinder>());
@@ -8529,8 +9774,7 @@ public final class LaunchMain {
 
     static void deliverTopFinishTransactions(final IBinder tkn) throws Throwable {
         if (!sTopFinishHandled.add(tkn)) return;
-        final IBinder lateFinishPrevious = sFinishPrevious.remove(tkn);
-        if (lateFinishPrevious != null) {
+        if (sFinishPrevious.containsKey(tkn)) {
             // The local watcher timed out before this finish: run the same
             // ordered sequence it would have (the previous Activity is resumed
             // before the finished one is stopped and destroyed).
@@ -8538,7 +9782,7 @@ public final class LaunchMain {
                 @Override
                 public void run() {
                     try {
-                        runFinishSequence(tkn, lateFinishPrevious, activityForToken(tkn));
+                        runFinishSequence(tkn);
                     } catch (Throwable x) {
                         System.out.println("ACOSLAUNCH MARK late-finish-error " + x);
                         x.printStackTrace(System.out);
@@ -8554,13 +9798,17 @@ public final class LaunchMain {
             sStopItemCls = Class.forName("android.app.servertransaction.StopActivityItem");
             sDestroyItemCls = Class.forName("android.app.servertransaction.DestroyActivityItem");
         }
-        // PauseActivityItem.obtain(finished, userLeaving, configChanges, dontReport)
-        scheduleLocal(lifecycleTransaction(tkn,
-                obtainPrimitiveItem(sPauseItemCls, new boolean[]{true, false, false})));
-        scheduleLocal(lifecycleTransaction(tkn,
-                obtainPrimitiveItem(sStopItemCls, new boolean[]{false})));
-        scheduleLocal(lifecycleTransaction(tkn,
-                obtainPrimitiveItem(sDestroyItemCls, new boolean[]{true, false, false})));
+        synchronized (sForegroundLock) {
+            if (!sRetiredTokens.add(tkn)) return;
+            if (sCurrentToken == tkn) sCurrentToken = null;
+            // PauseActivityItem.obtain(finished, userLeaving, configChanges, dontReport)
+            scheduleLocal(lifecycleTransaction(tkn,
+                    obtainPrimitiveItem(sPauseItemCls, new boolean[]{true, false, false})));
+            scheduleLocal(lifecycleTransaction(tkn,
+                    obtainPrimitiveItem(sStopItemCls, new boolean[]{false})));
+            scheduleLocal(lifecycleTransaction(tkn,
+                    obtainPrimitiveItem(sDestroyItemCls, new boolean[]{true, false, false})));
+        }
         android.util.Log.i("AcosRot6",
                 "ACOSLAUNCH MARK activity-destroyed-after-finish token=binder:"
                         + Integer.toHexString(System.identityHashCode(tkn))
@@ -8628,11 +9876,7 @@ public final class LaunchMain {
      * host-side), send the two transactions AMS sends next: `DestroyActivityItem`
      * for it, then `ResumeActivityItem` for the Activity below it.
      */
-    static void startFinishWatcher(final IBinder token, final IBinder previous) {
-        if (token != null) {
-            sLocallyWatchedFinishes.add(token);
-            if (previous != null) sFinishPrevious.put(token, previous);
-        }
+    static void startFinishWatcher(final IBinder token) {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -8651,8 +9895,7 @@ public final class LaunchMain {
                         sLocallyWatchedFinishes.remove(token);
                         return;
                     }
-                    sFinishPrevious.remove(token);
-                    runFinishSequence(token, previous, activity);
+                    runFinishSequence(token);
                 } catch (Throwable x) {
                     System.out.println("ACOSLAUNCH MARK finish-watcher-error " + x);
                     x.printStackTrace(System.out);
@@ -8664,63 +9907,184 @@ public final class LaunchMain {
     }
 
     /**
-     * The ordered teardown for a finished Activity that was started over
-     * `previous`, shared by the local finish watcher and a late finish.
+     * Ordered list of live, non-finishing Activities below `token`, or `null`
+     * when `token` itself is already destroyed. Read on the main thread so
+     * earlier queued task-clear destroys have run and a relaunch is never seen
+     * half done. On timeout or read error, falls back to the recorded chain of
+     * predecessors so the full sequence still runs.
      */
-    static void runFinishSequence(IBinder token, IBinder previous, Object activity)
-            throws Throwable {
-        // ROT8: the order stock ATMS uses when a non-last Activity
-        // finishes (ActivityTaskSupervisor / ActivityRecord.
-        // completePause + resumeTopActivity + activityStopped):
-        //   B.onPause -> A.onStart/onResume (A is redrawn)
-        //   -> B.onStop -> B.onDestroy
-        // The previous Activity is resumed BEFORE the finished one is
-        // stopped/destroyed, so the user never sees an empty task and
-        // A's window is relaid out and drawn while B is still alive.
-        Class<?> pauseCls = Class.forName("android.app.servertransaction.PauseActivityItem");
-        Class<?> stopCls = Class.forName("android.app.servertransaction.StopActivityItem");
-        Class<?> destroyCls = Class.forName("android.app.servertransaction.DestroyActivityItem");
-        Class<?> resumeCls = Class.forName("android.app.servertransaction.ResumeActivityItem");
-        synchronized (sFinishPrevious) {
-            if (previous != null) {
-                sPendingResumeTokens.add(previous);
-            }
+    static java.util.List<IBinder> finishSequenceCandidates(final IBinder token)
+            throws InterruptedException {
+        final LifecycleStage stage = sLifecycleStage;
+        final java.util.List<IBinder> fallback = new java.util.ArrayList<IBinder>();
+        java.util.Set<IBinder> seenFallback = new java.util.HashSet<IBinder>();
+        for (IBinder prev = sFinishPrevious.get(token);
+                prev != null && seenFallback.add(prev);
+                prev = sFinishPrevious.get(prev)) {
+            fallback.add(prev);
         }
-        try {
-            scheduleLocal(lifecycleTransaction(token,
-                    obtainPrimitiveItem(pauseCls, new boolean[]{true, false, false})));
-            long pdl = System.currentTimeMillis() + 5000;
-            while (System.currentTimeMillis() < pdl && activity != null
-                    && Boolean.TRUE.equals(get(activity, "mResumed"))) {
-                Thread.sleep(5);
+        final java.util.concurrent.atomic.AtomicReference<java.util.List<IBinder>> result =
+                new java.util.concurrent.atomic.AtomicReference<java.util.List<IBinder>>(fallback);
+        boolean read = stage.runOnMain(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (stage.isDestroyed(token)) {
+                        result.set(null);
+                        return;
+                    }
+                    java.util.List<IBinder> live = new java.util.ArrayList<IBinder>();
+                    java.util.Set<IBinder> seen = new java.util.HashSet<IBinder>();
+                    for (IBinder below = sFinishPrevious.get(token);
+                            below != null && seen.add(below);
+                            below = sFinishPrevious.get(below)) {
+                        if (!stage.isDestroyed(below) && !stage.isFinishing(below)) {
+                            live.add(below);
+                        }
+                    }
+                    result.set(live);
+                } catch (Throwable x) {
+                    System.out.println("ACOSLAUNCH MARK finish-liveness-error " + x);
+                }
             }
-            scheduleLocal(lifecycleTransaction(previous, obtainResume(resumeCls)));
-            synchronized (sFinishPrevious) {
-                sCurrentToken = previous;
+        });
+        if (!read) System.out.println("ACOSLAUNCH MARK finish-liveness-timeout");
+        return result.get();
+    }
+
+    /**
+     * Pick the nearest candidate that has not retired or begun finishing.
+     * Caller holds {@link #sForegroundLock}.
+     */
+    static IBinder firstLiveCandidateLocked(java.util.List<IBinder> candidates,
+            LifecycleStage stage) {
+        if (candidates == null) return null;
+        for (IBinder cand : candidates) {
+            if (cand == null || sRetiredTokens.contains(cand)) continue;
+            try {
+                if (stage.isDestroyed(cand) || stage.isFinishing(cand)) continue;
+            } catch (Throwable ignored) {
+                // `mActivities` may be mutated on the main thread; `sRetiredTokens`
+                // still excludes every token whose teardown has begun.
             }
-        } finally {
-            synchronized (sFinishPrevious) {
-                if (previous != null) {
-                    sPendingResumeTokens.remove(previous);
+            return cand;
+        }
+        return null;
+    }
+
+    static boolean isRetired(IBinder token) {
+        synchronized (sForegroundLock) {
+            return sRetiredTokens.contains(token);
+        }
+    }
+
+    /**
+     * The ordered teardown for a finished Activity that was started over another
+     * one, shared by the local finish watcher and a late finish.
+     *
+     * <p>`token` owns the foreground and an Activity below it is live:
+     * Pause(finished), Resume(below), Stop, Destroy (ROT8, the order stock ATMS
+     * uses: the Activity below is redrawn while the finished one is still alive,
+     * so the user never sees an empty task). Target selection and retirement are
+     * serialized under {@link #sForegroundLock} so a predecessor that retires
+     * while `token` pauses is skipped in favor of the next live predecessor (or
+     * cleared ownership when none remains).
+     *
+     * <p>Nothing below is live (finished, retired, or destroyed by a task clear):
+     * Pause(finished), Stop, Destroy, and no Activity owns the foreground.
+     *
+     * <p>A newer launch owns the foreground, before or during the pause: Stop and
+     * Destroy only. That launch has paused `token`, and a second pause would
+     * restart an Activity that is already stopped.
+     *
+     * <p>`token` is already destroyed or already retired: nothing.
+     */
+    static void runFinishSequence(IBinder token) throws Throwable {
+        LifecycleStage stage = sLifecycleStage;
+        java.util.List<IBinder> candidates = finishSequenceCandidates(token);
+        if (candidates == null) {
+            synchronized (sForegroundLock) {
+                sRetiredTokens.add(token);
+            }
+            System.out.println("ACOSLAUNCH MARK finish-already-destroyed token="
+                    + tokenName(token));
+            System.out.flush();
+            return;
+        }
+        boolean owner;
+        IBinder initialBelow = null;
+        synchronized (sForegroundLock) {
+            if (!sRetiredTokens.add(token)) return;
+            owner = sCurrentToken == token;
+            if (!owner) {
+                stage.schedule(token, "stop");
+                stage.schedule(token, "destroy");
+            } else {
+                stage.schedule(token, "pause-finished");
+                initialBelow = firstLiveCandidateLocked(candidates, stage);
+                if (initialBelow == null) {
+                    sCurrentToken = null;
+                    stage.schedule(token, "stop");
+                    stage.schedule(token, "destroy");
+                } else {
+                    sPendingResumeTokens.add(initialBelow);
                 }
             }
         }
-        System.out.println("ACOSLAUNCH MARK activity-resumed-after-finish token=binder:"
-                + Integer.toHexString(System.identityHashCode(previous)));
-        long rdl = System.currentTimeMillis() + 10000;
-        Object below = null;
-        while (System.currentTimeMillis() < rdl) {
-            below = activityForToken(previous);
-            if (below != null && Boolean.TRUE.equals(get(below, "mResumed"))) break;
-            Thread.sleep(5);
+        if (!owner) {
+            System.out.println("ACOSLAUNCH MARK activity-destroyed-after-finish token="
+                    + tokenName(token) + " below=none order=Stop->Destroy (superseded)");
+            System.out.flush();
+            return;
         }
-        scheduleLocal(lifecycleTransaction(token,
-                obtainPrimitiveItem(stopCls, new boolean[]{false})));
-        scheduleLocal(lifecycleTransaction(token,
-                obtainPrimitiveItem(destroyCls, new boolean[]{true, false, false})));
-        System.out.println("ACOSLAUNCH MARK activity-destroyed-after-finish token=binder:"
-                + Integer.toHexString(System.identityHashCode(token))
-                + " order=Pause(finished)->Resume(previous)->Stop->Destroy");
+        if (initialBelow == null) {
+            System.out.println("ACOSLAUNCH MARK activity-destroyed-after-finish token="
+                    + tokenName(token) + " below=none order=Pause(finished)->Stop->Destroy");
+            System.out.flush();
+            return;
+        }
+        IBinder resumedBelow = null;
+        try {
+            long pdl = System.currentTimeMillis() + 5000;
+            while (System.currentTimeMillis() < pdl && stage.isResumed(token)) {
+                Thread.sleep(5);
+            }
+            synchronized (sForegroundLock) {
+                owner = sCurrentToken == token;
+                if (owner) {
+                    resumedBelow = firstLiveCandidateLocked(candidates, stage);
+                    if (resumedBelow != null) {
+                        stage.schedule(resumedBelow, "resume");
+                        sCurrentToken = resumedBelow;
+                    } else {
+                        sCurrentToken = null;
+                    }
+                }
+            }
+        } finally {
+            synchronized (sForegroundLock) {
+                sPendingResumeTokens.remove(initialBelow);
+            }
+        }
+        String order = "Pause(finished)->";
+        if (owner && resumedBelow != null) {
+            order += "Resume(previous)->";
+            System.out.println("ACOSLAUNCH MARK activity-resumed-after-finish token="
+                    + tokenName(resumedBelow));
+            long rdl = System.currentTimeMillis() + 10000;
+            while (System.currentTimeMillis() < rdl && currentToken() == resumedBelow
+                    && !isRetired(resumedBelow) && !stage.isResumed(resumedBelow)) {
+                Thread.sleep(5);
+            }
+        }
+        synchronized (sForegroundLock) {
+            // The items run in order on the main thread.
+            stage.schedule(token, "stop");
+            stage.schedule(token, "destroy");
+        }
+        System.out.println("ACOSLAUNCH MARK activity-destroyed-after-finish token="
+                + tokenName(token) + " below=" + tokenName(resumedBelow)
+                + " order=" + order + "Stop->Destroy" + (owner ? "" : " (superseded)"));
         System.out.flush();
     }
 

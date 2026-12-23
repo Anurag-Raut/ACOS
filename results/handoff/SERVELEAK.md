@@ -1,6 +1,6 @@
 # SERVELEAK — a destroy must always leave no guest; a daemon must not outlive its purpose
 
-Branch `serve-leak-reap` (from `main` 18a5329). Worktree `.paseo/worktrees/3oxa6xao/k5`.
+Branch `serve-leak-reap` (from `main` 7a7d6f2). Worktree `.paseo/worktrees/3oxa6xao/k5`.
 Evidence: `.cache/serveleak/evidence/` (live repros, gate verdicts), original failure
 `/home/user/acos/.cache/wt-abmain3/results/bench/run-20261114T132334Z` (read-only).
 
@@ -211,13 +211,13 @@ SERVELEAK made destroy/shutdown *kill* leftovers, but the kill paths could kill
 processes the session never started. ACOS runs many agents' guests on one host,
 all binding the same shared sysroot/boot/font paths, so "the same paths on the
 command line" is not ownership. This section maps every finding to its fix, its
-test and its live evidence. Branch `serve-leak-reap`, merged with `main cb5bd04`.
+test and its live evidence. Branch `serve-leak-reap`, merged with `main 9affc93`.
 
 ## F3 first (it decides what the shipped preview needs) — does the collision
-## already exist on `main` cb5bd04 / the installed 0.2.0 build?
+## already exist on `main` 9affc93 / the installed 0.2.0 build?
 
 **The collision is a real hazard in the source; the destructive half exists only
-on this branch.** Facts, checked on `main` cb5bd04 and on the installed build:
+on this branch.** Facts, checked on `main` 9affc93 and on the installed build:
 
 * `acos-mcp` uses the daemon backend **only** when `ACOS_SESSION_DAEMON` is truthy
   (`daemon::mcp_daemon_requested`). It is unset in this environment and in the

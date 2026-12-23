@@ -1,7 +1,7 @@
 # RNTAP — RN tap visibility: why `acos_tap {"text": "<tab label>"}` refused, and the rule that fixes it
 
 **Worktree:** `/home/user/.paseo/worktrees/3oxa6xao/s3ab`
-**Branch:** `rn-tap-visibility` (from `rel3-int` @ `19db6b8` = v0.2.0 release candidate).
+**Branch:** `rn-tap-visibility` (from `rel3-int` @ `eef9815` = v0.2.0 release candidate).
 Not pushed, not merged. Track: RNTAP.
 
 ---

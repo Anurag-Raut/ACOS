@@ -1,6 +1,6 @@
 # SETTLE-INPUT — settle and input parity (v0.8.0 PR6)
 
-Branch: `v080/settle-input` (merged up to `origin/release/0.8.0` `0d3176fd5`).
+Branch: `v080/settle-input` (merged up to `origin/release/0.8.0` `f488df681`).
 
 ## Summary
 

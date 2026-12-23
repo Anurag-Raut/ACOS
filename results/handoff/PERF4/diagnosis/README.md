@@ -10,8 +10,8 @@ Arms:
 | arm | source | `acos` sha256 |
 |---|---|---|
 | `v022` | tag `v0.2.2` (`git archive` → `.cache/p4/v022-src`, own target dir) | see `03-ab/arms.txt` |
-| `rel030` | `rel-030` HEAD before this branch (`5a912d4b`) | — |
-| `e4` | `rel-030` at the PERF3 merge (`e4fb2424`), own target dir | — |
+| `rel030` | `rel-030` HEAD before this branch (`dfe80541`) | — |
+| `e4` | `rel-030` at the PERF3 merge (`d6d35897`), own target dir | — |
 | `fix` | this branch (`perf4`) | see `03-ab/arms.txt` |
 
 Each arm was built in place (`strings` check: the `v022` binary names

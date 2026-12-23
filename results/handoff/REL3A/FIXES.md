@@ -1,4 +1,4 @@
-# REL3A fixes — review findings (branch `rel3a-fixes`, base `rel3a` @ `976cd47c`)
+# REL3A fixes — review findings (branch `rel3a-fixes`, base `rel3a` @ `3f3bbc5c`)
 
 Review verdict was MERGE-AFTER-FIXES. This file records each finding, the fix, the
 test that fails before it, and the evidence on this branch.

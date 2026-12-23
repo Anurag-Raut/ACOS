@@ -1,6 +1,6 @@
 # WVFAIR — fair frame pulls across views + the provider APK ships in the image
 
-Branch `wvfair` from `modules` (`b7cd7ce9`). Two jobs from the brief:
+Branch `wvfair` from `modules` (`7ce0e841`). Two jobs from the brief:
 
 1. **Two concurrent WebViews must not starve each other.** One slow page used to
    serialise every frame pull on the broker (one engine-wide `beginFrame`

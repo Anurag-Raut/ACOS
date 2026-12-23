@@ -544,14 +544,16 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         // `tests/net_ctl_parity.rs`).
         acos_netd::net_ctl::NET_CTL_TOOL => (
             "Control the network of a session you hold: the relay state, this session's \
-             own connectivity (`offline`/`online`), latency/loss shaping (`delay`, on this \
-             session's veth only) and the explicit host-loopback opt-in (`hostport`, e.g. \
-             Metro's ws://localhost:8081). It is the MCP face of the CLI's `acos_net` verb: \
-             same name, same arguments, closed schema. Needs the session to have the network \
-             module on; a session without a relay netns answers `networked:false` (status) \
-             and a dead relay is `NETWORK_UNAVAILABLE`, never a silent offline. Common \
-             errors: SESSION_NOT_FOUND, NETWORK_UNAVAILABLE, INVALID_ARGUMENT (unknown \
-             argument, unknown action, port out of range).",
+             own connectivity (`offline`/`online`), latency/loss shaping (`delay`) and \
+             throughput caps (`speed` with `down_kbps`/`up_kbps` or a named preset, on \
+             this session's veth only), and the explicit host-loopback opt-in \
+             (`hostport`, e.g. Metro's ws://localhost:8081). It is the MCP face of the \
+             CLI's `acos_net` verb: same name, same arguments, closed schema. Needs the \
+             session to have the network module on; a session without a relay netns \
+             answers `networked:false` (status) and a dead relay is `NETWORK_UNAVAILABLE`, \
+             never a silent offline. Common errors: SESSION_NOT_FOUND, NETWORK_UNAVAILABLE, \
+             INVALID_ARGUMENT (unknown argument, unknown action, unknown preset, port out \
+             of range).",
             acos_netd::net_ctl::net_ctl_schema(),
         ),
         "acos_launch" => (
@@ -783,7 +785,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                         "required": ["id"],
                         "properties": {
                             "id": {"type": "string", "minLength": 1, "description": "Module id, e.g. `feedback.vibrator` (see acos_capabilities.modules.modules)."},
-                            "profile": {"type": "string", "enum": ["off", "stub", "scripted", "real"], "description": "Requested profile; omit for the module's strongest implemented profile. `off` detaches and the reply says so."},
+                            "profile": {"type": "string", "enum": ["off", "stub", "scripted", "real", "microg"], "description": "Requested profile; omit for the module's strongest implemented profile. `off` detaches and the reply says so."},
                             "config": {"type": "object", "description": "Module configuration object (scripted state, launch config)."}
                         }
                     }
@@ -871,7 +873,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
             "Tap in the held session. Identify the target by `id` (a node whose `resource_id` \
              equals it, or its bare local name after `/`, exactly what `acos_observe_tree` \
              exposes), by `content_desc` (a node's accessibility label — what a React Native \
-             pressable carries its whole name in, e.g. \"Search Japanese dictionary\"), by \
+             pressable carries its whole name in, e.g. \"Search the dictionary\"), by \
              `text` (the platform's *accessible name*: the node's text, else its content \
              description among nodes the user can see), by a React Native `testID` (resolves \
              to the nearest clickable ancestor), or by a point `x`,`y` (both required). \
@@ -1215,7 +1217,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
             "ADR-0029 item 4: the service modules of a live session. `op: \"list\"` (default) \
              returns `attached`, honest per-module `modules` rows, any `capability_prompts` \
              recorded during the session, and `gms_probed` (counts of the Google Play services \
-             probes ACOS answered \"absent\", present only when the app probed them); `status` is the same set with allow/refuse detail; \
+             probes ACOS answered \"absent\", present only when the app probed them); `warnings` (present only when a Session \
+             check fell back, e.g. `PROTECTED_BROADCAST_LIST_UNAVAILABLE`) names the `code` and `reason`; `status` is the same set with allow/refuse detail; \
              `attach`/`detach` change the session and answer with the new set. Only `hot` modules \
              can change on a live session (including `system.settings` and `accessibility`): an \
              `at-launch` module (e.g. `core`) is refused with the launch call in the message, \
@@ -1234,7 +1237,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                         "description": "`list`/`status` are read-only. `attach`/`detach`/`ctl` need `id`; `replay_intent` needs `intent_id`; `attach`/`detach` are refused for an `at-launch` module."
                     },
                     "id": {"type": "string", "minLength": 1, "description": "Module id for attach/detach/ctl (`location`, `system.settings`, `accessibility`)."},
-                    "profile": {"type": "string", "enum": ["off", "stub", "scripted", "real"], "description": "attach: requested profile; omit for the module's default."},
+                    "profile": {"type": "string", "enum": ["off", "stub", "scripted", "real", "microg"], "description": "attach: requested profile; omit for the module's default."},
                     "config": {"type": "object", "description": "attach: module configuration object."},
                     "ctl_op": {"type": "string", "minLength": 1, "description": "ctl: the module control operation (`set_location`). The module's `controls` in `acos_capabilities` lists them."},
                     "args": {"type": "object", "description": "ctl: operation arguments (`{lat, lng}` for `set_location`)."},
@@ -1249,15 +1252,21 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `hw.biometric`, ...), `op` is the module's own control operation (`open_url`, \
              `pick_file`, `last`, `list`, `result`, `clear`, `calls`, `reset`, `sms`, \
              `call_state`, `scan`, `auth`, ...) and `args` is that op's object. The built-in \
-             `module: ui` has `op: set_theme` with `args: {\"theme\": \"dark\"|\"light\"}` for \
-             a live Android `uiMode` change; when the `webview` module is attached the reply \
-             carries an explicit fidelity note that WebView CSS `prefers-color-scheme` is not \
-             changed. For `intents`: \
+             `module: ui` controls the live display: `op: set_theme` (`args: {\"theme\": \
+             \"dark\"|\"light\"}`) for a live Android `uiMode` change; when the `webview` \
+             module is attached the reply carries an explicit fidelity note that WebView CSS \
+             `prefers-color-scheme` is not changed; `op: rotate` (`args: {\"rotation\": \
+             0|90|180|270}`); `op: set_locale` (`args: {\"locale\": \"fr-FR\"}`) updates the \
+             locale/layout direction and broadcasts `ACTION_LOCALE_CHANGED` (reply carries \
+             `layout_direction`, `broadcast_action`, `receivers`); `op: set_density` (`args: \
+             {\"density_dpi\": 72..1000}`) updates density and display metrics. For `intents`: \
              `open_url` (`{url, package?, mime_type?, flags?}`) resolves and delivers an \
              `ACTION_VIEW` deep link / App Link (when unmatched, `error.code` is \
              `INVALID_ARGUMENT` and clients should check `error.details.art_code` for \
-             `START_NOT_FOUND`; `flags` may hold only `FLAG_ACTIVITY_NEW_TASK` `0x10000000` and \
-             `FLAG_ACTIVITY_SINGLE_TOP` `0x20000000`, else `UNSUPPORTED_ANDROID_API`); \
+             `START_NOT_FOUND`; `flags` may hold only `FLAG_ACTIVITY_NEW_TASK` `0x10000000`, \
+             `FLAG_ACTIVITY_SINGLE_TOP` `0x20000000`, `FLAG_ACTIVITY_CLEAR_TOP` `0x4000000` and \
+             `FLAG_ACTIVITY_CLEAR_TASK` `0x8000` (clears the app's task with `NEW_TASK`, ignored \
+             without it), else `UNSUPPORTED_ANDROID_API`); \
              `pick_file` (`{path?, cancel?, display_name?, mime_type?, writable?, capture_seq?}`) \
              fulfills a captured file/photo picker via `content://com.acos.picker/...` or cancels \
              it with `RESULT_CANCELED`; it answers only picker captures. `pick_file` and \
@@ -1271,7 +1280,12 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `modules_summary` (use `acos_services` for the full 28-module catalog): a refused or \
              unknown op is a structured error, never a silent success. `intents` is a core service \
              and answers without attaching. A detached scripted module says so (`attach` it \
-             first with `acos_services`). METRO5: `module: react_native` \
+             first with `acos_services`). The `core` module exposes the clipboard controls \
+             `clipboard_set` (`{text, html?|uri, label?}`; `html` needs `text`), \
+             `clipboard_get` (stored clip facts: label, MIME types, text, html, uri, source) and \
+             `clipboard_clear`; they use the real in-memory `IClipboard` store and deliver \
+             `IOnPrimaryClipChangedListener.onPrimaryClipChanged()` to registered apps. \
+             METRO5: `module: react_native` \
              is the session's React Native dev-loop control (no attach): `op: reload` broadcasts \
              `<package>.RELOAD_APP_ACTION` (zero receivers is `UNSUPPORTED_RN`), `op: dev_menu` \
              sends `KEYCODE_MENU` (the dev menu without a shake); `args: {metro_port}` also sends \

@@ -1,0 +1,56 @@
+version: 1
+name: webview-nav-abort-wrong
+description: >-
+  Negative twin for webview-nav-abort: an overridden link is not a load error;
+  expecting one onReceivedError must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expectation_reason: >-
+  The scenario starts the fixture's host-side counted-resource server through
+  the repo's `dev_server` step, so it requires the node + Metro host capability.
+needs_env: [metro]
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - dev_server:
+      op: start
+      project: fixtures/apps/webview-probe
+      node_modules: fixtures/apps/webview-probe/devserver
+      port: 18081
+      expose_to_guest: false
+      timeout_ms: 30000
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: nav-abort}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "abort summary finishes=5"}
+      timeout_ms: 30000
+  - dev_server: {op: stop}
+  - assert_no_crash: {}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "abort summary finishes=5 errors=1"}
+      timeout_ms: 3000

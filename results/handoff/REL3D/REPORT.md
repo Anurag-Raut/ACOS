@@ -3,14 +3,14 @@
 Track: REL3D (ACOS v0.3.0 correctness) — a CLI/MCP call is never answered by an
 `acos serve` daemon built from different code. Finding MODA11Y.
 
-Branch `rel3d`, from `rel-030` @ 064f568d.
+Branch `rel3d`, from `rel-030` @ 09a34fa1.
 
 ## Commits
 
 | sha | what |
 |-----|------|
-| b2935f0d | identity + hello/ping + client refusal + replacement/private-daemon routing + MCP checks + doctor + docs + tests |
-| 93e6cd03 | pid of a pre-identity daemon via `ping`; shared daemon on a clean socket (regression found by `serve_daemon.rs`); e2e evidence |
+| a178c0ff | identity + hello/ping + client refusal + replacement/private-daemon routing + MCP checks + doctor + docs + tests |
+| 45135ea6 | pid of a pre-identity daemon via `ping`; shared daemon on a clean socket (regression found by `serve_daemon.rs`); e2e evidence |
 
 ## Root cause and fix (one place for the whole class)
 
@@ -69,7 +69,7 @@ behaviour (`code 5 unsupported` for a service the newer build implements).
    `results/handoff/REL3D/e2e_two_builds.log` ("session_daemon: ok | pid … build
    … matches the cli"), and arm 1 of `tests.log` §2 (warn + both identities).
 5. **Fail-before / pass-after, incl. two real builds** — PASS.
-   `results/handoff/REL3D/e2e_two_builds.sh` + `.log`: old = rel-030 @ 064f568d
+   `results/handoff/REL3D/e2e_two_builds.sh` + `.log`: old = rel-030 @ 09a34fa1
    (70438584 B, no identity protocol), new = rel3d; on one socket the old daemon
    answers `hello` with `SESSION_NOT_FOUND` and no identity (the MODA11Y surface,
    and the old client accepts it silently), while the new client prints
@@ -84,7 +84,7 @@ behaviour (`code 5 unsupported` for a service the newer build implements).
 7. **No regression in the ART daemon path** — PASS:
    `cargo test -p acos-cli --test serve_daemon` (under the shared ART lock) → 1
    passed (`tests.log` §4). It caught the one regression this work introduced
-   (`ensure_daemon` started a private daemon on a clean socket), fixed in 93e6cd03.
+   (`ensure_daemon` started a private daemon on a clean socket), fixed in 45135ea6.
 
 ## Notes / limits
 

@@ -1055,7 +1055,6 @@ impl Conn {
                 if deferred {
                     if let Some(target) = adopted_target.as_deref() {
                         eprintln!("acos-webview: adoption release target={target}");
-                        #[cfg(debug_assertions)]
                         if let Ok(gate) = std::env::var("ACOS_WEBVIEW_TEST_RELEASE_GATE") {
                             let deadline = Instant::now() + Duration::from_secs(10);
                             while Instant::now() < deadline {
@@ -1180,6 +1179,21 @@ impl Conn {
                     "view.stop" => {
                         view.stop()?;
                         Ok(Outcome::Value(json!({"view": view_id})))
+                    }
+                    "view.clearCache" => {
+                        let include_disk_files = req
+                            .get("includeDiskFiles")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(|| {
+                                Error::proto(
+                                    code::BAD_REQUEST,
+                                    "view.clearCache needs includeDiskFiles as a boolean",
+                                )
+                            })?;
+                        let r = self
+                            .broker
+                            .clear_cache(session, view_id, include_disk_files)?;
+                        Ok(Outcome::Value(r))
                     }
                     "view.setUserAgent" => {
                         let ua = req["userAgent"].as_str().ok_or_else(|| {
@@ -1507,17 +1521,17 @@ impl Conn {
                         match answer {
                             Ok(a) if a["allow"].as_bool().unwrap_or(true) => {}
                             Ok(_) => {
-                                let _ = view.stop();
+                                let _ = view.cancel_overridden_navigation();
                                 self.send_event(
                                     "navigation.failed",
-                                    json!({"view": view.id, "url": url, "code": "ERR_ABORTED",
+                                    json!({"view": view.id, "url": url, "code": crate::view::ERR_ABORTED,
                                            "message": "cancelled by shouldOverrideUrlLoading"}),
                                 );
                             }
                             Err(_) => {
                                 // No provider answer: fail closed (cancel) but do
                                 // not claim a load that never happened.
-                                let _ = view.stop();
+                                let _ = view.cancel_overridden_navigation();
                             }
                         }
                     }
@@ -1548,6 +1562,15 @@ impl Conn {
                             "navigation.failed",
                             json!({"view": view.id, "url": url, "code": code, "message": message}),
                         );
+                    }
+                    crate::view::ViewEvent::RouteChanged { url, title } => {
+                        self.send_event(
+                            "navigation.routeChanged",
+                            json!({"view": view.id, "url": url, "title": title}),
+                        );
+                        // The new route can autofocus a field and paints anew.
+                        self.emit_focus_event(&view);
+                        self.nudge_render(&view, "load");
                     }
                     crate::view::ViewEvent::RenderInvalidated { reason } => {
                         // Coalesce: a scrolling page must not flood the socket.

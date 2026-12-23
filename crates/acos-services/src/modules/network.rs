@@ -18,7 +18,8 @@
 //! from a table), which is exactly the "never a fake success" rule ADR-0029
 //! item 3 forbids. Determinism comes from the real arm's own controls instead —
 //! `offline`/`online` drop and restore this session's traffic on its own veth,
-//! `delay` shapes it (`ms`, `jitter_ms`, `loss_pct`), and `hostport` is the
+//! `delay` shapes it (`ms`, `jitter_ms`, `loss_pct`), `speed` caps throughput
+//! (`down_kbps`, `up_kbps` or an emulator-style preset), and `hostport` is the
 //! explicit host-loopback opt-in. Those are the `acos_net` actions, and they are
 //! this module's [`ControlOp`]s: **one implementation**, two spellings
 //! (`acos_net {action}` and `acos_service_ctl {module: "network", op: <action>}`).
@@ -79,11 +80,11 @@ pub const CONFIG_SESSION: &str = "session";
 /// `acos_service_ctl {module: "network", op: "offline"}` reach the same
 /// [`Module::control`] arm; `crates/acos-mcp/tests/net_ctl_parity.rs` pins that
 /// the two cannot drift.
-const CONTROL_OPS: [ControlOp; 5] = [
+const CONTROL_OPS: [ControlOp; 6] = [
     ControlOp {
         name: "status",
         args: "none — the relay state and this session's own row (`networked`, `offline`, \
-               `delay_ms`, `loss_pct`, `host_ports`)",
+               `delay_ms`, `delay_jitter_ms`, `loss_pct`, `down_kbps`, `up_kbps`, `host_ports`)",
     },
     ControlOp {
         name: "offline",
@@ -98,6 +99,11 @@ const CONTROL_OPS: [ControlOp; 5] = [
         args: "{ms, jitter_ms, loss_pct} — shape this session's veth; `0/0/0` clears it",
     },
     ControlOp {
+        name: "speed",
+        args: "{down_kbps, up_kbps} or {preset: gsm|edge|umts|hsdpa|lte|full} — cap this \
+               session's veth throughput; `0/0` or `preset: full` clears it",
+    },
+    ControlOp {
         name: "hostport",
         args: "{port, on?} — the explicit host-loopback opt-in (Metro's `localhost`)",
     },
@@ -108,9 +114,9 @@ fn manifest_ref() -> &'static ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
         summary: "real internet through the acos-netd relay (one pasta per host, one netns+veth \
-                  per session, dnsproxyd in the guest); hot online/offline/latency/loss controls and \
-                  the explicit host-port opt-in; no `stub`/`scripted` profile (a fake network would \
-                  be a fake success)",
+                  per session, dnsproxyd in the guest); hot online/offline/latency/loss/throughput \
+                  controls and the explicit host-port opt-in; no `stub`/`scripted` profile (a fake \
+                  network would be a fake success)",
         // The module owns the *answer* `ConnectivityManager` gives: `real` is a
         // validated internet network with the interface the session netns really
         // has, and while the module is off `core` answers the honest offline
@@ -299,6 +305,12 @@ fn run_action(action: &NetAction, relay_session: &str) -> Result<Value> {
                 .delay(relay_session, *ms, *jitter_ms, *loss_pct)
                 .map_err(|e| relay_error(e, Some(relay_session)))?;
             json!({"action": "delay", "session": s})
+        }
+        NetAction::Speed { down_kbps, up_kbps } => {
+            let s = c
+                .speed(relay_session, *down_kbps, *up_kbps)
+                .map_err(|e| relay_error(e, Some(relay_session)))?;
+            json!({"action": "speed", "session": s})
         }
         NetAction::HostPort { port, on } => {
             let st = c

@@ -1,0 +1,81 @@
+version: 1
+name: webview-cache
+description: >-
+  Real WebView provider clearCache(false) and clearCache(true) against the W0
+  counted HTTP resources: cold and warm loads reuse the cached script, style,
+  image and data; each clear evicts them so the following load refetches all
+  four, while cookies and localStorage stay intact and the ordered provider
+  events show each clear completing before the following load.
+app: fixtures/build/apps/webview-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+expectation_reason: >-
+  The scenario starts the fixture's host-side counted-resource server through
+  the repo's `dev_server` step, so it requires the node + Metro host capability.
+needs_env: [metro]
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - dev_server:
+      op: start
+      project: fixtures/apps/webview-probe
+      node_modules: fixtures/apps/webview-probe/devserver
+      port: 18081
+      expose_to_guest: false
+      timeout_ms: 30000
+  - launch:
+      activity: dev.acos.fixtures.webview/.MainActivity
+      extras: {arm: cache}
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 8000
+  - assert_log:
+      tag: WVProbe
+      ordered: true
+      patterns:
+        - '^cache state#1 step=cold js=ACOS_W0_MARKER_JS_918273 css=42 img=true data=ACOS_W0_MARKER_DATA_918273 scriptCount=1 cssCount=1 imgCount=1 dataCount=1 cookie=keep ls=keep '
+        - '^cache state#2 step=warm js=ACOS_W0_MARKER_JS_918273 css=42 img=true data=ACOS_W0_MARKER_DATA_918273 scriptCount=1 cssCount=1 imgCount=1 dataCount=1 cookie=keep ls=keep '
+        - '^cache call clearCache\(false\)$'
+        - '^cache state#3 step=after-false-cold js=ACOS_W0_MARKER_JS_918273 css=42 img=true data=ACOS_W0_MARKER_DATA_918273 scriptCount=2 cssCount=2 imgCount=2 dataCount=2 cookie=keep ls=keep '
+        - '^cache state#4 step=after-false-warm js=ACOS_W0_MARKER_JS_918273 css=42 img=true data=ACOS_W0_MARKER_DATA_918273 scriptCount=2 cssCount=2 imgCount=2 dataCount=2 cookie=keep ls=keep '
+        - '^cache call clearCache\(true\)$'
+        - '^cache state#5 step=after-true-cold js=ACOS_W0_MARKER_JS_918273 css=42 img=true data=ACOS_W0_MARKER_DATA_918273 scriptCount=3 cssCount=3 imgCount=3 dataCount=3 cookie=keep ls=keep '
+        - '^cache state#6 step=after-true-warm js=ACOS_W0_MARKER_JS_918273 css=42 img=true data=ACOS_W0_MARKER_DATA_918273 scriptCount=3 cssCount=3 imgCount=3 dataCount=3 cookie=keep ls=keep '
+        - '^cache done$'
+      timeout_ms: 90000
+  - assert_log:
+      tag: ACOSWvProvider
+      ordered: true
+      patterns:
+        - '^view\.loadUrl done view=1$'
+        - '^view\.loadUrl done view=1$'
+        - '^view\.clearCache done view=1 includeDiskFiles=false$'
+        - '^view\.loadUrl done view=1$'
+        - '^view\.loadUrl done view=1$'
+        - '^view\.clearCache done view=1 includeDiskFiles=true$'
+        - '^view\.loadUrl done view=1$'
+        - '^view\.loadUrl done view=1$'
+      timeout_ms: 15000
+  - dev_server: {op: stop}
+  - assert_no_crash: {}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "cache state#5 step=after-true-cold js=ACOS_W0_MARKER_JS_918273 css=42 img=true data=ACOS_W0_MARKER_DATA_918273 scriptCount=3 cssCount=3 imgCount=3 dataCount=3 cookie=keep ls=keep"}
+      timeout_ms: 15000

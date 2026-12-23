@@ -1,16 +1,16 @@
 # MERGE040A — the four v0.4.0 module tracks merged into `modules`
 
-Branch `merge040a` from `modules` @ `45a1feab` (MERGEFIX). One commit per merge,
+Branch `merge040a` from `modules` @ `2306c090` (MERGEFIX). One commit per merge,
 in the order the brief set, each conflict resolved to **one** implementation per
 seam. This file lists, per conflict, what each side wanted and what the merged
 tree does; then the verification and the two regressions the merge surfaces.
 
 ```
-45a1feab modules (MERGEFIX)                      <- base
-c05b4539 MERGE040A(1/4) a11ypace  73879689      (contains refappboot2 6f146a46)
-6954ded3 MERGE040A(2/4) wvfair    1237365f
-8e367c28 MERGE040A(3/4) sysui3a   c2e9c9e9      (contains sysui1+sysui2 history)
-623aaea4 MERGE040A(4/4) sysui3b   f89d2ad3      <- HEAD
+2306c090 modules (MERGEFIX)                      <- base
+56e0a45f MERGE040A(1/4) a11ypace  73879689      (contains refappboot2 23d773be)
+9bd38f07 MERGE040A(2/4) wvfair    9faf2f10
+7601c415 MERGE040A(3/4) sysui3a   162de892      (contains sysui1+sysui2 history)
+c8ec5078 MERGE040A(4/4) sysui3b   f7137ee1      <- HEAD
 ```
 
 `cargo check --workspace --all-targets`: green after every merge.
@@ -154,7 +154,7 @@ Builds: `CARGO_PROFILE_{DEV,TEST,RELEASE}_DEBUG=0 CARGO_INCREMENTAL=0`,
 `CARGO_TARGET_DIR=$WT/.cache/merge040a-target`.
 
 ### 4.1 `cargo check --workspace --all-targets`
-Green on `623aaea4` (`Finished dev profile … target(s)`).
+Green on `c8ec5078` (`Finished dev profile … target(s)`).
 
 ### 4.2 Non-ART sweep (`nonart-tests.log`, `nonart-rerun.log`)
 `cargo test --no-fail-fast -p acos-art -p acos-verify -p acos-protocol
@@ -180,7 +180,7 @@ frame=…/out/frame.png … nodes=13 1080x2400@420           # rc=0
 Nothing in the merge touches the socket path, the scratch naming or these five
 tests.
 
-### 4.3 ART acceptance corpus — `corpus3/` (final tree `623aaea4`, runner `run-acceptance.sh`)
+### 4.3 ART acceptance corpus — `corpus3/` (final tree `c8ec5078`, runner `run-acceptance.sh`)
 
 `corpus3.log` holds the one-line summary per scenario; `corpus3/<name>/` holds
 `verify.json` + the run's `art/` (verdict.json, steps, logs, and — for the
@@ -244,11 +244,11 @@ Bisected by rebuilding each merge commit and running the identical scenario
 
 | tree | `refapp-backstack` |
 |---|---|
-| base `45a1feab` | **pass** |
-| `c05b4539` (+a11ypace) | **pass** |
-| `6954ded3` (+wvfair) | **pass** |
-| `8e367c28` (+sysui3a) | **fail** (timeout) |
-| `623aaea4` (+sysui3b) | fail (timeout) |
+| base `2306c090` | **pass** |
+| `56e0a45f` (+a11ypace) | **pass** |
+| `9bd38f07` (+wvfair) | **pass** |
+| `7601c415` (+sysui3a) | **fail** (timeout) |
+| `c8ec5078` (+sysui3b) | fail (timeout) |
 
 Narrowed further, all reverted-then-rebuilt on the merged tree:
 
@@ -266,7 +266,7 @@ Narrowed further, all reverted-then-rebuilt on the merged tree:
   refappboot2: `refapp-*` there dies with `GUEST_EXITED` before the first frame,
   `bisect-c2e9c9e9/`), so this interaction was never covered on either side.
 
-**Smallest next action:** on a tree that is `6954ded3` + sysui3a's *service*
+**Smallest next action:** on a tree that is `9bd38f07` + sysui3a's *service*
 changes only, run `scenarios/refapp-backstack.yaml` and split that block
 (`peer.rs` package_of → `ams.rs` process start → `atms.rs` transactions); the
 settle's own pending reasons (`queue`, `newer-store`) point at the guest's main
@@ -282,17 +282,17 @@ it fails per tree:
 
 | tree | `webview-probe` |
 |---|---|
-| base `45a1feab` (older scenario: no per-view frame waits) | pass |
-| `1237365f` (wvfair alone) | **pass, 20/20** (`bisect-1237365f/`) |
-| `6954ded3` (+a11ypace) | **fail**, step 11 `ELEMENT_NOT_FOUND` (`bisect-6954ded3/`) |
-| `8e367c28` (+sysui3a) | fail, step 8 (`view=1` never decoded) |
+| base `2306c090` (older scenario: no per-view frame waits) | pass |
+| `9faf2f10` (wvfair alone) | **pass, 20/20** (`bisect-1237365f/`) |
+| `9bd38f07` (+a11ypace) | **fail**, step 11 `ELEMENT_NOT_FOUND` (`bisect-6954ded3/`) |
+| `7601c415` (+sysui3a) | fail, step 8 (`view=1` never decoded) |
 
 So the **a11ypace merge** loses the tap inside the WebView content on that tree
 (1/1), and the **sysui3a merge** adds the missing second view's frame on top.
 Both are input/frame-cadence interactions with A11YPACE's
 `InputHost::publish_on_focused` and WVFAIR's fair-pull budget; nothing here was
 "fixed" by weakening a scenario. **Smallest next action:** run
-`scenarios/webview-probe.yaml` 5× on `6954ded3` and 5× on the tip to separate the
+`scenarios/webview-probe.yaml` 5× on `9bd38f07` and 5× on the tip to separate the
 flake from the `ELEMENT_NOT_FOUND`, and if it reproduces, check
 `InputHost::tap`'s target selection against a full-bleed WebView child.
 
@@ -314,7 +314,7 @@ flake from the `ELEMENT_NOT_FOUND`, and if it reproduces, check
 results/handoff/MERGE040A/
   README.md                     this file
   run-acceptance.sh             the corpus runner (36 scenario runs, --artifacts)
-  corpus3.log, corpus3/         FINAL tree 623aaea4 (verdicts, steps, logs)
+  corpus3.log, corpus3/         FINAL tree c8ec5078 (verdicts, steps, logs)
   corpus1.log, corpus1/         first run on the same tree (same failures)
   corpus2/                      refapp + tail-detached + webview-probe rerun
   base45a1feab/                 base tree: refapp-backstack PASS, webview-probe PASS,

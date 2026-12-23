@@ -1,6 +1,6 @@
 # METRO3b — React Native Metro dev-server loop on ACOS
 
-**Branch**: `metro3b` (rebased/merged with `origin/modules` `6268710f6`).  
+**Branch**: `metro3b` (rebased/merged with `origin/modules` `e64e56afd`).  
 **Owner decision (A)**: Fast Refresh (`/hot`) is the deterministic default dev loop; explicit full `/reload` (`POST /reload`) is best-effort and excluded from gate matrices due to the RN 0.81 legacy-architecture reload race (`results/handoff/METRO2/REPORT.md` §2).
 
 ## Evidence files (< 200 KB total)
@@ -19,7 +19,7 @@
 
 **Verdict: KEEP** (both parts are required and verified):
 
-1. `crates/acos-cli/src/engine/mod.rs`: fixes a real compile error from `4d9e10152` (`acos_netd_ctl::ProtoError` does not implement `Display`; formats via `error.message`).
+1. `crates/acos-cli/src/engine/mod.rs`: fixes a real compile error from `f9ec7bf8c` (`acos_netd_ctl::ProtoError` does not implement `Display`; formats via `error.message`).
 2. `crates/acos-netd/src/{forward.rs,main.rs,supervisor.rs}`: replaces the racy 30 ms fixed sleep in `start_forwarder` with an atomic `--ready <path>` marker written immediately after `TcpListener::bind` succeeds (`serve_ready`), polled up to 5 s with fast-fail on child exit and marker cleanup on every path, and removes dead duplicate `Relay::start_forwarder`. Required so the per-session `127.0.0.1:8081` loopback forwarder is guaranteed bound before the guest fetches the initial Metro bundle. Verified by `cargo test --offline -p acos-netd` (11/11 pass).
 
 ## Key METRO3b fix: deferred ART boot for pre-launch `dev_server`

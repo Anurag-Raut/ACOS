@@ -41,7 +41,8 @@ APK=$WT/fixtures/build/apps/rn-debug.apk
 PORT=${METRO_PORT:-8081}
 PKG=dev.acos.fixtures.rnhello
 
-export ACOS_FONT_DIR=${ACOS_FONT_DIR:-/home/user/acos/.cache/boot/android-34/fonts}
+MAIN_ROOT="$(bash "$WT/tools/dev/main-root.sh")"
+export ACOS_FONT_DIR=${ACOS_FONT_DIR:-$MAIN_ROOT/.cache/boot/android-34/fonts}
 export ACOS_NET_PASTA=$PASTA
 export ACOS_NETD_STATE=${ACOS_NETD_STATE:-$WT/.cache/metro1/netd-state}
 export ACOS_RUNTIME_DIR=${ACOS_RUNTIME_DIR:-$WT/.cache/metro1/rt}

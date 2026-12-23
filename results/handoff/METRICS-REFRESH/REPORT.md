@@ -5,8 +5,8 @@
 ## 1. Scope & Host Facts
 
 - **Purpose:** Replace stale "inherited from v0.4.1" timing, memory, CPU, and stock-emulator comparison cells in [`results/metrics/README.md`](../../metrics/README.md) with fresh, release-build measurements on `origin/main`.
-- **Arm A (`v0.4.1`):** tag `v0.4.1`, commit `40389d8a7c1732248ec8bbd4bc520352e506c343` (`40389d8a7`), built in detached worktree `.cache/wt-v041` with `RUSTFLAGS="-A invalid_runtime_symbol_definitions"` (required for unmodified `v0.4.1` under host `rustc 1.100.1` on `crates/acos-native-loader/src/bionic/mod.rs:539`, which `origin/main` already allows via `#[allow(invalid_runtime_symbol_definitions)]`; zero code changes to `v0.4.1`).
-- **Arm B (`origin/main`):** commit `c5baf3c9dc8c49a818bdfb531826bfc2734088c4` (`c5baf3c9d`), branch `metrics/refresh-2026-12-09`.
+- **Arm A (`v0.4.1`):** tag `v0.4.1`, commit `e645c6b0239494641f49ff38cb02ff037f9d86a7` (`e645c6b02`), built in detached worktree `.cache/wt-v041` with `RUSTFLAGS="-A invalid_runtime_symbol_definitions"` (required for unmodified `v0.4.1` under host `rustc 1.100.1` on `crates/acos-native-loader/src/bionic/mod.rs:539`, which `origin/main` already allows via `#[allow(invalid_runtime_symbol_definitions)]`; zero code changes to `v0.4.1`).
+- **Arm B (`origin/main`):** commit `d9cfb12d3a48215e24262b3ce60cea9724077a43` (`d9cfb12d3`), branch `metrics/refresh-2026-12-09`.
 - **Host:** `Linux arch 7.2.11-arch1-1 x86_64`, AMD Ryzen 9 9950X 16-Core Processor (32 hardware threads), `61,908 MiB` (`60.46 GiB`) RAM, 0 swap.
   - Before builds/runs: ~40–42 GiB `MemAvailable` (~30–34% RAM used); `/` 677–681 GiB / 945 GiB (76% used, < 85% limit).
   - During EMUBENCH N=4: peak host RAM used `56.86%` (`26,707 MiB` available), well below the 85%/90% guard ceilings.
@@ -14,8 +14,8 @@
   - `rustc 1.100.1 (20ddd0171 2026-11-25)`
   - Stock Android Emulator `35.6.11.0 (build_id 13610412)`, KVM, `system-images;android-34;google_apis;x86_64`, 2048 MiB RAM / 4 vCPU, `swiftshader_indirect`, 1080×2400 @ 420 dpi, private `adb` server on port `5039` (`--one-device none`; port `5037` and physical phone `PHONE_SERIAL` untouched).
 - **Binary SHA-256s (release profile):**
-  - `v0.4.1` (`40389d8a7`): `acos` `b00fcf472678812c616216327d22d9fe4a066f5d4a4ffec49ed8610b1d248d46`, `acos-art` `a70db5c8e5fff9c0fcefa803fc090a4273f976caf27f30eacaea5033e95112cc`, `acos-netd` `10d130d9eb6fab6e03059c57a565fcc2fbcb10289b7a46037708c976dc9f6472`
-  - `main` (`c5baf3c9d`): `acos` `f3c796f77dc261a0ab3702ae894ff8abc90a5b9c4e9b9a878ea9cf16c89ec389`, `acos-art` `a7a03160c3532c2378da1274fbf558b314b86a262155f694de2d07def46bed1a`, `acos-netd` `56443efc834c26a56e6a571f254cb2b2637f2b6fe29e823ab11cf7bfa905979d`
+  - `v0.4.1` (`e645c6b02`): `acos` `b00fcf472678812c616216327d22d9fe4a066f5d4a4ffec49ed8610b1d248d46`, `acos-art` `a70db5c8e5fff9c0fcefa803fc090a4273f976caf27f30eacaea5033e95112cc`, `acos-netd` `10d130d9eb6fab6e03059c57a565fcc2fbcb10289b7a46037708c976dc9f6472`
+  - `main` (`d9cfb12d3`): `acos` `f3c796f77dc261a0ab3702ae894ff8abc90a5b9c4e9b9a878ea9cf16c89ec389`, `acos-art` `a7a03160c3532c2378da1274fbf558b314b86a262155f694de2d07def46bed1a`, `acos-netd` `56443efc834c26a56e6a571f254cb2b2637f2b6fe29e823ab11cf7bfa905979d`
 
 ---
 
@@ -59,7 +59,7 @@ python3 tools/bench/acos_bench.py --merge --run-dir .cache/ab/run-main \
   --acos .cache/target/release/acos --out .cache/ab/main.json --markdown .cache/ab/main.md --mode full
 python3 tools/bench/ab-compare.py \
   --a .cache/ab/v041.json --b .cache/ab/main.json \
-  --label-a "v0.4.1 (40389d8a7)" --label-b "main (c5baf3c9d)" \
+  --label-a "v0.4.1 (e645c6b02)" --label-b "main (d9cfb12d3)" \
   --json .cache/ab/ab-compare.json
 
 # P5 held-daemon agent loop (N=1,5,10) on origin/main
@@ -135,7 +135,7 @@ All 18 phase runs (`run-v041/rep-{1,2,3}/{latency,cold,memory}.json` and `run-ma
 
 **Note 1 (`m1_idle_pss_mib` / `m2_per_session_pss_n1`):** `ab-compare.py` scored these `within-noise` because `+10.04%` and `+10.58%` are inside its `±18%` / `±20%` thresholds. Both arms saw the same one-way step of about +24 MiB in total PSS that began mid-run (inside `v0.4.1` rep 2, between its N=5 and N=10 phases) and persisted for every later phase of both arms (`v0.4.1` rep 3: `262.00 MiB`; `main` reps 2–3: `264.26 / 265.79 MiB`; earlier reps 238.77–241.24 MiB). The step is a constant ~24 MiB of total PSS independent of N (+24 at N=1, ≈+4.8×5 at N=5, ≈+2.4×10 at N=10), and every phase recorded `other_acos: []`. Private `anon+shmem` stayed flat (`57.93 → 59.35 MiB` at N=1, `56.29 → 56.30 MiB` at N=10). This points to a host-side change in shared/file-backed page residency rather than private memory growth on `main`; the exact mappings were not measured (no `smaps` diff), so the cause is a hypothesis.
 
-**Regressions:** **None.** Zero metrics regressed under either the old p50 gate or the ADR-0028 lattice gate. Strict tap settle improved by ~50% (`947.1 → 477.8 ms` counter, `928.9 → 464.2 ms` form). Cause: `0fc7526ee` (v0.6.2) and `5ce2aa103` / `ba12477cd` (PR #45) switched guest `RippleDrawable` from Android 14's default `STYLE_PATTERNED` (`RippleAnimationSession`, 450 ms enter + 375 ms exit) to `STYLE_SOLID` with `setForceSoftware(true)` (`RippleForeground`, 225 ms hold + 150 ms exit) in `LaunchMain.java`, so the ripple animation the strict settle waits out is ~450 ms shorter. The strict settle boundary itself is unchanged (`LaunchMain.checkSettle()`, `tools/bench/acos_bench.py` and the host `draw_seq` wait are identical on both arms); launch, reset and fast tap stayed flat.
+**Regressions:** **None.** Zero metrics regressed under either the old p50 gate or the ADR-0028 lattice gate. Strict tap settle improved by ~50% (`947.1 → 477.8 ms` counter, `928.9 → 464.2 ms` form). Cause: `26e80b43f` (v0.6.2) and `ec9a06824` / `0b54e63fa` (PR #45) switched guest `RippleDrawable` from Android 14's default `STYLE_PATTERNED` (`RippleAnimationSession`, 450 ms enter + 375 ms exit) to `STYLE_SOLID` with `setForceSoftware(true)` (`RippleForeground`, 225 ms hold + 150 ms exit) in `LaunchMain.java`, so the ripple animation the strict settle waits out is ~450 ms shorter. The strict settle boundary itself is unchanged (`LaunchMain.checkSettle()`, `tools/bench/acos_bench.py` and the host `draw_seq` wait are identical on both arms); launch, reset and fast tap stayed flat.
 
 ---
 

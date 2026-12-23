@@ -45,10 +45,13 @@ fn state_with_manifests() -> AmsState {
                 exported: true,
                 launch_mode: 0,
                 filters: vec![],
+                permission: None,
             }],
             services: vec![],
             receivers: vec![],
             providers: vec![],
+            disabled: Default::default(),
+            target_sdk: None,
         });
     }
     state.manifests = db;

@@ -36,7 +36,7 @@ fn sdk() -> Option<PathBuf> {
         .ok()
         .map(PathBuf::from)
         .or_else(|| {
-            let p = PathBuf::from("/home/user/Android/Sdk");
+            let p = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Android/Sdk");
             p.is_dir().then_some(p)
         })
 }

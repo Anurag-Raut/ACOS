@@ -17,7 +17,7 @@
 #   * every imported/exported Java binder id carries its process tag, and the
 #     host records the owner of each app binder.
 #
-#   A  `mproc1` (22e20911) — extra APKs + capture target, one guest process, the
+#   A  `mproc1` (9a813680) — extra APKs + capture target, one guest process, the
 #      one-connection peer (the pre-MPROC2 behaviour).
 #   B  `mproc2` (this branch) — everything in A plus the tagged N-connection
 #      peer, the process-tagged binder ids and the per-process binder owner

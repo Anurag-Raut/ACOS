@@ -1,8 +1,9 @@
 version: 1
 name: negative-feedback-vibrator-off-wrong
 description: >-
-  With feedback.vibrator off the vibrator_manager tombstone refuses the probe;
-  asserting hasVibrator=true must fail with ASSERTION_FAILED instead of passing.
+  With feedback.vibrator off, vibrator_manager stays absent (null) and the probe
+  reports hasVibrator=false; asserting hasVibrator=true must fail with
+  ASSERTION_FAILED instead of passing.
 app: fixtures/build/apps/tail-probe.apk
 engine: art
 fallback: forbid
@@ -22,7 +23,7 @@ steps:
   - tap:
       selector: {text: {exact: "Vibrator"}}
   - wait_for:
-      selector: {text: {contains: "VIBRATOR unavailable=UnsupportedOperationException"}}
+      selector: {text: {contains: "VIBRATOR hasVibrator=false"}}
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}

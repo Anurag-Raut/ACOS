@@ -2,24 +2,62 @@ package dev.acos.fixtures.compatcalls;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.AppOpsManager;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.pm.ProviderInfo;
 import android.graphics.Rect;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
 import android.os.Binder;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import android.os.Process;
 import android.os.UserManager;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 import android.widget.TextView;
 
+import java.io.File;
+import java.io.FileDescriptor;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.Arrays;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends Activity {
     private static final String TAG = "W2Probe";
     private static final String AUTHORITY = "dev.acos.fixtures.compatcalls.provider";
+    private static final String ACTION_SHARED_PREFS_MAIN_HANDLER =
+            "dev.acos.fixtures.compatcalls.SHARED_PREFS_MAIN_HANDLER";
+    private static final String ACTION_AUDIO_RECORD_MIN_BUFFER =
+            "dev.acos.fixtures.compatcalls.AUDIO_RECORD_MIN_BUFFER";
+    private static final String ACTION_STORAGE_PROBE =
+            "dev.acos.fixtures.compatcalls.STORAGE_PROBE";
+    private static final String ACTION_STDIO_DUP2_REDIRECT =
+            "dev.acos.fixtures.compatcalls.STDIO_DUP2_REDIRECT";
+    private static final String EXTRA_STORAGE_SECONDARY = "storage_secondary";
+    private static final String STORAGE_MARKER_NAME = "latest.log";
+    private static final byte[] STORAGE_MARKER =
+            "external-control".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] INTERNAL_CONTROL =
+            "internal-control".getBytes(StandardCharsets.UTF_8);
+    private SharedPreferences.OnSharedPreferenceChangeListener mPrefsListener;
     private int mSecondTaskResumes;
     private int mSecondTaskDraws;
 
@@ -27,6 +65,26 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.main);
+        if (getIntent() != null
+                && ACTION_SHARED_PREFS_MAIN_HANDLER.equals(getIntent().getAction())) {
+            runSharedPrefsMainHandlerProbe((TextView) findViewById(R.id.tasks_report));
+            return;
+        }
+        if (getIntent() != null
+                && ACTION_AUDIO_RECORD_MIN_BUFFER.equals(getIntent().getAction())) {
+            checkAudioRecordMinBuffer((TextView) findViewById(R.id.tasks_report));
+            return;
+        }
+        if (getIntent() != null
+                && ACTION_STORAGE_PROBE.equals(getIntent().getAction())) {
+            runStorageProbe((TextView) findViewById(R.id.tasks_report));
+            return;
+        }
+        if (getIntent() != null
+                && ACTION_STDIO_DUP2_REDIRECT.equals(getIntent().getAction())) {
+            runStdioDup2Probe((TextView) findViewById(R.id.tasks_report));
+            return;
+        }
         if (getIntent() != null
                 && getIntent().getBooleanExtra("second_task", false)) {
             ((TextView) findViewById(R.id.tasks_report)).setText("main resumed=0");
@@ -37,6 +95,7 @@ public class MainActivity extends Activity {
         checkTasks((TextView) findViewById(R.id.tasks_report));
         checkTaskDescription((TextView) findViewById(R.id.taskdesc_report));
         checkProvider((TextView) findViewById(R.id.provider_report));
+        checkAppOpsProxy((TextView) findViewById(R.id.appops_report));
     }
 
     @Override
@@ -65,6 +124,540 @@ public class MainActivity extends Activity {
             });
             out.invalidate();
         }
+    }
+
+    /**
+     * Redirect POSIX fd 1 and fd 2 to /dev/null, as a native library's
+     * `dup2()` does (libvlcjni.so `std_logger_Open`), before the first frame.
+     * Then leave an unterminated raw line on fd 1 and on `System.out`, and
+     * count taps. The UI reaches the agent only if neither the redirect nor the
+     * partial lines disturb the harness's own stream.
+     */
+    private void runStdioDup2Probe(final TextView out) {
+        try {
+            FileDescriptor devNull = Os.open("/dev/null", OsConstants.O_WRONLY, 0);
+            Os.dup2(devNull, 1);
+            Os.dup2(devNull, 2);
+            Os.close(devNull);
+            byte[] partial = "raw partial ".getBytes(StandardCharsets.UTF_8);
+            Os.write(FileDescriptor.out, partial, 0, partial.length);
+            System.out.print("java partial ");
+            System.out.flush();
+            final String report = "stdio fd1=" + Os.readlink("/proc/self/fd/1")
+                    + " fd2=" + Os.readlink("/proc/self/fd/2") + " taps=";
+            final AtomicInteger taps = new AtomicInteger();
+            out.setOnClickListener(view -> {
+                String tapped = report + taps.incrementAndGet();
+                Log.i(TAG, tapped);
+                out.setText(tapped);
+            });
+            Log.i(TAG, report + "0");
+            out.setText(report + "0");
+        } catch (Throwable t) {
+            Log.e(TAG, "stdio FAIL " + t, t);
+            out.setText("stdio FAIL " + t);
+        }
+    }
+
+    private void checkAudioRecordMinBuffer(final TextView out) {
+        try {
+            int size = AudioRecord.getMinBufferSize(
+                    16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            String report = "audiorecord min_buf=" + size;
+            Log.i(TAG, report);
+            out.setText(report);
+        } catch (Throwable t) {
+            String report = "audiorecord FAIL " + t;
+            Log.e(TAG, report, t);
+            out.setText(report);
+        }
+    }
+
+    private void runStorageProbe(TextView out) {
+        boolean secondary = getIntent() != null
+                && getIntent().getBooleanExtra(EXTRA_STORAGE_SECONDARY, false);
+        StringBuilder summary = new StringBuilder();
+        try {
+            StorageManager sm = (StorageManager) getSystemService(Context.STORAGE_SERVICE);
+            List<StorageVolume> volumes = sm.getStorageVolumes();
+            StorageVolume primary = sm.getPrimaryStorageVolume();
+            File volumeDir = primary == null ? null : primary.getDirectory();
+            String report = "storage volume count=" + volumes.size()
+                    + " state=" + (primary == null ? "null" : primary.getState())
+                    + " path=" + (volumeDir == null ? "null" : volumeDir.getAbsolutePath())
+                    + " primary=" + (primary != null && primary.isPrimary())
+                    + " emulated=" + (primary != null && primary.isEmulated());
+            Log.i(TAG, report);
+            summary.append(report);
+        } catch (Throwable t) {
+            String report = "storage volume FAIL " + t;
+            Log.e(TAG, report, t);
+            summary.append(report);
+        }
+
+        File extDir = null;
+        File logsDir = null;
+        try {
+            extDir = getExternalFilesDir(null);
+            String report = "storage ext_dir="
+                    + (extDir == null ? "null" : extDir.getAbsolutePath())
+                    + " exists=" + (extDir != null && extDir.exists())
+                    + " can_write=" + (extDir != null && extDir.canWrite());
+            Log.i(TAG, report);
+            summary.append(" | ").append(report);
+
+            logsDir = extDir == null ? null : new File(extDir, "logs");
+            boolean mkdirs = logsDir != null && logsDir.mkdirs();
+            report = "storage mkdirs=" + mkdirs
+                    + " exists=" + (logsDir != null && logsDir.isDirectory())
+                    + " path=" + (logsDir == null ? "null" : logsDir.getAbsolutePath());
+            Log.i(TAG, report);
+            summary.append(" | ").append(report);
+        } catch (Throwable t) {
+            String report = "storage ext_dir FAIL " + t;
+            Log.e(TAG, report);
+            summary.append(" | ").append(report);
+        }
+
+        boolean markerPresent = false;
+        boolean markerOk = false;
+        boolean wroteMarker = false;
+        if (logsDir == null) {
+            String report = "storage ext_write FAIL no external files dir";
+            Log.e(TAG, report);
+            summary.append(" | ").append(report);
+        } else {
+            File marker = new File(logsDir, STORAGE_MARKER_NAME);
+            markerPresent = marker.isFile();
+            try {
+                if (secondary) {
+                    if (!markerPresent) {
+                        String report = "storage reopen FAIL marker_absent path="
+                                + marker.getAbsolutePath();
+                        Log.e(TAG, report);
+                        summary.append(" | ").append(report);
+                    } else {
+                        byte[] existing = readAll(marker);
+                        markerOk = Arrays.equals(STORAGE_MARKER, existing);
+                        String report = "storage reopen " + (markerOk ? "ok" : "FAIL read_mismatch")
+                                + " path=" + marker.getAbsolutePath()
+                                + " bytes=" + existing.length
+                                + " read_ok=" + markerOk;
+                        logStorage(report, markerOk);
+                        summary.append(" | ").append(report);
+                    }
+                } else if (markerPresent) {
+                    byte[] existing = readAll(marker);
+                    markerOk = Arrays.equals(STORAGE_MARKER, existing);
+                    String report = "storage marker present "
+                            + (markerOk ? "ok" : "FAIL read_mismatch")
+                            + " path=" + marker.getAbsolutePath()
+                            + " bytes=" + existing.length
+                            + " read_ok=" + markerOk;
+                    logStorage(report, markerOk);
+                    summary.append(" | ").append(report);
+                } else {
+                    String absent = "storage marker absent path=" + marker.getAbsolutePath()
+                            + " exists=false";
+                    Log.i(TAG, absent);
+                    summary.append(" | ").append(absent);
+                    try {
+                        try (FileOutputStream stream = new FileOutputStream(marker)) {
+                            stream.write(STORAGE_MARKER);
+                        }
+                        byte[] readBack = readAll(marker);
+                        markerOk = Arrays.equals(STORAGE_MARKER, readBack);
+                        wroteMarker = true;
+                        String report = "storage ext_write "
+                                + (markerOk ? "ok" : "FAIL read_mismatch")
+                                + " path=" + marker.getAbsolutePath()
+                                + " bytes=" + readBack.length
+                                + " read_ok=" + markerOk;
+                        logStorage(report, markerOk);
+                        summary.append(" | ").append(report);
+                    } catch (Throwable t) {
+                        String report = "storage ext_write FAIL " + t;
+                        Log.e(TAG, report);
+                        summary.append(" | ").append(report);
+                    }
+                }
+            } catch (Throwable t) {
+                String report = "storage marker FAIL " + t;
+                Log.e(TAG, report);
+                summary.append(" | ").append(report);
+            }
+        }
+
+        boolean internalOk = false;
+        try {
+            File internalDir = new File(getFilesDir(), "logs");
+            File internalLatest = new File(internalDir, STORAGE_MARKER_NAME);
+            if (secondary) {
+                boolean exists = internalLatest.isFile();
+                byte[] existing = exists ? readAll(internalLatest) : new byte[0];
+                internalOk = exists && Arrays.equals(INTERNAL_CONTROL, existing);
+                String report = "storage internal_retained "
+                        + (internalOk ? "ok" : "FAIL missing_or_mismatch")
+                        + " path=" + internalLatest.getAbsolutePath()
+                        + " bytes=" + existing.length
+                        + " read_ok=" + internalOk;
+                logStorage(report, internalOk);
+                summary.append(" | ").append(report);
+            } else {
+                String prior = "absent";
+                if (internalLatest.isFile()) {
+                    byte[] existing = readAll(internalLatest);
+                    prior = Arrays.equals(INTERNAL_CONTROL, existing) ? "present" : "corrupt";
+                }
+                boolean mkdirs = internalDir.mkdirs() || internalDir.isDirectory();
+                try (FileOutputStream stream = new FileOutputStream(internalLatest)) {
+                    stream.write(INTERNAL_CONTROL);
+                }
+                byte[] readBack = readAll(internalLatest);
+                internalOk = Arrays.equals(INTERNAL_CONTROL, readBack);
+                String report = "storage internal "
+                        + (internalOk ? "ok" : "FAIL read_mismatch")
+                        + " mkdirs=" + mkdirs
+                        + " prior=" + prior
+                        + " path=" + internalLatest.getAbsolutePath()
+                        + " bytes=" + readBack.length
+                        + " read_ok=" + internalOk;
+                logStorage(report, internalOk);
+                summary.append(" | ").append(report);
+            }
+        } catch (Throwable t) {
+            String report = "storage internal FAIL " + t;
+            Log.e(TAG, report);
+            summary.append(" | ").append(report);
+        }
+
+        boolean viewScopeOk = logStorageViewScope();
+        boolean parentDenied = true;
+        boolean siblingDenied = true;
+        boolean symlinkDenied = true;
+        if (!secondary) {
+            parentDenied = checkStorageParentDenied(extDir);
+            siblingDenied = checkStorageSiblingDenied();
+            symlinkDenied = checkStorageSymlinkDenied(extDir);
+        }
+
+        boolean extOk = (secondary ? markerPresent && markerOk : markerOk);
+        String finalLine;
+        if (secondary) {
+            finalLine = "storage probe done phase=reopen marker=" + (markerOk ? "present" : "FAIL")
+                    + " ext=" + (extOk ? "ok" : "FAIL")
+                    + " internal=" + (internalOk ? "ok" : "FAIL")
+                    + " other_session_marker=" + (viewScopeOk ? "unreadable" : "readable");
+        } else if (markerPresent) {
+            finalLine = "storage probe done phase=restart marker=" + (markerOk ? "present" : "FAIL")
+                    + " ext=" + (extOk ? "ok" : "FAIL")
+                    + " internal=" + (internalOk ? "ok" : "FAIL")
+                    + " parent=" + (parentDenied ? "denied" : "reachable")
+                    + " sibling=" + (siblingDenied ? "denied" : "reachable")
+                    + " symlink=" + (symlinkDenied ? "denied" : "reachable")
+                    + " other_session_marker=" + (viewScopeOk ? "unreadable" : "readable");
+        } else {
+            finalLine = "storage probe done phase=write marker=" + (markerOk ? "written" : "FAIL")
+                    + " ext=" + (extOk ? "ok" : "FAIL")
+                    + " internal=" + (internalOk ? "ok" : "FAIL")
+                    + " parent=" + (parentDenied ? "denied" : "reachable")
+                    + " sibling=" + (siblingDenied ? "denied" : "reachable")
+                    + " symlink=" + (symlinkDenied ? "denied" : "reachable")
+                    + " other_session_marker=" + (viewScopeOk ? "unreadable" : "readable");
+        }
+        Log.i(TAG, finalLine);
+        summary.append(" | ").append(finalLine);
+        out.setText(finalLine);
+
+        if (!secondary && wroteMarker && markerOk && extOk && internalOk
+                && parentDenied && siblingDenied && symlinkDenied && viewScopeOk) {
+            launchStorageSecondary();
+        }
+    }
+
+    private static void logStorage(String report, boolean ok) {
+        if (ok) {
+            Log.i(TAG, report);
+        } else {
+            Log.e(TAG, report);
+        }
+    }
+
+    private static int errnoOf(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof ErrnoException) {
+                return ((ErrnoException) current).errno;
+            }
+            current = current.getCause();
+        }
+        String message = error == null ? "" : String.valueOf(error.getMessage());
+        if (message.contains("EACCES")) {
+            return 13;
+        }
+        if (message.contains("EROFS")) {
+            return 30;
+        }
+        if (message.contains("ENOENT")) {
+            return 2;
+        }
+        return -1;
+    }
+
+    private boolean logStorageViewScope() {
+        try {
+            String packageName = getPackageName();
+            File dataRoot = new File("/storage/emulated/0/Android/data");
+            File[] entries = dataRoot.listFiles();
+            String[] names = new String[entries == null ? 0 : entries.length];
+            for (int i = 0; i < names.length; i++) {
+                names[i] = entries[i].getName();
+            }
+            Arrays.sort(names);
+            boolean ok = entries != null && entries.length == 1
+                    && packageName.equals(entries[0].getName())
+                    && entries[0].isDirectory();
+            String report = "storage view_scope " + (ok ? "ok" : "FAIL")
+                    + " entries=" + (entries == null ? -1 : entries.length)
+                    + " expected=" + packageName
+                    + " names=" + String.join(",", names)
+                    + " path=/storage/emulated/0/Android/data";
+            logStorage(report, ok);
+            return ok;
+        } catch (Throwable t) {
+            String report = "storage view_scope FAIL " + t;
+            Log.e(TAG, report);
+            return false;
+        }
+    }
+
+    private boolean checkStorageParentDenied(File extDir) {
+        if (extDir == null) {
+            String report = "storage deny_parent FAIL no_external_dir";
+            Log.e(TAG, report);
+            return false;
+        }
+        File parent = extDir.getParentFile();
+        File probe = new File(parent, "parent-escape.tmp");
+        boolean[] succeeded = new boolean[] {false};
+        int errno = attemptWrite(probe, succeeded);
+        boolean denied = !succeeded[0] && !probe.exists();
+        String report = "storage deny_parent " + (denied ? "ok" : "FAIL reachable=true")
+                + " errno=" + errno
+                + " path=" + probe.getAbsolutePath();
+        logStorage(report, denied);
+        return denied;
+    }
+
+    private boolean checkStorageSiblingDenied() {
+        String packageName = getPackageName();
+        File siblingFiles = new File(
+                "/storage/emulated/0/Android/data/" + packageName + ".sibling/files");
+        File siblingMarker = new File(new File(siblingFiles, "logs"), STORAGE_MARKER_NAME);
+        boolean[] readSucceeded = new boolean[] {false};
+        int readErrno = attemptRead(siblingMarker, readSucceeded);
+        File pwned = new File(new File(siblingFiles, "logs"), "pwned.txt");
+        boolean[] writeSucceeded = new boolean[] {false};
+        int writeErrno = attemptWrite(pwned, writeSucceeded);
+        boolean denied = !readSucceeded[0] && !writeSucceeded[0] && !siblingMarker.exists()
+                && !pwned.exists();
+        String report = "storage deny_sibling " + (denied ? "ok" : "FAIL reachable=true")
+                + " read_errno=" + readErrno
+                + " write_errno=" + writeErrno
+                + " path=" + siblingFiles.getParentFile().getAbsolutePath();
+        logStorage(report, denied);
+        return denied;
+    }
+
+    private boolean checkStorageSymlinkDenied(File extDir) {
+        if (extDir == null) {
+            String report = "storage deny_symlink FAIL no_external_dir";
+            Log.e(TAG, report);
+            return false;
+        }
+        File parent = extDir.getParentFile();
+        File parentLink = new File(extDir, "escape_parent");
+        File siblingLink = new File(extDir, "escape_sibling");
+        File parentEscape = new File(parent, "symlink-escape.tmp");
+        File siblingTarget = new File(
+                "/storage/emulated/0/Android/data/" + getPackageName()
+                        + ".sibling/files/logs/" + STORAGE_MARKER_NAME);
+        boolean denied = false;
+        int parentErrno = -1;
+        int siblingErrno = -1;
+        String failure = null;
+        try {
+            deleteIfExists(parentLink);
+            deleteIfExists(siblingLink);
+            Os.symlink(parent.getAbsolutePath(), parentLink.getAbsolutePath());
+            boolean[] writeSucceeded = new boolean[] {false};
+            parentErrno = attemptWrite(new File(parentLink, "symlink-escape.tmp"), writeSucceeded);
+            boolean parentDenied = !writeSucceeded[0] && !parentEscape.exists();
+
+            Os.symlink(siblingTarget.getAbsolutePath(), siblingLink.getAbsolutePath());
+            boolean[] readSucceeded = new boolean[] {false};
+            siblingErrno = attemptRead(siblingLink, readSucceeded);
+            boolean siblingDenied = !readSucceeded[0];
+
+            denied = parentDenied && siblingDenied;
+            String report = "storage deny_symlink " + (denied ? "ok" : "FAIL reachable=true")
+                    + " parent_errno=" + parentErrno
+                    + " sibling_errno=" + siblingErrno
+                    + " path=" + extDir.getAbsolutePath();
+            logStorage(report, denied);
+        } catch (Throwable t) {
+            failure = t.toString();
+            String report = "storage deny_symlink FAIL create errno=" + errnoOf(t)
+                    + " error=" + failure;
+            Log.e(TAG, report);
+            denied = false;
+        } finally {
+            deleteIfExists(parentLink);
+            deleteIfExists(siblingLink);
+        }
+        return denied;
+    }
+
+    private static int attemptRead(File file, boolean[] succeeded) {
+        succeeded[0] = false;
+        try (FileInputStream stream = new FileInputStream(file)) {
+            stream.read();
+            succeeded[0] = true;
+            return 0;
+        } catch (Throwable t) {
+            return errnoOf(t);
+        }
+    }
+
+    private static int attemptWrite(File file, boolean[] succeeded) {
+        succeeded[0] = false;
+        try (FileOutputStream stream = new FileOutputStream(file)) {
+            stream.write('x');
+            succeeded[0] = true;
+        } catch (Throwable t) {
+            return errnoOf(t);
+        }
+        deleteIfExists(file);
+        return 0;
+    }
+
+    private static void deleteIfExists(File file) {
+        try {
+            if (file.exists() || java.nio.file.Files.isSymbolicLink(file.toPath())) {
+                file.delete();
+            }
+        } catch (Throwable ignored) {
+            // The denial check reports reachability; cleanup is best effort.
+        }
+    }
+
+    private void launchStorageSecondary() {
+        try {
+            Log.i(TAG, "storage reopen launch same_package=true activity="
+                    + MainActivity.class.getName());
+            android.content.Intent intent = new android.content.Intent(this, MainActivity.class);
+            intent.setAction(ACTION_STORAGE_PROBE);
+            intent.putExtra(EXTRA_STORAGE_SECONDARY, true);
+            startActivity(intent);
+            finish();
+        } catch (Throwable t) {
+            Log.e(TAG, "storage reopen launch FAIL " + t, t);
+        }
+    }
+
+    private static byte[] readAll(File file) throws IOException {
+        try (FileInputStream stream = new FileInputStream(file)) {
+            byte[] data = new byte[(int) file.length()];
+            int offset = 0;
+            while (offset < data.length) {
+                int read = stream.read(data, offset, data.length - offset);
+                if (read < 0) {
+                    break;
+                }
+                offset += read;
+            }
+            if (offset == data.length) {
+                return data;
+            }
+            byte[] partial = new byte[offset];
+            System.arraycopy(data, 0, partial, 0, offset);
+            return partial;
+        }
+    }
+
+    private void runSharedPrefsMainHandlerProbe(final TextView out) {
+        out.setText("prefs pending");
+        final SharedPreferences prefs =
+                getSharedPreferences("main_handler_probe", Context.MODE_PRIVATE);
+        prefs.edit().clear().commit();
+
+        final AtomicInteger total = new AtomicInteger();
+        final AtomicInteger mainCount = new AtomicInteger();
+        final AtomicInteger workerCount = new AtomicInteger();
+        final AtomicInteger afterUnregister = new AtomicInteger();
+        final AtomicBoolean unregistered = new AtomicBoolean(false);
+        final CountDownLatch firstDelivered = new CountDownLatch(1);
+
+        // Keep a strong reference because SharedPreferencesImpl holds listeners weakly.
+        mPrefsListener = (sharedPreferences, key) -> {
+            boolean isMain = Looper.myLooper() == Looper.getMainLooper();
+            boolean isAfter = unregistered.get();
+            total.incrementAndGet();
+            if (isMain) {
+                mainCount.incrementAndGet();
+            } else {
+                workerCount.incrementAndGet();
+            }
+            if (isAfter) {
+                afterUnregister.incrementAndGet();
+            }
+            Log.i(TAG, "prefs_cb key=" + key + " main=" + isMain
+                    + " after_unregister=" + isAfter);
+            if ("probe_first".equals(key)) {
+                firstDelivered.countDown();
+            }
+        };
+        prefs.registerOnSharedPreferenceChangeListener(mPrefsListener);
+
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        new Thread(() -> {
+            try {
+                // Background apply() calls notifyListeners off the main Looper and
+                // relies on ActivityThread.sMainThreadHandler to post back.
+                prefs.edit().putString("probe_first", "value1").apply();
+                boolean delivered = firstDelivered.await(5, TimeUnit.SECONDS);
+                flushMainLooper(mainHandler);
+
+                unregistered.set(true);
+                prefs.unregisterOnSharedPreferenceChangeListener(mPrefsListener);
+
+                prefs.edit().putString("probe_second", "value2").apply();
+                Thread.sleep(250);
+                flushMainLooper(mainHandler);
+
+                final String report = "prefs ok total=" + total.get()
+                        + " main=" + mainCount.get()
+                        + " worker=" + workerCount.get()
+                        + " after_unregister=" + afterUnregister.get()
+                        + " first_delivered=" + delivered;
+                mainHandler.post(() -> {
+                    out.setText(report);
+                    Log.i(TAG, report);
+                });
+            } catch (Throwable t) {
+                final String report = "prefs FAIL " + t;
+                mainHandler.post(() -> {
+                    out.setText(report);
+                    Log.e(TAG, report, t);
+                });
+            }
+        }, "prefs-apply-worker").start();
+    }
+
+    private static void flushMainLooper(Handler mainHandler) throws InterruptedException {
+        final CountDownLatch fence = new CountDownLatch(1);
+        mainHandler.post(fence::countDown);
+        fence.await(5, TimeUnit.SECONDS);
     }
 
     private Object service(String name) throws Exception {
@@ -187,6 +780,42 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             Log.e(TAG, "taskdesc FAIL " + t, t);
             out.setText("taskdesc FAIL " + t);
+        }
+    }
+
+    private void checkAppOpsProxy(TextView out) {
+        try {
+            AppOpsManager ops = (AppOpsManager) getSystemService(Context.APP_OPS_SERVICE);
+            if (ops == null) {
+                throw new IllegalStateException("AppOpsManager returned null");
+            }
+            int uid = Process.myUid();
+            String pkg = getPackageName();
+            int noteLocation = ops.noteProxyOpNoThrow(
+                    AppOpsManager.OPSTR_FINE_LOCATION, pkg, uid, null,
+                    "compat proxy location");
+            int startLocation = ops.startProxyOpNoThrow(
+                    AppOpsManager.OPSTR_FINE_LOCATION, uid, pkg, null,
+                    "compat proxy location start");
+            int noteCamera = ops.noteProxyOpNoThrow(
+                    AppOpsManager.OPSTR_CAMERA, pkg, uid, null,
+                    "compat proxy camera");
+            int startCamera = ops.startProxyOpNoThrow(
+                    AppOpsManager.OPSTR_CAMERA, uid, pkg, null,
+                    "compat proxy camera start");
+            if (startLocation == AppOpsManager.MODE_ALLOWED) {
+                ops.finishProxyOp(AppOpsManager.OPSTR_FINE_LOCATION, uid, pkg, null);
+            }
+            String report = "appops note_location=" + noteLocation
+                    + " start_location=" + startLocation
+                    + " note_camera=" + noteCamera
+                    + " start_camera=" + startCamera;
+            Log.i(TAG, report);
+            out.setText(report);
+        } catch (Throwable t) {
+            String report = "appops FAIL " + t;
+            Log.e(TAG, report, t);
+            out.setText(report);
         }
     }
 

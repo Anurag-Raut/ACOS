@@ -1,6 +1,6 @@
 # W145-A — allocation/invoke/GC: field-array free list + amortised host guard
 
-**Status:** measured and landed in the W145-A worktree of `2c682c7`
+**Status:** measured and landed in the W145-A worktree of `67b3985`
 (`.cache/wt-w145a`, `CARGO_TARGET_DIR=.cache/target-w145a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, release, `tools/guarded.sh`). No `unsafe`
 (`#![forbid(unsafe_code)]`); the snapshot on-disk format is unchanged.
@@ -58,10 +58,10 @@ levers are listed in §5.
    `Heap` is not serialised, so the on-disk format and `SNAPSHOT_FORMAT_VERSION`
    are untouched.
 
-## 3. Before / after (5 interleaved runs, `vmbench`, `2c682c7`)
+## 3. Before / after (5 interleaved runs, `vmbench`, `67b3985`)
 
 `vmbench <dex> <main> 1`, alternating base/opt order, same host window,
-`tools/guarded.sh`; p50 (and min) of 5 samples. Base is a pristine `2c682c7`
+`tools/guarded.sh`; p50 (and min) of 5 samples. Base is a pristine `67b3985`
 worktree binary (`.cache/...` base build, `/tmp/vmbench-w145a-base2`).
 
 | Program | before p50 (ms) | after p50 (ms) | p50 Δ | before min | after min | min Δ | verdict |
@@ -75,7 +75,7 @@ Decomposition (each change measured against the previous binary):
 |---|---:|---:|
 | field free list only (vs pristine) | −4.4 % | −0.6 % (neutral) |
 | + amortised host guard (vs field list) | −11.5 % | −18.8 % |
-| both vs pristine (`0b4db83`, 7 rounds) | −13.3 % | −19.5 % |
+| both vs pristine (`31300c2`, 7 rounds) | −13.3 % | −19.5 % |
 
 `BenchGc` does not allocate instances, so its win comes entirely from the host
 guard (4 M allocs × the per-object clock read); the field-list row for it is
@@ -95,7 +95,7 @@ processes per binary, separate `ACOS_CACHE_DIR`, wall + `ru_maxrss`:
 The launch path is native/`<clinit>`-heavy and does not allocate instances in a
 tight loop, so it is neutral — no regression in wall or memory.
 
-## 5. Correctness / acceptance (`2c682c7` + this diff)
+## 5. Correctness / acceptance (`67b3985` + this diff)
 
 | Gate | Result |
 |---|---|
@@ -111,7 +111,7 @@ tight loop, so it is neutral — no regression in wall or memory.
 worktree was pointed at the main repo's copy for the run.
 `pms_java_app_info_matches_the_reference_capture` fails with
 `app.flags=536870912` vs the committed golden `0`; this was reproduced on a
-pristine stash of these changes at `0b4db83` (and on `2c682c7`), i.e. it is
+pristine stash of these changes at `31300c2` (and on `67b3985`), i.e. it is
 pre-existing and does not touch `heap.rs`/`limits.rs`/`snapshot.rs`.
 
 ## 6. Retained levers (not landed)

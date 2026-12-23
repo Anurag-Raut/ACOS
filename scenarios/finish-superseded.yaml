@@ -1,0 +1,54 @@
+# CW-FIX B3: an Activity starts another one and finishes, with a live Activity
+# below it. The newer one keeps the foreground: Splash must not resume until Home
+# itself finishes, and then it must.
+version: 1
+name: finish-superseded
+description: >-
+  Splash starts Upgrade. Next starts Home and finishes Upgrade in one click.
+  Upgrade is destroyed, Home stays in front, and Back from Home resumes Splash.
+app: fixtures/build/apps/finish-start.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.finishstart/.SplashActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: stack}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: stack}
+  - wait_for:
+      selector: {id: next}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: next}
+  - assert_log:
+      tag: AcosFinishStart
+      since_previous_step: false
+      timeout_ms: 5000
+      patterns:
+        - '^Upgrade.onDestroy$'
+  - assert_text:
+      selector: {id: home_title}
+      text: {exact: Home}
+  - assert_not_visible:
+      selector: {id: stack}
+  - assert_not_visible:
+      selector: {id: upgrade_title}
+  - back: {}
+  - assert_log:
+      tag: AcosFinishStart
+      since_previous_step: true
+      timeout_ms: 5000
+      patterns:
+        - '^Splash.onResume$'
+  - assert_text:
+      selector: {id: title}
+      text: {exact: Splash}
+  - assert_no_crash: {}

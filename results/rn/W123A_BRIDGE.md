@@ -1,6 +1,6 @@
 # W123-A — `AtomicReference`/VarHandle shim, RN bridge resume, loader bounds
 
-Worktree `.cache/wt-w123a` (clean detached HEAD `15346d9`), built to
+Worktree `.cache/wt-w123a` (clean detached HEAD `b75daf8`), built to
 `.cache/target-w123a` with `CARGO_PROFILE_DEV_DEBUG=0` via `tools/guarded.sh`.
 Changes are uncommitted; copy-back checked with `git apply --check` on the main
 tree. Nothing was committed.

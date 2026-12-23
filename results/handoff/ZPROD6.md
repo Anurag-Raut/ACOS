@@ -1,6 +1,6 @@
 # ZPROD6 handoff — reset and teardown on the zygote path: phases, root cause, fix
 
-Branch `zygote-prod-1` (first `git merge --no-edit main` = `cb5bd04`, both sides of the
+Branch `zygote-prod-1` (first `git merge --no-edit main` = `9affc93`, both sides of the
 `acos-art::Error` enum kept: `Zygote` **and** `InvalidGuestUid`). Design
 `docs/decisions/2026-11-14-zygote-prod.md`; `EXPERIMENTS.md` E2.18 (same number). Previous:
 `results/handoff/ZPROD5.md`.

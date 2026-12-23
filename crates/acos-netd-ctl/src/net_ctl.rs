@@ -32,7 +32,43 @@ pub const NET_CTL_TOOL: &str = "acos_net";
 pub const IDENTITY_KEYS: &[&str] = &["request_id", "session_id", "base"];
 
 /// The verb's own keys.
-pub const ARG_KEYS: &[&str] = &["action", "ms", "jitter_ms", "loss_pct", "port", "on"];
+pub const ARG_KEYS: &[&str] = &[
+    "action",
+    "ms",
+    "jitter_ms",
+    "loss_pct",
+    "down_kbps",
+    "up_kbps",
+    "preset",
+    "port",
+    "on",
+];
+
+/// Largest explicit throughput cap accepted by `speed`, in kbps.
+pub const MAX_SPEED_KBPS: u32 = 10_000_000;
+
+/// Named `speed` presets, in kbps as `(down, up)`. `full` clears the cap.
+/// The values follow the Android emulator's network speed profile:
+/// GSM 14.4/14.4, EDGE 236.8/118.4, UMTS 384/128, HSDPA 14400/348, plus an
+/// LTE profile of 50000/25000. Integer kbps fields truncate the fractional
+/// emulator rates (`gsm` 14, `edge` 236 down / 118 up).
+pub const SPEED_PRESETS: &[(&str, u32, u32)] = &[
+    ("gsm", 14, 14),
+    ("edge", 236, 118),
+    ("umts", 384, 128),
+    ("hsdpa", 14400, 348),
+    ("lte", 50000, 25000),
+    ("full", 0, 0),
+];
+
+/// Resolve a named speed preset to `(down_kbps, up_kbps)`.
+#[must_use]
+pub fn speed_preset(name: &str) -> Option<(u32, u32)> {
+    SPEED_PRESETS
+        .iter()
+        .find(|(preset, _, _)| *preset == name)
+        .map(|(_, down, up)| (*down, *up))
+}
 
 /// The `acos_net` arguments, as JSON Schema. Advertised verbatim by `acos-mcp`
 /// and enforced by [`NetAction::from_args`].
@@ -53,13 +89,15 @@ pub fn net_ctl_schema() -> Value {
             },
             "action": {
                 "type": "string",
-                "enum": ["status", "offline", "online", "delay", "hostport"],
+                "enum": ["status", "offline", "online", "delay", "speed", "hostport"],
                 "default": "status",
                 "description": "`status` (default) reports the relay and this session's row; \
                                 `offline`/`online` drop/restore this session's traffic (its own \
                                 veth only); `delay` shapes it (`ms`, `jitter_ms`, `loss_pct`, \
-                                `0/0/0` clears); `hostport` is the explicit host-loopback opt-in \
-                                (Metro's `localhost`), which needs `port`."
+                                `0/0/0` clears); `speed` caps throughput (`down_kbps`, `up_kbps`, \
+                                or a named `preset`; `0/0` or `preset: full` clears); `hostport` is \
+                                the explicit host-loopback opt-in (Metro's `localhost`), which \
+                                needs `port`."
             },
             "ms": {
                 "type": "integer", "minimum": 0, "maximum": 60000,
@@ -72,6 +110,20 @@ pub fn net_ctl_schema() -> Value {
             "loss_pct": {
                 "type": "integer", "minimum": 0, "maximum": 100,
                 "description": "`delay`: packet loss percentage."
+            },
+            "down_kbps": {
+                "type": "integer", "minimum": 0, "maximum": 10000000,
+                "description": "`speed`: downlink cap in kbps (0 = uncapped)."
+            },
+            "up_kbps": {
+                "type": "integer", "minimum": 0, "maximum": 10000000,
+                "description": "`speed`: uplink cap in kbps (0 = uncapped)."
+            },
+            "preset": {
+                "type": "string",
+                "enum": ["gsm", "edge", "umts", "hsdpa", "lte", "full"],
+                "description": "`speed`: named emulator-style throughput preset; `full` clears \
+                                both caps. Cannot be combined with `down_kbps`/`up_kbps`."
             },
             "port": {
                 "type": "integer", "minimum": 1, "maximum": 65535,
@@ -95,6 +147,7 @@ pub fn net_ctl_schema() -> Value {
 pub fn action_keys(action: &str) -> &'static [&'static str] {
     match action {
         "delay" => &["ms", "jitter_ms", "loss_pct"],
+        "speed" => &["down_kbps", "up_kbps", "preset"],
         "hostport" => &["port", "on"],
         _ => &[],
     }
@@ -113,6 +166,8 @@ pub enum NetAction {
         jitter_ms: u32,
         loss_pct: u32,
     },
+    /// Cap this session's veth throughput; `0/0` clears it.
+    Speed { down_kbps: u32, up_kbps: u32 },
     /// The explicit host-port opt-in.
     HostPort { port: u16, on: bool },
 }
@@ -178,6 +233,44 @@ impl NetAction {
                 jitter_ms: number("jitter_ms", 60_000)? as u32,
                 loss_pct: number("loss_pct", 100)? as u32,
             }),
+            "speed" => {
+                let has_explicit = ["down_kbps", "up_kbps"]
+                    .iter()
+                    .any(|key| matches!(args.get(*key), Some(Value::Number(_))));
+                let preset = match args.get("preset") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(name)) => match speed_preset(name) {
+                        Some(pair) => Some(pair),
+                        None => {
+                            let names: Vec<&str> = SPEED_PRESETS
+                                .iter()
+                                .map(|(name, _, _)| *name)
+                                .collect();
+                            return Err(invalid(format!(
+                                "acos_net: unknown speed preset `{name}` (expected one of: {})",
+                                names.join(", ")
+                            )));
+                        }
+                    },
+                    Some(_) => return Err(invalid("`acos_net`: `preset` must be a string")),
+                };
+                if let Some((down_kbps, up_kbps)) = preset {
+                    if has_explicit {
+                        return Err(invalid(
+                            "`speed`: give `preset` or `down_kbps`/`up_kbps`, not both",
+                        ));
+                    }
+                    return Ok(Self::Speed {
+                        down_kbps,
+                        up_kbps,
+                    });
+                }
+                let max = u64::from(MAX_SPEED_KBPS);
+                Ok(Self::Speed {
+                    down_kbps: number("down_kbps", max)? as u32,
+                    up_kbps: number("up_kbps", max)? as u32,
+                })
+            }
             "hostport" => {
                 let port = number("port", u64::from(u16::MAX))?;
                 if port == 0 {
@@ -194,7 +287,7 @@ impl NetAction {
                 })
             }
             other => Err(invalid(format!(
-                "acos_net: unknown action `{other}` (status|offline|online|delay|hostport)"
+                "acos_net: unknown action `{other}` (status|offline|online|delay|speed|hostport)"
             ))),
         }
     }
@@ -207,6 +300,7 @@ impl NetAction {
             Self::Offline(false) => "online",
             Self::Offline(true) => "offline",
             Self::Delay { .. } => "delay",
+            Self::Speed { .. } => "speed",
             Self::HostPort { .. } => "hostport",
         }
     }
@@ -239,6 +333,7 @@ mod tests {
             ("offline", &[][..]),
             ("online", &[][..]),
             ("delay", action_keys("delay")),
+            ("speed", action_keys("speed")),
             ("hostport", action_keys("hostport")),
         ] {
             for key in keys {
@@ -266,6 +361,7 @@ mod tests {
         // And every key of the verb is owned by at least one action.
         let owned: Vec<&str> = action_keys("delay")
             .iter()
+            .chain(action_keys("speed"))
             .chain(action_keys("hostport"))
             .copied()
             .collect();
@@ -313,6 +409,39 @@ mod tests {
             "delay with no numbers clears the shaping"
         );
         assert_eq!(
+            NetAction::from_args(&json!({"action": "speed", "down_kbps": 512, "up_kbps": 256}))
+                .unwrap(),
+            NetAction::Speed {
+                down_kbps: 512,
+                up_kbps: 256
+            }
+        );
+        assert_eq!(
+            NetAction::from_args(&json!({"action": "speed"})).unwrap(),
+            NetAction::Speed {
+                down_kbps: 0,
+                up_kbps: 0
+            },
+            "speed with no numbers clears the caps"
+        );
+        for (preset, down, up) in SPEED_PRESETS {
+            assert_eq!(
+                NetAction::from_args(&json!({"action": "speed", "preset": preset})).unwrap(),
+                NetAction::Speed {
+                    down_kbps: *down,
+                    up_kbps: *up
+                },
+                "{preset}"
+            );
+        }
+        assert_eq!(
+            NetAction::from_args(&json!({"action": "speed", "preset": "full"})).unwrap(),
+            NetAction::Speed {
+                down_kbps: 0,
+                up_kbps: 0
+            }
+        );
+        assert_eq!(
             NetAction::from_args(&json!({"action": "hostport", "port": 8081})).unwrap(),
             NetAction::HostPort {
                 port: 8081,
@@ -335,6 +464,22 @@ mod tests {
             (json!({"action": "delay", "loss_pct": 101}), "0..=100"),
             (json!({"action": "nope"}), "unknown action `nope`"),
             (
+                json!({"action": "speed", "down_kbps": 10_000_001}),
+                "0..=10000000",
+            ),
+            (
+                json!({"action": "speed", "preset": "wifi6"}),
+                "unknown speed preset `wifi6`",
+            ),
+            (
+                json!({"action": "speed", "preset": 3}),
+                "`preset` must be a string",
+            ),
+            (
+                json!({"action": "speed", "preset": "lte", "down_kbps": 1}),
+                "not both",
+            ),
+            (
                 json!({"action": "hostport", "port": 1, "on": "yes"}),
                 "`on` must be a boolean",
             ),
@@ -350,6 +495,14 @@ mod tests {
             (
                 json!({"action": "delay", "port": 9}),
                 "means nothing for action `delay`",
+            ),
+            (
+                json!({"action": "speed", "ms": 10}),
+                "means nothing for action `speed`",
+            ),
+            (
+                json!({"action": "offline", "down_kbps": 10}),
+                "means nothing for action `offline`",
             ),
         ] {
             let err = NetAction::from_args(&args).expect_err(&format!("must fail: {args}"));
@@ -382,6 +535,14 @@ mod tests {
             }
             .name(),
             "delay"
+        );
+        assert_eq!(
+            NetAction::Speed {
+                down_kbps: 1,
+                up_kbps: 0
+            }
+            .name(),
+            "speed"
         );
         assert_eq!(
             NetAction::HostPort { port: 1, on: false }.name(),

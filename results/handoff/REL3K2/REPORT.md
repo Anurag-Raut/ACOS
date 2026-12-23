@@ -1,12 +1,12 @@
 # REL3K2 (v0.3.0) — the last Back items: dialog/IME layering, MCP-on-ART, the red launch test
 
-Branch `rel3k2` off `rel-030` (`8cc9d8c0`), worktree
+Branch `rel3k2` off `rel-030` (`70e829fa`), worktree
 `.t3/worktrees/acos/t3-4fdffa58-8ad0395b820a231e`. All ART runs through
 `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh`; every build in
 `$WT/.cache/rel3k2-target` (release) with `CARGO_PROFILE_DEBUG=0`,
 `CARGO_INCREMENTAL=0`.
 
-Commits: `7da45fcb` (reply cap keeps the ladder), `bb2662dc` (back-layers
+Commits: `587d7391` (reply cap keeps the ladder), `69c85cbb` (back-layers
 fixture + scenario + this evidence).
 
 ## 1. Status
@@ -153,7 +153,7 @@ bytes because the Rust VM's blocked native call repeats the same 13,463-byte
 blocker text (java-tail + native-tail) on all five unproven rungs; cap step 3
 threw the ladder away with it.
 
-**Fix (`7da45fcb`, `crates/acos-protocol/src/reply.rs`):** the cap now bounds
+**Fix (`587d7391`, `crates/acos-protocol/src/reply.rs`):** the cap now bounds
 *content* before it drops *structure* — every string over `CAP_STRING_BYTES`
 keeps its head and line-aligned tail plus a marker with the byte counts; a
 repeat of an already-bounded string becomes a back-reference that keeps its

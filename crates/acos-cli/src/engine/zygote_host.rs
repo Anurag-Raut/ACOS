@@ -21,6 +21,7 @@
 //! The session wiring is in `engine/art.rs` (`ArtSession::start_with_zygote`,
 //! the reset branch); the reply fields are in [`reply_fields`].
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -42,10 +43,11 @@ pub const ENV_ZYGOTE_BUILD: &str = "ACOS_ART_ZYGOTE_BUILD";
 pub const ENV_ZYGOTE_ROOT: &str = "ACOS_ART_ZYGOTE_ROOT";
 /// `AF_UNIX`'s `sun_path`, **including** the terminating NUL.
 pub const SUN_PATH_MAX: usize = 108;
-/// The longest leaf a session launcher binds inside `<session>/sock` (`peer.sock`;
-/// the logd socket is `logdw`). Every session directory therefore has to leave
-/// room for this suffix in `sun_path`.
-const LONGEST_SOCKET_LEAF: &str = "/sock/peer.sock";
+/// The longest leaf a session launcher binds (`peer/peer.sock`; the
+/// shared `/dev/socket` leaves such as `logdw` and `dnsproxyd` are shorter).
+/// Every session directory therefore has to leave room for this suffix in
+/// `sun_path`.
+const LONGEST_SOCKET_LEAF: &str = "/peer/peer.sock";
 /// The longest `ZygoteKey::dir_name()` can be (5-digit dimension, 4-digit
 /// density, `report` insets, 16 hex of hash) and the widest tag a daemon can
 /// hand out in practice. Used only for the up-front root choice; `prepare`
@@ -110,7 +112,7 @@ impl ZygoteHost {
     /// The host for `acos serve`'s / `acos verify`'s artifact root.
     ///
     /// ZPROD5 (root cause of the ON arm's `argv 0` stall): a session directory
-    /// also holds the **sockets** (`<session>/sock/peer.sock`), because the
+    /// also holds the **sockets** (`<session>/peer/peer.sock`), because the
     /// forked zygote child bind-mounts `/sessions/<tag>/binds` — and an `AF_UNIX`
     /// `sun_path` is 108 bytes including its NUL. `acos verify`'s artifacts root
     /// is short (`out/<scenario>`), so the natural `<artifacts>/zygote` fit; the
@@ -363,12 +365,51 @@ impl ZygoteHost {
     where
         F: FnMut() -> Option<String>,
     {
+        let started = std::time::Instant::now();
         let mut keepers = self.lock();
         let keeper = keepers
             .keeper_mut(key)
             .ok_or_else(|| ZygoteError::Contract(format!("no keeper for tag {tag}")))?;
-        keeper.wait_contract_with(tag, timeout, peer_gone)?;
-        keeper.spawn(tag)
+        let mut peer_gone = peer_gone;
+        keeper.wait_argv_with(tag, timeout, &mut peer_gone)?;
+        let child = keeper.spawn(tag)?;
+        let dir = keeper.session_dir(tag);
+        let _ = fs::remove_file(dir.join("expected_pid.ack"));
+        acos_art::zygote_prod::write_expected_pid(&dir, child.host_pid)?;
+        // Wait for the session launcher to bind the keeper-confirmed child PID
+        // to its primary listener (it acknowledges in `expected_pid.ack`). The
+        // child's sandbox waits for `binds`, so publishing binds only after the
+        // acknowledgement guarantees the listener is bound before the app can
+        // connect.
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let ack_started = std::time::Instant::now();
+        loop {
+            if acos_art::zygote_prod::read_expected_pid_ack(&dir) == Some(child.host_pid) {
+                break;
+            }
+            if !keeper.alive() {
+                return Err(keeper.dead_reason().unwrap_or(ZygoteError::Contract(
+                    format!("the keeper died before binding expected pid for tag {tag}"),
+                )));
+            }
+            if let Some(reason) = peer_gone() {
+                return Err(ZygoteError::Contract(format!(
+                    "the session launcher did not bind expected pid {} for tag {tag}: {reason}",
+                    child.host_pid
+                )));
+            }
+            if ack_started.elapsed() >= remaining {
+                return Err(ZygoteError::AckTimeout {
+                    verb: "expected_pid".into(),
+                    tag,
+                    waited_ms: ack_started.elapsed().as_millis() as u64,
+                    tail: keeper.log_tail(20),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        keeper.publish_binds(tag)?;
+        Ok(child)
     }
 
     /// Kill one child's process group (§4.1: by group, never `cgroup.kill`).
@@ -501,7 +542,7 @@ fn max_root_len() -> usize {
         - 2
 }
 
-/// `Some(longest socket path)` when `<session>/sock/peer.sock` would not fit.
+/// `Some(longest socket path)` when `<session>/peer/peer.sock` would not fit.
 fn sun_path_overflow(session: &Path) -> Option<PathBuf> {
     let longest = session.join(LONGEST_SOCKET_LEAF.trim_start_matches('/'));
     if sunded_len(&longest) + 1 > SUN_PATH_MAX {
@@ -649,14 +690,26 @@ plan="$ACOS_ZYGOTE_PLAN_DIR"
 [ "$ACOS_ZYGOTE_PERSIST" = "1" ] || { echo "not persistent" >&2; exit 64; }
 echo "epoch=$$.1 boot_ms=13" > "$plan/ready"
 echo 2 > "$plan/zygote.pid"
-# The child pid a keeper hands out starts at its own pid, so a restarted
-# keeper (a new process) can never hand out the dead keeper's child pid.
-n=$$
+# A restarted keeper is a new process, so its live child PIDs can never match
+# the dead keeper's child PIDs.
 while read -r verb tag; do
   case "$verb" in
-    spawn) n=$((n+1)); echo "pid=$n" > "$plan/$tag/spawned"; echo "$n" > "$plan/$tag/pid" ;;
-    kill) p=$(cat "$plan/$tag/pid" 2>/dev/null); echo "status=0x9 pid=$p" > "$plan/$tag/reaped" ;;
-    exit) exit 0 ;;
+    spawn)
+      sh -c 'while kill -0 '"$$"' 2>/dev/null; do sleep 0.05; done' &
+      child=$!
+      echo "pid=$child" > "$plan/$tag/spawned"
+      echo "$child" > "$plan/$tag/pid"
+      ;;
+    kill)
+      p=$(cat "$plan/$tag/pid" 2>/dev/null)
+      [ -n "$p" ] && kill -9 "$p" 2>/dev/null
+      [ -n "$p" ] && wait "$p" 2>/dev/null
+      echo "status=0x9 pid=$p" > "$plan/$tag/reaped"
+      ;;
+    exit)
+      for p in $(cat "$plan"/*/pid 2>/dev/null); do kill -9 "$p" 2>/dev/null; done
+      exit 0
+      ;;
   esac
 done < "$plan/cmd"
 "#,
@@ -676,12 +729,85 @@ done < "$plan/cmd"
         }
     }
 
+    const TEST_PACKAGE: &str = "dev.acos.fixture.counter";
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     /// The session launcher publishes `<plan>/<tag>/argv` during its own launch;
-    /// the engine only waits for it (the mock launcher is this test).
+    /// the engine only waits for it (the mock launcher is this test). X1Z: it
+    /// also provisions the session's zygote app-data and writes `session.json`
+    /// before `argv`, exactly as the real launcher does.
     fn publish_argv(host: &ZygoteHost, key: &ZygoteKey, tag: u32) {
+        use std::os::unix::fs::DirBuilderExt;
         let dir = host.session_dir(key, tag);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("argv"), b"counter.apk out 5 activity\n").unwrap();
+        let app_data = acos_art::session_data::zygote_data_path(&key.dir_name(), tag).unwrap();
+        let storage = acos_art::session_data::storage_root_for(&app_data);
+        let _ = fs::remove_dir_all(&app_data);
+        let _ = fs::remove_dir_all(&storage);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&app_data)
+            .unwrap();
+        fs::write(
+            dir.join("session.json"),
+            serde_json::to_vec(&serde_json::json!({"package": TEST_PACKAGE})).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("argv"),
+            format!("/data/app/counter.apk\n{TEST_PACKAGE}\n/data/out/launch\n"),
+        )
+        .unwrap();
+        // The real session launcher watches `expected_pid` and writes the
+        // binding acknowledgement; this mock launcher does the same.
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let expected = dir.join("expected_pid");
+            let ack = dir.join("expected_pid.ack");
+            let ack_tmp = dir.join("expected_pid.ack.tmp");
+            for _ in 0..2500 {
+                if let Ok(text) = fs::read_to_string(&expected) {
+                    if let Ok(pid) = text.trim().parse::<u32>() {
+                        if pid > 0 {
+                            if let Ok(mut file) = fs::OpenOptions::new()
+                                .write(true)
+                                .create(true)
+                                .truncate(true)
+                                .mode(0o600)
+                                .open(&ack_tmp)
+                            {
+                                let _ = file.write_all(format!("{pid}\n").as_bytes());
+                                let _ = fs::rename(&ack_tmp, &ack);
+                            }
+                            return;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -695,6 +821,7 @@ done < "$plan/cmd"
     fn the_flag_off_default_touches_no_zygote() {
         // The product default: anything but `on` is the exec path. No keeper is
         // booted, no plan directory is created, no verb is ever sent.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let dir = scratch("flagoff");
         let previous = std::env::var(ENV_ZYGOTE).ok();
         std::env::set_var(ENV_ZYGOTE, "off");
@@ -750,6 +877,7 @@ done < "$plan/cmd"
     fn a_dead_keeper_is_a_zygote_dead_error_and_never_a_session() {
         // A keeper that dies before writing `ready`: the engine must fail closed
         // with the structured code and must not hand back anything runnable.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let dir = scratch("dead");
         let script = dir.join("dies.sh");
         fs::write(&script, "#!/bin/sh\nexit 7\n").unwrap();
@@ -788,10 +916,11 @@ done < "$plan/cmd"
     #[test]
     fn a_launcher_that_dies_before_argv_fails_fast_with_its_stderr() {
         // ZPROD5, the serve/daemon defect: the session launcher can die before it
-        // publishes `<plan>/<tag>/argv` (measured: `sock/peer.sock` past
+        // publishes `<plan>/<tag>/argv` (measured: `peer/peer.sock` past
         // `sun_path` under the bench's deep serve scratch). The contract wait must
         // report THAT, immediately, instead of a 180 s "keeper not responding"
         // timeout that says nothing about the launcher.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let dir = scratch("launcher-dead");
         let script = mock_keeper(&dir);
         let build = dir.join("zbuild");
@@ -859,10 +988,11 @@ done < "$plan/cmd"
 
     #[test]
     fn a_root_too_deep_for_sun_path_fails_closed_before_a_keeper_boots() {
-        // ZPROD5: `<session>/sock/peer.sock` is an AF_UNIX path. A root that
+        // ZPROD5: `<session>/peer/peer.sock` is an AF_UNIX path. A root that
         // cannot host it is refused *here*, by name and with the lengths, so no
         // keeper is booted and no launcher is asked to publish a contract it can
         // never satisfy.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let dir = scratch("sunpath");
         let script = mock_keeper(&dir);
         let build = dir.join("zbuild");
@@ -902,6 +1032,7 @@ done < "$plan/cmd"
         // the bench's serve scratch
         // (`…/r1-a/latency/sessions`) is not, so the plan tree moves to a short
         // runtime root instead of dying in the launcher.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let previous = std::env::var_os(ENV_ZYGOTE_ROOT);
         std::env::remove_var(ENV_ZYGOTE_ROOT);
         let deep = PathBuf::from("/home/somebody/a-fairly-long-worktree-name/.cache/h6")
@@ -952,7 +1083,9 @@ done < "$plan/cmd"
         // it dead fails structurally and says the session is *lost*. (2) The NEXT
         // request boots a NEW keeper with a NEW `zygote_boot_epoch` and reforks.
         // (3) The lost session is never re-pointed at the new epoch.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let dir = scratch("restart");
+        let _data = EnvGuard::set("ACOS_ART_DATA", dir.join("data"));
         let script = mock_keeper(&dir);
         let build = dir.join("zbuild");
         fs::create_dir_all(&build).unwrap();
@@ -1059,7 +1192,9 @@ done < "$plan/cmd"
     fn shutdown_all_leaves_no_keeper_and_no_child_behind() {
         // The acceptance "no keeper/child pid survives serve exit": serve
         // shutdown closes every keeper, and the keeper ends every child it forked.
+        let _env_guard = crate::engine::art::tests::art_bin_env_lock();
         let dir = scratch("shutdown");
+        let _data = EnvGuard::set("ACOS_ART_DATA", dir.join("data"));
         let script = mock_keeper(&dir);
         let build = dir.join("zbuild");
         fs::create_dir_all(&build).unwrap();

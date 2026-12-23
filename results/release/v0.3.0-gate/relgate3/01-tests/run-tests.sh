@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # RELGATE3 item 1: `cargo test --workspace --release --no-fail-fast` on the v0.3.0
-# RC (rel-030 HEAD c7962f71), split per crate group so no ART-lock acquisition
+# RC (rel-030 HEAD 8d10a291), split per crate group so no ART-lock acquisition
 # runs long (same method as RELGATE1). One shared run-exclusive acquisition per
 # crate; the pure-Rust crates run guarded only.
 set -uo pipefail

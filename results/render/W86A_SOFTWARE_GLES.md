@@ -5,7 +5,7 @@ a CPU-rasterised GLES2 subset behind a real EGL surface, wired so an
 `ANativeWindow`-backed EGL surface publishes frames into the compositor's
 `FrameStore` on `eglSwapBuffers`.
 
-Nothing was committed. Work was done in a clean worktree of `HEAD` (27c725e)
+Nothing was committed. Work was done in a clean worktree of `HEAD` (996ef4e)
 with `CARGO_TARGET_DIR=.cache/target-w86a`, then applied to the working tree
 after `git apply --check`.
 

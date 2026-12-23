@@ -383,7 +383,7 @@ fn assert_clean_after(run: &Run, data: &Path) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Guest exits 126 before it ever connects: missing Landlock plan (S6)
+// 1. Guest exits before it ever connects: missing Landlock plan (S6)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -393,8 +393,8 @@ fn guest_exits_before_milestone_returns_exit_code_and_cleans_up() {
     let data = seed_data("early-exit");
     let out = data.parent().unwrap().join("out");
     // A CC wrapper that deletes the plan *after* the guard blob is compiled is
-    // a faithful reproduction of S6's missing plan: the launcher wrote it, the
-    // guest's constructor finds no plan and exits 126 before connecting.
+    // a faithful reproduction of S6's missing plan. The sandbox binds each run's
+    // own plan over that file, so bwrap refuses to start the guest (exit 1).
     let wrapper = data.parent().unwrap().join("cc-delete-plan.sh");
     std::fs::write(
         &wrapper,
@@ -435,15 +435,14 @@ fn guest_exits_before_milestone_returns_exit_code_and_cleans_up() {
         "a dead guest needs its own outcome: {j}"
     );
     assert_eq!(
-        j["guest_exit"], 126,
-        "the guard's fail-closed exit code is the guest's: {j}"
+        j["guest_exit"], 1,
+        "the sandbox's fail-closed exit code is the guest's: {j}"
     );
     assert!(j["guest_signal"].is_null(), "{j}");
     assert_eq!(j["application_created"], false, "{j}");
-    let notes = j["notes"].to_string();
     assert!(
-        notes.contains("landlock=plan-missing"),
-        "the fail-closed reason must be in the structured notes: {notes}"
+        j.to_string().contains("landlock.plan"),
+        "the fail-closed reason must be in the result: {j}"
     );
 }
 

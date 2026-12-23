@@ -1,0 +1,145 @@
+# U2: rotate the foreground secondary process through its owned control channel.
+#
+# The primary app (proc-a) gets explicit rotate controls before and after the
+# secondary test, so the ordinary primary channel remains healthy. proc-a then
+# starts proc-b's activity in the second guest process. proc-b reports its own
+# pid and configuration geometry in both the visible tree and the guest log.
+# Rotating landscape must update the dimensions in that same pid; rotating back
+# must restore portrait, and finishing B returns to proc-a.
+version: 1
+name: orientation-secondary
+description: >-
+  Rotate the foreground secondary process to landscape and back, assert the new
+  configuration dimensions in the intended pid, and verify primary rotate
+  control before and after the secondary flow.
+app: fixtures/build/apps/proc-a.apk
+extra_apks:
+  - fixtures/build/apps/proc-b.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 300000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.proca/.ProcAActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: start_b, text: {exact: "Start B"}}
+      timeout_ms: 10000
+
+  # Primary control before the secondary test: landscape and back to portrait.
+  - rotate:
+      orientation: landscape
+
+  - wait_for:
+      selector: {id: start_b, text: {exact: "Start B"}}
+      timeout_ms: 20000
+
+  - rotate:
+      orientation: portrait
+
+  - wait_for:
+      selector: {id: start_b, text: {exact: "Start B"}}
+      timeout_ms: 20000
+
+  # Start the secondary process and assert its initial portrait geometry/pid.
+  - tap:
+      selector: {id: start_b}
+
+  - wait_for:
+      selector:
+        id: geometry
+        text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=411 h=842 pxw=1080 pxh=2209 rot=0 ori=port$'}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: finish}
+      text: {exact: "Finish B"}
+
+  - assert_text:
+      selector: {id: geometry}
+      text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=411 h=842 pxw=1080 pxh=2209 rot=0 ori=port$'}
+
+  - assert_log:
+      tag: AcosProcB
+      since_previous_step: false
+      timeout_ms: 20000
+      patterns:
+        - '^ACOSPROBE b geometry pid=[1-9][0-9]* same_pid=true w=411 h=842 pxw=1080 pxh=2209 rot=0 ori=port$'
+
+  # Secondary control: landscape must arrive in the same pid.
+  - rotate:
+      orientation: landscape
+
+  - wait_for:
+      selector:
+        id: geometry
+        text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: geometry}
+      text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'}
+
+  - assert_text:
+      selector: {id: finish}
+      text: {exact: "Finish B"}
+
+  - assert_log:
+      tag: AcosProcB
+      since_previous_step: false
+      timeout_ms: 20000
+      patterns:
+        - '^ACOSPROBE b geometry pid=[1-9][0-9]* same_pid=true w=914 h=411 pxw=2400 pxh=889 rot=1 ori=land$'
+
+  # Secondary control back to portrait.
+  - rotate:
+      orientation: portrait
+
+  - wait_for:
+      selector:
+        id: geometry
+        text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=411 h=914 pxw=1080 pxh=2209 rot=0 ori=port$'}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: geometry}
+      text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=411 h=914 pxw=1080 pxh=2209 rot=0 ori=port$'}
+
+  # Finish B and verify proc-a's result path still works.
+  - tap:
+      selector: {id: finish}
+
+  - wait_for:
+      selector: {id: start_b, text: {exact: "Start B"}}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "A result -1 from-b"}
+
+  # Primary control after the secondary test.
+  - rotate:
+      orientation: landscape
+
+  - wait_for:
+      selector: {id: start_b, text: {exact: "Start B"}}
+      timeout_ms: 20000
+
+  - assert_no_crash:
+      allow_anr: false

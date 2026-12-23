@@ -38,7 +38,7 @@ runs below.
 
 Two runs, each its own `run-exclusive.sh` acquisition
 (`tools/guarded.sh --mem 8G --time 400`), same binary
-(`.cache/dm5-wt-target/release/acos`, HEAD `5b043b5` + trace hunks):
+(`.cache/dm5-wt-target/release/acos`, HEAD `997d342` + trace hunks):
 
 | run | traces | n (fresh) | wall p50 | wall p95 | spread |
 |---|---|---:|---:|---:|---:|
@@ -217,7 +217,7 @@ ranks 5-8 as well, **≈17-18 ms**. Ranks 1-2 alone already take M5 from FAIL
 
 ```sh
 CARGO_TARGET_DIR=.cache/dm5-target cargo build --release -p acos-cli -p acos-art --offline
-git worktree add --detach .cache/dm5-wt 5b043b5        # + the DM5 trace hunks + the surface_client patch
+git worktree add --detach .cache/dm5-wt 997d342        # + the DM5 trace hunks + the surface_client patch
 cd .cache/dm5-wt && CARGO_TARGET_DIR=…/.cache/dm5-wt-target cargo build --release -p acos-cli -p acos-art --offline
 
 # A: reference, traces off (reproduces W57 80.08 ms)

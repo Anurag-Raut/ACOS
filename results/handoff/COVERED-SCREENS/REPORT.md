@@ -13,7 +13,7 @@
 | Docs / schemas | `docs/AGENT_GUIDE.md` workflow topic updated; `docs/AGENT_API.md` occlusion/assertion contract added; generated `crates/acos-protocol/schema/ui-tree.json` refreshed |
 | Review round | All 10 findings addressed and tested; pushed on `v080/covered-screens` |
 
-## Review round (fc2d83efb) fixes
+## Review round (820696bcf) fixes
 
 | # | Finding | Result |
 |---|---|---|
@@ -28,11 +28,11 @@
 | 9 | Virtual child occluded flag when not visible | Fixed: `occluded:true` emitted only when `visible` too. |
 | 10 | `occluded_hidden` field description | Fixed: MCP descriptors and docs state it is the raw occluded node count including when `include_occluded:true`. |
 
-### Assertion tests failing on fc2d83efb
+### Assertion tests failing on 820696bcf
 
 - `assert_not_visible_fails_when_a_visible_match_sits_above_an_occluded_one` and `assert_state_visible_false_fails_when_a_visible_match_sits_above_an_occluded_one` (unit tests) fail on the old first-match `locate_including_invisible` logic.
 - `passing_not_visible_and_state_on_an_occluded_node_report_occluded` verifies `occluded:true` and message on occluded passes.
-- Running the new scenarios against an old `fc2d83efb` build:
+- Running the new scenarios against an old `820696bcf` build:
   - `covered-screens-rounded-card`, `covered-screens-clip-parent`, `covered-screens-alpha-animation`, `covered-screens-surface` fail on old with `ELEMENT_OFFSCREEN` (the old code wrongly marked the corner/covered target occluded).
   - `negative/covered-screens-stacked-close` and `negative/covered-screens-stacked-close-state` fail on old as negative scenarios: old assertions pass incorrectly (INTERNAL: expected `ASSERTION_FAILED`).
 
@@ -65,7 +65,7 @@ The large-tree difference is within run-to-run variance (repeat medians 205–21
 
 ## Root cause and fix for the `theme-backstack` regression
 
-- Compared the base `e18b3bc2d` and branch runs step by step: both use strict settle (`strict-event`), all step settle records match, and `theme-backstack` trees contain zero occluded nodes, so content-settle hashing and selector skipping were not the cause.
+- Compared the base `0e4050b47` and branch runs step by step: both use strict settle (`strict-event`), all step settle records match, and `theme-backstack` trees contain zero occluded nodes, so content-settle hashing and selector skipping were not the cause.
 - The differing artifact was the activity relaunch order in logcat. Passing order is:
   `Main.onDestroy -> Main.onCreate -> Main.restored -> Second.onPause/onStop/onDestroy -> Second.onCreate -> Second.received`.
   Failing order recreated `Second` first, putting `Main.restored` after `Second.onCreate`.

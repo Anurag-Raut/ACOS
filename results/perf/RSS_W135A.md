@@ -1,7 +1,7 @@
 # W135-A — launch anonymous-allocation cuts (transient boot-cache buffers)
 
 **Status:** implemented, measured, honest on the peak-RSS result. Clean worktree
-of `5a5dc2f` (HEAD), `CARGO_TARGET_DIR=.cache/target-w135a`,
+of `0827494` (HEAD), `CARGO_TARGET_DIR=.cache/target-w135a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `tools/guarded.sh`, release build, real corelib,
 fixture `fixtures/build/apps/counter.apk`, warm on-disk boot cache. No commit.
 
@@ -42,7 +42,7 @@ warm cache with an identical `ACOS_*` environment (the snapshot `property_hash`
 mixes every `ACOS_*` var, so cross-binary cache sharing is invalid — this was
 also why an early interleaved A/B was discarded).
 
-| metric (warm, p50) | before (5a5dc2f) | W135-A | Δ |
+| metric (warm, p50) | before (0827494) | W135-A | Δ |
 |---|---:|---:|---:|
 | peak RSS (`VmHWM`) | 561.7 MiB | 563.9 MiB | +2.2 MiB (within the 560–620 MiB run spread) |
 | steady RSS after launch (`ACOS_PROFILE` `rss_bytes`) | 621.4 MiB | 618.2 MiB | **−3.2 MiB** |
@@ -88,7 +88,7 @@ to persist `activity_thread` in the framed payload and drop the throwaway
 restore (no payload-format version bump is needed only if the field is appended
 behind a new `CACHE_FORMAT_VERSION`).
 
-## 4. Acceptance evidence (clean worktree `5a5dc2f` + W135-A, release)
+## 4. Acceptance evidence (clean worktree `0827494` + W135-A, release)
 
 | gate | result |
 |---|---|

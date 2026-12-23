@@ -33,9 +33,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/home/user/Android/Sdk}}"
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 ADB="$SDK/platform-tools/adb"
-SERIAL="${ACOS_DEVICE_SERIAL:-PHONE_SERIAL}"
+SERIAL="${ACOS_DEVICE_SERIAL:?set ACOS_DEVICE_SERIAL to the adb serial}"
 OUT_ROOT="${ACOS_DEVICE_REFERENCE_DIR:-$ROOT/fixtures/reference-device}"
 APPS_DIR="${ACOS_APPS_DIR:-$ROOT/fixtures/build/apps}"
 SCENARIO_DIR="${ACOS_SCENARIO_DIR:-$ROOT/scenarios}"

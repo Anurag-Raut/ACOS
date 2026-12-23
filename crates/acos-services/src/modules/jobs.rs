@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use acos_parcel::BinderId;
@@ -1057,9 +1058,13 @@ fn alarm_type_name(kind: i32) -> &'static str {
     }
 }
 
-fn clock_now_ms(alarm_kind: i32) -> i64 {
+/// The app's clock for `alarm_kind`: RTC alarms follow the guest wall clock
+/// (`system.time` offset included), elapsed alarms the monotonic one.
+fn clock_now_ms(alarm_kind: i32, guest_clock_offset_ms: i64) -> i64 {
     if alarm_kind == RTC_WAKEUP || alarm_kind == 1 {
-        i64::try_from(crate::intents::now_ms()).unwrap_or(i64::MAX)
+        i64::try_from(crate::intents::now_ms())
+            .unwrap_or(i64::MAX)
+            .saturating_add(guest_clock_offset_ms)
     } else {
         crate::sensors::now_ns() / 1_000_000
     }
@@ -1127,8 +1132,8 @@ fn job_to_json(
     })
 }
 
-fn alarm_to_json(alarm: &AlarmRecord) -> Value {
-    let now_ms = clock_now_ms(alarm.kind);
+fn alarm_to_json(alarm: &AlarmRecord, guest_clock_offset_ms: i64) -> Value {
+    let now_ms = clock_now_ms(alarm.kind, guest_clock_offset_ms);
     json!({
         "alarm_id": alarm.seq,
         "package": alarm.package,
@@ -1346,12 +1351,13 @@ impl Module for JobsModule {
                     Vec::new()
                 };
                 let alarms = if matches!(kind, "all" | "alarms") {
+                    let clock_offset = host.guest_clock_offset_ms().load(Ordering::Relaxed);
                     let guard = state.alarms.lock().unwrap_or_else(PoisonError::into_inner);
                     guard
                         .alarms
                         .iter()
                         .filter(|a| package.is_none_or(|p| a.package == p))
-                        .map(alarm_to_json)
+                        .map(|a| alarm_to_json(a, clock_offset))
                         .collect::<Vec<_>>()
                 } else {
                     Vec::new()
@@ -1492,7 +1498,10 @@ impl Module for JobsModule {
                         }
                     }
                 };
-                let now_ms = clock_now_ms(target.kind);
+                let now_ms = clock_now_ms(
+                    target.kind,
+                    host.guest_clock_offset_ms().load(Ordering::Relaxed),
+                );
                 let early_by_ms = target.trigger_at_ms.saturating_sub(now_ms).max(0);
                 let due = now_ms >= target.trigger_at_ms;
                 let early = early_by_ms > 0;
@@ -2255,7 +2264,7 @@ mod tests {
             clock_deliveries.len()
         );
 
-        let elapsed_now = clock_now_ms(ELAPSED_REALTIME);
+        let elapsed_now = clock_now_ms(ELAPSED_REALTIME, 0);
         let past_sender =
             make_broadcast_sender(&mut host, &pkg, 12, FLAG_IMMUTABLE, "dev.acos.ALARM_FIRE");
         transact_set_alarm(
@@ -2343,6 +2352,63 @@ mod tests {
         assert!(matches!(ambiguous, ServiceError::ModuleRejected { .. }));
     }
 
+    /// `system.time` moves the app's wall clock: an RTC alarm is due by that
+    /// clock, an elapsed-realtime alarm is not affected.
+    #[test]
+    fn rtc_alarms_are_due_by_the_shifted_guest_clock() {
+        const HOUR: i64 = 3_600_000;
+        let (mut host, mut registry, pkg, _uid) = installed_host_and_registry();
+        let _uid = CallingUidGuard::set(_uid as u32);
+        registry
+            .attach_live(
+                &mut host,
+                MODULE_ID,
+                Profile::Scripted,
+                &ModuleConfig::default(),
+            )
+            .expect("attach");
+        let trigger = i64::try_from(crate::intents::now_ms()).unwrap() + HOUR;
+        let rtc = make_broadcast_sender(&mut host, &pkg, 21, FLAG_IMMUTABLE, "dev.acos.RTC");
+        transact_set_alarm(
+            &mut host, &pkg, RTC_WAKEUP, trigger, HOUR, Some(rtc), None, None, None,
+        );
+        let elapsed = make_broadcast_sender(&mut host, &pkg, 22, FLAG_IMMUTABLE, "dev.acos.EL");
+        let elapsed_trigger = clock_now_ms(ELAPSED_REALTIME, 0) + HOUR;
+        transact_set_alarm(
+            &mut host, &pkg, ELAPSED_REALTIME, elapsed_trigger, 0, Some(elapsed), None, None, None,
+        );
+        let mut due = |host: &mut ServiceHost| {
+            let list = registry
+                .control(host, MODULE_ID, "list", &json!({ "kind": "alarms" }))
+                .unwrap();
+            let due = |kind: &str| {
+                let alarms = list["alarms"].as_array().unwrap();
+                let alarm = alarms.iter().find(|a| a["type"] == kind).unwrap();
+                (alarm["due"].as_bool().unwrap(), alarm["alarm_id"].clone())
+            };
+            (due("RTC_WAKEUP"), due("ELAPSED_REALTIME"))
+        };
+        let ((rtc_due, rtc_id), (elapsed_due, _)) = due(&mut host);
+        assert!(!rtc_due && !elapsed_due);
+
+        host.guest_clock_offset_ms()
+            .store(2 * HOUR + HOUR / 2, Ordering::Relaxed);
+        let ((rtc_due, _), (elapsed_due, _)) = due(&mut host);
+        assert!(rtc_due, "due by the app's clock");
+        assert!(!elapsed_due, "monotonic clocks are not shifted");
+
+        let fired = registry
+            .control(&mut host, MODULE_ID, "fire", &json!({ "alarm_id": rtc_id }))
+            .expect("fire");
+        assert_eq!(fired["due"], true);
+        assert_eq!(fired["early_by_ms"], 0);
+        assert_eq!(
+            fired["next_trigger_at_ms"],
+            trigger + 2 * HOUR,
+            "the repeating alarm re-arms after the app's now, not the Host's"
+        );
+    }
+
     #[test]
     fn fire_listener_alarm_dispatches_do_alarm_handles_completion_and_cleans_up_node() {
         let (mut host, mut registry, pkg, uid) = installed_host_and_registry();
@@ -2357,7 +2423,7 @@ mod tests {
             .expect("attach");
 
         let listener = BinderId(crate::host::GUEST_BINDER_TAG | 0x99);
-        let trigger = clock_now_ms(ELAPSED_REALTIME) + 60_000;
+        let trigger = clock_now_ms(ELAPSED_REALTIME, 0) + 60_000;
         transact_set_alarm(
             &mut host,
             &pkg,
@@ -2532,7 +2598,7 @@ mod tests {
             &mut host,
             &pkg,
             ELAPSED_REALTIME,
-            clock_now_ms(ELAPSED_REALTIME) + 30_000,
+            clock_now_ms(ELAPSED_REALTIME, 0) + 30_000,
             0,
             None,
             Some(listener),
@@ -2608,7 +2674,7 @@ mod tests {
             &mut host,
             &pkg,
             ELAPSED_REALTIME,
-            clock_now_ms(ELAPSED_REALTIME) + 30_000,
+            clock_now_ms(ELAPSED_REALTIME, 0) + 30_000,
             0,
             None,
             Some(listener),
@@ -2676,7 +2742,7 @@ mod tests {
             &mut host,
             &pkg,
             ELAPSED_REALTIME,
-            clock_now_ms(ELAPSED_REALTIME) + 30_000,
+            clock_now_ms(ELAPSED_REALTIME, 0) + 30_000,
             0,
             None,
             Some(listener),
@@ -2720,7 +2786,7 @@ mod tests {
             &mut host,
             &pkg,
             ELAPSED_REALTIME,
-            clock_now_ms(ELAPSED_REALTIME) + 30_000,
+            clock_now_ms(ELAPSED_REALTIME, 0) + 30_000,
             0,
             None,
             Some(listener),
@@ -4658,6 +4724,7 @@ mod tests {
             level: 10,
             idle: false,
             storage_low: true,
+            low: true,
             ..BatteryState::default()
         };
         let e_bat_unsat = evaluate_job_constraints(

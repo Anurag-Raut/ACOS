@@ -22,7 +22,7 @@ tested.
 
 ## 2. What was done
 
-**Released: v0.2.2** (origin main `546e7b38`, tag `v0.2.2`, installed in
+**Released: v0.2.2** (origin main `be91048c`, tag `v0.2.2`, installed in
 `~/.local`, MCP registered and connected). Notes: `results/release/v0.2.2-NOTES.md`.
 Verified by: build, all 15 gates (positives pass, negatives fail as intended),
 RefApp 5+5 scenarios, and counter / refapp / refapp-search MCP smokes from a fresh
@@ -55,13 +55,13 @@ action replies from that list are already fixed in v0.2.2.
 Branch `int-022`, worktree `.cache/wt-int`, two commits on top of main, not pushed,
 not tagged, not installed:
 
-- `3fcc5db4` live view: a viewer that attaches to an idle screen is sent the
+- `0bc34c19` live view: a viewer that attaches to an idle screen is sent the
   current frame. Root cause: the encoder only sends a frame whose `seq` is newer
   than the last one it sent, so a viewer opening an unchanged screen saw black.
   Fix resets the last-encoded seq on attach. Regression test
   `a_viewer_that_arrives_on_an_idle_screen_still_gets_the_current_frame` fails
   without the fix; live check: every visit to an idle RefApp session got a frame.
-- `a54a7cef` release: 0.2.3 bump + `results/release/v0.2.3-NOTES.md`.
+- `0ec7b6b0` release: 0.2.3 bump + `results/release/v0.2.3-NOTES.md`.
 
 The owner said not to ship this as its own patch. Keep both commits; fold them
 into the next themed release (they are a real root-cause fix, not a patch).
@@ -74,7 +74,7 @@ settle `probe-floor`), which needs investigation.
 
 ## 4. Unmerged branches (from before this session's release)
 
-- `art-back-1` (`.cache/wt-rot7`, `eb74880e`): ROT8b, the Back-navigation fixes
+- `art-back-1` (`.cache/wt-rot7`, `76329a2e`): ROT8b, the Back-navigation fixes
   (`task_finished` false-pass, `onSaveInstanceState` negative, stale PNG rebind).
   Two files have uncommitted edits (`atms.rs`, `rot8b_task_finished.rs`). ROT9
   (layer pool) not started. Needs its own full verification before merge.

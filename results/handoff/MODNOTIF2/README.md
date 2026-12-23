@@ -1,6 +1,6 @@
 # MODNOTIF2 — service layers for notifications and permissions (PARTIAL)
 
-Branch `modnotif2` from `modnotif` (ee2d2bbf), 2026-11-16. Scope per the brief: **option C** of
+Branch `modnotif2` from `modnotif` (21969c11), 2026-11-16. Scope per the brief: **option C** of
 the ADR-0029 amendment (the service layers), no window/dialog/shade UI.
 
 | Item | State |
@@ -11,7 +11,7 @@ the ADR-0029 amendment (the service layers), no window/dialog/shade UI.
 | 1. `notifications` module (channels, notify/cancel, POST_NOTIFICATIONS gating, FGS notifications, posted notifications with title/text/actions/channel/PendingIntent handles, control ops list/tap/action/dismiss) | **NOT BUILT** — blocked on two pieces of decoding/dispatch work that are named below with their exact next step |
 | 4b. fixture `notif-perm-probe` + scenarios + real ART run | **NOT BUILT** (depends on item 1 for the notification arms) |
 
-Commits: `4a27bdb0` (item 3 + item 2 + tests), `e0623cac` (conformance + ADR note + `String[]`
+Commits: `1ba7f3fc` (item 3 + item 2 + tests), `4c99550b` (conformance + ADR note + `String[]`
 extras in the AMS bridge).
 
 ## 1. What was wrong before (root causes, not symptoms)

@@ -3,7 +3,7 @@
 **Question:** `crates/acos-runtime/tests/pms.rs::pms_java_app_info_matches_the_reference_capture`
 reported `app.flags=536870912` (0x2000_0000, `ApplicationInfo.FLAG_HARDWARE_ACCELERATED`)
 while the committed golden `crates/acos-runtime/tests/data/pms_hello_views.golden`
-expected `0`. W133-A (`21a633e`) set the flag unconditionally; the golden predates it.
+expected `0`. W133-A (`25051c8`) set the flag unconditionally; the golden predates it.
 Which side is the real-device truth?
 
 **Verdict: the flag is correct; the golden was the wrong side.** The code now derives the

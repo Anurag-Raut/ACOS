@@ -1,9 +1,9 @@
 # RELGATE3 — v0.3.0 FINAL gate rerun (correctness + timing, one pass)
 
 Worktree `/home/user/.t3/worktrees/acos/t3-7a2f4ca5-3dab9ee7edba13ab`, branch
-`relgate3` from `rel-030` HEAD **`c7962f714a325faadcf37d87ad31eb44f30ddf9d`**
-(the v0.3.0 RC = RELGATE1 correctness evidence + GATEFIX `8f8919f4` (launch
-first-frame wait) + LOOPERWAKE `381ec7ad` + **PERF4** (M8 tap→settled fix)).
+`relgate3` from `rel-030` HEAD **`8d10a291ad0e16f047dd29a9a372f1d35f83d21a`**
+(the v0.3.0 RC = RELGATE1 correctness evidence + GATEFIX `a595bc89` (launch
+first-frame wait) + LOOPERWAKE `416d5601` + **PERF4** (M8 tap→settled fix)).
 **No product code was changed by this pass**; this directory is evidence only.
 
 This rerun exists because RELGATE2 (`..gate/timing/README.md`) *failed* the
@@ -125,7 +125,7 @@ output), `ab-compare.json`, `table.md`.
 | arm | source | version | `acos` sha256 |
 |---|---|---|---|
 | A | tag `v0.2.2` (`ce14b888`), `git archive` → `.cache/rg3/v022-src`, own target dir | `acos 0.2.2` | `7bac4e0c281fde0f…` |
-| B | `rel-030` HEAD `c7962f71` in this worktree (`.cache/rg3-target`) | `acos 0.3.0` | `006c5ac02707d224…` |
+| B | `rel-030` HEAD `8d10a291` in this worktree (`.cache/rg3-target`) | `acos 0.3.0` | `006c5ac02707d224…` |
 
 (Arm identity is the version string + binary sha. The merged JSON's `commit` field
 names this worktree's HEAD for both arms because `--merge` reads the repo, not the

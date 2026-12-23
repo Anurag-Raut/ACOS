@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use acos_aidl::MethodInfo;
 use acos_apk::manifest::DeclaredPermission;
 use acos_parcel::Parcel;
+use sha2::{Digest, Sha256};
 
 /// The parsed `<meta-data>` model, re-exported so a crate that only depends on
 /// `acos-services` (the ART launcher building the guest's `ProviderInfo`s) can
@@ -157,6 +158,14 @@ pub const FIXTURE_USER: i32 = 0;
 #[must_use]
 pub fn is_application_uid(uid: u32) -> bool {
     (FIRST_APPLICATION_UID..=LAST_APPLICATION_UID).contains(&uid)
+}
+
+fn pms_bad_request(method: &str, detail: impl Into<String>) -> ServiceError {
+    ServiceError::BadRequest {
+        interface: "android.content.pm.IPackageManager".into(),
+        method: method.into(),
+        detail: detail.into(),
+    }
 }
 
 /// Typed `ApplicationInfo` values ACOS serves.
@@ -925,6 +934,8 @@ pub struct PackageInfo {
     pub signature_scheme: i32,
 }
 
+/// `PackageManager.GET_SIGNATURES`.
+pub const GET_SIGNATURES: i64 = 0x0000_0040;
 /// `PackageManager.GET_SIGNING_CERTIFICATES`.
 pub const GET_SIGNING_CERTIFICATES: i64 = 0x0800_0000;
 /// `PackageManager.SIGNATURE_MATCH`.
@@ -1314,6 +1325,12 @@ pub struct InstalledPackage {
     pub installer_package: Option<String>,
     /// `sourceDir` the state was built from.
     pub apk_path: PathBuf,
+    /// SHA-256 of the exact APK bytes used to build this record. Set only for
+    /// the microG package names ([`crate::modules::gms::is_microg_package`]),
+    /// whose identity checks are the only consumer: hashing every APK slows
+    /// each launch in proportion to APK size. `None` never matches a verified
+    /// identity, so those checks fail closed.
+    pub file_sha256: Option<[u8; 32]>,
     /// The reduced manifest (`ams::PackageRecord`): the intent filters the
     /// package declared. `queryIntentActivities`/`resolveIntent` match against
     /// this table, the same one ATMS resolves `startActivity` with.
@@ -1328,6 +1345,10 @@ impl InstalledPackage {
         let manifest = apk
             .manifest()
             .map_err(|e| ServiceError::Internal(format!("manifest: {e}")))?;
+        // Hash the held bytes now. A later re-read of `path` could see a
+        // replaced file.
+        let file_sha256 = crate::modules::gms::is_microg_package(&manifest.package)
+            .then(|| Sha256::digest(apk.raw_bytes()).into());
         let app = AppInfo::from_manifest(&manifest, path, uid);
         let activities = manifest
             .activities
@@ -1339,7 +1360,7 @@ impl InstalledPackage {
                     package_name: manifest.package.clone(),
                     launch_mode: launch_mode_code(c.launch_mode.as_deref()),
                     flags: 0x200, // ActivityInfo.FLAG_HARDWARE_ACCELERATED (API default, targetSdk >= 14)
-                    theme: 0,
+                    theme: c.theme.unwrap_or(0) as i32,
                     label_res: label.res,
                     non_localized_label: label.literal,
                     exported: c.exported.unwrap_or(false),
@@ -1420,7 +1441,11 @@ impl InstalledPackage {
                 .cloned()
                 .collect()
         } else {
-            requested_permissions.clone()
+            requested_permissions
+                .iter()
+                .filter(|p| *p != crate::modules::gms::SEND_PERMISSION)
+                .cloned()
+                .collect()
         };
         let version_code = manifest.version_code.unwrap_or(1) as i32;
         let version_name = manifest
@@ -1449,7 +1474,77 @@ impl InstalledPackage {
             declared_permissions: manifest.permissions.clone(),
             installer_package: None,
             apk_path: path.to_path_buf(),
+            file_sha256,
             manifest: crate::ams::PackageRecord::from_manifest(&manifest, uid),
+        })
+    }
+
+    /// Build the synthetic host-owned package record (`com.google.android.gms`).
+    ///
+    /// The record carries the synthetic manifest's service declaration, the
+    /// SEND permission request and grant, no APK path and no signatures.
+    pub fn from_synthetic_manifest(
+        manifest: &acos_apk::manifest::Manifest,
+        uid: i32,
+    ) -> Result<Self> {
+        let path = Path::new("");
+        let app = AppInfo::from_manifest(manifest, path, uid);
+        let requested_permissions: Vec<String> = manifest
+            .uses_permissions
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let services: Vec<ServiceInfo> = manifest
+            .services
+            .iter()
+            .map(|c| {
+                let name = acos_apk::manifest::fq_name(&manifest.package, &c.name);
+                let process = c
+                    .process
+                    .clone()
+                    .unwrap_or_else(|| manifest.package.clone());
+                ServiceInfo {
+                    name,
+                    package_name: manifest.package.clone(),
+                    process_name: process,
+                    permission: c.permission.clone().unwrap_or_default(),
+                    exported: c.exported.unwrap_or(false),
+                    enabled: c.enabled.unwrap_or(true),
+                    flags: 0,
+                    foreground_service_type: c.foreground_service_type.unwrap_or(0),
+                    meta_data: c.meta_data.clone(),
+                }
+            })
+            .collect();
+        let version_code = manifest.version_code.unwrap_or(1) as i32;
+        let version_name = manifest
+            .version_name
+            .clone()
+            .unwrap_or_else(|| "1.0".into());
+        let package = PackageInfo {
+            package_name: app.package_name.clone(),
+            version_code,
+            version_name,
+            application: app.clone(),
+            activities: Vec::new(),
+            requested_permissions: requested_permissions.clone(),
+            first_install_time: 0,
+            last_update_time: 0,
+            signatures: Vec::new(),
+            signature_scheme: 0,
+        };
+        Ok(Self {
+            app,
+            package,
+            providers: Vec::new(),
+            services,
+            app_enabled: manifest.application.enabled.unwrap_or(true),
+            granted_permissions: requested_permissions,
+            declared_permissions: manifest.permissions.clone(),
+            installer_package: None,
+            apk_path: PathBuf::new(),
+            file_sha256: None,
+            manifest: crate::ams::PackageRecord::from_manifest(manifest, uid),
         })
     }
 
@@ -1479,6 +1574,79 @@ impl InstalledPackage {
             app.native_library_dir = guest.to_string();
         }
     }
+}
+
+/// Require an already-installed package record to carry the exact verified
+/// microG identity: same exact APK bytes recorded at install, same single
+/// stored signing certificate, and same UID. A reopened file at the old path
+/// must never authorize a different installed record.
+fn verify_installed_microg_record(
+    record: &InstalledPackage,
+    verified: &MicrogVerifiedPackage,
+) -> std::result::Result<(), String> {
+    if record.app.uid != verified.uid {
+        return Err(format!(
+            "microG package {} uid changed before activation (installed {} != verified {})",
+            verified.package, record.app.uid, verified.uid
+        ));
+    }
+    if record.file_sha256 != Some(verified.file_sha256) {
+        return Err(format!(
+            "installed microG APK {} record bytes do not match verified identity (sha256 {} != {})",
+            verified.package,
+            record
+                .file_sha256
+                .map_or_else(|| "none".to_string(), |digest| crate::modules::gms::hex_encode(&digest)),
+            crate::modules::gms::hex_encode(&verified.file_sha256)
+        ));
+    }
+    match record.package.signatures.as_slice() {
+        [certificate] => {
+            let digest: [u8; 32] = Sha256::digest(certificate).into();
+            if digest != verified.signer_sha256 {
+                return Err(format!(
+                    "installed microG APK {} stored certificate does not match verified signer (sha256 {} != {})",
+                    verified.package,
+                    crate::modules::gms::hex_encode(&digest),
+                    crate::modules::gms::hex_encode(&verified.signer_sha256)
+                ));
+            }
+        }
+        signatures => {
+            return Err(format!(
+                "installed microG APK {} must carry one stored certificate, found {}",
+                verified.package,
+                signatures.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One microG APK verified against the pinned release identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrogVerifiedPackage {
+    pub package: String,
+    pub uid: i32,
+    pub file_sha256: [u8; 32],
+    pub signer_sha256: [u8; 32],
+    pub location_permissions: Vec<String>,
+    pub broker_permissions: Vec<String>,
+}
+
+/// Staged microG pair whose exact bytes must be installed before activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrogPending {
+    pub identities: Vec<crate::modules::gms::MicrogApkIdentity>,
+    pub verified: Vec<MicrogVerifiedPackage>,
+}
+
+/// Active microG identity verification and the grants it added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicrogActivation {
+    pub packages: Vec<MicrogVerifiedPackage>,
+    /// Prior location-permission grant state per package, restored on detach.
+    pub prior_location_grants: Vec<(String, Vec<String>)>,
 }
 
 /// The installed-package table of one session.
@@ -1514,6 +1682,10 @@ pub struct PmsState {
     /// `None` in a bare state machine; nothing is recorded then.
     pub prompts:
         Option<std::sync::Arc<std::sync::Mutex<crate::capability_prompts::CapabilityPromptState>>>,
+    /// Staged microG pair waiting for exact installed bytes.
+    pub microg_pending: Option<MicrogPending>,
+    /// Verified active microG pair and its prior location-grant state.
+    pub microg_active: Option<MicrogActivation>,
 }
 
 impl PmsState {
@@ -1555,6 +1727,7 @@ impl PmsState {
                 exported: true,
                 launch_mode: 0,
                 filters: Vec::new(),
+                permission: None,
             }],
             ..crate::ams::PackageRecord::default()
         };
@@ -1570,6 +1743,7 @@ impl PmsState {
                 declared_permissions: Vec::new(),
                 installer_package: None,
                 apk_path: apk,
+                file_sha256: None,
                 manifest,
             }],
             primary: 0,
@@ -1579,6 +1753,8 @@ impl PmsState {
             dex_loads: Vec::new(),
             component_settings: Vec::new(),
             prompts: None,
+            microg_pending: None,
+            microg_active: None,
         }
     }
 
@@ -1660,6 +1836,8 @@ impl PmsState {
             dex_loads: Vec::new(),
             component_settings: Vec::new(),
             prompts: None,
+            microg_pending: None,
+            microg_active: None,
         })
     }
 
@@ -1667,6 +1845,294 @@ impl PmsState {
     /// `path`). PERF-REL3c: a launch reads its source APK once.
     pub fn from_opened(path: impl AsRef<Path>, apk: &acos_apk::Apk) -> Result<Self> {
         Self::from_opened_with_uid(path, apk, FIXTURE_UID)
+    }
+
+    /// The approved fake certificate DER to return for `record` under `flags`.
+    /// Returns `None` unless microG is active with both verified packages
+    /// installed at their verified uids and release signer, the caller is the
+    /// authenticated primary test UID, the target is one of the active pair,
+    /// and the caller requested signing flags. Stored records never change.
+    fn microg_reply_signature(
+        &self,
+        record: &InstalledPackage,
+        flags: i64,
+    ) -> Option<&'static [u8]> {
+        if flags & (GET_SIGNATURES | GET_SIGNING_CERTIFICATES) == 0 {
+            return None;
+        }
+        let primary_uid = u32::try_from(self.primary().app.uid)
+            .ok()
+            .filter(|uid| *uid != 0)?;
+        if acos_parcel::calling_uid() != primary_uid {
+            return None;
+        }
+        let active = self.microg_active.as_ref()?;
+        if self.microg_pending.is_some() || active.packages.len() != 2 {
+            return None;
+        }
+        let fake = crate::modules::gms::approved_microg_fake_signature_der()?;
+        let name = record.package.package_name.as_str();
+        if !crate::modules::gms::is_microg_package(name) {
+            return None;
+        }
+        for expected in [
+            crate::modules::gms::SYNTHETIC_PACKAGE,
+            crate::modules::gms::VENDING_PACKAGE,
+        ] {
+            let verified = active
+                .packages
+                .iter()
+                .find(|package| package.package == expected)?;
+            if !crate::modules::gms::is_microg_release_signer(&verified.signer_sha256) {
+                return None;
+            }
+            let installed = self
+                .packages
+                .iter()
+                .find(|package| package.package.package_name == expected)?;
+            if installed.app.uid != verified.uid {
+                return None;
+            }
+            if installed.file_sha256 != Some(verified.file_sha256) {
+                return None;
+            }
+            let [certificate] = installed.package.signatures.as_slice() else {
+                return None;
+            };
+            let digest: [u8; 32] = Sha256::digest(certificate).into();
+            if digest != verified.signer_sha256 {
+                return None;
+            }
+        }
+        let verified = active
+            .packages
+            .iter()
+            .find(|package| package.package == name)?;
+        let installed = self
+            .packages
+            .iter()
+            .find(|package| package.package.package_name == name)?;
+        if installed.app.uid != verified.uid || installed.file_sha256 != Some(verified.file_sha256) {
+            return None;
+        }
+        Some(fake)
+    }
+
+    fn package_info_for_reply(&self, record: &InstalledPackage, flags: i64) -> Parcelable {
+        let mut package = record.package.clone();
+        if let Some(fake) = self.microg_reply_signature(record, flags) {
+            package.signatures = vec![fake.to_vec()];
+        }
+        package.to_parcelable_with_flags(flags)
+    }
+
+    /// Inspect the verified microG pair for this session. Installed packages
+    /// must open the exact inspected bytes; activation is immediate only when
+    /// both packages are already installed and verified, otherwise it waits
+    /// for `install_extra_with`.
+    pub fn prepare_microg(
+        &mut self,
+        identities: Vec<crate::modules::gms::MicrogApkIdentity>,
+    ) -> Result<()> {
+        let expected = [crate::modules::gms::SYNTHETIC_PACKAGE, crate::modules::gms::VENDING_PACKAGE];
+        if identities.len() != expected.len()
+            || expected
+                .iter()
+                .any(|package| !identities.iter().any(|identity| identity.package == *package))
+        {
+            return Err(pms_bad_request(
+                "installPackage",
+                "microG verification requires exactly the Services and Companion package pair",
+            ));
+        }
+        let mut verified = Vec::new();
+        for identity in &identities {
+            let Some(record) = self
+                .packages
+                .iter()
+                .find(|record| record.package.package_name == identity.package)
+            else {
+                continue;
+            };
+            let apk = acos_apk::Apk::open(&record.apk_path).map_err(|error| {
+                pms_bad_request(
+                    "installPackage",
+                    format!(
+                        "open installed microG APK {}: {error}",
+                        record.apk_path.display()
+                    ),
+                )
+            })?;
+            let opened_digest: [u8; 32] = Sha256::digest(apk.raw_bytes()).into();
+            if opened_digest != identity.file_sha256 {
+                return Err(pms_bad_request(
+                    "installPackage",
+                    format!(
+                        "installed microG APK {} bytes changed between inspection and install (sha256 {} != {})",
+                        identity.package,
+                        crate::modules::gms::hex_encode(&opened_digest),
+                        identity.file_sha256_hex()
+                    ),
+                ));
+            }
+            let opened = crate::modules::gms::verify_microg_opened_apk(&apk, &identity.package)
+                .map_err(|error| pms_bad_request("installPackage", error))?;
+            if opened.signer_sha256 != identity.signer_sha256
+                || opened.version_code != identity.version_code
+                || opened.location_permissions != identity.location_permissions
+                || opened.broker_permissions != identity.broker_permissions
+            {
+                return Err(pms_bad_request(
+                    "installPackage",
+                    format!(
+                        "installed microG APK {} identity does not match inspected identity",
+                        identity.package
+                    ),
+                ));
+            }
+            let verified_package = MicrogVerifiedPackage {
+                package: identity.package.clone(),
+                uid: record.app.uid,
+                file_sha256: opened.file_sha256,
+                signer_sha256: opened.signer_sha256,
+                location_permissions: opened.location_permissions,
+                broker_permissions: opened.broker_permissions,
+            };
+            verify_installed_microg_record(record, &verified_package)
+                .map_err(|detail| pms_bad_request("installPackage", detail))?;
+            verified.push(verified_package);
+        }
+        self.microg_active = None;
+        self.microg_pending = Some(MicrogPending { identities, verified });
+        self.try_activate_microg()?;
+        self.publish_uid_grants();
+        Ok(())
+    }
+
+    /// Pending microG identities, if activation is waiting for both installs.
+    #[must_use]
+    pub fn microg_pending(&self) -> Option<&MicrogPending> {
+        self.microg_pending.as_ref()
+    }
+
+    /// Verified active microG identities, if the pair is active.
+    #[must_use]
+    pub fn microg_active(&self) -> Option<&MicrogActivation> {
+        self.microg_active.as_ref()
+    }
+
+    /// Verified active microG packages as `(uid, package, allowed permissions)`.
+    #[must_use]
+    pub fn microg_verified_grants(&self) -> Vec<(i32, String, Vec<String>)> {
+        self.microg_active
+            .as_ref()
+            .map(|active| {
+                active
+                    .packages
+                    .iter()
+                    .map(|package| {
+                        let mut permissions = package.location_permissions.clone();
+                        permissions.extend(package.broker_permissions.iter().cloned());
+                        (package.uid, package.package.clone(), permissions)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Activate the pending pair once both verified packages are installed.
+    fn try_activate_microg(&mut self) -> Result<()> {
+        let Some(pending) = self.microg_pending.clone() else {
+            return Ok(());
+        };
+        if pending.identities.len() != 2 || pending.verified.len() != pending.identities.len() {
+            return Ok(());
+        }
+        for verified in &pending.verified {
+            let Some(record) = self
+                .packages
+                .iter()
+                .find(|record| record.package.package_name == verified.package)
+            else {
+                return Ok(());
+            };
+            verify_installed_microg_record(record, verified)
+                .map_err(|detail| pms_bad_request("installPackage", detail))?;
+        }
+        let mut prior_location_grants = Vec::new();
+        for verified in &pending.verified {
+            let Some(record) = self
+                .packages
+                .iter_mut()
+                .find(|record| record.package.package_name == verified.package)
+            else {
+                continue;
+            };
+            let prior: Vec<String> = record
+                .granted_permissions
+                .iter()
+                .filter(|permission| {
+                    crate::modules::gms::is_microg_verified_permission(
+                        &verified.package,
+                        permission,
+                    )
+                })
+                .cloned()
+                .collect();
+            for permission in verified
+                .location_permissions
+                .iter()
+                .chain(verified.broker_permissions.iter())
+            {
+                if !crate::modules::gms::is_microg_verified_permission(&verified.package, permission) {
+                    continue;
+                }
+                if !record
+                    .granted_permissions
+                    .iter()
+                    .any(|granted| granted == permission)
+                {
+                    record.granted_permissions.push(permission.clone());
+                }
+            }
+            prior_location_grants.push((verified.package.clone(), prior));
+        }
+        self.microg_active = Some(MicrogActivation {
+            packages: pending.verified,
+            prior_location_grants,
+        });
+        self.microg_pending = None;
+        Ok(())
+    }
+
+    /// Clear pending and active microG state, restoring prior location grants.
+    pub fn deactivate_microg(&mut self) {
+        let active = self.microg_active.take();
+        self.microg_pending = None;
+        if let Some(active) = active {
+            for (package, prior) in &active.prior_location_grants {
+                let Some(record) = self
+                    .packages
+                    .iter_mut()
+                    .find(|record| record.package.package_name == *package)
+                else {
+                    continue;
+                };
+                record.granted_permissions.retain(|permission| {
+                    !crate::modules::gms::is_microg_verified_permission(package, permission)
+                });
+                for permission in prior {
+                    if !record
+                        .granted_permissions
+                        .iter()
+                        .any(|granted| granted == permission)
+                    {
+                        record.granted_permissions.push(permission.clone());
+                    }
+                }
+            }
+        }
+        self.publish_uid_grants();
     }
 
     /// Install an extra package into this session: an APK given at launch, or a
@@ -1702,37 +2168,288 @@ impl PmsState {
         let path = path.as_ref();
         let apk = crate::apk_facts::open_shared(path)
             .map_err(|e| ServiceError::Internal(format!("open {}: {e}", path.display())))?;
-        let mut record = InstalledPackage::from_opened(path, &apk, self.next_uid())?;
+        let uid = self.next_uid()?;
+        let mut record = InstalledPackage::from_opened(path, &apk, uid)?;
         if let Some(guest) = guest_source_dir {
             record.set_guest_apk_path(guest);
         }
         if let Some(guest) = guest_native_lib_dir {
             record.set_guest_native_lib_dir(guest);
         }
+        let package = record.package.package_name.clone();
         if self
             .packages
             .iter()
-            .any(|p| p.package.package_name == record.package.package_name)
+            .any(|p| p.package.package_name == package)
+            || self.uid_packages.iter().any(|(_, name)| name == &package)
         {
-            return Err(ServiceError::BadRequest {
-                interface: "android.content.pm.IPackageManager".into(),
-                method: "installPackage".into(),
-                detail: format!(
-                    "package {} is already installed in this session",
-                    record.package.package_name
-                ),
-            });
+            return Err(pms_bad_request(
+                "installPackage",
+                format!("package {package} is already installed in this session"),
+            ));
         }
-        let uid = record.app.uid;
-        self.uid_packages
-            .push((uid, record.app.package_name.clone()));
+        if self.uid_packages.iter().any(|(entry_uid, _)| *entry_uid == uid)
+            || self.packages.iter().any(|p| p.app.uid == uid)
+        {
+            return Err(pms_bad_request(
+                "installPackage",
+                format!("uid {uid} is already assigned to another package"),
+            ));
+        }
+        let incoming_declares_send = record
+            .declared_permissions
+            .iter()
+            .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION);
+        let existing_declares_send = self.packages.iter().any(|p| {
+            p.declared_permissions
+                .iter()
+                .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION)
+        });
+        let existing_synthetic = self
+            .packages
+            .iter()
+            .any(|p| p.package.package_name == crate::modules::gms::SYNTHETIC_PACKAGE);
+        if incoming_declares_send && (existing_declares_send || existing_synthetic) {
+            return Err(pms_bad_request(
+                "installPackage",
+                format!(
+                    "package {package} cannot declare {}; the permission is owned by the synthetic gms package",
+                    crate::modules::gms::SEND_PERMISSION
+                ),
+            ));
+        }
+        let microg_verified = if crate::modules::gms::is_microg_package(&package) {
+            if let Some(pending) = self.microg_pending.as_ref() {
+                let identity = pending
+                    .identities
+                    .iter()
+                    .find(|identity| identity.package == package)
+                    .cloned()
+                    .ok_or_else(|| {
+                        pms_bad_request(
+                            "installPackage",
+                            format!(
+                                "microG APK {package} is not part of the staged package pair"
+                            ),
+                        )
+                    })?;
+                let opened_digest: [u8; 32] = Sha256::digest(apk.raw_bytes()).into();
+                if opened_digest != identity.file_sha256 {
+                    return Err(pms_bad_request(
+                        "installPackage",
+                        format!(
+                            "microG APK {package} bytes changed between inspection and install (sha256 {} != {})",
+                            crate::modules::gms::hex_encode(&opened_digest),
+                            identity.file_sha256_hex()
+                        ),
+                    ));
+                }
+                let opened =
+                    crate::modules::gms::verify_microg_opened_apk(&apk, &package).map_err(
+                        |error| {
+                            pms_bad_request(
+                                "installPackage",
+                                format!(
+                                    "microG APK {package} failed identity verification at install: {error}"
+                                ),
+                            )
+                        },
+                    )?;
+                if opened.signer_sha256 != identity.signer_sha256
+                    || opened.version_code != identity.version_code
+                    || opened.location_permissions != identity.location_permissions
+                    || opened.broker_permissions != identity.broker_permissions
+                {
+                    return Err(pms_bad_request(
+                        "installPackage",
+                        format!(
+                            "microG APK {package} identity changed between inspection and install"
+                        ),
+                    ));
+                }
+                Some(MicrogVerifiedPackage {
+                    package: package.clone(),
+                    uid,
+                    file_sha256: opened.file_sha256,
+                    signer_sha256: opened.signer_sha256,
+                    location_permissions: opened.location_permissions,
+                    broker_permissions: opened.broker_permissions,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.uid_packages.push((uid, package));
         self.packages.push(record);
+        if let (Some(verified), Some(pending)) = (microg_verified, self.microg_pending.as_mut()) {
+            pending
+                .verified
+                .retain(|entry| entry.package != verified.package);
+            pending.verified.push(verified);
+        }
         // BINDERPID: the uid -> package/grant table the per-uid permission check
         // reads must learn about the new package at the same moment the uid
         // table does, or `checkCallingPermission` from that package's process
         // answers from the wrong app's grants.
+        self.try_activate_microg()?;
         self.publish_uid_grants();
         Ok(uid)
+    }
+
+    /// Refuse a synthetic install when its package or uid collides, another
+    /// package owns SEND, or the permission table already carries SEND.
+    pub fn check_synthetic_install(
+        &self,
+        manifest: &acos_apk::manifest::Manifest,
+    ) -> Result<()> {
+        if self
+            .packages
+            .iter()
+            .any(|p| p.package.package_name == manifest.package)
+            || self
+                .uid_packages
+                .iter()
+                .any(|(_, name)| name == &manifest.package)
+        {
+            return Err(pms_bad_request(
+                "installSyntheticPackage",
+                format!("package {} is already installed in this session", manifest.package),
+            ));
+        }
+        if self.packages.iter().any(|p| {
+            p.declared_permissions
+                .iter()
+                .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION)
+        }) {
+            return Err(pms_bad_request(
+                "installSyntheticPackage",
+                format!(
+                    "{} is already declared by another installed package",
+                    crate::modules::gms::SEND_PERMISSION
+                ),
+            ));
+        }
+        if self.packages.iter().any(|p| {
+            p.granted_permissions
+                .iter()
+                .any(|granted| granted == crate::modules::gms::SEND_PERMISSION)
+        }) {
+            return Err(pms_bad_request(
+                "installSyntheticPackage",
+                format!(
+                    "{} is already granted to another installed package",
+                    crate::modules::gms::SEND_PERMISSION
+                ),
+            ));
+        }
+        if let Some(store) = self.runtime_permissions.as_ref() {
+            let store = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if store
+                .entry(crate::modules::gms::SEND_PERMISSION)
+                .is_some_and(|entry| entry.granted)
+            {
+                return Err(pms_bad_request(
+                    "installSyntheticPackage",
+                    format!(
+                        "{} already has a granted runtime entry",
+                        crate::modules::gms::SEND_PERMISSION
+                    ),
+                ));
+            }
+            if store.uid_grants.iter().any(|(_, _, grants)| {
+                grants
+                    .iter()
+                    .any(|granted| granted == crate::modules::gms::SEND_PERMISSION)
+            }) {
+                return Err(pms_bad_request(
+                    "installSyntheticPackage",
+                    format!(
+                        "{} already appears in the uid grant table",
+                        crate::modules::gms::SEND_PERMISSION
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Choose the fresh uid a synthetic install will receive.
+    pub fn synthetic_install_uid(
+        &self,
+        manifest: &acos_apk::manifest::Manifest,
+    ) -> Result<i32> {
+        self.check_synthetic_install(manifest)?;
+        self.fresh_application_uid("installSyntheticPackage")
+    }
+
+    /// Install the synthetic package at an already chosen fresh uid.
+    pub fn install_synthetic_with_uid(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+        uid: i32,
+    ) -> Result<i32> {
+        self.check_synthetic_install(manifest)?;
+        if !(FIXTURE_UID..=LAST_APPLICATION_UID as i32).contains(&uid) {
+            return Err(pms_bad_request(
+                "installSyntheticPackage",
+                format!(
+                    "uid {uid} is outside the allocatable application uid range {FIXTURE_UID}..={LAST_APPLICATION_UID}"
+                ),
+            ));
+        }
+        if self.uid_packages.iter().any(|(entry_uid, _)| *entry_uid == uid)
+            || self.packages.iter().any(|p| p.app.uid == uid)
+        {
+            return Err(pms_bad_request(
+                "installSyntheticPackage",
+                format!("uid {uid} is already assigned to another package"),
+            ));
+        }
+        let record = InstalledPackage::from_synthetic_manifest(manifest, uid)?;
+        self.uid_packages.push((uid, manifest.package.clone()));
+        self.packages.push(record);
+        self.publish_uid_grants();
+        Ok(uid)
+    }
+
+    /// Install the synthetic host package, assigning the next fresh uid.
+    pub fn install_synthetic(
+        &mut self,
+        manifest: &acos_apk::manifest::Manifest,
+    ) -> Result<i32> {
+        let uid = self.synthetic_install_uid(manifest)?;
+        self.install_synthetic_with_uid(manifest, uid)
+    }
+
+    /// Remove only the owned synthetic package record and its exact uid mapping.
+    pub fn remove_synthetic(&mut self, package: &str, uid: i32) -> bool {
+        if package != crate::modules::gms::SYNTHETIC_PACKAGE {
+            return false;
+        }
+        let Some(index) = self.packages.iter().position(|p| {
+            p.package.package_name == crate::modules::gms::SYNTHETIC_PACKAGE
+                && p.app.uid == uid
+                && p.apk_path.as_os_str().is_empty()
+                && p.package.signatures.is_empty()
+                && p.package.signature_scheme == 0
+        }) else {
+            return false;
+        };
+        if index == self.primary {
+            return false;
+        }
+        self.packages.remove(index);
+        if index < self.primary {
+            self.primary -= 1;
+        }
+        self.uid_packages
+            .retain(|(entry_uid, name)| !(*entry_uid == uid && name == package));
+        self.publish_uid_grants();
+        true
     }
 
     /// Remove a non-primary installed package (used when hot-detaching a
@@ -1754,17 +2471,36 @@ impl PmsState {
             self.primary -= 1;
         }
         self.uid_packages.retain(|(_, pkg)| pkg != package);
-        self.publish_uid_grants();
+        if crate::modules::gms::is_microg_package(package) {
+            self.deactivate_microg();
+        } else {
+            self.publish_uid_grants();
+        }
         true
     }
 
     /// The next free uid for a new package.
-    fn next_uid(&self) -> i32 {
-        let mut uid = FIXTURE_UID;
-        while self.uid_packages.iter().any(|(u, _)| *u == uid) {
-            uid += 1;
+    fn next_uid(&self) -> Result<i32> {
+        self.fresh_application_uid("installPackage")
+    }
+
+    fn fresh_application_uid(&self, method: &str) -> Result<i32> {
+        for uid in FIXTURE_UID..=LAST_APPLICATION_UID as i32 {
+            let used = self
+                .uid_packages
+                .iter()
+                .any(|(entry_uid, _)| *entry_uid == uid)
+                || self.packages.iter().any(|p| p.app.uid == uid);
+            if !used {
+                return Ok(uid);
+            }
         }
-        uid
+        Err(pms_bad_request(
+            method,
+            format!(
+                "no free application uid in {FIXTURE_UID}..={LAST_APPLICATION_UID}"
+            ),
+        ))
     }
 
     /// The package under test.
@@ -1910,6 +2646,53 @@ impl PmsState {
         const GRANTED: i32 = crate::permissions::PERMISSION_GRANTED;
         const DENIED: i32 = crate::permissions::PERMISSION_DENIED;
         let record = self.lookup(package);
+        if permission == crate::modules::gms::SEND_PERMISSION {
+            let Some(record) = record else {
+                return DENIED;
+            };
+            let synthetic_owner_grant = record.package.package_name
+                == crate::modules::gms::SYNTHETIC_PACKAGE
+                && record
+                    .declared_permissions
+                    .iter()
+                    .any(|declared| declared.name == permission)
+                && record
+                    .package
+                    .requested_permissions
+                    .iter()
+                    .any(|requested| requested == permission)
+                && record
+                    .granted_permissions
+                    .iter()
+                    .any(|granted| granted == permission);
+            return if synthetic_owner_grant {
+                GRANTED
+            } else {
+                DENIED
+            };
+        }
+        if permission == crate::modules::gms::MICROG_BROKER_APPOPS_PERMISSION {
+            let Some(record) = record else {
+                return DENIED;
+            };
+            let verified = self.microg_active.as_ref().is_some_and(|active| {
+                active.packages.iter().any(|package| {
+                    package.package == record.package.package_name
+                        && package.uid == record.app.uid
+                        && package.broker_permissions.iter().any(|allowed| allowed == permission)
+                })
+            });
+            return if verified
+                && record
+                    .granted_permissions
+                    .iter()
+                    .any(|granted| granted == permission)
+            {
+                GRANTED
+            } else {
+                DENIED
+            };
+        }
         if let Some(store) = self.runtime_permissions.as_ref() {
             let store = store
                 .lock()
@@ -1927,6 +2710,33 @@ impl PmsState {
             // anything this session knows.
             return DENIED;
         };
+        if crate::modules::gms::is_microg_verified_permission(
+            &record.package.package_name,
+            permission,
+        ) {
+            if let Some(active) = self.microg_active.as_ref() {
+                let verified = active.packages.iter().any(|package| {
+                    package.package == record.package.package_name
+                        && package.uid == record.app.uid
+                        && (package
+                            .location_permissions
+                            .iter()
+                            .any(|allowed| allowed == permission)
+                            || package
+                                .broker_permissions
+                                .iter()
+                                .any(|allowed| allowed == permission))
+                });
+                if verified
+                    && record
+                        .granted_permissions
+                        .iter()
+                        .any(|granted| granted == permission)
+                {
+                    return GRANTED;
+                }
+            }
+        }
         if !is_application_uid(record.app.uid as u32)
             && record.granted_permissions.iter().any(|p| p == permission)
         {
@@ -2000,6 +2810,7 @@ impl PmsState {
         };
         if let Ok(mut store) = store.lock() {
             store.set_uid_grants(self.uid_grants());
+            store.set_microg_verified(self.microg_verified_grants());
         }
     }
 
@@ -2031,14 +2842,22 @@ impl PmsState {
             .unwrap_or(Self::COMPONENT_ENABLED_STATE_DEFAULT)
     }
 
+    /// Whether an activity, alias, service or receiver is enabled: its
+    /// `setComponentEnabledSetting` override, else its manifest state. A
+    /// disabled application disables all of them.
     #[must_use]
     pub fn is_component_enabled(&self, package: &str, class: &str) -> bool {
-        !matches!(
-            self.component_setting(package, class),
+        let record = self.lookup(Some(package));
+        if record.is_some_and(|record| !record.app_enabled) {
+            return false;
+        }
+        match self.component_setting(package, class) {
+            Self::COMPONENT_ENABLED_STATE_ENABLED => true,
             Self::COMPONENT_ENABLED_STATE_DISABLED
-                | Self::COMPONENT_ENABLED_STATE_DISABLED_USER
-                | Self::COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED
-        )
+            | Self::COMPONENT_ENABLED_STATE_DISABLED_USER
+            | Self::COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED => false,
+            _ => record.is_none_or(|record| !record.manifest.disabled.contains(class)),
+        }
     }
 
     /// Record a `setComponentEnabledSetting` override. Returns `false` (and
@@ -2183,25 +3002,80 @@ impl PmsService {
         if let Some(guest) = guest_source_dir {
             state.set_guest_apk_path(guest);
         }
-        // The session's one permission table outlives a package replacement: it
-        // is the table `ATMS`, `core`'s `IPermissionManager` and the
-        // `system.permissions` module all read (MODNOTIF2), and BINDERPID's
-        // per-uid check reads its uid -> package/grants snapshot. Replacing the
-        // package state without re-publishing would leave both describing the
-        // *previous* APK, which is exactly the kind of silent disagreement the
-        // one table exists to prevent.
-        //
-        // SYSUI1: the runtime-permission table describes the session's one app,
-        // and the in-process package manager is seeded with the `hello-views`
-        // fixture before boot. Binding the table's package identity only at the
-        // first `ensure("package")` (registry) left it named after the fixture
-        // forever, so a permission dialog answered for the wrong app. The install
-        // of the real APK is the moment the identity is knowable, so the table is
-        // re-pointed here, before any guest can ask.
         let mut guard = self.state.lock().unwrap();
+        let old_primary = guard.primary;
+        let preserved: Vec<InstalledPackage> = guard
+            .packages
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != old_primary)
+            .map(|(_, record)| record.clone())
+            .collect();
+        let preserved_names: std::collections::BTreeSet<String> = preserved
+            .iter()
+            .map(|record| record.package.package_name.clone())
+            .collect();
+        let incoming = state.primary().clone();
+        if preserved_names.contains(&incoming.package.package_name) {
+            return Err(pms_bad_request(
+                "installPackage",
+                format!(
+                    "package {} collides with a preserved package",
+                    incoming.package.package_name
+                ),
+            ));
+        }
+        let preserved_uid_collision = preserved
+            .iter()
+            .any(|record| record.app.uid == incoming.app.uid)
+            || guard.uid_packages.iter().any(|(uid, name)| {
+                *uid == incoming.app.uid && preserved_names.contains(name)
+            });
+        if preserved_uid_collision {
+            return Err(pms_bad_request(
+                "installPackage",
+                format!("uid {} collides with a preserved package", incoming.app.uid),
+            ));
+        }
+        let incoming_declares_send = incoming
+            .declared_permissions
+            .iter()
+            .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION);
+        let preserved_owns_send = preserved.iter().any(|record| {
+            record.package.package_name == crate::modules::gms::SYNTHETIC_PACKAGE
+                || record
+                    .declared_permissions
+                    .iter()
+                    .any(|declared| declared.name == crate::modules::gms::SEND_PERMISSION)
+        });
+        if incoming_declares_send && preserved_owns_send {
+            return Err(pms_bad_request(
+                "installPackage",
+                format!(
+                    "package {} cannot declare {}; the permission is owned by the synthetic gms package",
+                    incoming.package.package_name,
+                    crate::modules::gms::SEND_PERMISSION
+                ),
+            ));
+        }
+        /*
+        The session's one permission table outlives a package replacement. It
+        is the table `ATMS`, `core`'s `IPermissionManager` and the
+        `system.permissions` module all read (MODNOTIF2), and BINDERPID's
+        per-uid check reads its uid -> package/grants snapshot. Replacing the
+        package state without re-publishing would leave both describing the
+        *previous* APK.
+
+        SYSUI1: the runtime-permission table describes the session's one app,
+        and the in-process package manager is seeded with the `hello-views`
+        fixture before boot, so the table is re-pointed here before any guest
+        can ask.
+        */
         state.runtime_permissions = guard.runtime_permissions.clone();
         // S3: so does the session's probe counter (`gms_probed`).
         state.prompts = guard.prompts.clone();
+        state.microg_pending = guard.microg_pending.clone();
+        state.microg_active = guard.microg_active.clone();
         // MODFILL: the feature table outlives a package replacement too. A
         // service module turns its system features on at attach
         // (`ModuleManifest::features`), and the session attaches its modules
@@ -2211,6 +3085,28 @@ impl PmsService {
         // attached: `hasSystemFeature` disagreed with the attached set, and
         // `WifiManager` (whose factory is gated on FEATURE_WIFI) was null.
         state.features = guard.features.clone();
+        state.primary = 0;
+        state.packages.extend(preserved.iter().cloned());
+        for record in &preserved {
+            let present = state.uid_packages.iter().any(|(uid, name)| {
+                *uid == record.app.uid && name == &record.package.package_name
+            });
+            if !present {
+                state
+                    .uid_packages
+                    .push((record.app.uid, record.package.package_name.clone()));
+            }
+        }
+        for (uid, name) in &guard.uid_packages {
+            if preserved_names.contains(name)
+                && !state
+                    .uid_packages
+                    .iter()
+                    .any(|(entry_uid, entry_name)| entry_uid == uid && entry_name == name)
+            {
+                state.uid_packages.push((*uid, name.clone()));
+            }
+        }
         state.publish_uid_grants();
         if let Some(store) = state.runtime_permissions.clone() {
             let primary = state.primary();
@@ -2229,6 +3125,7 @@ impl PmsService {
             store.set_install_time(&package, &declared_install_time);
             store.set_declared_permissions(&package, &declared);
             store.set_uid_grants(state.uid_grants());
+            store.set_microg_verified(state.microg_verified_grants());
         }
         *guard = state;
         Ok(())
@@ -2343,7 +3240,7 @@ impl ServiceObject for PmsService {
                 let info = match Self::lookup(&state, package) {
                     Ok(record) => {
                         Self::cache(record);
-                        let value = record.package.to_parcelable_with_flags(flags);
+                        let value = state.package_info_for_reply(record, flags);
                         dump_reply(
                             &format!("pms.getPackageInfo.{}", record.package.package_name),
                             &value,
@@ -2595,6 +3492,11 @@ impl ServiceObject for PmsService {
             // framework's `queryProperty` caller turns into an empty list,
             // never a fabricated `Property`.
             "queryProperty" => vec![Value::TypedObject(Parcelable::Null)],
+            // `getPropertyAsUser(String propertyName, String packageName, String
+            // className, int userId) -> PackageManager.Property`: same reason.
+            // `ApplicationPackageManager` turns the `null` into
+            // `NameNotFoundException`, AOSP's "property not declared" path.
+            "getPropertyAsUser" => vec![Value::TypedObject(Parcelable::Null)],
             "resolveContentProvider" => {
                 // `resolveContentProvider(String authority, long flags, int userId)`.
                 // This is the call `androidx.core.content.FileProvider` makes
@@ -2657,6 +3559,11 @@ impl ServiceObject for PmsService {
                 };
                 let mut resolved: Vec<ResolvedActivity> = Vec::new();
                 for declared in db.matching_activities(&intent) {
+                    if flags & MATCH_DISABLED_COMPONENTS == 0
+                        && !state.is_component_enabled(&declared.package, &declared.class)
+                    {
+                        continue;
+                    }
                     let Some(record) = state.lookup(Some(&declared.package)) else {
                         continue;
                     };
@@ -2681,7 +3588,11 @@ impl ServiceObject for PmsService {
                 }
                 let to_resolve_info = |m: &ResolvedActivity| -> Parcelable {
                     resolve_info_parcelable(
-                        m.activity.to_parcelable_with_flags(&m.app, flags),
+                        m.activity.to_parcelable_with_flags_and_enabled(
+                            &m.app,
+                            flags,
+                            state.is_component_enabled(&m.declared.package, &m.declared.class),
+                        ),
                         i32::from((m.app.flags & 1) != 0),
                     )
                 };
@@ -2790,7 +3701,7 @@ impl ServiceObject for PmsService {
                 let items: Vec<Value> = state
                     .packages
                     .iter()
-                    .map(|r| Value::Parcelable(r.package.to_parcelable_with_flags(flags)))
+                    .map(|r| Value::Parcelable(state.package_info_for_reply(r, flags)))
                     .collect();
                 vec![Value::TypedObject(parcelable::parceled_list_of(items))]
             }
@@ -2845,6 +3756,30 @@ impl ServiceObject for PmsService {
                 vec![Value::TypedObject(parcelable::parceled_list_of(Vec::new()))]
             }
             "getPackageInstaller" => vec![Value::Binder(Some(self.wiring.package_installer))],
+            // `isInstantApp(String packageName, int userId) -> boolean`
+            // (`ComputerEngine.isInstantApp`, code 146). ACOS supports only
+            // user 0 (`USER_SYSTEM`) and has no ephemeral/instant installs, so
+            // valid queries for known or unknown packages return `false`.
+            "isInstantApp" => {
+                let [Value::Str(_), Value::Int(user_id)] = args else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "isInstantApp expects (String packageName, int userId)".into(),
+                    });
+                };
+                if *user_id != crate::declared::USER_SYSTEM {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: format!(
+                            "isInstantApp: invalid userId {user_id}; only user {} is supported",
+                            crate::declared::USER_SYSTEM
+                        ),
+                    });
+                }
+                vec![Value::Bool(false)]
+            }
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),
@@ -2860,6 +3795,239 @@ impl ServiceObject for PmsService {
             reply,
             deliveries: Vec::new(),
         })
+    }
+}
+
+/// AIDL descriptor for `android.content.pm.IPackageInstaller`.
+pub const PACKAGE_INSTALLER_DESCRIPTOR: &str = "android.content.pm.IPackageInstaller";
+
+// Transaction codes from AOSP `base/core/java/android/content/pm/IPackageInstaller.aidl:33-54`.
+const TX_GET_MY_SESSIONS: u32 = 8;
+const TX_REGISTER_CALLBACK: u32 = 10;
+const TX_UNREGISTER_CALLBACK: u32 = 11;
+
+const USER_ID_MULTIPLIER: u32 = 100_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct InstallerCallbackKey {
+    uid: u32,
+    pid: i32,
+    binder: u64,
+}
+
+/// Read-only query and callback service bound to the `IPackageInstaller` handle
+/// returned by `IPackageManager.getPackageInstaller`.
+///
+/// The generated `acos-aidl` tables omit `IPackageInstaller`, so requests are
+/// dispatched via [`ServiceObject::raw_transact`]. Session mutations remain
+/// unsupported (`Ok(false)` -> `UNSUPPORTED_ANDROID_API`).
+pub struct PackageInstallerService {
+    pms: Arc<Mutex<PmsState>>,
+    callbacks: std::collections::BTreeMap<InstallerCallbackKey, i32>,
+    retained: Vec<acos_parcel::BinderId>,
+    released: Vec<acos_parcel::BinderId>,
+}
+
+impl PackageInstallerService {
+    /// Construct a new `IPackageInstaller` service backed by `pms`.
+    #[must_use]
+    pub fn new(pms: Arc<Mutex<PmsState>>) -> Self {
+        Self {
+            pms,
+            callbacks: std::collections::BTreeMap::new(),
+            retained: Vec::new(),
+            released: Vec::new(),
+        }
+    }
+
+    fn enforce_system_user(method: &str, caller_uid: u32, user_id: i32) -> Result<()> {
+        if user_id != crate::declared::USER_SYSTEM
+            || caller_uid / USER_ID_MULTIPLIER != crate::declared::USER_SYSTEM as u32
+        {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!(
+                    "{method}: cross-user access denied for uid {caller_uid} and user {user_id}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_installer_package(&self, caller_uid: u32, package: Option<&str>) -> Result<()> {
+        let pkg = package.filter(|p| !p.is_empty()).ok_or_else(|| {
+            ServiceError::android(
+                crate::exception::EX_SECURITY,
+                "getMySessions: installerPackageName must not be empty",
+            )
+        })?;
+        let uid_i32 = i32::try_from(caller_uid).map_err(|_| {
+            ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("Package {pkg} does not belong to calling uid {caller_uid}"),
+            )
+        })?;
+        let owned = self
+            .pms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .packages_for_uid(uid_i32)
+            .iter()
+            .any(|name| name == pkg);
+        if !owned {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("Package {pkg} does not belong to calling uid {caller_uid}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ServiceObject for PackageInstallerService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        _args: &[Value],
+    ) -> Result<CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut Parcel,
+        reply: &mut Parcel,
+    ) -> Result<bool> {
+        if interface != PACKAGE_INSTALLER_DESCRIPTOR {
+            return Ok(false);
+        }
+        let caller_uid = acos_parcel::calling_uid();
+        let caller_pid = acos_parcel::calling_pid();
+        match code {
+            TX_GET_MY_SESSIONS => {
+                let bad = |err: acos_parcel::ParcelError| ServiceError::BadRequest {
+                    interface: PACKAGE_INSTALLER_DESCRIPTOR.into(),
+                    method: "getMySessions".into(),
+                    detail: err.to_string(),
+                };
+                let package = data.read_string16().map_err(bad)?;
+                let user_id = data.read_int32().map_err(bad)?;
+                Self::enforce_system_user("getMySessions", caller_uid, user_id)?;
+                self.check_installer_package(caller_uid, package.as_deref())?;
+                reply.reset();
+                crate::exception::write_no_exception(reply);
+                // Present empty `TypedObject<ParceledListSlice<SessionInfo>>`.
+                reply.write_int32(1);
+                reply.write_int32(0);
+                Ok(true)
+            }
+            TX_REGISTER_CALLBACK => {
+                let bad = |err: acos_parcel::ParcelError| ServiceError::BadRequest {
+                    interface: PACKAGE_INSTALLER_DESCRIPTOR.into(),
+                    method: "registerCallback".into(),
+                    detail: err.to_string(),
+                };
+                let callback = data.read_strong_binder().map_err(bad)?;
+                let user_id = data.read_int32().map_err(bad)?;
+                let Some(binder) = callback.filter(|id| !id.is_null()) else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_NULL_POINTER,
+                        "registerCallback: callback must not be null",
+                    ));
+                };
+                Self::enforce_system_user("registerCallback", caller_uid, user_id)?;
+                let key = InstallerCallbackKey {
+                    uid: caller_uid,
+                    pid: caller_pid,
+                    binder: binder.0,
+                };
+                if self
+                    .callbacks
+                    .keys()
+                    .any(|existing| existing.binder == binder.0 && existing != &key)
+                {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        "registerCallback: callback binder belongs to a different caller",
+                    ));
+                }
+                if self.callbacks.insert(key, user_id).is_none() {
+                    self.retained.push(binder);
+                }
+                reply.reset();
+                crate::exception::write_no_exception(reply);
+                Ok(true)
+            }
+            TX_UNREGISTER_CALLBACK => {
+                let bad = |err: acos_parcel::ParcelError| ServiceError::BadRequest {
+                    interface: PACKAGE_INSTALLER_DESCRIPTOR.into(),
+                    method: "unregisterCallback".into(),
+                    detail: err.to_string(),
+                };
+                let callback = data.read_strong_binder().map_err(bad)?;
+                let Some(binder) = callback.filter(|id| !id.is_null()) else {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_NULL_POINTER,
+                        "unregisterCallback: callback must not be null",
+                    ));
+                };
+                let key = InstallerCallbackKey {
+                    uid: caller_uid,
+                    pid: caller_pid,
+                    binder: binder.0,
+                };
+                if self.callbacks.remove(&key).is_some() {
+                    self.released.push(binder);
+                }
+                reply.reset();
+                crate::exception::write_no_exception(reply);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn drain_retained(&mut self) -> Vec<acos_parcel::BinderId> {
+        std::mem::take(&mut self.retained)
+    }
+
+    fn drain_released(&mut self) -> Vec<acos_parcel::BinderId> {
+        std::mem::take(&mut self.released)
+    }
+
+    fn release_all_refs(&mut self) -> Vec<acos_parcel::BinderId> {
+        let refs: Vec<acos_parcel::BinderId> = self
+            .callbacks
+            .keys()
+            .map(|key| acos_parcel::BinderId(key.binder))
+            .collect();
+        self.callbacks.clear();
+        self.retained.clear();
+        self.released.clear();
+        refs
+    }
+
+    fn process_died(&mut self, pid: i32) -> Vec<acos_parcel::BinderId> {
+        if pid <= 0 {
+            return Vec::new();
+        }
+        let mut released = Vec::new();
+        self.callbacks.retain(|key, _| {
+            if key.pid == pid {
+                released.push(acos_parcel::BinderId(key.binder));
+                false
+            } else {
+                true
+            }
+        });
+        released
     }
 }
 
@@ -2937,6 +4105,7 @@ mod tests {
             services: Vec::new(),
             receivers: Vec::new(),
             providers: Vec::new(),
+            protected_broadcasts: Vec::new(),
         };
         let app = AppInfo::from_manifest(&manifest, Path::new("/tmp/app.apk"), FIXTURE_UID);
         const FLAG_HAS_CODE: i32 = 0x0000_0004;
@@ -3295,6 +4464,7 @@ mod tests {
                     mime_types: vec!["text/plain".into()],
                     ..crate::ams::Filter::default()
                 }],
+                permission: None,
             },
             crate::ams::DeclaredComponent {
                 package: pkg.clone(),
@@ -3305,6 +4475,7 @@ mod tests {
                     actions: vec![format!("{pkg}.OTHER")],
                     ..crate::ams::Filter::default()
                 }],
+                permission: None,
             },
         ];
         state.primary_mut().manifest.receivers = vec![crate::ams::DeclaredComponent {
@@ -3317,6 +4488,7 @@ mod tests {
                 mime_types: vec!["text/plain".into()],
                 ..crate::ams::Filter::default()
             }],
+            permission: None,
         }];
         state
     }
@@ -3448,6 +4620,87 @@ mod tests {
             )
             .expect("intent mime_type preserved");
         assert_eq!(no_override.reply[0], Value::TypedObject(Parcelable::Null));
+    }
+
+    /// `android:enabled="false"` hides an alias, service or receiver from the
+    /// default queries until `setComponentEnabledSetting` enables it.
+    #[test]
+    fn intent_queries_honor_the_manifest_enabled_state() {
+        let mut state = service_receiver_test_state();
+        let pkg = state.primary().app.package_name.clone();
+        let alias = format!("{pkg}.LeakLauncher");
+        let launcher = crate::ams::DeclaredComponent {
+            package: pkg.clone(),
+            class: alias.clone(),
+            exported: true,
+            launch_mode: 0,
+            filters: vec![crate::ams::Filter {
+                actions: vec![format!("{pkg}.HANDLE")],
+                categories: vec!["android.intent.category.DEFAULT".into()],
+                mime_types: vec!["text/plain".into()],
+                ..crate::ams::Filter::default()
+            }],
+            permission: None,
+        };
+        let record = state.primary_mut();
+        let mut activity = record.package.activities[0].clone();
+        activity.name = alias.clone();
+        record.package.activities.push(activity);
+        record.manifest.activities.push(launcher);
+        let classes = [
+            ("queryIntentActivities", alias),
+            ("queryIntentServices", format!("{pkg}.MimeService")),
+            ("queryIntentReceivers", format!("{pkg}.MimeReceiver")),
+        ];
+        record.manifest.disabled = classes.iter().map(|(_, class)| class.clone()).collect();
+
+        let state = Arc::new(Mutex::new(state));
+        let mut svc = PmsService::new(Arc::clone(&state), crate::host::Wiring::default());
+        let intent = crate::ams::IntentFacts {
+            action: Some(format!("{pkg}.HANDLE")),
+            mime_type: Some("text/plain".into()),
+            ..crate::ams::IntentFacts::default()
+        };
+        let mut query = |method: &str, flags: i64| -> Vec<Option<i32>> {
+            let reply = svc
+                .call(
+                    "android.content.pm.IPackageManager",
+                    &pms_method(method),
+                    &[
+                        Value::TypedObject(intent.to_parcelable()),
+                        Value::Str(None),
+                        Value::Long(flags),
+                        Value::Int(0),
+                    ],
+                )
+                .expect(method);
+            let Value::TypedObject(slice) = &reply.reply[0] else {
+                panic!("slice");
+            };
+            parcelable::parceled_list_items(slice)
+                .expect("items")
+                .iter()
+                .map(|item| {
+                    let ri = item.as_parcelable().expect("ResolveInfo");
+                    // `ComponentInfo.enabled`.
+                    resolve_info_component(ri).field(14).and_then(Value::as_int)
+                })
+                .collect()
+        };
+        for (method, class) in &classes {
+            assert!(query(method, 0).is_empty(), "{method}");
+            assert_eq!(query(method, MATCH_DISABLED_COMPONENTS), [Some(0)], "{method}");
+            assert!(state.lock().unwrap().set_component_setting(
+                &pkg,
+                class,
+                PmsState::COMPONENT_ENABLED_STATE_ENABLED
+            ));
+            assert_eq!(query(method, 0), [Some(1)], "{method}");
+        }
+        state.lock().unwrap().primary_mut().app_enabled = false;
+        for (method, _) in &classes {
+            assert!(query(method, 0).is_empty(), "{method}: disabled application");
+        }
     }
 
     #[test]

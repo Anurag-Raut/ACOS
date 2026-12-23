@@ -1,6 +1,6 @@
 # MERGE040J (evidence dir kept as MERGE040I per the brief)
 
-Branch `merge040j` = `merge040i` (963c6bd09) + `refappwordc` (6540abbdc).
+Branch `merge040j` = `merge040i` (349e81caf) + `refappwordc` (23749612b).
 
 - Conflict: `launch.rs` only (both sides added the same `final_logd_tests` module) -> one copy kept.
 - Layer handles: BOTH kept — metro2c recycling (FIFO + tombstone) and refappwordc `LAYER_HANDLE_POOL = 128`.

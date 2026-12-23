@@ -30,6 +30,7 @@ pub struct WireGuest {
     events: Arc<Mutex<Vec<Value>>>,
     intercept_files: Arc<Mutex<HashMap<String, Value>>>,
     js_responder: Arc<Mutex<Option<Box<dyn Fn(&Value) -> Value + Send>>>>,
+    override_responder: Arc<Mutex<Option<Box<dyn Fn(&str) -> bool + Send>>>>,
     fail_intercepts: Arc<AtomicBool>,
     next: AtomicU32,
     pub closed: Arc<AtomicBool>,
@@ -96,6 +97,8 @@ impl WireGuest {
         let intercept_files = Arc::new(Mutex::new(HashMap::new()));
         let js_responder: Arc<Mutex<Option<Box<dyn Fn(&Value) -> Value + Send>>>> =
             Arc::new(Mutex::new(None));
+        let override_responder: Arc<Mutex<Option<Box<dyn Fn(&str) -> bool + Send>>>> =
+            Arc::new(Mutex::new(None));
         let fail_intercepts = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         {
@@ -104,6 +107,7 @@ impl WireGuest {
             let events = Arc::clone(&events);
             let intercept_files = Arc::clone(&intercept_files);
             let js_responder = Arc::clone(&js_responder);
+            let override_responder = Arc::clone(&override_responder);
             let fail_intercepts = Arc::clone(&fail_intercepts);
             let closed = Arc::clone(&closed);
             let writer = Arc::clone(&writer);
@@ -137,7 +141,12 @@ impl WireGuest {
                                                 .cloned()
                                                 .unwrap_or(json!({"action": "continue"}))
                                         }
-                                        "nav.shouldOverride" => json!({"allow": true}),
+                                        "nav.shouldOverride" => {
+                                            let url = msg["url"].as_str().unwrap_or("");
+                                            let guard = override_responder.lock().unwrap();
+                                            let allow = guard.as_ref().is_none_or(|allow| allow(url));
+                                            json!({"allow": allow})
+                                        }
                                         "js.call" => {
                                             let guard = js_responder.lock().unwrap();
                                             match guard.as_ref() {
@@ -197,6 +206,7 @@ impl WireGuest {
             events,
             intercept_files,
             js_responder,
+            override_responder,
             fail_intercepts,
             blob_waiters,
             next: AtomicU32::new(1),
@@ -298,6 +308,14 @@ impl WireGuest {
         F: Fn(&Value) -> Value + Send + 'static,
     {
         *self.js_responder.lock().unwrap() = Some(Box::new(respond));
+    }
+
+    /// Answer `nav.shouldOverride`: `false` means the app overrides the URL.
+    pub fn set_override_responder<F>(&self, allow: F)
+    where
+        F: Fn(&str) -> bool + Send + 'static,
+    {
+        *self.override_responder.lock().unwrap() = Some(Box::new(allow));
     }
 
     pub fn events(&self) -> Vec<Value> {

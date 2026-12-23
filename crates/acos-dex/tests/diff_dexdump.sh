@@ -11,7 +11,7 @@
 set -euo pipefail
 
 CRATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEXDUMP="${DEXDUMP:-/home/user/Android/Sdk/build-tools/35.0.0/dexdump}"
+DEXDUMP="${DEXDUMP:-$HOME/Android/Sdk/build-tools/35.0.0/dexdump}"
 CANON="$CRATE_DIR/tests/dexdump_canon.py"
 
 if [ ! -x "$DEXDUMP" ]; then

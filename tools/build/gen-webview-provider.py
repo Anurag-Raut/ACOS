@@ -884,6 +884,7 @@ def main() -> int:
             "loadUrl(Ljava/lang/String;)": "        mCore.loadUrl(p0);",
             "loadUrl(Ljava/lang/String;Ljava/util/Map;)":
                 "        mCore.loadUrl(p0);",
+            "clearCache(Z)": "        mCore.clearCache(p0);",
             "loadData(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)":
                 "        mCore.loadData(p0, p1, p2);",
             "loadDataWithBaseURL(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)":

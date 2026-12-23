@@ -20,11 +20,68 @@
 //!
 //! Everything else is a structured [`ServiceError::UnsupportedAndroidApi`].
 
+use std::collections::HashMap;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
 use acos_aidl::MethodInfo;
+use rustix::fs::{FileType, Mode, OFlags};
+use rustix::io::Errno;
 
 use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, ServiceObject};
+use crate::pms::PmsState;
 use crate::value::{Parcelable, Value};
+
+/// Process-global registry of provisioned package storage views.
+///
+/// The ART launcher provisions `<session>/<pkg>` and registers the host view
+/// root mounted at the guest's `/storage/emulated/0`. The storage service uses
+/// this map to advertise `mounted` only for a provisioned package and to map
+/// `mkdirs`/`fixupAppDir` onto the host tree without exposing another package.
+static STORAGE_VIEWS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+
+fn storage_views() -> &'static Mutex<HashMap<String, PathBuf>> {
+    STORAGE_VIEWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record the host directory mounted as the package's `/storage/emulated/0`.
+pub fn register_storage_view(package: &str, view_root: &Path) {
+    let mut views = storage_views()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    views.insert(package.to_string(), view_root.to_path_buf());
+}
+
+/// Remove a package's storage registration (used by tests and session reset).
+pub fn unregister_storage_view(package: &str) {
+    let mut views = storage_views()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    views.remove(package);
+}
+
+/// The host view root for `package`, only when it is still a real directory.
+#[must_use]
+pub fn storage_view_for(package: &str) -> Option<PathBuf> {
+    let path = {
+        let views = storage_views()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        views.get(package)?.clone()
+    };
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => Some(path),
+        _ => None,
+    }
+}
+
+/// Whether `package` has a provisioned private storage view on this host.
+#[must_use]
+pub fn is_storage_view_provisioned(package: &str) -> bool {
+    storage_view_for(package).is_some()
+}
 
 /// `ShortcutManager`'s platform cap for a normal application
 /// (`ShortcutService.getMaxShortcutCountPerActivity`).
@@ -65,10 +122,8 @@ fn typed_null() -> Value {
 /// `parcelable.rs`): id, path, internal path, description, five flags, max file
 /// size, owner `UserHandle`, nullable UUID, fsUuid, state. The UUID is `null`
 /// because an emulated volume has none (`StorageManagerService` passes null for
-/// `sPrimaryStorageUuid` on emulated devices); the state is `mounted`, the fs
-/// label is absent.
-#[must_use]
-pub fn primary_emulated_volume() -> Value {
+/// `sPrimaryStorageUuid` on emulated devices); the fs label is absent.
+fn emulated_volume(state: &str) -> Value {
     Value::Parcelable(Parcelable::ordered(
         "android.os.storage.StorageVolume",
         vec![
@@ -91,20 +146,227 @@ pub fn primary_emulated_volume() -> Value {
                 values: Vec::new(),
             },
             Value::Str8(None), // fsUuid
-            Value::Str8(Some("mounted".into())),
+            Value::Str8(Some(state.into())),
         ],
     ))
 }
 
+/// The one emulated volume in its mounted state (the historic public helper).
+#[must_use]
+pub fn primary_emulated_volume() -> Value {
+    emulated_volume("mounted")
+}
+
+fn storage_error(message: impl Into<String>) -> ServiceError {
+    ServiceError::android(crate::exception::EX_SECURITY, message)
+}
+
+fn valid_storage_package(package: &str) -> bool {
+    !package.is_empty()
+        && package.len() <= 255
+        && !package.starts_with('.')
+        && package
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Parse a guest path below `/storage/emulated/0/Android/data/<pkg>/` into the
+/// package name and the relative components beginning at `files` or `cache`.
+fn parse_app_storage_path(raw: &str) -> std::result::Result<(String, Vec<String>), String> {
+    if raw.contains('\0') {
+        return Err(format!("Invalid app storage path: {raw}"));
+    }
+    let Some(rest) = raw.strip_prefix("/storage/emulated/0/") else {
+        return Err(format!(
+            "Invalid app storage path: {raw} is outside /storage/emulated/0"
+        ));
+    };
+    let trimmed = rest.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("Invalid app storage path: {raw}"));
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("Invalid app storage path: {raw}"));
+        }
+        parts.push(part);
+    }
+    if parts.len() < 4 || parts[0] != "Android" || parts[1] != "data" {
+        return Err(format!("Invalid app storage path: {raw}"));
+    }
+    let package = parts[2];
+    if !valid_storage_package(package) {
+        return Err(format!("Invalid app storage path: {raw}"));
+    }
+    if !matches!(parts[3], "files" | "cache") {
+        return Err(format!(
+            "Invalid app storage path: {raw} is not under files or cache"
+        ));
+    }
+    Ok((
+        package.to_string(),
+        parts[3..].iter().map(|p| (*p).to_string()).collect(),
+    ))
+}
+
+/// Whether `calling_uid()` owns `package` in the session's package table.
+///
+/// Root/system uids get no implicit authority: the caller must have a valid
+/// nonzero verified uid that the package manager maps to `package` in user 0.
+fn caller_owns_package(pms: Option<&Arc<Mutex<PmsState>>>, package: &str) -> bool {
+    let Some(pms) = pms else {
+        return false;
+    };
+    let caller_uid = acos_parcel::calling_uid();
+    if caller_uid == 0 || caller_uid == acos_parcel::UNAUTHENTICATED_UID {
+        return false;
+    }
+    if caller_uid / 100_000 != crate::declared::USER_SYSTEM as u32 {
+        return false;
+    }
+    let Ok(uid) = i32::try_from(caller_uid) else {
+        return false;
+    };
+    pms.lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .packages_for_uid(uid)
+        .iter()
+        .any(|name| name == package)
+}
+
+/// Authenticate a Binder caller for operations on `package`.
+fn caller_may_act_for_package(pms: Option<&Arc<Mutex<PmsState>>>, package: &str) -> bool {
+    caller_owns_package(pms, package)
+}
+
+enum StorageWalkError {
+    InvalidRoot,
+    SymlinkOrNotDirectory,
+    Missing,
+    Failed,
+}
+
+fn verify_owned_directory(fd: &OwnedFd) -> bool {
+    rustix::fs::fstat(fd).is_ok_and(|stat| {
+        FileType::from_raw_mode(stat.st_mode).is_dir()
+            && stat.st_uid == rustix::process::geteuid().as_raw()
+    })
+}
+
+/// Open the trusted Session storage root without following a final symlink and
+/// verify that it is a real directory owned by this Session Controller user.
+fn open_storage_root(view_root: &Path) -> std::result::Result<OwnedFd, StorageWalkError> {
+    let fd = rustix::fs::open(
+        view_root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| StorageWalkError::InvalidRoot)?;
+    if !verify_owned_directory(&fd) {
+        return Err(StorageWalkError::InvalidRoot);
+    }
+    Ok(fd)
+}
+
+/// Walk one validated path component relative to the open parent directory.
+/// Creation and verification stay descriptor-relative, so a replaced symlink
+/// cannot redirect the operation outside the authorized tree.
+fn step_storage_directory(
+    parent: &OwnedFd,
+    component: &str,
+    create: bool,
+) -> std::result::Result<OwnedFd, StorageWalkError> {
+    let mut created = false;
+    if create {
+        match rustix::fs::mkdirat(parent, component, Mode::from_raw_mode(0o700)) {
+            Ok(()) => created = true,
+            Err(Errno::EXIST) => {}
+            Err(_) => return Err(StorageWalkError::Failed),
+        }
+    }
+    let fd = match rustix::fs::openat(
+        parent,
+        component,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) if !create => return Err(StorageWalkError::Missing),
+        Err(Errno::LOOP) | Err(Errno::NOTDIR) | Err(Errno::PERM) | Err(Errno::ACCESS) => {
+            return Err(StorageWalkError::SymlinkOrNotDirectory);
+        }
+        Err(_) => return Err(StorageWalkError::Failed),
+    };
+    if !verify_owned_directory(&fd) {
+        return Err(StorageWalkError::SymlinkOrNotDirectory);
+    }
+    if created {
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700))
+            .map_err(|_| StorageWalkError::Failed)?;
+    }
+    Ok(fd)
+}
+
+fn storage_walk_error(op: &str, error: StorageWalkError) -> ServiceError {
+    match error {
+        StorageWalkError::InvalidRoot => {
+            storage_error(format!("{op} rejected: storage view is not a real directory"))
+        }
+        StorageWalkError::SymlinkOrNotDirectory => storage_error(format!(
+            "{op} rejected: symlink or non-directory component in external app path"
+        )),
+        StorageWalkError::Missing => ServiceError::android(
+            crate::exception::EX_ILLEGAL_STATE,
+            format!("{op} rejected: guest app directory does not exist"),
+        ),
+        StorageWalkError::Failed => ServiceError::android(
+            crate::exception::EX_ILLEGAL_STATE,
+            format!("{op} rejected: cannot prepare guest app directory"),
+        ),
+    }
+}
+
+/// Walk `<view_root>/Android/data/<package>/<rel...>` descriptor-relative
+/// without following symlinks; create missing directories only when `create`
+/// is true. Returns the verified directory descriptor.
+fn host_app_dir(
+    view_root: &Path,
+    package: &str,
+    rel: &[String],
+    create: bool,
+    op: &str,
+) -> Result<OwnedFd> {
+    let mut current =
+        open_storage_root(view_root).map_err(|error| storage_walk_error(op, error))?;
+    for component in ["Android", "data", package]
+        .into_iter()
+        .map(str::to_string)
+        .chain(rel.iter().cloned())
+    {
+        current = step_storage_directory(&current, &component, create)
+            .map_err(|error| storage_walk_error(op, error))?;
+    }
+    Ok(current)
+}
+
 /// `IStorageManager` handler.
 #[derive(Debug, Default)]
-pub struct StorageService;
+pub struct StorageService {
+    pms: Option<Arc<Mutex<PmsState>>>,
+}
 
 impl StorageService {
-    /// New handler.
+    /// New handler without a package table; mutations fail closed.
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// New handler authenticated against the Session's package table.
+    #[must_use]
+    pub fn with_pms(pms: Arc<Mutex<PmsState>>) -> Self {
+        Self { pms: Some(pms) }
     }
 }
 
@@ -119,8 +381,15 @@ impl ServiceObject for StorageService {
             // for user 0; `getPrimaryStorageVolume()[0]` would NPE on an empty
             // array, so the array is never empty here.
             "getVolumeList" => {
-                let _ = (int_arg(args, 0), str_arg(args, 1), int_arg(args, 2));
-                vec![Value::List(Some(vec![primary_emulated_volume()]))]
+                let _ = (int_arg(args, 0), int_arg(args, 2));
+                let mounted = str_arg(args, 1)
+                    .as_deref()
+                    .is_some_and(is_storage_view_provisioned);
+                vec![Value::List(Some(vec![emulated_volume(if mounted {
+                    "mounted"
+                } else {
+                    "unmounted"
+                })]))]
             }
             "getPrimaryStorageUuid" => vec![Value::Str(Some("primary_physical".into()))],
             "getDisks" | "getVolumes" | "getVolumeRecords" => {
@@ -129,10 +398,68 @@ impl ServiceObject for StorageService {
             "lastMaintenance" => vec![Value::Long(0)],
             "isObbMounted" => vec![Value::Bool(false)],
             "getMountedObbPath" => vec![Value::Str(None)],
-            // A real vold would validate the path and create it. ACOS has no
-            // per-app storage sandbox to validate against; the framework calls
-            // this only for directories it is about to use.
-            "mkdirs" | "fixupAppDir" => Vec::new(),
+            "mkdirs" => {
+                let Some(calling) = str_arg(args, 0) else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "arg 0 (callingPkg) must be a string".into(),
+                    });
+                };
+                let Some(path) = str_arg(args, 1) else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "arg 1 (path) must be a string".into(),
+                    });
+                };
+                let (package, rel) = parse_app_storage_path(&path).map_err(storage_error)?;
+                if package != calling {
+                    return Err(storage_error(format!(
+                        "Invalid mkdirs path: {path} does not contain calling package {calling}"
+                    )));
+                }
+                if !caller_may_act_for_package(self.pms.as_ref(), &calling) {
+                    return Err(storage_error(
+                        "mkdirs rejected: caller is not authorized for calling package",
+                    ));
+                }
+                let view = storage_view_for(&calling).ok_or_else(|| {
+                    storage_error(format!(
+                        "storage view for package {calling} is not provisioned"
+                    ))
+                })?;
+                let _fd = host_app_dir(&view, &package, &rel, true, "mkdirs")?;
+                Vec::new()
+            }
+            "fixupAppDir" => {
+                let Some(path) = str_arg(args, 0) else {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "arg 0 (path) must be a string".into(),
+                    });
+                };
+                let (package, rel) = parse_app_storage_path(&path).map_err(storage_error)?;
+                if !caller_may_act_for_package(self.pms.as_ref(), &package) {
+                    return Err(storage_error(
+                        "fixupAppDir rejected: caller is not authorized for target package",
+                    ));
+                }
+                let view = storage_view_for(&package).ok_or_else(|| {
+                    storage_error(format!(
+                        "storage view for package {package} is not provisioned"
+                    ))
+                })?;
+                let fd = host_app_dir(&view, &package, &rel, false, "fixupAppDir")?;
+                rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(|_| {
+                    ServiceError::android(
+                        crate::exception::EX_ILLEGAL_STATE,
+                        "fixupAppDir rejected: cannot update guest app directory permissions",
+                    )
+                })?;
+                Vec::new()
+            }
             "registerListener" | "unregisterListener" => Vec::new(),
             // Privileged device mutations: report honestly instead of a
             // fabricated success.
@@ -208,6 +535,14 @@ impl ServiceObject for ThermalService {
 pub struct ShortcutState {
     /// `(package, shortcut id)` pairs the app set.
     pub shortcuts: Vec<(String, String)>,
+    /// `(package, shortcut id)` pairs representing immutable manifest shortcuts.
+    pub immutable_shortcuts: Vec<(String, String)>,
+}
+
+fn remove_shortcuts(state: &mut ShortcutState, package: &str, ids: &[String]) {
+    state
+        .shortcuts
+        .retain(|(pkg, id)| pkg != package || !ids.iter().any(|wanted| wanted == id));
 }
 
 impl ShortcutState {
@@ -220,14 +555,162 @@ impl ShortcutState {
 
 /// `IShortcutService` handler.
 pub struct ShortcutService {
-    state: std::sync::Arc<std::sync::Mutex<ShortcutState>>,
+    state: Arc<Mutex<ShortcutState>>,
+    pms: Option<Arc<Mutex<PmsState>>>,
 }
 
 impl ShortcutService {
-    /// Wrap shared state.
+    /// Wrap shared state without a package table; mutating calls fail closed
+    /// for non-system callers.
     #[must_use]
-    pub fn new(state: std::sync::Arc<std::sync::Mutex<ShortcutState>>) -> Self {
-        Self { state }
+    pub fn new(state: Arc<Mutex<ShortcutState>>) -> Self {
+        Self { state, pms: None }
+    }
+
+    /// Wrap shared state authenticated against the Session's package table.
+    #[must_use]
+    pub fn with_pms(state: Arc<Mutex<ShortcutState>>, pms: Arc<Mutex<PmsState>>) -> Self {
+        Self {
+            state,
+            pms: Some(pms),
+        }
+    }
+
+    /// Verify the Binder caller owns `package` or is root/system.
+    fn authorize_package(&self, package: &str) -> Result<()> {
+        if caller_may_act_for_package(self.pms.as_ref(), package) {
+            return Ok(());
+        }
+        Err(ServiceError::android(
+            crate::exception::EX_SECURITY,
+            "caller is not authorized for shortcut package",
+        ))
+    }
+
+    /// Validate and execute `IShortcutService.disableShortcuts` (code 8).
+    ///
+    /// Matches AOSP `ShortcutService.disableShortcuts` (lines 2385-2425) for
+    /// unpinned dynamic shortcuts: validates package, user 0, publisher
+    /// ownership, non-null ID list, optional `disabledMessage` and resource ID,
+    /// non-empty IDs, and immutable manifest IDs before removing matching
+    /// entries for `package`. Leaves state untouched if any check fails.
+    fn disable_shortcuts(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        args: &[Value],
+    ) -> Result<()> {
+        let bad_request = |detail: String| ServiceError::BadRequest {
+            interface: interface.to_string(),
+            method: method.name.clone(),
+            detail,
+        };
+        let package = match args.first() {
+            Some(Value::Str(Some(pkg))) if !pkg.is_empty() => pkg.clone(),
+            Some(Value::Str(_)) => {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    "packageName must not be empty",
+                ));
+            }
+            _ => return Err(bad_request("arg 0 (packageName) must be a string".into())),
+        };
+        let user_id = match args.get(4) {
+            Some(Value::Int(user_id)) => *user_id,
+            _ => return Err(bad_request("arg 4 (userId) must be an int".into())),
+        };
+        let caller_uid = acos_parcel::calling_uid();
+        if caller_uid == 0
+            || caller_uid == acos_parcel::UNAUTHENTICATED_UID
+            || user_id != crate::declared::USER_SYSTEM
+            || caller_uid / 100_000 != crate::declared::USER_SYSTEM as u32
+        {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("Invalid user-ID {user_id}"),
+            ));
+        }
+        self.authorize_package(&package)?;
+        let raw_ids = match args.get(1) {
+            Some(Value::StringList(Some(list))) => list,
+            Some(Value::StringList(None)) => {
+                return Err(ServiceError::android(
+                    crate::exception::EX_NULL_POINTER,
+                    "shortcutIds must be provided",
+                ));
+            }
+            _ => {
+                return Err(bad_request(
+                    "arg 1 (shortcutIds) must be a string list".into(),
+                ));
+            }
+        };
+        match args.get(2) {
+            Some(Value::Cond { present: false, .. }) => {}
+            Some(Value::Cond {
+                present: true,
+                values,
+            }) => match values.first() {
+                Some(Value::Cond {
+                    present: true,
+                    values: inner,
+                }) if matches!(inner.first(), Some(Value::Str8(_))) => {}
+                Some(Value::Cond { present: false, .. }) => {
+                    return Err(ServiceError::UnsupportedAndroidApi {
+                        interface: interface.to_string(),
+                        code: method.code,
+                        method: "disableShortcuts(Spanned disabledMessage)".to_string(),
+                    });
+                }
+                _ => {
+                    return Err(bad_request(
+                        "arg 2 (disabledMessage) malformed CharSequence".into(),
+                    ));
+                }
+            },
+            _ => {
+                return Err(bad_request(
+                    "arg 2 (disabledMessage) must be a nullable CharSequence".into(),
+                ));
+            }
+        }
+        if !matches!(args.get(3), Some(Value::Int(_))) {
+            return Err(bad_request(
+                "arg 3 (disabledMessageResId) must be an int".into(),
+            ));
+        }
+
+        let mut ids = Vec::with_capacity(raw_ids.len());
+        for item in raw_ids {
+            match item {
+                Some(id) if !id.is_empty() => ids.push(id.clone()),
+                _ => {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "shortcut ID must not be empty",
+                    ));
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &ids {
+            if st
+                .immutable_shortcuts
+                .iter()
+                .any(|(pkg, imm_id)| pkg == &package && imm_id == id)
+            {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    format!("Manifest shortcut ID={id} may not be manipulated via APIs"),
+                ));
+            }
+        }
+        remove_shortcuts(&mut st, &package, &ids);
+        Ok(())
     }
 }
 
@@ -252,6 +735,7 @@ impl ServiceObject for ShortcutService {
             "hasShareTargets" | "isRequestPinItemSupported" => vec![Value::Bool(false)],
             "setDynamicShortcuts" | "addDynamicShortcuts" | "updateShortcuts" => {
                 let package = str_arg(args, 0).unwrap_or_default();
+                self.authorize_package(&package)?;
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(slice) = args.get(1).and_then(Value::as_parcelable) {
                     for item in crate::parcelable::parceled_list_items(slice).unwrap_or(&[]) {
@@ -278,6 +762,7 @@ impl ServiceObject for ShortcutService {
             | "removeLongLivedShortcuts"
             | "enableShortcuts" => {
                 let package = str_arg(args, 0).unwrap_or_default();
+                self.authorize_package(&package)?;
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 match method.name.as_str() {
                     "removeAllDynamicShortcuts" => {
@@ -293,11 +778,13 @@ impl ServiceObject for ShortcutService {
                                 _ => None,
                             })
                             .unwrap_or_default();
-                        st.shortcuts.retain(|(pkg, id)| {
-                            pkg != &package || !ids.iter().any(|wanted| wanted == id)
-                        });
+                        remove_shortcuts(&mut st, &package, &ids);
                     }
                 }
+                Vec::new()
+            }
+            "disableShortcuts" => {
+                self.disable_shortcuts(interface, method, args)?;
                 Vec::new()
             }
             "reportShortcutUsed" | "resetThrottling" | "onApplicationActive" | "applyRestore" => {
@@ -305,7 +792,7 @@ impl ServiceObject for ShortcutService {
             }
             // Pinning needs a launcher UI; the platform reports false for a
             // device without a pinning-capable launcher.
-            "requestPinShortcut" | "createShortcutResultIntent" | "disableShortcuts" => {
+            "requestPinShortcut" | "createShortcutResultIntent" => {
                 return Err(unsupported(interface, method))
             }
             _ => return Err(unsupported(interface, method)),
@@ -741,6 +1228,56 @@ impl ServiceObject for TrustService {
     }
 }
 
+/// `appwidget`: a device whose home screen holds no widget.
+///
+/// ACOS has no widget host, so no widget id was ever allocated and every
+/// per-id or per-provider lookup has AOSP's "nothing placed" answer.
+/// `notifyAppWidgetViewDataChanged` with a null or empty id array is AOSP's
+/// early-return no-op; any non-empty id list stays unsupported, as do
+/// allocating, binding, pinning, updating and listening. So do the
+/// `getInstalledProviders*` queries: an app may declare a widget provider in its
+/// manifest, and an empty list would deny it. `AppWidgetManager`'s constructor
+/// makes that query on a background thread and logs the refusal.
+#[derive(Debug, Default)]
+pub struct AppWidgetService;
+
+impl ServiceObject for AppWidgetService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        args: &[Value],
+    ) -> Result<CallResult> {
+        if method.name == "notifyAppWidgetViewDataChanged" {
+            let empty_ids = match args.get(1) {
+                Some(Value::IntArray(None)) => true,
+                Some(Value::IntArray(Some(ids))) => ids.is_empty(),
+                _ => false,
+            };
+            if !empty_ids {
+                return Err(unsupported(interface, method));
+            }
+            return Ok(CallResult {
+                reply: Vec::new(),
+                deliveries: Vec::new(),
+            });
+        }
+        let reply = match method.name.as_str() {
+            "getAppWidgetIds" => Value::IntArray(Some(Vec::new())),
+            "getAppWidgetInfo" => Value::TypedObject(Parcelable::Null),
+            "getAppWidgetOptions" => {
+                Value::TypedObject(crate::value::Bundle::new().parcelable())
+            }
+            "isRequestPinAppWidgetSupported" => Value::Bool(false),
+            _ => return Err(unsupported(interface, method)),
+        };
+        Ok(CallResult {
+            reply: vec![reply],
+            deliveries: Vec::new(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,12 +1304,17 @@ mod tests {
     /// through the same codec the framework's `StorageVolume(Parcel)` uses.
     #[test]
     fn storage_get_volume_list_is_one_mounted_emulated_volume() {
+        let package = format!("com.acos.volume.{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("acos-extras-volume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        register_storage_view(&package, &dir);
         let mut service = StorageService::new();
         let reply = call(
             &mut service,
             "android.os.storage.IStorageManager",
             "getVolumeList",
-            &[Value::Int(0), Value::Str(Some("pkg".into())), Value::Int(0)],
+            &[Value::Int(0), Value::Str(Some(package.clone())), Value::Int(0)],
         );
         let Value::List(Some(items)) = &reply[0] else {
             panic!("getVolumeList must answer an array, got {:?}", reply[0]);
@@ -791,6 +1333,21 @@ mod tests {
                 .map(Parcelable::class),
             Some(Some("android.os.UserHandle"))
         );
+
+        // Unprovisioned packages never see the volume as mounted.
+        let unprovisioned = format!("com.acos.unprovisioned.{}", std::process::id());
+        unregister_storage_view(&unprovisioned);
+        let unmounted = call(
+            &mut service,
+            "android.os.storage.IStorageManager",
+            "getVolumeList",
+            &[Value::Int(0), Value::Str(Some(unprovisioned)), Value::Int(0)],
+        );
+        let Value::List(Some(items)) = &unmounted[0] else {
+            panic!("getVolumeList must answer an array");
+        };
+        let volume = items[0].as_parcelable().expect("a StorageVolume");
+        assert_eq!(volume.field(13).and_then(Value::as_str), Some("unmounted"));
 
         // Write the one-element array exactly as `writeTypedArray` does, then
         // read it back through the codec: count, presence marker, payload.
@@ -811,6 +1368,476 @@ mod tests {
             crate::parcelable::read_payload("android.os.storage.StorageVolume", &mut parcel)
                 .expect("decodes");
         assert_eq!(decoded.class(), Some("android.os.storage.StorageVolume"));
+        unregister_storage_view(&package);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct CallingGuard;
+
+    impl CallingGuard {
+        fn enter(uid: u32, pid: i32) -> Self {
+            acos_parcel::registry::push_calling_identity(uid, pid);
+            Self
+        }
+    }
+
+    impl Drop for CallingGuard {
+        fn drop(&mut self) {
+            let _ = acos_parcel::registry::pop_calling_identity();
+        }
+    }
+
+    fn pms_with_uid_packages(entries: &[(i32, &str)]) -> Arc<Mutex<crate::pms::PmsState>> {
+        let mut pms = crate::pms::PmsState::new();
+        pms.uid_packages = entries
+            .iter()
+            .map(|(uid, package)| (*uid, (*package).to_string()))
+            .collect();
+        Arc::new(Mutex::new(pms))
+    }
+
+    fn create_storage_view(root: &Path, label: &str, package: &str) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let view = root.join(label);
+        for dir in [
+            view.clone(),
+            view.join("Android"),
+            view.join("Android/data"),
+            view.join("Android/data").join(package),
+        ] {
+            std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        for leaf in ["files", "cache"] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(view.join("Android/data").join(package).join(leaf))
+                .unwrap();
+        }
+        view
+    }
+
+    fn test_key() -> String {
+        format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    fn assert_no_host_path(error: &ServiceError, forbidden: &[String]) {
+        let message = error.exception_message();
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        for path in forbidden {
+            assert!(!message.contains(path), "message leaked {path}: {message}");
+            assert!(!display.contains(path), "display leaked {path}: {display}");
+            assert!(!debug.contains(path), "debug leaked {path}: {debug}");
+        }
+    }
+
+    #[test]
+    fn storage_mkdirs_and_fixup_authenticate_single_package_and_reject_links() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let key = test_key();
+        let package = format!("com.acos.storage.{key}");
+        let other = format!("com.acos.other.{key}");
+        let root = std::env::temp_dir().join(format!("acos-extras-storage-{key}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        let view = create_storage_view(&root, "view", &package);
+        let package_dir = view.join("Android/data").join(&package);
+        let outside = root.join("outside");
+        std::fs::DirBuilder::new().mode(0o700).create(&outside).unwrap();
+        register_storage_view(&package, &view);
+        let pms = pms_with_uid_packages(&[(10192, &package)]);
+        let mut service = StorageService::with_pms(pms);
+        let iface = "android.os.storage.IStorageManager";
+        let _guard = CallingGuard::enter(10192, 2);
+
+        let files_deep = format!("/storage/emulated/0/Android/data/{package}/files/sub/deep");
+        call(
+            &mut service,
+            iface,
+            "mkdirs",
+            &[Value::Str(Some(package.clone())), Value::Str(Some(files_deep.clone()))],
+        );
+        let host_deep = package_dir.join("files/sub/deep");
+        assert!(host_deep.is_dir(), "mkdirs must create the mapped host dir");
+        assert_eq!(
+            std::fs::metadata(&host_deep).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        std::fs::set_permissions(&host_deep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        call(
+            &mut service,
+            iface,
+            "fixupAppDir",
+            &[Value::Str(Some(files_deep.clone()))],
+        );
+        assert_eq!(
+            std::fs::metadata(&host_deep).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Wrong calling package, traversal, a non-files/cache path, an
+        // unprovisioned package and a symlinked component are all refused.
+        let other_path = format!("/storage/emulated/0/Android/data/{other}/files/sub");
+        let wrong_leaf = format!("/storage/emulated/0/Android/data/{package}/other");
+        for (calling, path) in [
+            (&other, files_deep.as_str()),
+            (
+                &package,
+                "/storage/emulated/0/Android/data/com.acos.storage/../files",
+            ),
+            (&package, wrong_leaf.as_str()),
+            (&other, other_path.as_str()),
+        ] {
+            let error = service
+                .call(
+                    iface,
+                    method(iface, "mkdirs"),
+                    &[Value::Str(Some(calling.clone())), Value::Str(Some(path.to_string()))],
+                )
+                .expect_err("invalid mkdir request must fail");
+            assert_eq!(error.exception_code(), crate::exception::EX_SECURITY, "{error}");
+        }
+        let link = package_dir.join("files/escape");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let escaped = format!("/storage/emulated/0/Android/data/{package}/files/escape/sub");
+        assert!(
+            service
+                .call(
+                    iface,
+                    method(iface, "mkdirs"),
+                    &[
+                        Value::Str(Some(package.clone())),
+                        Value::Str(Some(escaped.clone())),
+                    ],
+                )
+                .is_err(),
+            "symlink component must be refused"
+        );
+        assert!(
+            service
+                .call(
+                    iface,
+                    method(iface, "fixupAppDir"),
+                    &[Value::Str(Some(escaped))],
+                )
+                .is_err(),
+            "symlink component must be refused for fixup"
+        );
+        assert!(!outside.join("sub").exists(), "symlink target was modified");
+
+        unregister_storage_view(&package);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_cross_package_calls_are_denied_with_two_registered_packages() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let key = test_key();
+        let package_a = format!("com.acos.storage-a.{key}");
+        let package_b = format!("com.acos.storage-b.{key}");
+        let root = std::env::temp_dir().join(format!("acos-extras-storage-pair-{key}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        let view_a = create_storage_view(&root, "view-a", &package_a);
+        let view_b = create_storage_view(&root, "view-b", &package_b);
+        register_storage_view(&package_a, &view_a);
+        register_storage_view(&package_b, &view_b);
+        let pms = pms_with_uid_packages(&[(10192, &package_a), (10193, &package_b)]);
+        let mut service = StorageService::with_pms(pms);
+        let iface = "android.os.storage.IStorageManager";
+        let a_files = view_a.join("Android/data").join(&package_a).join("files");
+        let b_files = view_b.join("Android/data").join(&package_b).join("files");
+        std::fs::set_permissions(&a_files, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&b_files, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let guest_a_files = format!("/storage/emulated/0/Android/data/{package_a}/files");
+        let guest_b_files = format!("/storage/emulated/0/Android/data/{package_b}/files");
+
+        {
+            let _guard = CallingGuard::enter(10192, 2);
+            let guest_b_sub = format!("{guest_b_files}/sub");
+            let error = service
+                .call(
+                    iface,
+                    method(iface, "mkdirs"),
+                    &[
+                        Value::Str(Some(package_b.clone())),
+                        Value::Str(Some(guest_b_sub)),
+                    ],
+                )
+                .expect_err("cross-package mkdirs must fail");
+            assert_eq!(error.exception_code(), crate::exception::EX_SECURITY, "{error}");
+            assert!(!b_files.join("sub").exists(), "cross-package mkdirs created a directory");
+
+            let guest_b_other = format!("{guest_b_files}/other");
+            let error = service
+                .call(
+                    iface,
+                    method(iface, "mkdirs"),
+                    &[
+                        Value::Str(Some(package_a.clone())),
+                        Value::Str(Some(guest_b_other)),
+                    ],
+                )
+                .expect_err("mismatched calling package must fail");
+            assert_eq!(error.exception_code(), crate::exception::EX_SECURITY, "{error}");
+            assert!(!b_files.join("other").exists());
+
+            let error = service
+                .call(
+                    iface,
+                    method(iface, "fixupAppDir"),
+                    &[Value::Str(Some(guest_b_files.clone()))],
+                )
+                .expect_err("cross-package fixupAppDir must fail");
+            assert_eq!(error.exception_code(), crate::exception::EX_SECURITY, "{error}");
+            assert_eq!(
+                std::fs::metadata(&b_files).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "cross-package fixupAppDir changed permissions"
+            );
+        }
+        {
+            let _guard = CallingGuard::enter(10193, 3);
+            call(
+                &mut service,
+                iface,
+                "fixupAppDir",
+                &[Value::Str(Some(guest_b_files.clone()))],
+            );
+            assert_eq!(
+                std::fs::metadata(&b_files).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "owner fixupAppDir must succeed"
+            );
+            let guest_b_own = format!("{guest_b_files}/own");
+            call(
+                &mut service,
+                iface,
+                "mkdirs",
+                &[
+                    Value::Str(Some(package_b.clone())),
+                    Value::Str(Some(guest_b_own)),
+                ],
+            );
+            assert!(b_files.join("own").is_dir(), "owner mkdirs must succeed");
+
+            let error = service
+                .call(
+                    iface,
+                    method(iface, "fixupAppDir"),
+                    &[Value::Str(Some(guest_a_files))],
+                )
+                .expect_err("sibling fixupAppDir must fail");
+            assert_eq!(error.exception_code(), crate::exception::EX_SECURITY, "{error}");
+            assert_eq!(
+                std::fs::metadata(&a_files).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "sibling fixupAppDir changed permissions"
+            );
+        }
+
+        unregister_storage_view(&package_a);
+        unregister_storage_view(&package_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_rejections_never_disclose_host_paths() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let key = test_key();
+        let package_a = format!("com.acos.storage-leak-a.{key}");
+        let package_b = format!("com.acos.storage-leak-b.{key}");
+        let root = std::env::temp_dir().join(format!("acos-extras-storage-leak-{key}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        let view_a = create_storage_view(&root, "view-a", &package_a);
+        let view_b = create_storage_view(&root, "view-b", &package_b);
+        let outside = root.join("outside");
+        std::fs::DirBuilder::new().mode(0o700).create(&outside).unwrap();
+        let a_files = view_a.join("Android/data").join(&package_a).join("files");
+        let b_files = view_b.join("Android/data").join(&package_b).join("files");
+        std::fs::set_permissions(&b_files, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&outside, a_files.join("escape")).unwrap();
+        register_storage_view(&package_a, &view_a);
+        register_storage_view(&package_b, &view_b);
+        let pms = pms_with_uid_packages(&[(10192, &package_a), (10193, &package_b)]);
+        let mut service = StorageService::with_pms(pms);
+        let iface = "android.os.storage.IStorageManager";
+        let guest_a = format!("/storage/emulated/0/Android/data/{package_a}");
+        let guest_b = format!("/storage/emulated/0/Android/data/{package_b}");
+        let forbidden = vec![
+            root.to_string_lossy().to_string(),
+            view_a.to_string_lossy().to_string(),
+            view_b.to_string_lossy().to_string(),
+        ];
+        let _guard = CallingGuard::enter(10192, 2);
+
+        let symlink_mkdirs = service
+            .call(
+                iface,
+                method(iface, "mkdirs"),
+                &[
+                    Value::Str(Some(package_a.clone())),
+                    Value::Str(Some(format!("{guest_a}/files/escape/sub"))),
+                ],
+            )
+            .expect_err("symlink mkdirs must fail");
+        assert_no_host_path(&symlink_mkdirs, &forbidden);
+
+        let symlink_fixup = service
+            .call(
+                iface,
+                method(iface, "fixupAppDir"),
+                &[Value::Str(Some(format!("{guest_a}/files/escape/sub")))],
+            )
+            .expect_err("symlink fixup must fail");
+        assert_no_host_path(&symlink_fixup, &forbidden);
+
+        let missing_fixup = service
+            .call(
+                iface,
+                method(iface, "fixupAppDir"),
+                &[Value::Str(Some(format!("{guest_a}/files/missing")))],
+            )
+            .expect_err("missing fixup must fail");
+        assert_no_host_path(&missing_fixup, &forbidden);
+        assert_eq!(
+            missing_fixup.exception_code(),
+            crate::exception::EX_ILLEGAL_STATE,
+            "{missing_fixup}"
+        );
+
+        let traversal = service
+            .call(
+                iface,
+                method(iface, "mkdirs"),
+                &[
+                    Value::Str(Some(package_a.clone())),
+                    Value::Str(Some(format!("{guest_a}/files/../x"))),
+                ],
+            )
+            .expect_err("traversal mkdirs must fail");
+        assert_no_host_path(&traversal, &forbidden);
+
+        let unauthorized_mkdirs = service
+            .call(
+                iface,
+                method(iface, "mkdirs"),
+                &[
+                    Value::Str(Some(package_b.clone())),
+                    Value::Str(Some(format!("{guest_b}/files/x"))),
+                ],
+            )
+            .expect_err("unauthorized mkdirs must fail");
+        assert_eq!(
+            unauthorized_mkdirs.exception_code(),
+            crate::exception::EX_SECURITY,
+            "{unauthorized_mkdirs}"
+        );
+        assert_no_host_path(&unauthorized_mkdirs, &forbidden);
+
+        let unauthorized_fixup = service
+            .call(
+                iface,
+                method(iface, "fixupAppDir"),
+                &[Value::Str(Some(format!("{guest_b}/files")))],
+            )
+            .expect_err("unauthorized fixup must fail");
+        assert_eq!(
+            unauthorized_fixup.exception_code(),
+            crate::exception::EX_SECURITY,
+            "{unauthorized_fixup}"
+        );
+        assert_no_host_path(&unauthorized_fixup, &forbidden);
+        assert_eq!(
+            std::fs::metadata(&b_files).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(!outside.join("sub").exists());
+
+        unregister_storage_view(&package_a);
+        unregister_storage_view(&package_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_mkdirs_does_not_follow_a_swapped_symlink_component() {
+        use std::os::unix::fs::DirBuilderExt;
+        let key = test_key();
+        let package = format!("com.acos.storage-race.{key}");
+        let root = std::env::temp_dir().join(format!("acos-extras-storage-race-{key}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        let view = create_storage_view(&root, "view", &package);
+        let outside = root.join("outside");
+        std::fs::DirBuilder::new().mode(0o700).create(&outside).unwrap();
+        let package_dir = view.join("Android/data").join(&package);
+        let race = package_dir.join("files/race");
+        std::fs::DirBuilder::new().mode(0o700).create(&race).unwrap();
+        register_storage_view(&package, &view);
+        let pms = pms_with_uid_packages(&[(10192, &package)]);
+        let mut service = StorageService::with_pms(pms);
+        let iface = "android.os.storage.IStorageManager";
+        let _guard = CallingGuard::enter(10192, 2);
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let race_thread = race.clone();
+        let outside_thread = outside.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&race_thread);
+                let _ = std::fs::remove_dir_all(&race_thread);
+                let _ = std::os::unix::fs::symlink(&outside_thread, &race_thread);
+                let _ = std::fs::remove_file(&race_thread);
+                let _ = std::fs::create_dir(&race_thread);
+            }
+        });
+        let mut escaped = false;
+        for i in 0..500 {
+            let path = format!(
+                "/storage/emulated/0/Android/data/{package}/files/race/p{i}/d0/d1/d2/d3/d4/d5"
+            );
+            let _ = service.call(
+                iface,
+                method(iface, "mkdirs"),
+                &[
+                    Value::Str(Some(package.clone())),
+                    Value::Str(Some(path)),
+                ],
+            );
+            if outside.join(format!("p{i}")).exists() {
+                escaped = true;
+                break;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        handle.join().unwrap();
+        unregister_storage_view(&package);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            !escaped,
+            "a swapped symlink component escaped the authorized storage tree"
+        );
     }
 
     #[test]

@@ -1,0 +1,37 @@
+version: 1
+name: finish-superseded-wrong
+description: >-
+  NEGATIVE: Splash must not come back over Home when Upgrade finishes (it stays stopped), so
+  expecting its text must fail with ELEMENT_OFFSCREEN.
+app: fixtures/build/apps/finish-start.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ELEMENT_OFFSCREEN}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.finishstart/.SplashActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: stack}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: stack}
+  - wait_for:
+      selector: {id: next}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: next}
+  - assert_log:
+      tag: AcosFinishStart
+      since_previous_step: false
+      timeout_ms: 5000
+      patterns:
+        - '^Upgrade.onDestroy$'
+  - assert_text:
+      selector: {id: title}
+      text: {exact: Splash}

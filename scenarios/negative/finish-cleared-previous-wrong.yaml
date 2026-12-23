@@ -1,0 +1,43 @@
+version: 1
+name: finish-cleared-previous-wrong
+description: >-
+  NEGATIVE: the finished Upgrade Activity must not stay visible under Home, so
+  expecting its text must fail with ELEMENT_NOT_FOUND.
+app: fixtures/build/apps/finish-start.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ELEMENT_NOT_FOUND}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.finishstart/.SplashActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: upgrade}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: upgrade}
+  - wait_for:
+      selector: {id: done}
+      timeout_ms: 20000
+  - assert_log:
+      tag: AcosFinishStart
+      since_previous_step: false
+      timeout_ms: 5000
+      patterns:
+        - '^Splash.onDestroy$'
+  - tap:
+      selector: {id: done}
+  - assert_log:
+      tag: AcosFinishStart
+      since_previous_step: false
+      timeout_ms: 5000
+      patterns:
+        - '^Upgrade.onDestroy$'
+  - assert_text:
+      selector: {id: upgrade_title}
+      text: {exact: Upgrading}

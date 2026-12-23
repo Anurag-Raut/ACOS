@@ -8,6 +8,7 @@
 
     <application
         android:label="@string/app_name"
+        android:theme="@style/AppTheme"
         android:allowBackup="false"
         android:debuggable="true">
         <activity
@@ -19,5 +20,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".AlphaActivity"
+            android:theme="@style/AlphaTheme"
+            android:exported="false" />
+        <activity
+            android:name=".BetaActivity"
+            android:theme="@style/BetaTheme"
+            android:exported="false" />
     </application>
 </manifest>

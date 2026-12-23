@@ -543,7 +543,7 @@ pub fn run(args: VerifyArgs) -> ExitCode {
                     ProtocolBackend::AcosNative,
                     Fidelity::StaticAnalysis,
                     ProtocolError::new(ErrorCode::InvalidScenario, error.to_string())
-                        .with_hint("Fix the scenario `services:` entry; the profile must be one of off, stub, scripted, real.")
+                        .with_hint("Fix the scenario `services:` entry; the profile must be one of off, stub, scripted, real, microg.")
                         .with_details(serde_json::json!({"field": "services", "value": service})),
                     Metrics::wall_ms(0),
                 );
@@ -1153,6 +1153,81 @@ pub(crate) fn merge_final_logd(artifacts: &Path) -> Result<(), LogdMergeError> {
     Ok(())
 }
 
+/// Build the `fidelity` notes for every module row in the launcher report.
+/// An attached `stub`/`scripted` module with a report label (for example
+/// `gms:scripted(fcm)`) names that label and `spoofed_signature:false`; other
+/// rows keep their existing notes.
+fn module_fidelity_notes(session_modules: &[serde_json::Value]) -> Vec<String> {
+    session_modules
+        .iter()
+        .filter_map(|module| {
+            let id = module.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let profile = module.get("profile").and_then(|v| v.as_str()).unwrap_or("off");
+            let state = module.get("state").and_then(|v| v.as_str()).unwrap_or("off");
+            if state == "attached" && matches!(profile, "stub" | "scripted") {
+                let label = module
+                    .pointer("/details/label")
+                    .and_then(|v| v.as_str());
+                let spoofed_false = module
+                    .pointer("/details/spoofed_signature")
+                    .and_then(|v| v.as_bool())
+                    == Some(false);
+                let label_part = match (label, spoofed_false) {
+                    (Some(label), true) => {
+                        format!("; label `{label}`, spoofed_signature:false")
+                    }
+                    (Some(label), false) => format!("; label `{label}`"),
+                    (None, _) => String::new(),
+                };
+                Some(format!(
+                    "fidelity: module `{id}` is attached at `{profile}`{label_part} (not `real`); every result that depends on it is that fidelity, not a real implementation"
+                ))
+            } else if state == "attached" && profile == "real" {
+                let fidelity_detail = module
+                    .pointer("/details/fidelity")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| *s != "real");
+                fidelity_detail.map(|detail| {
+                    let reason = module
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(detail);
+                    format!("fidelity: module `{id}` is attached at `{detail}` ({reason})")
+                })
+            } else if state != "attached" {
+                Some(format!(
+                    "fidelity: module `{id}` is off ({}); behaviour that needs it is unsupported, never a pass",
+                    module
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("no reason reported")
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn gms_module_attached(session_modules: &[serde_json::Value]) -> bool {
+    session_modules.iter().any(|module| {
+        module.get("id").and_then(|v| v.as_str()) == Some("gms")
+            && module.get("state").and_then(|v| v.as_str()) == Some("attached")
+    })
+}
+
+/// Drop the absent-`gms_probed` evidence when the synthetic `gms` module is
+/// attached: the installed package is not an absence.
+fn verdict_gms_probed(
+    session_modules: &[serde_json::Value],
+    probed: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    if gms_module_attached(session_modules) {
+        return None;
+    }
+    probed
+}
+
 /// Put the engine choice and mode into the JSON verdict, enforce that preview is
 /// never a pass, and write the annotated verdict next to the verifier's one.
 pub(crate) fn annotate(
@@ -1282,41 +1357,7 @@ pub(crate) fn annotate(
     // into `verdict.json` exactly as the launcher reported them. A run that
     // relied on `stub`/`scripted` says so in `notes`, so a reader can never
     // mistake a stand-in for a real implementation.
-    let module_notes: Vec<String> = session_modules
-        .iter()
-        .filter_map(|module| {
-            let id = module.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let profile = module.get("profile").and_then(|v| v.as_str()).unwrap_or("off");
-            let state = module.get("state").and_then(|v| v.as_str()).unwrap_or("off");
-            if state == "attached" && matches!(profile, "stub" | "scripted") {
-                Some(format!(
-                    "fidelity: module `{id}` is attached at `{profile}` (not `real`); every result that depends on it is that fidelity, not a real implementation"
-                ))
-            } else if state == "attached" && profile == "real" {
-                let fidelity_detail = module
-                    .pointer("/details/fidelity")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| *s != "real");
-                fidelity_detail.map(|detail| {
-                    let reason = module
-                        .get("reason")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(detail);
-                    format!("fidelity: module `{id}` is attached at `{detail}` ({reason})")
-                })
-            } else if state != "attached" {
-                Some(format!(
-                    "fidelity: module `{id}` is off ({}); behaviour that needs it is unsupported, never a pass",
-                    module
-                        .get("reason")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("no reason reported")
-                ))
-            } else {
-                None
-            }
-        })
-        .collect();
+    let module_notes = module_fidelity_notes(session_modules);
     if let Some(object) = verdict.as_object_mut() {
         if !session_modules.is_empty() {
             object.insert("modules".to_string(), serde_json::json!(session_modules));
@@ -1334,7 +1375,9 @@ pub(crate) fn annotate(
         // S3: the Google Play services probes ACOS answered "absent" are
         // evidence too: a flow that failed because the app wanted GMS is
         // explained here, and a flow that passed is not a claim GMS was there.
-        if let Some(mut gms) = crate::failure::read_gms_probed(artifacts) {
+        if let Some(mut gms) =
+            verdict_gms_probed(session_modules, crate::failure::read_gms_probed(artifacts))
+        {
             let note = gms
                 .as_object_mut()
                 .and_then(|block| block.remove("note"))
@@ -1959,6 +2002,149 @@ pub fn resolve_idle_kill_seconds(
         value = Some(secs);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod gms_evidence_tests {
+    use super::{module_fidelity_notes, verdict_gms_probed};
+    use acos_services::module::{ModuleSpec, SessionModules};
+    use serde_json::{json, Value};
+
+    fn session_with(spec: &str) -> SessionModules {
+        let mut session = SessionModules::new();
+        session
+            .attach(&[ModuleSpec::parse(spec).expect("valid module spec")])
+            .expect("module attaches");
+        session
+    }
+
+    fn row_for(session: &SessionModules, id: &str) -> Value {
+        session
+            .verdict_modules()
+            .into_iter()
+            .find(|row| row.get("id").and_then(|v| v.as_str()) == Some(id))
+            .unwrap_or_else(|| panic!("{id} row present"))
+    }
+
+    #[test]
+    fn gms_scripted_label_and_stub_label_come_from_the_attached_report() {
+        for (spec, label) in [
+            ("gms:scripted", "gms:scripted(fcm)"),
+            ("gms:stub", "gms:stub(fcm)"),
+        ] {
+            let session = session_with(spec);
+            let row = row_for(&session, "gms");
+            let notes = module_fidelity_notes(&[row]);
+            assert_eq!(notes.len(), 1, "{spec}");
+            assert!(notes[0].contains(label), "{spec}: {}", notes[0]);
+            assert!(
+                notes[0].contains("spoofed_signature:false"),
+                "{spec}: {}",
+                notes[0]
+            );
+            assert!(notes[0].contains("(not `real`)"), "{spec}: {}", notes[0]);
+        }
+    }
+
+    #[test]
+    fn gms_stub_label_on_a_real_attached_report_matches_the_report_details() {
+        let session = session_with("gms:stub");
+        let row = row_for(&session, "gms");
+        assert_eq!(row["state"], "attached");
+        assert_eq!(row["profile"], "stub");
+        assert_eq!(row.pointer("/details/label").and_then(Value::as_str), Some("gms:stub(fcm)"));
+        assert_eq!(
+            row.pointer("/details/spoofed_signature").and_then(Value::as_bool),
+            Some(false)
+        );
+        let notes = module_fidelity_notes(&[row]);
+        assert!(notes[0].contains("gms:stub(fcm)"));
+        assert!(notes[0].contains("spoofed_signature:false"));
+    }
+
+    #[test]
+    fn gms_off_note_has_no_attached_label() {
+        let session = session_with("gms:off");
+        let row = row_for(&session, "gms");
+        assert_eq!(row["state"], "off");
+        let notes = module_fidelity_notes(&[row]);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("fidelity: module `gms` is off ("));
+        assert!(!notes[0].contains("gms:stub(fcm)"));
+        assert!(!notes[0].contains("gms:scripted(fcm)"));
+        assert!(!notes[0].contains("gms:off(fcm)"));
+        assert!(!notes[0].contains("spoofed_signature"));
+    }
+
+    #[test]
+    fn unrelated_module_notes_are_preserved() {
+        let rows = vec![
+            json!({
+                "id": "feedback.vibrator",
+                "profile": "stub",
+                "state": "attached",
+                "details": null
+            }),
+            json!({
+                "id": "system.jobs",
+                "profile": "scripted",
+                "state": "attached",
+                "details": {"pushes": 1}
+            }),
+            json!({
+                "id": "location",
+                "profile": "real",
+                "state": "attached",
+                "reason": "software fallback",
+                "details": {"fidelity": "software"}
+            }),
+            json!({
+                "id": "sensors",
+                "profile": "off",
+                "state": "off",
+                "reason": "module is off; attach it"
+            }),
+        ];
+        let notes = module_fidelity_notes(&rows);
+        assert_eq!(
+            notes,
+            vec![
+                "fidelity: module `feedback.vibrator` is attached at `stub` (not `real`); every result that depends on it is that fidelity, not a real implementation".to_string(),
+                "fidelity: module `system.jobs` is attached at `scripted` (not `real`); every result that depends on it is that fidelity, not a real implementation".to_string(),
+                "fidelity: module `location` is attached at `software` (software fallback)".to_string(),
+                "fidelity: module `sensors` is off (module is off; attach it); behaviour that needs it is unsupported, never a pass".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn attached_synthetic_gms_never_attaches_an_absence_claim() {
+        let probed = Some(json!({
+            "total": 2,
+            "packages": {"com.google.android.gms": 2},
+            "answered": "absent",
+            "note": "gms_probed: the app probed Google Play services"
+        }));
+        for spec in ["gms:scripted", "gms:stub"] {
+            let session = session_with(spec);
+            let row = row_for(&session, "gms");
+            assert_eq!(verdict_gms_probed(&[row], probed.clone()), None, "{spec}");
+        }
+        let absent = vec![json!({
+            "id": "gms",
+            "profile": "off",
+            "state": "off",
+            "reason": "module is off"
+        })];
+        assert_eq!(verdict_gms_probed(&absent, probed.clone()), probed);
+        let unrelated = vec![json!({
+            "id": "sensors",
+            "profile": "scripted",
+            "state": "attached"
+        })];
+        assert_eq!(verdict_gms_probed(&unrelated, probed.clone()), probed);
+        assert_eq!(verdict_gms_probed(&unrelated, None), None);
+    }
 }
 
 #[cfg(test)]

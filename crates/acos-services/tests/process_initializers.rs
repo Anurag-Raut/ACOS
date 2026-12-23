@@ -111,7 +111,7 @@ fn a_session_without_such_a_module_forwards_no_initializer() {
 // Bluetooth managers in **every** app process, and both setters throw on a
 // second call, so `net.telephony`/`hw.bluetooth` declare
 // `process_initializers: &[]`; two attached modules forwarding two entries is no
-// longer a reachable state. See `results/handoff/REFAPPBOOT/README.md` §1.)
+// longer a reachable state. See an internal record §1.)
 
 /// A module that needs no initializer declares none — the field is not a
 /// catch-all.

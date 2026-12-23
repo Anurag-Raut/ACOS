@@ -1,7 +1,7 @@
 # MERGE3I3 — rel3i3 into rel-030 (REL3H2 + REL3I3, one settle path)
 
-Branch `rel030-3i3` off `rel-030` (`0e3719bf` = REL3H + REL3H2), merge of `rel3i3`
-(`b7872474`). Worktree `.t3/worktrees/acos/t3-879b7c7c-6dfb08dd82494c49`.
+Branch `rel030-3i3` off `rel-030` (`6a9d8d64` = REL3H + REL3H2), merge of `rel3i3`
+(`53a89f19`). Worktree `.t3/worktrees/acos/t3-879b7c7c-6dfb08dd82494c49`.
 Every ART run through `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh`;
 private `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET`; builds in
 `$WT/.cache/merge3i3-target` (`CARGO_PROFILE_DEV_DEBUG=0`,

@@ -16,4 +16,16 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="@string/go" />
+
+    <Button
+        android:id="@+id/upgrade"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/upgrade" />
+
+    <Button
+        android:id="@+id/stack"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/stack" />
 </LinearLayout>

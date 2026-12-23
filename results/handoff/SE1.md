@@ -1,7 +1,7 @@
 # SE1 handoff — `expect_change: true` (ADR-0026 decision 2), and GR4 Backlog G4c
 
 Branch `settle-se1-expect-change` (worktree `/home/user/.paseo/worktrees/3oxa6xao/gr4`,
-base `main` `3e11d9c`). Track SE1. Date 2026-11-14.
+base `main` `d934273`). Track SE1. Date 2026-11-14.
 
 ## 1. What shipped
 

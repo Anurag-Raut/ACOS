@@ -73,6 +73,7 @@ use crate::compositor_client::DisplayDescriptor;
 use crate::display_events::now_ns;
 use crate::error::{Result as SResult, ServiceError};
 use crate::exception;
+use crate::frame_hash::{fnv1a_pixels, frame_hash};
 use crate::host::{PendingDelivery, ServiceObject};
 
 /// `ISurfaceComposerClient` transaction codes in the API-34 image.
@@ -319,8 +320,8 @@ pub struct FrameCapture {
     pub row_bytes: usize,
     /// Raw pixels (`row_bytes * height`, RGBA_8888-class layout).
     pub rgba: Vec<u8>,
-    /// FNV-1a over the raw pixels (a content hash independent of the engine).
-    pub fnv1a: u64,
+    /// Fast in-process pixel identity (never serialized).
+    pub pixel_hash: u128,
     /// Pixels with any non-zero byte (0 means a blank buffer).
     pub non_zero_pixels: usize,
     /// How many layers this frame is composed of (1 for a single-layer pass
@@ -574,6 +575,8 @@ pub struct LayerRecord {
     /// `BufferData` buffer, across all layers. A capture is a new observation
     /// when this is greater than the previous capture's value.
     pub latest_generation: u64,
+    /// Monotonic time C1 stored `latest`.
+    pub latest_stored_ns: i64,
     /// The client's own position/z for this layer (`setPosition`/`setLayer`).
     pub geometry: LayerGeometry,
     /// Window alpha from `gui::WindowInfo` (1.0 when the transaction carried no
@@ -1069,6 +1072,38 @@ impl SurfaceState {
         rows
     }
 
+    /// The layers that carry a window's own UI buffers: the window surface
+    /// `root`, and one BLAST child per `Surface` the window had. `SurfaceView`
+    /// layers hang below the window's bounds layer and never match.
+    fn window_ui_layers(&self, root: BinderId) -> impl Iterator<Item = &LayerRecord> {
+        self.layers
+            .values()
+            .filter(move |layer| {
+                layer.handle == root
+                    || (layer.parent == Some(root)
+                        && (layer.name == "bbq-wrapper"
+                            || (layer.name.ends_with("(BLAST)")
+                                && !layer.name.starts_with("SurfaceView"))))
+            })
+    }
+
+    /// The window's UI layer with the newest store.
+    #[must_use]
+    pub fn window_ui_layer(&self, root: BinderId) -> Option<&LayerRecord> {
+        self.window_ui_layers(root)
+            .filter(|layer| layer.latest.is_some())
+            .max_by_key(|layer| layer.latest_generation)
+    }
+
+    /// The UI layer of the window's `Surface` that `replaced` newer ones
+    /// followed (0 = the current one). Layer ids grow with every created layer.
+    #[must_use]
+    pub fn window_surface_layer(&self, root: BinderId, replaced: usize) -> Option<&LayerRecord> {
+        let mut layers: Vec<_> = self.window_ui_layers(root).collect();
+        layers.sort_by_key(|layer| std::cmp::Reverse(layer.layer_id));
+        layers.into_iter().nth(replaced)
+    }
+
     /// C1's monotonic buffer store counter (0 = no frame has landed yet).
     #[must_use]
     pub fn latest_generation(&self) -> u64 {
@@ -1390,7 +1425,7 @@ impl SurfaceState {
             blend_layer(&mut canvas, row, width, height, &pixels, src_stride, &spec);
             drawn += 1;
         }
-        let (fnv1a, non_zero_pixels) = hash_pixels(&canvas);
+        let (pixel_hash, non_zero_pixels) = frame_hash(&canvas);
         Ok(FrameCapture {
             layer_id: top_layer,
             layer_name: format!("composite({drawn})"),
@@ -1406,7 +1441,7 @@ impl SurfaceState {
             generation: self.buffer_generations,
             row_bytes: row,
             rgba: canvas,
-            fnv1a,
+            pixel_hash,
             non_zero_pixels,
             layers: drawn,
             composite: true,
@@ -1428,7 +1463,7 @@ impl SurfaceState {
             (rgba, buffer.stride, buffer.format)
         };
         let row = stride as usize * 4;
-        let (fnv1a, non_zero_pixels) = hash_pixels(&pixels);
+        let (pixel_hash, non_zero_pixels) = frame_hash(&pixels);
         Ok(FrameCapture {
             layer_id: layer.layer_id,
             layer_name: layer.name.clone(),
@@ -1442,7 +1477,7 @@ impl SurfaceState {
             generation: layer.latest_generation,
             row_bytes: row,
             rgba: pixels,
-            fnv1a,
+            pixel_hash,
             non_zero_pixels,
             layers: 1,
             composite: false,
@@ -1556,6 +1591,7 @@ impl SurfaceState {
             transactions: 0,
             posted_frames: Vec::new(),
             latest_generation: 0,
+            latest_stored_ns: 0,
             geometry: LayerGeometry::default(),
             alpha: 1.0,
             placement: None,
@@ -2132,6 +2168,7 @@ fn apply_layer_state(
         transactions: 0,
         posted_frames: Vec::new(),
         latest_generation: 0,
+        latest_stored_ns: 0,
         geometry: LayerGeometry::default(),
         alpha: 1.0,
         placement: None,
@@ -2326,6 +2363,7 @@ fn apply_layer_state(
                 crop: buffer.crop.or(Some(layer.buffer_crop)),
             });
             record.latest_generation = generation;
+            record.latest_stored_ns = latch_time;
             if std::env::var_os("ACOS_W6_DUMP").is_some() {
                 if let (Some(dir), Some(stored)) =
                     (std::env::var_os("ACOS_W6_DUMP"), record.latest.as_ref())
@@ -2761,22 +2799,6 @@ fn layer_rgba(layer_id: i32, buffer: &LatestBuffer) -> Result<(Vec<u8>, u32), Co
     Ok((rgba, buffer.width))
 }
 
-/// FNV-1a over the pixels plus the count of pixels with any non-zero byte.
-fn hash_pixels(pixels: &[u8]) -> (u64, usize) {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut non_zero = 0usize;
-    for px in pixels.chunks_exact(4) {
-        for b in px {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        if px.iter().any(|b| *b != 0) {
-            non_zero += 1;
-        }
-    }
-    (hash, non_zero)
-}
-
 /// Darken the pixels already drawn by `amount` (`0.0..=1.0`), the window
 /// manager's dim layer for a window with `FLAG_DIM_BEHIND`.
 fn dim_canvas(canvas: &mut [u8], amount: f32) {
@@ -2928,17 +2950,9 @@ fn dump_latest_buffer(layer_id: i32, buf: &LatestBuffer, dir: &std::path::Path) 
             Ok(n) => read += n,
         }
     }
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut non_zero = 0usize;
+    let (hash, non_zero) = fnv1a_pixels(&pixels[..read]);
     let mut distinct = std::collections::HashSet::new();
     for px in pixels[..read].chunks_exact(4) {
-        for b in px {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        if px.iter().any(|b| *b != 0) {
-            non_zero += 1;
-        }
         distinct.insert([px[0], px[1], px[2], px[3]]);
     }
     if let Err(e) = std::fs::create_dir_all(dir) {

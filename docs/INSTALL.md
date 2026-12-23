@@ -4,6 +4,69 @@ ACOS runs from a checkout **or** from an install root. An install is a copy of
 the runtime trees plus the binaries; with `ACOS_HOME` set, every runtime path
 resolves under that root and no checkout is needed (or touched).
 
+## Before you install: external components and licences
+
+The ACOS source code is licensed under Apache-2.0 ([`LICENSE`](../LICENSE)). That
+licence does not cover the components below. See
+[`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for the full list.
+
+### Android SDK system image (required)
+
+ACOS does not include or download Android system files. It uses ART, the
+framework, native libraries, overlays and fonts from the emulator image
+`system-images/android-34/google_apis/x86_64` in the Android SDK. This is a
+Google-built "Google APIs" image. It is not a plain AOSP build: it contains Google
+APEX modules and Google and Pixel configuration overlays.
+
+1. Read the [Android SDK License Agreement](https://developer.android.com/studio/terms).
+   It limits use, modification and reverse engineering as well as redistribution.
+   Decide whether your use complies.
+2. Install the image with the SDK tools, and accept the licence there:
+
+   ```bash
+   sdkmanager "system-images;android-34;google_apis;x86_64" "platforms;android-34" "build-tools;35.0.0"
+   ```
+
+3. Extract the files that ACOS needs. Both scripts read the installed image
+   offline and write to the ignored `.cache/` directory:
+
+   ```bash
+   tools/fetch/extract-bootclasspath.sh   # writes .cache/boot/android-34
+   tools/fetch/art-sysroot.sh             # writes .cache/art/sysroot
+   ```
+
+   The second script also patches the extracted copy of `framework.jar` with a
+   small ACOS overlay (`tools/build/build-framework-overlay.sh`) and generates a
+   boot image. It does not change the installed SDK image.
+
+**Do not redistribute the extracted files.** This includes
+`.cache/art/sysroot`, `.cache/boot/android-34` and the boot images that ACOS
+generates from them. `tools/release/install.sh` copies these files into
+`<prefix>/share/acos/<version>/`, so an install prefix is for your own machine
+only. Do not publish a prefix as an archive, a package, a container image or a
+release asset.
+
+### `chrome-headless-shell` (only for `webview: real`)
+
+ACOS does not include Chrome. When a Session first uses `webview: real`,
+`acos-webview` runs `curl` to download the pinned Chrome for Testing build. The
+download is about 122 MiB and does not ask for confirmation:
+
+| Item | Value |
+| --- | --- |
+| Version | `157.0.8103.78` (`linux64`) |
+| URL | `https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.78/linux64/chrome-headless-shell-linux64.zip` |
+| SHA-256 | `f90329720fb61e5a76da9b6b509b6ad12a484c9c5df0359403e935177c6d153a` |
+| Cache | `$ACOS_WEBVIEW_CACHE`, else `<root>/.cache/webview` |
+
+The binary identifies itself as Google Chrome, and the
+[Google Chrome terms](https://www.google.com/chrome/terms/) apply. If you do not
+accept them, do not attach `webview: real`; the module is `off` by default. The
+WebView engine tests, which run only with `ACOS_WEBVIEW_TEST=1`, can start the
+same download. To prevent the download, put the verified zip at
+`<cache>/engine/chrome-headless-shell-linux64.zip` first. Do not redistribute the
+browser or its cache.
+
 ## Install
 
 ```bash
@@ -19,8 +82,9 @@ tools/release/install.sh --prefix ~/.local --from-target target
 
 Options: `--prefix DIR` (default `$ACOS_PREFIX`, else `~/.local`), `--version V`
 (default: workspace version in `Cargo.toml`), `--from-target DIR`, `--pasta PATH`, `--force`,
-`--register-mcp`. It prints the install size and the next steps. No root, no
-downloads. `--force` is
+`--register-mcp`. It prints the install size and the next steps. The installer needs
+no root and downloads nothing. The installed prefix contains Android SDK files, so
+do not redistribute it. `--force` is
 required only when the version directory already exists and was not left by this
 installer for that version.
 
@@ -116,10 +180,12 @@ install -m 755 pasta-src/pasta "$ACOS_HOME/libexec/pasta"    # or: install.sh --
 
 `pasta` is GPL-2.0-or-later (its own `LICENSES/` ship with the source); it is a
 separate executable, never linked into ACOS. Whenever `tools/release/install.sh`
-ships `libexec/pasta`, it also installs the verbatim upstream licence text at
-`share/doc/acos/pasta/COPYING` (and `BSD-3-Clause.txt`) plus a source and
-GPL-2.0 §3 written-offer notice at `share/doc/acos/pasta/SOURCE.md`, and lists
-them in `MANIFEST.txt`.
+copies `libexec/pasta`, it also installs the verbatim upstream licence text at
+`share/doc/acos/pasta/COPYING` (and `BSD-3-Clause.txt`) plus a
+source notice at `share/doc/acos/pasta/SOURCE.md`, and lists them in
+`MANIFEST.txt`. The notice names the public upstream repository, tag and commit of
+the corresponding source. If you give the binary to someone else, you must meet
+the GPL-2.0 section 3 source conditions yourself.
 
 Who reports it:
 

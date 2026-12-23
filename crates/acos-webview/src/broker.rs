@@ -1081,6 +1081,73 @@ impl Broker {
         self.touch();
     }
 
+    /// Clear the HTTP cache for one Session's owned view.
+    ///
+    /// The browser context is never taken from the request: it is the
+    /// authenticated Session's context, cross-checked against the view's
+    /// recorded context and the live target's own `browserContextId`. Unknown,
+    /// closed, stale or foreign views are rejected before any CDP eviction.
+    pub fn clear_cache(
+        &self,
+        session: &Arc<Session>,
+        view_id: i64,
+        include_disk_files: bool,
+    ) -> Result<Value> {
+        let browser = self.browser()?;
+        if browser.generation != session.generation {
+            return Err(Error::proto(
+                code::NO_VIEW,
+                "the engine restarted; the session's context is gone and the provider must \
+                 re-create its views",
+            ));
+        }
+        let view = session
+            .view(view_id)
+            .ok_or_else(|| Error::proto(code::NO_VIEW, format!("no view {view_id}")))?;
+        if view.closed.load(Ordering::SeqCst) || view.browser.generation != browser.generation {
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!("view {view_id} belonged to a previous engine generation or is closed"),
+            ));
+        }
+        if view.context_id != session.context_id {
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!("view {view_id} is not in this session's browser context"),
+            ));
+        }
+        let target = browser
+            .cdp
+            .call(
+                "Target.getTargetInfo",
+                json!({"targetId": view.target_id}),
+                None,
+                browser.call_timeout,
+            )
+            .map_err(|e| {
+                let err: Error = e.into();
+                if err.is_target_loss() {
+                    Error::proto(
+                        code::NO_VIEW,
+                        format!("view {view_id} target is gone: {err}"),
+                    )
+                } else {
+                    err
+                }
+            })?;
+        let target_context = target
+            .pointer("/targetInfo/browserContextId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if target_context != session.context_id {
+            return Err(Error::proto(
+                code::NO_VIEW,
+                format!("view {view_id} target is not in this session's browser context"),
+            ));
+        }
+        view.clear_cache(include_disk_files)
+    }
+
     /// Create a view in `session`, enforcing `max_views` for the host.
     pub fn create_view(
         &self,

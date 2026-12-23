@@ -1,6 +1,6 @@
 # W132-A dogfood — agent-experience wave 4: a new 2-screen notes app
 
-**Date:** 2026-11-11. **Worktree:** clean `.cache/wt-w132a` @ `1041c21`
+**Date:** 2026-11-11. **Worktree:** clean `.cache/wt-w132a` @ `67f1589`
 ("M2 reaches onResume on counter.apk … W124-A, W129-A"). **Binary:**
 `.cache/target-w132a/debug/acos` (`CARGO_TARGET_DIR=.cache/target-w132a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `tools/guarded.sh`, host RAM < 90 %).
@@ -146,26 +146,26 @@ polish. "Owner" is the crate/subsystem, per the wave ownership map.
 | # | Friction (what the agent saw) | Sev | Status | Owner / fix |
 |---|---|---|---|---|
 | **W4-01a** | A `ListView`/`EditText` activity cannot start: `activity_on_create` blocks with `InflateException` whose real cause is `android.content.IContentProvider code 0 (LIST_config)` (the settings provider does not answer the `LIST_config` call). No themed list/text app can launch. | **H** | **open** | engine — settings/provider (`crates/acos-services/src/provider.rs` + `crates/acos-runtime/src/transport.rs`/`settings_java.rs`). Documented by W124-A in `results/m2/M2_LOG.md`. Not this wave. |
-| **W4-01b** | `hello-views` (`EditText`) on current HEAD fails with `java.lang.IndexOutOfBoundsException: index=-2108489900 out of bounds (limit=28431696, nb=4)` at `LayoutInflater.createView`, deterministic over 3 runs. This is a **new** cause vs the release binary that predates W125-A (which failed on `LIST_config`). | **H** | **open** | engine — parcel/settings reply (`W125-A` parcel codec; last commit `10cf96b`). Needs triage: the huge negative index / 27 MB limit points at a misdecoded `MemoryIntArray`/provider reply. |
+| **W4-01b** | `hello-views` (`EditText`) on current HEAD fails with `java.lang.IndexOutOfBoundsException: index=-2108489900 out of bounds (limit=28431696, nb=4)` at `LayoutInflater.createView`, deterministic over 3 runs. This is a **new** cause vs the release binary that predates W125-A (which failed on `LIST_config`). | **H** | **open** | engine — parcel/settings reply (`W125-A` parcel codec; last commit `692147d`). Needs triage: the huge negative index / 27 MB limit points at a misdecoded `MemoryIntArray`/provider reply. |
 | **W4-02** | `first_frame` is `unsupported` (`ui.frame`, `not_ready`) even after `on_resume` ran. `acos observe` (frame) fails and a `tap` is acked but the click does not land (`state_changed: false`, no `increment value=1` log). The docs did not say input is a no-op before a frame. | **H** | **open** (docs fixed) | engine — render/handoff, W122-A/W129-A (per `M2_LOG.md`: "the app still needs a published frame for the click to land"). |
 | **W4-03** | For a wrapped `InflateException` the `UNSUPPORTED_*` hint says *"Read `details.api`/`details.at`"*, but those fields were **absent**, and the true blocker was buried ~26 KB / 3 `caused by:` levels deep. | **M** | **fixed** | `crates/acos-runtime/src/session.rs`: `blocker_for` now surfaces `details.root_cause` (deepest `caused by:`) and parses `unsupported Android API: <iface> code <n> (<method>)` into `details.api`/`details.at`. Unit test `buried_java_cause_is_surfaced_and_parsed`. |
 | **W4-04** | `acos tap --text Increment` / `acos tap 199 383` returns `status: pass`, `accepted: true` before a frame is published, but the button's `OnClickListener` never fires. `state_changed: false` is the only signal. | **M** | **open** (docs fixed) | tooling follow-up: a `details.note` when `state_changed == false` and `published_frames == 0` would make the no-op explicit (owner `acos-runtime`/`acos-cli`). Engine cause is W4-02. |
 | **W4-05** | `acos session text --text hello` on `counter` (focused view is a `Button`, no editor) returns `status: pass`, `text_path: "key-events"`, `state_changed: true`. An agent can read that as "hello was typed"; it was not. | **M** | **open** (docs fixed) | tooling follow-up: report the focused class / a `note` when the fallback fires on a non-editor. Docs now say to read `text_path`. |
 | **W4-06** | CLI `acos tap --x 199 --y 383` is rejected (`unexpected argument '--x'`); coordinates are positional (`acos tap 199 383`), while MCP `acos_tap` takes `{x, y}`. The quickstart only showed the MCP form. | **L** | **fixed (docs)** | `docs/AGENT_QUICKSTART.md` §2.6 now states the CLI form. |
-| **W4-07** | `docs/AGENT_QUICKSTART.md` §6 "Known state" still claimed the launch stops at `VectorDrawable.nCreateGroup` (fixed) and did not mention the `on_resume` / `first_frame` / `LIST_config` state. | **M** | **fixed (docs)** | `docs/AGENT_QUICKSTART.md` §2.3/§2.6/§5/§6 rewritten to the `1041c21` state. |
+| **W4-07** | `docs/AGENT_QUICKSTART.md` §6 "Known state" still claimed the launch stops at `VectorDrawable.nCreateGroup` (fixed) and did not mention the `on_resume` / `first_frame` / `LIST_config` state. | **M** | **fixed (docs)** | `docs/AGENT_QUICKSTART.md` §2.3/§2.6/§5/§6 rewritten to the `67f1589` state. |
 | **W4-08** | `acos doctor` is `healthy` but says nothing about the launch ceiling; a fresh agent plans a list/text app that cannot start. | **L** | **open** | docs/UX: the quickstart now carries the ceiling; a doctor `note` is optional. |
 
 ---
 
 ## 4. Tooling/doc changes in this wave
 
-Worktree `.cache/wt-w132a` @ `1041c21`, patch `git apply --check` clean against
+Worktree `.cache/wt-w132a` @ `67f1589`, patch `git apply --check` clean against
 the main tree.
 
 | File | Change |
 |---|---|
 | `crates/acos-runtime/src/session.rs` | `blocker_for` adds `details.root_cause` (deepest `caused by:`) for `UNSUPPORTED_*`/`JAVA_EXCEPTION`, and `parse_unsupported_android_api` fills `details.api`/`details.at` from the `unsupported Android API: <iface> code <n> (<method>)` form. New unit test. |
-| `docs/AGENT_QUICKSTART.md` | §2.3 documents the current ceiling; §2.6 documents the CLI positional tap and the `text_path`/`state_changed` caveats; §5 documents `details.root_cause`; §6 "Known state" rewritten to `1041c21`. |
+| `docs/AGENT_QUICKSTART.md` | §2.3 documents the current ceiling; §2.6 documents the CLI positional tap and the `text_path`/`state_changed` caveats; §5 documents `details.root_cause`; §6 "Known state" rewritten to `67f1589`. |
 
 No engine behaviour changed; the launch ladder and timings are identical
 before/after the patch (the new fields only make the existing error legible).
@@ -206,9 +206,9 @@ $ACOS session reset --json
 | Blocker | Exact evidence | Owner |
 |---|---|---|
 | `android.content.IContentProvider` `LIST_config` unsupported during `LayoutInflater.createView` (`ListView`; also the release-binary cause for `EditText`) | `results/m2/M2_LOG.md`; `acos launch list-scroll.apk` / notes app: `root_cause = java.lang.UnsupportedOperationException: unsupported Android API: android.content.IContentProvider code 0 (LIST_config)` | settings/provider — `crates/acos-services/src/provider.rs`, `crates/acos-runtime/src/{transport,settings_java}.rs` (W125-A-adjacent; not in W132 scope) |
-| `IndexOutOfBoundsException index=-2108489900 out of bounds (limit=28431696, nb=4)` during `EditText` inflate on `1041c21` | `acos launch hello-views.apk` ×3, deterministic; `root_cause` in the envelope | parcel/settings reply — `W125-A` parcel codec (`10cf96b`) |
+| `IndexOutOfBoundsException index=-2108489900 out of bounds (limit=28431696, nb=4)` during `EditText` inflate on `67f1589` | `acos launch hello-views.apk` ×3, deterministic; `root_cause` in the envelope | parcel/settings reply — `W125-A` parcel codec (`692147d`) |
 | No published frame (`ui.frame` `not_ready`) after `on_resume`, so `acos observe` fails and taps do not land | `acos observe`/`acos tap` on `counter`; `results/m2/M2_LOG.md` "first_frame is W122-A's … scope" | render/handoff — W122-A / W129-A (render harness) |
-| `VectorDrawable.nCreateGroup` | **fixed** at `1041c21`; docs updated | W68-A (closed) |
+| `VectorDrawable.nCreateGroup` | **fixed** at `67f1589`; docs updated | W68-A (closed) |
 
 ---
 

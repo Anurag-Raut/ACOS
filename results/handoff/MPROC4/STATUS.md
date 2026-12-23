@@ -1,4 +1,4 @@
-# MPROC4 status (branch `mproc4`, base `mproc3` @ `edc84490`)
+# MPROC4 status (branch `mproc4`, base `mproc3` @ `dae086f9`)
 
 **Step 3b is done and proven on real ART: a second guest process exists, is
 spawned lazily by a cross-package component resolution, and the reply/process

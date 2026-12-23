@@ -7,6 +7,7 @@ pub mod biometric;
 pub mod camera;
 pub mod camera_metadata;
 pub mod bluetooth;
+pub mod gms;
 pub mod jobs;
 pub mod keystore;
 pub mod launcher;
@@ -21,6 +22,7 @@ pub mod sensors;
 pub mod settings;
 pub mod tail_stubs;
 pub mod telephony;
+pub mod time;
 pub mod vibrator;
 pub mod webview;
 pub mod wifi;
@@ -37,9 +39,27 @@ pub fn system_app_apk(
     app: &str,
     config: &crate::module::ModuleConfig,
 ) -> Option<std::path::PathBuf> {
-    webview::system_app_apk(module, app, config)
-        .or_else(|| permissions::system_app_apk(module, app, config))
-        .or_else(|| notifications::system_app_apk(module, app, config))
-        .or_else(|| launcher::system_app_apk(module, app, config))
-        .or_else(|| settings::system_app_apk(module, app, config))
+    system_app_apk_for_profile(module, crate::module::Profile::Real, app, config)
+}
+
+/// The host APK a module's declared `system_app` installs for `profile`.
+///
+/// Only a real module implementation and the opt-in `microg` backend declare
+/// system APKs; every other profile resolves none.
+#[must_use]
+pub fn system_app_apk_for_profile(
+    module: &str,
+    profile: crate::module::Profile,
+    app: &str,
+    config: &crate::module::ModuleConfig,
+) -> Option<std::path::PathBuf> {
+    match profile {
+        crate::module::Profile::Real => webview::system_app_apk(module, app, config)
+            .or_else(|| permissions::system_app_apk(module, app, config))
+            .or_else(|| notifications::system_app_apk(module, app, config))
+            .or_else(|| launcher::system_app_apk(module, app, config))
+            .or_else(|| settings::system_app_apk(module, app, config)),
+        crate::module::Profile::Microg => gms::system_app_apk(module, app, config),
+        _ => None,
+    }
 }

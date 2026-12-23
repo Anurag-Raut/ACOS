@@ -1,6 +1,6 @@
 # W114-A — on-disk serialization of the fully linked `BootImage`
 
-**Status:** implemented, measured. Clean worktree of `33e0c77` (= current `main`,
+**Status:** implemented, measured. Clean worktree of `e3a92dc` (= current `main`,
 after W111-A), `CARGO_TARGET_DIR=.cache/target-w114a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, release build, real corelib, fixture
 `fixtures/build/apps/counter.apk`.
@@ -133,7 +133,7 @@ Full-boot control (`ACOS_NO_BOOT_CACHE=1`): `Vm::new` alone ~17 ms, launch wall
 # W131-A — parsed DEX pool serialization + boot-cache hardening
 
 **Status:** implemented, measured, honest negative on the latency target. Clean
-worktree of `47e1c38` (HEAD), `CARGO_TARGET_DIR=.cache/target-w131a`,
+worktree of `d7e7a1e` (HEAD), `CARGO_TARGET_DIR=.cache/target-w131a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `tools/guarded.sh`, release build, real corelib,
 fixture `fixtures/build/apps/counter.apk`.
 
@@ -236,7 +236,7 @@ RSS (W111-A §4) and the framework `<clinit>` time.
 
 # W154-A — native-memory regions in the boot snapshot (warm-restore correctness)
 
-**Status:** implemented, measured. Shared worktree of `b845c69`, only the W154-A
+**Status:** implemented, measured. Shared worktree of `2365512`, only the W154-A
 files touched, `CARGO_TARGET_DIR=.cache/target-w154a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `tools/guarded.sh`, release build, real corelib,
 fixture `fixtures/build/apps/counter.apk`.
@@ -349,9 +349,9 @@ fresh-id uniqueness.
 The two `acos-vm` failures are pre-existing and independent of this diff:
 `inflate_layout_through_real_layoutinflater` throws
 `UnsupportedOperationException` from `android.test.mock.MockContext.isRestricted`
-(reproduced on a clean `b845c69`), and `gfx_natives_on_the_real_framework` used a
+(reproduced on a clean `2365512`), and `gfx_natives_on_the_real_framework` used a
 stale `target/tmp/acos-gfx-natives/…/classes.dex` older than its Java source
-(passes after the stale cache is removed). The committed `b845c69` tree also has
+(passes after the stale cache is removed). The committed `2365512` tree also has
 an unrelated compile break: `javabridge.rs` calls the private
 `natives::fwk_annotations` module; the shared worktree carries the one-line
 `pub(crate)` fix (uncommitted, another agent's W153-A follow-up). While this
@@ -359,7 +359,7 @@ work was in flight another agent added an in-progress `rn_session.rs` break to
 `acos-runtime`, so the workspace clippy/check gates above were captured before
 that landed; the W154-A patch was independently confirmed to apply and compile
 end-to-end (`cargo check -p acos-vm -p acos-runtime -p acos-cli --all-targets`)
-in a clean `b845c69` + `fwk_annotations` worktree.
+in a clean `2365512` + `fwk_annotations` worktree.
 
 ## 7. Follow-on
 
@@ -385,7 +385,7 @@ travel with the snapshot, which is correct and bounded.
 # W160-A — source-recorded file-backed native regions (principled W154-A follow-on)
 
 **Status:** implemented, measured, acceptance green. Shared worktree of
-`20663b3` (HEAD at the time of writing), only the W160-A files touched,
+`db7a169` (HEAD at the time of writing), only the W160-A files touched,
 `CARGO_TARGET_DIR=.cache/target-w160a`, `CARGO_PROFILE_DEV_DEBUG=0`,
 `CARGO_BUILD_JOBS=2`, `tools/guarded.sh`, release build, real corelib, fixture
 `fixtures/build/apps/counter.apk`.
@@ -431,7 +431,7 @@ RegionSource { path, offset, length, hash, file_size, file_mtime }
 ## 3. Measurement (before/after)
 
 Raw: `results/bench/w160a-region-source.json`. `before` is the W154-A binary
-that embeds the bytes (`.cache/target-w154a/release/acos`, commit `b845c69`);
+that embeds the bytes (`.cache/target-w154a/release/acos`, commit `2365512`);
 `after` is this wave (`.cache/target-w160a/release/acos`). One cold populate
 launch, then 5 warm launches per binary, private `ACOS_CACHE_DIR` per variant,
 guarded.

@@ -1,7 +1,7 @@
 # REL1c handoff — installed ACOS works for an agent in another repo
 
 **Worktree:** `/home/user/.paseo/worktrees/3oxa6xao/h4`
-**Branch:** `rel1c-release` (from `7ccfad8` = REL1a install layout + REL1b MCP guide
+**Branch:** `rel1c-release` (from `3e33047` = REL1a install layout + REL1b MCP guide
 merged). Not pushed, not merged.
 **Track:** REL1c (release v0.2.0).
 

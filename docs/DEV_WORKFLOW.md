@@ -68,7 +68,7 @@ tools/guard/guarded.sh --mem 4G --time 300 -- "$CARGO_TARGET_DIR/debug/acos" ver
   --json
 ```
 
-Scenarios that attach `network: real` (`needs_env: [pasta]`) also need the relay supervisor binary next to `acos`: `cargo build -p acos-cli -p acos-art -p acos-netd`. Without it the launch fails with a `sysroot layout error` naming `acos-netd` (`tools/verify/run-matrix.sh` builds it). The RefApp scenarios run the prebuilt `.cache/refapp/refapp-dev-*-x86_64-release-unsigned.apk` from the shared cache (`tools/dev/agent-env.sh` links it); `tools/build/build-apps.sh` does not build it. Fixture APKs that tests and scenarios read from `fixtures/build/` come from `tools/build/build-apps.sh` (`ACOS_APP_ONLY="a b"` builds a subset), `tools/build/build-fixtures.sh` and `tools/build/build-dogfood-apps.sh`.
+Scenarios that attach `network: real` (`needs_env: [pasta]`) also need the relay supervisor binary next to `acos`: `cargo build -p acos-cli -p acos-art -p acos-netd`. Without it the launch fails with a `sysroot layout error` naming `acos-netd` (`tools/verify/run-matrix.sh` builds it). The RefApp scenarios run the prebuilt `.cache/refapp/pinned-release.apk` from the shared cache (`tools/dev/agent-env.sh` links it); `tools/build/build-apps.sh` does not build it. Fixture APKs that tests and scenarios read from `fixtures/build/` come from `tools/build/build-apps.sh` (`ACOS_APP_ONLY="a b"` builds a subset), `tools/build/build-fixtures.sh` and `tools/build/build-dogfood-apps.sh`.
 
 Interactive agent sessions (launch → observe → tap/type → verify → close) keep one persistent Session alive over MCP via `acos-mcp`. See [`AGENT_QUICKSTART.md`](AGENT_QUICKSTART.md) and [`AGENT_GUIDE.md`](AGENT_GUIDE.md).
 
@@ -122,7 +122,7 @@ python3 tools/tests/test-workability.py
 
 Tier 0 is static and fixture-free (<60s, no ART): layout/status/silent-skip
 audits, `acos-protocol` tests, MCP docs/guide/documentation-args tests,
-`acos-services` `modules_doc` + `module_kit` (32/32 modules), and the scenario
+`acos-services` `modules_doc` + `module_kit` (all 35 modules: `core` + 34 attachable), and the scenario
 `app:` resolution audit. Tier 1 accumulates Tier 0 and runs the curated
 `tools/verify/suites/tier1-workability.yaml` manifest (18 positive pillars and
 18 pinned negative twins), `tools/release/mcp_smoke.py --mode full` over all 25
@@ -170,7 +170,7 @@ place that sets it up:
 source tools/dev/agent-env.sh          # in the worktree, before any build
 ```
 
-`BRIEF_COMMON` asks agents to create `.cache/env.sh` (a stable path, because
+Agents create `.cache/env.sh` (a stable path, because
 worktree names are not); make it a one-liner so there is nothing to keep in sync:
 
 ```bash
@@ -182,12 +182,12 @@ What it exports:
 | variable | value | why |
 |---|---|---|
 | `RUSTC_WRAPPER` | `~/.cargo/bin/sccache` | the cache wrapper |
-| `SCCACHE_DIR` | `/home/user/.cache/sccache` | one cache for the host (disk, LRU-evicted) |
+| `SCCACHE_DIR` | `~/.cache/sccache` | one cache for the host (disk, LRU-evicted) |
 | `SCCACHE_CACHE_SIZE` | `40G` | ~2x a full workspace build |
-| `SCCACHE_BASEDIRS` | `/home/user/.t3/worktrees/acos:/home/user/acos/.cache:/home/user/acos` | these are the layouts worktrees are checked out in; they are interchangeable checkouts, so the same sources under any of them hash to one key |
+| `SCCACHE_BASEDIRS` | `~/.t3/worktrees/acos:<main checkout>/.cache:<main checkout>` | these are the layouts worktrees are checked out in; they are interchangeable checkouts, so the same sources under any of them hash to one key |
 | `CARGO_INCREMENTAL` | `0` | sccache cannot cache incremental compiles at all |
 | `CARGO_PROFILE_{DEV,TEST,RELEASE}_DEBUG` | `0` | target dirs several times smaller (the brief's rule) |
-| `ACOS_FONT_DIR`, `ACOS_VIEW_TEST_DIR`, `.cache/{boot/android-34,art,refapp}` symlinks | as `BRIEF_COMMON` | the ART/fixture test env |
+| `ACOS_FONT_DIR`, `ACOS_VIEW_TEST_DIR`, `.cache/{boot/android-34,art}` symlinks | shared caches of the main checkout | the ART/fixture test env |
 
 It does **not** set `CARGO_TARGET_DIR`: keep one target directory per track — the
 cache is what makes that cheap. It never sets `ACOS_BOOT_DIR` or

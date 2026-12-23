@@ -1,6 +1,6 @@
 # REL3I (v0.3.0) — the IME input channel: bound session + real `InputChannel`, IME key path, app-visible insets
 
-Branch `rel3i` off `rel-030` (`6d903956`, includes REL3K2's back-layers fixture
+Branch `rel3i` off `rel-030` (`4a62d410`, includes REL3K2's back-layers fixture
 + scenario). Worktree `.t3/worktrees/acos/t3-b3af0258-7f5b0f74b23271a4`.
 Every ART run through `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh`;
 builds in `$WT/.cache/rel3i-target` (release for ART, debug for tests) with

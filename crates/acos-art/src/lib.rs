@@ -73,6 +73,7 @@ pub mod zygote_prod;
 
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -527,19 +528,29 @@ impl ArtRoot {
                     .flatten()
             })
             .unwrap_or_else(|| "0".to_string());
-        fs::write(
-            path.join("owner"),
-            format!(
-                "pid={}\nstart={}\ntag={}\n",
-                std::process::id(),
-                start,
-                label
-            ),
-        )?;
+        let owner = format!(
+            "pid={}\nstart={}\ntag={}\n",
+            std::process::id(),
+            start,
+            label
+        );
+        fs::write(path.join("owner"), &owner)?;
+        // Relay control files (guest PID, join token) live outside every guest
+        // bind-mount source, in a fresh owner-only sibling directory.
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_else(|| "run".into());
+        let mut relay_name = file_name;
+        relay_name.push("-relay");
+        let relay_dir = path.with_file_name(relay_name);
+        secure_private_dir(&relay_dir)?;
+        fs::write(relay_dir.join("owner"), &owner)?;
         let keep = std::env::var_os("ACOS_ART_KEEP_RUN").is_some()
             || std::env::var_os("ACOS_ZYGOTE_SESSION").is_some();
         Ok(RunDir {
             path: path.to_path_buf(),
+            relay_dir,
             keep,
         })
     }
@@ -1122,12 +1133,19 @@ impl ArtRoot {
 /// [`ArtRoot::sweep_stale_runs`]. See `results/art-runtime/S4.md`.
 pub struct RunDir {
     pub path: PathBuf,
+    relay_dir: PathBuf,
     keep: bool,
 }
 
 impl RunDir {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Host-only control directory for relay PID/token files. It is outside
+    /// every guest mount source and private to the owning uid (mode 0700).
+    pub fn relay_dir(&self) -> &Path {
+        &self.relay_dir
     }
 
     /// Create (if needed) and return a writable subdirectory of the run root.
@@ -1247,6 +1265,7 @@ pub fn prune_kept_crash_trees(runs_root: &Path, keep: usize) -> Vec<PathBuf> {
 ///
 /// Returns the kept path (for `session-exit.json.kept_run_dir`) or `None` when
 /// nothing was kept — either the cap is `0` or the tree did not survive pruning.
+/// The relay control directory (PID, join token) is not evidence and is removed.
 /// `ACOS_ART_KEEP_SESSION=1` keeps everything and is exempt from the cap, as
 /// before (explicit opt-in).
 pub fn keep_run_for_guest_crash(run: RunDir, detail: serde_json::Value) -> Option<PathBuf> {
@@ -1279,6 +1298,7 @@ pub fn keep_run_for_guest_crash(run: RunDir, detail: serde_json::Value) -> Optio
         // Pruned under us (a concurrent run lowered the cap): nothing to keep.
         return None;
     }
+    let _ = fs::remove_dir_all(run.relay_dir());
     run.keep();
     eprintln!(
         "acos-art: kept crashed run tree {} ({} of at most {}; {} pruned)",
@@ -1364,13 +1384,15 @@ impl Drop for RunDir {
             return;
         }
         crate::webview_socket::cleanup_session_dir(&self.path);
-        match fs::remove_dir_all(&self.path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!(
-                "acos-art: warning: could not remove run dir {}: {e}",
-                self.path.display()
-            ),
+        for dir in [&self.path, &self.relay_dir] {
+            match fs::remove_dir_all(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!(
+                    "acos-art: warning: could not remove run dir {}: {e}",
+                    dir.display()
+                ),
+            }
         }
     }
 }
@@ -1563,6 +1585,8 @@ pub struct Sandbox<'a> {
     net_session: Option<String>,
     net_join: Option<String>,
     net_join_token_file: Option<PathBuf>,
+    /// Relay arm: host path of the guest PID published by the `acos-netd` proxy.
+    net_pid_file: Option<PathBuf>,
 }
 
 /// The guest's `ANDROID_ROOT`.
@@ -1603,7 +1627,7 @@ impl<'a> Sandbox<'a> {
             ("ANDROID_I18N_ROOT".into(), "/apex/com.android.i18n".into()),
             (
                 "ANDROID_TZDATA_ROOT".into(),
-                "/apex/com.google.android.tzdata5".into(),
+                "/apex/com.android.tzdata".into(),
             ),
             ("ANDROID_DATA".into(), "/data".into()),
             ("ANDROID_STORAGE".into(), "/data".into()),
@@ -1632,6 +1656,7 @@ impl<'a> Sandbox<'a> {
             net_session: None,
             net_join: None,
             net_join_token_file: None,
+            net_pid_file: None,
         }
     }
 
@@ -1649,6 +1674,12 @@ impl<'a> Sandbox<'a> {
 
     pub fn net_join_token_file(&mut self, path: Option<&Path>) -> &mut Self {
         self.net_join_token_file = path.map(Path::to_path_buf);
+        self
+    }
+
+    /// Relay arm: host path where the `acos-netd` proxy publishes the guest PID.
+    pub fn net_pid_file(&mut self, path: Option<&Path>) -> &mut Self {
+        self.net_pid_file = path.map(Path::to_path_buf);
         self
     }
 
@@ -1760,6 +1791,14 @@ impl<'a> Sandbox<'a> {
     /// Build the bwrap [`Command`] for `program` (an on-device path).
     pub fn command(&self, program: &str, argv: &[String]) -> Result<Command> {
         let r = self.root;
+        let process_package = self
+            .env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "ACOS_PROCESS_NAME")
+            .map(|(_, value)| value.clone());
+        let mut package_storage: Option<crate::session_data::PackageStorage> = None;
+        let mut package_name: Option<String> = None;
         let mut b = Command::new("bwrap");
         let mut a: Vec<OsString> = Vec::new();
         // Namespaces, env clearing and pid-1 supervision first: bwrap applies
@@ -1865,10 +1904,82 @@ impl<'a> Sandbox<'a> {
                 .app_data
                 .clone()
                 .unwrap_or_else(|| run.join("app-data"));
+            // X1Z: a session launcher (`ACOS_ZYGOTE_SESSION` set, no
+            // `ACOS_ZYGOTE_APP`; the keeper clears ACOS_ZYGOTE_SESSION) runs
+            // the per-session stub. Its ServiceHost owns the storage registry,
+            // so it validates/provisions the same package view and registers it
+            // here, while the forked child gets the actual mounts from the
+            // keeper's published bind contract.
+            let zygote_session_launcher = self.active_run_root().is_some()
+                && !self.seccomp_guest
+                && std::env::var_os("ACOS_ZYGOTE_SESSION").is_some()
+                && std::env::var_os("ACOS_ZYGOTE_APP").is_none();
             if app_data.exists() {
                 a.push("--bind".into());
-                a.push(app_data.into());
+                a.push(app_data.clone().into());
                 a.push("/data/app-data".into());
+                if self.seccomp_guest || zygote_session_launcher {
+                    let package = process_package.clone().ok_or_else(|| {
+                        Error::Layout(
+                            "package storage requires ACOS_PROCESS_NAME for the session package"
+                                .into(),
+                        )
+                    })?;
+                    crate::session_data::validate_package_name(&package).map_err(|error| {
+                        Error::Layout(format!("invalid session package {package:?}: {error}"))
+                    })?;
+                    let storage =
+                        crate::session_data::provision_package_storage(&app_data, &package)?;
+                    if self.seccomp_guest {
+                        // Present only this package's view at /storage/emulated/0:
+                        // the parent is read-only and only files/cache are writable.
+                        a.push("--ro-bind".into());
+                        a.push(storage.view_root.clone().into());
+                        a.push("/storage/emulated/0".into());
+                        a.push("--bind".into());
+                        a.push(storage.files.clone().into());
+                        a.push(format!("/storage/emulated/0/Android/data/{package}/files").into());
+                        a.push("--bind".into());
+                        a.push(storage.cache.clone().into());
+                        a.push(format!("/storage/emulated/0/Android/data/{package}/cache").into());
+                    }
+                    package_name = Some(package);
+                    package_storage = Some(storage);
+                }
+                if zygote_session_launcher {
+                    // X1Z: the forked child runs from the keeper's pre-fork
+                    // environment, so the session launcher's host-built Intent
+                    // bytes cannot reach it through the keeper's environment.
+                    // Publish them into the session contract; `z2fork.c` reads
+                    // this file before it hides `/sessions` and exports
+                    // `ACOSLAUNCH_INTENT_BYTES` in the child.
+                    let session_dir = std::env::var_os("ACOS_ZYGOTE_SESSION")
+                        .map(PathBuf::from)
+                        .ok_or_else(|| {
+                            Error::Layout(
+                                "zygote session launcher has no ACOS_ZYGOTE_SESSION".into(),
+                            )
+                        })?;
+                    let intent = self
+                        .env
+                        .iter()
+                        .rev()
+                        .find(|(key, _)| key == "ACOSLAUNCH_INTENT_BYTES")
+                        .map(|(_, value)| value.as_str());
+                    write_zygote_session_intent(&session_dir, intent)?;
+                    let keystore = self
+                        .env
+                        .iter()
+                        .rev()
+                        .find(|(key, _)| key == acos_services::modules::keystore::KEYSTORE_ENV)
+                        .map(|(_, value)| value.as_str());
+                    write_zygote_session_keystore(&session_dir, keystore)?;
+                }
+            } else if zygote_session_launcher {
+                return Err(Error::Layout(format!(
+                    "zygote session storage requires existing app-data {}",
+                    app_data.display()
+                )));
             }
             // Per-session dirs (`/data/session/<id>`) are bound by the route
             // that opens a session; the parent only has to exist.
@@ -1936,7 +2047,7 @@ impl<'a> Sandbox<'a> {
         // (A11YPACE's stale-shim lesson). One selection rule (`gles::status`)
         // and one verify cache for every provider (GLSHIP's `.verified`).
         let gles_status = gles::status(r)?;
-        let mut gpu_landlock_plan: Option<PathBuf> = None;
+        let mut gpu_render_node: Option<PathBuf> = None;
         if let Some(provider) = &gles_status.provider {
             if !gles::lib_dir_ready(provider, r) {
                 return Err(Error::Layout(format!(
@@ -1973,10 +2084,10 @@ impl<'a> Sandbox<'a> {
             // Waydroid's own `gralloc.gbm.device` prop names the same path.
             if let Some(node) = provider.render_node()? {
                 // The guest's Landlock plan handles WRITE_FILE and IOCTL_DEV, so
-                // the node is also granted in a plan that is bound over the
-                // default one for this run only (below, after /data/seccomp).
+                // the node is also granted in a per-run plan bound over the
+                // default one (below, after /data/seccomp).
                 if self.seccomp_guest {
-                    gpu_landlock_plan = landlock::write_gpu_plan(&r.data.join("seccomp"), &node)?;
+                    gpu_render_node = Some(node.clone());
                 }
                 a.push("--dev-bind".into());
                 a.push(node.clone().into());
@@ -2027,10 +2138,22 @@ impl<'a> Sandbox<'a> {
                 a.push(dir.join(seccomp::GUEST_BLOB_INET_HOST).into());
                 a.push(seccomp::GUEST_BLOB.into());
             }
-            if let Some(plan) = gpu_landlock_plan.take() {
-                a.push("--ro-bind".into());
-                a.push(plan.into());
-                a.push(landlock::GUEST_PLAN.into());
+            let mut extra_rw = Vec::new();
+            if let Some(package) = &package_name {
+                extra_rw.push(format!("/storage/emulated/0/Android/data/{package}/files"));
+                extra_rw.push(format!("/storage/emulated/0/Android/data/{package}/cache"));
+            }
+            if !extra_rw.is_empty() || gpu_render_node.is_some() {
+                let plan_dir = run_root
+                    .ok_or_else(|| Error::Layout("a scoped Landlock plan needs the run root".into()))?
+                    .join("seccomp");
+                if let Some(plan) =
+                    landlock::write_scoped_plan(&plan_dir, &extra_rw, gpu_render_node.as_deref())?
+                {
+                    a.push("--ro-bind".into());
+                    a.push(plan.into());
+                    a.push(landlock::GUEST_PLAN.into());
+                }
             }
             // The program is installed by the preloaded stub's constructor, so
             // it lands after bionic finished loading and before ART's main.
@@ -2143,7 +2266,10 @@ impl<'a> Sandbox<'a> {
             match spike_net::arm() {
                 // SPIKE-NET (base arm): run bwrap *inside* the netns pasta
                 // configured for it.
-                Ok(acos_netd::client::Arm::Base) => return Ok(spike_net::wrap(&a)),
+                Ok(acos_netd::client::Arm::Base) => {
+                    commit_package_storage(&mut package_storage, package_name.as_deref());
+                    return Ok(spike_net::wrap(&a));
+                }
                 // NET2 (relay arm): the guest runs in the session netns the relay
                 // supervisor creates and joins to the shared relay. Host-side
                 // build steps (`staging`) stay out of the relay: they need no
@@ -2157,7 +2283,21 @@ impl<'a> Sandbox<'a> {
                                     "the relay join arm needs the primary join token file".into(),
                                 ));
                             };
-                            return Ok(spike_net::relay_join_wrap(&a, target, token_file));
+                            let Some(pid_file) = self.net_pid_file.as_deref() else {
+                                return Err(Error::Layout(
+                                    "the relay join arm needs a guest pid file path".into(),
+                                ));
+                            };
+                            commit_package_storage(
+                                &mut package_storage,
+                                package_name.as_deref(),
+                            );
+                            return Ok(spike_net::relay_join_wrap(
+                                &a,
+                                target,
+                                token_file,
+                                Some(pid_file),
+                            ));
                         }
                         // NET4: a relay session is *named by the session id* and
                         // nothing else. A session without one could not be
@@ -2177,14 +2317,125 @@ impl<'a> Sandbox<'a> {
                                 "the relay arm needs a join token file path".into(),
                             ));
                         };
-                        return Ok(spike_net::relay_wrap(&a, id, token_file));
+                        let Some(pid_file) = self.net_pid_file.as_deref() else {
+                            return Err(Error::Layout(
+                                "the relay arm needs a guest pid file path".into(),
+                            ));
+                        };
+                        commit_package_storage(&mut package_storage, package_name.as_deref());
+                        return Ok(spike_net::relay_wrap(&a, id, token_file, Some(pid_file)));
                     }
                 }
                 Err(e) => return Err(Error::Layout(format!("{e}"))),
             }
         }
         b.args(a);
+        commit_package_storage(&mut package_storage, package_name.as_deref());
         Ok(b)
+    }
+}
+
+/// Publish a zygote session launcher's `security.keystore` guest mode to the
+/// session contract for the forked child. Values are exactly `on`, `off`, or
+/// `auto` (omitted default / first-use provider hook), mode 0600, written
+/// atomically. The variable is the last `ACOS_ART_KEYSTORE` entry in the
+/// launcher's environment, so explicit specs/inherited values win as resolved
+/// by `resolve_keystore_env`.
+fn write_zygote_session_keystore(session_dir: &Path, raw: Option<&str>) -> Result<()> {
+    let mode = match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => "auto",
+        Some(value)
+            if value.eq_ignore_ascii_case("on")
+                || value == "1"
+                || value.eq_ignore_ascii_case("software") =>
+        {
+            "on"
+        }
+        Some(value) if value.eq_ignore_ascii_case("auto") => "auto",
+        Some(_) => "off",
+    };
+    let path = session_dir.join("keystore.env");
+    let tmp = session_dir.join("keystore.env.tmp");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|error| Error::Layout(format!("cannot write {}: {error}", tmp.display())))?;
+    use std::io::Write as _;
+    file.write_all(mode.as_bytes()).map_err(|error| {
+        Error::Layout(format!("cannot write {}: {error}", tmp.display()))
+    })?;
+    file.sync_all().map_err(|error| {
+        Error::Layout(format!("cannot sync {}: {error}", tmp.display()))
+    })?;
+    fs::rename(&tmp, &path).map_err(|error| {
+        Error::Layout(format!("cannot publish {}: {error}", path.display()))
+    })?;
+    Ok(())
+}
+
+/// X1Z: publish a zygote session launcher's built launch-Intent bytes to the
+/// session contract for the forked child. The file is lowercase hex, mode 0600,
+/// validated and written atomically; no Intent removes any stale file.
+fn write_zygote_session_intent(session_dir: &Path, intent: Option<&str>) -> Result<()> {
+    let path = session_dir.join("intent.hex");
+    let Some(hex) = intent.filter(|value| !value.is_empty()) else {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::Layout(format!(
+                    "cannot remove stale {}: {error}",
+                    path.display()
+                )))
+            }
+        }
+        return Ok(());
+    };
+    if hex.len() > 65536
+        || hex.len() % 2 != 0
+        || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(Error::Layout(
+            "ACOSLAUNCH_INTENT_BYTES is not bounded even-length hex".into(),
+        ));
+    }
+    let tmp = session_dir.join("intent.hex.tmp");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|error| Error::Layout(format!("cannot write {}: {error}", tmp.display())))?;
+    use std::io::Write as _;
+    file.write_all(hex.as_bytes()).map_err(|error| {
+        Error::Layout(format!("cannot write {}: {error}", tmp.display()))
+    })?;
+    file.sync_all().map_err(|error| {
+        Error::Layout(format!("cannot sync {}: {error}", tmp.display()))
+    })?;
+    fs::rename(&tmp, &path).map_err(|error| {
+        Error::Layout(format!("cannot publish {}: {error}", path.display()))
+    })?;
+    Ok(())
+}
+
+/// Commit a successfully built package storage view and register it for the
+/// storage service. A failed command build drops `PackageStorage` uncommitted
+/// and rolls back the directories it created.
+fn commit_package_storage(
+    storage: &mut Option<crate::session_data::PackageStorage>,
+    package: Option<&str>,
+) {
+    if let Some(storage) = storage.take() {
+        let view_root = storage.view_root.clone();
+        let _ = storage.commit();
+        if let Some(package) = package {
+            acos_services::extras::register_storage_view(package, &view_root);
+        }
     }
 }
 
@@ -2229,7 +2480,7 @@ fn write_synthetic_etc_pair(dir: &Path) -> std::io::Result<(PathBuf, PathBuf, Pa
 /// owned by this euid and not group/world-writable. A directory an older ACOS
 /// made with the default umask (0755) is tightened to 0700 through the opened
 /// descriptor; anything else is refused.
-fn secure_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn secure_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::fs::MetadataExt;
@@ -3460,6 +3711,15 @@ mod tests {
         ] {
             assert!(keys.iter().any(|x| x == k), "missing --setenv {k}");
         }
+        let tzroot = argv
+            .windows(3)
+            .find(|w| w[0] == "--setenv" && w[1] == "ANDROID_TZDATA_ROOT")
+            .map(|w| w[2].as_str());
+        assert_eq!(
+            tzroot,
+            Some("/apex/com.android.tzdata"),
+            "the guest must find the tzdata APEX mounted as com.android.tzdata"
+        );
         let clearenv = argv
             .iter()
             .position(|a| a == "--clearenv")
@@ -3659,5 +3919,411 @@ mod tests {
         held.read_to_end(&mut seen).unwrap();
         assert_eq!(seen, v1, "the open previous copy must stay complete");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn storage_sandbox_root(tag: &str) -> (PathBuf, ArtRoot) {
+        use std::os::unix::fs::DirBuilderExt;
+        let data = scratch_dir(tag);
+        for d in [
+            "system/environ",
+            "seccomp",
+            "app",
+            "overlay",
+            "lib",
+            "shim",
+            "linkerconfig",
+        ] {
+            fs::create_dir_all(data.join(d)).unwrap();
+        }
+        fs::write(
+            data.join("system/environ/classpath"),
+            "export BOOTCLASSPATH /apex/a.jar:/system/framework/framework.jar\n\
+             export DEX2OATBOOTCLASSPATH /apex/a.jar\n",
+        )
+        .unwrap();
+        for f in ["seccomp.bpf", "seccomp-inet.bpf", "libacos_seccomp_guest.so"] {
+            fs::write(data.join("seccomp").join(f), b"x").unwrap();
+        }
+        let root = ArtRoot {
+            repo_root: data.clone(),
+            sysroot: data.join("sysroot"),
+            data: data.clone(),
+            modules: Vec::new(),
+        };
+        let app_data = data.join("app-data");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&app_data)
+            .unwrap();
+        (data, root)
+    }
+
+    fn command_argv(cmd: std::process::Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn sandbox_mounts_only_package_storage_with_read_only_parent_and_landlock_scope() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("storage-argv");
+        let app_data = data.join("app-data");
+        let package = format!("com.acos.test.a{}", std::process::id());
+        let sibling_package = format!("com.acos.test.b{}", std::process::id());
+        let storage = crate::session_data::provision_package_storage(&app_data, &package)
+            .unwrap()
+            .commit();
+        let sibling =
+            crate::session_data::provision_package_storage(&app_data, &sibling_package)
+                .unwrap()
+                .commit();
+        let run = root.new_run_dir("storage-argv").unwrap();
+        let mut sb = root.sandbox();
+        sb.run_root(run.path());
+        sb.app_data(&app_data);
+        sb.seccomp_guest(true);
+        sb.env("ACOS_PROCESS_NAME", &package);
+        let argv = command_argv(sb.command("/system/bin/prog", &[]).expect("command"));
+
+        let view = storage.view_root.to_string_lossy().to_string();
+        let files = storage.files.to_string_lossy().to_string();
+        let cache = storage.cache.to_string_lossy().to_string();
+        assert!(has_pair(&argv, "--ro-bind", &view, "/storage/emulated/0"), "{argv:?}");
+        assert!(has_pair(
+            &argv,
+            "--bind",
+            &files,
+            &format!("/storage/emulated/0/Android/data/{package}/files")
+        ));
+        assert!(has_pair(
+            &argv,
+            "--bind",
+            &cache,
+            &format!("/storage/emulated/0/Android/data/{package}/cache")
+        ));
+        assert!(
+            !has_pair(&argv, "--bind", &view, "/storage/emulated/0"),
+            "the volume parent must be read-only: {argv:?}"
+        );
+        let parent = crate::session_data::storage_root_for(&app_data);
+        let sibling_view = sibling.view_root.to_string_lossy().to_string();
+        assert!(
+            !argv.iter().any(|arg| arg == &parent.to_string_lossy()),
+            "the storage root parent must never be bound: {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg.contains(&sibling_view)),
+            "a sibling package view must never be bound: {argv:?}"
+        );
+
+        assert_eq!(
+            acos_services::extras::storage_view_for(&package),
+            Some(storage.view_root.clone())
+        );
+        if acos_sandbox::landlock_abi().is_some() {
+            let plan_path = run.path().join("seccomp/landlock.run.plan");
+            let plan = fs::read_to_string(&plan_path).expect("scoped plan");
+            let rw: Vec<&str> = plan
+                .lines()
+                .filter_map(|l| l.strip_prefix("rw ").and_then(|r| r.splitn(2, ' ').nth(1)))
+                .collect();
+            let guest_files = format!("/storage/emulated/0/Android/data/{package}/files");
+            let guest_cache = format!("/storage/emulated/0/Android/data/{package}/cache");
+            assert!(rw.contains(&guest_files.as_str()), "{rw:?}");
+            assert!(rw.contains(&guest_cache.as_str()), "{rw:?}");
+            assert!(!rw.iter().any(|r| r.contains(&sibling_package)), "{rw:?}");
+            assert!(!rw.contains(&"/storage"), "{rw:?}");
+            assert!(!rw.contains(&"/storage/emulated/0"), "{rw:?}");
+            assert!(
+                has_pair(
+                    &argv,
+                    "--ro-bind",
+                    &plan_path.to_string_lossy(),
+                    crate::landlock::GUEST_PLAN
+                ),
+                "the per-run plan must be bound over the default plan: {argv:?}"
+            );
+        }
+        acos_services::extras::unregister_storage_view(&package);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn zygote_session_launcher_provisions_and_registers_storage_for_the_child_contract() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("zygote-launcher-storage");
+        let app_data = data.join("app-data");
+        let package = format!("com.acos.zygote.{}", std::process::id());
+        let session_dir = data.join("session");
+        fs::create_dir_all(&session_dir).unwrap();
+        let previous_session = std::env::var_os("ACOS_ZYGOTE_SESSION");
+        let previous_app = std::env::var_os("ACOS_ZYGOTE_APP");
+        std::env::set_var("ACOS_ZYGOTE_SESSION", &session_dir);
+        std::env::remove_var("ACOS_ZYGOTE_APP");
+        let run = root.new_run_dir("zygote-launcher").unwrap();
+        let mut sb = root.sandbox();
+        sb.run_root(run.path());
+        sb.app_data(&app_data);
+        sb.env("ACOS_PROCESS_NAME", &package);
+        let argv = command_argv(sb.command("/system/bin/sleep", &["1800".into()]).expect("command"));
+        let app_data_text = app_data.to_string_lossy().to_string();
+        assert!(
+            has_pair(&argv, "--bind", &app_data_text, "/data/app-data"),
+            "{argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg == "/storage/emulated/0"),
+            "the session launcher stub must not mount storage itself: {argv:?}"
+        );
+        let view = crate::session_data::storage_root_for(&app_data).join(&package);
+        assert!(view.is_dir(), "the package view must be provisioned");
+        assert_eq!(acos_services::extras::storage_view_for(&package), Some(view));
+        acos_services::extras::unregister_storage_view(&package);
+        match previous_session {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_SESSION", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_SESSION"),
+        }
+        match previous_app {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_APP", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_APP"),
+        }
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn zygote_session_launcher_publishes_launch_intent_bytes_for_the_child() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("zygote-launcher-intent");
+        let app_data = data.join("app-data");
+        let package = format!("com.acos.zygote.intent{}", std::process::id());
+        let session_dir = data.join("session");
+        fs::create_dir_all(&session_dir).unwrap();
+        let previous_session = std::env::var_os("ACOS_ZYGOTE_SESSION");
+        let previous_app = std::env::var_os("ACOS_ZYGOTE_APP");
+        let previous_intent = std::env::var_os("ACOSLAUNCH_INTENT_BYTES");
+        std::env::set_var("ACOS_ZYGOTE_SESSION", &session_dir);
+        std::env::remove_var("ACOS_ZYGOTE_APP");
+        std::env::remove_var("ACOSLAUNCH_INTENT_BYTES");
+        let run = root.new_run_dir("zygote-launcher-intent").unwrap();
+        let mut sb = root.sandbox();
+        sb.run_root(run.path());
+        sb.app_data(&app_data);
+        sb.env("ACOS_PROCESS_NAME", &package);
+        let hex = "deadbeef00ff";
+        sb.env("ACOSLAUNCH_INTENT_BYTES", hex);
+        sb.command("/system/bin/sleep", &["1800".into()])
+            .expect("command publishes intent");
+        let path = session_dir.join("intent.hex");
+        assert_eq!(fs::read_to_string(&path).unwrap(), hex);
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let run = root.new_run_dir("zygote-launcher-no-intent").unwrap();
+        let mut sb = root.sandbox();
+        sb.run_root(run.path());
+        sb.app_data(&app_data);
+        sb.env("ACOS_PROCESS_NAME", &package);
+        sb.command("/system/bin/sleep", &["1800".into()])
+            .expect("command without intent");
+        assert!(!path.exists(), "stale intent must not survive");
+
+        let mut bad = root.sandbox();
+        bad.run_root(run.path());
+        bad.app_data(&app_data);
+        bad.env("ACOS_PROCESS_NAME", &package);
+        bad.env("ACOSLAUNCH_INTENT_BYTES", "not-hex");
+        assert!(
+            matches!(bad.command("/system/bin/sleep", &[]), Err(Error::Layout(_))),
+            "malformed intent bytes must fail closed"
+        );
+        acos_services::extras::unregister_storage_view(&package);
+        match previous_session {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_SESSION", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_SESSION"),
+        }
+        match previous_app {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_APP", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_APP"),
+        }
+        match previous_intent {
+            Some(value) => std::env::set_var("ACOSLAUNCH_INTENT_BYTES", value),
+            None => std::env::remove_var("ACOSLAUNCH_INTENT_BYTES"),
+        }
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn zygote_session_launcher_publishes_keystore_mode_on_off_auto() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("zygote-launcher-keystore");
+        let app_data = data.join("app-data");
+        let package = format!("com.acos.zygote.keystore{}", std::process::id());
+        let session_dir = data.join("session");
+        fs::create_dir_all(&session_dir).unwrap();
+        let previous_session = std::env::var_os("ACOS_ZYGOTE_SESSION");
+        let previous_app = std::env::var_os("ACOS_ZYGOTE_APP");
+        std::env::set_var("ACOS_ZYGOTE_SESSION", &session_dir);
+        std::env::remove_var("ACOS_ZYGOTE_APP");
+        let path = session_dir.join("keystore.env");
+        for (env_value, expected) in [
+            (Some("on"), "on"),
+            (Some("off"), "off"),
+            (Some("auto"), "auto"),
+            (None, "auto"),
+        ] {
+            let run = root.new_run_dir("zygote-launcher-keystore").unwrap();
+            let mut sb = root.sandbox();
+            sb.run_root(run.path());
+            sb.app_data(&app_data);
+            sb.env("ACOS_PROCESS_NAME", &package);
+            if let Some(value) = env_value {
+                sb.env(acos_services::modules::keystore::KEYSTORE_ENV, value);
+            }
+            sb.command("/system/bin/sleep", &["1800".into()])
+                .expect("command publishes keystore.env");
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        acos_services::extras::unregister_storage_view(&package);
+        match previous_session {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_SESSION", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_SESSION"),
+        }
+        match previous_app {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_APP", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_APP"),
+        }
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn zygote_session_launcher_fails_closed_without_package_or_app_data() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("zygote-launcher-fail");
+        let app_data = data.join("app-data");
+        let previous_session = std::env::var_os("ACOS_ZYGOTE_SESSION");
+        let previous_app = std::env::var_os("ACOS_ZYGOTE_APP");
+        std::env::set_var("ACOS_ZYGOTE_SESSION", data.join("session"));
+        std::env::remove_var("ACOS_ZYGOTE_APP");
+        let run = root.new_run_dir("zygote-launcher-fail").unwrap();
+        let mut missing_package = root.sandbox();
+        missing_package.run_root(run.path());
+        missing_package.app_data(&app_data);
+        let error = missing_package
+            .command("/system/bin/sleep", &[])
+            .expect_err("zygote launcher without ACOS_PROCESS_NAME must fail closed");
+        assert!(matches!(error, Error::Layout(_)), "unexpected error: {error}");
+
+        let missing_data = data.join("absent-app-data");
+        let mut missing_app = root.sandbox();
+        missing_app.run_root(run.path());
+        missing_app.app_data(&missing_data);
+        missing_app.env("ACOS_PROCESS_NAME", "com.acos.zygote.missing");
+        let error = missing_app
+            .command("/system/bin/sleep", &[])
+            .expect_err("zygote launcher without app-data must fail closed");
+        assert!(matches!(error, Error::Layout(_)), "unexpected error: {error}");
+        assert_eq!(
+            acos_services::extras::storage_view_for("com.acos.zygote.missing"),
+            None
+        );
+        match previous_session {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_SESSION", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_SESSION"),
+        }
+        match previous_app {
+            Some(value) => std::env::set_var("ACOS_ZYGOTE_APP", value),
+            None => std::env::remove_var("ACOS_ZYGOTE_APP"),
+        }
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn sandbox_package_views_are_distinct_and_never_cross_exposed() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("storage-scope");
+        let app_data = data.join("app-data");
+        let pkg_a = format!("com.acos.scope.a{}", std::process::id());
+        let pkg_b = format!("com.acos.scope.b{}", std::process::id());
+        let run_a = root.new_run_dir("storage-a").unwrap();
+        let run_b = root.new_run_dir("storage-b").unwrap();
+        let mut sb_a = root.sandbox();
+        sb_a.run_root(run_a.path());
+        sb_a.app_data(&app_data);
+        sb_a.seccomp_guest(true);
+        sb_a.env("ACOS_PROCESS_NAME", &pkg_a);
+        let argv_a = command_argv(sb_a.command("/system/bin/prog", &[]).expect("a command"));
+        let mut sb_b = root.sandbox();
+        sb_b.run_root(run_b.path());
+        sb_b.app_data(&app_data);
+        sb_b.seccomp_guest(true);
+        sb_b.env("ACOS_PROCESS_NAME", &pkg_b);
+        let argv_b = command_argv(sb_b.command("/system/bin/prog", &[]).expect("b command"));
+
+        let storage_parent = crate::session_data::storage_root_for(&app_data);
+        let view_a = storage_parent.join(&pkg_a);
+        let view_b = storage_parent.join(&pkg_b);
+        assert_ne!(view_a, view_b);
+        let a_text = argv_a.join("\n");
+        let b_text = argv_b.join("\n");
+        assert!(a_text.contains(&view_a.to_string_lossy().to_string()), "{a_text}");
+        assert!(!a_text.contains(&view_b.to_string_lossy().to_string()), "{a_text}");
+        assert!(!a_text.contains(&pkg_b), "primary must not name secondary package: {a_text}");
+        assert!(b_text.contains(&view_b.to_string_lossy().to_string()), "{b_text}");
+        assert!(!b_text.contains(&view_a.to_string_lossy().to_string()), "{b_text}");
+        assert!(!b_text.contains(&pkg_a), "secondary must not name primary package: {b_text}");
+        assert_eq!(acos_services::extras::storage_view_for(&pkg_a), Some(view_a.clone()));
+        assert_eq!(acos_services::extras::storage_view_for(&pkg_b), Some(view_b.clone()));
+        if acos_sandbox::landlock_abi().is_some() {
+            let plan_a = fs::read_to_string(run_a.path().join("seccomp/landlock.run.plan"))
+                .expect("plan a");
+            let plan_b = fs::read_to_string(run_b.path().join("seccomp/landlock.run.plan"))
+                .expect("plan b");
+            assert!(plan_a.contains(&pkg_a) && !plan_a.contains(&pkg_b), "{plan_a}");
+            assert!(plan_b.contains(&pkg_b) && !plan_b.contains(&pkg_a), "{plan_b}");
+        }
+        acos_services::extras::unregister_storage_view(&pkg_a);
+        acos_services::extras::unregister_storage_view(&pkg_b);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn failed_sandbox_command_rolls_back_storage_and_does_not_register() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (data, root) = storage_sandbox_root("storage-fail");
+        let app_data = data.join("app-data");
+        let package = format!("com.acos.fail.{}", std::process::id());
+        // Remove the guard blob so command() fails after storage provisioning.
+        fs::remove_file(data.join("seccomp/seccomp.bpf")).unwrap();
+        let run = root.new_run_dir("storage-fail").unwrap();
+        let mut sb = root.sandbox();
+        sb.run_root(run.path());
+        sb.app_data(&app_data);
+        sb.seccomp_guest(true);
+        sb.env("ACOS_PROCESS_NAME", &package);
+        let error = sb
+            .command("/system/bin/prog", &[])
+            .expect_err("missing guard blob must fail closed");
+        assert!(
+            matches!(error, Error::SeccompUnavailable(_)),
+            "unexpected error: {error}"
+        );
+        let storage_parent = crate::session_data::storage_root_for(&app_data);
+        assert!(
+            !storage_parent.join(&package).exists(),
+            "failed launch must roll back the package view"
+        );
+        assert!(
+            !storage_parent.exists(),
+            "failed launch must roll back the storage root it created"
+        );
+        assert_eq!(acos_services::extras::storage_view_for(&package), None);
+        assert!(!run.path().join("seccomp/landlock.run.plan").exists());
+        let _ = fs::remove_dir_all(&data);
     }
 }

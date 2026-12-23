@@ -4,7 +4,7 @@
 #
 # `STATUS.md` starts with a header naming the commit it was written at, e.g.
 #
-#   **As of 2026-11-11, HEAD `2c682c7`** (...)
+#   **As of 2026-11-11, HEAD `67b3985`** (...)
 #
 # Docs drift: a status file can claim a state that is no longer true. This
 # checker makes the claim falsifiable: the recorded short-sha must name an

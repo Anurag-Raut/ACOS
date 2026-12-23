@@ -1,8 +1,8 @@
 # SHOTZ — a screenshot is a compressed (lossless) PNG, and an MCP image reply is bounded
 
-**Branch:** `screenshot-compress` off `rel3-int` `19db6b8` (v0.2.0 candidate).
+**Branch:** `screenshot-compress` off `rel3-int` `eef9815` (v0.2.0 candidate).
 **Worktree:** `/home/user/.paseo/worktrees/3oxa6xao/gr4`.
-**Decision:** ADR-0027 #6 (`DECISIONS.md`, main `5f20b82` — the ADR text is on
+**Decision:** ADR-0027 #6 (`DECISIONS.md`, main `3a2f1ab` — the ADR text is on
 `main`, which is ahead of `rel3-int`, so it is quoted here rather than carried in
 this branch's `DECISIONS.md`).
 **Experiment:** `EXPERIMENTS.md` E9.4.
@@ -142,12 +142,12 @@ branch arm = this branch; medians of per-rep p50s; gate +5 % / +2 ms.
 
 Interleaved, `tools/bench/acos-bench.sh --reps 1 --groups "a:latency:8G:300" --task SHOTZAB`,
 3 reps per arm first (base, fix, base, fix, base, fix), then one more alternating
-pair to resolve a noise-level row: **4 reps per arm**, base = `19db6b8` built in a
+pair to resolve a noise-level row: **4 reps per arm**, base = `eef9815` built in a
 linked worktree (`$WT/.cache/shotz-base`, `.cache/base-target`), fix = this branch
 built in `$WT/.cache/gr4-target`. Medians of per-rep p50s; gate +5 % **or** +2 ms.
 Raw runs and per-arm JSON: `results/bench/SHOTZ-evidence/`.
 
-| metric | base (rel3-int 19db6b8) | fix | Δ |
+| metric | base (rel3-int eef9815) | fix | Δ |
 |---|---:|---:|---:|
 | M4 launch strict | 305.90 ms | 305.73 ms | -0.1 % (-0.17 ms) |
 | M4 launch fast | 155.21 ms | 155.82 ms | +0.4 % (+0.61 ms) |

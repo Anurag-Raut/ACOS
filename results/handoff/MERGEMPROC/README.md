@@ -1,10 +1,10 @@
 # MERGEMPROC — mproc7's process model on modules' module framework (v0.4.0)
 
-Branch `mergemproc`, cut from `modules` `a97d71b1`, merged with `mproc7`
-`d4c282ed`, then with the orchestrator's `modules` `f00396b2` (WV8).
+Branch `mergemproc`, cut from `modules` `76a340b1`, merged with `mproc7`
+`2e0f1263`, then with the orchestrator's `modules` `82fdff10` (WV8).
 
 ```
-mergemproc HEAD = modules(a97d71b1) + mproc7(d4c282ed) + modules(f00396b2) + MPROC8 + driver fixes
+mergemproc HEAD = modules(76a340b1) + mproc7(2e0f1263) + modules(82fdff10) + MPROC8 + driver fixes
 ```
 
 Everything below was verified on real ART in this worktree

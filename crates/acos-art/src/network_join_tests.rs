@@ -15,6 +15,42 @@ fn restore_var(key: &str, value: Option<std::ffi::OsString>) {
     }
 }
 
+fn bwrap_mount_sources(args: &[String]) -> Vec<PathBuf> {
+    let start = args
+        .iter()
+        .position(|arg| arg == "bwrap")
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let mut sources = Vec::new();
+    let mut index = start;
+    while index < args.len() {
+        if matches!(args[index].as_str(), "--bind" | "--ro-bind" | "--dev-bind") {
+            if let Some(source) = args.get(index + 1) {
+                sources.push(PathBuf::from(source));
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    sources
+}
+
+fn assert_relay_files_outside_mounts(args: &[String], relay_files: &[&Path]) {
+    let sources = bwrap_mount_sources(args);
+    assert!(!sources.is_empty(), "no bwrap mount sources in {args:?}");
+    for file in relay_files {
+        for source in &sources {
+            assert!(
+                !file.starts_with(source),
+                "relay control file {} is inside guest mount source {}",
+                file.display(),
+                source.display()
+            );
+        }
+    }
+}
+
 #[test]
 fn secondary_command_joins_primary_network_only_when_network_is_real() {
     let _lock = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -67,6 +103,19 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         data: data.clone(),
         modules: Vec::new(),
     };
+    let run = root.new_run_dir("relay-isolation").expect("run dir");
+    let relay_dir = run.relay_dir().to_path_buf();
+    assert!(
+        !relay_dir.starts_with(run.path()),
+        "relay dir must be outside the guest-visible run root"
+    );
+    let relay_mode =
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&relay_dir).unwrap().permissions())
+            & 0o777;
+    assert_eq!(relay_mode, 0o700, "relay dir must be owner-only");
+    let root_for_session = root.clone();
+    let relay_root = root_dir.join("relay");
+    crate::secure_private_dir(&relay_root).expect("relay root");
     let shared = SecondaryShared {
         root,
         image: None,
@@ -76,7 +125,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         gralloc: data.join("gralloc.so"),
         native_lib_root: data.join("native"),
         sockets: root_dir.join("sockets"),
-        sock: root_dir.join("peer.sock"),
+        listeners: acos_binder_peer::AuthorizedListeners::new().expect("listeners"),
         overlays: String::new(),
         resume_ms: 0,
         geometry: [
@@ -92,15 +141,22 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         live_probe: false,
         session_apks: Vec::new(),
         keystore_env: None,
+        control_session: String::new(),
+        rotation: Arc::new(AtomicU8::new(0)),
         media_shim: None,
         media_session_props: None,
         app_data: data.join("app-data"),
-        net_session: Some("clientapp".to_string()),
-        net_join_token_file: Some(run_root.join("session/net-join.token")),
+        net_session: Some("shared-net".to_string()),
+        net_join_token_file: Some(crate::spike_net::join_token_file(&relay_root)),
         net_join_token_cache: Arc::new(Mutex::new(None)),
+        relay_root: relay_root.clone(),
     };
     std::fs::create_dir_all(run_root.join("session")).unwrap();
-    std::fs::write(run_root.join("session/net-join.token"), "join-token-123\n").unwrap();
+    std::fs::write(
+        crate::spike_net::join_token_file(&relay_root),
+        "join-token-123\n",
+    )
+    .unwrap();
     let spec = SecondarySpec {
         tag: 1,
         instance: 1,
@@ -119,6 +175,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         theme: 0,
         app_flags: -1,
         config_changes: 0,
+        activity_themes: "dev.acos.fixtures.permprobe.Main=305419896".to_string(),
         app_label: (0, String::new()),
         activity_label: (0, String::new()),
         activity_target: String::new(),
@@ -127,7 +184,10 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
     };
 
     acos_services::network::set_profile(Profile::Real);
-    let joined = shared.command(&spec, "", "").expect("joined command");
+    let peer_sock = root_dir.join("peer.sock");
+    let joined = shared
+        .command(&spec, "", "", &peer_sock)
+        .expect("joined command");
     let program = joined.get_program().to_string_lossy().to_string();
     let args: Vec<String> = joined
         .get_args()
@@ -135,19 +195,54 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         .collect();
     assert_eq!(program, "/bin/true");
     assert_eq!(args[0], "join");
-    assert_eq!(args[1], "acos-clientapp");
+    assert_eq!(args[1], "acos-shared-net");
     assert_eq!(args[2], "--token-file");
     assert_eq!(
         args[3],
-        run_root.join("session/net-join.token").to_string_lossy()
+        crate::spike_net::join_token_file(&relay_root).to_string_lossy()
     );
-    assert_eq!(args[4], "--");
-    assert_eq!(args[5], "bwrap");
+    assert_eq!(args[4], "--pid-file");
+    assert_eq!(
+        args[5],
+        crate::spike_net::guest_pid_file(&shared.relay_dir(1)).to_string_lossy()
+    );
+    assert_eq!(args[6], "--");
+    assert_eq!(args[7], "bwrap");
     assert!(!args.iter().any(|a| a.contains("join-token-123")));
     assert!(!args.iter().any(|a| a == "--unshare-net"));
+    let secondary_token = crate::spike_net::join_token_file(&relay_root);
+    let secondary_pid = crate::spike_net::guest_pid_file(&shared.relay_dir(1));
+    assert_relay_files_outside_mounts(&args, &[&secondary_token, &secondary_pid]);
+    let secondary_relay = shared.relay_dir(1);
+    assert!(!secondary_relay.starts_with(&run_root));
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&secondary_relay).unwrap().permissions()
+        ) & 0o777,
+        0o700
+    );
+
+    let mut session_sb = root_for_session.sandbox();
+    session_sb.run_root(run.path());
+    session_sb.net_session(Some("shared-net"));
+    session_sb.net_pid_file(Some(&crate::spike_net::guest_pid_file(run.relay_dir())));
+    session_sb.net_join_token_file(Some(&crate::spike_net::join_token_file(run.relay_dir())));
+    session_sb.rw_bind(run.path(), "/data/session/session-test");
+    let session_cmd = session_sb
+        .command("/system/bin/prog", &[])
+        .expect("session relay command");
+    let session_args: Vec<String> = session_cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().to_string())
+        .collect();
+    let session_pid = crate::spike_net::guest_pid_file(run.relay_dir());
+    let session_token = crate::spike_net::join_token_file(run.relay_dir());
+    assert_relay_files_outside_mounts(&session_args, &[&session_pid, &session_token]);
 
     acos_services::network::clear();
-    let direct = shared.command(&spec, "", "").expect("direct command");
+    let direct = shared
+        .command(&spec, "", "", &peer_sock)
+        .expect("direct command");
     let program = direct.get_program().to_string_lossy().to_string();
     let args: Vec<String> = direct
         .get_args()
@@ -156,6 +251,11 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
     assert_eq!(program, "bwrap");
     assert_ne!(args.first().map(String::as_str), Some("join"));
     assert!(args.iter().any(|a| a == "--unshare-net"));
+    assert!(args.windows(3).any(|w| {
+        w[0] == "--setenv"
+            && w[1] == "ACOSLAUNCH_ACTIVITY_THEMES"
+            && w[2] == "dev.acos.fixtures.permprobe.Main=305419896"
+    }));
 
     if saved_profile == Profile::Off {
         acos_services::network::clear();

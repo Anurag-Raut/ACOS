@@ -1,8 +1,8 @@
 # FB3: input actions return the settled tree diff (`changes`)
 
 **Status: DONE**, with one design decision recorded below (ART has no swipe).
-**Branch:** `fb3-act-diff` (base `05ba66b`). **Commits:** `0ed96bf` (previous agent's feature,
-reviewed here), `57c3c91` (review fixes, tests), plus the commit that adds this file, its
+**Branch:** `fb3-act-diff` (base `e8916bf`). **Commits:** `74e7bfd` (previous agent's feature,
+reviewed here), `06293e3` (review fixes, tests), plus the commit that adds this file, its
 evidence and the descriptor wording change.
 **Source:** `ACOS_AGENT_FEEDBACK.md` entry 1, item 5.
 **Scratch and evidence:** `results/handoff/FB3-evidence/`. Scratch lives in `.cache/fb3/`.
@@ -38,9 +38,9 @@ swipe command. It therefore returns no `changes` there. The `diff` argument is d
 "applies when the engine supports the action". No live check was run for swipe, because it
 cannot be exercised on ART.
 
-## 3. Changes made in this pass (on top of `0ed96bf`)
+## 3. Changes made in this pass (on top of `74e7bfd`)
 
-Reviewed `0ed96bf` and fixed what was wrong:
+Reviewed `74e7bfd` and fixed what was wrong:
 
 1. **Mangled source.** The FB3 edit had damaged two lines (`impl CachedFrame {` and a test
    header in `serve.rs`) and left a stray blank line. Restored.
@@ -50,22 +50,22 @@ Reviewed `0ed96bf` and fixed what was wrong:
    counts. The earlier suite covered add+remove together and capped only the added list.
 4. **Descriptor and docs wording** for `acos_swipe` (decision in §2).
 
-Not changed, and recorded for the orchestrator: `0ed96bf` also repairs `acos-verify`, which did
-not compile at `05ba66b` (three `AssertionResult` initializers missing `expected`/`actual`). The
+Not changed, and recorded for the orchestrator: `74e7bfd` also repairs `acos-verify`, which did
+not compile at `e8916bf` (three `AssertionResult` initializers missing `expected`/`actual`). The
 base-arm build used only that repair.
 
 ## 4. Unit tests
 
 `cargo test --release --offline -p acos-cli -p acos-art -p acos-mcp -p acos-verify -p acos-protocol`
-(log: `FB3-evidence/tests-final.log`, run at `57c3c91`):
+(log: `FB3-evidence/tests-final.log`, run at `06293e3`):
 
 | result | count |
 |---|---|
 | passed | **698** |
 | failed | **0** |
-| ignored | 6 (present at `05ba66b`; this branch adds no `#[ignore]`) |
+| ignored | 6 (present at `e8916bf`; this branch adds no `#[ignore]`) |
 
-The earlier count on `0ed96bf` was 695 passed (`tests-baseline.log`). The 3 new tests account for the difference.
+The earlier count on `74e7bfd` was 695 passed (`tests-baseline.log`). The 3 new tests account for the difference.
 The `acos-mcp` tests were re-run after the descriptor wording change: **102 passed, 0 failed**
 (`tests-mcp-swipe.log`).
 
@@ -164,7 +164,7 @@ One run-exclusive acquisition per gate. Results in `FB3-evidence/gates/` and `FB
 
 Full method and tables: `results/handoff/FB3-ab-compare.md`.
 
-* **A** = final `57c3c91` (binary sha256 `15bc0fe7…`). **B** = `05ba66b` base in a linked worktree
+* **A** = final `06293e3` (binary sha256 `15bc0fe7…`). **B** = `e8916bf` base in a linked worktree
   (binary sha256 `d316068c…`, no FB3 code).
 * Order B A B A B A (`FB3-evidence/bench/bench-run.log`). Each run reported `Noisy phases: 0/1`.
 * Scored with the old median gate and `tools/bench/ab-compare.py` (pooled 5 %-trimmed mean,
@@ -184,20 +184,20 @@ the gate, and **unchanged** within noise. The old per-rep median gate reports no
 any metric.
 
 **Method notes.** The bench JSON records the worktree HEAD as its commit, so it reads
-`57c3c91` for both arms. Arm B's binary is `05ba66b`. The bench baseline JSON also has no raw
+`06293e3` for both arms. Arm B's binary is `e8916bf`. The bench baseline JSON also has no raw
 samples, so `FB3-evidence/bench/merge-samples.py` merged each rep's raw values in before scoring. The
 first comparison passed FB3 as `--a`, which inverted every verdict (`ab-compare.py` computes
 `delta = b − a`), so that run is discarded and the final one uses the base as `--a`.
 
 ## 8. Corrections to the earlier draft of this file
 
-* The earlier `FB3-ab-compare.md` compared `0ed96bf` against itself, and its tables were wrong.
+* The earlier `FB3-ab-compare.md` compared `74e7bfd` against itself, and its tables were wrong.
   Replaced.
 * The earlier bench table and the earlier RefApp reply size (11.7 KB) came from a different run.
   Replaced with the numbers above.
 * The earlier smoke numbers were not pinned to the scratch install (see §5, pinning incident).
   Re-run pinned.
-* The earlier test count (695) was for `0ed96bf`. The final count is 698.
+* The earlier test count (695) was for `74e7bfd`. The final count is 698.
 
 ## 9. Resources
 

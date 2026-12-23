@@ -1,6 +1,6 @@
 # GLSPIKE4 — ANGLE on SwiftShader initializes in the guest: the wall was one missing file name
 
-Branch `glspike4` from `glspike3` (`3af8dfdc`), 2026-11-18. Private
+Branch `glspike4` from `glspike3` (`2c3b6ecf`), 2026-11-18. Private
 `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET` per run (`.cache/g4r-<arm>`),
 `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`, every ART run through
 `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh`, release binaries in

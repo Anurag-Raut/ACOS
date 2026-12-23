@@ -1,8 +1,8 @@
 # GR4 — RefApp screens past the merged five: modals, a second Settings page, and a tab-stack Back
 
 Implementer task, continuation of `results/handoff/GR4.md`. Worktree
-`/home/user/.paseo/worktrees/3oxa6xao/gr4`, branch `refapp-gr4-screens`, off `main` `d7dc8e2`
-(includes the density fix `00804dc`). APK read-only:
+`/home/user/.paseo/worktrees/3oxa6xao/gr4`, branch `refapp-gr4-screens`, off `main` `e4066d6`
+(includes the density fix `c683e59`). APK read-only:
 `/home/user/acos/.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk`
 (sha256 `e04c7ffcf01209c98e511e1ab01a7f68d6decb178d14a08f2b7f0a6539e2ee29`). No RefApp source,
 bundle, asset or APK was modified; nothing in `~/Projects/refapp` was touched, checked out, built or
@@ -34,7 +34,7 @@ was touched, and no gate moved. Three things changed outside the product:
 
 The four positive scenarios and the other three twins were **not** edited from the handoff's draft,
 so the earlier pre-merge 3/3 runs of `refapp-support`/`refapp-kanji`/`refapp-recognition` stand as
-behavioural sanity checks and all acceptance numbers below are post-merge (`d7dc8e2`).
+behavioural sanity checks and all acceptance numbers below are post-merge (`e4066d6`).
 
 ## 1. Scope
 
@@ -81,7 +81,7 @@ Merged five, re-run post-merge (one run each, the GR3 acceptance shape):
 
 Every accepted run ended with `session_exit.outcome = ok`, `guest_exit = 0`, no
 `native_crash`, and a guest cgroup peak of **236–429 MiB** (budget `memory_mib: 4096`). The known
-R2a/G3d launch SIGSEGV did not recur (0 of 34 launches since `d7dc8e2`).
+R2a/G3d launch SIGSEGV did not recur (0 of 34 launches since `e4066d6`).
 
 ### 2.1 The four new claims, and how each is proven strictly
 
@@ -181,7 +181,7 @@ visibility rule or settle horizon was changed to make anything pass. One draft w
 
 ## 4. Post-merge pixels: the density fix in the evidence
 
-The orchestrator cleared SVG/icon-size judgement until `d7dc8e2`; every capture below is from that
+The orchestrator cleared SVG/icon-size judgement until `e4066d6`; every capture below is from that
 commit. **The 2.625× SVG regression is gone.**
 
 - **Visual A/B, same screen, same APK.** `evidence/GR3/refapp-tabs-analytics.png` (pre-fix) draws the
@@ -237,7 +237,7 @@ because neither blocks a scenario:
 ## 6. Gates and tests
 
 No crate, fixture or doc under `docs/` was modified, so no ACOS gate changed: the acceptance here
-*is* the 34 ART runs. `acos-cli`/`acos-art` were rebuilt against `d7dc8e2`
+*is* the 34 ART runs. `acos-cli`/`acos-art` were rebuilt against `e4066d6`
 (`CARGO_TARGET_DIR=$WT/.cache/gr4-target`, `cargo build --release --offline -p acos-cli -p acos-art`
 → “Finished … in 0.11s”, i.e. already current; binaries 2026-11-13 09:44).
 

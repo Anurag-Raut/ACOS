@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use crate::ax::{self, AxNode};
 use crate::broker::Browser;
 use crate::error::{Error, Result};
-use crate::cdp::{CdpError, PendingReply};
+use crate::cdp::{CdpError, PendingReply, QueueItem};
 use crate::fair::{Attempt, AttemptCtx, FramePriority};
 use crate::wire::{code, FMT_PNG};
 
@@ -452,102 +452,2149 @@ enum Reply {
     Failed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NavOutcome {
+    Loaded { url: String, title: String },
+    Failed { code: String, message: String },
+    Aborted(String),
+}
+
+#[derive(Default)]
+struct NavSlot {
+    result: Mutex<Option<NavOutcome>>,
+    cv: Condvar,
+}
+
+impl NavSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn settle(&self, outcome: NavOutcome) {
+        let mut g = self.result.lock().expect("nav result");
+        if g.is_none() {
+            *g = Some(outcome);
+            self.cv.notify_all();
+        }
+    }
+
+    fn get(&self) -> Option<NavOutcome> {
+        self.result.lock().expect("nav result").clone()
+    }
+
+    fn wait(&self, timeout: Duration) -> Option<NavOutcome> {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.result.lock().expect("nav result");
+        loop {
+            if let Some(outcome) = g.clone() {
+                return Some(outcome);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let (next, _) = self.cv.wait_timeout(g, left).expect("nav result wait");
+            g = next;
+        }
+    }
+}
+
+struct NavCall {
+    id: u64,
+    slot: Arc<NavSlot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptState {
+    Held(u64),
+    Bound(u64),
+    Renderer,
+    Cancelled,
+}
+
+struct NavDocument {
+    id: u64,
+    loader_id: Option<String>,
+    url: String,
+    /// The engine's own URL for this document (never a `loadDataWithBaseURL`
+    /// override), so consecutive same-document URLs compare like with like.
+    engine_url: String,
+    title: String,
+    loaded: bool,
+}
+
+struct NavAttempt {
+    loader_id: String,
+    /// `NavInner::context_epoch` when the attempt started: an unchanged epoch at
+    /// commit means the known main context still belongs to the old document.
+    start_epoch: u64,
+    frame_id: Option<String>,
+    started_url: String,
+    state: AttemptState,
+    base_override: Option<String>,
+    raw_commit_url: Option<String>,
+    committed: bool,
+    committed_applied: bool,
+    error_page: bool,
+    loaded_seen: bool,
+    read_requested: bool,
+    failure: Option<String>,
+    failure_handled: bool,
+    finished: bool,
+}
+
+struct ActiveCall {
+    id: u64,
+    cdp_id: u64,
+    slot: Arc<NavSlot>,
+    requested_url: String,
+    base_override: Option<String>,
+    origin_doc_id: Option<u64>,
+    deadline: Instant,
+    pending: Option<crate::cdp::PendingOrderedReply>,
+    fence_seen: bool,
+    ticket_released: bool,
+    ticket_deferred: bool,
+    reply_no_id: bool,
+    reply_loader: Option<String>,
+    /// The engine-normalized URL of this call's own `sameDocument` start.
+    same_doc_start: Option<String>,
+    same_doc_candidate: Option<String>,
+    same_doc_read_token: Option<u64>,
+}
+
+enum ReadKind {
+    Load { loader: String, doc_id: u64 },
+    SameDocument { call_id: u64, url: String, doc_id: u64 },
+}
+
+struct ActiveRead {
+    token: u64,
+    context_id: i64,
+    context_epoch: u64,
+    kind: ReadKind,
+}
+
+struct NavRead {
+    token: u64,
+    context_id: i64,
+}
+
+struct MainCommitEffect {
+    frame_id: Option<String>,
+    url: String,
+}
+
+#[derive(Default)]
+struct NavEffects {
+    events: Vec<ViewEvent>,
+    reads: Vec<NavRead>,
+    main_commit: Option<MainCommitEffect>,
+    doc_url: Option<String>,
+    main_frame_id: Option<String>,
+}
+
+impl NavEffects {
+    fn push_event(&mut self, event: ViewEvent) {
+        self.events.push(event);
+    }
+}
+
+struct NavInner {
+    main_frame: Option<String>,
+    document: Option<NavDocument>,
+    attempt: Option<NavAttempt>,
+    /// The committed attempt of `document`, set aside while a newer navigation
+    /// is in flight and restored when that navigation never commits.
+    live: Option<NavAttempt>,
+    call: Option<ActiveCall>,
+    next_call: u64,
+    next_doc: u64,
+    main_context: Option<i64>,
+    context_epoch: u64,
+    read: Option<ActiveRead>,
+    next_read: u64,
+    closed: bool,
+    started_count: u64,
+    finished_count: u64,
+    last_error: Option<(String, String)>,
+}
+
+impl Default for NavInner {
+    fn default() -> Self {
+        Self {
+            main_frame: None,
+            document: None,
+            attempt: None,
+            live: None,
+            call: None,
+            next_call: 1,
+            next_doc: 1,
+            main_context: None,
+            context_epoch: 0,
+            read: None,
+            next_read: 1,
+            closed: false,
+            started_count: 0,
+            finished_count: 0,
+            last_error: None,
+        }
+    }
+}
+
+fn same_loader(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && a == b
+}
+
+fn effective_url(raw: &str, base_override: Option<&str>) -> String {
+    if raw.starts_with("data:") {
+        if let Some(base) = base_override {
+            if !base.is_empty() {
+                return base.to_string();
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn without_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+fn is_error_page_url(url: &str) -> bool {
+    url.starts_with("chrome-error://")
+}
+
+fn is_abort_cdp_error(err: &CdpError) -> bool {
+    match err {
+        CdpError::Remote { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("inspected target navigated or closed")
+                || lower.contains("err_aborted")
+                || lower.contains("target closed")
+                || lower.contains("session closed")
+                || lower.contains("no session with given id")
+        }
+        _ => false,
+    }
+}
+
+fn cdp_error_outcome(err: &CdpError, url: &str) -> NavOutcome {
+    match err {
+        CdpError::Remote { message, .. } => NavOutcome::Failed {
+            code: code::NAVIGATION_FAILED.to_string(),
+            message: format!("{url}: {message}"),
+        },
+        CdpError::PipeClosed => NavOutcome::Failed {
+            code: code::ENGINE_CRASHED.to_string(),
+            message: "devtools pipe is closed (engine exited)".to_string(),
+        },
+        CdpError::Timeout(..) => NavOutcome::Failed {
+            code: code::TIMEOUT.to_string(),
+            message: format!("navigation to {url} timed out"),
+        },
+        CdpError::Io(e) => NavOutcome::Failed {
+            code: code::INTERNAL.to_string(),
+            message: format!("{url}: navigation io: {e}"),
+        },
+    }
+}
+
+fn settle_active(inner: &mut NavInner, outcome: NavOutcome) {
+    if let Some(call) = inner.call.take() {
+        if let NavOutcome::Failed { code, message } = &outcome {
+            inner.last_error = Some((code.clone(), message.clone()));
+        }
+        call.slot.settle(outcome);
+    }
+}
+
+fn cancel_attempt(attempt: &mut NavAttempt) {
+    attempt.state = AttemptState::Cancelled;
+    attempt.frame_id = None;
+    attempt.base_override = None;
+    attempt.raw_commit_url = None;
+    attempt.started_url = String::new();
+    attempt.loaded_seen = false;
+    attempt.read_requested = false;
+    attempt.failure = None;
+    attempt.failure_handled = true;
+    attempt.finished = false;
+}
+
+fn new_attempt(
+    loader_id: String,
+    frame_id: Option<String>,
+    started_url: String,
+    state: AttemptState,
+    start_epoch: u64,
+) -> NavAttempt {
+    NavAttempt {
+        loader_id,
+        start_epoch,
+        frame_id,
+        started_url,
+        state,
+        base_override: None,
+        raw_commit_url: None,
+        committed: false,
+        committed_applied: false,
+        error_page: false,
+        loaded_seen: false,
+        read_requested: false,
+        failure: None,
+        failure_handled: false,
+        finished: false,
+    }
+}
+
+fn attempted_url(attempt: &NavAttempt) -> String {
+    if !attempt.started_url.is_empty() {
+        effective_url(&attempt.started_url, attempt.base_override.as_deref())
+    } else if let Some(raw) = attempt.raw_commit_url.as_deref() {
+        effective_url(raw, attempt.base_override.as_deref())
+    } else {
+        "about:blank".to_string()
+    }
+}
+
+fn invalidate_context(inner: &mut NavInner) {
+    inner.main_context = None;
+    inner.context_epoch = inner.context_epoch.wrapping_add(1);
+}
+
+/// Set the committed attempt of the current document aside before a newer
+/// navigation takes `attempt`, leaving a tombstone for its late events. An
+/// uncommitted attempt is not the document's, so the one already set aside stays.
+fn stash_live_attempt(inner: &mut NavInner) {
+    let Some(attempt) = inner.attempt.as_ref() else {
+        return;
+    };
+    if !attempt.committed || matches!(attempt.state, AttemptState::Cancelled) {
+        return;
+    }
+    let is_document = attempt.committed_applied
+        && !attempt.error_page
+        && attempt.failure.is_none()
+        && !attempt.failure_handled;
+    let mut tombstone = new_attempt(
+        attempt.loader_id.clone(),
+        None,
+        String::new(),
+        AttemptState::Cancelled,
+        attempt.start_epoch,
+    );
+    tombstone.failure_handled = true;
+    let previous = inner.attempt.replace(tombstone);
+    inner.live = previous.filter(|_| is_document).map(|mut live| {
+        live.state = AttemptState::Renderer;
+        live.read_requested = false;
+        live
+    });
+}
+
+/// The newer navigation ended without a commit: the old document is still the
+/// page, so its attempt is current again and any load it finished meanwhile is
+/// reported now.
+fn restore_live_attempt(inner: &mut NavInner, effects: &mut NavEffects) {
+    let Some(live) = inner.live.take() else {
+        return;
+    };
+    let is_document = inner
+        .document
+        .as_ref()
+        .and_then(|doc| doc.loader_id.as_deref())
+        .is_some_and(|loader| same_loader(loader, &live.loader_id));
+    if is_document {
+        flush_attempt(inner, live, effects);
+    }
+}
+
+fn record_commit_evidence(
+    attempt: &mut NavAttempt,
+    raw_url: &str,
+    frame_id: Option<String>,
+    loader_id: &str,
+) {
+    attempt.raw_commit_url = Some(raw_url.to_string());
+    attempt.committed = true;
+    if attempt.frame_id.is_none() {
+        attempt.frame_id = frame_id;
+    }
+    if !loader_id.is_empty() {
+        attempt.loader_id = loader_id.to_string();
+    }
+    attempt.error_page = is_error_page_url(raw_url);
+}
+
+fn apply_commit_effect(inner: &mut NavInner, attempt: &mut NavAttempt, effects: &mut NavEffects) {
+    let Some(raw) = attempt.raw_commit_url.clone() else {
+        return;
+    };
+    attempt.error_page = is_error_page_url(&raw);
+    if attempt.error_page {
+        return;
+    }
+    let effective = effective_url(&raw, attempt.base_override.as_deref());
+    if attempt.committed_applied {
+        if let Some(doc) = inner.document.as_mut() {
+            if doc.loader_id.as_deref() == Some(attempt.loader_id.as_str()) {
+                doc.url = effective.clone();
+                doc.engine_url = raw;
+            }
+        }
+        effects.doc_url = Some(effective);
+        return;
+    }
+    inner.live = None;
+    if inner.context_epoch == attempt.start_epoch {
+        invalidate_context(inner);
+    }
+    let doc_id = inner.next_doc;
+    inner.next_doc += 1;
+    let frame = attempt.frame_id.clone();
+    let loader = if attempt.loader_id.is_empty() {
+        None
+    } else {
+        Some(attempt.loader_id.clone())
+    };
+    inner.document = Some(NavDocument {
+        id: doc_id,
+        loader_id: loader.clone(),
+        url: effective.clone(),
+        engine_url: raw,
+        title: String::new(),
+        loaded: false,
+    });
+    attempt.committed_applied = true;
+    effects.main_commit = Some(MainCommitEffect {
+        frame_id: frame,
+        url: effective.clone(),
+    });
+    effects.doc_url = Some(effective.clone());
+    if !(effective.starts_with("about:") && effective != "about:blank") {
+        effects.push_event(ViewEvent::NavigationCommitted { url: effective });
+    }
+}
+
+fn cancel_attempt_for_call(inner: &mut NavInner, call_id: u64) {
+    if let Some(attempt) = inner.attempt.as_mut() {
+        if matches!(
+            attempt.state,
+            AttemptState::Held(cid) | AttemptState::Bound(cid) if cid == call_id
+        ) {
+            cancel_attempt(attempt);
+        }
+    }
+}
+
+fn bound_to_call(inner: &NavInner, attempt: &NavAttempt) -> bool {
+    match attempt.state {
+        AttemptState::Bound(call_id) if !attempt.finished => inner.call.as_ref().is_some_and(|c| {
+            c.id == call_id
+                && c.slot.get().is_none()
+                && c.reply_loader.as_deref() == Some(attempt.loader_id.as_str())
+        }),
+        _ => false,
+    }
+}
+
+fn read_belongs_to_call(inner: &NavInner, call_id: u64) -> bool {
+    match inner.read.as_ref().map(|read| &read.kind) {
+        Some(ReadKind::SameDocument { call_id: cid, .. }) => *cid == call_id,
+        Some(ReadKind::Load { loader, .. }) => inner.attempt.as_ref().is_some_and(|attempt| {
+            matches!(
+                attempt.state,
+                AttemptState::Held(cid) | AttemptState::Bound(cid) if cid == call_id
+            ) && same_loader(&attempt.loader_id, loader)
+        }),
+        None => false,
+    }
+}
+
+fn clear_read_for_call(inner: &mut NavInner, call_id: u64) {
+    if read_belongs_to_call(inner, call_id) {
+        inner.read = None;
+    }
+}
+
+fn retire_no_id(inner: &mut NavInner, call_id: u64, reason: &str, effects: &mut NavEffects) {
+    clear_read_for_call(inner, call_id);
+    cancel_attempt_for_call(inner, call_id);
+    settle_active(inner, NavOutcome::Aborted(reason.to_string()));
+    restore_live_attempt(inner, effects);
+}
+
+fn fail_attempt_for_caller(inner: &mut NavInner, attempt: &mut NavAttempt, message: String) {
+    let url = attempted_url(attempt);
+    attempt.failure_handled = true;
+    settle_active(
+        inner,
+        NavOutcome::Failed {
+            code: code::NAVIGATION_FAILED.to_string(),
+            message: format!("{url}: {message}"),
+        },
+    );
+    cancel_attempt(attempt);
+}
+
+fn fail_attempt_unprompted(
+    inner: &mut NavInner,
+    attempt: &mut NavAttempt,
+    effects: &mut NavEffects,
+    message: String,
+) {
+    let url = attempted_url(attempt);
+    cancel_attempt(attempt);
+    inner.last_error = Some((
+        code::NAVIGATION_FAILED.to_string(),
+        format!("{url}: {message}"),
+    ));
+    effects.push_event(ViewEvent::NavigationFailed {
+        url,
+        code: code::NAVIGATION_FAILED.to_string(),
+        message,
+    });
+}
+
+fn fail_current_read_attempt(
+    inner: &mut NavInner,
+    loader: &str,
+    message: String,
+    effects: &mut NavEffects,
+) {
+    let matching = inner.attempt.as_ref().is_some_and(|attempt| {
+        !attempt.finished && same_loader(&attempt.loader_id, loader)
+    });
+    if !matching {
+        return;
+    }
+    let Some(mut attempt) = inner.attempt.take() else {
+        return;
+    };
+    if matches!(attempt.state, AttemptState::Cancelled) {
+        inner.attempt = Some(attempt);
+        return;
+    }
+    if bound_to_call(inner, &attempt) {
+        fail_attempt_for_caller(inner, &mut attempt, message);
+    } else if attempt.state == AttemptState::Renderer {
+        fail_attempt_unprompted(inner, &mut attempt, effects, message);
+    } else {
+        cancel_attempt(&mut attempt);
+    }
+    inner.attempt = Some(attempt);
+}
+
+fn flush_attempt(inner: &mut NavInner, mut attempt: NavAttempt, effects: &mut NavEffects) {
+    if matches!(attempt.state, AttemptState::Held(_) | AttemptState::Cancelled) {
+        inner.attempt = Some(attempt);
+        return;
+    }
+    if attempt.finished || attempt.failure_handled {
+        inner.attempt = Some(attempt);
+        return;
+    }
+    if let Some(message) = attempt.failure.clone() {
+        if bound_to_call(inner, &attempt) {
+            fail_attempt_for_caller(inner, &mut attempt, message);
+        } else {
+            fail_attempt_unprompted(inner, &mut attempt, effects, message);
+        }
+        inner.attempt = Some(attempt);
+        return;
+    }
+    if attempt.raw_commit_url.is_some() && !attempt.committed_applied && !attempt.error_page {
+        apply_commit_effect(inner, &mut attempt, effects);
+    }
+    if attempt.error_page {
+        inner.live = None;
+        if attempt.loaded_seen {
+            if bound_to_call(inner, &attempt) {
+                fail_attempt_for_caller(inner, &mut attempt, "chrome-error".to_string());
+            } else if attempt.state == AttemptState::Renderer {
+                fail_attempt_unprompted(inner, &mut attempt, effects, "chrome-error".to_string());
+            } else {
+                cancel_attempt(&mut attempt);
+            }
+        }
+        inner.attempt = Some(attempt);
+        return;
+    }
+    if attempt.loaded_seen && attempt.committed_applied && !attempt.read_requested {
+        let eligible = match attempt.state {
+            AttemptState::Bound(_) => bound_to_call(inner, &attempt),
+            AttemptState::Renderer => inner.call.is_none(),
+            _ => false,
+        };
+        if eligible {
+            if let Some(context_id) = inner.main_context {
+                if inner.read.is_none() {
+                    let token = inner.next_read;
+                    inner.next_read += 1;
+                    let doc_id = inner.document.as_ref().map(|doc| doc.id).unwrap_or(0);
+                    inner.read = Some(ActiveRead {
+                        token,
+                        context_id,
+                        context_epoch: inner.context_epoch,
+                        kind: ReadKind::Load {
+                            loader: attempt.loader_id.clone(),
+                            doc_id,
+                        },
+                    });
+                    attempt.read_requested = true;
+                    effects.reads.push(NavRead { token, context_id });
+                }
+            }
+        }
+    }
+    inner.attempt = Some(attempt);
+}
+
+fn start_pending_reads(inner: &mut NavInner, effects: &mut NavEffects) {
+    if inner.closed || inner.read.is_some() {
+        return;
+    }
+    let Some(context_id) = inner.main_context else {
+        return;
+    };
+    let epoch = inner.context_epoch;
+    if let Some(call) = inner.call.as_ref() {
+        let doc_id = inner.document.as_ref().map(|doc| doc.id);
+        let has_live_attempt = inner
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| !matches!(attempt.state, AttemptState::Cancelled));
+        let ready = call.fence_seen
+            && call.reply_no_id
+            && call.reply_loader.is_none()
+            && call.same_doc_start.is_some()
+            && call.same_doc_read_token.is_none()
+            && !has_live_attempt
+            && call.origin_doc_id.is_some()
+            && call.origin_doc_id == doc_id;
+        if let Some(url) = call.same_doc_candidate.clone().filter(|_| ready) {
+            let token = inner.next_read;
+            inner.next_read += 1;
+            let call_id = call.id;
+            let doc = doc_id.expect("same-document document");
+            if let Some(call) = inner.call.as_mut() {
+                call.same_doc_read_token = Some(token);
+            }
+            inner.read = Some(ActiveRead {
+                token,
+                context_id,
+                context_epoch: epoch,
+                kind: ReadKind::SameDocument {
+                    call_id,
+                    url,
+                    doc_id: doc,
+                },
+            });
+            effects.reads.push(NavRead { token, context_id });
+            return;
+        }
+    }
+    let launch = match inner.attempt.as_ref() {
+        Some(attempt)
+            if attempt.loaded_seen
+                && attempt.committed_applied
+                && !attempt.error_page
+                && !attempt.finished
+                && !attempt.failure_handled
+                && attempt.failure.is_none()
+                && !attempt.read_requested =>
+        {
+            let doc_id = inner.document.as_ref().map(|doc| doc.id).unwrap_or(0);
+            match attempt.state {
+                AttemptState::Bound(_) if bound_to_call(inner, attempt) => {
+                    Some((attempt.loader_id.clone(), doc_id))
+                }
+                AttemptState::Renderer if inner.call.is_none() => {
+                    Some((attempt.loader_id.clone(), doc_id))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    if let Some((loader, doc_id)) = launch {
+        let token = inner.next_read;
+        inner.next_read += 1;
+        if let Some(attempt) = inner.attempt.as_mut() {
+            attempt.read_requested = true;
+        }
+        inner.read = Some(ActiveRead {
+            token,
+            context_id,
+            context_epoch: epoch,
+            kind: ReadKind::Load { loader, doc_id },
+        });
+        effects.reads.push(NavRead { token, context_id });
+    }
+}
+
+fn settle_timeout(inner: &mut NavInner, call: &NavCall, now: Instant) -> NavOutcome {
+    if let Some(outcome) = call.slot.get() {
+        return outcome;
+    }
+    let Some(active) = inner.call.as_ref().filter(|c| c.id == call.id) else {
+        let outcome = NavOutcome::Aborted("navigation retired".to_string());
+        call.slot.settle(outcome.clone());
+        return outcome;
+    };
+    let call_id = active.id;
+    let bound = inner
+        .attempt
+        .as_ref()
+        .is_some_and(|attempt| bound_to_call(inner, attempt));
+    let outcome = if active.reply_no_id && !bound {
+        NavOutcome::Aborted("no-loader reply closed without matching evidence".to_string())
+    } else {
+        NavOutcome::Failed {
+            code: code::TIMEOUT.to_string(),
+            message: format!(
+                "navigation to {} did not finish before the deadline ({} ms overdue)",
+                effective_url(&active.requested_url, active.base_override.as_deref()),
+                now.saturating_duration_since(active.deadline).as_millis()
+            ),
+        }
+    };
+    let read_related = match inner.read.as_ref() {
+        Some(read) => match &read.kind {
+            ReadKind::SameDocument { call_id: cid, .. } => *cid == call_id,
+            ReadKind::Load { loader, .. } => inner.attempt.as_ref().is_some_and(|attempt| {
+                matches!(
+                    attempt.state,
+                    AttemptState::Held(cid) | AttemptState::Bound(cid) if cid == call_id
+                ) && same_loader(&attempt.loader_id, loader)
+            }),
+        },
+        None => false,
+    };
+    if read_related {
+        inner.read = None;
+    }
+    if let Some(attempt) = inner.attempt.as_mut() {
+        if matches!(
+            attempt.state,
+            AttemptState::Held(cid) | AttemptState::Bound(cid) if cid == call_id
+        ) {
+            cancel_attempt(attempt);
+        }
+    }
+    if matches!(outcome, NavOutcome::Aborted(_)) {
+        if let Some(live) = inner.live.take() {
+            inner.attempt = Some(live);
+        }
+    }
+    settle_active(inner, outcome.clone());
+    outcome
+}
+
 /// Navigation bookkeeping shared with the pump thread. `load_url` waits on it,
 /// the pump advances it; there is exactly one event consumer per view.
 #[derive(Default)]
 pub struct NavState {
     inner: Mutex<NavInner>,
     cv: Condvar,
-}
-
-#[derive(Default)]
-struct NavInner {
-    begun: u64,
-    started: u64,
-    finished: u64,
-    last_url: String,
-    last_title: String,
-    can_go_back: bool,
-    can_go_forward: bool,
-    failure: Option<(String, String)>,
-    load_error: Option<(String, String)>,
+    /// Orders the wire writes of an explicit load and of an override's stop.
+    /// Taken before `inner` and never held while waiting for a reply.
+    submit: Mutex<()>,
 }
 
 impl NavState {
-    fn bump_begun(&self) {
+    pub fn snapshot(&self) -> Value {
+        let g = self.inner.lock().expect("nav");
+        let (url, title) = g
+            .document
+            .as_ref()
+            .map(|doc| (doc.url.clone(), doc.title.clone()))
+            .unwrap_or_default();
+        json!({
+            "url": url,
+            "title": title,
+            "canGoBack": false,
+            "canGoForward": false,
+            "started": g.started_count,
+            "finished": g.finished_count,
+            "error": g.last_error.as_ref().map(|(c, m)| json!({"code": c, "message": m})),
+        })
+    }
+
+    pub(crate) fn seed_frame(&self, frame_id: &str, loader_id: Option<&str>, url: &str) {
         let mut g = self.inner.lock().expect("nav");
-        g.begun += 1;
+        if g.main_frame.is_none() && !frame_id.is_empty() {
+            g.main_frame = Some(frame_id.to_string());
+        }
+        if g.document.is_none() && !frame_id.is_empty() {
+            let id = g.next_doc;
+            g.next_doc += 1;
+            g.document = Some(NavDocument {
+                id,
+                loader_id: loader_id.filter(|s| !s.is_empty()).map(str::to_string),
+                url: url.to_string(),
+                engine_url: url.to_string(),
+                title: String::new(),
+                loaded: false,
+            });
+        }
+    }
+
+    /// Retire a pending explicit call for `url` that a newer identical call is
+    /// about to replace, so stopping its load is not reported as an engine
+    /// abort. Returns whether there was one.
+    fn supersede_same_url(&self, url: &str) -> bool {
+        let mut g = self.inner.lock().expect("nav");
+        let pending = g
+            .call
+            .as_ref()
+            .is_some_and(|call| call.slot.get().is_none() && call.requested_url == url);
+        if pending {
+            settle_active(&mut g, NavOutcome::Aborted("superseded".to_string()));
+            self.cv.notify_all();
+        }
+        pending
+    }
+
+    /// Whether an explicit load was sent and the engine has not answered it yet.
+    fn explicit_load_unanswered(&self) -> bool {
+        let g = self.inner.lock().expect("nav");
+        g.call
+            .as_ref()
+            .is_some_and(|call| call.slot.get().is_none() && call.reply_loader.is_none())
+    }
+
+    /// Submit the stop for an overridden link with `send`, unless an explicit
+    /// load already replaces that link. No load can register or be sent between
+    /// the check and `send`, so the stop never reaches a newer load.
+    fn submit_override_stop<T>(&self, send: impl FnOnce() -> T) -> Option<T> {
+        let _order = self.submit.lock().expect("nav submit");
+        if self.explicit_load_unanswered() {
+            return None;
+        }
+        Some(send())
+    }
+
+    /// Register an explicit load and write its command with `send` as one step
+    /// against [`Self::submit_override_stop`]. A failed write settles the call.
+    fn submit_call(
+        &self,
+        url: &str,
+        base_override: Option<&str>,
+        cdp_id: u64,
+        deadline: Instant,
+        ticket_deferred: bool,
+        send: impl FnOnce() -> std::result::Result<crate::cdp::PendingOrderedReply, CdpError>,
+    ) -> Result<NavCall> {
+        let _order = self.submit.lock().expect("nav submit");
+        let call = self
+            .begin_call(url, base_override, cdp_id, deadline, ticket_deferred)
+            .ok_or_else(|| Error::proto(code::NO_VIEW, "the view is closed"))?;
+        match send() {
+            Ok(reply) => self.attach_pending(call.id, reply),
+            Err(err) => {
+                self.fail_send(call.id, &err, url);
+                return Err(err.into());
+            }
+        }
+        Ok(call)
+    }
+
+    fn begin_call(
+        &self,
+        url: &str,
+        base_override: Option<&str>,
+        cdp_id: u64,
+        deadline: Instant,
+        ticket_deferred: bool,
+    ) -> Option<NavCall> {
+        let mut g = self.inner.lock().expect("nav");
+        if g.closed {
+            return None;
+        }
+        if let Some(old) = g.call.take() {
+            old.slot.settle(NavOutcome::Aborted("superseded".to_string()));
+        }
+        stash_live_attempt(&mut g);
+        if let Some(attempt) = g.attempt.as_mut() {
+            if !matches!(attempt.state, AttemptState::Cancelled) {
+                cancel_attempt(attempt);
+            }
+        }
+        g.read = None;
+        g.last_error = None;
+        let id = g.next_call;
+        g.next_call += 1;
+        let slot = NavSlot::new();
+        let base = base_override.filter(|b| !b.is_empty()).map(str::to_string);
+        let call = ActiveCall {
+            id,
+            cdp_id,
+            slot: Arc::clone(&slot),
+            requested_url: url.to_string(),
+            base_override: base,
+            origin_doc_id: g.document.as_ref().map(|doc| doc.id),
+            deadline,
+            pending: None,
+            fence_seen: false,
+            ticket_released: false,
+            ticket_deferred,
+            reply_no_id: false,
+            reply_loader: None,
+            same_doc_start: None,
+            same_doc_candidate: None,
+            same_doc_read_token: None,
+        };
+        g.call = Some(call);
+        self.cv.notify_all();
+        Some(NavCall { id, slot })
+    }
+
+    fn attach_pending(&self, call_id: u64, pending: crate::cdp::PendingOrderedReply) {
+        let mut keep = Some(pending);
+        let mut g = self.inner.lock().expect("nav");
+        if let Some(call) = g.call.as_mut().filter(|call| call.id == call_id) {
+            if call.slot.get().is_none() {
+                call.pending = keep.take();
+            }
+        }
+        drop(g);
+        drop(keep);
+    }
+
+    fn fail_send(&self, call_id: u64, err: &CdpError, url: &str) {
+        let mut g = self.inner.lock().expect("nav");
+        if g.call.as_ref().is_some_and(|call| call.id == call_id) {
+            let base = g
+                .call
+                .as_ref()
+                .and_then(|call| call.base_override.clone());
+            let display_url = effective_url(url, base.as_deref());
+            cancel_attempt_for_call(&mut g, call_id);
+            let outcome = if is_abort_cdp_error(err) {
+                NavOutcome::Aborted(err.to_string())
+            } else {
+                cdp_error_outcome(err, &display_url)
+            };
+            settle_active(&mut g, outcome);
+        }
         self.cv.notify_all();
     }
 
-    fn bump_started(&self, url: &str) {
-        let mut g = self.inner.lock().expect("nav");
-        g.started += 1;
-        g.last_url = url.to_string();
-        g.failure = None;
-        self.cv.notify_all();
-    }
-
-    fn bump_finished(&self, url: &str, title: &str, back: bool, forward: bool) {
-        let mut g = self.inner.lock().expect("nav");
-        g.finished += 1;
-        g.last_url = url.to_string();
-        g.last_title = title.to_string();
-        g.can_go_back = back;
-        g.can_go_forward = forward;
-        self.cv.notify_all();
-    }
-
-    fn fail(&self, code: &str, message: &str) {
-        let mut g = self.inner.lock().expect("nav");
-        g.failure = Some((code.to_string(), message.to_string()));
-        self.cv.notify_all();
-    }
-
-    fn clear_failure(&self) {
-        let mut g = self.inner.lock().expect("nav");
-        g.failure = None;
-    }
-
-    /// Wait until a load that started after `after_started` finishes (or fails).
-    fn wait_load(&self, after_started: u64, timeout: Duration) -> Result<(String, String)> {
-        let deadline = Instant::now() + timeout;
+    fn wait_ticket_release(&self, call_id: u64, deadline: Instant) {
         let mut g = self.inner.lock().expect("nav");
         loop {
-            if let Some((code, message)) = &g.failure {
-                return Err(Error::proto(
-                    code::NAVIGATION_FAILED,
-                    format!("{code}: {message}"),
-                ));
+            if g.closed {
+                return;
             }
-            if g.finished > after_started {
-                return Ok((g.last_url.clone(), g.last_title.clone()));
+            match g.call.as_ref() {
+                Some(call) if call.id == call_id => {
+                    if call.ticket_released {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            let (next, _) = self.cv.wait_timeout(g, left).expect("nav ticket wait");
+            g = next;
+        }
+    }
+
+    fn on_fence(&self, cdp_id: u64) -> NavEffects {
+        let mut g = self.inner.lock().expect("nav");
+        if let Some(call) = g.call.as_mut().filter(|call| call.cdp_id == cdp_id) {
+            call.fence_seen = true;
+        }
+        self.cv.notify_all();
+        NavEffects::default()
+    }
+
+    fn on_disconnect(&self) -> NavEffects {
+        let mut g = self.inner.lock().expect("nav");
+        if g.call.is_some() {
+            g.read = None;
+            if let Some(attempt) = g.attempt.as_mut() {
+                if matches!(attempt.state, AttemptState::Held(_) | AttemptState::Bound(_)) {
+                    cancel_attempt(attempt);
+                }
+            }
+            settle_active(
+                &mut g,
+                NavOutcome::Failed {
+                    code: code::ENGINE_CRASHED.to_string(),
+                    message: "devtools pipe is closed (engine exited)".to_string(),
+                },
+            );
+        }
+        self.cv.notify_all();
+        NavEffects::default()
+    }
+
+    fn close(&self) {
+        let mut g = self.inner.lock().expect("nav");
+        g.closed = true;
+        g.read = None;
+        g.attempt = None;
+        g.live = None;
+        g.document = None;
+        g.last_error = None;
+        settle_active(&mut g, NavOutcome::Aborted("view closed".to_string()));
+        self.cv.notify_all();
+    }
+
+    fn timeout(&self, call: &NavCall, now: Instant) -> NavOutcome {
+        let mut g = self.inner.lock().expect("nav");
+        let outcome = settle_timeout(&mut g, call, now);
+        self.cv.notify_all();
+        outcome
+    }
+
+    /// Wait until no navigation call is pending on this view.
+    ///
+    /// `view.clearCache` uses this under its navigation ticket so a load that
+    /// started before the clear finishes first and cannot repopulate the cache
+    /// after the clear. A closed view or an expired deadline is an error, never
+    /// a silent success.
+    fn wait_pending_loads(&self, deadline: Instant) -> Result<()> {
+        let mut g = self.inner.lock().expect("nav");
+        loop {
+            if g.closed {
+                return Err(Error::proto(code::NO_VIEW, "the view is closed"));
+            }
+            if g.call.is_none() {
+                return Ok(());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(Error::proto(
                     code::TIMEOUT,
-                    format!("navigation to a page that started at {after_started} never finished"),
+                    "timed out waiting for a pending load before cache clear",
                 ));
             }
-            let (next, _) = self.cv.wait_timeout(g, left).expect("nav wait");
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, left.min(Duration::from_millis(50)))
+                .expect("nav idle wait");
             g = next;
         }
     }
 
-    pub fn snapshot(&self) -> Value {
-        let g = self.inner.lock().expect("nav");
-        json!({
-            "url": g.last_url,
-            "title": g.last_title,
-            "canGoBack": g.can_go_back,
-            "canGoForward": g.can_go_forward,
-            "started": g.started,
-            "finished": g.finished,
-            "error": g.load_error.as_ref().map(|(c, m)| json!({"code": c, "message": m})),
-        })
+    fn on_reply(
+        &self,
+        cdp_id: u64,
+        outcome: std::result::Result<Value, CdpError>,
+        _now: Instant,
+    ) -> NavEffects {
+        let mut effects = NavEffects::default();
+        let mut drop_pending = None;
+        {
+            let mut g = self.inner.lock().expect("nav");
+            if g.closed {
+                return effects;
+            }
+            let call_id = match g.call.as_ref() {
+                Some(call) if call.cdp_id == cdp_id && call.slot.get().is_none() => call.id,
+                _ => return effects,
+            };
+            let requested_url = g
+                .call
+                .as_ref()
+                .map(|call| call.requested_url.clone())
+                .unwrap_or_default();
+            let base = g.call.as_ref().and_then(|call| call.base_override.clone());
+            let display_url = effective_url(&requested_url, base.as_deref());
+            if let Some(call) = g.call.as_mut() {
+                call.fence_seen = true;
+                call.ticket_released = true;
+                drop_pending = call.pending.take();
+            }
+            match outcome {
+                Err(err) => {
+                    clear_read_for_call(&mut g, call_id);
+                    cancel_attempt_for_call(&mut g, call_id);
+                    let outcome = if is_abort_cdp_error(&err) {
+                        NavOutcome::Aborted(err.to_string())
+                    } else {
+                        cdp_error_outcome(&err, &display_url)
+                    };
+                    settle_active(&mut g, outcome);
+                    restore_live_attempt(&mut g, &mut effects);
+                }
+                Ok(res) => {
+                    if let Some(frame_id) = res
+                        .get("frameId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        if g.main_frame.is_none() {
+                            g.main_frame = Some(frame_id.to_string());
+                            effects.main_frame_id = Some(frame_id.to_string());
+                        }
+                    }
+                    let reply_frame = res
+                        .get("frameId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string);
+                    let error_text = res
+                        .get("errorText")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let loader = res
+                        .get("loaderId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string);
+                    if let Some(err) = error_text {
+                        clear_read_for_call(&mut g, call_id);
+                        let matched_loader = loader.as_deref();
+                        let mut failed_url = display_url.clone();
+                        if let Some(attempt) = g.attempt.as_mut() {
+                            let tied = matches!(
+                                attempt.state,
+                                AttemptState::Held(cid) | AttemptState::Bound(cid) if cid == call_id
+                            );
+                            let loader_match = matched_loader.is_some_and(|id| {
+                                same_loader(&attempt.loader_id, id)
+                            });
+                            if tied || loader_match {
+                                if let Some(id) = matched_loader {
+                                    attempt.loader_id = id.to_string();
+                                }
+                                if !attempt.started_url.is_empty() {
+                                    failed_url =
+                                        effective_url(&attempt.started_url, base.as_deref());
+                                }
+                                cancel_attempt(attempt);
+                            }
+                        }
+                        let aborted = err.to_ascii_lowercase().contains("err_aborted");
+                        if aborted {
+                            settle_active(
+                                &mut g,
+                                NavOutcome::Aborted(format!("{display_url}: {err}")),
+                            );
+                            // Stock finishes a load the engine aborted (204,
+                            // stopLoading) and stays silent for a download. No
+                            // loader means no navigation ever started.
+                            let is_download =
+                                res.get("isDownload").and_then(Value::as_bool) == Some(true);
+                            if loader.is_some() && !is_download {
+                                effects.push_event(ViewEvent::NavigationFailed {
+                                    url: failed_url,
+                                    code: ERR_ABORTED.to_string(),
+                                    message: err.clone(),
+                                });
+                            }
+                        } else {
+                            settle_active(
+                                &mut g,
+                                NavOutcome::Failed {
+                                    code: code::NAVIGATION_FAILED.to_string(),
+                                    message: format!("{display_url}: {err}"),
+                                },
+                            );
+                        }
+                        if !aborted && loader.is_some() {
+                            // The engine commits its error page.
+                            g.live = None;
+                        }
+                        if g.attempt.is_none() {
+                            if let Some(loader_id) = loader {
+                                let mut tombstone = new_attempt(
+                                    loader_id,
+                                    reply_frame,
+                                    String::new(),
+                                    AttemptState::Cancelled,
+                                    g.context_epoch,
+                                );
+                                tombstone.failure_handled = true;
+                                g.attempt = Some(tombstone);
+                            }
+                        }
+                        restore_live_attempt(&mut g, &mut effects);
+                    } else if let Some(loader_id) = loader {
+                        clear_read_for_call(&mut g, call_id);
+                        if let Some(call) = g.call.as_mut() {
+                            call.reply_no_id = false;
+                            call.reply_loader = Some(loader_id.clone());
+                            call.same_doc_start = None;
+                            call.same_doc_candidate = None;
+                            call.same_doc_read_token = None;
+                        }
+                        let existing = g.attempt.take();
+                        let mut bound_existing = false;
+                        if let Some(mut attempt) = existing {
+                            if !matches!(attempt.state, AttemptState::Cancelled)
+                                && same_loader(&attempt.loader_id, &loader_id)
+                            {
+                                match attempt.state {
+                                    AttemptState::Held(cid) if cid == call_id => {
+                                        attempt.state = AttemptState::Bound(call_id);
+                                        attempt.base_override = base.clone();
+                                        if attempt.started_url.is_empty() {
+                                            attempt.started_url = requested_url.clone();
+                                        }
+                                        flush_attempt(&mut g, attempt, &mut effects);
+                                        bound_existing = true;
+                                    }
+                                    AttemptState::Bound(cid) if cid == call_id => {
+                                        flush_attempt(&mut g, attempt, &mut effects);
+                                        bound_existing = true;
+                                    }
+                                    AttemptState::Renderer => {
+                                        attempt.state = AttemptState::Bound(call_id);
+                                        attempt.base_override = base.clone();
+                                        if attempt.started_url.is_empty() {
+                                            attempt.started_url = requested_url.clone();
+                                        }
+                                        flush_attempt(&mut g, attempt, &mut effects);
+                                        bound_existing = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if !bound_existing {
+                            g.read = None;
+                            g.last_error = None;
+                            let mut fresh = new_attempt(
+                                loader_id,
+                                reply_frame,
+                                requested_url,
+                                AttemptState::Bound(call_id),
+                                g.context_epoch,
+                            );
+                            fresh.base_override = base;
+                            g.started_count = g.started_count.wrapping_add(1);
+                            flush_attempt(&mut g, fresh, &mut effects);
+                        }
+                    } else {
+                        clear_read_for_call(&mut g, call_id);
+                        cancel_attempt_for_call(&mut g, call_id);
+                        if let Some(call) = g.call.as_mut() {
+                            call.reply_no_id = true;
+                        }
+                        start_pending_reads(&mut g, &mut effects);
+                    }
+                }
+            }
+            self.cv.notify_all();
+        }
+        drop(drop_pending);
+        effects
+    }
+
+    fn on_frame_started_navigating(
+        &self,
+        frame_id: &str,
+        loader_id: &str,
+        url: &str,
+        navigation_type: &str,
+        _now: Instant,
+    ) -> NavEffects {
+        let mut effects = NavEffects::default();
+        let mut g = self.inner.lock().expect("nav");
+        if g.closed {
+            return effects;
+        }
+        if g.main_frame.as_deref() != Some(frame_id) {
+            return effects;
+        }
+        match navigation_type {
+            "historySameDocument" => {
+                let retire = g.call.as_ref().is_some_and(|call| {
+                    call.fence_seen && call.reply_no_id && call.same_doc_start.is_none()
+                });
+                if retire {
+                    if let Some(call_id) = g.call.as_ref().map(|call| call.id) {
+                        retire_no_id(&mut g, call_id, "unrelated start", &mut effects);
+                    }
+                    self.cv.notify_all();
+                }
+                return effects;
+            }
+            "sameDocument" => {
+                let doc_id = g.document.as_ref().map(|doc| doc.id);
+                let active_attempt = g
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|attempt| !matches!(attempt.state, AttemptState::Cancelled));
+                let eligible = g.call.as_ref().is_some_and(|call| {
+                    call.fence_seen
+                        && call.reply_loader.is_none()
+                        && !active_attempt
+                        && call.origin_doc_id.is_some()
+                        && call.origin_doc_id == doc_id
+                        && (call.same_doc_start.is_none() || !call.reply_no_id)
+                });
+                if eligible {
+                    // Only a browser-initiated fragment load has this typed
+                    // start, so after the fence it is this call's own. Its URL is
+                    // the engine's normalized form of the requested one.
+                    if let Some(call) = g.call.as_mut() {
+                        call.same_doc_start = Some(url.to_string());
+                        call.same_doc_candidate = None;
+                    }
+                    start_pending_reads(&mut g, &mut effects);
+                    self.cv.notify_all();
+                    return effects;
+                }
+                let retire = g.call.as_ref().is_some_and(|call| {
+                    call.fence_seen && call.reply_no_id && call.same_doc_start.is_none()
+                });
+                if retire {
+                    if let Some(call_id) = g.call.as_ref().map(|call| call.id) {
+                        retire_no_id(&mut g, call_id, "unrelated start", &mut effects);
+                    }
+                    self.cv.notify_all();
+                }
+                return effects;
+            }
+            "differentDocument" | "reload" | "historyDifferentDocument" => {}
+            _ => return effects,
+        }
+        if let Some(call) = g.call.as_mut() {
+            if call.fence_seen && !call.ticket_deferred {
+                call.ticket_released = true;
+            }
+        }
+        let loader = loader_id.to_string();
+        if !loader.is_empty() {
+            if let Some(attempt) = g.attempt.as_ref() {
+                if same_loader(&attempt.loader_id, &loader) {
+                    self.cv.notify_all();
+                    return effects;
+                }
+            } else if g.document.as_ref().is_some_and(|doc| {
+                doc.loader_id.as_deref() == Some(loader.as_str())
+            }) {
+                self.cv.notify_all();
+                return effects;
+            }
+        }
+        let mut abort_call = None;
+        let mut next_state = AttemptState::Renderer;
+        if let Some(call) = g.call.as_ref().filter(|call| call.fence_seen && call.slot.get().is_none()) {
+            let call_id = call.id;
+            let held_by_call = matches!(
+                g.attempt.as_ref().map(|attempt| attempt.state),
+                Some(AttemptState::Held(cid) | AttemptState::Bound(cid)) if cid == call_id
+            );
+            let bound_old = held_by_call
+                || call
+                    .reply_loader
+                    .as_deref()
+                    .is_some_and(|id| id != loader.as_str());
+            let named_match = call.requested_url == url
+                || call.reply_loader.as_deref() == Some(loader.as_str());
+            if bound_old || call.reply_no_id {
+                abort_call = Some(call_id);
+            } else {
+                if let Some(call) = g.call.as_mut() {
+                    call.same_doc_start = None;
+                    call.same_doc_candidate = None;
+                    call.same_doc_read_token = None;
+                }
+                clear_read_for_call(&mut g, call_id);
+                if named_match {
+                    next_state = AttemptState::Held(call_id);
+                }
+            }
+        }
+        stash_live_attempt(&mut g);
+        if let Some(call_id) = abort_call {
+            if let Some(call) = g.call.as_mut() {
+                call.same_doc_start = None;
+                call.same_doc_candidate = None;
+                call.same_doc_read_token = None;
+            }
+            if let Some(attempt) = g.attempt.as_mut() {
+                if matches!(
+                    attempt.state,
+                    AttemptState::Held(cid) | AttemptState::Bound(cid) if cid == call_id
+                ) {
+                    cancel_attempt(attempt);
+                }
+            }
+            clear_read_for_call(&mut g, call_id);
+            settle_active(
+                &mut g,
+                NavOutcome::Aborted("navigation replaced".to_string()),
+            );
+        }
+        // The old document stays the page until this navigation commits, so its
+        // context stays known; `apply_commit_effect` drops it.
+        g.read = None;
+        g.last_error = None;
+        g.started_count = g.started_count.wrapping_add(1);
+        let epoch = g.context_epoch;
+        g.attempt = Some(new_attempt(
+            loader,
+            Some(frame_id.to_string()),
+            url.to_string(),
+            next_state,
+            epoch,
+        ));
+        self.cv.notify_all();
+        effects
+    }
+
+    fn on_request_paused(&self, frame_id: &str, url: &str) -> NavEffects {
+        let mut g = self.inner.lock().expect("nav");
+        if g.closed {
+            return NavEffects::default();
+        }
+        let main_matches = g.main_frame.is_none()
+            || frame_id.is_empty()
+            || g.main_frame.as_deref() == Some(frame_id);
+        if main_matches {
+            if let Some(call) = g.call.as_mut().filter(|call| {
+                call.fence_seen && call.ticket_deferred && call.requested_url == url
+            }) {
+                call.ticket_released = true;
+                self.cv.notify_all();
+            }
+        }
+        NavEffects::default()
+    }
+
+    fn on_frame_navigated(
+        &self,
+        frame_id: &str,
+        loader_id: &str,
+        url: &str,
+        parent_id: Option<&str>,
+        _now: Instant,
+    ) -> NavEffects {
+        let mut effects = NavEffects::default();
+        if parent_id.is_some() || frame_id.is_empty() {
+            return effects;
+        }
+        let mut g = self.inner.lock().expect("nav");
+        if g.closed {
+            return effects;
+        }
+        if g.main_frame.is_none() {
+            g.main_frame = Some(frame_id.to_string());
+            effects.main_frame_id = Some(frame_id.to_string());
+        } else if g.main_frame.as_deref() != Some(frame_id) {
+            return effects;
+        }
+        let loader = loader_id.to_string();
+        let frame = frame_id.to_string();
+        let raw = url.to_string();
+        if g.attempt.is_none()
+            && !loader.is_empty()
+            && g.document
+                .as_ref()
+                .is_some_and(|doc| doc.loader_id.as_deref() == Some(loader.as_str()))
+        {
+            self.cv.notify_all();
+            return effects;
+        }
+        let existing = g.attempt.take();
+        if let Some(mut attempt) = existing {
+            let same = if attempt.loader_id.is_empty() && loader.is_empty() {
+                true
+            } else {
+                same_loader(&attempt.loader_id, &loader)
+            };
+            if matches!(attempt.state, AttemptState::Cancelled) {
+                if same {
+                    g.attempt = Some(attempt);
+                    self.cv.notify_all();
+                    return effects;
+                }
+            } else if same {
+                if attempt.finished || attempt.failure_handled || attempt.failure.is_some() {
+                    g.attempt = Some(attempt);
+                    self.cv.notify_all();
+                    return effects;
+                }
+                match attempt.state {
+                    AttemptState::Held(_) => {
+                        record_commit_evidence(
+                            &mut attempt,
+                            &raw,
+                            Some(frame.clone()),
+                            &loader,
+                        );
+                        g.attempt = Some(attempt);
+                        self.cv.notify_all();
+                        return effects;
+                    }
+                    AttemptState::Bound(_) | AttemptState::Renderer => {
+                        if attempt.committed_applied {
+                            g.attempt = Some(attempt);
+                            self.cv.notify_all();
+                            return effects;
+                        }
+                        record_commit_evidence(
+                            &mut attempt,
+                            &raw,
+                            Some(frame.clone()),
+                            &loader,
+                        );
+                        if attempt.error_page {
+                            flush_attempt(&mut g, attempt, &mut effects);
+                            self.cv.notify_all();
+                            return effects;
+                        }
+                        apply_commit_effect(&mut g, &mut attempt, &mut effects);
+                        flush_attempt(&mut g, attempt, &mut effects);
+                        self.cv.notify_all();
+                        return effects;
+                    }
+                    AttemptState::Cancelled => {}
+                }
+            } else {
+                let active_call = |g: &NavInner, cid: u64| {
+                    g.call.as_ref().is_some_and(|call| {
+                        call.id == cid && call.fence_seen && call.slot.get().is_none()
+                    })
+                };
+                match attempt.state {
+                    AttemptState::Held(cid) if active_call(&g, cid) => {
+                        g.attempt = Some(attempt);
+                        self.cv.notify_all();
+                        return effects;
+                    }
+                    AttemptState::Bound(cid) if active_call(&g, cid) => {
+                        g.attempt = Some(attempt);
+                        self.cv.notify_all();
+                        return effects;
+                    }
+                    AttemptState::Renderer if !attempt.finished => {
+                        let call_wants_commit = g.call.as_ref().is_some_and(|call| {
+                            call.fence_seen
+                                && call.slot.get().is_none()
+                                && call.reply_loader.is_none()
+                                && !call.reply_no_id
+                                && call.requested_url == raw
+                        });
+                        if !call_wants_commit {
+                            g.attempt = Some(attempt);
+                            self.cv.notify_all();
+                            return effects;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut create_held = None;
+        let mut retire_call = false;
+        let call_state = g
+            .call
+            .as_ref()
+            .filter(|call| call.fence_seen && call.slot.get().is_none())
+            .map(|call| {
+                (
+                    call.id,
+                    call.reply_no_id,
+                    call.reply_loader.as_deref().map(str::to_string),
+                )
+            });
+        if let Some((call_id, reply_no_id, reply_loader)) = call_state {
+            if reply_no_id {
+                retire_call = true;
+            } else if reply_loader.is_some() {
+                if reply_loader.as_deref() == Some(loader.as_str()) {
+                    create_held = Some(call_id);
+                } else {
+                    self.cv.notify_all();
+                    return effects;
+                }
+            } else {
+                if let Some(call) = g.call.as_mut() {
+                    call.same_doc_start = None;
+                    call.same_doc_candidate = None;
+                    call.same_doc_read_token = None;
+                }
+                clear_read_for_call(&mut g, call_id);
+                create_held = Some(call_id);
+            }
+        }
+        if retire_call {
+            if let Some(call_id) = g.call.as_ref().map(|call| call.id) {
+                if let Some(call) = g.call.as_mut() {
+                    call.same_doc_start = None;
+                    call.same_doc_candidate = None;
+                    call.same_doc_read_token = None;
+                }
+                cancel_attempt_for_call(&mut g, call_id);
+                clear_read_for_call(&mut g, call_id);
+            }
+            settle_active(
+                &mut g,
+                NavOutcome::Aborted("navigation replaced".to_string()),
+            );
+        }
+        if let Some(call_id) = create_held {
+            invalidate_context(&mut g);
+            g.read = None;
+            g.last_error = None;
+            let started_url = g
+                .call
+                .as_ref()
+                .map(|call| call.requested_url.clone())
+                .unwrap_or_else(|| raw.clone());
+            let mut attempt = new_attempt(
+                loader.clone(),
+                Some(frame.clone()),
+                started_url,
+                AttemptState::Held(call_id),
+                // Already dropped above: a context seen from here on is new.
+                g.context_epoch.wrapping_sub(1),
+            );
+            record_commit_evidence(&mut attempt, &raw, Some(frame.clone()), &loader);
+            g.started_count = g.started_count.wrapping_add(1);
+            g.attempt = Some(attempt);
+            self.cv.notify_all();
+            return effects;
+        }
+        invalidate_context(&mut g);
+        g.read = None;
+        g.last_error = None;
+        let mut attempt = new_attempt(
+            loader.clone(),
+            Some(frame.clone()),
+            raw.clone(),
+            AttemptState::Renderer,
+            g.context_epoch.wrapping_sub(1),
+        );
+        record_commit_evidence(&mut attempt, &raw, Some(frame.clone()), &loader);
+        g.started_count = g.started_count.wrapping_add(1);
+        apply_commit_effect(&mut g, &mut attempt, &mut effects);
+        flush_attempt(&mut g, attempt, &mut effects);
+        self.cv.notify_all();
+        effects
+    }
+
+    fn on_lifecycle_event(
+        &self,
+        frame_id: &str,
+        loader_id: &str,
+        name: &str,
+        _now: Instant,
+    ) -> NavEffects {
+        let mut effects = NavEffects::default();
+        if name != "load" {
+            return effects;
+        }
+        let mut g = self.inner.lock().expect("nav");
+        if g.closed {
+            return effects;
+        }
+        if g.main_frame.as_deref() != Some(frame_id) {
+            return effects;
+        }
+        if let Some(live) = g.live.as_mut() {
+            if same_loader(&live.loader_id, loader_id) {
+                live.loaded_seen = true;
+            }
+        }
+        let retire = g.call.as_ref().is_some_and(|call| {
+            call.fence_seen && call.reply_no_id && call.same_doc_start.is_none()
+        });
+        if retire {
+            let call_id = g.call.as_ref().map(|call| call.id).expect("call");
+            retire_no_id(&mut g, call_id, "no-loader reply without matching start", &mut effects);
+            self.cv.notify_all();
+            return effects;
+        }
+        let Some(mut attempt) = g.attempt.take() else {
+            self.cv.notify_all();
+            return effects;
+        };
+        if matches!(attempt.state, AttemptState::Cancelled)
+            || attempt.finished
+            || attempt.loader_id.is_empty()
+            || !same_loader(&attempt.loader_id, loader_id)
+            || attempt.loaded_seen
+        {
+            g.attempt = Some(attempt);
+            self.cv.notify_all();
+            return effects;
+        }
+        attempt.loaded_seen = true;
+        flush_attempt(&mut g, attempt, &mut effects);
+        self.cv.notify_all();
+        effects
+    }
+
+    /// `Page.frameStoppedLoading` of the main frame: nothing is loading any more.
+    ///
+    /// A renderer navigation that has not committed by now (204, download,
+    /// cancelled link) never will, so the document it left in place becomes
+    /// current again. A committed document that stopped without its `load` event
+    /// (`stopLoading()`) is finished as it stands, like stock WebView. Explicit
+    /// uncommitted loads end through their own reply instead.
+    fn on_frame_stopped_loading(&self, frame_id: &str) -> NavEffects {
+        let mut effects = NavEffects::default();
+        let mut g = self.inner.lock().expect("nav");
+        if g.closed || g.main_frame.as_deref() != Some(frame_id) {
+            return effects;
+        }
+        if let Some(live) = g.live.as_mut() {
+            live.loaded_seen = true;
+        }
+        let uncommitted_renderer = g.attempt.as_ref().is_some_and(|attempt| {
+            attempt.state == AttemptState::Renderer
+                && !attempt.committed
+                && attempt.failure.is_none()
+                && !attempt.failure_handled
+        });
+        if uncommitted_renderer {
+            g.attempt = None;
+            restore_live_attempt(&mut g, &mut effects);
+        } else if let Some(mut attempt) = g.attempt.take() {
+            if attempt.committed && !attempt.finished {
+                attempt.loaded_seen = true;
+            }
+            flush_attempt(&mut g, attempt, &mut effects);
+        }
+        self.cv.notify_all();
+        effects
+    }
+
+    /// `Page.navigatedWithinDocument`: always moves the document URL, completes
+    /// an explicit fragment load whose own start named this URL, and reports an
+    /// unprompted change of a loaded page. Only a change of the fragment alone
+    /// finishes, as in Chromium's `isPrimaryMainFrameFragmentNavigation`; any
+    /// other History API route is a `RouteChanged`.
+    fn on_navigated_within_document(
+        &self,
+        frame_id: &str,
+        url: &str,
+        _now: Instant,
+    ) -> NavEffects {
+        let mut effects = NavEffects::default();
+        let mut g = self.inner.lock().expect("nav");
+        if g.closed {
+            return effects;
+        }
+        if g.main_frame.as_deref() != Some(frame_id) {
+            return effects;
+        }
+        let had_call = g.call.is_some();
+        let doc_id = g.document.as_ref().map(|doc| doc.id);
+        let mut retire_call = false;
+        if let Some(call) = g.call.as_mut() {
+            if call.fence_seen && call.reply_loader.is_none() {
+                let origin_ok =
+                    call.origin_doc_id.is_some() && call.origin_doc_id == doc_id;
+                let exact = origin_ok && call.same_doc_start.as_deref() == Some(url);
+                if call.reply_no_id && call.same_doc_start.is_none() && !origin_ok {
+                    retire_call = true;
+                } else if exact && call.same_doc_candidate.is_none() {
+                    call.same_doc_candidate = Some(url.to_string());
+                }
+            }
+        }
+        if retire_call {
+            if let Some(call_id) = g.call.as_ref().map(|call| call.id) {
+                retire_no_id(&mut g, call_id, "no-loader reply without matching start", &mut effects);
+            }
+        }
+        let suppressed_doc = match g.attempt.as_ref() {
+            Some(attempt) if attempt.state != AttemptState::Cancelled => {
+                attempt.error_page || attempt.failure.is_some()
+            }
+            _ => g.last_error.is_some(),
+        };
+        let mut is_fragment = false;
+        if !suppressed_doc {
+            if let Some(doc) = g.document.as_mut() {
+                is_fragment = without_fragment(&doc.engine_url) == without_fragment(url);
+                doc.engine_url = url.to_string();
+                doc.url = url.to_string();
+                effects.doc_url = Some(url.to_string());
+            }
+        }
+        start_pending_reads(&mut g, &mut effects);
+        if !had_call && g.call.is_none() && !suppressed_doc {
+            let doc = g
+                .document
+                .as_ref()
+                .filter(|doc| doc.loaded)
+                .map(|doc| (doc.url.clone(), doc.title.clone(), doc.loader_id.clone()));
+            if let Some((doc_url, title, doc_loader)) = doc {
+                let attempt_ok = match g.attempt.as_ref() {
+                    None => true,
+                    Some(attempt) => {
+                        if matches!(attempt.state, AttemptState::Cancelled) {
+                            false
+                        } else {
+                            let loader_ok = if attempt.loader_id.is_empty() {
+                                doc_loader.is_none()
+                            } else {
+                                doc_loader.as_deref() == Some(attempt.loader_id.as_str())
+                            };
+                            attempt.finished
+                                && attempt.committed_applied
+                                && !attempt.error_page
+                                && attempt.failure.is_none()
+                                && !attempt.failure_handled
+                                && loader_ok
+                        }
+                    }
+                };
+                if attempt_ok && is_fragment {
+                    effects.push_event(ViewEvent::NavigationFinished {
+                        url: doc_url,
+                        title,
+                        can_go_back: false,
+                        can_go_forward: false,
+                    });
+                } else if attempt_ok {
+                    effects.push_event(ViewEvent::RouteChanged {
+                        url: doc_url,
+                        title,
+                    });
+                }
+            }
+        }
+        self.cv.notify_all();
+        effects
+    }
+
+    fn on_loading_failed(
+        &self,
+        frame_id: Option<&str>,
+        loader_id: Option<&str>,
+        error_text: &str,
+        canceled: bool,
+        _now: Instant,
+    ) -> NavEffects {
+        let mut effects = NavEffects::default();
+        if canceled || error_text.to_ascii_lowercase().contains("err_aborted") {
+            return effects;
+        }
+        let frame = frame_id.filter(|id| !id.is_empty());
+        let loader = loader_id.filter(|id| !id.is_empty());
+        let mut g = self.inner.lock().expect("nav");
+        if g.closed {
+            return effects;
+        }
+        if let Some(id) = frame {
+            if g.main_frame.as_deref() != Some(id) {
+                return effects;
+            }
+        }
+        let mut matched = false;
+        if let Some(mut attempt) = g.attempt.take() {
+            if matches!(attempt.state, AttemptState::Cancelled)
+                || attempt.finished
+                || attempt.failure.is_some()
+                || attempt.failure_handled
+            {
+                g.attempt = Some(attempt);
+            } else {
+                let frame_ok = frame.is_none() || g.main_frame.as_deref() == frame;
+                let loader_ok = loader.is_none()
+                    || loader.is_some_and(|id| same_loader(&attempt.loader_id, id));
+                if frame_ok && loader_ok {
+                    matched = true;
+                    attempt.failure = Some(if error_text.is_empty() {
+                        "Page.loadingFailed".to_string()
+                    } else {
+                        error_text.to_string()
+                    });
+                    flush_attempt(&mut g, attempt, &mut effects);
+                } else {
+                    g.attempt = Some(attempt);
+                }
+            }
+        }
+        if !matched {
+            let loader_matches_current = match loader {
+                None => true,
+                Some(id) => match g.attempt.as_ref() {
+                    Some(attempt) => same_loader(&attempt.loader_id, id),
+                    None => true,
+                },
+            };
+            let main_evidence = (frame.is_none() || g.main_frame.as_deref() == frame)
+                && loader_matches_current;
+            let retire = main_evidence
+                && g.call.as_ref().is_some_and(|call| {
+                    call.fence_seen && call.reply_no_id && call.same_doc_start.is_none()
+                });
+            if retire {
+                if let Some(call_id) = g.call.as_ref().map(|call| call.id) {
+                    retire_no_id(&mut g, call_id, "unrelated failure", &mut effects);
+                }
+            }
+        }
+        self.cv.notify_all();
+        effects
+    }
+
+    fn on_context_created(
+        &self,
+        id: i64,
+        frame_id: &str,
+        is_default: bool,
+        _now: Instant,
+    ) -> NavEffects {
+        let mut effects = NavEffects::default();
+        let mut g = self.inner.lock().expect("nav");
+        if g.closed {
+            return effects;
+        }
+        if is_default && g.main_frame.as_deref() == Some(frame_id) {
+            if g.main_context != Some(id) {
+                g.main_context = Some(id);
+                g.context_epoch = g.context_epoch.wrapping_add(1);
+            }
+            start_pending_reads(&mut g, &mut effects);
+            self.cv.notify_all();
+        }
+        effects
+    }
+
+    fn on_context_destroyed(&self, id: i64) -> NavEffects {
+        let mut g = self.inner.lock().expect("nav");
+        if g.main_context == Some(id) {
+            g.main_context = None;
+            g.context_epoch = g.context_epoch.wrapping_add(1);
+        }
+        self.cv.notify_all();
+        NavEffects::default()
+    }
+
+    fn on_contexts_cleared(&self) -> NavEffects {
+        let mut g = self.inner.lock().expect("nav");
+        g.main_context = None;
+        g.context_epoch = g.context_epoch.wrapping_add(1);
+        self.cv.notify_all();
+        NavEffects::default()
+    }
+
+    fn apply_read(
+        &self,
+        token: u64,
+        result: std::result::Result<Value, String>,
+        _now: Instant,
+    ) -> NavEffects {
+        let mut effects = NavEffects::default();
+        let mut g = self.inner.lock().expect("nav");
+        if g.closed {
+            return effects;
+        }
+        if g.read.as_ref().map(|read| read.token) != Some(token) {
+            self.cv.notify_all();
+            return effects;
+        }
+        let read = g.read.take().expect("read");
+        let context_ok =
+            g.main_context == Some(read.context_id) && g.context_epoch == read.context_epoch;
+        match read.kind {
+            ReadKind::Load { loader, doc_id } => {
+                let ownership = match g.attempt.as_ref() {
+                    Some(attempt)
+                        if !matches!(attempt.state, AttemptState::Cancelled)
+                            && !attempt.finished
+                            && same_loader(&attempt.loader_id, &loader)
+                            && attempt.committed_applied
+                            && !attempt.error_page
+                            && attempt.failure.is_none()
+                            && !attempt.failure_handled =>
+                    {
+                        let state_ok = match attempt.state {
+                            AttemptState::Bound(call_id) => {
+                                g.call.as_ref().is_some_and(|call| {
+                                    call.id == call_id
+                                        && call.slot.get().is_none()
+                                        && call.reply_loader.as_deref()
+                                            == Some(attempt.loader_id.as_str())
+                                })
+                            }
+                            AttemptState::Renderer => g.call.is_none(),
+                            _ => false,
+                        };
+                        let doc_ok = g.document.as_ref().is_some_and(|doc| {
+                            doc.id == doc_id
+                                && doc.loader_id.as_deref() == Some(loader.as_str())
+                        });
+                        state_ok && doc_ok
+                    }
+                    _ => false,
+                };
+                if !context_ok {
+                    fail_current_read_attempt(
+                        &mut g,
+                        &loader,
+                        "document execution context is no longer current".to_string(),
+                        &mut effects,
+                    );
+                    self.cv.notify_all();
+                    return effects;
+                }
+                if !ownership {
+                    self.cv.notify_all();
+                    return effects;
+                }
+                let parsed = result.ok().and_then(|value| {
+                    let u = value.pointer("/result/value/u")?.as_str()?.to_string();
+                    let t = value.pointer("/result/value/t")?.as_str()?.to_string();
+                    Some((u, t))
+                });
+                let Some((raw_u, title)) = parsed else {
+                    fail_current_read_attempt(
+                        &mut g,
+                        &loader,
+                        "document read failed".to_string(),
+                        &mut effects,
+                    );
+                    self.cv.notify_all();
+                    return effects;
+                };
+                let Some(mut attempt) = g.attempt.take() else {
+                    self.cv.notify_all();
+                    return effects;
+                };
+                let still_current = !matches!(attempt.state, AttemptState::Cancelled)
+                    && !attempt.finished
+                    && same_loader(&attempt.loader_id, &loader)
+                    && g.document.as_ref().is_some_and(|doc| {
+                        doc.id == doc_id && doc.loader_id.as_deref() == Some(loader.as_str())
+                    });
+                if !still_current {
+                    g.attempt = Some(attempt);
+                    self.cv.notify_all();
+                    return effects;
+                }
+                let base = attempt.base_override.clone();
+                let final_url = effective_url(&raw_u, base.as_deref());
+                let bound_call = bound_to_call(&g, &attempt);
+                let renderer = attempt.state == AttemptState::Renderer;
+                if let Some(doc) = g.document.as_mut() {
+                    doc.url = final_url.clone();
+                    doc.engine_url = raw_u;
+                    doc.title = title.clone();
+                    doc.loaded = true;
+                }
+                g.last_error = None;
+                g.finished_count = g.finished_count.wrapping_add(1);
+                effects.doc_url = Some(final_url.clone());
+                attempt.finished = true;
+                attempt.base_override = None;
+                attempt.raw_commit_url = None;
+                attempt.started_url = String::new();
+                attempt.failure = None;
+                attempt.frame_id = None;
+                g.attempt = Some(attempt);
+                if bound_call {
+                    inner_loaded_and_finish(&mut g, &mut effects, final_url, title);
+                } else if renderer {
+                    effects.push_event(ViewEvent::NavigationFinished {
+                        url: final_url,
+                        title,
+                        can_go_back: false,
+                        can_go_forward: false,
+                    });
+                }
+            }
+            ReadKind::SameDocument {
+                call_id,
+                url,
+                doc_id,
+            } => {
+                let no_live_attempt = g
+                    .attempt
+                    .as_ref()
+                    .is_none_or(|attempt| matches!(attempt.state, AttemptState::Cancelled));
+                let ownership = no_live_attempt
+                    && g.call.as_ref().is_some_and(|call| {
+                        call.id == call_id
+                            && call.slot.get().is_none()
+                            && call.fence_seen
+                            && call.reply_no_id
+                            && call.reply_loader.is_none()
+                            && call.same_doc_candidate.as_deref() == Some(url.as_str())
+                            && call.same_doc_read_token == Some(token)
+                            && call.origin_doc_id == Some(doc_id)
+                    })
+                    && g.document.as_ref().is_some_and(|doc| doc.id == doc_id);
+                if !ownership {
+                    self.cv.notify_all();
+                    return effects;
+                }
+                if !context_ok {
+                    settle_active(
+                        &mut g,
+                        NavOutcome::Failed {
+                            code: code::NAVIGATION_FAILED.to_string(),
+                            message: format!(
+                                "{url}: document execution context is no longer current"
+                            ),
+                        },
+                    );
+                    self.cv.notify_all();
+                    return effects;
+                }
+                let parsed = result.ok().and_then(|value| {
+                    let t = value.pointer("/result/value/t")?.as_str()?.to_string();
+                    Some(t)
+                });
+                let Some(title) = parsed else {
+                    settle_active(
+                        &mut g,
+                        NavOutcome::Failed {
+                            code: code::NAVIGATION_FAILED.to_string(),
+                            message: format!("{url}: document read failed"),
+                        },
+                    );
+                    restore_live_attempt(&mut g, &mut effects);
+                    self.cv.notify_all();
+                    return effects;
+                };
+                if let Some(doc) = g.document.as_mut() {
+                    doc.url = url.clone();
+                    doc.engine_url = url.clone();
+                    doc.title = title.clone();
+                    doc.loaded = true;
+                }
+                g.last_error = None;
+                g.finished_count = g.finished_count.wrapping_add(1);
+                effects.doc_url = Some(url.clone());
+                inner_loaded_and_finish(&mut g, &mut effects, url, title);
+                restore_live_attempt(&mut g, &mut effects);
+            }
+        }
+        self.cv.notify_all();
+        effects
     }
 }
+fn inner_loaded_and_finish(
+    g: &mut NavInner,
+    effects: &mut NavEffects,
+    url: String,
+    title: String,
+) {
+    settle_active(
+        g,
+        NavOutcome::Loaded {
+            url: url.clone(),
+            title: title.clone(),
+        },
+    );
+    effects.push_event(ViewEvent::NavigationFinished {
+        url,
+        title,
+        can_go_back: false,
+        can_go_forward: false,
+    });
+}
+
 
 struct NavOrder {
     next_ticket: u64,
@@ -591,6 +2638,8 @@ struct PopupCorrelator {
     cancelled: VecDeque<String>,
     ready: VecDeque<ViewEvent>,
     evicted: VecDeque<String>,
+    quarantines: HashMap<String, Instant>,
+    quarantine_overflow: Option<Instant>,
     next_order: u64,
 }
 
@@ -608,8 +2657,58 @@ impl PopupCorrelator {
             cancelled: VecDeque::new(),
             ready: VecDeque::new(),
             evicted: VecDeque::new(),
+            quarantines: HashMap::new(),
+            quarantine_overflow: None,
             next_order: 0,
         }
+    }
+
+    fn expire_quarantines(&mut self, now: Instant) {
+        self.quarantines.retain(|_, deadline| *deadline > now);
+        if self.quarantine_overflow.is_some_and(|deadline| deadline <= now) {
+            self.quarantine_overflow = None;
+        }
+    }
+
+    fn is_quarantined(&mut self, opener: &str, now: Instant) -> bool {
+        self.expire_quarantines(now);
+        self.quarantines
+            .get(opener)
+            .is_some_and(|deadline| *deadline > now)
+            || self
+                .quarantine_overflow
+                .is_some_and(|deadline| deadline > now)
+    }
+
+    fn mark_opener_ambiguous(&mut self, opener: &str) {
+        for open in self.opens.iter_mut() {
+            if open.opener == opener {
+                open.ambiguous = true;
+            }
+        }
+        for popup in self.pending.iter_mut() {
+            if popup.opener == opener && !concrete_popup_url(&popup.info_url) {
+                popup.ambiguous = true;
+            }
+        }
+    }
+
+    fn quarantine(&mut self, opener: &str, now: Instant) {
+        self.expire_quarantines(now);
+        let deadline = now + POPUP_MATCH_TIMEOUT;
+        if let Some(existing) = self.quarantines.get_mut(opener) {
+            if *existing < deadline {
+                *existing = deadline;
+            }
+        } else if self.quarantines.len() < MAX_POPUP_RETAINED {
+            self.quarantines.insert(opener.to_string(), deadline);
+        } else {
+            self.quarantine_overflow = Some(
+                self.quarantine_overflow
+                    .map_or(deadline, |existing| existing.max(deadline)),
+            );
+        }
+        self.mark_opener_ambiguous(opener);
     }
 
     fn record_expired(&mut self, url: &str, opener: &str, now: Instant) {
@@ -628,6 +2727,9 @@ impl PopupCorrelator {
     }
 
     fn finalize_unmatched(&mut self, popup: PendingPopup, now: Instant) {
+        if !concrete_popup_url(&popup.info_url) {
+            self.quarantine(&popup.opener, now);
+        }
         self.record_expired(&popup.info_url, &popup.opener, now);
         self.ready.push_back(Self::new_window_event(
             popup.target_id,
@@ -638,6 +2740,7 @@ impl PopupCorrelator {
     }
 
     fn expire(&mut self, now: Instant) {
+        self.expire_quarantines(now);
         while self.opens.front().is_some_and(|open| open.deadline <= now) {
             self.opens.pop_front();
         }
@@ -658,7 +2761,8 @@ impl PopupCorrelator {
         }
     }
 
-    fn pair(&mut self, _now: Instant) {
+    fn pair(&mut self, now: Instant) {
+        self.expire(now);
         loop {
             if self.opens.iter().any(|open| open.after_expired) {
                 self.opens.retain(|open| !open.after_expired);
@@ -800,6 +2904,7 @@ impl PopupCorrelator {
 
     fn on_window_open_from(&mut self, opener: &str, url: String, gesture: bool, now: Instant) {
         self.expire(now);
+        let quarantined = self.is_quarantined(opener, now);
         let mut after_expired = false;
         if concrete_popup_url(&url) {
             if let Some(pos) = self.expired.iter().position(|expired| {
@@ -818,7 +2923,7 @@ impl PopupCorrelator {
             deadline: now + POPUP_MATCH_TIMEOUT,
             order,
             after_expired,
-            ambiguous: false,
+            ambiguous: quarantined,
         });
         while self.opens.len() > MAX_POPUP_QUEUE {
             self.opens.pop_front();
@@ -836,6 +2941,8 @@ impl PopupCorrelator {
             return;
         }
         self.expire(now);
+        let ambiguous =
+            !concrete_popup_url(&info_url) && self.is_quarantined(opener, now);
         let order = self.next_order;
         self.next_order += 1;
         self.pending.push_back(PendingPopup {
@@ -844,10 +2951,13 @@ impl PopupCorrelator {
             info_url,
             deadline: now + POPUP_MATCH_TIMEOUT,
             order,
-            ambiguous: false,
+            ambiguous,
         });
         while self.pending.len() > MAX_POPUP_QUEUE {
             if let Some(evicted) = self.pending.pop_front() {
+                if !concrete_popup_url(&evicted.info_url) {
+                    self.quarantine(&evicted.opener, now);
+                }
                 self.evicted.push_back(evicted.target_id);
             }
         }
@@ -855,13 +2965,18 @@ impl PopupCorrelator {
     }
 
     fn cancel(&mut self, target_id: &str, now: Instant) {
+        self.expire(now);
         let pending = self
             .pending
             .iter()
             .find(|popup| popup.target_id == target_id)
             .map(|popup| (popup.info_url.clone(), popup.opener.clone()));
         if let Some((url, opener)) = pending {
-            self.record_expired(&url, &opener, now);
+            if concrete_popup_url(&url) {
+                self.record_expired(&url, &opener, now);
+            } else {
+                self.quarantine(&opener, now);
+            }
         } else if let Some((url, opener)) = self.ready.iter().find_map(|event| match event {
             ViewEvent::NewWindow {
                 target_id: id, url, ..
@@ -906,7 +3021,6 @@ impl PopupCorrelator {
     }
 
     fn flush(&mut self, now: Instant) -> Vec<ViewEvent> {
-        self.pair(now);
         self.expire(now);
         self.pair(now);
         let mut out: Vec<ViewEvent> = self.ready.drain(..).collect();
@@ -936,6 +3050,9 @@ impl PopupCorrelator {
     }
 }
 
+/// The `navigation.failed` code of a load the engine or the app aborted.
+pub const ERR_ABORTED: &str = "ERR_ABORTED";
+
 /// One derived event, produced by [`View::pump_once`] and sent to the guest by
 /// the connection that owns the view.
 #[derive(Debug, Clone, PartialEq)]
@@ -958,10 +3075,18 @@ pub enum ViewEvent {
         can_go_back: bool,
         can_go_forward: bool,
     },
+    /// `code` [`ERR_ABORTED`] is an aborted load, which stock reports as a
+    /// finish without an error.
     NavigationFailed {
         url: String,
         code: String,
         message: String,
+    },
+    /// The History API moved a loaded document to another route. Stock changes
+    /// `getUrl()` for it but does not call `onPageFinished`.
+    RouteChanged {
+        url: String,
+        title: String,
     },
     RenderInvalidated {
         reason: String,
@@ -1142,6 +3267,19 @@ pub(crate) enum LoadOutcome {
     Aborted(String),
 }
 
+fn map_load_outcome(outcome: Result<LoadOutcome>) -> Result<Value> {
+    match outcome? {
+        LoadOutcome::Loaded(value) => Ok(value),
+        LoadOutcome::Aborted(message) => Err(Error::proto(code::NAVIGATION_ABORTED, message)),
+    }
+}
+
+struct PendingNavigation {
+    call: NavCall,
+    t0: Instant,
+    deadline: Instant,
+}
+
 /// One target = one WebView instance.
 pub struct View {
     /// The guest's id for this view (`render {view}`); unique per session only.
@@ -1182,7 +3320,6 @@ pub struct View {
     frame_urls: Mutex<HashMap<String, String>>,
     user_agent: Mutex<Option<String>>,
     main_url: Mutex<String>,
-    base_url: Mutex<Option<String>>,
     deferred_url: Mutex<Option<String>>,
     popups: Mutex<PopupCorrelator>,
     /// The newest painted frame (see [`Frames`]).
@@ -1298,7 +3435,6 @@ impl View {
             frame_urls: Mutex::new(HashMap::new()),
             user_agent: Mutex::new(None),
             main_url: Mutex::new(String::new()),
-            base_url: Mutex::new(None),
             deferred_url: Mutex::new(deferred_url),
             popups: Mutex::new(PopupCorrelator::new()),
             frames: Frames::default(),
@@ -1313,9 +3449,95 @@ impl View {
         view
     }
 
+    fn seed_frame_tree(&self) {
+        let Ok(res) = self.call("Page.getFrameTree", json!({}), self.browser.call_timeout) else {
+            return;
+        };
+        let Some(tree) = res.get("frameTree") else {
+            return;
+        };
+        fn collect(
+            node: &Value,
+            root_id: &mut Option<String>,
+            root_loader: &mut Option<String>,
+            root_url: &mut String,
+            ids: &mut std::collections::HashSet<String>,
+            urls: &mut HashMap<String, String>,
+        ) {
+            let Some(frame) = node.get("frame") else {
+                return;
+            };
+            let id = frame["id"].as_str().filter(|id| !id.is_empty());
+            let url = frame["url"].as_str().unwrap_or("");
+            let parent = frame
+                .get("parentId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty());
+            if let Some(id) = id {
+                ids.insert(id.to_string());
+                urls.insert(id.to_string(), url.to_string());
+                if parent.is_none() && root_id.is_none() {
+                    *root_id = Some(id.to_string());
+                    *root_loader = frame["loaderId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string);
+                    *root_url = url.to_string();
+                }
+            }
+            if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
+                for child in children {
+                    collect(child, root_id, root_loader, root_url, ids, urls);
+                }
+            }
+        }
+        let mut root_id = None;
+        let mut root_loader = None;
+        let mut root_url = String::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut urls = HashMap::new();
+        collect(
+            tree,
+            &mut root_id,
+            &mut root_loader,
+            &mut root_url,
+            &mut ids,
+            &mut urls,
+        );
+        let Some(root_id) = root_id else {
+            return;
+        };
+        {
+            let mut main = self.main_frame.lock().expect("main frame");
+            if main.is_none() {
+                *main = Some(root_id.clone());
+            } else if main.as_deref() != Some(root_id.as_str()) {
+                return;
+            }
+        }
+        *self.main_url.lock().expect("main url") = root_url.clone();
+        {
+            let mut frame_ids = self.frame_ids.lock().expect("frame ids");
+            for id in ids {
+                frame_ids.insert(id);
+            }
+        }
+        {
+            let mut frame_urls = self.frame_urls.lock().expect("frame urls");
+            frame_urls.clear();
+            for (id, url) in urls {
+                frame_urls.insert(id, url);
+            }
+        }
+        self.nav
+            .seed_frame(&root_id, root_loader.as_deref(), &root_url);
+        self.refresh_fetch_patterns();
+    }
+
     pub fn finish_deferred_init(&self) -> Result<()> {
         self.set_viewport(self.viewport())?;
         self.apply_fetch_patterns()?;
+        self.seed_frame_tree();
         Ok(())
     }
 
@@ -1361,7 +3583,6 @@ impl View {
             frame_urls: Mutex::new(HashMap::new()),
             user_agent: Mutex::new(None),
             main_url: Mutex::new(String::new()),
-            base_url: Mutex::new(None),
             deferred_url: Mutex::new(None),
             popups: Mutex::new(PopupCorrelator::new()),
             frames: Frames::default(),
@@ -1375,6 +3596,7 @@ impl View {
         }
         for (method, params) in [
             ("Page.enable", json!({})),
+            ("Page.setLifecycleEventsEnabled", json!({"enabled": true})),
             ("Runtime.enable", json!({})),
             ("DOM.enable", json!({})),
             ("Accessibility.enable", json!({})),
@@ -1384,6 +3606,7 @@ impl View {
         }
         view.apply_fetch_patterns()?;
         view.set_viewport(viewport)?;
+        view.seed_frame_tree();
         let res = view.call(
             "Page.addScriptToEvaluateOnNewDocument",
             json!({"runImmediately": true, "source": POPUP_BLOCK_SOURCE}),
@@ -1490,6 +3713,7 @@ impl View {
     pub(crate) fn install_deferred_view(&self) -> Result<()> {
         for (method, params) in [
             ("Page.enable", json!({})),
+            ("Page.setLifecycleEventsEnabled", json!({"enabled": true})),
             ("Runtime.enable", json!({})),
             ("DOM.enable", json!({})),
             ("Accessibility.enable", json!({})),
@@ -1773,26 +3997,38 @@ impl View {
 
     pub(crate) fn load_url_with_ticket(&self, url: &str, ticket: u64) -> Result<LoadOutcome> {
         let wait = self.run_navigation_ticket(ticket, || self.begin_navigation(url, None))?;
-        self.finish_navigation(wait, url)
+        self.finish_navigation(wait)
     }
 
     pub fn load_url(&self, url: &str) -> Result<Value> {
         let ticket = self.reserve_navigation_ticket();
-        match self.load_url_with_ticket(url, ticket)? {
-            LoadOutcome::Loaded(value) => Ok(value),
-            LoadOutcome::Aborted(message) => {
-                Err(Error::proto(code::NAVIGATION_FAILED, message))
-            }
+        map_load_outcome(self.load_url_with_ticket(url, ticket))
+    }
+
+    fn fetch_pauses_navigation(&self, url: &str) -> bool {
+        if self.intercept_all.load(Ordering::SeqCst) {
+            return true;
         }
+        if url.starts_with("file://") || url.starts_with("content://") {
+            return true;
+        }
+        let settings = self.engine_settings.lock().expect("engine settings");
+        let block_loads = settings.block_network_loads;
+        let mode = settings.mixed_content_mode;
+        drop(settings);
+        if block_loads && (url.starts_with("http://") || url.starts_with("https://")) {
+            return true;
+        }
+        mode != 0 && url.starts_with("http://") && self.mixed_patterns.load(Ordering::SeqCst)
     }
 
     fn begin_navigation(
         &self,
         url: &str,
         base_url: Option<&str>,
-    ) -> Result<(u64, PendingReply, Option<std::result::Result<Value, CdpError>>, Instant, Instant)> {
-        *self.base_url.lock().expect("base url") = base_url.filter(|b| !b.is_empty()).map(str::to_string);
-        if is_restricting_document(base_url.unwrap_or(url)) {
+    ) -> Result<PendingNavigation> {
+        let restricting = base_url.filter(|b| !b.is_empty()).unwrap_or(url);
+        if is_restricting_document(restricting) {
             let mode = self.engine_settings.lock().expect("engine settings").mixed_content_mode;
             if mode != 0 && !self.intercept_all.load(Ordering::SeqCst) && !self.blocks_network_loads() && !self.mixed_patterns.load(Ordering::SeqCst) {
                 self.apply_fetch_patterns_with(true)?;
@@ -1812,64 +4048,55 @@ impl View {
             )?;
             *self.page_scale.lock().expect("page scale") = 1.0;
         }
-        let started_before = self.nav.inner.lock().expect("nav").started;
-        self.nav.clear_failure();
+        if self.nav.supersede_same_url(url) {
+            let _ = self.call("Page.stopLoading", json!({}), self.browser.call_timeout);
+        }
         let t0 = Instant::now();
         let deadline = t0 + self.browser.nav_timeout;
-        let begun_before = self.nav.inner.lock().expect("nav").begun;
-        let reply = self.send("Page.navigate", json!({"url": url}))?;
-        let mut early = None;
-        loop {
-            if self.nav.inner.lock().expect("nav").begun > begun_before {
-                break;
-            }
-            if let Some(result) = reply.try_wait() {
-                early = Some(result);
-                break;
-            }
-            if self.closed.load(Ordering::SeqCst) || Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        Ok((started_before, reply, early, t0, deadline))
+        let cdp_id = self.browser.cdp.reserve_id();
+        let ticket_deferred = self.fetch_pauses_navigation(url);
+        let call = self
+            .nav
+            .submit_call(url, base_url, cdp_id, deadline, ticket_deferred, || {
+                self.browser.cdp.send_ordered_with_id(
+                    cdp_id,
+                    "Page.navigate",
+                    json!({"url": url}),
+                    Some(&self.cdp_session),
+                )
+            })?;
+        self.nav.wait_ticket_release(call.id, deadline);
+        Ok(PendingNavigation { call, t0, deadline })
     }
 
-    fn finish_navigation(
-        &self,
-        (started_before, reply, early, t0, deadline): (u64, PendingReply, Option<std::result::Result<Value, CdpError>>, Instant, Instant),
-        url: &str,
-    ) -> Result<LoadOutcome> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let res = match early {
-            Some(result) => result?,
-            None => reply.wait(remaining)?,
+    fn finish_navigation(&self, pending: PendingNavigation) -> Result<LoadOutcome> {
+        let remaining = pending
+            .deadline
+            .saturating_duration_since(Instant::now());
+        let outcome = match pending.call.slot.wait(remaining) {
+            Some(outcome) => outcome,
+            None => self.nav.timeout(&pending.call, Instant::now()),
         };
-        if let Some(err) = res.get("errorText").and_then(Value::as_str) {
-            if err.contains("ERR_ABORTED") {
-                return Ok(LoadOutcome::Aborted(format!("{url}: {err}")));
+        match outcome {
+            NavOutcome::Loaded { url, title } => {
+                let _ = self.retry_pending_viewport();
+                // A new document lays out at its own width, so `loadWithOverviewMode`
+                // re-fits it (Chromium's own `WebView` does the same on `onPageFinished`).
+                if self.viewport_options().overview && !self.viewport_state.is_pending() {
+                    self.apply_overview_scale()?;
+                }
+                Ok(LoadOutcome::Loaded(json!({
+                    "url": url,
+                    "title": title,
+                    "loadMs": round1(pending.t0.elapsed().as_secs_f64() * 1000.0),
+                })))
             }
-            self.nav.fail("NAVIGATION_FAILED", err);
-            return Err(Error::proto(
-                code::NAVIGATION_FAILED,
-                format!("{url}: {err}"),
-            ));
+            NavOutcome::Failed {
+                code: err_code,
+                message,
+            } => Err(Error::proto(err_code, message)),
+            NavOutcome::Aborted(message) => Ok(LoadOutcome::Aborted(message)),
         }
-        let (final_url, title) = self.nav.wait_load(
-            started_before,
-            deadline.saturating_duration_since(Instant::now()),
-        )?;
-        let _ = self.retry_pending_viewport();
-        // A new document lays out at its own width, so `loadWithOverviewMode`
-        // re-fits it (Chromium's own `WebView` does the same on `onPageFinished`).
-        if self.viewport_options().overview && !self.viewport_state.is_pending() {
-            self.apply_overview_scale()?;
-        }
-        Ok(LoadOutcome::Loaded(json!({
-            "url": final_url,
-            "title": title,
-            "loadMs": round1(t0.elapsed().as_secs_f64() * 1000.0),
-        })))
     }
 
     pub fn load_data(
@@ -1894,12 +4121,7 @@ impl View {
         };
         let ticket = self.reserve_navigation_ticket();
         let wait = self.run_navigation_ticket(ticket, || self.begin_navigation(&url, base_url))?;
-        match self.finish_navigation(wait, &url)? {
-            LoadOutcome::Loaded(value) => Ok(value),
-            LoadOutcome::Aborted(message) => {
-                Err(Error::proto(code::NAVIGATION_FAILED, message))
-            }
-        }
+        map_load_outcome(self.finish_navigation(wait))
     }
 
     pub fn reload(&self) -> Result<()> {
@@ -1907,9 +4129,67 @@ impl View {
         Ok(())
     }
 
+    /// Cancel a link the app overrode. An explicit load the engine has not
+    /// answered already replaces that link (`view.loadUrl(url); return true`),
+    /// so stopping then would only abort the app's own load.
+    pub fn cancel_overridden_navigation(&self) -> Result<()> {
+        let Some(stop) = self
+            .nav
+            .submit_override_stop(|| self.send("Page.stopLoading", json!({})))
+        else {
+            return Ok(());
+        };
+        stop?.wait(self.browser.call_timeout)?;
+        Ok(())
+    }
+
     pub fn stop(&self) -> Result<()> {
         self.call("Page.stopLoading", json!({}), self.browser.call_timeout)?;
         Ok(())
+    }
+
+    /// Clear the HTTP cache for this view's `BrowserContext` with the command
+    /// proven by W0 (`Network.clearBrowserCache` on a target in that context).
+    ///
+    /// `includeDiskFiles` is Android's flag:
+    /// ACOS Session contexts have a memory-only HTTP cache, so both boolean
+    /// values evict the context's cached responses. A navigation ticket waits
+    /// for an earlier pending load to settle and makes a later navigation wait
+    /// for the real CDP clear to finish; cookies, DOM storage and history are
+    /// untouched.
+    pub fn clear_cache(&self, include_disk_files: bool) -> Result<Value> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Error::proto(code::NO_VIEW, "the view is closed"));
+        }
+        let ticket = self.reserve_navigation_ticket();
+        self.run_navigation_ticket(ticket, || {
+            let deadline = Instant::now() + self.browser.nav_timeout + Duration::from_secs(1);
+            self.nav.wait_pending_loads(deadline)?;
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(Error::proto(code::NO_VIEW, "the view is closed"));
+            }
+            self.call(
+                "Network.clearBrowserCache",
+                json!({}),
+                self.browser.call_timeout,
+            )
+            .map_err(|e| {
+                if e.is_target_loss() {
+                    Error::proto(
+                        code::NO_VIEW,
+                        format!("view {} target is gone: {e}", self.id),
+                    )
+                } else {
+                    e
+                }
+            })?;
+            Ok(())
+        })?;
+        Ok(json!({
+            "view": self.id,
+            "includeDiskFiles": include_disk_files,
+            "cleared": true,
+        }))
     }
 
     pub fn set_user_agent(&self, ua: &str) -> Result<()> {
@@ -3393,8 +5673,8 @@ impl View {
     /// this is the only consumer of the queue.
     pub fn pump_once(&self, wait: Duration) -> Vec<ViewEvent> {
         let mut out = self.flush_pending_popups();
-        let first = match self.events.wait_for(|_| true, wait) {
-            Some(ev) => ev,
+        let first = match self.events.pop_item(wait) {
+            Some(item) => item,
             None => {
                 out.extend(self.flush_pending_popups());
                 return out;
@@ -3403,10 +5683,23 @@ impl View {
         let mut batch = vec![first];
         // Coalesce everything already queued so a burst of asset pauses does
         // not cost a thread wake-up each.
-        batch.extend(self.events.drain_matching(|_| true));
-        for ev in batch {
-            if let Some(derived) = self.handle_event(ev) {
-                out.push(derived);
+        batch.extend(self.events.drain_items());
+        for item in batch {
+            match item {
+                QueueItem::Event(ev) => {
+                    let events = self.handle_event(ev);
+                    out.extend(events);
+                }
+                QueueItem::Fence(fence) => {
+                    let effects = self.nav.on_fence(fence.id);
+                    out.extend(self.apply_nav_effects(effects));
+                }
+                QueueItem::Ordered(reply) => {
+                    let id = reply.id;
+                    let outcome = reply.take_outcome();
+                    let effects = self.nav.on_reply(id, outcome, Instant::now());
+                    out.extend(self.apply_nav_effects(effects));
+                }
             }
         }
         out.extend(self.flush_pending_popups());
@@ -3420,23 +5713,90 @@ impl View {
             .flush(Instant::now())
     }
 
-    fn handle_event(&self, ev: Value) -> Option<ViewEvent> {
-        let method = ev.get("method")?.as_str()?;
+    fn apply_nav_effects(&self, effects: NavEffects) -> Vec<ViewEvent> {
+        let mut out = Vec::new();
+        let mut url_changed = false;
+        if let Some(frame_id) = effects.main_frame_id {
+            *self.main_frame.lock().expect("main frame") = Some(frame_id.clone());
+            self.frame_ids.lock().expect("frame ids").insert(frame_id);
+        }
+        if let Some(commit) = effects.main_commit {
+            let main_id = commit
+                .frame_id
+                .clone()
+                .or_else(|| self.main_frame.lock().expect("main frame").clone());
+            if let Some(id) = &commit.frame_id {
+                *self.main_frame.lock().expect("main frame") = Some(id.clone());
+                self.frame_ids.lock().expect("frame ids").insert(id.clone());
+            }
+            {
+                let mut urls = self.frame_urls.lock().expect("frame urls");
+                urls.clear();
+                if let Some(id) = main_id {
+                    urls.insert(id, commit.url.clone());
+                }
+            }
+            *self.main_url.lock().expect("main url") = commit.url.clone();
+            if !(commit.url.starts_with("about:") && commit.url != "about:blank") {
+                self.viewport_state.mark_pending();
+            }
+            url_changed = true;
+        }
+        if let Some(url) = effects.doc_url {
+            *self.main_url.lock().expect("main url") = url.clone();
+            if let Some(id) = self.main_frame.lock().expect("main frame").clone() {
+                self.frame_urls
+                    .lock()
+                    .expect("frame urls")
+                    .insert(id, url);
+            }
+            url_changed = true;
+        }
+        if url_changed {
+            self.refresh_fetch_patterns();
+        }
+        out.extend(effects.events);
+        for read in effects.reads {
+            let result = self
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "({u: location.href, t: document.title})",
+                        "contextId": read.context_id,
+                        "returnByValue": true,
+                    }),
+                    self.browser.call_timeout,
+                )
+                .map_err(|err| err.to_string());
+            let next = self.nav.apply_read(read.token, result, Instant::now());
+            out.extend(self.apply_nav_effects(next));
+        }
+        out
+    }
+
+    fn handle_event(&self, ev: Value) -> Vec<ViewEvent> {
+        let Some(method) = ev.get("method").and_then(Value::as_str) else {
+            return Vec::new();
+        };
         let p = ev.get("params").cloned().unwrap_or(Value::Null);
+        let now = Instant::now();
         match method {
-            "__pipe_closed__" => None,
+            "__pipe_closed__" => {
+                let effects = self.nav.on_disconnect();
+                self.apply_nav_effects(effects)
+            }
             "__acos_popup__" => {
                 let target_id = p["targetId"].as_str().unwrap_or("").to_string();
                 if target_id.is_empty() {
-                    return None;
+                    return Vec::new();
                 }
                 let opener = p["opener"].as_str().unwrap_or(&self.target_id);
                 let info_url = p["url"].as_str().unwrap_or("").to_string();
                 self.popups
                     .lock()
                     .expect("popups")
-                    .on_popup_from(opener, target_id, info_url, Instant::now());
-                None
+                    .on_popup_from(opener, target_id, info_url, now);
+                Vec::new()
             }
             "Page.windowOpen" => {
                 let url = p["url"].as_str().unwrap_or("").to_string();
@@ -3444,135 +5804,140 @@ impl View {
                 self.popups
                     .lock()
                     .expect("popups")
-                    .on_window_open_from(&self.target_id, url, gesture, Instant::now());
-                None
+                    .on_window_open_from(&self.target_id, url, gesture, now);
+                Vec::new()
             }
-            "__acos_download__" => Some(ViewEvent::DownloadBegin {
+            "__acos_download__" => vec![ViewEvent::DownloadBegin {
                 url: p["url"].as_str().unwrap_or("").to_string(),
                 suggested_filename: p["suggestedFilename"].as_str().unwrap_or("").to_string(),
-            }),
+            }],
             "Page.frameStartedNavigating" => {
-                self.nav.bump_begun();
-                None
+                let frame_id = p["frameId"].as_str().unwrap_or("");
+                let effects = self.nav.on_frame_started_navigating(
+                    frame_id,
+                    p["loaderId"].as_str().unwrap_or(""),
+                    p["url"].as_str().unwrap_or(""),
+                    p["navigationType"].as_str().unwrap_or(""),
+                    now,
+                );
+                self.apply_nav_effects(effects)
             }
             "Page.frameRequestedNavigation" => {
                 let url = p["url"].as_str().unwrap_or("").to_string();
                 let is_redirect = p["reason"].as_str() == Some("redirect");
-                self.nav.bump_started(&url);
-                Some(ViewEvent::NavigationRequested {
-                    url: url.clone(),
-                    is_redirect,
-                })
+                vec![ViewEvent::NavigationRequested { url, is_redirect }]
             }
             "Page.frameNavigated" => {
                 let frame = &p["frame"];
                 let url = frame["url"].as_str().unwrap_or("").to_string();
+                let loader_id = frame["loaderId"].as_str().unwrap_or("");
                 let id = frame["id"]
                     .as_str()
                     .filter(|id| !id.is_empty())
                     .map(str::to_string);
                 if let Some(id) = &id {
-                    self.frame_ids
-                        .lock()
-                        .expect("frame ids")
-                        .insert(id.clone());
+                    self.frame_ids.lock().expect("frame ids").insert(id.clone());
                 }
-                let parent = frame.get("parentId").and_then(Value::as_str);
-                let main_navigated = if parent.is_none() {
-                    let base = self.base_url.lock().expect("base url").clone();
-                    let effective = if url.starts_with("data:") {
-                        base.unwrap_or_else(|| url.clone())
-                    } else {
-                        self.base_url.lock().expect("base url").take();
-                        url.clone()
-                    };
-                    *self.main_url.lock().expect("main url") = effective.clone();
-                    *self.main_frame.lock().expect("main frame") = id.clone();
-                    let mut urls = self.frame_urls.lock().expect("frame urls");
-                    urls.clear();
-                    if let Some(id) = &id {
-                        urls.insert(id.clone(), effective);
-                    }
-                    true
+                let parent = frame
+                    .get("parentId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
+                if parent.is_none() {
+                    let effects = self.nav.on_frame_navigated(
+                        id.as_deref().unwrap_or(""),
+                        loader_id,
+                        &url,
+                        None,
+                        now,
+                    );
+                    self.apply_nav_effects(effects)
                 } else {
                     if let Some(id) = &id {
                         self.frame_urls
                             .lock()
                             .expect("frame urls")
-                            .insert(id.clone(), url.clone());
+                            .insert(id.clone(), url);
                     }
-                    false
-                };
-                self.refresh_fetch_patterns();
-                if main_navigated {
-                    if url.starts_with("about:") && url != "about:blank" {
-                        return None;
-                    }
-                    self.viewport_state.mark_pending();
-                    return Some(ViewEvent::NavigationCommitted { url });
+                    self.refresh_fetch_patterns();
+                    Vec::new()
                 }
-                None
             }
             "Page.frameDetached" => {
                 if let Some(id) = p["frameId"].as_str() {
                     self.frame_urls.lock().expect("frame urls").remove(id);
+                    self.frame_ids.lock().expect("frame ids").remove(id);
                 }
                 self.refresh_fetch_patterns();
-                None
+                Vec::new()
+            }
+            "Page.lifecycleEvent" => {
+                let name = p["name"].as_str().unwrap_or("");
+                if name != "load" {
+                    return Vec::new();
+                }
+                let effects = self.nav.on_lifecycle_event(
+                    p["frameId"].as_str().unwrap_or(""),
+                    p["loaderId"].as_str().unwrap_or(""),
+                    name,
+                    now,
+                );
+                self.apply_nav_effects(effects)
             }
             "Page.loadEventFired" => {
                 let _ = self.retry_pending_viewport();
-                let (url, title, back, forward) = match self.call(
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": "({u: location.href, t: document.title})",
-                        "returnByValue": true,
-                    }),
-                    self.browser.call_timeout,
-                ) {
-                    Ok(res) => (
-                        res["result"]["value"]["u"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string(),
-                        res["result"]["value"]["t"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string(),
-                        false,
-                        false,
-                    ),
-                    Err(_) => (String::new(), String::new(), false, false),
-                };
-                self.nav.bump_finished(&url, &title, back, forward);
-                Some(ViewEvent::NavigationFinished {
-                    url,
-                    title,
-                    can_go_back: back,
-                    can_go_forward: forward,
-                })
+                Vec::new()
             }
             "Page.loadingFailed" => {
-                let failed = p["errorText"].as_str().unwrap_or("load failed").to_string();
-                let canceled = p["canceled"].as_bool().unwrap_or(false)
-                    || failed.contains("ERR_ABORTED");
-                if canceled {
-                    return None;
-                }
-                let url = self
-                    .nav
-                    .inner
-                    .lock()
-                    .map(|g| g.last_url.clone())
-                    .unwrap_or_default();
-                self.nav.fail("NAVIGATION_FAILED", &failed);
-                Some(ViewEvent::NavigationFailed {
-                    url,
-                    code: failed,
-                    message: "Page.loadingFailed".to_string(),
-                })
+                let effects = self.nav.on_loading_failed(
+                    p.get("frameId").and_then(Value::as_str),
+                    p.get("loaderId").and_then(Value::as_str),
+                    p["errorText"].as_str().unwrap_or("load failed"),
+                    p["canceled"].as_bool().unwrap_or(false),
+                    now,
+                );
+                self.apply_nav_effects(effects)
             }
-            "Page.frameStoppedLoading" => None,
+            "Page.navigatedWithinDocument" => {
+                let effects = self.nav.on_navigated_within_document(
+                    p["frameId"].as_str().unwrap_or(""),
+                    p["url"].as_str().unwrap_or(""),
+                    now,
+                );
+                self.apply_nav_effects(effects)
+            }
+            "Runtime.executionContextCreated" => {
+                let context = &p["context"];
+                let Some(id) = context["id"].as_i64() else {
+                    return Vec::new();
+                };
+                let frame_id = context
+                    .pointer("/auxData/frameId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let is_default = context
+                    .pointer("/auxData/isDefault")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let effects = self.nav.on_context_created(id, frame_id, is_default, now);
+                self.apply_nav_effects(effects)
+            }
+            "Runtime.executionContextDestroyed" => {
+                let Some(id) = p["executionContextId"].as_i64() else {
+                    return Vec::new();
+                };
+                let effects = self.nav.on_context_destroyed(id);
+                self.apply_nav_effects(effects)
+            }
+            "Runtime.executionContextsCleared" => {
+                let effects = self.nav.on_contexts_cleared();
+                self.apply_nav_effects(effects)
+            }
+            "Page.frameStoppedLoading" => {
+                let effects = self
+                    .nav
+                    .on_frame_stopped_loading(p["frameId"].as_str().unwrap_or(""));
+                self.apply_nav_effects(effects)
+            }
             "Page.screencastFrame" => {
                 // See `set_viewport`: the stream exists to keep this target
                 // producing frames, and an unacked frame stops it. The payload
@@ -3584,7 +5949,7 @@ impl View {
                         Duration::from_secs(5),
                     );
                 }
-                None
+                Vec::new()
             }
             "Page.javascriptDialogOpening" => {
                 // A modal dialog would wedge a headless page with no UI to show
@@ -3594,34 +5959,40 @@ impl View {
                     json!({"accept": true, "promptText": ""}),
                     Duration::from_secs(5),
                 );
-                Some(ViewEvent::RenderInvalidated {
+                vec![ViewEvent::RenderInvalidated {
                     reason: "load".to_string(),
-                })
+                }]
             }
             "Runtime.bindingCalled" => {
                 let name = p["name"].as_str().unwrap_or("").to_string();
                 let payload = p["payload"].as_str().unwrap_or("").to_string();
                 let execution_context_id = p["executionContextId"].as_i64();
-                Some(ViewEvent::BindingCalled {
+                vec![ViewEvent::BindingCalled {
                     name,
                     payload,
                     execution_context_id,
-                })
+                }]
             }
             "Fetch.requestPaused" => {
                 let url = p["request"]["url"].as_str().unwrap_or("").to_string();
-                Some(ViewEvent::RequestPaused {
+                let resource_type = p["resourceType"].as_str().unwrap_or("Other").to_string();
+                let frame_id = p["frameId"].as_str().unwrap_or("").to_string();
+                if resource_type == "Document" {
+                    let effects = self.nav.on_request_paused(&frame_id, &url);
+                    self.apply_nav_effects(effects);
+                }
+                vec![ViewEvent::RequestPaused {
                     request_id: p["requestId"].as_str().unwrap_or("").to_string(),
                     is_asset: url.starts_with("file:///android_asset/")
                         || url.starts_with("content://"),
                     url,
                     method: p["request"]["method"].as_str().unwrap_or("GET").to_string(),
-                    resource_type: p["resourceType"].as_str().unwrap_or("Other").to_string(),
-                    frame_id: p["frameId"].as_str().unwrap_or("").to_string(),
+                    resource_type,
+                    frame_id,
                     headers: p["request"]["headers"].clone(),
-                })
+                }]
             }
-            _ => None,
+            _ => Vec::new(),
         }
     }
 
@@ -3629,6 +6000,8 @@ impl View {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.nav.close();
+        self.nav_cv.notify_all();
         let cdp = &self.browser.cdp;
         let _ = cdp.call(
             "Target.closeTarget",
@@ -3636,7 +6009,6 @@ impl View {
             None,
             Duration::from_secs(10),
         );
-        self.nav_cv.notify_all();
     }
 }
 
@@ -4712,6 +7084,15 @@ mod tests {
         );
     }
 
+    fn popup_event(target: &str, url: &str, gesture: bool) -> ViewEvent {
+        ViewEvent::NewWindow {
+            target_id: target.to_string(),
+            url: url.to_string(),
+            is_dialog: false,
+            is_user_gesture: gesture,
+        }
+    }
+
     #[test]
     fn popup_cancelled_blank_does_not_taint_next_open() {
         let now = Instant::now();
@@ -4723,12 +7104,19 @@ mod tests {
         correlator.on_popup("tr".into(), "about:blank".into(), later);
         assert_eq!(
             correlator.flush(later + Duration::from_millis(1)),
-            vec![ViewEvent::NewWindow {
-                target_id: "tr".into(),
-                url: "https://real.test/".into(),
-                is_dialog: false,
-                is_user_gesture: true,
-            }]
+            vec![popup_event("tr", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("tr"), Some(String::new()));
+        let recovered = now + Duration::from_millis(1100);
+        correlator.on_window_open("https://real.test/".into(), true, recovered);
+        correlator.on_popup("tr2".into(), "about:blank".into(), recovered);
+        assert_eq!(
+            correlator.flush(recovered + Duration::from_millis(1)),
+            vec![popup_event("tr2", "https://real.test/", true)]
+        );
+        assert_eq!(
+            correlator.take_opened_url("tr2"),
+            Some("https://real.test/".to_string())
         );
     }
 
@@ -4739,24 +7127,542 @@ mod tests {
         correlator.on_popup("tz".into(), "about:blank".into(), now);
         assert_eq!(
             correlator.flush(now + Duration::from_millis(500)),
-            vec![ViewEvent::NewWindow {
-                target_id: "tz".into(),
-                url: String::new(),
-                is_dialog: false,
-                is_user_gesture: false,
-            }]
+            vec![popup_event("tz", "", false)]
         );
         let later = now + Duration::from_millis(600);
         correlator.on_window_open("https://real.test/".into(), true, later);
         correlator.on_popup("tr".into(), "about:blank".into(), later);
         assert_eq!(
             correlator.flush(later + Duration::from_millis(1)),
-            vec![ViewEvent::NewWindow {
-                target_id: "tr".into(),
-                url: "https://real.test/".into(),
-                is_dialog: false,
-                is_user_gesture: true,
+            vec![popup_event("tr", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("tr"), Some(String::new()));
+        let recovered = now + Duration::from_millis(1100);
+        correlator.on_window_open("https://real.test/".into(), true, recovered);
+        correlator.on_popup("tr2".into(), "about:blank".into(), recovered);
+        assert_eq!(
+            correlator.flush(recovered + Duration::from_millis(1)),
+            vec![popup_event("tr2", "https://real.test/", true)]
+        );
+        assert_eq!(
+            correlator.take_opened_url("tr2"),
+            Some("https://real.test/".to_string())
+        );
+    }
+
+    #[test]
+    fn popup_cancel_quarantines_late_and_reverse_orders() {
+        let now = Instant::now();
+        let forward = now + Duration::from_secs(10);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), forward);
+        correlator.cancel("A", forward);
+        assert!(correlator
+            .flush(forward + Duration::from_millis(1))
+            .is_empty());
+        correlator.on_window_open(
+            "https://late.test/".into(),
+            true,
+            forward + Duration::from_millis(450),
+        );
+        assert!(correlator
+            .flush(forward + Duration::from_millis(451))
+            .is_empty());
+        correlator.on_popup(
+            "B".into(),
+            "about:blank".into(),
+            forward + Duration::from_millis(510),
+        );
+        assert_eq!(
+            correlator.flush(forward + Duration::from_millis(511)),
+            vec![popup_event("B", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("B"), Some(String::new()));
+        assert_eq!(correlator.take_opened_url("B"), None);
+        correlator.on_window_open(
+            "https://late.test/".into(),
+            false,
+            forward + Duration::from_millis(520),
+        );
+        assert!(correlator
+            .flush(forward + Duration::from_millis(1100))
+            .is_empty());
+
+        let reverse = now + Duration::from_secs(20);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), reverse);
+        correlator.cancel("A", reverse);
+        correlator.on_popup(
+            "B".into(),
+            "about:blank".into(),
+            reverse + Duration::from_millis(50),
+        );
+        correlator.on_window_open(
+            "https://late.test/".into(),
+            true,
+            reverse + Duration::from_millis(60),
+        );
+        assert_eq!(
+            correlator.flush(reverse + Duration::from_millis(61)),
+            vec![popup_event("B", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("B"), Some(String::new()));
+        correlator.on_window_open(
+            "https://late.test/".into(),
+            false,
+            reverse + Duration::from_millis(70),
+        );
+        assert!(correlator
+            .flush(reverse + Duration::from_millis(600))
+            .is_empty());
+
+        let evict = now + Duration::from_secs(30);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup_from("o", "old".into(), "about:blank".into(), evict);
+        for i in 1..16 {
+            correlator.on_popup_from(
+                "o",
+                format!("f{i}"),
+                "about:blank".into(),
+                evict,
+            );
+        }
+        correlator.on_popup_from("o", "new".into(), "about:blank".into(), evict);
+        assert_eq!(
+            correlator.flush(evict + Duration::from_millis(1)),
+            vec![ViewEvent::PopupEvicted {
+                target_id: "old".into(),
             }]
+        );
+        correlator.on_window_open_from(
+            "o",
+            "https://evicted.test/".into(),
+            true,
+            evict + Duration::from_millis(100),
+        );
+        assert_eq!(
+            correlator.flush(evict + Duration::from_millis(101)),
+            vec![popup_event("f1", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("f1"), Some(String::new()));
+        let rest = correlator.flush(evict + Duration::from_millis(600));
+        assert_eq!(rest.len(), 15);
+        assert!(rest.iter().all(|event| matches!(
+            event,
+            ViewEvent::NewWindow {
+                url,
+                is_user_gesture: false,
+                ..
+            } if url.is_empty()
+        )));
+        let recovered = evict + Duration::from_millis(1200);
+        correlator.on_window_open_from(
+            "o",
+            "https://recovered.test/".into(),
+            true,
+            recovered,
+        );
+        correlator.on_popup_from("o", "ok".into(), "about:blank".into(), recovered);
+        assert_eq!(
+            correlator.flush(recovered + Duration::from_millis(1)),
+            vec![popup_event("ok", "https://recovered.test/", true)]
+        );
+    }
+
+    #[test]
+    fn popup_quarantine_boundary_orders_and_extension() {
+        let now = Instant::now();
+        let base = now + Duration::from_secs(10);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), base);
+        correlator.cancel("A", base);
+        correlator.on_popup(
+            "B".into(),
+            "about:blank".into(),
+            base + Duration::from_millis(100),
+        );
+        correlator.on_window_open(
+            "https://b.test/".into(),
+            false,
+            base + Duration::from_millis(110),
+        );
+        assert_eq!(
+            correlator.flush(base + Duration::from_millis(111)),
+            vec![popup_event("B", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("B"), Some(String::new()));
+        let next = base + Duration::from_millis(520);
+        correlator.on_window_open("https://c.test/".into(), true, next);
+        correlator.on_popup(
+            "C".into(),
+            "about:blank".into(),
+            base + Duration::from_millis(530),
+        );
+        assert_eq!(
+            correlator.flush(base + Duration::from_millis(531)),
+            vec![popup_event("C", "https://c.test/", true)]
+        );
+        assert_eq!(
+            correlator.take_opened_url("C"),
+            Some("https://c.test/".to_string())
+        );
+
+        let forward = now + Duration::from_secs(20);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), forward);
+        correlator.cancel("A", forward);
+        correlator.on_window_open(
+            "https://b.test/".into(),
+            false,
+            forward + Duration::from_millis(495),
+        );
+        correlator.on_popup(
+            "B".into(),
+            "about:blank".into(),
+            forward + Duration::from_millis(505),
+        );
+        assert_eq!(
+            correlator.flush(forward + Duration::from_millis(506)),
+            vec![popup_event("B", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("B"), Some(String::new()));
+        assert_eq!(correlator.take_opened_url("B"), None);
+        correlator.on_window_open(
+            "https://c.test/".into(),
+            true,
+            forward + Duration::from_millis(750),
+        );
+        correlator.on_popup(
+            "C".into(),
+            "about:blank".into(),
+            forward + Duration::from_millis(760),
+        );
+        assert_eq!(
+            correlator.flush(forward + Duration::from_millis(761)),
+            vec![popup_event("C", "https://c.test/", true)]
+        );
+        assert_eq!(correlator.take_opened_url("C"), Some("https://c.test/".to_string()));
+        assert!(correlator
+            .flush(forward + Duration::from_millis(1200))
+            .is_empty());
+
+        let reverse = now + Duration::from_secs(30);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), reverse);
+        correlator.cancel("A", reverse);
+        correlator.on_popup(
+            "B".into(),
+            "about:blank".into(),
+            reverse + Duration::from_millis(495),
+        );
+        correlator.on_window_open(
+            "https://b.test/".into(),
+            false,
+            reverse + Duration::from_millis(505),
+        );
+        assert_eq!(
+            correlator.flush(reverse + Duration::from_millis(506)),
+            vec![popup_event("B", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("B"), Some(String::new()));
+        correlator.on_window_open(
+            "https://c.test/".into(),
+            true,
+            reverse + Duration::from_millis(750),
+        );
+        correlator.on_popup(
+            "C".into(),
+            "about:blank".into(),
+            reverse + Duration::from_millis(760),
+        );
+        assert_eq!(
+            correlator.flush(reverse + Duration::from_millis(761)),
+            vec![popup_event("C", "https://c.test/", true)]
+        );
+
+        for (offset, expected) in [(499, false), (500, true), (501, true)] {
+            let t = now + Duration::from_secs(40) + Duration::from_millis(offset);
+            let start = t - Duration::from_millis(offset);
+            let mut correlator = PopupCorrelator::new();
+            correlator.on_popup("A".into(), "about:blank".into(), start);
+            correlator.cancel("A", start);
+            correlator.on_window_open("https://edge.test/".into(), true, t);
+            correlator.on_popup("B".into(), "about:blank".into(), t);
+            let expected_url = if expected { "https://edge.test/" } else { "" };
+            assert_eq!(
+                correlator.flush(t + Duration::from_millis(1)),
+                vec![popup_event("B", expected_url, expected)],
+                "offset {offset}"
+            );
+        }
+
+        let ext = now + Duration::from_secs(50);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A1".into(), "about:blank".into(), ext);
+        correlator.cancel("A1", ext);
+        correlator.on_popup(
+            "A2".into(),
+            "about:blank".into(),
+            ext + Duration::from_millis(100),
+        );
+        correlator.cancel("A2", ext + Duration::from_millis(200));
+        correlator.on_window_open(
+            "https://ext.test/".into(),
+            true,
+            ext + Duration::from_millis(600),
+        );
+        correlator.on_popup(
+            "B".into(),
+            "about:blank".into(),
+            ext + Duration::from_millis(600),
+        );
+        assert_eq!(
+            correlator.flush(ext + Duration::from_millis(601)),
+            vec![popup_event("B", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("B"), Some(String::new()));
+        correlator.on_window_open(
+            "https://after.test/".into(),
+            true,
+            ext + Duration::from_millis(750),
+        );
+        correlator.on_popup(
+            "C".into(),
+            "about:blank".into(),
+            ext + Duration::from_millis(750),
+        );
+        assert_eq!(
+            correlator.flush(ext + Duration::from_millis(751)),
+            vec![popup_event("C", "https://after.test/", true)]
+        );
+    }
+
+    #[test]
+    fn popup_quarantine_keeps_concrete_url_stale_guard_and_preflush_cancel() {
+        let now = Instant::now();
+        let base = now + Duration::from_secs(10);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), base);
+        correlator.cancel("A", base);
+        correlator.on_window_open(
+            "https://known.test/".into(),
+            true,
+            base + Duration::from_millis(100),
+        );
+        correlator.on_popup(
+            "T".into(),
+            "https://known.test/".into(),
+            base + Duration::from_millis(110),
+        );
+        assert_eq!(
+            correlator.flush(base + Duration::from_millis(111)),
+            vec![popup_event("T", "https://known.test/", false)]
+        );
+        assert_eq!(
+            correlator.take_opened_url("T"),
+            Some("https://known.test/".to_string())
+        );
+        assert_eq!(correlator.take_opened_url("T"), None);
+
+        let stale = now + Duration::from_secs(20);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), stale);
+        correlator.cancel("A", stale);
+        correlator.on_popup(
+            "S".into(),
+            "https://stale.test/".into(),
+            stale + Duration::from_millis(100),
+        );
+        assert_eq!(
+            correlator.flush(stale + Duration::from_millis(600)),
+            vec![popup_event("S", "https://stale.test/", false)]
+        );
+        correlator.on_window_open(
+            "https://stale.test/".into(),
+            true,
+            stale + Duration::from_millis(700),
+        );
+        correlator.on_popup(
+            "S2".into(),
+            "https://stale.test/".into(),
+            stale + Duration::from_millis(700),
+        );
+        assert!(correlator
+            .flush(stale + Duration::from_millis(701))
+            .is_empty());
+        assert_eq!(
+            correlator.flush(stale + Duration::from_millis(1200)),
+            vec![popup_event("S2", "https://stale.test/", false)]
+        );
+
+        let pre = now + Duration::from_secs(30);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("P".into(), "about:blank".into(), pre);
+        correlator.cancel("P", pre);
+        assert!(correlator
+            .flush(pre + Duration::from_millis(1))
+            .is_empty());
+        assert_eq!(correlator.take_opened_url("P"), None);
+        correlator.on_window_open(
+            "https://blocked.test/".into(),
+            true,
+            pre + Duration::from_millis(100),
+        );
+        correlator.on_popup(
+            "Q".into(),
+            "about:blank".into(),
+            pre + Duration::from_millis(100),
+        );
+        assert_eq!(
+            correlator.flush(pre + Duration::from_millis(101)),
+            vec![popup_event("Q", "", false)]
+        );
+        assert_eq!(correlator.take_opened_url("Q"), Some(String::new()));
+        correlator.cancel("P", pre + Duration::from_millis(400));
+        correlator.on_window_open(
+            "https://recovered.test/".into(),
+            true,
+            pre + Duration::from_millis(600),
+        );
+        correlator.on_popup(
+            "R".into(),
+            "about:blank".into(),
+            pre + Duration::from_millis(600),
+        );
+        assert_eq!(
+            correlator.flush(pre + Duration::from_millis(601)),
+            vec![popup_event("R", "https://recovered.test/", true)]
+        );
+        assert_eq!(correlator.cancelled.len(), 1);
+    }
+
+    #[test]
+    fn popup_quarantine_drains_sixty_four_pairs_and_bounds_floods() {
+        let now = Instant::now();
+        let base = now + Duration::from_secs(10);
+        let mut correlator = PopupCorrelator::new();
+        correlator.on_popup("A".into(), "about:blank".into(), base);
+        correlator.cancel("A", base);
+        for i in 0..64 {
+            let t = base + Duration::from_millis(5 * (i + 1));
+            let target = format!("b{i}");
+            let url = format!("https://burst{i}.test/");
+            if i % 2 == 0 {
+                correlator.on_window_open(url, true, t);
+                correlator.on_popup(target.clone(), "about:blank".into(), t);
+            } else {
+                correlator.on_popup(target.clone(), "about:blank".into(), t);
+                correlator.on_window_open(url, true, t);
+            }
+            assert_eq!(
+                correlator.flush(t + Duration::from_millis(1)),
+                vec![popup_event(&target, "", false)],
+                "pair {i}"
+            );
+            assert_eq!(correlator.pending.len(), 0);
+            assert_eq!(correlator.opens.len(), 0);
+            assert_eq!(correlator.take_opened_url(&target), Some(String::new()));
+            assert_eq!(correlator.take_opened_url(&target), None);
+            assert!(correlator
+                .flush(t + Duration::from_millis(1))
+                .is_empty());
+        }
+        assert!(correlator.ready.is_empty());
+        assert!(correlator.evicted.is_empty());
+        assert_eq!(correlator.flush(base + Duration::from_millis(600)), vec![]);
+        assert!(correlator.quarantines.is_empty());
+        correlator.on_window_open(
+            "https://after.test/".into(),
+            true,
+            base + Duration::from_millis(650),
+        );
+        correlator.on_popup(
+            "after".into(),
+            "about:blank".into(),
+            base + Duration::from_millis(650),
+        );
+        assert_eq!(
+            correlator.flush(base + Duration::from_millis(651)),
+            vec![popup_event("after", "https://after.test/", true)]
+        );
+
+        let flood = now + Duration::from_secs(20);
+        let mut correlator = PopupCorrelator::new();
+        for i in 0..65 {
+            correlator.on_popup_from(
+                "flood",
+                format!("f{i}"),
+                "about:blank".into(),
+                flood,
+            );
+            assert!(correlator.pending.len() <= MAX_POPUP_QUEUE);
+            assert!(correlator.opens.len() <= MAX_POPUP_QUEUE);
+        }
+        let evicted = correlator.flush(flood + Duration::from_millis(1));
+        assert_eq!(evicted.len(), 49);
+        assert!(evicted.iter().all(|event| matches!(
+            event,
+            ViewEvent::PopupEvicted { .. }
+        )));
+        assert_eq!(correlator.pending.len(), MAX_POPUP_QUEUE);
+        let expired = correlator.flush(flood + Duration::from_millis(600));
+        assert_eq!(expired.len(), MAX_POPUP_QUEUE);
+        assert!(expired.iter().all(|event| matches!(
+            event,
+            ViewEvent::NewWindow {
+                url,
+                is_user_gesture: false,
+                ..
+            } if url.is_empty()
+        )));
+
+        let overflow = now + Duration::from_secs(30);
+        let mut correlator = PopupCorrelator::new();
+        for i in 0..64 {
+            let opener = format!("o{i}");
+            let target = format!("a{i}");
+            correlator.on_popup_from(&opener, target.clone(), "about:blank".into(), overflow);
+            correlator.cancel(&target, overflow);
+        }
+        assert_eq!(correlator.quarantines.len(), MAX_POPUP_RETAINED);
+        correlator.on_popup_from("o64", "a64".into(), "about:blank".into(), overflow);
+        correlator.cancel("a64", overflow);
+        assert_eq!(correlator.quarantines.len(), MAX_POPUP_RETAINED);
+        assert!(correlator.quarantine_overflow.is_some());
+        assert!(correlator
+            .flush(overflow + Duration::from_millis(1))
+            .is_empty());
+        for (opener, target, url) in [
+            ("o64", "x64", "https://o64.test/"),
+            ("o0", "x0", "https://o0.test/"),
+            ("stranger", "xs", "https://stranger.test/"),
+        ] {
+            let t = overflow + Duration::from_millis(100);
+            correlator.on_window_open_from(opener, url.into(), true, t);
+            correlator.on_popup_from(opener, target.into(), "about:blank".into(), t);
+            assert_eq!(
+                correlator.flush(t + Duration::from_millis(1)),
+                vec![popup_event(target, "", false)],
+                "opener {opener}"
+            );
+            assert_eq!(correlator.take_opened_url(target), Some(String::new()));
+        }
+        assert!(correlator
+            .flush(overflow + Duration::from_millis(600))
+            .is_empty());
+        assert!(correlator.quarantines.is_empty());
+        assert!(correlator.quarantine_overflow.is_none());
+        let recovered = overflow + Duration::from_millis(650);
+        correlator.on_window_open_from("o64", "https://o64.test/".into(), true, recovered);
+        correlator.on_popup_from(
+            "o64",
+            "recovered".into(),
+            "about:blank".into(),
+            recovered,
+        );
+        assert_eq!(
+            correlator.flush(recovered + Duration::from_millis(1)),
+            vec![popup_event("recovered", "https://o64.test/", true)]
         );
     }
 
@@ -4890,5 +7796,2218 @@ mod tests {
         assert_eq!(key_info("Enter"), (13, Some("\r")));
         assert_eq!(key_info("a").0, 'A' as i64);
         assert_eq!(key_info("F13").1, None);
+    }
+    fn test_nav() -> (NavState, Instant) {
+        let nav = NavState::default();
+        nav.seed_frame("F", Some("setup"), "about:blank");
+        (nav, Instant::now())
+    }
+
+    fn begin_test(
+        nav: &NavState,
+        cdp: u64,
+        url: &str,
+        base: Option<&str>,
+        now: Instant,
+    ) -> NavCall {
+        nav.begin_call(url, base, cdp, now + Duration::from_secs(30), false)
+            .expect("navigation call")
+    }
+
+    fn collect(
+        effects: NavEffects,
+        events: &mut Vec<ViewEvent>,
+        reads: &mut Vec<NavRead>,
+    ) {
+        events.extend(effects.events);
+        reads.extend(effects.reads);
+    }
+
+    fn test_start(
+        nav: &NavState,
+        frame: &str,
+        loader: &str,
+        url: &str,
+        kind: &str,
+    ) -> NavEffects {
+        nav.on_frame_started_navigating(frame, loader, url, kind, Instant::now())
+    }
+
+    fn test_reply(
+        nav: &NavState,
+        cdp: u64,
+        frame: &str,
+        loader: Option<&str>,
+        error: Option<&str>,
+    ) -> NavEffects {
+        let mut value = json!({"frameId": frame});
+        if let Some(loader) = loader {
+            value["loaderId"] = json!(loader);
+        }
+        if let Some(error) = error {
+            value["errorText"] = json!(error);
+        }
+        nav.on_reply(cdp, Ok(value), Instant::now())
+    }
+
+    fn test_commit(nav: &NavState, frame: &str, loader: &str, url: &str) -> NavEffects {
+        nav.on_frame_navigated(frame, loader, url, None, Instant::now())
+    }
+
+    fn test_context(nav: &NavState, id: i64) -> NavEffects {
+        nav.on_context_created(id, "F", true, Instant::now())
+    }
+
+    fn test_load(nav: &NavState, frame: &str, loader: &str) -> NavEffects {
+        nav.on_lifecycle_event(frame, loader, "load", Instant::now())
+    }
+
+    fn test_read_ok(nav: &NavState, read: &NavRead, u: &str, t: &str) -> NavEffects {
+        nav.apply_read(
+            read.token,
+            Ok(json!({"result": {"value": {"u": u, "t": t}}})),
+            Instant::now(),
+        )
+    }
+
+    fn finish_reads(nav: &NavState, reads: &[NavRead], u: &str, t: &str) -> Vec<ViewEvent> {
+        let mut events = Vec::new();
+        for read in reads {
+            let effects = test_read_ok(nav, read, u, t);
+            assert!(effects.reads.is_empty());
+            events.extend(effects.events);
+        }
+        events
+    }
+
+    fn complete_load_with_title(
+        nav: &NavState,
+        cdp: u64,
+        loader: &str,
+        url: &str,
+        title: &str,
+        context: i64,
+        now: Instant,
+    ) -> NavCall {
+        let call = begin_test(nav, cdp, url, None, now);
+        nav.on_fence(cdp);
+        let mut events = Vec::new();
+        let mut reads = Vec::new();
+        collect(
+            test_start(nav, "F", loader, url, "differentDocument"),
+            &mut events,
+            &mut reads,
+        );
+        collect(
+            test_reply(nav, cdp, "F", Some(loader), None),
+            &mut events,
+            &mut reads,
+        );
+        collect(
+            test_commit(nav, "F", loader, url),
+            &mut events,
+            &mut reads,
+        );
+        collect(test_context(nav, context), &mut events, &mut reads);
+        collect(test_load(nav, "F", loader), &mut events, &mut reads);
+        assert_eq!(reads.len(), 1);
+        let finished = finish_reads(nav, &reads, url, title);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(
+            call.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: url.to_string(),
+                title: title.to_string(),
+            })
+        );
+        call
+    }
+
+    fn ticket_released(nav: &NavState, call_id: u64) -> bool {
+        let g = nav.inner.lock().expect("nav");
+        g.call
+            .as_ref()
+            .is_some_and(|call| call.id == call_id && call.ticket_released)
+    }
+
+    fn run_success_order(
+        order: &str,
+        base: Option<&str>,
+        requested: &str,
+        commit_url: &str,
+        read_url: &str,
+        title: &str,
+    ) -> (NavState, NavCall, Vec<ViewEvent>) {
+        let (nav, now) = test_nav();
+        let call = begin_test(&nav, 1, requested, base, now);
+        nav.on_fence(1);
+        let mut events = Vec::new();
+        let mut reads = Vec::new();
+        match order {
+            "ordered" => {
+                collect(
+                    test_start(&nav, "F", "L1", requested, "differentDocument"),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(ticket_released(&nav, call.id));
+                collect(
+                    test_reply(&nav, 1, "F", Some("L1"), None),
+                    &mut events,
+                    &mut reads,
+                );
+                collect(
+                    test_commit(&nav, "F", "L1", commit_url),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(reads.is_empty());
+                collect(test_context(&nav, 7), &mut events, &mut reads);
+                collect(test_load(&nav, "F", "L1"), &mut events, &mut reads);
+            }
+            "reply_first" => {
+                collect(
+                    test_reply(&nav, 1, "F", Some("L1"), None),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(ticket_released(&nav, call.id));
+                collect(
+                    test_start(&nav, "F", "L1", requested, "differentDocument"),
+                    &mut events,
+                    &mut reads,
+                );
+                collect(
+                    test_commit(&nav, "F", "L1", commit_url),
+                    &mut events,
+                    &mut reads,
+                );
+                collect(test_context(&nav, 7), &mut events, &mut reads);
+                collect(test_load(&nav, "F", "L1"), &mut events, &mut reads);
+            }
+            "completion_first" => {
+                collect(
+                    test_start(&nav, "F", "L1", requested, "differentDocument"),
+                    &mut events,
+                    &mut reads,
+                );
+                collect(
+                    test_commit(&nav, "F", "L1", commit_url),
+                    &mut events,
+                    &mut reads,
+                );
+                collect(test_context(&nav, 7), &mut events, &mut reads);
+                collect(test_load(&nav, "F", "L1"), &mut events, &mut reads);
+                assert!(reads.is_empty());
+                collect(
+                    test_reply(&nav, 1, "F", Some("L1"), None),
+                    &mut events,
+                    &mut reads,
+                );
+            }
+            "redirect" => {
+                collect(
+                    test_start(&nav, "F", "L1", requested, "differentDocument"),
+                    &mut events,
+                    &mut reads,
+                );
+                collect(
+                    test_reply(&nav, 1, "F", Some("L1"), None),
+                    &mut events,
+                    &mut reads,
+                );
+                collect(
+                    test_commit(&nav, "F", "L1", commit_url),
+                    &mut events,
+                    &mut reads,
+                );
+                collect(test_context(&nav, 7), &mut events, &mut reads);
+                collect(test_load(&nav, "F", "L1"), &mut events, &mut reads);
+            }
+            _ => unreachable!("unknown order"),
+        }
+        assert_eq!(reads.len(), 1);
+        events.extend(finish_reads(&nav, &reads, read_url, title));
+        (nav, call, events)
+    }
+
+    #[test]
+    fn navigation_success_orders_publish_one_tuple() {
+        for order in ["ordered", "reply_first", "completion_first"] {
+            let (nav, call, events) = run_success_order(
+                order,
+                None,
+                "https://a.test/start",
+                "https://a.test/start",
+                "https://a.test/start",
+                "Title A",
+            );
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: "https://a.test/start".to_string(),
+                    title: "Title A".to_string(),
+                }),
+                "{order}"
+            );
+            assert_eq!(
+                events,
+                vec![
+                    ViewEvent::NavigationCommitted {
+                        url: "https://a.test/start".to_string(),
+                    },
+                    ViewEvent::NavigationFinished {
+                        url: "https://a.test/start".to_string(),
+                        title: "Title A".to_string(),
+                        can_go_back: false,
+                        can_go_forward: false,
+                    },
+                ],
+                "{order}"
+            );
+            let snapshot = nav.snapshot();
+            assert_eq!(snapshot["url"], "https://a.test/start");
+            assert_eq!(snapshot["title"], "Title A");
+            assert_eq!(snapshot["started"], 1);
+            assert_eq!(snapshot["finished"], 1);
+            assert!(snapshot["error"].is_null());
+            assert!(nav.inner.lock().expect("nav").call.is_none());
+            assert!(nav.inner.lock().expect("nav").read.is_none());
+            let g = nav.inner.lock().expect("nav");
+            let attempt = g.attempt.as_ref().expect("finished attempt");
+            assert!(attempt.finished);
+            assert!(attempt.started_url.is_empty());
+            assert!(attempt.raw_commit_url.is_none());
+            assert!(attempt.base_override.is_none());
+            assert!(attempt.frame_id.is_none());
+        }
+    }
+
+    #[test]
+    fn redirects_use_the_reply_loader_and_final_url() {
+        let (nav, call, events) = run_success_order(
+            "redirect",
+            None,
+            "https://a.test/start",
+            "https://b.test/final",
+            "https://b.test/final",
+            "Final",
+        );
+        assert_eq!(
+            call.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: "https://b.test/final".to_string(),
+                title: "Final".to_string(),
+            })
+        );
+        assert_eq!(
+            events,
+            vec![
+                ViewEvent::NavigationCommitted {
+                    url: "https://b.test/final".to_string(),
+                },
+                ViewEvent::NavigationFinished {
+                    url: "https://b.test/final".to_string(),
+                    title: "Final".to_string(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                },
+            ]
+        );
+        assert_eq!(nav.snapshot()["url"], "https://b.test/final");
+    }
+
+    #[test]
+    fn blank_reload_link_and_history_navigation_types_work() {
+        let (_nav, call, events) = run_success_order(
+            "ordered",
+            None,
+            "about:blank",
+            "about:blank",
+            "about:blank",
+            "",
+        );
+        assert_eq!(
+            call.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: "about:blank".to_string(),
+                title: String::new(),
+            })
+        );
+        assert_eq!(
+            events,
+            vec![
+                ViewEvent::NavigationCommitted {
+                    url: "about:blank".to_string(),
+                },
+                ViewEvent::NavigationFinished {
+                    url: "about:blank".to_string(),
+                    title: String::new(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                },
+            ]
+        );
+        for kind in ["differentDocument", "reload", "historyDifferentDocument"] {
+            let (nav, now) = test_nav();
+            let url = format!("https://{kind}.test/");
+            let call = begin_test(&nav, 2, &url, None, now);
+            nav.on_fence(2);
+            let mut events = Vec::new();
+            let mut reads = Vec::new();
+            collect(
+                test_start(&nav, "F", "L2", &url, kind),
+                &mut events,
+                &mut reads,
+            );
+            collect(
+                test_reply(&nav, 2, "F", Some("L2"), None),
+                &mut events,
+                &mut reads,
+            );
+            collect(
+                test_commit(&nav, "F", "L2", &url),
+                &mut events,
+                &mut reads,
+            );
+            collect(test_context(&nav, 9), &mut events, &mut reads);
+            collect(test_load(&nav, "F", "L2"), &mut events, &mut reads);
+            events.extend(finish_reads(&nav, &reads, &url, kind));
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: url.clone(),
+                    title: kind.to_string(),
+                }),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn identical_data_payloads_keep_their_own_base_override() {
+        for (base, title) in [
+            ("https://one.test/page", "One"),
+            ("https://two.test/page", "Two"),
+        ] {
+            let (nav, call, events) = run_success_order(
+                "ordered",
+                Some(base),
+                "data:text/html,same",
+                "data:text/html,same",
+                "data:text/html,same",
+                title,
+            );
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: base.to_string(),
+                    title: title.to_string(),
+                })
+            );
+            assert_eq!(
+                events,
+                vec![
+                    ViewEvent::NavigationCommitted {
+                        url: base.to_string(),
+                    },
+                    ViewEvent::NavigationFinished {
+                        url: base.to_string(),
+                        title: title.to_string(),
+                        can_go_back: false,
+                        can_go_forward: false,
+                    },
+                ]
+            );
+            assert_eq!(nav.snapshot()["url"], base);
+        }
+        let (nav, now) = test_nav();
+        let first = begin_test(&nav, 1, "data:text/html,same", Some("https://first.test/"), now);
+        nav.on_fence(1);
+        collect(
+            test_start(&nav, "F", "LA", "data:text/html,same", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_commit(&nav, "F", "LA", "data:text/html,same"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let second = begin_test(&nav, 2, "data:text/html,same", Some("https://second.test/"), now);
+        assert!(matches!(first.slot.get(), Some(NavOutcome::Aborted(_))));
+        nav.on_fence(2);
+        collect(
+            test_start(&nav, "F", "LB", "data:text/html,same", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_reply(&nav, 2, "F", Some("LB"), None),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let commit = test_commit(&nav, "F", "LB", "data:text/html,same");
+        assert_eq!(
+            commit.events,
+            vec![ViewEvent::NavigationCommitted {
+                url: "https://second.test/".to_string(),
+            }]
+        );
+        collect(test_context(&nav, 3), &mut Vec::new(), &mut Vec::new());
+        let load = test_load(&nav, "F", "LB");
+        assert_eq!(load.reads.len(), 1);
+        let events = finish_reads(&nav, &load.reads, "data:text/html,same", "Second");
+        assert_eq!(
+            second.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: "https://second.test/".to_string(),
+                title: "Second".to_string(),
+            })
+        );
+        assert_eq!(
+            events,
+            vec![ViewEvent::NavigationFinished {
+                url: "https://second.test/".to_string(),
+                title: "Second".to_string(),
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+        assert_eq!(nav.snapshot()["url"], "https://second.test/");
+    }
+
+    #[test]
+    fn overlap_only_second_caller_receives_second_navigation() {
+        let (nav, now) = test_nav();
+        let first = begin_test(&nav, 1, "https://a.test/", None, now);
+        nav.on_fence(1);
+        collect(
+            test_start(&nav, "F", "LA", "https://a.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_reply(&nav, 1, "F", Some("LA"), None),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let commit_a = test_commit(&nav, "F", "LA", "https://a.test/");
+        assert_eq!(
+            commit_a.events,
+            vec![ViewEvent::NavigationCommitted {
+                url: "https://a.test/".to_string(),
+            }]
+        );
+        let second = begin_test(&nav, 2, "https://a.test/", None, now);
+        assert!(matches!(first.slot.get(), Some(NavOutcome::Aborted(_))));
+        nav.on_fence(2);
+        collect(
+            test_start(&nav, "F", "LB", "https://a.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert!(test_load(&nav, "F", "LA").events.is_empty());
+        assert!(test_load(&nav, "F", "LA").reads.is_empty());
+        collect(
+            test_reply(&nav, 2, "F", Some("LB"), None),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let commit_b = test_commit(&nav, "F", "LB", "https://a.test/");
+        assert_eq!(
+            commit_b.events,
+            vec![ViewEvent::NavigationCommitted {
+                url: "https://a.test/".to_string(),
+            }]
+        );
+        assert!(test_load(&nav, "F", "LA").events.is_empty());
+        assert!(test_load(&nav, "F", "LA").reads.is_empty());
+        collect(test_context(&nav, 4), &mut Vec::new(), &mut Vec::new());
+        let load_b = test_load(&nav, "F", "LB");
+        assert_eq!(load_b.reads.len(), 1);
+        let finished = finish_reads(&nav, &load_b.reads, "https://a.test/", "B");
+        assert_eq!(
+            finished,
+            vec![ViewEvent::NavigationFinished {
+                url: "https://a.test/".to_string(),
+                title: "B".to_string(),
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+        assert_eq!(
+            second.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: "https://a.test/".to_string(),
+                title: "B".to_string(),
+            })
+        );
+        assert!(matches!(first.slot.get(), Some(NavOutcome::Aborted(_))));
+        assert!(test_load(&nav, "F", "LA").reads.is_empty());
+        let late = test_reply(&nav, 1, "F", Some("LA"), None);
+        assert!(late.reads.is_empty() && late.events.is_empty());
+        let late_err = nav.on_reply(
+            1,
+            Err(CdpError::Remote {
+                method: "Page.navigate".to_string(),
+                message: "late".to_string(),
+            }),
+            now,
+        );
+        assert!(late_err.reads.is_empty() && late_err.events.is_empty());
+        assert_eq!(nav.snapshot()["finished"], 1);
+    }
+
+    #[test]
+    fn no_waiter_replacement_ignores_old_generation_events() {
+        let (nav, _now) = test_nav();
+        collect(
+            test_start(&nav, "F", "LA", "https://a.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let commit_a = test_commit(&nav, "F", "LA", "https://a.test/");
+        assert_eq!(
+            commit_a.events,
+            vec![ViewEvent::NavigationCommitted {
+                url: "https://a.test/".to_string(),
+            }]
+        );
+        collect(
+            test_start(&nav, "F", "LB", "https://b.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert!(test_load(&nav, "F", "LA").reads.is_empty());
+        let commit_b = test_commit(&nav, "F", "LB", "https://b.test/");
+        assert_eq!(
+            commit_b.events,
+            vec![ViewEvent::NavigationCommitted {
+                url: "https://b.test/".to_string(),
+            }]
+        );
+        assert!(test_load(&nav, "F", "LA").reads.is_empty());
+        collect(test_context(&nav, 5), &mut Vec::new(), &mut Vec::new());
+        let load_b = test_load(&nav, "F", "LB");
+        assert_eq!(load_b.reads.len(), 1);
+        let finished = finish_reads(&nav, &load_b.reads, "https://b.test/", "B");
+        assert_eq!(
+            finished,
+            vec![ViewEvent::NavigationFinished {
+                url: "https://b.test/".to_string(),
+                title: "B".to_string(),
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+        assert_eq!(nav.snapshot()["url"], "https://b.test/");
+        assert_eq!(nav.snapshot()["started"], 2);
+        assert_eq!(nav.snapshot()["finished"], 1);
+    }
+
+    #[test]
+    fn malformed_request_and_bound_stall_are_real_errors() {
+        let (nav, now) = test_nav();
+        let malformed = begin_test(&nav, 1, "not a url", None, now);
+        nav.on_fence(1);
+        let reply = test_reply(&nav, 1, "F", None, Some("net::ERR_INVALID_URL"));
+        assert!(reply.events.is_empty());
+        assert!(matches!(
+            malformed.slot.get(),
+            Some(NavOutcome::Failed { ref code, ref message })
+                if code == code::NAVIGATION_FAILED && message.contains("not a url")
+                    && message.contains("ERR_INVALID_URL")
+        ));
+        assert_eq!(nav.snapshot()["error"]["code"], code::NAVIGATION_FAILED);
+
+        let (nav, now) = test_nav();
+        let stalled = begin_test(&nav, 2, "https://stall.test/", None, now);
+        nav.on_fence(2);
+        collect(
+            test_start(&nav, "F", "LS", "https://stall.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_reply(&nav, 2, "F", Some("LS"), None),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert!(stalled.slot.get().is_none());
+        let outcome = nav.timeout(&stalled, now + Duration::from_secs(31));
+        assert!(matches!(
+            &outcome,
+            NavOutcome::Failed { code: err_code, message }
+                if err_code == code::TIMEOUT && message.contains("https://stall.test/")
+        ));
+        assert_eq!(stalled.slot.get(), Some(outcome));
+        let g = nav.inner.lock().expect("nav");
+        assert!(g.call.is_none());
+        assert!(g.read.is_none());
+        let attempt = g.attempt.as_ref().expect("tombstone");
+        assert_eq!(attempt.state, AttemptState::Cancelled);
+        assert!(attempt.started_url.is_empty());
+        assert!(attempt.raw_commit_url.is_none());
+        assert!(attempt.base_override.is_none());
+        assert!(attempt.frame_id.is_none());
+    }
+
+    #[test]
+    fn no_loader_reply_aborts_quietly_on_unrelated_evidence_and_deadline() {
+        for evidence in ["start", "commit", "failure", "load", "deadline"] {
+            let (nav, now) = test_nav();
+            let call = begin_test(&nav, 1, "https://no-id.test/", None, now);
+            nav.on_fence(1);
+            collect(
+                test_reply(&nav, 1, "F", None, None),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            assert!(call.slot.get().is_none(), "{evidence}");
+            let events = match evidence {
+                "start" => test_start(
+                    &nav,
+                    "F",
+                    "LX",
+                    "https://other.test/",
+                    "differentDocument",
+                )
+                .events,
+                "commit" => test_commit(&nav, "F", "LX", "https://other.test/").events,
+                "failure" => nav
+                    .on_loading_failed(Some("F"), None, "boom", false, Instant::now())
+                    .events,
+                "load" => test_load(&nav, "F", "LX").events,
+                "deadline" => {
+                    let outcome = nav.timeout(&call, now + Duration::from_secs(31));
+                    assert!(matches!(outcome, NavOutcome::Aborted(_)), "{evidence}");
+                    Vec::new()
+                }
+                _ => unreachable!(),
+            };
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(
+                        event,
+                        ViewEvent::NavigationFailed { .. }
+                            | ViewEvent::NavigationFinished { .. }
+                    )),
+                "{evidence}: {events:?}"
+            );
+            assert!(
+                matches!(call.slot.get(), Some(NavOutcome::Aborted(_))),
+                "{evidence}: {:?}",
+                call.slot.get()
+            );
+            let snapshot = nav.snapshot();
+            assert!(snapshot["error"].is_null(), "{evidence}: {snapshot}");
+            assert_eq!(snapshot["finished"], 0, "{evidence}");
+        }
+    }
+
+    #[test]
+    fn error_page_commit_and_load_suppress_finish_and_fail_once() {
+        let (nav, now) = test_nav();
+        let call = begin_test(&nav, 1, "http://bad.test/", None, now);
+        nav.on_fence(1);
+        collect(
+            test_start(&nav, "F", "LE", "http://bad.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let commit = test_commit(&nav, "F", "LE", "chrome-error://chromewebdata/");
+        assert!(commit.events.is_empty());
+        assert!(commit.doc_url.is_none());
+        assert!(commit.main_commit.is_none());
+        let load = test_load(&nav, "F", "LE");
+        assert!(load.events.is_empty());
+        assert!(load.reads.is_empty());
+        let reply = test_reply(&nav, 1, "F", Some("LE"), Some("net::ERR_UNSAFE_PORT"));
+        assert!(reply.events.is_empty());
+        assert!(matches!(
+            call.slot.get(),
+            Some(NavOutcome::Failed { ref code, ref message })
+                if code == code::NAVIGATION_FAILED && message.contains("http://bad.test/")
+                    && message.contains("ERR_UNSAFE_PORT")
+        ));
+        let snapshot = nav.snapshot();
+        assert_eq!(snapshot["url"], "about:blank");
+        assert_eq!(snapshot["finished"], 0);
+        assert_eq!(snapshot["error"]["code"], code::NAVIGATION_FAILED);
+        let late_commit = test_commit(&nav, "F", "LE", "chrome-error://chromewebdata/");
+        let late_load = test_load(&nav, "F", "LE");
+        assert!(late_commit.events.is_empty() && late_load.events.is_empty());
+        assert!(late_load.reads.is_empty());
+
+        let (nav, now) = test_nav();
+        let call = begin_test(&nav, 2, "http://bad.test/", None, now);
+        nav.on_fence(2);
+        collect(
+            test_start(&nav, "F", "LE2", "http://bad.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_commit(&nav, "F", "LE2", "chrome-error://chromewebdata/"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(test_load(&nav, "F", "LE2"), &mut Vec::new(), &mut Vec::new());
+        let reply = test_reply(&nav, 2, "F", Some("LE2"), None);
+        assert!(reply.events.is_empty());
+        assert!(matches!(
+            call.slot.get(),
+            Some(NavOutcome::Failed { ref code, .. }) if code == code::NAVIGATION_FAILED
+        ));
+    }
+
+    #[test]
+    fn unprompted_error_page_emits_one_failure_and_never_finishes() {
+        let (nav, _now) = test_nav();
+        collect(
+            test_start(&nav, "F", "LE", "http://bad.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let commit = test_commit(&nav, "F", "LE", "chrome-error://chromewebdata/");
+        assert!(commit.events.is_empty());
+        let load = test_load(&nav, "F", "LE");
+        assert!(load.reads.is_empty());
+        assert_eq!(
+            load.events,
+            vec![ViewEvent::NavigationFailed {
+                url: "http://bad.test/".to_string(),
+                code: code::NAVIGATION_FAILED.to_string(),
+                message: "chrome-error".to_string(),
+            }]
+        );
+        let duplicate = test_load(&nav, "F", "LE");
+        assert!(duplicate.events.is_empty() && duplicate.reads.is_empty());
+        let snapshot = nav.snapshot();
+        assert_eq!(snapshot["url"], "about:blank");
+        assert_eq!(snapshot["finished"], 0);
+        assert_eq!(snapshot["error"]["code"], code::NAVIGATION_FAILED);
+        let fragment = nav.on_navigated_within_document(
+            "F",
+            "about:blank#late",
+            Instant::now(),
+        );
+        assert!(fragment.events.is_empty());
+        assert!(fragment.doc_url.is_none());
+    }
+
+    #[test]
+    fn destroyed_context_or_failed_read_cannot_succeed() {
+        let (nav, now) = test_nav();
+        let call = begin_test(&nav, 1, "https://ctx.test/", None, now);
+        nav.on_fence(1);
+        collect(
+            test_start(&nav, "F", "LC", "https://ctx.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_reply(&nav, 1, "F", Some("LC"), None),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_commit(&nav, "F", "LC", "https://ctx.test/"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(test_context(&nav, 7), &mut Vec::new(), &mut Vec::new());
+        let load = test_load(&nav, "F", "LC");
+        assert_eq!(load.reads.len(), 1);
+        nav.on_context_destroyed(7);
+        let read = &load.reads[0];
+        let effects = test_read_ok(&nav, read, "https://ctx.test/", "Ctx");
+        assert!(effects.events.is_empty());
+        assert!(matches!(
+            call.slot.get(),
+            Some(NavOutcome::Failed { ref code, ref message })
+                if code == code::NAVIGATION_FAILED && message.contains("context")
+        ));
+        assert_eq!(nav.snapshot()["finished"], 0);
+        assert_eq!(nav.snapshot()["title"], "");
+
+        let (nav, now) = test_nav();
+        let call = begin_test(&nav, 2, "https://read.test/", None, now);
+        nav.on_fence(2);
+        collect(
+            test_start(&nav, "F", "LR", "https://read.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_reply(&nav, 2, "F", Some("LR"), None),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_commit(&nav, "F", "LR", "https://read.test/"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(test_context(&nav, 8), &mut Vec::new(), &mut Vec::new());
+        let load = test_load(&nav, "F", "LR");
+        let effects = nav.apply_read(
+            load.reads[0].token,
+            Err("evaluate failed".to_string()),
+            now,
+        );
+        assert!(effects.events.is_empty());
+        assert!(matches!(
+            call.slot.get(),
+            Some(NavOutcome::Failed { ref code, ref message })
+                if code == code::NAVIGATION_FAILED && message.contains("read failed")
+        ));
+        assert_eq!(nav.snapshot()["finished"], 0);
+    }
+
+    #[test]
+    fn renderer_failed_read_emits_one_unprompted_failure() {
+        let (nav, _now) = test_nav();
+        collect(
+            test_start(&nav, "F", "LR", "https://renderer.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_commit(&nav, "F", "LR", "https://renderer.test/"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(test_context(&nav, 8), &mut Vec::new(), &mut Vec::new());
+        let load = test_load(&nav, "F", "LR");
+        assert_eq!(load.reads.len(), 1);
+        nav.on_context_destroyed(8);
+        let effects = test_read_ok(&nav, &load.reads[0], "https://renderer.test/", "R");
+        assert_eq!(
+            effects.events,
+            vec![ViewEvent::NavigationFailed {
+                url: "https://renderer.test/".to_string(),
+                code: code::NAVIGATION_FAILED.to_string(),
+                message: "document execution context is no longer current".to_string(),
+            }]
+        );
+        assert_eq!(nav.snapshot()["finished"], 0);
+        assert_eq!(nav.snapshot()["error"]["code"], code::NAVIGATION_FAILED);
+    }
+
+    #[test]
+    fn loading_failed_correlates_main_frame_loader_and_ignores_aborted() {
+        let (nav, now) = test_nav();
+        let call = begin_test(&nav, 1, "https://fail.test/", None, now);
+        nav.on_fence(1);
+        collect(
+            test_start(&nav, "F", "LF", "https://fail.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_reply(&nav, 1, "F", Some("LF"), None),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_commit(&nav, "F", "LF", "https://fail.test/"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        for effects in [
+            nav.on_loading_failed(Some("child"), Some("LF"), "child bad", false, now),
+            nav.on_loading_failed(Some("F"), Some("OTHER"), "late old", false, now),
+            nav.on_loading_failed(Some("F"), Some("LF"), "net::ERR_ABORTED", false, now),
+            nav.on_loading_failed(Some("F"), Some("LF"), "net::ERR_ABORTED", true, now),
+        ] {
+            assert!(effects.events.is_empty());
+            assert!(call.slot.get().is_none());
+        }
+        let failed = nav.on_loading_failed(Some("F"), Some("LF"), "boom", false, now);
+        assert!(failed.events.is_empty());
+        assert!(matches!(
+            call.slot.get(),
+            Some(NavOutcome::Failed { ref code, ref message })
+                if code == code::NAVIGATION_FAILED && message.contains("https://fail.test/")
+                    && message.contains("boom")
+        ));
+        assert_eq!(nav.snapshot()["finished"], 0);
+        let duplicate = nav.on_loading_failed(Some("F"), Some("LF"), "boom", false, now);
+        assert!(duplicate.events.is_empty());
+    }
+
+    #[test]
+    fn typed_same_document_fragment_waits_for_start_reply_and_event() {
+        for order in ["reply_then_fragment", "fragment_then_reply"] {
+            let (nav, now) = test_nav();
+            test_context(&nav, 5);
+            let url = "about:blank#section";
+            let call = begin_test(&nav, 1, url, None, now);
+            nav.on_fence(1);
+            let mut events = Vec::new();
+            let mut reads = Vec::new();
+            match order {
+                "reply_then_fragment" => {
+                    collect(
+                        test_start(&nav, "F", "LS", url, "sameDocument"),
+                        &mut events,
+                        &mut reads,
+                    );
+                    collect(
+                        test_reply(&nav, 1, "F", None, None),
+                        &mut events,
+                        &mut reads,
+                    );
+                    assert!(reads.is_empty());
+                    collect(
+                        nav.on_navigated_within_document("F", url, now),
+                        &mut events,
+                        &mut reads,
+                    );
+                }
+                "fragment_then_reply" => {
+                    collect(
+                        test_start(&nav, "F", "LS", url, "sameDocument"),
+                        &mut events,
+                        &mut reads,
+                    );
+                    collect(
+                        nav.on_navigated_within_document("F", url, now),
+                        &mut events,
+                        &mut reads,
+                    );
+                    assert!(reads.is_empty());
+                    collect(
+                        test_reply(&nav, 1, "F", None, None),
+                        &mut events,
+                        &mut reads,
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(reads.len(), 1, "{order}");
+            assert!(events.is_empty());
+            events.extend(finish_reads(&nav, &reads, url, "Fragment"));
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: url.to_string(),
+                    title: "Fragment".to_string(),
+                }),
+                "{order}"
+            );
+            assert_eq!(
+                events,
+                vec![ViewEvent::NavigationFinished {
+                    url: url.to_string(),
+                    title: "Fragment".to_string(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }],
+                "{order}"
+            );
+            let snapshot = nav.snapshot();
+            assert_eq!(snapshot["url"], url);
+            assert_eq!(snapshot["title"], "Fragment");
+            assert_eq!(snapshot["started"], 0);
+            assert_eq!(snapshot["finished"], 1);
+        }
+    }
+
+    #[test]
+    fn same_document_requires_exact_url_and_ignores_history_typed_start() {
+        let (nav, now) = test_nav();
+        test_context(&nav, 5);
+        let url = "about:blank#wanted";
+        let call = begin_test(&nav, 1, url, None, now);
+        nav.on_fence(1);
+        let mut reads = Vec::new();
+        collect(test_start(&nav, "F", "LS", url, "sameDocument"), &mut Vec::new(), &mut reads);
+        collect(test_reply(&nav, 1, "F", None, None), &mut Vec::new(), &mut reads);
+        collect(
+            nav.on_navigated_within_document("F", "about:blank#other", now),
+            &mut Vec::new(),
+            &mut reads,
+        );
+        assert!(reads.is_empty());
+        let timeout = nav.timeout(&call, now + Duration::from_secs(31));
+        assert!(matches!(timeout, NavOutcome::Aborted(_)));
+        assert_eq!(nav.snapshot()["finished"], 0);
+
+        let (nav, now) = test_nav();
+        test_context(&nav, 5);
+        let url = "about:blank";
+        let call = begin_test(&nav, 2, url, None, now);
+        nav.on_fence(2);
+        let mut reads = Vec::new();
+        collect(
+            test_start(&nav, "F", "LSH", url, "historySameDocument"),
+            &mut Vec::new(),
+            &mut reads,
+        );
+        collect(test_reply(&nav, 2, "F", None, None), &mut Vec::new(), &mut reads);
+        collect(
+            nav.on_navigated_within_document("F", url, now),
+            &mut Vec::new(),
+            &mut reads,
+        );
+        assert!(reads.is_empty());
+        assert!(call.slot.get().is_none());
+        assert_eq!(nav.snapshot()["finished"], 0);
+        collect(
+            test_start(&nav, "F", "LSE", url, "sameDocument"),
+            &mut Vec::new(),
+            &mut reads,
+        );
+        collect(
+            nav.on_navigated_within_document("F", url, now),
+            &mut Vec::new(),
+            &mut reads,
+        );
+        assert_eq!(reads.len(), 1);
+        let events = finish_reads(&nav, &reads, url, "Equal");
+        assert_eq!(
+            call.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: url.to_string(),
+                title: "Equal".to_string(),
+            })
+        );
+        assert_eq!(
+            events,
+            vec![ViewEvent::NavigationFinished {
+                url: url.to_string(),
+                title: "Equal".to_string(),
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+
+        let (nav, now) = test_nav();
+        test_context(&nav, 5);
+        let call = begin_test(&nav, 3, "about:blank", None, now);
+        nav.on_fence(3);
+        let mut reads = Vec::new();
+        collect(
+            test_start(&nav, "F", "LSE", "about:blank", "sameDocument"),
+            &mut Vec::new(),
+            &mut reads,
+        );
+        collect(test_reply(&nav, 3, "F", None, None), &mut Vec::new(), &mut reads);
+        collect(
+            nav.on_navigated_within_document("F", "about:blank", now),
+            &mut Vec::new(),
+            &mut reads,
+        );
+        assert_eq!(reads.len(), 1);
+        let events = finish_reads(&nav, &reads, "about:blank", "Equal");
+        assert_eq!(
+            call.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: "about:blank".to_string(),
+                title: "Equal".to_string(),
+            })
+        );
+        assert_eq!(
+            events,
+            vec![ViewEvent::NavigationFinished {
+                url: "about:blank".to_string(),
+                title: "Equal".to_string(),
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn loader_reply_wins_over_provisional_fragment_evidence() {
+        let (nav, now) = test_nav();
+        let fragment = "about:blank#section";
+        let call = begin_test(&nav, 1, fragment, None, now);
+        nav.on_fence(1);
+        let mut reads = Vec::new();
+        collect(
+            test_start(&nav, "F", "LS", fragment, "sameDocument"),
+            &mut Vec::new(),
+            &mut reads,
+        );
+        collect(
+            nav.on_navigated_within_document("F", fragment, now),
+            &mut Vec::new(),
+            &mut reads,
+        );
+        let reply = test_reply(&nav, 1, "F", Some("LF"), None);
+        assert!(reply.events.is_empty());
+        assert!(reply.reads.is_empty());
+        assert!(reads.is_empty());
+        assert!(call.slot.get().is_none());
+        let g = nav.inner.lock().expect("nav");
+        assert!(g.call.as_ref().is_some_and(|c| c.reply_loader.as_deref() == Some("LF")));
+        drop(g);
+        collect(
+            test_commit(&nav, "F", "LF", "https://fresh.test/"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(test_context(&nav, 4), &mut Vec::new(), &mut Vec::new());
+        let load = test_load(&nav, "F", "LF");
+        assert_eq!(load.reads.len(), 1);
+        let events = finish_reads(&nav, &load.reads, "https://fresh.test/", "Fresh");
+        assert_eq!(
+            call.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: "https://fresh.test/".to_string(),
+                title: "Fresh".to_string(),
+            })
+        );
+        assert_eq!(
+            events,
+            vec![ViewEvent::NavigationFinished {
+                url: "https://fresh.test/".to_string(),
+                title: "Fresh".to_string(),
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn replacement_aborts_provisional_fragment_and_invalidates_candidate() {
+        let (nav, now) = test_nav();
+        let fragment = "about:blank#section";
+        let call = begin_test(&nav, 1, fragment, None, now);
+        nav.on_fence(1);
+        collect(
+            test_start(&nav, "F", "LS", fragment, "sameDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_reply(&nav, 1, "F", None, None),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            nav.on_navigated_within_document("F", fragment, now),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let start = test_start(&nav, "F", "LR", "https://replace.test/", "differentDocument");
+        assert!(start.events.is_empty());
+        assert!(matches!(call.slot.get(), Some(NavOutcome::Aborted(_))));
+        let load = test_load(&nav, "F", "LR");
+        assert!(load.reads.is_empty());
+    }
+
+    #[test]
+    fn after_load_same_document_update_uses_cached_title_and_no_new_start() {
+        let (nav, now) = test_nav();
+        collect(
+            test_start(&nav, "F", "LA", "https://app.test/home", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_commit(&nav, "F", "LA", "https://app.test/home"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(test_context(&nav, 2), &mut Vec::new(), &mut Vec::new());
+        let load = test_load(&nav, "F", "LA");
+        finish_reads(&nav, &load.reads, "https://app.test/home", "App Title");
+        let snapshot_before = nav.snapshot();
+        let update = nav.on_navigated_within_document("F", "https://app.test/#/route", now);
+        assert_eq!(
+            update.events,
+            vec![ViewEvent::RouteChanged {
+                url: "https://app.test/#/route".to_string(),
+                title: "App Title".to_string(),
+            }]
+        );
+        let snapshot_after = nav.snapshot();
+        assert_eq!(snapshot_after["url"], "https://app.test/#/route");
+        assert_eq!(snapshot_after["title"], "App Title");
+        assert_eq!(snapshot_after["started"], snapshot_before["started"]);
+        assert_eq!(snapshot_after["finished"], snapshot_before["finished"]);
+    }
+
+    #[test]
+    fn boot_route_changes_finish_with_live_route_and_title_once() {
+        let (nav, now) = test_nav();
+        let call = begin_test(&nav, 1, "https://app.test/home", None, now);
+        nav.on_fence(1);
+        collect(
+            test_start(&nav, "F", "LB", "https://app.test/home", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_reply(&nav, 1, "F", Some("LB"), None),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_commit(&nav, "F", "LB", "https://app.test/home"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(test_context(&nav, 6), &mut Vec::new(), &mut Vec::new());
+        collect(
+            nav.on_navigated_within_document("F", "https://app.test/#/boot", now),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert!(call.slot.get().is_none());
+        let load = test_load(&nav, "F", "LB");
+        assert_eq!(load.reads.len(), 1);
+        let events = finish_reads(&nav, &load.reads, "https://app.test/#/boot", "Live Title");
+        assert_eq!(
+            events,
+            vec![ViewEvent::NavigationFinished {
+                url: "https://app.test/#/boot".to_string(),
+                title: "Live Title".to_string(),
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+        assert_eq!(
+            call.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: "https://app.test/#/boot".to_string(),
+                title: "Live Title".to_string(),
+            })
+        );
+        assert_eq!(nav.snapshot()["url"], "https://app.test/#/boot");
+        assert_eq!(nav.snapshot()["finished"], 1);
+    }
+
+    #[test]
+    fn old_cleanup_after_new_registration_is_ignored() {
+        let (nav, now) = test_nav();
+        let first = begin_test(&nav, 1, "https://old.test/", None, now);
+        nav.on_fence(1);
+        collect(
+            test_start(&nav, "F", "LO", "https://old.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_reply(&nav, 1, "F", Some("LO"), None),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_commit(&nav, "F", "LO", "https://old.test/"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(test_context(&nav, 3), &mut Vec::new(), &mut Vec::new());
+        let old_load = test_load(&nav, "F", "LO");
+        assert_eq!(old_load.reads.len(), 1);
+        let old_read = old_load.reads[0].token;
+        let second = begin_test(&nav, 2, "https://new.test/", None, now);
+        assert!(matches!(first.slot.get(), Some(NavOutcome::Aborted(_))));
+        let old_result = nav.apply_read(
+            old_read,
+            Ok(json!({"result": {"value": {"u": "https://old.test/", "t": "Old"}}})),
+            now,
+        );
+        assert!(old_result.events.is_empty() && old_result.reads.is_empty());
+        assert!(second.slot.get().is_none());
+        nav.on_fence(2);
+        collect(
+            test_start(&nav, "F", "LN", "https://new.test/", "differentDocument"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_reply(&nav, 2, "F", Some("LN"), None),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(
+            test_commit(&nav, "F", "LN", "https://new.test/"),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        collect(test_context(&nav, 4), &mut Vec::new(), &mut Vec::new());
+        let new_load = test_load(&nav, "F", "LN");
+        let events = finish_reads(&nav, &new_load.reads, "https://new.test/", "New");
+        assert_eq!(
+            second.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: "https://new.test/".to_string(),
+                title: "New".to_string(),
+            })
+        );
+        assert_eq!(
+            events,
+            vec![ViewEvent::NavigationFinished {
+                url: "https://new.test/".to_string(),
+                title: "New".to_string(),
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+        assert_eq!(nav.snapshot()["url"], "https://new.test/");
+        assert_eq!(nav.snapshot()["finished"], 1);
+    }
+
+    #[test]
+    fn bounded_navigation_state_drops_old_allocations_after_many_data_loads() {
+        let (nav, now) = test_nav();
+        let payload = "x".repeat(32 * 1024);
+        for index in 0..128u64 {
+            let data_url = format!("data:text/html;base64,{payload}");
+            let loader = format!("L{index}");
+            let base = format!("https://page{index}.test/");
+            let call = begin_test(&nav, index + 1, &data_url, Some(&base), now);
+            nav.on_fence(index + 1);
+            let mut events = Vec::new();
+            let mut reads = Vec::new();
+            collect(
+                test_start(&nav, "F", &loader, &data_url, "differentDocument"),
+                &mut events,
+                &mut reads,
+            );
+            collect(
+                test_start(&nav, "child", "child-loader", "https://child.test/", "differentDocument"),
+                &mut events,
+                &mut reads,
+            );
+            collect(
+                test_reply(&nav, index + 1, "F", Some(&loader), None),
+                &mut events,
+                &mut reads,
+            );
+            collect(
+                test_commit(&nav, "F", &loader, &data_url),
+                &mut events,
+                &mut reads,
+            );
+            collect(test_context(&nav, index as i64 + 10), &mut events, &mut reads);
+            collect(test_load(&nav, "F", &loader), &mut events, &mut reads);
+            collect(test_load(&nav, "child", "child-loader"), &mut events, &mut reads);
+            assert_eq!(reads.len(), 1, "iteration {index}");
+            let events = finish_reads(&nav, &reads, &data_url, &format!("T{index}"));
+            assert_eq!(events.len(), 1, "iteration {index}");
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: base.clone(),
+                    title: format!("T{index}"),
+                }),
+                "iteration {index}"
+            );
+            let g = nav.inner.lock().expect("nav");
+            assert!(g.call.is_none());
+            assert!(g.read.is_none());
+            let attempt = g.attempt.as_ref().expect("attempt");
+            assert!(attempt.finished);
+            assert!(attempt.started_url.is_empty());
+            assert!(attempt.raw_commit_url.is_none());
+            assert!(attempt.base_override.is_none());
+            assert!(attempt.frame_id.is_none());
+            assert!(attempt.loader_id.len() < 32);
+        }
+        let small_url = "data:text/html,ok";
+        let small = begin_test(&nav, 300, small_url, Some("https://small.test/"), now);
+        nav.on_fence(300);
+        let mut events = Vec::new();
+        let mut reads = Vec::new();
+        collect(
+            test_start(&nav, "F", "LS", small_url, "differentDocument"),
+            &mut events,
+            &mut reads,
+        );
+        collect(
+            test_reply(&nav, 300, "F", Some("LS"), None),
+            &mut events,
+            &mut reads,
+        );
+        collect(
+            test_commit(&nav, "F", "LS", small_url),
+            &mut events,
+            &mut reads,
+        );
+        collect(test_context(&nav, 400), &mut events, &mut reads);
+        collect(test_load(&nav, "F", "LS"), &mut events, &mut reads);
+        let events = finish_reads(&nav, &reads, small_url, "S");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            small.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: "https://small.test/".to_string(),
+                title: "S".to_string(),
+            })
+        );
+        let g = nav.inner.lock().expect("nav");
+        let doc = g.document.as_ref().expect("document");
+        assert!(doc.url.len() < 64);
+        assert!(doc.url.capacity() < 4096);
+        assert!(doc.title.len() < 16);
+        assert!(doc.title.capacity() < 4096);
+        let attempt = g.attempt.as_ref().expect("attempt");
+        assert!(attempt.started_url.capacity() == 0);
+        assert!(attempt.loader_id.len() < 32);
+        assert!(g.call.is_none());
+        assert!(g.read.is_none());
+        assert_eq!(g.started_count, 129);
+        assert_eq!(g.finished_count, 129);
+    }
+
+    #[test]
+    fn initial_no_reply_deadline_is_timeout_and_ticket_releases_on_reply() {
+        let (nav, now) = test_nav();
+        let call = begin_test(&nav, 1, "https://initial.test/", None, now);
+        assert!(!ticket_released(&nav, call.id));
+        let outcome = nav.timeout(&call, now + Duration::from_secs(31));
+        assert!(matches!(
+            outcome,
+            NavOutcome::Failed { ref code, .. } if code == code::TIMEOUT
+        ));
+        let (nav, now) = test_nav();
+        let call = begin_test(&nav, 2, "https://reply.test/", None, now);
+        assert!(!ticket_released(&nav, call.id));
+        test_reply(&nav, 2, "F", Some("L"), None);
+        assert!(ticket_released(&nav, call.id));
+    }
+
+    #[test]
+    fn load_outcome_maps_success_abort_and_failure_codes() {
+        let loaded = json!({"url": "https://ok.test/", "title": "Okay"});
+        assert_eq!(
+            map_load_outcome(Ok(LoadOutcome::Loaded(loaded.clone()))).expect("loaded"),
+            loaded
+        );
+        let aborted = map_load_outcome(Ok(LoadOutcome::Aborted(
+            "navigation replaced".to_string(),
+        )))
+        .expect_err("aborted");
+        assert_eq!(aborted.code(), code::NAVIGATION_ABORTED);
+        assert!(aborted.to_string().contains("navigation replaced"));
+        let failed = map_load_outcome(Err(Error::proto(
+            code::NAVIGATION_FAILED,
+            "real failure",
+        )))
+        .expect_err("failed");
+        assert_eq!(failed.code(), code::NAVIGATION_FAILED);
+        let timed_out =
+            map_load_outcome(Err(Error::proto(code::TIMEOUT, "stalled"))).expect_err("timeout");
+        assert_eq!(timed_out.code(), code::TIMEOUT);
+    }
+
+    #[test]
+    fn fragment_on_loaded_page_reads_title_once_without_start() {
+        for order in ["reply_then_event", "event_then_reply"] {
+            let (nav, now) = test_nav();
+            let page = "https://app.test/page";
+            complete_load_with_title(&nav, 1, "LA", page, "Page A", 5, now);
+            let fragment = "https://app.test/page#detail";
+            let call = begin_test(&nav, 2, fragment, None, now);
+            nav.on_fence(2);
+            let mut events = Vec::new();
+            let mut reads = Vec::new();
+            collect(
+                test_start(&nav, "F", "LS", fragment, "sameDocument"),
+                &mut events,
+                &mut reads,
+            );
+            if order == "reply_then_event" {
+                collect(
+                    test_reply(&nav, 2, "F", None, None),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(reads.is_empty(), "{order}");
+                collect(
+                    nav.on_navigated_within_document("F", fragment, now),
+                    &mut events,
+                    &mut reads,
+                );
+            } else {
+                collect(
+                    nav.on_navigated_within_document("F", fragment, now),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(reads.is_empty(), "{order}");
+                collect(
+                    test_reply(&nav, 2, "F", None, None),
+                    &mut events,
+                    &mut reads,
+                );
+            }
+            assert_eq!(reads.len(), 1, "{order}");
+            assert!(events.is_empty(), "{order}: {events:?}");
+            let finished = finish_reads(&nav, &reads, fragment, "Page A");
+            assert_eq!(
+                finished,
+                vec![ViewEvent::NavigationFinished {
+                    url: fragment.to_string(),
+                    title: "Page A".to_string(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }],
+                "{order}"
+            );
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: fragment.to_string(),
+                    title: "Page A".to_string(),
+                }),
+                "{order}"
+            );
+            let snapshot = nav.snapshot();
+            assert_eq!(snapshot["url"], fragment, "{order}");
+            assert_eq!(snapshot["title"], "Page A", "{order}");
+            assert_eq!(snapshot["started"], 1, "{order}");
+            assert_eq!(snapshot["finished"], 2, "{order}");
+        }
+    }
+
+    #[test]
+    fn old_script_history_does_not_release_pending_cross_document_load() {
+        for timing in ["before_start", "after_start", "after_commit"] {
+            let (nav, now) = test_nav();
+            complete_load_with_title(&nav, 1, "LA", "https://a.test/doc", "Page A", 5, now);
+            let next = "https://b.test/next";
+            let call = begin_test(&nav, 2, next, None, now);
+            nav.on_fence(2);
+            let mut events = Vec::new();
+            let mut reads = Vec::new();
+            if timing == "before_start" {
+                collect(
+                    nav.on_navigated_within_document("F", "https://a.test/doc#old", now),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(call.slot.get().is_none(), "{timing}");
+                assert!(events.is_empty() && reads.is_empty(), "{timing}");
+                assert_eq!(
+                    nav.snapshot()["url"],
+                    "https://a.test/doc#old",
+                    "{timing}"
+                );
+                assert_eq!(nav.snapshot()["title"], "Page A", "{timing}");
+            }
+            collect(
+                test_start(&nav, "F", "LB", next, "differentDocument"),
+                &mut events,
+                &mut reads,
+            );
+            if timing == "after_start" {
+                collect(
+                    nav.on_navigated_within_document("F", "https://a.test/doc#old", now),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(call.slot.get().is_none(), "{timing}");
+                assert!(events.is_empty() && reads.is_empty(), "{timing}");
+                assert_eq!(
+                    nav.snapshot()["url"],
+                    "https://a.test/doc#old",
+                    "{timing}"
+                );
+                assert_eq!(nav.snapshot()["title"], "Page A", "{timing}");
+            }
+            collect(
+                test_reply(&nav, 2, "F", Some("LB"), None),
+                &mut events,
+                &mut reads,
+            );
+            collect(test_commit(&nav, "F", "LB", next), &mut events, &mut reads);
+            if timing == "after_commit" {
+                collect(
+                    nav.on_navigated_within_document("F", "https://a.test/doc#old", now),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(call.slot.get().is_none(), "{timing}");
+                assert!(
+                    events.iter().all(|event| !matches!(
+                        event,
+                        ViewEvent::NavigationFinished { .. } | ViewEvent::NavigationFailed { .. }
+                    )),
+                    "{timing}: {events:?}"
+                );
+                assert!(reads.is_empty(), "{timing}");
+                assert_eq!(nav.snapshot()["title"], "", "{timing}");
+            }
+            collect(test_context(&nav, 6), &mut events, &mut reads);
+            collect(test_load(&nav, "F", "LB"), &mut events, &mut reads);
+            assert_eq!(reads.len(), 1, "{timing}");
+            let finished = finish_reads(&nav, &reads, next, "B Title");
+            assert_eq!(
+                finished,
+                vec![ViewEvent::NavigationFinished {
+                    url: next.to_string(),
+                    title: "B Title".to_string(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }],
+                "{timing}"
+            );
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: next.to_string(),
+                    title: "B Title".to_string(),
+                }),
+                "{timing}"
+            );
+            let snapshot = nav.snapshot();
+            assert_eq!(snapshot["url"], next, "{timing}");
+            assert_eq!(snapshot["title"], "B Title", "{timing}");
+            assert_eq!(snapshot["started"], 2, "{timing}");
+            assert_eq!(snapshot["finished"], 2, "{timing}");
+            assert!(
+                events
+                    .iter()
+                    .all(|event| !matches!(event, ViewEvent::NavigationFailed { .. })),
+                "{timing}: {events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, ViewEvent::NavigationFinished { .. }))
+                    .count(),
+                0,
+                "{timing}: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn old_script_history_before_typed_start_never_completes_or_aborts_fragment() {
+        for variant in ["reply_old_typed", "old_typed_reply", "equal_url_old_typed"] {
+            let (nav, now) = test_nav();
+            let page = "https://a.test/page";
+            complete_load_with_title(&nav, 1, "LA", page, "Page A", 5, now);
+            let (requested, typed, other, exact) = if variant == "equal_url_old_typed" {
+                (
+                    page.to_string(),
+                    page.to_string(),
+                    "https://a.test/page#old".to_string(),
+                    page.to_string(),
+                )
+            } else {
+                let fragment = "https://a.test/page#section";
+                (
+                    fragment.to_string(),
+                    fragment.to_string(),
+                    "https://a.test/page#old".to_string(),
+                    fragment.to_string(),
+                )
+            };
+            let call = begin_test(&nav, 2, &requested, None, now);
+            nav.on_fence(2);
+            let mut events = Vec::new();
+            let mut reads = Vec::new();
+            if variant == "reply_old_typed" || variant == "equal_url_old_typed" {
+                collect(
+                    test_reply(&nav, 2, "F", None, None),
+                    &mut events,
+                    &mut reads,
+                );
+                collect(
+                    nav.on_navigated_within_document("F", &other, now),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(call.slot.get().is_none(), "{variant}");
+                assert!(reads.is_empty(), "{variant}");
+                assert!(events.is_empty(), "{variant}: {events:?}");
+                collect(
+                    test_start(&nav, "F", "LS", &typed, "sameDocument"),
+                    &mut events,
+                    &mut reads,
+                );
+            } else {
+                collect(
+                    nav.on_navigated_within_document("F", &other, now),
+                    &mut events,
+                    &mut reads,
+                );
+                assert!(call.slot.get().is_none(), "{variant}");
+                collect(
+                    test_start(&nav, "F", "LS", &typed, "sameDocument"),
+                    &mut events,
+                    &mut reads,
+                );
+                collect(
+                    test_reply(&nav, 2, "F", None, None),
+                    &mut events,
+                    &mut reads,
+                );
+            }
+            collect(
+                nav.on_navigated_within_document("F", &other, now),
+                &mut events,
+                &mut reads,
+            );
+            assert!(reads.is_empty(), "{variant}");
+            assert!(call.slot.get().is_none(), "{variant}");
+            assert!(events.is_empty(), "{variant}: {events:?}");
+            collect(
+                nav.on_navigated_within_document("F", &exact, now),
+                &mut events,
+                &mut reads,
+            );
+            assert_eq!(reads.len(), 1, "{variant}");
+            assert!(events.is_empty(), "{variant}: {events:?}");
+            let finished = finish_reads(&nav, &reads, &exact, "Page A");
+            assert_eq!(
+                finished,
+                vec![ViewEvent::NavigationFinished {
+                    url: exact.clone(),
+                    title: "Page A".to_string(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }],
+                "{variant}"
+            );
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: exact.clone(),
+                    title: "Page A".to_string(),
+                }),
+                "{variant}"
+            );
+            let snapshot = nav.snapshot();
+            assert_eq!(snapshot["url"], exact, "{variant}");
+            assert_eq!(snapshot["title"], "Page A", "{variant}");
+            assert_eq!(snapshot["started"], 1, "{variant}");
+            assert_eq!(snapshot["finished"], 2, "{variant}");
+        }
+    }
+
+    #[test]
+    fn replacement_same_url_isolates_provisional_fragment_callers() {
+        let (nav, now) = test_nav();
+        let page = "https://a.test/page";
+        complete_load_with_title(&nav, 1, "LA", page, "Page A", 5, now);
+        let fragment = "https://a.test/page#section";
+        let first = begin_test(&nav, 2, fragment, None, now);
+        nav.on_fence(2);
+        let mut ignored_events = Vec::new();
+        let mut reads = Vec::new();
+        collect(
+            test_start(&nav, "F", "LS1", fragment, "sameDocument"),
+            &mut ignored_events,
+            &mut reads,
+        );
+        collect(
+            test_reply(&nav, 2, "F", None, None),
+            &mut ignored_events,
+            &mut reads,
+        );
+        collect(
+            nav.on_navigated_within_document("F", fragment, now),
+            &mut ignored_events,
+            &mut reads,
+        );
+        assert_eq!(reads.len(), 1);
+        let stale_read = reads.remove(0);
+        let second = begin_test(&nav, 3, fragment, None, now);
+        assert!(matches!(first.slot.get(), Some(NavOutcome::Aborted(_))));
+        assert!(second.slot.get().is_none());
+        let stale = nav.apply_read(
+            stale_read.token,
+            Ok(json!({"result": {"value": {"t": "Stale Title"}}})),
+            now,
+        );
+        assert!(stale.events.is_empty());
+        assert!(stale.reads.is_empty());
+        assert!(second.slot.get().is_none());
+        assert_eq!(nav.snapshot()["title"], "Page A");
+        nav.on_fence(3);
+        let mut events = Vec::new();
+        let mut new_reads = Vec::new();
+        collect(
+            test_start(&nav, "F", "LS2", fragment, "sameDocument"),
+            &mut events,
+            &mut new_reads,
+        );
+        collect(
+            test_reply(&nav, 3, "F", None, None),
+            &mut events,
+            &mut new_reads,
+        );
+        collect(
+            nav.on_navigated_within_document("F", fragment, now),
+            &mut events,
+            &mut new_reads,
+        );
+        assert_eq!(new_reads.len(), 1);
+        assert_ne!(new_reads[0].token, stale_read.token);
+        assert!(events.is_empty(), "{events:?}");
+        let finished = finish_reads(&nav, &new_reads, fragment, "Page A");
+        assert_eq!(
+            finished,
+            vec![ViewEvent::NavigationFinished {
+                url: fragment.to_string(),
+                title: "Page A".to_string(),
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+        assert_eq!(
+            second.slot.get(),
+            Some(NavOutcome::Loaded {
+                url: fragment.to_string(),
+                title: "Page A".to_string(),
+            })
+        );
+        assert!(matches!(first.slot.get(), Some(NavOutcome::Aborted(_))));
+        let snapshot = nav.snapshot();
+        assert_eq!(snapshot["url"], fragment);
+        assert_eq!(snapshot["title"], "Page A");
+        assert_eq!(snapshot["started"], 1);
+        assert_eq!(snapshot["finished"], 2);
+    }
+
+    #[test]
+    fn after_load_push_replace_hash_and_back_update_snapshot() {
+        let (nav, now) = test_nav();
+        let page = "https://app.test/home/index.html";
+        complete_load_with_title(&nav, 1, "LA", page, "App Title", 5, now);
+        let baseline = nav.snapshot();
+        assert_eq!(baseline["url"], page);
+        assert_eq!(baseline["title"], "App Title");
+        assert_eq!(baseline["started"], 1);
+        assert_eq!(baseline["finished"], 1);
+        // Stock: `ClientOnPageFinishedTest.testNotCalledForHistoryApi` and
+        // `testCalledForHistoryApiFragmentNavigation`.
+        for (route, finishes) in [
+            ("https://app.test/home/pushed", false),
+            ("https://app.test/home/replaced", false),
+            ("https://app.test/home/replaced#section", true),
+            ("https://app.test/home/replaced", true),
+        ] {
+            let effects = nav.on_navigated_within_document("F", route, now);
+            assert!(effects.reads.is_empty(), "{route}");
+            assert_eq!(effects.doc_url.as_deref(), Some(route), "{route}");
+            let expected = if finishes {
+                finished_event(route, "App Title")
+            } else {
+                ViewEvent::RouteChanged {
+                    url: route.to_string(),
+                    title: "App Title".to_string(),
+                }
+            };
+            assert_eq!(effects.events, vec![expected], "{route}");
+            let snapshot = nav.snapshot();
+            assert_eq!(snapshot["url"], route, "{route}");
+            assert_eq!(snapshot["title"], "App Title", "{route}");
+            assert_eq!(snapshot["started"], baseline["started"], "{route}");
+            assert_eq!(snapshot["finished"], baseline["finished"], "{route}");
+        }
+    }
+
+    #[test]
+    fn boot_routes_after_titled_page_do_not_early_finish_or_rewind() {
+        let requested = "https://app.test/root.html";
+        for route in [
+            "https://app.test/root.html#/home",
+            "https://app.test/home",
+            "https://app.test/?clean",
+        ] {
+            let (nav, now) = test_nav();
+            complete_load_with_title(&nav, 1, "LA", "https://a.test/old", "Old Title", 5, now);
+            let call = begin_test(&nav, 2, requested, None, now);
+            nav.on_fence(2);
+            let mut events = Vec::new();
+            let mut reads = Vec::new();
+            collect(
+                test_start(&nav, "F", "LB", requested, "differentDocument"),
+                &mut events,
+                &mut reads,
+            );
+            collect(
+                test_reply(&nav, 2, "F", Some("LB"), None),
+                &mut events,
+                &mut reads,
+            );
+            collect(
+                test_commit(&nav, "F", "LB", requested),
+                &mut events,
+                &mut reads,
+            );
+            collect(test_context(&nav, 7), &mut events, &mut reads);
+            collect(
+                nav.on_navigated_within_document("F", route, now),
+                &mut events,
+                &mut reads,
+            );
+            assert!(reads.is_empty(), "{route}");
+            assert!(call.slot.get().is_none(), "{route}");
+            assert!(
+                events.iter().all(|event| !matches!(
+                    event,
+                    ViewEvent::NavigationFinished { .. } | ViewEvent::NavigationFailed { .. }
+                )),
+                "{route}: {events:?}"
+            );
+            let pending_snapshot = nav.snapshot();
+            assert_eq!(pending_snapshot["url"], route, "{route}");
+            assert_eq!(pending_snapshot["title"], "", "{route}");
+            collect(test_load(&nav, "F", "LB"), &mut events, &mut reads);
+            assert_eq!(reads.len(), 1, "{route}");
+            let finished = finish_reads(&nav, &reads, route, "B Title");
+            assert_eq!(
+                finished,
+                vec![ViewEvent::NavigationFinished {
+                    url: route.to_string(),
+                    title: "B Title".to_string(),
+                    can_go_back: false,
+                    can_go_forward: false,
+                }],
+                "{route}"
+            );
+            assert_eq!(
+                call.slot.get(),
+                Some(NavOutcome::Loaded {
+                    url: route.to_string(),
+                    title: "B Title".to_string(),
+                }),
+                "{route}"
+            );
+            let snapshot = nav.snapshot();
+            assert_eq!(snapshot["url"], route, "{route}");
+            assert_eq!(snapshot["title"], "B Title", "{route}");
+            assert_eq!(snapshot["started"], 2, "{route}");
+            assert_eq!(snapshot["finished"], 2, "{route}");
+            assert!(
+                events
+                    .iter()
+                    .all(|event| !matches!(event, ViewEvent::NavigationFailed { .. })),
+                "{route}: {events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, ViewEvent::NavigationFinished { .. }))
+                    .count(),
+                0,
+                "{route}: {events:?}"
+            );
+            assert!(
+                events.iter().all(|event| match event {
+                    ViewEvent::NavigationCommitted { url } => url == requested,
+                    _ => true,
+                }),
+                "{route}: {events:?}"
+            );
+        }
+    }
+
+    fn finished_event(url: &str, title: &str) -> ViewEvent {
+        ViewEvent::NavigationFinished {
+            url: url.to_string(),
+            title: title.to_string(),
+            can_go_back: false,
+            can_go_forward: false,
+        }
+    }
+
+    /// Run one explicit fragment load the way the engine reports it.
+    fn complete_fragment(nav: &NavState, cdp: u64, requested: &str, url: &str) -> Vec<ViewEvent> {
+        let now = Instant::now();
+        let call = begin_test(nav, cdp, requested, None, now);
+        nav.on_fence(cdp);
+        let mut events = Vec::new();
+        let mut reads = Vec::new();
+        collect(test_start(nav, "F", "LS", url, "sameDocument"), &mut events, &mut reads);
+        collect(test_reply(nav, cdp, "F", None, None), &mut events, &mut reads);
+        collect(nav.on_navigated_within_document("F", url, now), &mut events, &mut reads);
+        collect(nav.on_frame_stopped_loading("F"), &mut events, &mut reads);
+        assert_eq!(reads.len(), 1, "{requested} must read without waiting");
+        events.extend(finish_reads(nav, &reads, url, "Page"));
+        assert!(
+            matches!(call.slot.get(), Some(NavOutcome::Loaded { url: ref u, .. }) if u == url),
+            "{requested}: {:?}",
+            call.slot.get()
+        );
+        events
+    }
+
+    #[test]
+    fn fragment_loads_match_the_engine_url_and_keep_later_fragments_finishing() {
+        let page = "http://a.test/";
+        let (nav, now) = test_nav();
+        complete_load_with_title(&nav, 1, "LA", page, "Page", 5, now);
+        for (cdp, requested, url) in [
+            (2, "http://a.test/#a", "http://a.test/#a"),
+            (3, "http://a.test/#my note", "http://a.test/#my%20note"),
+            (4, "http://a.test#b", "http://a.test/#b"),
+        ] {
+            assert_eq!(
+                complete_fragment(&nav, cdp, requested, url),
+                vec![finished_event(url, "Page")]
+            );
+            let clicked = format!("{page}#clicked{cdp}");
+            assert_eq!(
+                nav.on_navigated_within_document("F", &clicked, now).events,
+                vec![finished_event(&clicked, "Page")]
+            );
+        }
+    }
+
+    #[test]
+    fn uncommitted_navigation_restores_the_live_document() {
+        let page = "https://a.test/page";
+        for case in ["renderer", "explicit", "explicit_download", "invalid"] {
+            let (nav, now) = test_nav();
+            complete_load_with_title(&nav, 1, "LA", page, "Page", 5, now);
+            let mut events = Vec::new();
+            let gone = "https://a.test/gone";
+            if case == "renderer" {
+                events.extend(test_start(&nav, "F", "LB", gone, "differentDocument").events);
+            } else {
+                let call = begin_test(&nav, 2, gone, None, now);
+                nav.on_fence(2);
+                let reply = if case == "invalid" {
+                    Err(CdpError::Remote {
+                        method: "Page.navigate".to_string(),
+                        message: "Cannot navigate to invalid URL".to_string(),
+                    })
+                } else {
+                    events.extend(test_start(&nav, "F", "LB", gone, "differentDocument").events);
+                    Ok(json!({"frameId": "F", "loaderId": "LB", "errorText": "net::ERR_ABORTED",
+                              "isDownload": case == "explicit_download"}))
+                };
+                events.extend(nav.on_reply(2, reply, now).events);
+                assert_eq!(
+                    matches!(call.slot.get(), Some(NavOutcome::Aborted(_))),
+                    case != "invalid",
+                    "{case}"
+                );
+            }
+            events.extend(nav.on_frame_stopped_loading("F").events);
+            let expected = if case == "explicit" {
+                vec![ViewEvent::NavigationFailed {
+                    url: gone.to_string(),
+                    code: ERR_ABORTED.to_string(),
+                    message: "net::ERR_ABORTED".to_string(),
+                }]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(events, expected, "{case}");
+            let clicked = format!("{page}#clicked");
+            assert_eq!(
+                nav.on_navigated_within_document("F", &clicked, now).events,
+                vec![finished_event(&clicked, "Page")],
+                "{case}"
+            );
+            complete_fragment(&nav, 3, "https://a.test/page#x", "https://a.test/page#x");
+        }
+    }
+
+    #[test]
+    fn a_link_that_never_commits_does_not_swallow_the_loading_page_finish() {
+        let (nav, now) = test_nav();
+        let page = "https://a.test/page";
+        let call = begin_test(&nav, 1, page, None, now);
+        nav.on_fence(1);
+        test_start(&nav, "F", "LA", page, "differentDocument");
+        test_reply(&nav, 1, "F", Some("LA"), None);
+        test_commit(&nav, "F", "LA", page);
+        test_context(&nav, 5);
+        test_start(&nav, "F", "LB", "https://a.test/file", "differentDocument");
+        assert!(matches!(call.slot.get(), Some(NavOutcome::Aborted(_))));
+        let stopped = nav.on_frame_stopped_loading("F");
+        assert_eq!(stopped.reads.len(), 1);
+        assert_eq!(
+            finish_reads(&nav, &stopped.reads, page, "Page"),
+            vec![finished_event(page, "Page")]
+        );
+        assert!(nav.on_frame_stopped_loading("F").reads.is_empty());
+    }
+
+    #[test]
+    fn stopping_a_committed_load_finishes_it_once() {
+        let (nav, now) = test_nav();
+        let page = "https://a.test/page";
+        let call = begin_test(&nav, 1, page, None, now);
+        nav.on_fence(1);
+        test_start(&nav, "F", "LA", page, "differentDocument");
+        test_reply(&nav, 1, "F", Some("LA"), None);
+        test_commit(&nav, "F", "LA", page);
+        test_context(&nav, 5);
+        assert!(nav.on_frame_stopped_loading("child").reads.is_empty());
+        let stopped = nav.on_frame_stopped_loading("F");
+        assert_eq!(stopped.reads.len(), 1);
+        assert_eq!(
+            finish_reads(&nav, &stopped.reads, page, "Page"),
+            vec![finished_event(page, "Page")]
+        );
+        assert!(matches!(call.slot.get(), Some(NavOutcome::Loaded { .. })));
+        assert!(test_load(&nav, "F", "LA").reads.is_empty());
+    }
+
+    /// A load that starts while the override's stop is being submitted is
+    /// written after that stop, so the stop cannot abort it.
+    #[test]
+    fn a_load_cannot_start_between_the_override_check_and_its_stop() {
+        let (nav, now) = test_nav();
+        let wire = Mutex::new(Vec::new());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let stopped = nav.submit_override_stop(|| {
+                scope.spawn(|| {
+                    started_tx.send(()).expect("started");
+                    let _ = nav.submit_call(
+                        "https://e.test/own",
+                        None,
+                        1,
+                        now + Duration::from_secs(30),
+                        false,
+                        || {
+                            wire.lock().expect("wire").push("Page.navigate");
+                            Err(CdpError::PipeClosed)
+                        },
+                    );
+                });
+                started_rx.recv().expect("load started");
+                std::thread::sleep(Duration::from_millis(100));
+                wire.lock().expect("wire").push("Page.stopLoading");
+            });
+            assert!(stopped.is_some(), "no load replaced the link yet");
+        });
+        assert_eq!(
+            *wire.lock().expect("wire"),
+            ["Page.stopLoading", "Page.navigate"]
+        );
+    }
+
+    /// Negative twin: a load already on the wire suppresses the stop.
+    #[test]
+    fn an_unanswered_load_suppresses_the_override_stop() {
+        let (nav, now) = test_nav();
+        let _call = begin_test(&nav, 1, "https://e.test/own", None, now);
+        assert!(nav.submit_override_stop(|| ()).is_none());
+    }
+
+    #[test]
+    fn superseding_the_same_url_reports_no_engine_abort() {
+        let (nav, now) = test_nav();
+        let page = "https://a.test/page";
+        let first = begin_test(&nav, 1, page, None, now);
+        nav.on_fence(1);
+        test_start(&nav, "F", "LA", page, "differentDocument");
+        assert!(nav.explicit_load_unanswered());
+        assert!(!nav.supersede_same_url("https://a.test/other"));
+        assert!(nav.supersede_same_url(page));
+        assert!(matches!(first.slot.get(), Some(NavOutcome::Aborted(_))));
+        let reply = test_reply(&nav, 1, "F", Some("LA"), Some("net::ERR_ABORTED"));
+        assert!(reply.events.is_empty());
+        assert!(!nav.explicit_load_unanswered());
     }
 }

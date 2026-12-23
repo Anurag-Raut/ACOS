@@ -1,6 +1,6 @@
 # REFAPPE2E — the RefApp floating bubble, end to end (v0.4.0 exit criterion)
 
-Branch `refappe2e` from `glship` (`f0e15daa`, software GL default-on), 2026-11-18.
+Branch `refappe2e` from `glship` (`9be25e83`, software GL default-on), 2026-11-18.
 Private `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET` per run (`.cache/ger-<tag>`),
 every ART run through `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh`,
 release binaries in `.cache/refappe2e-target`, fixtures from `tools/build-apps.sh`

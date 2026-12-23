@@ -1,8 +1,8 @@
 # SERVELEAK3 — merging SERVELEAK into REL3a: one signal handler, one default id, one teardown
 
-Track SERVELEAK3. Branch `serve-leak-3` (from `main` 74e4ee9), worktree
+Track SERVELEAK3. Branch `serve-leak-3` (from `main` 8cd4bf9), worktree
 `.cache/wt-sl3`, target `.cache/sl3-target`. Merge of `serve-leak-reap`
-(a036ec6, base 18a5329) into `serve-leak-3`; semantic resolution only — no
+(923f314, base 7a7d6f2) into `serve-leak-3`; semantic resolution only — no
 test, gate or assertion was weakened (the one test edit is noted in §3.5).
 
 Evidence: `.cache/sl3-logs/` (suite logs, smoke transcripts, repro scripts and
@@ -223,7 +223,7 @@ regardless of queue order.
 
 ## 4. Commits
 
-* `7b23c66` — the merge (both parents), with the resolutions above.
+* `c842261` — the merge (both parents), with the resolutions above.
 
 ## 5. Remaining
 

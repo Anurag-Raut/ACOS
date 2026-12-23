@@ -41,7 +41,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/home/user/Android/Sdk}}"
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 IMAGE_REL="${ANDROID_IMAGE_REL:-system-images/android-34/google_apis/x86_64}"
 IMG_DIR="$SDK/$IMAGE_REL"
 CACHE="${ACOS_CACHE:-$ROOT/.cache}"

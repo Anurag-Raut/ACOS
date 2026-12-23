@@ -5,8 +5,7 @@ Captured with `tools/oracle/capture-device-reference.sh`.
 - **Fidelity label: `physical-device`** — a real phone, not an emulator and not
   ART-reference. It is never silently mixed with
   `fixtures/reference/<app>/art-api34-x86_64`.
-- **Device serial:** stored only as a SHA-256 hash (`redacted`); the raw
-  serial is deliberately not written to this repository.
+- **Device serial:** not recorded.
 - **Model:** motorola moto g35 5G
 - **Device/product:** manila / manila_g
 - **Android:** 15 (API level 35)

@@ -1,6 +1,6 @@
 # HYG2 — a skipped test is never a pass; a PendingIntent answers its creator
 
-Branch `hyg2` from `modules` (`aaf518bf8`). Private `ACOS_RUNTIME_DIR`/
+Branch `hyg2` from `modules` (`4499fced4`). Private `ACOS_RUNTIME_DIR`/
 `ACOS_SESSION_SOCKET` (`.cache/rt-hyg2`), `ACOS_VIEW_TEST_DIR=$PWD/.cache/lv`,
 target `.cache/hyg2-target`; every ART run through
 `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh`.

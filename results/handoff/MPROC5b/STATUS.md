@@ -1,4 +1,4 @@
-# MPROC5b status (branch `mproc5b`, base `mproc5` @ `e6da5e1d` + `mproc6`)
+# MPROC5b status (branch `mproc5b`, base `mproc5` @ `ef7b63fc` + `mproc6`)
 
 **Step 1 (cross-process top-of-task on real ART) is NOT green yet: two root
 causes were found and fixed, and the run that finally delivered the items
@@ -45,7 +45,7 @@ PASS. Nothing in the session ever queued a `PauseActivityItem`.
    `ClientTransaction` spec now encode the image's presence markers exactly;
    `the_lifecycle_transaction_parcels_exactly_like_the_image` decodes with the
    guest's reader order and asserts **0 trailing bytes**. The merge with MPROC6
-   (`29f696e5`) replaced the item/transaction constructors with the single
+   (`20167c1d`) replaced the item/transaction constructors with the single
    `client_transaction.rs` encoder; `lifecycle_parcelable` delegates to it.
 
 ## Run 2/3 — the items are delivered, and the new process crashes

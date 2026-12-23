@@ -29,7 +29,7 @@ os.makedirs(outdir, exist_ok=True)
 tmp = os.path.join(root, "target/tmp/acos-bench")
 os.makedirs(tmp, exist_ok=True)
 
-sdk = os.environ.get("ANDROID_HOME", "/home/user/Android/Sdk")
+sdk = os.environ.get("ANDROID_HOME", os.path.expanduser("~/Android/Sdk"))
 build_tools = os.environ.get("BUILD_TOOLS_VERSION", "35.0.0")
 d8 = os.path.join(sdk, "build-tools", build_tools, "d8")
 android_jar = os.path.join(sdk, "platforms", "android-34", "android.jar")

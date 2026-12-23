@@ -1,7 +1,7 @@
 # W143-A — RN legacy bridge runs the bundle, mounts the root, captures the first UIManager batch
 
 Worktree `.cache/wt-w143a` (detached HEAD `5259240`, the W140-A commit; the
-main tree had already moved on to `21a633e`). Built with
+main tree had already moved on to `25051c8`). Built with
 `CARGO_TARGET_DIR=.cache/target-w143a`, `CARGO_PROFILE_DEV_DEBUG=0`, through
 `tools/guarded.sh`. Changes are uncommitted; nothing was committed. Scratch
 worktree to be deleted.

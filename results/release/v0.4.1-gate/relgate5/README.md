@@ -3,8 +3,8 @@
 > Raw logs/JSON, run scripts, `repro.sh` files and generated tables referenced below are not tracked (repo policy: one report per task); they are archived on the lead host at `~/acos-evidence/v041-relgate5-raw-20261123.tar.zst` and `~/acos-evidence/v041-results-scripts-generated-md-20261123.tar.zst`.
 
 Worktree `/home/user/.t3/worktrees/acos/t3-8432ccd8-1d58d051095d020b`, branch
-`relgate5` created from `origin/modules` HEAD **`36859df75`** (`36859df75342bb42969da822c076717d96904365`).
-Baseline comparison arm: tag **`v0.4.0`** (`8e020cee3`, `8e020cee3b33e3663232b7341ec29ca99b2b2574`).
+`relgate5` created from `origin/modules` HEAD **`b7a8ccfc7`** (`b7a8ccfc7d96583f9300c2cdb31546d35eaa10b8`).
+Baseline comparison arm: tag **`v0.4.0`** (`fd452ed47`, `fd452ed47471d629ad65369b65ce878368589899`).
 **No product code, tests, or scenarios were changed by this pass**; this
 directory and `results/release/v0.4.1-NOTES-DRAFT.md` are evidence only.
 Version was not bumped, no tag was created, `~/.local` was never touched,
@@ -13,7 +13,7 @@ physical phone was not touched.
 
 **Verdict: NO-SHIP v0.4.1** — **2 gate failures** (Steps 0, 2 [skip hygiene], 3, 4, 5, 6, 8, 9 PASS):
 
-1. **Step 1 FAIL (1 genuine product/test failure):** `acos-services::mproc_pms::query_intent_activities_matches_every_installed_package` (`crates/acos-services/tests/mproc_pms.rs:219-221`) panics with `the generic reply is a placeholder for the materialiser`. Root cause: commit `0f930c5af` (`LAUNCHER2`) upgraded `PmsService::call("queryIntentActivities")` to return a real `ParceledListSlice<ResolveInfo>` instead of `Parcelable::Null` without updating the stale assertion in `mproc_pms.rs:219`. (Also causes `test-crates.sh` for `acos-services` to exit `rc=101` in Step 2, though with `SKIP COUNT: 0`.)
+1. **Step 1 FAIL (1 genuine product/test failure):** `acos-services::mproc_pms::query_intent_activities_matches_every_installed_package` (`crates/acos-services/tests/mproc_pms.rs:219-221`) panics with `the generic reply is a placeholder for the materialiser`. Root cause: commit `aa7f5c74d` (`LAUNCHER2`) upgraded `PmsService::call("queryIntentActivities")` to return a real `ParceledListSlice<ResolveInfo>` instead of `Parcelable::Null` without updating the stale assertion in `mproc_pms.rs:219`. (Also causes `test-crates.sh` for `acos-services` to exit `rc=101` in Step 2, though with `SKIP COUNT: 0`.)
 2. **Step 7 FAIL on idle CPU (`ab-compare.py` `rc=1`; lattice/strict latency/memory all PASS):** `cpu_idle_n5_pct` (`2.10% -> 2.49%`, `+0.40 pp`, `+18.9%`) and `cpu_idle_n10_pct` (`3.59% -> 4.61%`, `+1.03 pp`, `+28.6%`) regressed beyond their `±10.00% / 0.20` gate thresholds on 3/3 interleaved reps (every v0.4.1 rep exceeds every v0.4.0 rep, scaling linearly at `~+0.10%` of one core per idle session while `v0.4.0` reproduced RELGATE4's `2.10% / 3.58%` to `0.01 pp` and `wakeups_idle_n{5,10}_per_s` stayed flat). All 4 ADR-0028 lattice metrics, all strict latencies, and all memory metrics passed with 0 regressions.
 
 **Secondary operational finding (for lead follow-up, non-blocking on its own):**
@@ -51,7 +51,7 @@ physical phone was not touched.
 | 4 | 20 RefApp rows + `refapp-word-lookup`, fresh dir per row | **PASS** (`total 21  ok 21  bad 0`, `fresh-check` `rows 21  findings 0`) | `04-refapp/` |
 | 5 | Conformance kit (`module_kit` 22/22 + `modules_doc` 2/2) + 48 positive module proofs (incl. 10 new v0.4.1) + `metro-reload` 5/5 + 9 new v0.4.1 negatives + `metro-reload-full` best-effort | **PASS** (kit 24/24; 47/48 positives first pass + `sysui1-shade` 5/5 on rerun [retryable `NO_FRESH_FRAME` launch flake]; `metro-reload` 5/5, 0 orphan `node`; 9/9 new negatives FAIL, `false_pass 0`; `metro-reload-full` best-effort 3/3) | `05-modules/` |
 | 6 | Stock emulator comparison (`emu_gate.py` incl. `install` phase + live `n1-warm-tree`) | **PASS** (`12` metrics compared, **0 worse** for ACOS; 0 `qemu-system` processes left; peak RAM 33.2 %) | `06-emubench/` |
-| 7 | Interleaved A/B `v0.4.0` (`8e020cee3`) vs `v0.4.1 RC` (`36859df75`), 3 reps `--exclusive` | **FAIL (idle CPU)** — **0 lattice regressions > 5 %** (all 4 faster by −0.4 % to −2.0 %), all strict latency & memory within-noise; **2 old-gate regressions**: `cpu_idle_n5_pct` `+18.9 %` (`2.10 → 2.49 %`) and `cpu_idle_n10_pct` `+28.6 %` (`3.59 → 4.61 %`), reproducible 3/3 reps (`ab-compare.py` `rc=1`) | `07-ab/` |
+| 7 | Interleaved A/B `v0.4.0` (`fd452ed47`) vs `v0.4.1 RC` (`b7a8ccfc7`), 3 reps `--exclusive` | **FAIL (idle CPU)** — **0 lattice regressions > 5 %** (all 4 faster by −0.4 % to −2.0 %), all strict latency & memory within-noise; **2 old-gate regressions**: `cpu_idle_n5_pct` `+18.9 %` (`2.10 → 2.49 %`) and `cpu_idle_n10_pct` `+28.6 %` (`3.59 → 4.61 %`), reproducible 3/3 reps (`ab-compare.py` `rc=1`) | `07-ab/` |
 | 8 | Installed-prefix smoke (`tools/release/install.sh` into private temp prefix, run from empty `/tmp` cwd with `env -u ACOS_HOME`) | **PASS** (`doctor` `ok: true` with `pasta`, `gles`, `install_webview`; `share/doc/acos/pasta/{COPYING,BSD-3-Clause.txt,SOURCE.md}` & `bin/acos-webview` present and in `MANIFEST.txt`; `acos verify v2-art-counter` PASS; `mcp_smoke.py` 18/18 PASS) | `08-install/` |
 | 9 | Shared WebView broker upgrade check (`v0.4.0` idle broker on canonical `broker.sock` → RC `webview-probe` 5×) | **PASS** (`webview-probe` **5/5 PASS** in 1–2 s each; `v0.4.0` broker exited cleanly on `BUILD_MISMATCH`; RC broker took over canonical `broker.sock` with no fallback socket; 0 lingering brokers after stop) | `09-wvbroker/` |
 
@@ -98,7 +98,7 @@ Every single one of the 16 failures was re-run alone and classified:
 
 | # | failed test(s) | count | alone rerun | classification | evidence |
 |---|---|---:|---|---|---|
-| 1 | **`acos-services::mproc_pms::query_intent_activities_matches_every_installed_package`** | 1 | **FAIL** (`panicked at crates/acos-services/tests/mproc_pms.rs:219: the generic reply is a placeholder for the materialiser`) | **GENUINE PRODUCT/TEST FAILURE (NO-SHIP BLOCKER)** — `0f930c5af` (`LAUNCHER2`) upgraded `PmsService::call("queryIntentActivities")` from returning `Parcelable::Null` to returning real `ParceledListSlice<ResolveInfo>` without updating `mproc_pms.rs:219` | `01-tests/17-failure-services-mproc-pms-alone.log` |
+| 1 | **`acos-services::mproc_pms::query_intent_activities_matches_every_installed_package`** | 1 | **FAIL** (`panicked at crates/acos-services/tests/mproc_pms.rs:219: the generic reply is a placeholder for the materialiser`) | **GENUINE PRODUCT/TEST FAILURE (NO-SHIP BLOCKER)** — `aa7f5c74d` (`LAUNCHER2`) upgraded `PmsService::call("queryIntentActivities")` from returning `Parcelable::Null` to returning real `ParceledListSlice<ResolveInfo>` without updating `mproc_pms.rs:219` | `01-tests/17-failure-services-mproc-pms-alone.log` |
 | 2 | `acos-art::spike_net_boundary::guest_cannot_change_the_lan_drop_rules` | 1 | fails (`bwrap: setting up uid map: Operation not permitted`) | **known runner limitation** (`NoNewPrivs: 1` / `Seccomp: 2` under this sandbox; lead re-runs in normal shell) | `01-tests/14-failure-spike-net-alone.log` |
 | 3 | `acos-cli::sandbox_s8::hostile_live_run_is_gated_and_recorded_separately` | 1 | **PASS 7/7** with `ACOS_S8_LIVE_HOSTILE=1` | **documented opt-in** (`tools/test-prereq-optouts.txt`) | `01-tests/15-failure-cli-s8-optin-alone.log` |
 | 4 | `acos-webview` heavy Chromium integration tests | 8 | **PASS 59/59** crate total with `ACOS_WEBVIEW_TEST=1` (restored tracked `results/handoff/{WVB,WVFAIR}/` JSONs) | **documented opt-in** (`tools/test-prereq-optouts.txt`) | `01-tests/16-failure-webview-optin-alone.log` |
@@ -206,8 +206,8 @@ Comparison vs `v0.4.0` (RELGATE4):
 
 | arm | source | binary sha256 |
 |---|---|---|
-| A | tag `v0.4.0` (`8e020cee3`), `git archive` → `.cache/rg5-v040/src`, own target dir | `3af2b0022f17b37c…` |
-| B | `v0.4.1 RC` (`origin/modules` `36859df75`), `.cache/rg5-target` | `236db1a5407f632a…` |
+| A | tag `v0.4.0` (`fd452ed47`), `git archive` → `.cache/rg5-v040/src`, own target dir | `3af2b0022f17b37c…` |
+| B | `v0.4.1 RC` (`origin/modules` `b7a8ccfc7`), `.cache/rg5-target` | `236db1a5407f632a…` |
 
 Method (identical to RELGATE4): interleaved per rep — A `latency,cold`, A `memory`, B `latency,cold`, B `memory`; `--reps 20 --fast-reps 40 --p11-reps 3 --animations on`; one `--exclusive` lock acquisition per group behind `tools/guarded.sh`. All 12 groups completed `ok=True`, `rc=0`. Every latency and memory phase passed the host gate (`loadavg1` `0.33–1.11` for latency/memory; `cold` carried the same residual tail `4.17–9.99` on both arms).
 
@@ -256,7 +256,7 @@ Private prefix deleted immediately after Step 8.
 
 `09-wvbroker/` (`01-upgrade-check.log`, `v040-broker.log`, `rc-broker.log`, `r{1..5}.{json,err}`, `r{1..5}/`):
 
-- Started `v0.4.0` (`8e020cee3`) `acos-webview --shared` (PID `529232`, sha256 `a2568df6…`) on canonical `/tmp/acos-wv-1000/broker.sock` (with `XDG_RUNTIME_DIR` unset, leaving unrelated PID `132225` on `/run/user/1000/acos-wv/broker.sock` untouched).
+- Started `v0.4.0` (`fd452ed47`) `acos-webview --shared` (PID `529232`, sha256 `a2568df6…`) on canonical `/tmp/acos-wv-1000/broker.sock` (with `XDG_RUNTIME_DIR` unset, leaving unrelated PID `132225` on `/run/user/1000/acos-wv/broker.sock` untouched).
 - Ran RC `scenarios/webview-probe.yaml` **5 times in a row** (`r1..r5`):
   - **5/5 PASS** (`r1`: 2 s, `r2`: 1 s, `r3`: 2 s, `r4`: 1 s, `r5`: 1 s).
   - On `r1`, `v0.4.0` broker PID `529232` logged `BUILD_MISMATCH ... (0 session(s) attached; exiting, nothing is left to serve)` and exited cleanly before `r1` completed.

@@ -6,7 +6,7 @@ flagged are rewritten from the image's own `writeToParcel`, the values ACOS
 serves today are proven byte-for-byte against the real framework
 (`crates/acos-runtime/tests/parcelable_java.rs`), an ART fixture reads both
 replies through the framework's own readers, and `tools/run-matrix.sh` produces
-real verdicts again. Branch `rel3p2`, branched from `rel3p` (`e1c54990`).
+real verdicts again. Branch `rel3p2`, branched from `rel3p` (`c00962fc`).
 
 This document supersedes §0 and §5 of `results/handoff/REL3P/AUDIT.md`.
 

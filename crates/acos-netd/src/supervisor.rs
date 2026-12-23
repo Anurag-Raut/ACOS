@@ -56,7 +56,10 @@ struct Session {
     child: Option<Child>,
     offline: bool,
     delay_ms: u32,
+    delay_jitter_ms: u32,
     loss_pct: u32,
+    down_kbps: u32,
+    up_kbps: u32,
     host_ports: BTreeSet<u16>,
     /// Every rule this supervisor installed for the session, exactly as it was
     /// written, so detach can remove precisely those and nothing else.
@@ -87,7 +90,10 @@ impl Session {
             pid: self.pid,
             offline: self.offline,
             delay_ms: self.delay_ms,
+            delay_jitter_ms: self.delay_jitter_ms,
             loss_pct: self.loss_pct,
+            down_kbps: self.down_kbps,
+            up_kbps: self.up_kbps,
             host_ports: self.host_ports.iter().copied().collect(),
             alive: self.pid.is_some_and(pid_alive),
             exit: self.exit,
@@ -107,6 +113,29 @@ fn pid_alive(pid: i32) -> bool {
         .next()
         .and_then(|s| s.trim_start().chars().next())
         != Some('Z')
+}
+
+/// Wait until `pid` has switched to its own network namespace (the `unshare -n`
+/// the supervisor spawned it for), or it died / timed out.
+fn wait_for_new_netns(pid: i32) -> bool {
+    let Ok(own) = std::fs::read_link("/proc/self/ns/net") else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if !pid_alive(pid) {
+            return false;
+        }
+        if let Ok(net) = std::fs::read_link(format!("/proc/{pid}/ns/net")) {
+            if net != own {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// The supervisor's state. One instance per host.
@@ -162,7 +191,10 @@ impl Relay {
             if let Some(t) = self.sessions.get(target) {
                 info.offline = t.offline;
                 info.delay_ms = t.delay_ms;
+                info.delay_jitter_ms = t.delay_jitter_ms;
                 info.loss_pct = t.loss_pct;
+                info.down_kbps = t.down_kbps;
+                info.up_kbps = t.up_kbps;
                 info.host_ports = t.host_ports.iter().copied().collect();
             }
         }
@@ -582,6 +614,7 @@ impl Relay {
             .arg("acos-session");
         cmd.args(argv);
         cmd.stdin(stdin_f).stdout(stdout_f).stderr(stderr_f);
+        cmd.process_group(0);
         if die_with_relay.unwrap_or(true) {
             // The guest dies with the supervisor (`PR_SET_PDEATHSIG` is not
             // available through `unshare`, so the supervisor kills it explicitly
@@ -618,7 +651,10 @@ impl Relay {
             child: Some(child),
             offline: false,
             delay_ms: 0,
+            delay_jitter_ms: 0,
             loss_pct: 0,
+            down_kbps: 0,
+            up_kbps: 0,
             host_ports: BTreeSet::new(),
             rules: Vec::new(),
             owner_pid: owner_pid.map(|p| i32::try_from(p).unwrap_or(-1)),
@@ -628,6 +664,30 @@ impl Relay {
             forwards: Vec::new(),
             join_token: Some(join_token.clone()),
         };
+        // `Command::spawn` returns after `exec`, not after the child has
+        // called `unshare -n`. Moving the veth peer before that switch would
+        // put it in this process's netns (or fail while the child switches),
+        // leaving the pair behind in the relay. Wait for the child's netns.
+        if !wait_for_new_netns(pid) {
+            if let Some(pgid) = session_state.pgid.take() {
+                kill_process_group(pgid);
+            }
+            if let Some(mut c) = session_state.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let log = stderr
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.state_dir.join("session-err.log"));
+            return Err(ProtoError {
+                code: ErrorCode::NetworkUnavailable,
+                message: format!(
+                    "session {session} exited before entering its network namespace: {}",
+                    read_tail(&log, 400)
+                ),
+            });
+        }
         // The attach itself: create the pair in the relay netns and move the
         // session end into the new netns.
         let result = self.attach_veth(&net, u32::try_from(pid).unwrap_or(0));
@@ -668,21 +728,51 @@ impl Relay {
                     .as_deref()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| self.state_dir.join("session-err.log"));
+                let tail = read_tail(&log, 400);
+                self.cleanup_unattached(&mut session_state);
                 return Err(ProtoError {
                     code: ErrorCode::NetworkUnavailable,
                     message: format!(
-                        "session {session} exited before its network was up: {}",
-                        read_tail(&log, 400)
+                        "session {session} exited before its network was up: {tail}"
                     ),
                 });
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let _ = self.detach(session);
+        self.cleanup_unattached(&mut session_state);
         Err(ProtoError {
             code: ErrorCode::NetworkUnavailable,
             message: format!("session {session} never got a default route"),
         })
+    }
+
+    /// Tear down a session that was never inserted into `sessions`: remove its
+    /// veth and rules, kill its guests. Without this a failed attach leaves the
+    /// veth (or the veth name) in the relay netns and every later spawn fails.
+    fn cleanup_unattached(&mut self, s: &mut Session) {
+        for (_, mut fwd) in s.forwards.drain(..) {
+            let _ = fwd.kill();
+            let _ = fwd.wait();
+        }
+        for r in std::mem::take(&mut s.rules) {
+            let inverse = invert_rule(&r);
+            if let Err(e) = self.fabric_run(&inverse) {
+                self.log(&format!("cleanup {}: {} ({})", s.name, inverse, e.message));
+            }
+        }
+        for c in plan::veth_detach_rules(&s.net) {
+            if let Err(e) = self.fabric_run(&c) {
+                self.log(&format!("cleanup {}: {} ({})", s.name, c, e.message));
+            }
+        }
+        if let Some(pgid) = s.pgid.take() {
+            kill_process_group(pgid);
+        }
+        if let Some(mut child) = s.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        s.pid = None;
     }
 
     pub fn join_with_fds(
@@ -845,7 +935,10 @@ impl Relay {
             child: Some(child),
             offline: false,
             delay_ms: 0,
+            delay_jitter_ms: 0,
             loss_pct: 0,
+            down_kbps: 0,
+            up_kbps: 0,
             host_ports: BTreeSet::new(),
             rules: Vec::new(),
             owner_pid: owner_pid.map(|p| i32::try_from(p).unwrap_or(-1)),
@@ -892,7 +985,10 @@ impl Relay {
             child: None,
             offline: false,
             delay_ms: 0,
+            delay_jitter_ms: 0,
             loss_pct: 0,
+            down_kbps: 0,
+            up_kbps: 0,
             host_ports: BTreeSet::new(),
             rules: gates,
             owner_pid: None,
@@ -911,13 +1007,25 @@ impl Relay {
     /// Returns the host-port gate rules it installed, so the caller can record
     /// them for teardown.
     fn attach_veth(&mut self, net: &SessionNet, netns_pid: u32) -> Result<Vec<String>, ProtoError> {
-        self.fabric_run_all(&plan::veth_attach_rules(net, netns_pid))?;
-        // Default deny: this session reaches none of the host's loopback until
-        // it opts a port in (which inserts an ACCEPT above this DROP).
-        let gates: Vec<String> = plan::hostport_default_rules(net);
-        if let Err(e) = self.fabric_run_all(&gates) {
+        if let Err(e) = self.fabric_run_all(&plan::veth_attach_rules(net, netns_pid)) {
+            // A failure after `ip link add` must not leave `acosvN` behind:
+            // the next spawn reuses the index and its `ip link add` would fail
+            // forever. Best effort also removes a stale veth from an old leak.
             let _ = self.fabric_run_all(&plan::veth_detach_rules(net));
             return Err(e);
+        }
+        // Default deny: this session reaches none of the host's loopback until
+        // it opts a port in (which inserts an ACCEPT above this DROP).
+        let mut gates: Vec<String> = Vec::new();
+        for gate in plan::hostport_default_rules(net) {
+            if let Err(e) = self.fabric_run(&gate) {
+                for r in gates.iter().rev() {
+                    let _ = self.fabric_run(&invert_rule(r));
+                }
+                let _ = self.fabric_run_all(&plan::veth_detach_rules(net));
+                return Err(e);
+            }
+            gates.push(gate);
         }
         Ok(gates)
     }
@@ -965,8 +1073,13 @@ impl Relay {
         if s.offline {
             cmds.push(plan::offline_rule(&s.net, false));
         }
-        if s.delay_ms > 0 || s.loss_pct > 0 {
+        if s.delay_ms > 0 || s.loss_pct > 0 || s.down_kbps > 0 {
             cmds.push(plan::netem_clear_rule(&s.net));
+        }
+        if s.up_kbps > 0 {
+            if let Some(pid) = s.pid.filter(|p| *p > 0 && pid_alive(*p)) {
+                cmds.push(plan::up_clear_rule(&s.net, u32::try_from(pid).unwrap_or(0)));
+            }
         }
         for p in &s.host_ports {
             cmds.push(plan::hostport_allow_rule(&s.net, *p, false));
@@ -1089,6 +1202,126 @@ impl Relay {
         Ok(s.info())
     }
 
+    /// Apply the requested delay and throughput state, keeping both qdiscs
+    /// when only one control changes. A failure rolls back the other direction.
+    fn set_shaping(
+        &mut self,
+        name: &str,
+        delay_ms: u32,
+        jitter_ms: u32,
+        loss_pct: u32,
+        down_kbps: u32,
+        up_kbps: u32,
+    ) -> Result<SessionInfo, ProtoError> {
+        self.require_up()?;
+        if loss_pct > 100 {
+            return Err(ProtoError {
+                code: ErrorCode::Invalid,
+                message: "loss_pct must be 0..=100".into(),
+            });
+        }
+        let max = acos_netd_ctl::net_ctl::MAX_SPEED_KBPS;
+        if down_kbps > max || up_kbps > max {
+            return Err(ProtoError {
+                code: ErrorCode::Invalid,
+                message: format!("speed must be 0..={max} kbps"),
+            });
+        }
+        let (net, pid, old_delay_ms, old_jitter_ms, old_loss_pct, old_down_kbps, old_up_kbps) = {
+            let s = self.sessions.get(name).ok_or_else(|| ProtoError {
+                code: ErrorCode::NoSuchSession,
+                message: format!("no session {name}"),
+            })?;
+            if let Some(target) = s.joined_to.as_deref() {
+                return Err(ProtoError {
+                    code: ErrorCode::Invalid,
+                    message: format!("session {name} is joined to {target}"),
+                });
+            }
+            (
+                s.net.clone(),
+                s.pid,
+                s.delay_ms,
+                s.delay_jitter_ms,
+                s.loss_pct,
+                s.down_kbps,
+                s.up_kbps,
+            )
+        };
+        let live_pid = pid
+            .filter(|p| *p > 0 && pid_alive(*p))
+            .and_then(|p| u32::try_from(p).ok());
+        if up_kbps > 0 && live_pid.is_none() {
+            return Err(ProtoError {
+                code: ErrorCode::Invalid,
+                message: format!("session {name} has no running guest to shape uplink"),
+            });
+        }
+        let old_down_active = old_delay_ms > 0 || old_loss_pct > 0 || old_down_kbps > 0;
+        let old_up_active = old_up_kbps > 0;
+        if let Some(pid) = live_pid {
+            if up_kbps > 0 {
+                self.fabric_run(&plan::up_shaping_rule(&net, pid, up_kbps))?;
+            } else if old_up_active {
+                self.fabric_run(&plan::up_clear_rule(&net, pid))?;
+            }
+        }
+        let mut new_down_rules =
+            plan::down_shaping_rules(&net, down_kbps, delay_ms, jitter_ms, loss_pct);
+        let old_netem_child = old_down_kbps > 0 && (old_delay_ms > 0 || old_loss_pct > 0);
+        if old_netem_child && down_kbps > 0 && delay_ms == 0 && loss_pct == 0 {
+            // Before the root rule: that rule gives the emptied `tbf` its FIFO back.
+            new_down_rules.insert(0, plan::netem_child_clear_rule(&net));
+        }
+        let down_result = if new_down_rules.is_empty() {
+            if old_down_active {
+                self.fabric_run(&plan::netem_clear_rule(&net)).map(|_| ())
+            } else {
+                Ok(())
+            }
+        } else {
+            let mut outcome = Ok(());
+            for cmd in &new_down_rules {
+                if let Err(error) = self.fabric_run(cmd) {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+            outcome
+        };
+        if let Err(error) = down_result {
+            if let Some(pid) = live_pid {
+                if old_up_active {
+                    let _ = self.fabric_run(&plan::up_shaping_rule(&net, pid, old_up_kbps));
+                } else if up_kbps > 0 {
+                    let _ = self.fabric_run(&plan::up_clear_rule(&net, pid));
+                }
+            }
+            if old_down_active {
+                let old_rules = plan::down_shaping_rules(
+                    &net,
+                    old_down_kbps,
+                    old_delay_ms,
+                    old_jitter_ms,
+                    old_loss_pct,
+                );
+                for cmd in &old_rules {
+                    let _ = self.fabric_run(cmd);
+                }
+            } else {
+                let _ = self.fabric_run(&plan::netem_clear_rule(&net));
+            }
+            return Err(error);
+        }
+        let s = self.session_mut(name)?;
+        s.delay_ms = delay_ms;
+        s.delay_jitter_ms = jitter_ms;
+        s.loss_pct = loss_pct;
+        s.down_kbps = down_kbps;
+        s.up_kbps = up_kbps;
+        Ok(s.info())
+    }
+
     /// `netem` on the session's veth (`ms = 0, loss_pct = 0` clears it).
     pub fn set_delay(
         &mut self,
@@ -1098,31 +1331,32 @@ impl Relay {
         loss_pct: u32,
     ) -> Result<SessionInfo, ProtoError> {
         self.require_up()?;
-        let net = {
-            let s = self.session_mut(name)?;
-            if let Some(target) = s.joined_to.as_deref() {
-                return Err(ProtoError {
-                    code: ErrorCode::Invalid,
-                    message: format!("session {name} is joined to {target}"),
-                });
-            }
-            s.net.clone()
+        let (down_kbps, up_kbps) = {
+            let s = self.sessions.get(name).ok_or_else(|| ProtoError {
+                code: ErrorCode::NoSuchSession,
+                message: format!("no session {name}"),
+            })?;
+            (s.down_kbps, s.up_kbps)
         };
-        if ms == 0 && loss_pct == 0 {
-            self.fabric_run(&plan::netem_clear_rule(&net))?;
-        } else {
-            if loss_pct > 100 {
-                return Err(ProtoError {
-                    code: ErrorCode::Invalid,
-                    message: "loss_pct must be 0..=100".into(),
-                });
-            }
-            self.fabric_run(&plan::netem_rule(&net, ms, jitter_ms, loss_pct))?;
-        }
-        let s = self.session_mut(name)?;
-        s.delay_ms = ms;
-        s.loss_pct = loss_pct;
-        Ok(s.info())
+        self.set_shaping(name, ms, jitter_ms, loss_pct, down_kbps, up_kbps)
+    }
+
+    /// Throughput caps on the session's veth (`down = 0, up = 0` clears both).
+    pub fn set_speed(
+        &mut self,
+        name: &str,
+        down_kbps: u32,
+        up_kbps: u32,
+    ) -> Result<SessionInfo, ProtoError> {
+        self.require_up()?;
+        let (delay_ms, jitter_ms, loss_pct) = {
+            let s = self.sessions.get(name).ok_or_else(|| ProtoError {
+                code: ErrorCode::NoSuchSession,
+                message: format!("no session {name}"),
+            })?;
+            (s.delay_ms, s.delay_jitter_ms, s.loss_pct)
+        };
+        self.set_shaping(name, delay_ms, jitter_ms, loss_pct, down_kbps, up_kbps)
     }
 
     /// Opt a session (or all attached sessions) in to a named host port.
@@ -1697,6 +1931,7 @@ pub(crate) fn same_uid(s: &UnixStream) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn join_token_generation_and_checks() {
@@ -1762,5 +1997,148 @@ mod tests {
         let status = child.wait().expect("wait leader");
         assert!(!status.success(), "leader must be killed");
         let _ = child.kill();
+    }
+
+    fn temp_state(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "acos-netd-{name}-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("state dir");
+        dir
+    }
+
+    /// Serve the fabric socket for one unit test. Every request is recorded;
+    /// requests containing `fail_on` answer rc=1, all others rc=0.
+    fn fake_fabric(
+        dir: &Path,
+        fail_on: String,
+    ) -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<Vec<String>>,
+    ) {
+        let sock = dir.join(FABRIC_SOCK);
+        let listener = UnixListener::bind(&sock).expect("bind fake fabric");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        conn.set_nonblocking(false).expect("blocking");
+                        let mut line = String::new();
+                        if BufReader::new(&conn).read_line(&mut line).is_err() {
+                            continue;
+                        }
+                        let cmd = line.trim_end().to_string();
+                        let fail = !fail_on.is_empty() && cmd.contains(&fail_on);
+                        let reply = serde_json::json!({
+                            "rc": if fail { 1 } else { 0 },
+                            "out": if fail { "injected failure" } else { "" },
+                        })
+                        .to_string();
+                        seen.push(cmd);
+                        let _ = conn.write_all(reply.as_bytes());
+                        let _ = conn.write_all(b"\n");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+            seen
+        });
+        (stop, handle)
+    }
+
+    #[test]
+    fn failed_veth_attach_removes_the_partial_veth() {
+        let dir = temp_state("attach-cleanup");
+        let (stop, handle) = fake_fabric(&dir, "netns /proc/4242/ns/net".into());
+        let mut relay = Relay::new(dir.clone());
+        let net = plan::session(1).expect("net");
+        let err = relay.attach_veth(&net, 4242).expect_err("attach must fail");
+        assert_eq!(err.code, ErrorCode::RelayCommand);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seen = handle.join().expect("fake fabric");
+        assert!(
+            seen.iter().any(|c| c == "ip link del acosv1"),
+            "a failed attach must delete the veth it created: {seen:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_gate_install_rolls_back_rules_and_veth() {
+        let dir = temp_state("gate-cleanup");
+        let fail = format!("-d {}/32 -j REJECT", plan::host_loopback_map());
+        let (stop, handle) = fake_fabric(&dir, fail);
+        let mut relay = Relay::new(dir.clone());
+        let net = plan::session(1).expect("net");
+        let err = relay.attach_veth(&net, 4242).expect_err("attach must fail");
+        assert_eq!(err.code, ErrorCode::RelayCommand);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seen = handle.join().expect("fake fabric");
+        let expected_inverse = invert_rule(&plan::hostport_default_rules(&net)[0]);
+        assert!(
+            seen.iter().any(|c| c == &expected_inverse),
+            "the installed gate must be removed: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|c| c == "ip link del acosv1"),
+            "the veth must be removed: {seen:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_unattached_session_removes_rules_and_veth() {
+        let dir = temp_state("unattached-cleanup");
+        let (stop, handle) = fake_fabric(&dir, String::new());
+        let mut relay = Relay::new(dir.clone());
+        let net = plan::session(1).expect("net");
+        let mut session = Session {
+            net: net.clone(),
+            name: "test".into(),
+            joined_to: None,
+            pid: None,
+            pgid: None,
+            child: None,
+            offline: false,
+            delay_ms: 0,
+            delay_jitter_ms: 0,
+            loss_pct: 0,
+            down_kbps: 0,
+            up_kbps: 0,
+            host_ports: BTreeSet::new(),
+            rules: plan::hostport_default_rules(&net),
+            owner_pid: None,
+            exit: None,
+            signal: None,
+            cgroup: None,
+            forwards: Vec::new(),
+            join_token: None,
+        };
+        relay.cleanup_unattached(&mut session);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seen = handle.join().expect("fake fabric");
+        assert!(session.rules.is_empty(), "rules must be drained");
+        for gate in plan::hostport_default_rules(&net) {
+            let inverse = invert_rule(&gate);
+            assert!(
+                seen.iter().any(|c| c == &inverse),
+                "missing rule cleanup {inverse}: {seen:?}"
+            );
+        }
+        assert!(
+            seen.iter().any(|c| c == "ip link del acosv1"),
+            "missing veth cleanup: {seen:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

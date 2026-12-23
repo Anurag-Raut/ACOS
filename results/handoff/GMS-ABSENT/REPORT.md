@@ -1,7 +1,7 @@
 # GMS-ABSENT: honest-absent Google Play services path (S1a, S1b, S1c, S2, S3)
 
-Branch `feat/gms-absent`, based on `spec/play-services` (59893779d, the plan commit on top of
-origin/main f33c86aae). Plan: `docs/PLAY_SERVICES_PLAN.md`, option (a). No module, no attach, no
+Branch `feat/gms-absent`, based on `spec/play-services` (85aada889, the plan commit on top of
+origin/main 2974cbce7). Plan: `docs/PLAY_SERVICES_PLAN.md`, option (a). No module, no attach, no
 process, no boot cost; nothing about GMS is faked.
 
 ## What changed

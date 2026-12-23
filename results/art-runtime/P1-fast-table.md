@@ -1,7 +1,7 @@
 # Agent-loop benchmark (acos serve, engine art)
 
 Run: 91f36a2d-3de2-4cbe-9d4b-1bde2113f5a3  UTC 2026-11-12T09:48:01+00:00  profile release  engine art
-Git 8e816048d7fbc1c8009b2ccdf4c6fb28cc10c446 (dirty hash 6a18ad86d3770d34), binary /home/user/.paseo/worktrees/3oxa6xao/perf-p1-input/.cache/p1-target/release/acos sha256 b78e9018b4b0f336
+Git 42565d99dc85c14d5beb37e2c17c1d522b1b26bf (dirty hash 6a18ad86d3770d34), binary /home/user/.paseo/worktrees/3oxa6xao/perf-p1-input/.cache/p1-target/release/acos sha256 b78e9018b4b0f336
 
 Fixed script: launch -> tree -> tap -> tree -> type -> key -> screenshot -> assert -> logs -> reset
 Two runs per app; one warm-up iteration per run; 50 samples per verb.

@@ -1,6 +1,6 @@
 # WVKILL — who SIGKILLed the shared engine when a session ended
 
-Branch `wvkill`, from `wvscope` (`81693fbf`). Scope: `crates/acos-webview/src/cdp.rs`
+Branch `wvkill`, from `wvscope` (`20445bb9`). Scope: `crates/acos-webview/src/cdp.rs`
 (+ one additive field in `engineStatus`), two test files, one diagnostic tool.
 
 ## Status

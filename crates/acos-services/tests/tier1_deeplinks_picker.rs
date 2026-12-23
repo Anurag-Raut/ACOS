@@ -72,6 +72,7 @@ fn deep_link_ams() -> AmsState {
                         mime_types: Vec::new(),
                     },
                 ],
+                permission: None,
             },
             DeclaredComponent {
                 package: "dev.acos.shop".into(),
@@ -96,6 +97,7 @@ fn deep_link_ams() -> AmsState {
                     }],
                     mime_types: Vec::new(),
                 }],
+                permission: None,
             },
         ],
         ..Default::default()
@@ -547,6 +549,7 @@ fn view_activity(
                 .collect(),
             mime_types: Vec::new(),
         }],
+        permission: None,
     }
 }
 
@@ -752,12 +755,13 @@ fn filter_paths_apply_only_under_a_declared_authority() {
 fn open_url_refuses_flags_it_does_not_honour() {
     const NEW_TASK: i32 = 0x1000_0000;
     const SINGLE_TOP: i32 = 0x2000_0000;
+    const CLEAR_TOP: i32 = 0x0400_0000;
+    const CLEAR_TASK: i32 = 0x0000_8000;
     let url = "myapp://product/item/42";
     let mut ams = deep_link_ams();
     for flags in [
-        0x0400_0000,              // FLAG_ACTIVITY_CLEAR_TOP
-        0x0000_8000,              // FLAG_ACTIVITY_CLEAR_TASK
-        NEW_TASK | 0x0020_0000,   // FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+        NEW_TASK | 0x0020_0000, // FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+        NEW_TASK | CLEAR_TASK | 1,
         i32::MIN,
     ] {
         let err = ams
@@ -766,7 +770,44 @@ fn open_url_refuses_flags_it_does_not_honour() {
         assert_eq!(err.code(), codes::UNSUPPORTED_ANDROID_API, "{flags:#x}");
         assert!(err.to_string().contains(&format!("{flags:#x}")), "{err}");
         assert!(ams.pending_launches.is_empty(), "{flags:#x} changed state");
+        assert!(ams.tasks.is_empty(), "{flags:#x} created a task");
+        assert!(ams.activities.is_empty(), "{flags:#x} created an activity");
     }
+
+    // CLEAR_TOP on a fresh state misses and creates the target.
+    let mut clear_top_ams = deep_link_ams();
+    let clear_top_outcome = clear_top_ams
+        .open_url(url, None, None, CLEAR_TOP)
+        .expect("CLEAR_TOP miss creates target");
+    assert_eq!(clear_top_outcome.delivery, OpenUrlDelivery::Launch);
+    assert_eq!(clear_top_ams.pending_launches.len(), 1);
+    assert_eq!(clear_top_ams.activities.len(), 1);
+
+    // CLEAR_TASK without NEW_TASK is ignored and follows ordinary launch.
+    let mut clear_task_ams = deep_link_ams();
+    let clear_task_outcome = clear_task_ams
+        .open_url(url, None, None, CLEAR_TASK)
+        .expect("CLEAR_TASK alone follows ordinary launch");
+    assert_eq!(clear_task_outcome.delivery, OpenUrlDelivery::Launch);
+    assert_eq!(clear_task_ams.pending_launches.len(), 1);
+    assert_eq!(clear_task_ams.activities.len(), 1);
+
+    // With NEW_TASK it clears the task: a fresh root replaces the old one.
+    let _ = clear_task_ams.take_pending_launches();
+    let replaced = clear_task_ams
+        .open_url(url, None, None, NEW_TASK | CLEAR_TASK)
+        .expect("NEW_TASK | CLEAR_TASK clears the task");
+    assert_eq!(replaced.delivery, OpenUrlDelivery::Launch);
+    assert_eq!(replaced.task_id, clear_task_outcome.task_id);
+    assert_ne!(replaced.token, clear_task_outcome.token);
+    assert_eq!(clear_task_ams.tasks.len(), 1);
+    assert_eq!(clear_task_ams.tasks[0].activities, vec![replaced.token]);
+    assert_eq!(
+        clear_task_ams.take_pending_finishes(),
+        vec![clear_task_outcome.token]
+    );
+
+    // NEW_TASK | SINGLE_TOP stays honoured.
     ams.open_url(url, None, None, NEW_TASK | SINGLE_TOP)
         .expect("both honoured flags");
 }

@@ -1,7 +1,7 @@
 # E3-M9 — why ~528 MiB peak PSS per session at N=20 while M2 reports ~39 MiB
 
 **Scope:** read-only investigation plus measurement. No ACOS source was edited and nothing was committed.
-**Build:** clean detached worktree of `HEAD 018f8ce`, release `acos` binary, `CARGO_TARGET_DIR=.cache/target-m9`,
+**Build:** clean detached worktree of `HEAD ff3a750`, release `acos` binary, `CARGO_TARGET_DIR=.cache/target-m9`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_BUILD_JOBS=2`, all runs under `tools/guarded.sh`.
 Fixtures and `.cache/boot/android-34` symlinked in; `ACOS_FONT_DIR=<main>/.cache/boot/android-34/fonts`;
 private `ACOS_CACHE_DIR` warmed by one launch (boot-image cache 25.6 MB). Host: 32 threads, 61.9 GiB.

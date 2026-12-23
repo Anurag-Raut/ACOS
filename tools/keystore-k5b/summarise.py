@@ -12,6 +12,8 @@ import sys
 def main(path: str, label: str) -> int:
     checks = 0
     failures = 0
+    names = []
+    entries = []
     summary = None
     try:
         handle = open(path)
@@ -33,7 +35,9 @@ def main(path: str, label: str) -> int:
                 summary = entry
                 continue
             checks += 1
-            ok = bool(entry.get("ok"))
+            names.append(entry.get("check"))
+            entries.append(entry)
+            ok = entry.get("ok") is True
             if not ok:
                 failures += 1
             print(f"[k5b] {'ok  ' if ok else 'FAIL'} {label}: "
@@ -42,9 +46,18 @@ def main(path: str, label: str) -> int:
         print(f"[k5b] {label}: no summary line -> failure")
         failures += 1
     else:
-        if summary.get("fail") or summary.get("pass") != checks or checks == 0:
+        if (not isinstance(summary.get("mode"), str) or not summary.get("mode")
+                or summary.get("fail") != 0 or summary.get("pass") != checks
+                or checks == 0):
             print(f"[k5b] {label}: summary {summary} disagrees with "
                   f"{checks} checks -> failure")
+            failures += 1
+    if names != list(dict.fromkeys(names)):
+        print(f"[k5b] {label}: duplicate check names -> failure")
+        failures += 1
+    for entry in entries:
+        if not isinstance(entry.get("ok"), bool) or not entry.get("check"):
+            print(f"[k5b] {label}: malformed check entry {entry!r} -> failure")
             failures += 1
     print(f"[k5b] {label}: {checks - min(failures, checks)}/{checks} checks pass")
     return 1 if failures else 0

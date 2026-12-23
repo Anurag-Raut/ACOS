@@ -1,6 +1,6 @@
 # MODA11Y4 — guest-side proof of the interaction surface, and BACK
 
-Branch `moda11y4` (from `moda11y3` = `efe78253`), 2026-11-16.
+Branch `moda11y4` (from `moda11y3` = `a8e1a4c2`), 2026-11-16.
 Worktree `.t3/worktrees/acos/t3-b4cf813a-908c5c602f7981ae`.
 
 ## Status
@@ -13,7 +13,7 @@ order puts the overlay after the two proofs that were finished here.
 
 | Brief step | State |
 |---|---|
-| 1. `git merge modules`, unify onto the modules control path, keep both sides' tests | **DONE** (`dcc1d6d9`) |
+| 1. `git merge modules`, unify onto the modules control path, keep both sides' tests | **DONE** (`e7954171`) |
 | 2. guest-side proof: `getWindows()` (count/types/layers), `getRootInActiveWindow()`, `ACTION_CLICK` on a known button, asserted in `scenarios/a11y-probe.yaml` (`engine: art`), app screen shows the click | **DONE, passes on real ART** (the commit that adds this README; see "Evidence") |
 | 3. `performGlobalAction(GLOBAL_ACTION_BACK)` routed to the session's Back path, asserted | **DONE, passes on real ART** — with one honest limit: the app handles Back and presses back, but the *destroy transaction* after `finish()` is not delivered by the host (see "What is not proven") |
 | 4. `TYPE_ACCESSIBILITY_OVERLAY`: WMS accepts `addWindow` for a bound service's token, window lands in LAYER1, tagged in the observe tree, probe overlay view, asserted | **NOT STARTED** (the LAYER1 layer 31 policy and the `getWindows` type-4 mapping already exist from LAYER1/MODA11Y3; the a11y-side acceptance and the tree tag do not) |
@@ -21,7 +21,7 @@ order puts the overlay after the two proofs that were finished here.
 
 Nothing in this handoff claims behaviour that was not run.
 
-## 1. Merge (`dcc1d6d9`)
+## 1. Merge (`e7954171`)
 
 `git merge modules` (sensors module + the modules control path) into
 `moda11y3`. Three content conflicts, all in the module registry:

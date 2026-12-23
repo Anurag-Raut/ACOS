@@ -5,9 +5,9 @@
 `crates/acos-verify`, `crates/acos-cli`, plus the reference/benchmark docs and
 the native loader.
 
-**Tree:** `HEAD e64897f`, working tree dirty (`interp.rs`, `natives/reflect.rs`,
+**Tree:** `HEAD ca1482d`, working tree dirty (`interp.rs`, `natives/reflect.rs`,
 `tests/java_cases.rs` modified; two untracked test Java files).
-**STATUS.md** still says `HEAD 40f075c` (10 commits behind).
+**STATUS.md** still says `HEAD f1b0876` (10 commits behind).
 
 **Read-only audit.** No source file was edited. Failing-test proposals are
 patches under `results/audit/patches/` (not applied).
@@ -44,7 +44,7 @@ bound.
 | 9 | S2 | VM native | `acos-vm/src/natives/lang.rs:469-478` | `String.repeat(n)` does `Vec::with_capacity(base.len() * n)` with a guest `int`; debug builds panic on overflow, release builds wrap and then grow unbounded instead of `OutOfMemoryError`. | `checked_mul`, compare to heap cap, throw OOME / `IllegalArgumentException` (Android). | VM-native owner |
 | 10 | S2 | VM native | `acos-vm/src/natives/fwk_input.rs:664-680` | `MotionEvent.obtain(..., pointerCount, …)` uses `Vec::with_capacity(pointer_count.max(0) as usize)` and loops to `pointer_count` from guest input. | Clamp to the coords/props array length; otherwise throw. | Input-native owner |
 | 11 | S2 | tests / CI | see §3 (`crates/acos-vm/tests/dexprogs.rs:68`, `snapshot.rs:28`, `acos-runtime/tests/m2.rs:61`, `acos-jni/tests/hello_jni.rs:58`, `acos-framework-natives/tests/*`) | Dozens of differential tests **return/pass** when `fixtures/build` (gitignored) or `.cache/boot` is absent. A fresh clone / CI run is green while M1/M2/APK/JNI evidence is never exercised. | Add `ACOS_REQUIRE_FIXTURES=1` (CI) that turns every skip into a failure; make fixture build a required CI step. | Test/CI owner |
-| 12 | S2 | docs | `STATUS.md:3,44,60,189,217`; `COMPATIBILITY.md:26,102,175` | Says `physical-device` is "not captured / do not exist", but `fixtures/reference-device/` is a committed **physical-device** capture (moto g35 5G, Android 15/API 35) from commit `50a2f5f`, and STATUS is 10 commits behind HEAD. Tier labelling is wrong (under-claim) and the "honest, dated snapshot" claim is stale. | Regenerate STATUS at HEAD; record `physical-device` (and its density/API caveats) as captured-but-not-interchangeable. | Docs owner |
+| 12 | S2 | docs | `STATUS.md:3,44,60,189,217`; `COMPATIBILITY.md:26,102,175` | Says `physical-device` is "not captured / do not exist", but `fixtures/reference-device/` is a committed **physical-device** capture (moto g35 5G, Android 15/API 35) from commit `7d88665`, and STATUS is 10 commits behind HEAD. Tier labelling is wrong (under-claim) and the "honest, dated snapshot" claim is stale. | Regenerate STATUS at HEAD; record `physical-device` (and its density/API caveats) as captured-but-not-interchangeable. | Docs owner |
 | 13 | S2 | VM native (frame) | `acos-vm/src/natives/gfx_canvas.rs:116` | `nEnableZ` is a `noop`. Android defers draw order for Z/elevation; overlapping `View.setZ`/`setElevation` content will composite in call order once the renderer is bound. | Record Z enable in the recording-canvas state and sort/segment display ops accordingly. | Graphics-native owner |
 | 14 | S2 | VM native (frame) | `acos-vm/src/natives/gfx_hwui.rs:176-218` | `nSetOpaque`, `nSetForceDark`, `nSetHighContrastText`, `nSetDisplayDensityDpi`, `nSetContentDrawBounds`, `nSetLightAlpha`, `nSetSdrWhitePoint`, `nSetTargetSdrHdrRatio` are all `h_noop` and **not recorded**, despite the module comment saying values are recorded. Dark-mode / density / contrast fixtures will silently render wrong once `frame_handoff` is wired. | Store these on the proxy and feed the renderer; otherwise declare them as a documented frame-fidelity limitation in STATUS. | Graphics-native owner + docs |
 | 15 | S2 | benchmarks | `BENCHMARKS.md:284` vs `:266-272`; `results/bench/REPORT.md` §1 | `§8.2` M9 says "N=10 memory measured (**1536.7 MiB**)" while `§8.1`/REPORT (run `191849`/`201637`) say N=10 total = 293,640 KiB = **286.7 MiB**. 1536.7 MiB comes from an older run (`run-2026-11-10-193539.json`). | Correct the M9 row to the cited run and state which run each number comes from. | Bench owner |
@@ -197,10 +197,10 @@ oracle found.**
   `COMPATIBILITY.md:26,102,175` say `physical-device` is "not captured / do not
   exist", but `fixtures/reference-device/` is a committed `physical-device`
   capture with its own `DEVICE.md`/`COMPARISON.md` and capture script
-  (`50a2f5f`). It is correctly *not* mixed with `art-character` references, but
+  (`7d88665`). It is correctly *not* mixed with `art-character` references, but
   the docs are stale.
-* **Violation (stale HEAD):** `STATUS.md:3` says `HEAD 40f075c`; actual HEAD is
-  `e64897f` (+10 commits incl. the physical-device capture and the JNI work).
+* **Violation (stale HEAD):** `STATUS.md:3` says `HEAD f1b0876`; actual HEAD is
+  `ca1482d` (+10 commits incl. the physical-device capture and the JNI work).
 * **Minor:** `STATUS.md` "M1 25/25" while the committed
   `results/vm/dexprogs-real-normal.json` is 24/25 — STATUS admits this in "Known
   risks", which is honest, but the headline table should not be read as 25/25.
@@ -264,7 +264,7 @@ real guest-reachable host-safety bugs in allocation and identity handling.
 ## 7. Failing-test proposals
 
 Patches in `results/audit/patches/` add tests (new files or small additions)
-that encode the desired honest behaviour and **fail against `e64897f`**. They are
+that encode the desired honest behaviour and **fail against `ca1482d`**. They are
 proposals, not applied. Each file header states the finding it pins.
 
 Written and self-contained (new test files; apply with `git apply`):

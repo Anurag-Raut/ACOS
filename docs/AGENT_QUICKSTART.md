@@ -139,7 +139,7 @@ doctor → inspect → launch → status → observe_tree → tap/key/swipe → 
    The first non-`ok` rung carries the blocker; `reached_stage` is the honest
    answer to "how far did it get?".
 
-   **Current ceiling (2026-11-11, HEAD `fd1a887`, verify with
+   **Current ceiling (2026-11-11, HEAD `a39c610`, verify with
    `tools/verify/status-check.sh`).** A `TextView`/`Button` activity reaches
    `first_frame` for real: `counter.apk` and the W166-A fixtures
    (`dialogs-menus`, `list-adapter`, `fragments-nav`) return
@@ -305,7 +305,7 @@ command fails with `UNSAFE_PATH` and `details.root_error`
 
 ---
 
-## 6. Known state (as of 2026-11-11, HEAD `fd1a887`)
+## 6. Known state (as of 2026-11-11, HEAD `a39c610`)
 
 `tools/build/build-dogfood-apps.sh` builds the framework-only fixtures. On this HEAD:
 

@@ -871,6 +871,7 @@ struct MediaPlaybackState {
     next_session_id: i32,
     next_port_id: i32,
     focus_stack: Vec<FocusClient>,
+    players: crate::misc::PlayerTracker,
     refs: GuestRefs,
     sound_effects: Vec<(i32, i32)>,
     events: VecDeque<JsonValue>,
@@ -918,6 +919,7 @@ impl MediaPlaybackState {
             next_session_id: 1,
             next_port_id: 10,
             focus_stack: Vec::new(),
+            players: crate::misc::PlayerTracker::default(),
             refs: GuestRefs::new(),
             sound_effects: Vec::new(),
             events: VecDeque::new(),
@@ -1280,12 +1282,13 @@ fn fidelity_label(profile: Profile) -> &'static str {
         Profile::Scripted => "scripted",
         Profile::Stub => "stub",
         Profile::Off => "off",
+        Profile::Microg => "microg",
     }
 }
 
 fn profile_budget(profile: Profile) -> Budget {
     match profile {
-        Profile::Off => Budget {
+        Profile::Off | Profile::Microg => Budget {
             ram_mib: 0,
             startup_ms: 0,
         },
@@ -1710,15 +1713,15 @@ impl AudioServiceNode {
 
 impl ServiceObject for AudioServiceNode {
     fn serves_raw(&self, interface: &str, method: &str) -> bool {
-        interface == AUDIO_SERVICE_DESCRIPTOR
-            && matches!(method, "trackPlayer" | "playerAttributes" | "portEvent")
+        crate::misc::is_audio_player_method(interface, method)
+            || (interface == AUDIO_SERVICE_DESCRIPTOR && method == "portEvent")
     }
 
     fn raw_transact(
         &mut self,
         interface: &str,
         code: u32,
-        _data: &mut Parcel,
+        data: &mut Parcel,
         reply: &mut Parcel,
     ) -> Result<bool> {
         if interface != AUDIO_SERVICE_DESCRIPTOR {
@@ -1728,19 +1731,17 @@ impl ServiceObject for AudioServiceNode {
         if st.detached {
             return Err(unsupported(interface, code, "detached"));
         }
-        match code {
-            1 => {
-                let id = st.next_unique_id;
-                st.next_unique_id = st.next_unique_id.saturating_add(1);
-                write_no_exception(reply);
-                reply.write_int32(id);
-            }
-            2 | 9 => {
-                write_no_exception(reply);
-            }
-            _ => return Ok(false),
+        let st = &mut *st;
+        if crate::misc::handle_audio_player_raw(&mut st.players, &mut st.refs, code, data, reply)? {
+            return Ok(true);
         }
-        Ok(true)
+        match code {
+            9 => {
+                write_no_exception(reply);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn call(&mut self, interface: &str, method: &MethodInfo, args: &[Value]) -> Result<CallResult> {
@@ -1753,13 +1754,7 @@ impl ServiceObject for AudioServiceNode {
         }
         let mut deliveries = Vec::new();
         let reply = match method.name.as_str() {
-            "trackPlayer" => {
-                let id = st.next_unique_id;
-                st.next_unique_id = st.next_unique_id.saturating_add(1);
-                vec![Value::Int(id)]
-            }
-            "playerAttributes" | "playerEvent" | "releasePlayer" | "playerSessionId"
-            | "portEvent" | "recorderEvent" | "releaseRecorder" => Vec::new(),
+            "portEvent" | "recorderEvent" | "releaseRecorder" => Vec::new(),
             "trackRecorder" => vec![Value::Int(1)],
             "areNavigationRepeatSoundEffectsEnabled" => vec![Value::Bool(false)],
             "playSoundEffect" => {
@@ -2045,6 +2040,8 @@ impl ServiceObject for AudioServiceNode {
             return Vec::new();
         }
         let mut st = lock(&self.state);
+        let st = &mut *st;
+        st.players.release_for_pid(pid, &mut st.refs);
         let old_top = st.focus_stack.last().map(|f| f.client_id.clone());
         let mut removed = Vec::new();
         st.focus_stack.retain(|f| {
@@ -2056,7 +2053,7 @@ impl ServiceObject for AudioServiceNode {
             }
         });
         if removed.is_empty() {
-            return Vec::new();
+            return st.refs.drain_released();
         }
         for old in &removed {
             st.release_focus_refs(old);
@@ -3595,6 +3592,7 @@ impl Module for MediaPlaybackModule {
                 Profile::Scripted => "scripted: simulated audio policy/flinger/track sink and focus".to_string(),
                 Profile::Stub => "stub: fixed answers only; focus always granted without tracking, createTrack answers NO_INIT (no PCM sink, no live descriptors)".to_string(),
                 Profile::Off => unreachable!(),
+                Profile::Microg => unreachable!(),
             });
             report.details = details;
         }

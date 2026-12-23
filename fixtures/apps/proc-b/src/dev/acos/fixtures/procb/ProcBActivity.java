@@ -4,7 +4,11 @@ import android.app.Activity;
 import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.os.Bundle;
+import android.os.IBinder;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.View;
 import android.widget.Button;
@@ -36,6 +40,73 @@ public class ProcBActivity extends Activity {
     public static final String RESULT_DATA = "from-b";
 
     private TextView status;
+    /** U2: first process pid seen by this activity class; rotation relaunch must keep it. */
+    private static int sFirstPid = -1;
+    /** U4: scenario mode requests landscape in onCreate and reports orientation state. */
+    private boolean u4Mode;
+    private int callbackCount;
+    private int savedState;
+
+    private String tokenHex() {
+        try {
+            java.lang.reflect.Field f = Activity.class.getDeclaredField("mToken");
+            f.setAccessible(true);
+            Object token = f.get(this);
+            if (token instanceof IBinder) {
+                return String.format(java.util.Locale.ROOT, "0x%08x",
+                        System.identityHashCode(token));
+            }
+        } catch (Throwable ignored) {
+        }
+        return "0x0";
+    }
+
+    private String orientationLine(String event) {
+        Configuration cfg = getResources().getConfiguration();
+        boolean landscape = cfg.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        String requested;
+        try {
+            requested = String.valueOf(getRequestedOrientation());
+        } catch (Throwable t) {
+            requested = "EX:" + t.getClass().getSimpleName();
+        }
+        return "ACOSPROBE b orient event=" + event
+                + " token=" + tokenHex()
+                + " pid=" + android.os.Process.myPid()
+                + " req=" + requested
+                + " cb=" + callbackCount
+                + " state=" + savedState
+                + " w=" + cfg.screenWidthDp
+                + " h=" + cfg.screenHeightDp
+                + " pxw=" + getResources().getDisplayMetrics().widthPixels
+                + " pxh=" + getResources().getDisplayMetrics().heightPixels
+                + " rot=" + (landscape ? 1 : 0)
+                + " ori=" + (landscape ? "land" : "port");
+    }
+
+    private void logOrientation(String event) {
+        String line = orientationLine(event);
+        Log.i(TAG, line);
+        if (u4Mode && status != null) {
+            status.setText(line);
+        }
+    }
+
+    private String geometryLine() {
+        Configuration cfg = getResources().getConfiguration();
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int pid = android.os.Process.myPid();
+        if (sFirstPid < 0) {
+            sFirstPid = pid;
+        }
+        boolean landscape = cfg.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        return "geometry pid=" + pid
+                + " same_pid=" + (pid == sFirstPid)
+                + " w=" + cfg.screenWidthDp + " h=" + cfg.screenHeightDp
+                + " pxw=" + dm.widthPixels + " pxh=" + dm.heightPixels
+                + " rot=" + (landscape ? 1 : 0)
+                + " ori=" + (landscape ? "land" : "port");
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -43,6 +114,14 @@ public class ProcBActivity extends Activity {
         Log.i(TAG, "onCreate");
         setContentView(R.layout.main);
         status = (TextView) findViewById(R.id.status);
+        if (savedInstanceState != null) {
+            savedState = savedInstanceState.getInt("state", 0);
+        }
+        String requestedMode = getIntent() == null ? null : getIntent().getStringExtra("orientation");
+        u4Mode = "landscape".equals(requestedMode);
+        if (u4Mode && savedInstanceState == null) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        }
         ((Button) findViewById(R.id.finish)).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -70,12 +149,24 @@ public class ProcBActivity extends Activity {
                 startActivity(new Intent(ProcBActivity.this, ProcBPickActivity.class));
             }
         });
+        ((Button) findViewById(R.id.exit)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                logOrientation("exit");
+                Log.i(TAG, "ACOSPROBE b deciding process exit pid=" + android.os.Process.myPid());
+                android.os.Process.killProcess(android.os.Process.myPid());
+                System.exit(1);
+            }
+        });
         String note = getIntent() == null ? null : getIntent().getStringExtra(EXTRA_NOTE);
         String line = "ACOSPROBE b created pkg=" + getPackageName()
                 + " note=" + (note == null ? "none" : note)
                 + " pid=" + android.os.Process.myPid();
         Log.i(TAG, line);
         status.setText("B\n" + line);
+        String geometry = geometryLine();
+        ((TextView) findViewById(R.id.geometry)).setText(geometry);
+        Log.i(TAG, "ACOSPROBE b " + geometry);
 
         SharedPreferences prefs = getSharedPreferences("mproc_reset", MODE_PRIVATE);
         int visits = prefs.getInt("visits", 0) + 1;
@@ -92,6 +183,32 @@ public class ProcBActivity extends Activity {
         // second app. The comparison is against this process's own uid and
         // package, so the check cannot be satisfied by a constant.
         showPendingIntentCreator();
+        if (u4Mode) {
+            logOrientation("create");
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt("state", savedState);
+        Log.i(TAG, "ACOSPROBE b orient event=save token=" + tokenHex()
+                + " pid=" + android.os.Process.myPid()
+                + " state=" + savedState
+                + " cb=" + callbackCount);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        callbackCount++;
+        String geometry = geometryLine();
+        TextView geometryView = (TextView) findViewById(R.id.geometry);
+        if (geometryView != null) {
+            geometryView.setText(geometry);
+        }
+        Log.i(TAG, "ACOSPROBE b " + geometry);
+        logOrientation("config");
     }
 
     /**
@@ -141,6 +258,9 @@ public class ProcBActivity extends Activity {
         super.onResume();
         Log.i(TAG, "onResume");
         Log.i(TAG, "ACOSPROBE b resumed pkg=" + getPackageName());
+        if (u4Mode) {
+            logOrientation("resume");
+        }
     }
 
     @Override
@@ -161,6 +281,7 @@ public class ProcBActivity extends Activity {
         data.putExtra("data", RESULT_DATA);
         setResult(RESULT_OK, data);
         Log.i(TAG, "ACOSPROBE b finish code=" + RESULT_OK + " data=" + RESULT_DATA);
+        logOrientation("finish");
         finish();
     }
 }

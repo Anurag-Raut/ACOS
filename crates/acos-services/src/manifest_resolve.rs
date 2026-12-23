@@ -13,7 +13,8 @@
 //!   `<activity>` in the same manifest (stock `parseActivityAlias` fails the
 //!   parse when the target is missing);
 //! * `android:enabled="false"` excludes the component (from the component or
-//!   from `<application>`); a disabled alias is not a launcher;
+//!   from `<application>`); a disabled alias is not a launcher. A `@bool/...`
+//!   value is resolved through `resources.arsc`;
 //! * the alias copies the target's label/icon first and then applies its own
 //!   attributes (`parseActivityAlias`); a literal label clears the resource id.
 //!
@@ -26,7 +27,9 @@
 
 use std::path::Path;
 
+use acos_apk::arsc::ResourceTable;
 use acos_apk::axml::{TypedValue, XmlDocument, XmlNode};
+use acos_apk::manifest::bool_attr_resolved;
 
 use crate::pms::LabelSpec;
 
@@ -57,6 +60,14 @@ pub struct LauncherActivity {
     /// (`acos_wm::RotationRelaunch::for_rotation`).
     pub config_changes: i32,
     pub activity_config_changes: Vec<(String, i32)>,
+    /// `ActivityInfo.theme` of the chosen launcher: its declared `android:theme`
+    /// resource id, or the target's for an `<activity-alias>`. `0` when none is
+    /// declared, so `ActivityInfo.getThemeResource()` falls back to
+    /// `ApplicationInfo.theme`.
+    pub theme: u32,
+    /// Every declared (non-alias) activity's `android:theme`, `0` when absent.
+    /// Mirrors [`Self::activity_config_changes`].
+    pub activity_themes: Vec<(String, u32)>,
     /// Every enabled launcher candidate in resolution order (declaration
     /// order within the alias and activity groups), as `component` names.
     pub candidates: Vec<String>,
@@ -143,27 +154,50 @@ struct Decl {
     icon: Option<u32>,
     launcher: bool,
     config_changes: Option<i32>,
+    theme: Option<u32>,
 }
 
-/// Walk the AXML DOM exactly as `PackageParser.parseBaseApplication` does.
+/// Whether launcher resolution depends on `resources.arsc`: the application, an
+/// activity or an alias declares `android:enabled` as a resource reference.
+pub(crate) fn launcher_needs_resources(doc: &XmlDocument) -> bool {
+    let is_ref = |node: &XmlNode| matches!(attr(node, "enabled"), Some(TypedValue::Reference(_)));
+    doc.root.children_named("application").any(|app| {
+        is_ref(app)
+            || app.children.iter().any(|node| {
+                matches!(node.name.as_str(), "activity" | "activity-alias") && is_ref(node)
+            })
+    })
+}
+
+/// [`resolve_from_dom_with_resources`] without a resource table: a `@bool/...`
+/// `android:enabled` does not resolve and keeps the platform default (`true`).
 pub fn resolve_from_dom(doc: &XmlDocument) -> Result<LauncherActivity, LauncherError> {
+    resolve_from_dom_with_resources(doc, None)
+}
+
+/// Walk the AXML DOM exactly as `PackageParser.parseBaseApplication` does,
+/// resolving `android:enabled="@bool/..."` through `res`.
+pub fn resolve_from_dom_with_resources(
+    doc: &XmlDocument,
+    res: Option<&ResourceTable>,
+) -> Result<LauncherActivity, LauncherError> {
     let root = &doc.root;
     let package = attr_string(root, "package").unwrap_or_default();
     let Some(application) = root.children_named("application").next() else {
         return Err(LauncherError::NoLauncher);
     };
-    let app_enabled = attr_bool(application, "enabled").unwrap_or(true);
+    let app_enabled = bool_attr_resolved(application, "enabled", res).unwrap_or(true);
 
     let mut decls: Vec<Decl> = Vec::new();
     for node in &application.children {
         match node.name.as_str() {
             "activity" => {
-                if let Some(decl) = parse_component(node, &package, false) {
+                if let Some(decl) = parse_component(node, &package, false, res) {
                     decls.push(decl);
                 }
             }
             "activity-alias" => {
-                if let Some(decl) = parse_component(node, &package, true) {
+                if let Some(decl) = parse_component(node, &package, true, res) {
                     decls.push(decl);
                 }
             }
@@ -243,6 +277,12 @@ pub fn resolve_from_dom(doc: &XmlDocument) -> Result<LauncherActivity, LauncherE
         .config_changes
         .or_else(|| target_decl.and_then(|d| d.config_changes))
         .unwrap_or(0);
+    // `parseActivityAlias` copies the target's `theme`; an alias has no
+    // `android:theme` of its own.
+    let theme = chosen
+        .theme
+        .or_else(|| target_decl.and_then(|d| d.theme))
+        .unwrap_or(0);
     Ok(LauncherActivity {
         component: chosen.name.clone(),
         target: chosen.target.clone(),
@@ -255,11 +295,22 @@ pub fn resolve_from_dom(doc: &XmlDocument) -> Result<LauncherActivity, LauncherE
             .filter(|d| !d.alias)
             .map(|d| (d.name.clone(), get_activity_config_changes(d.config_changes.unwrap_or(0))))
             .collect(),
+        theme,
+        activity_themes: decls
+            .iter()
+            .filter(|d| !d.alias)
+            .map(|d| (d.name.clone(), d.theme.unwrap_or(0)))
+            .collect(),
         candidates: ordered.into_iter().map(|d| d.name.clone()).collect(),
     })
 }
 
-fn parse_component(node: &XmlNode, package: &str, alias: bool) -> Option<Decl> {
+fn parse_component(
+    node: &XmlNode,
+    package: &str,
+    alias: bool,
+    res: Option<&ResourceTable>,
+) -> Option<Decl> {
     let raw = attr_string(node, "name")?;
     if raw.is_empty() {
         return None;
@@ -272,7 +323,7 @@ fn parse_component(node: &XmlNode, package: &str, alias: bool) -> Option<Decl> {
     } else {
         None
     };
-    let (literal, res) = label_of(node);
+    let (literal, label_ref) = label_of(node);
     let launcher = node.children_named("intent-filter").any(|f| {
         let action = f
             .children_named("action")
@@ -290,15 +341,22 @@ fn parse_component(node: &XmlNode, package: &str, alias: bool) -> Option<Decl> {
     } else {
         attr_int(node, "configChanges")
     };
+    // An alias inherits its target's theme (`parseActivityAlias`).
+    let theme = if alias {
+        None
+    } else {
+        attr_ref(node, "theme")
+    };
     Some(Decl {
         name,
         target,
         alias,
-        enabled: attr_bool(node, "enabled"),
-        label: LabelSpec::from_parts(literal.as_ref(), res),
+        enabled: bool_attr_resolved(node, "enabled", res),
+        label: LabelSpec::from_parts(literal.as_ref(), label_ref),
         icon: attr_ref(node, "icon"),
         launcher,
         config_changes,
+        theme,
     })
 }
 
@@ -371,14 +429,6 @@ fn attr_string(node: &XmlNode, name: &str) -> Option<String> {
         TypedValue::IntDec(i) => Some(i.to_string()),
         TypedValue::IntHex(h) => Some(format!("{h:#x}")),
         TypedValue::Boolean(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
-
-fn attr_bool(node: &XmlNode, name: &str) -> Option<bool> {
-    match attr(node, name)? {
-        TypedValue::Boolean(b) => Some(*b),
-        TypedValue::IntDec(i) => Some(*i != 0),
         _ => None,
     }
 }
@@ -490,6 +540,94 @@ mod tests {
                 vec![attr_node("application", &[], children)],
             ),
         }
+    }
+
+    /// `@bool/...` 1 = false, 2 = true, 3 -> 1 (chain), 4 -> 4 (cycle).
+    fn bool_table() -> ResourceTable {
+        use acos_apk::arsc::{Config, ResValue, ResourceEntry, ResourcePackage};
+
+        let values = [
+            ResValue::Boolean(false),
+            ResValue::Boolean(true),
+            ResValue::Reference(0x7f01_0001),
+            ResValue::Reference(0x7f01_0004),
+        ];
+        ResourceTable {
+            global_strings: Vec::new(),
+            packages: vec![ResourcePackage {
+                id: 0x7f,
+                name: "dev.acos.test".into(),
+                type_names: vec!["bool".into()],
+                key_names: Vec::new(),
+                type_specs: Vec::new(),
+                entries: (1u16..)
+                    .zip(values)
+                    .map(|(entry_id, value)| ResourceEntry {
+                        id: 0x7f01_0000 | u32::from(entry_id),
+                        type_id: 1,
+                        entry_id,
+                        type_name: "bool".into(),
+                        key: format!("b{entry_id}"),
+                        config: Config::default(),
+                        value,
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    /// AnkiDroid 2.25.3: LeakCanary's launcher alias is `enabled="@bool/..."`.
+    #[test]
+    fn alias_enabled_bool_reference_decides_the_launcher() {
+        let table = bool_table();
+        let doc = |enabled: u32| {
+            dom(vec![
+                attr_node("activity", &[("name", s(".Main"))], vec![filter()]),
+                attr_node("activity", &[("name", s(".Leak"))], vec![]),
+                attr_node(
+                    "activity-alias",
+                    &[
+                        ("name", s(".LeakLauncher")),
+                        ("targetActivity", s(".Leak")),
+                        ("enabled", r(0x7f01_0000 | enabled)),
+                    ],
+                    vec![filter()],
+                ),
+            ])
+        };
+        for (id, component) in [
+            (1, "dev.acos.test.Main"),
+            (2, "dev.acos.test.LeakLauncher"),
+            (3, "dev.acos.test.Main"),
+            // A cycle does not resolve: the platform default (enabled) applies.
+            (4, "dev.acos.test.LeakLauncher"),
+        ] {
+            let doc = doc(id);
+            assert!(launcher_needs_resources(&doc));
+            let got = resolve_from_dom_with_resources(&doc, Some(&table)).expect("launcher");
+            assert_eq!(got.component, component, "bool {id}");
+        }
+        // No table: the reference keeps the platform default.
+        let got = resolve_from_dom(&doc(1)).expect("launcher");
+        assert_eq!(got.component, "dev.acos.test.LeakLauncher");
+        assert!(!launcher_needs_resources(&dom(vec![attr_node(
+            "activity",
+            &[("name", s(".Main")), ("enabled", b(true))],
+            vec![filter()],
+        )])));
+    }
+
+    #[test]
+    fn application_enabled_bool_reference_disables_every_launcher() {
+        let mut doc = dom(vec![attr_node("activity", &[("name", s(".Main"))], vec![filter()])]);
+        doc.root.children[0] = attr_node(
+            "application",
+            &[("enabled", r(0x7f01_0001))],
+            doc.root.children[0].children.clone(),
+        );
+        assert!(launcher_needs_resources(&doc));
+        let err = resolve_from_dom_with_resources(&doc, Some(&bool_table())).unwrap_err();
+        assert_eq!(err.code(), "LAUNCHER_DISABLED");
     }
 
     #[test]
@@ -724,25 +862,21 @@ mod tests {
         // aapt2 badging says "no launchable activity". OPTIONAL: the APK is
         // not in git, so its absence is a documented environment gap. The skip
         // is printed with its reason (run with --nocapture to see it).
-        let refapp = repo_path(".cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk");
-        if !refapp.is_file() {
-            acos_test_support::require_prereq(
-                false,
-                "real_apks_resolve_like_aapt2_could_not (RefApp half)",
-                &format!(
-                    "{} is absent — link the read-only RefApp cache (\
-                     .cache/refapp -> /home/user/acos/.cache/refapp) or set \
-                     ACOS_ALLOW_ART_SKIP=1 for a counted skip",
-                    refapp.display()
-                ),
-            );
+        let Some(refapp) = acos_test_support::refapp_file(
+            "pinned-release.apk",
+            "real_apks_resolve_like_aapt2_could_not (RefApp half)",
+        ) else {
             return;
-        }
+        };
         let got = launcher_activity(&refapp).unwrap();
-        assert_eq!(got.component, "com.refapp.app.LauncherIconLight");
+        let prefix = got
+            .component
+            .strip_suffix("LauncherIconLight")
+            .expect("LauncherIconLight is the enabled alias");
+        assert!(prefix.ends_with(".app."), "{prefix}");
         assert_eq!(
             got.target.as_deref(),
-            Some("com.refapp.app.LauncherActivity")
+            Some(format!("{prefix}LauncherActivity").as_str())
         );
         assert!(got.alias);
         // The release build has one classes.dex (the 31-dex shape belongs to the
@@ -844,6 +978,59 @@ mod tests {
         assert!(got.alias);
         assert_eq!(got.config_changes & 0xD80, 0xD80);
         assert!(!acos_wm::RotationRelaunch::for_rotation(got.config_changes).relaunches());
+    }
+
+    #[test]
+    fn activity_themes_are_per_class_and_alias_inherits_target_theme() {
+        const FIRST: u32 = 0x7f14_02ec;
+        const SECOND: u32 = 0x7f14_02e1;
+        let doc = dom(vec![
+            attr_node(
+                "activity",
+                &[("name", s(".First")), ("theme", r(FIRST))],
+                vec![],
+            ),
+            attr_node(
+                "activity",
+                &[("name", s(".Second")), ("theme", r(SECOND))],
+                vec![],
+            ),
+            attr_node("activity", &[("name", s(".NoTheme"))], vec![]),
+            attr_node(
+                "activity-alias",
+                &[("name", s(".Alias")), ("targetActivity", s(".First"))],
+                vec![filter()],
+            ),
+        ]);
+        let got = resolve_from_dom(&doc).unwrap();
+        assert!(got.alias);
+        assert_eq!(got.component, "dev.acos.test.Alias");
+        assert_eq!(got.target.as_deref(), Some("dev.acos.test.First"));
+        assert_eq!(got.theme, FIRST);
+        assert_eq!(
+            got.activity_themes,
+            vec![
+                ("dev.acos.test.First".to_string(), FIRST),
+                ("dev.acos.test.Second".to_string(), SECOND),
+                ("dev.acos.test.NoTheme".to_string(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn absent_launcher_theme_stays_zero_for_application_fallback() {
+        let doc = dom(vec![attr_node(
+            "activity",
+            &[("name", s(".Main"))],
+            vec![filter()],
+        )]);
+        let got = resolve_from_dom(&doc).unwrap();
+        assert_eq!(got.component, "dev.acos.test.Main");
+        assert_eq!(got.theme, 0, "0 lets ActivityInfo.getThemeResource fall back");
+        assert_eq!(
+            got.activity_themes,
+            vec![("dev.acos.test.Main".to_string(), 0)]
+        );
     }
 
     #[test]

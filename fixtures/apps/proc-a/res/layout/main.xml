@@ -40,4 +40,9 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="@string/unbind_b" />
+    <Button
+        android:id="@+id/state_inc"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/state_inc" />
 </LinearLayout>

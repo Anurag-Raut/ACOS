@@ -26,7 +26,7 @@ module's published table (`TRANSCRIBED_GROUPS`).
 Usage:
     tools/build/gen-permission-catalog.py [--aosp DIR] [--out FILE]
 
-Defaults: `$ACOS_AOSP` or `/home/user/acos/.cache/aosp`, output
+Defaults: `$ACOS_AOSP` or `<main checkout>/.cache/aosp`, output
 `crates/acos-services/src/permission_catalog.rs`.
 """
 
@@ -34,6 +34,11 @@ import argparse
 import os
 import re
 import sys
+import subprocess
+from pathlib import Path
+
+MAIN_ROOT = Path(subprocess.check_output(
+    ["bash", str(Path(__file__).resolve().parents[2] / "tools/dev/main-root.sh")], text=True).strip())
 
 # `packages/modules/Permissions` — the permission controller's platform
 # permission -> permission group table (group name → platform permissions).
@@ -223,7 +228,7 @@ def rust_opt_str(value):
 
 def main():
     parser = argparse.ArgumentParser()
-    default_aosp = os.environ.get("ACOS_AOSP", "/home/user/acos/.cache/aosp")
+    default_aosp = os.environ.get("ACOS_AOSP", str(MAIN_ROOT / ".cache/aosp"))
     parser.add_argument("--aosp", default=default_aosp)
     here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     parser.add_argument(

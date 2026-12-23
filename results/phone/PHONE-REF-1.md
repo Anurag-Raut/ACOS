@@ -1,6 +1,6 @@
 # PHONE-REF-1 — real-device reference for ACOS
 
-Track: PHONE (branch `phone-ref-1`, base `3e11d9c` on `main`).
+Track: PHONE (branch `phone-ref-1`, base `d934273` on `main`).
 Question this track answers: **when an agent runs the same journey on the phone
 and on ACOS, does it observe the same thing?** Not "is ACOS pretty" — what an
 agent reads, decides on and asserts.
@@ -19,7 +19,7 @@ left on its home screen.
 | Fingerprint | `motorola/manila_g/manila:15/VUOA35.116-151/a43dc2:user/release-keys` | n/a (host build) |
 | Display | 1080x2400 physical, **400 dpi**, font_scale 1.0 | scenario `display`: 1080x2400, **420 dpi**, offscreen |
 | ABI | arm64-v8a | x86_64 |
-| ACOS commit | — | `3e11d9c` (`main` at dispatch; `main` has since moved to `863def1`, not merged here) |
+| ACOS commit | — | `d934273` (`main` at dispatch; `main` has since moved to `79f996a`, not merged here) |
 | Binary | — | `.cache/g3cd-target/release/acos` (release) |
 
 ### RefApp — **the two sides are not the same build**
@@ -375,8 +375,8 @@ RefApp (build) and rotation (capability).
 
 ## 6. Caveats
 
-* `main` advanced from `3e11d9c` to `863def1` while this track ran. All ACOS
-  numbers here come from `3e11d9c` (this branch's base); nothing was rebased.
+* `main` advanced from `d934273` to `79f996a` while this track ran. All ACOS
+  numbers here come from `d934273` (this branch's base); nothing was rebased.
 * The phone build of RefApp cannot be compared to the x86_64 APK's versionCode on
   this host (no `aapt`/`aapt2`; `acos inspect` does not report it). The build
   difference rests on the install timestamp vs the refapp commit timestamp and on

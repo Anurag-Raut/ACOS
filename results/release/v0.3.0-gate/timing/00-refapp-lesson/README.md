@@ -1,6 +1,6 @@
 # RELGATE2 item 1 -- the one RELGATE1 RefApp row that failed, re-run
 
-`scenarios/refapp-lesson.yaml` at RC `169bfa5e` (the refapp-lesson fix: a second
+`scenarios/refapp-lesson.yaml` at RC `ea1bf366` (the refapp-lesson fix: a second
 `back: {}` after the `type:` step, because on v0.3.0 the first Back lands on the
 real bound IME and only hides the keyboard).
 

@@ -19,7 +19,7 @@ between runs on this host.
 coordinates in the mask cache key (and the effective variations in the shaping
 cache key). To prove that did not cost steady-state text speed, the same
 benchmark was run three times against the pre-change binary
-(`target/release/examples/bench_text_draw`, HEAD `00c77bd`) and three times
+(`target/release/examples/bench_text_draw`, HEAD `c7f2a4d`) and three times
 against the axis-enabled binary, all on this host.
 
 | Path | Before p50 (median of 3) | After p50 (median of 3) | Delta |

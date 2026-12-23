@@ -1,6 +1,6 @@
 # WV5b — host wiring: lazy activation, one broker per host, session end
 
-Branch `wv5b` (from `wv4` @ `73abec44`, merged `wvb` @ `a2c9644d`). Host side only:
+Branch `wv5b` (from `wv4` @ `9c47be38`, merged `wvb` @ `20344ea1`). Host side only:
 nothing in `fixtures/apps/webview-provider` or any guest Java was touched (that is
 WV5a's branch).
 

@@ -1,6 +1,6 @@
 # A11YPACE — paced gestures, a real no-change tap claim, and the screenshot wrap
 
-Branch `a11ypace` (from `modules` @ `b7cd7ce9`, with `refappboot2` @ `6f146a46`
+Branch `a11ypace` (from `modules` @ `7ce0e841`, with `refappboot2` @ `23d773be`
 merged — the bubble scenario and the enable-set bind are the base the drag/tap
 work needs). Worktree `.t3/worktrees/acos/t3-6f9a4261-d278f2d5fb0234a5`,
 2026-11-17/18. Private `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET` under

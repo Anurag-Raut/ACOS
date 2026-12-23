@@ -67,7 +67,7 @@ public class MainActivity extends Activity {
         super.onResume();
         Log.i(TAG, "onResume");
         IntentFilter filter = new IntentFilter(EchoService.ACTION_ECHO);
-        registerReceiver(uiReceiver, filter);
+        registerReceiver(uiReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         registered = true;
     }
 

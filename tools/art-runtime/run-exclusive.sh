@@ -32,7 +32,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ $# -gt 0 ] || { echo "usage: $0 --task NAME [--exclusive] -- cmd..." >&2; exit 2; }
-root=/home/user/acos
+root="$(bash "$(dirname "${BASH_SOURCE[0]}")/../dev/main-root.sh")"
 lockdir=${ACOS_ART_LOCKDIR:-$root/.cache/art-locks}; mkdir -p "$lockdir"
 log=$lockdir/runs.log
 slots=${ACOS_ART_SLOTS:-256}   # no fixed cap: admission is by memory (below)

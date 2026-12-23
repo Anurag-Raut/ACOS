@@ -89,6 +89,7 @@ pub use scenario::{
     LocaleSetup, NetworkRule, NetworkSetup, OutputOptions, PermissionSetup, PermissionState,
     ResetStep, RotateStep, Scenario, ScenarioError, ScenarioValidation, ScenarioWarning, Step,
     StepRef, TapStep, Theme, ThemeSetup, TimeSetup, TypeStep, WaitForStep, SCENARIO_VERSION,
+    TIME_MODULE_ID,
 };
 pub use ui::{Bounds, Selector, TextMatch, UiNode, UiTree};
 pub use verdict::{

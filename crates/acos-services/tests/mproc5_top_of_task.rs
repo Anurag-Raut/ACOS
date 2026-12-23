@@ -163,6 +163,7 @@ fn finishing_the_new_top_resumes_the_activity_below_in_the_other_process() {
     atms.ams.tasks.push(Task {
         id: 10,
         activities: vec![a, b],
+        ..Task::default()
     });
     for (token, class) in [
         (a, "dev.acos.fixtures.proca.ProcAActivity"),

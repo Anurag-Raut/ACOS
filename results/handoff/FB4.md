@@ -1,6 +1,6 @@
 # FB4 — a run owns its artifacts; capture names, assertion echo, human selectors, verdict `status`
 
-**Branch:** `fb4-artifacts` (off `main` 74e4ee9 = v0.2.0)
+**Branch:** `fb4-artifacts` (off `main` 8cd4bf9 = v0.2.0)
 **Worktree:** `/home/user/acos/.cache/wt-fb4`, target `.cache/fb4-target`
 **Source:** `ACOS_AGENT_FEEDBACK.md` (second subagent "New items" 1–5, first subagent
 items 7 and 11, Triage FB4)

@@ -43,7 +43,7 @@
 #                        (real ViewRootImpl/BLAST path instead of the stand-in)
 #   `acos-art session` (the older headless line-JSON session) was tried as the
 #   non-windowed comparator and exits rc=1 after activity-resumed at HEAD
-#   da9e9aa, before answering one command -- recorded as a finding, not worked
+#   1d1b38b, before answering one command -- recorded as a finding, not worked
 #   around here (crates/ is read-only for this task).
 #
 # Sampling (python3 -I driver, one process, the whole cohort in one guard):
@@ -1063,7 +1063,7 @@ def provenance():
                                "ViewRootImpl stand-in, software Bitmap via libhwui, no BLAST/C1) -- "
                                "a memory comparator only, never verification evidence"},
         "pool_note": "BLAST pool depth is recorded under provenance.pool; W10 answered "
-                     "getMaxAcquiredBufferCount = 24 (workaround) at commit da9e9aa",
+                     "getMaxAcquiredBufferCount = 24 (workaround) at commit 1d1b38b",
         "memory_types": "Pss / Pss_Anon / Pss_File / Pss_Shmem / Private_Dirty / Shared (sum) from "
                         "smaps_rollup, summed over each session's process tree; cgroup memory.current/"
                         "memory.peak of the guest's own scope; host used = MemTotal-MemAvailable; "

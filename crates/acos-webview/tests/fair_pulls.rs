@@ -26,7 +26,7 @@
 //! ```text
 //! tools/art-runtime/run-exclusive.sh --task WVFAIR -- \
 //!   tools/guard/guarded.sh --mem 8G --time 600 -- \
-//!   env ACOS_WEBVIEW_TEST=1 ACOS_WEBVIEW_CACHE=/home/user/acos/.cache/webview \
+//!   env ACOS_WEBVIEW_TEST=1 ACOS_WEBVIEW_CACHE=$PWD/.cache/webview \
 //!       ACOS_VIEW_TEST_DIR=$PWD/.cache/lv CARGO_TARGET_DIR=$PWD/.cache/wvf-target \
 //!   cargo test -p acos-webview --test fair_pulls -- --nocapture --test-threads=1
 //! ```

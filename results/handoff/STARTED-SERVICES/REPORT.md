@@ -147,7 +147,7 @@ classification on death, AmsState reconciliation, foreground id change / type re
 legacy-stop cancel on destroy / dead FGS release, token retirement, no phantom record, pending cleared on
 stop, `forget` violation.
 
-## Second review round (Neon re-review of bbc7541d2, merged with origin/main)
+## Second review round (Neon re-review of eccbc520f, merged with origin/main)
 
 * N1: `bring_down` queues the token for the destroy ack only when `scheduleStopService` was actually
   queued; otherwise (never created, no thread) the token is retired at once.
@@ -170,7 +170,7 @@ New unit tests: never-started plain bind retires its token, null `onBind` lifecy
 record, foreground timeout of a bound service, dead owner, dead client, `forget` with and without a
 running service.
 
-## Third review round (Neon, head 4f78e1dd1)
+## Third review round (Neon, head 13edc1b8a)
 
 * M1: a `publishService` that arrives while the binding is not bound (after the last unbind of a started
   service) is ignored, so it no longer leaves a stale published binder for the next client.

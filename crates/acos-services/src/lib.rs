@@ -63,6 +63,7 @@ pub mod error;
 pub mod exception;
 pub mod extras;
 pub mod fill_in; // PIFILLIN: `Intent.fillIn`, the one implementation (AOSP rules)
+pub mod frame_hash;
 pub mod host;
 pub mod ime;
 pub mod ime_wire;
@@ -99,6 +100,7 @@ pub mod trace;
 // ADR-0031: the `webviewupdate` peer (`IWebViewUpdateService`).
 pub mod value;
 pub mod webview;
+pub mod window_bind;
 pub mod window_session;
 pub mod wms;
 

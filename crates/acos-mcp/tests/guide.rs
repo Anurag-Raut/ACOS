@@ -754,6 +754,13 @@ fn the_service_module_tools_advertise_closed_schemas() {
         Some("integer")
     );
     assert_eq!(
+        schema
+            .pointer("/properties/profile/enum")
+            .and_then(Value::as_array)
+            .map(|v| v.iter().filter_map(Value::as_str).collect::<Vec<_>>()),
+        Some(vec!["off", "stub", "scripted", "real", "microg"])
+    );
+    assert_eq!(
         schema.pointer("/required/0").and_then(Value::as_str),
         Some("op")
     );
@@ -774,7 +781,7 @@ fn the_service_module_tools_advertise_closed_schemas() {
         item.pointer("/properties/profile/enum")
             .and_then(Value::as_array)
             .map(|v| v.iter().filter_map(Value::as_str).collect::<Vec<_>>()),
-        Some(vec!["off", "stub", "scripted", "real"])
+        Some(vec!["off", "stub", "scripted", "real", "microg"])
     );
 }
 

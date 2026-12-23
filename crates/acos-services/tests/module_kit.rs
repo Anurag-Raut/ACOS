@@ -197,6 +197,16 @@ fn the_battery_module_passes_the_conformance_kit() {
 }
 
 #[test]
+fn the_time_module_passes_the_conformance_kit() {
+    run_in_quiet_process("system.time");
+}
+
+#[test]
+fn the_gms_module_passes_the_conformance_kit() {
+    run_in_quiet_process("gms");
+}
+
+#[test]
 fn the_media_playback_module_passes_the_conformance_kit() {
     run_in_quiet_process("media.playback");
 }
@@ -279,9 +289,14 @@ fn a_gap_name_answers_a_structured_tombstone_naming_the_module_and_the_attach_ca
         .attach(&mut host, "core", Profile::Real, &ModuleConfig::default())
         .expect("core attaches");
     let installed = registry.install_tombstones(&mut host);
-    assert!(installed.contains(&"vibrator_manager"));
+    assert!(!installed.contains(&"vibrator_manager"));
+    assert!(host
+        .check_service("vibrator_manager")
+        .expect("lookup is infallible")
+        .is_none());
+    assert!(installed.contains(&"launcherapps"));
 
-    let error = transact(&mut host, "vibrator_manager", 1).expect_err("tombstone must error");
+    let error = transact(&mut host, "launcherapps", 1).expect_err("tombstone must error");
     match &error {
         ServiceError::ModuleUnavailable {
             service,
@@ -289,10 +304,10 @@ fn a_gap_name_answers_a_structured_tombstone_naming_the_module_and_the_attach_ca
             attach,
             ..
         } => {
-            assert_eq!(service, "vibrator_manager");
-            assert_eq!(*module, "feedback.vibrator");
+            assert_eq!(service, "launcherapps");
+            assert_eq!(*module, "system.launcherapps");
             assert!(
-                attach.contains("acos_launch") && attach.contains("feedback.vibrator"),
+                attach.contains("acos_launch") && attach.contains("system.launcherapps"),
                 "the tombstone must name the attach call, got {attach}"
             );
         }
@@ -303,8 +318,8 @@ fn a_gap_name_answers_a_structured_tombstone_naming_the_module_and_the_attach_ca
 
 #[test]
 fn a_null_decided_name_keeps_android_s_missing_path_and_is_reported_off() {
-    // `wallpaper`: AOSP turns a null binder into a working DisabledWallpaperManager
-    // (SystemServiceRegistry.java:774-793), so the name must stay null.
+    // `nfc`: NfcAdapter gates on FEATURE_NFC before any ServiceManager lookup
+    // (NfcAdapter.java:749-780), so the name must stay null.
     let mut host = ServiceHost::new();
     let mut registry = ModuleRegistry::standard();
     registry
@@ -312,23 +327,23 @@ fn a_null_decided_name_keeps_android_s_missing_path_and_is_reported_off() {
         .expect("core attaches");
     registry.install_tombstones(&mut host);
     assert!(host
-        .check_service("wallpaper")
+        .check_service("nfc")
         .expect("lookup is infallible")
         .is_none());
 
     let status = registry.status_json();
     let gaps = status["gaps"].as_array().expect("gaps array");
-    let wallpaper = gaps
+    let nfc = gaps
         .iter()
-        .find(|gap| gap["service"] == "wallpaper")
-        .expect("wallpaper is in the gap list");
-    assert_eq!(wallpaper["state"], "off");
-    assert_eq!(wallpaper["aosp"], "null");
+        .find(|gap| gap["service"] == "nfc")
+        .expect("nfc is in the gap list");
+    assert_eq!(nfc["state"], "off");
+    assert_eq!(nfc["aosp"], "null");
     assert!(
-        wallpaper["evidence"]
+        nfc["evidence"]
             .as_str()
             .unwrap_or_default()
-            .contains("SystemServiceRegistry.java"),
+            .contains("NfcAdapter.java"),
         "the off entry must carry its AOSP evidence"
     );
 }
@@ -367,7 +382,7 @@ fn attaching_the_vibrator_serves_the_name_and_the_report_says_which_profile() {
         .expect("core attaches");
     registry.install_tombstones(&mut host);
 
-    // Attaching over a tombstone replaces it (the name is the module's own).
+    // Attaching registers the module's own name over the absent entry.
     registry
         .attach(
             &mut host,
@@ -517,6 +532,10 @@ fn the_standard_install_attaches_core_and_tombstones_the_gaps() {
     assert!(host
         .check_service("vibrator_manager")
         .expect("lookup is infallible")
+        .is_none());
+    assert!(host
+        .check_service("launcherapps")
+        .expect("lookup is infallible")
         .is_some());
 }
 
@@ -532,8 +551,8 @@ fn every_registered_module_passes_the_conformance_kit() {
     let ids = registry.ids();
     assert_eq!(
         ids.len(),
-        33,
-        "the standard registry must keep all 33 modules: {ids:?}"
+        35,
+        "the standard registry must keep all 35 modules: {ids:?}"
     );
     for id in ids {
         run_in_quiet_process(id);
