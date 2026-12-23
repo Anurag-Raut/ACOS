@@ -50,6 +50,10 @@ const INPUT_QUEUE_LIMIT: usize = 128;
 const INPUT_QUEUE_NORMAL_LIMIT: usize = 112;
 /// Maximum simultaneous active pointers tracked across all clients on one session.
 const MAX_POINTERS: i32 = 32;
+/// The session list asks a producer for a fresh card picture at most this often.
+pub const THUMB_INTERVAL: Duration = Duration::from_secs(10);
+/// How long one card picture may wait for the producer's first frame.
+const THUMB_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One published session, parsed from a registry entry (`docs/LIVE_VIEW.md` §5).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -581,6 +585,55 @@ impl Hub {
         }
         slot.attach(socket);
         Ok(Watcher { slot })
+    }
+
+    /// The picture for a session-list card. A watched session answers with its
+    /// live frame at no cost. Otherwise the last kept frame is returned, and at
+    /// most once per [`THUMB_INTERVAL`] the hub first subscribes until one frame
+    /// arrives (one composite and one encode in the Session Controller; the
+    /// guest does nothing). `Ok(None)` means no picture exists yet.
+    pub fn thumbnail(&self, session_id: &str) -> Result<Option<Arc<Frame>>, WatchError> {
+        let watcher = {
+            let mut inner = self.inner.lock().expect("hub");
+            self.refresh_locked(&mut inner);
+            let entry = inner.entries.get(session_id).cloned().ok_or(WatchError::NotFound)?;
+            if entry.stream_socket.is_none() {
+                return Err(WatchError::NotFound);
+            }
+            let guest_gen = inner.guest_gens.get(session_id).copied().unwrap_or(0);
+            let slot = Arc::clone(
+                inner
+                    .slots
+                    .entry(session_id.to_string())
+                    .or_insert_with(|| Arc::new(Slot::new(entry, guest_gen))),
+            );
+            let mut state = slot.state.lock().expect("slot");
+            if state.frame.is_some() {
+                return Ok(state.frame.clone());
+            }
+            if state.watchers > 0
+                || state
+                    .thumb_tried
+                    .is_some_and(|tried| tried.elapsed() < THUMB_INTERVAL)
+            {
+                return Ok(state.thumb.clone());
+            }
+            state.thumb_tried = Some(Instant::now());
+            state.thumb_watchers += 1;
+            drop(state);
+            drop(inner);
+            let watched = self.watch_checked(session_id, Some(guest_gen));
+            if watched.is_err() {
+                slot.state.lock().expect("slot").thumb_watchers -= 1;
+            }
+            watched?
+        };
+        let slot = Arc::clone(&watcher.slot);
+        let frame = watcher.wait_frame(0, THUMB_TIMEOUT);
+        drop(watcher);
+        let mut state = slot.state.lock().expect("slot");
+        state.thumb_watchers = state.thumb_watchers.saturating_sub(1);
+        Ok(frame.or_else(|| state.thumb.clone()))
     }
 
     /// Open an interactive input client on `session_id` bound to `expected_guest_gen`,
@@ -1184,6 +1237,11 @@ struct SlotState {
     hello: Option<Value>,
     frame: Option<Arc<Frame>>,
     frame_index: u64,
+    /// The last frame shown, kept for the session list after the last detach.
+    thumb: Option<Arc<Frame>>,
+    thumb_tried: Option<Instant>,
+    /// Watchers that only fetch a card picture; the list does not report them.
+    thumb_watchers: usize,
     events: VecDeque<Event>,
     event_index: u64,
     upstream_connects: u64,
@@ -1210,6 +1268,9 @@ impl Slot {
                 hello: None,
                 frame: None,
                 frame_index: 0,
+                thumb: None,
+                thumb_tried: None,
+                thumb_watchers: 0,
                 events: VecDeque::new(),
                 event_index: 0,
                 upstream_connects: 0,
@@ -1261,7 +1322,8 @@ impl Slot {
 
     fn observed(&self) -> (usize, bool) {
         let state = self.state.lock().expect("slot");
-        (state.watchers, state.connected)
+        let watchers = state.watchers.saturating_sub(state.thumb_watchers);
+        (watchers, state.connected && watchers > 0)
     }
 
     /// `true` while a browser watches or an upstream thread is alive.
@@ -1295,7 +1357,10 @@ impl Slot {
             state.stopping = true;
             state.connected = false;
             state.hello = None;
-            state.frame = None;
+            if let Some(frame) = state.frame.take() {
+                state.thumb = Some(frame);
+                state.thumb_tried = Some(Instant::now());
+            }
             if let Some(stream) = state.active_stream.as_ref() {
                 let _ = stream.shutdown(Shutdown::Both);
             }
