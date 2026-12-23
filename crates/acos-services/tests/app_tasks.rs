@@ -8,7 +8,7 @@ use acos_services::atms::{
     Transition,
 };
 use acos_services::exception::{
-    read_exception, EX_ILLEGAL_ARGUMENT, EX_UNSUPPORTED_OPERATION, NO_EXCEPTION,
+    read_exception, EX_ILLEGAL_ARGUMENT, EX_SECURITY, NO_EXCEPTION,
 };
 use acos_services::host::{ServiceObject, Wiring};
 use acos_services::parcelable;
@@ -91,7 +91,15 @@ fn call_app_task(
     task: &mut AppTaskService,
     code: u32,
 ) -> (i32, Parcel) {
-    let mut data = Parcel::new();
+    call_app_task_data(task, code, Parcel::new())
+}
+
+fn call_app_task_data(
+    task: &mut AppTaskService,
+    code: u32,
+    mut data: Parcel,
+) -> (i32, Parcel) {
+    data.set_data_position(0);
     let mut reply = Parcel::new();
     assert!(
         task.raw_transact("android.app.IAppTask", code, &mut data, &mut reply)
@@ -100,6 +108,25 @@ fn call_app_task(
     reply.set_data_position(0);
     let exception = read_exception(&mut reply).expect("read exception header");
     (exception, reply)
+}
+
+fn move_to_front_data(package: &str) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_strong_binder_opt(Some(BinderId(0x55)));
+    data.write_string16(package).unwrap();
+    data
+}
+
+fn start_activity_data(package: &str, intent: &acos_services::ams::IntentFacts) -> Parcel {
+    let mut data = Parcel::new();
+    data.write_strong_binder_opt(Some(BinderId(0x55)));
+    data.write_string16(package).unwrap();
+    data.write_string16_opt(None).unwrap();
+    data.write_int32(1);
+    parcelable::write_payload(&mut data, &intent.to_parcelable()).unwrap();
+    data.write_string16_opt(None).unwrap();
+    data.write_int32(0);
+    data
 }
 
 #[test]
@@ -176,10 +203,335 @@ fn app_task_finish_and_remove_task_and_missing_task_errors() {
     assert_eq!(exception, EX_ILLEGAL_ARGUMENT);
     let (exception, _) = call_app_task(&mut task, 2);
     assert_eq!(exception, EX_ILLEGAL_ARGUMENT);
-    for code in [3, 4, 5] {
-        let (exception, _) = call_app_task(&mut task, code);
-        assert_eq!(exception, EX_UNSUPPORTED_OPERATION);
+    let (exception, _) = call_app_task_data(&mut task, 3, move_to_front_data(PKG));
+    assert_eq!(exception, EX_ILLEGAL_ARGUMENT);
+    let intent = acos_services::ams::IntentFacts::explicit(PKG, CLASS);
+    let (exception, _) = call_app_task_data(&mut task, 4, start_activity_data(PKG, &intent));
+    assert_eq!(exception, EX_ILLEGAL_ARGUMENT);
+    let mut data = Parcel::new();
+    data.write_bool(true);
+    let (exception, _) = call_app_task_data(&mut task, 5, data);
+    assert_eq!(exception, EX_ILLEGAL_ARGUMENT);
+}
+
+#[test]
+fn app_task_caller_and_package_checks_match_app_task_impl() {
+    use acos_parcel::push_calling_identity;
+    use acos_parcel::registry::pop_calling_identity;
+
+    const UID: u32 = 10_042;
+    let shared = shared_state();
+    let task_id = shared
+        .lock()
+        .unwrap()
+        .activities
+        .iter()
+        .find(|a| a.token == TOKEN)
+        .expect("adopted activity")
+        .task_id;
+    push_calling_identity(10_043, 2000);
+    let mut task = AppTaskService::new_for_caller(Arc::clone(&shared), task_id, UID);
+    let (exception, reply) = call_app_task(&mut task, 2);
+    assert_eq!(exception, EX_SECURITY);
+    assert!(reply_string(&reply).contains("does not match caller of getAppTasks(): 10043"));
+    pop_calling_identity();
+
+    // The right caller but a package that does not belong to the uid.
+    shared.lock().unwrap().ams.manifests.packages.push(
+        acos_services::ams::PackageRecord {
+            package: PKG.into(),
+            uid: UID as i32,
+            ..Default::default()
+        },
+    );
+    push_calling_identity(UID, 2000);
+    let mut task = AppTaskService::new_for_caller(Arc::clone(&shared), task_id, UID);
+    let (exception, reply) =
+        call_app_task_data(&mut task, 3, move_to_front_data("com.example.other"));
+    assert_eq!(exception, EX_SECURITY);
+    assert!(reply_string(&reply).contains(
+        "Permission Denial: package=com.example.other does not belong to uid=10042"
+    ));
+    pop_calling_identity();
+}
+
+fn reply_string(reply: &Parcel) -> String {
+    let mut copy = reply.clone();
+    copy.set_data_position(4);
+    copy.read_string16().ok().flatten().unwrap_or_default()
+}
+
+#[test]
+fn app_task_set_exclude_from_recents_toggles_base_intent_and_filters_recents() {
+    const RECENT_WITH_EXCLUDED: i32 = 1;
+    let shared = shared_state();
+    let task_id = shared
+        .lock()
+        .unwrap()
+        .activities
+        .iter()
+        .find(|a| a.token == TOKEN)
+        .expect("adopted activity")
+        .task_id;
+    // The front-most task is always visible even when excluded; a task behind
+    // the front one is hidden unless RECENT_WITH_EXCLUDED is set.
+    let other = token(0, 0x66);
+    {
+        let mut state = shared.lock().unwrap();
+        state.ensure_activity(other, "FrontActivity");
+        state.transition(other, Transition::Create).unwrap();
+        state.transition(other, Transition::Start).unwrap();
+        state.activities.iter_mut().find(|a| a.token == other).unwrap().task_id = 2;
+        state.activity_resumed(other, true).unwrap();
+        state.ams.tasks.push(Task {
+            id: 2,
+            activities: vec![other],
+            ..Task::default()
+        });
     }
+    let mut data = Parcel::new();
+    data.write_bool(true);
+    let mut task = AppTaskService::new(Arc::clone(&shared), task_id);
+    let (exception, _) = call_app_task_data(&mut task, 5, data);
+    assert_eq!(exception, NO_EXCEPTION);
+    {
+        let state = shared.lock().unwrap();
+        let base = state
+            .ams
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .and_then(|t| t.base_intent.as_ref())
+            .expect("base intent");
+        assert_ne!(base.flags & 0x0080_0000, 0);
+        assert_eq!(state.recent_task_ids(5, 0), vec![2]);
+        assert_eq!(
+            state.recent_task_ids(5, RECENT_WITH_EXCLUDED),
+            vec![2, task_id]
+        );
+    }
+    let mut data = Parcel::new();
+    data.write_bool(false);
+    let (exception, _) = call_app_task_data(&mut task, 5, data);
+    assert_eq!(exception, NO_EXCEPTION);
+    {
+        let state = shared.lock().unwrap();
+        let base = state
+            .ams
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .and_then(|t| t.base_intent.as_ref())
+            .expect("base intent");
+        assert_eq!(base.flags & 0x0080_0000, 0);
+        assert_eq!(state.recent_task_ids(5, 0), vec![2, task_id]);
+    }
+}
+
+#[test]
+fn app_task_move_to_front_resumes_the_task_top() {
+    let shared = shared_state();
+    let (task_id, first_token) = {
+        let state = shared.lock().unwrap();
+        let record = state
+            .activities
+            .iter()
+            .find(|a| a.token == TOKEN)
+            .expect("adopted activity");
+        (record.task_id, record.token)
+    };
+    // Add a second task in front; moving the first task to front resumes it.
+    let second = token(0, 0x77);
+    {
+        let mut state = shared.lock().unwrap();
+        state.ensure_activity(second, "SecondActivity");
+        state.transition(second, Transition::Create).unwrap();
+        state.transition(second, Transition::Start).unwrap();
+        state.activity_resumed(second, true).unwrap();
+        state.activities.iter_mut().find(|a| a.token == second).unwrap().task_id = 99;
+        state.ams.tasks.push(Task {
+            id: 99,
+            activities: vec![second],
+            ..Task::default()
+        });
+        state.pending_lifecycle_calls.clear();
+    }
+    let mut task = AppTaskService::new(Arc::clone(&shared), task_id);
+    let (exception, _) = call_app_task_data(&mut task, 3, move_to_front_data(PKG));
+    assert_eq!(exception, NO_EXCEPTION);
+    let state = shared.lock().unwrap();
+    assert_eq!(state.ams.tasks.last().map(|t| t.id), Some(task_id));
+    assert!(state.pending_lifecycle_calls.iter().any(|call| {
+        call.token == first_token && call.item == ClientTransactionItem::ResumeActivity
+    }));
+}
+
+#[test]
+fn app_task_start_activity_adds_to_the_task_and_checks_bad_thread() {
+    let shared = shared_state();
+    let (task_id, old_token) = {
+        let state = shared.lock().unwrap();
+        let record = state
+            .activities
+            .iter()
+            .find(|a| a.token == TOKEN)
+            .expect("adopted activity");
+        (record.task_id, record.token)
+    };
+    let class = "dev.acos.fixtures.apptasks.SecondActivity";
+    {
+        let mut state = shared.lock().unwrap();
+        let pkg = state
+            .ams
+            .manifests
+            .packages
+            .iter_mut()
+            .find(|p| p.package == PKG);
+        let activity = acos_services::ams::DeclaredComponent {
+            package: PKG.into(),
+            class: class.into(),
+            exported: true,
+            launch_mode: 0,
+            filters: Vec::new(),
+            permission: None,
+        };
+        match pkg {
+            Some(p) => p.activities.push(activity),
+            None => state
+                .ams
+                .manifests
+                .packages
+                .push(acos_services::ams::PackageRecord {
+                    package: PKG.into(),
+                    uid: 10_042,
+                    activities: vec![activity],
+                    ..Default::default()
+                }),
+        }
+    }
+    let intent = acos_services::ams::IntentFacts::explicit(PKG, class);
+    let mut task = AppTaskService::new(Arc::clone(&shared), task_id);
+    let (exception, mut reply) =
+        call_app_task_data(&mut task, 4, start_activity_data(PKG, &intent));
+    assert_eq!(exception, NO_EXCEPTION);
+    reply.set_data_position(4);
+    assert_eq!(reply.read_int32().unwrap(), 0, "START_SUCCESS");
+    {
+        let state = shared.lock().unwrap();
+        let task = state.ams.tasks.iter().find(|t| t.id == task_id).unwrap();
+        assert_eq!(task.activities.len(), 2);
+        assert_eq!(task.activities[0], old_token);
+        let new_token = task.activities[1];
+        let record = state
+            .ams
+            .activities
+            .iter()
+            .find(|a| a.token == new_token)
+            .expect("new record");
+        assert_eq!(record.class, class);
+        assert_eq!(record.task_id, task_id);
+        assert!(state
+            .ams
+            .pending_launches
+            .iter()
+            .any(|l| l.token == new_token && l.task_id == task_id));
+    }
+
+    // A null app thread is the exact AppTaskImpl exception.
+    let mut data = Parcel::new();
+    data.write_strong_binder_opt(None);
+    data.write_string16(PKG).unwrap();
+    data.write_string16_opt(None).unwrap();
+    data.write_int32(0);
+    data.write_string16_opt(None).unwrap();
+    data.write_int32(0);
+    let (exception, _) = call_app_task_data(&mut task, 4, data);
+    assert_eq!(exception, EX_ILLEGAL_ARGUMENT);
+}
+
+#[test]
+fn get_tasks_get_recent_tasks_and_get_app_tasks_agree() {
+    let shared = shared_state();
+    let task_id = shared
+        .lock()
+        .unwrap()
+        .ams
+        .tasks
+        .first()
+        .expect("adopted activity task")
+        .id;
+    let mut atms = AtmsService::new(
+        AtmsInterface::ActivityTaskManager,
+        Arc::clone(&shared),
+        Wiring::default(),
+    );
+    let out = atms
+        .call(
+            "android.app.IActivityTaskManager",
+            &lookup("android.app.IActivityTaskManager", "getTasks"),
+            &[
+                Value::Int(5),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Int(-1),
+            ],
+        )
+        .expect("getTasks must answer");
+    let Value::List(Some(tasks)) = &out.reply[0] else {
+        panic!("getTasks must return a list, got {:?}", out.reply);
+    };
+    assert_eq!(tasks.len(), 1);
+    let running = tasks[0].as_parcelable().expect("RunningTaskInfo");
+    assert_eq!(running.class(), Some(parcelable::RUNNING_TASK_INFO_CLASS));
+    assert_eq!(running.field(0), Some(&Value::Int(task_id)));
+    assert_eq!(running.field(2), Some(&Value::Int(task_id)), "TaskInfo.taskId");
+    assert_eq!(running.field(4), Some(&Value::Bool(true)), "TaskInfo.isRunning");
+
+    let out = atms
+        .call(
+            "android.app.IActivityTaskManager",
+            &lookup("android.app.IActivityTaskManager", "getRecentTasks"),
+            &[Value::Int(5), Value::Int(0), Value::Int(0)],
+        )
+        .expect("getRecentTasks must answer");
+    let Value::TypedObject(slice) = &out.reply[0] else {
+        panic!("getRecentTasks must return a ParceledListSlice, got {:?}", out.reply);
+    };
+    let items = parcelable::parceled_list_items(slice).expect("items");
+    assert_eq!(items.len(), 1);
+    let recent = items[0].as_parcelable().expect("RecentTaskInfo");
+    assert_eq!(recent.field(0), Some(&Value::Int(task_id)), "id");
+    assert_eq!(recent.field(1), Some(&Value::Int(task_id)), "persistentId");
+    assert_eq!(recent.field(7), Some(&Value::Int(task_id)), "TaskInfo.taskId");
+    assert_eq!(recent.field(9), Some(&Value::Bool(true)), "TaskInfo.isRunning");
+
+    let mut ams_service = AtmsService::new(
+        AtmsInterface::ActivityManager,
+        Arc::clone(&shared),
+        Wiring::default(),
+    );
+    let out = ams_service
+        .call(
+            "android.app.IActivityManager",
+            &lookup("android.app.IActivityManager", "getTasks"),
+            &[Value::Int(5)],
+        )
+        .expect("ActivityManager.getTasks must answer");
+    let Value::List(Some(tasks)) = &out.reply[0] else {
+        panic!("ActivityManager.getTasks must return a list, got {:?}", out.reply);
+    };
+    assert_eq!(tasks.len(), 1);
+    let out = ams_service
+        .call(
+            "android.app.IActivityManager",
+            &lookup("android.app.IActivityManager", "getRecentTasks"),
+            &[Value::Int(5), Value::Int(0), Value::Int(0)],
+        )
+        .expect("ActivityManager.getRecentTasks must answer");
+    let Value::TypedObject(slice) = &out.reply[0] else {
+        panic!("ActivityManager.getRecentTasks must return a slice, got {:?}", out.reply);
+    };
+    assert_eq!(parcelable::parceled_list_items(slice).map(<[Value]>::len), Some(1));
 }
 
 fn token(tag: u32, wire: u64) -> u64 {

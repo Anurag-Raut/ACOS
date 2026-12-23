@@ -3196,6 +3196,17 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
             values,
         }));
     }
+    if class == RUNNING_TASK_INFO_CLASS {
+        let mut values = Vec::with_capacity(RECENT_TASK_INFO_FIELDS.len() - 5);
+        values.push(read_field(FieldOp::Int, parcel)?);
+        for field in &RECENT_TASK_INFO_FIELDS[6..] {
+            values.push(read_field(*field, parcel)?);
+        }
+        return Ok(Some(Parcelable::Ordered {
+            class: class.to_string(),
+            values,
+        }));
+    }
     let Some(spec) = spec_for(class) else {
         return Ok(None);
     };
@@ -3304,6 +3315,24 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
             });
         }
         for (field, value) in RECENT_TASK_INFO_FIELDS.iter().zip(values) {
+            write_field(*field, parcel, value)?;
+        }
+        return Ok(());
+    }
+    if class == RUNNING_TASK_INFO_CLASS {
+        if values.len() != RECENT_TASK_INFO_FIELDS.len() - 5 {
+            return Err(ServiceError::BadReply {
+                interface: "parcelable".into(),
+                method: class.clone(),
+                detail: format!(
+                    "expected {} fields, got {}",
+                    RECENT_TASK_INFO_FIELDS.len() - 5,
+                    values.len()
+                ),
+            });
+        }
+        write_field(FieldOp::Int, parcel, &values[0])?;
+        for (field, value) in RECENT_TASK_INFO_FIELDS[6..].iter().zip(&values[1..]) {
             write_field(*field, parcel, value)?;
         }
         return Ok(());
@@ -6045,6 +6074,11 @@ fn write_icon(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
 pub const ICON_CLASS: &str = "android.graphics.drawable.Icon";
 
 pub const RECENT_TASK_INFO_CLASS: &str = "android.app.ActivityManager$RecentTaskInfo";
+
+/// `android.app.ActivityManager$RunningTaskInfo`: `RunningTaskInfo.writeToParcel`
+/// writes its own `id` int, then `TaskInfo.writeToParcel` (the same 45 fields
+/// as the tail of [`RECENT_TASK_INFO_FIELDS`], `ActivityManager.java:2743`).
+pub const RUNNING_TASK_INFO_CLASS: &str = "android.app.ActivityManager$RunningTaskInfo";
 
 const RECENT_TASK_INFO_FIELDS: &[FieldOp] = &[
     FieldOp::Int,

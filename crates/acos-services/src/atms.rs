@@ -3280,11 +3280,27 @@ impl AtmsState {
             .map(|a| a.lifecycle)
     }
     pub fn app_task_ids(&self, package: &str) -> Vec<i32> {
+        self.app_task_ids_for(package, acos_parcel::calling_uid())
+    }
+
+    /// `RecentTasks.getAppTasksList(uid, package)`: the caller's tasks whose
+    /// base package matches `package`, front to back.
+    pub fn app_task_ids_for(&self, package: &str, calling_uid: u32) -> Vec<i32> {
         if package.is_empty() {
             return Vec::new();
         }
+        let allowed_by_uid = calling_uid == 0
+            || calling_uid == crate::permissions::SYSTEM_UID
+            || self.ams.package_matches_uid(package, calling_uid)
+            || self
+                .processes
+                .iter()
+                .any(|p| p.package_name == package && p.uid as u32 == calling_uid);
+        if !allowed_by_uid {
+            return Vec::new();
+        }
         let mut ids = Vec::new();
-        for task in &self.ams.tasks {
+        for task in self.ams.tasks.iter().rev() {
             let matches = task
                 .activities
                 .iter()
@@ -3590,10 +3606,13 @@ impl AtmsState {
         true
     }
 
-    pub fn recent_task_info(&self, task_id: i32) -> Option<Parcelable> {
+    /// The 45 `TaskInfo` fields shared by `RecentTaskInfo` (after its 6 own
+    /// fields) and `RunningTaskInfo` (after its deprecated `id`).
+    fn task_info_values(&self, task_id: i32) -> Option<Vec<Value>> {
+        let task = self.ams.tasks.iter().find(|t| t.id == task_id);
         let tokens = self.task_tokens(task_id);
         let has_task = !tokens.is_empty()
-            || self.ams.tasks.iter().any(|t| t.id == task_id)
+            || task.is_some()
             || self
                 .activities
                 .iter()
@@ -3618,10 +3637,11 @@ impl AtmsState {
             .or_else(|| root.clone());
         let base_component = component_value(&root);
         let top_component = component_value(&top);
-        let base_intent = root
-            .as_ref()
-            .map(|(package, class)| crate::ams::IntentFacts::explicit(package, class).to_parcelable())
-            .unwrap_or_else(|| crate::ams::IntentFacts::default().to_parcelable());
+        let base_intent = task
+            .and_then(|t| t.base_intent.clone())
+            .or_else(|| root.as_ref().map(|(package, class)| crate::ams::IntentFacts::explicit(package, class)))
+            .unwrap_or_default()
+            .to_parcelable();
         let live: Vec<&ActivityRecord> = self
             .activities
             .iter()
@@ -3646,62 +3666,210 @@ impl AtmsState {
             .unwrap_or(0);
         let last_active = crate::intents::now_ms() as i64;
         let configuration = crate::client_transaction::process_configuration();
+        Some(vec![
+            Value::Int(0),
+            Value::Int(task_id),
+            Value::Int(display_id),
+            Value::Bool(is_running),
+            Value::Parcelable(base_intent),
+            Value::Parcelable(base_component.clone()),
+            Value::Parcelable(top_component),
+            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(base_component),
+            Value::Int(num_activities),
+            Value::Long(last_active),
+            Value::Parcelable(Parcelable::Null),
+            Value::Bool(true),
+            Value::Int(2),
+            Value::Parcelable(configuration),
+            Value::Binder(None),
+            Value::Int(1),
+            Value::Parcelable(Parcelable::Null),
+            Value::Bool(false),
+            Value::Int(-1),
+            Value::Int(-1),
+            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(Parcelable::Null),
+            Value::Bool(true),
+            Value::Int(-1),
+            Value::Int(-1),
+            Value::Int(0),
+            Value::List(Some(Vec::new())),
+            Value::Parcelable(Parcelable::Null),
+            Value::Int(-1),
+            Value::Bool(is_focused),
+            Value::Bool(is_focused),
+            Value::Bool(is_focused),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Parcelable(Parcelable::Null),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+        ])
+    }
+
+    pub fn recent_task_info(&self, task_id: i32) -> Option<Parcelable> {
+        let info = self.task_info_values(task_id)?;
+        let is_running = matches!(info.get(3), Some(Value::Bool(true)));
+        let id = if is_running { task_id } else { -1 };
+        let mut values = vec![
+            Value::Int(id),
+            Value::Int(task_id),
+            Value::List(Some(Vec::new())),
+            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(Parcelable::Null),
+        ];
+        values.extend(info);
         Some(Parcelable::ordered(
             crate::parcelable::RECENT_TASK_INFO_CLASS,
-            vec![
-                Value::Int(task_id),
-                Value::Int(task_id),
-                Value::List(Some(Vec::new())),
-                Value::Parcelable(Parcelable::Null),
-                Value::Parcelable(Parcelable::Null),
-                Value::Parcelable(Parcelable::Null),
-                Value::Int(0),
-                Value::Int(task_id),
-                Value::Int(display_id),
-                Value::Bool(is_running),
-                Value::Parcelable(base_intent),
-                Value::Parcelable(base_component.clone()),
-                Value::Parcelable(top_component),
-                Value::Parcelable(Parcelable::Null),
-                Value::Parcelable(base_component),
-                Value::Int(num_activities),
-                Value::Long(last_active),
-                Value::Parcelable(Parcelable::Null),
-                Value::Bool(true),
-                Value::Int(2),
-                Value::Parcelable(configuration),
-                Value::Binder(None),
-                Value::Int(1),
-                Value::Parcelable(Parcelable::Null),
-                Value::Bool(false),
-                Value::Int(-1),
-                Value::Int(-1),
-                Value::Parcelable(Parcelable::Null),
-                Value::Parcelable(Parcelable::Null),
-                Value::Bool(true),
-                Value::Int(-1),
-                Value::Int(-1),
-                Value::Int(0),
-                Value::List(Some(Vec::new())),
-                Value::Parcelable(Parcelable::Null),
-                Value::Int(-1),
-                Value::Bool(is_focused),
-                Value::Bool(is_focused),
-                Value::Bool(is_focused),
-                Value::Bool(false),
-                Value::Bool(false),
-                Value::Bool(false),
-                Value::Parcelable(Parcelable::Null),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Bool(false),
-                Value::Bool(false),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-            ],
+            values,
         ))
+    }
+
+    /// `ActivityManager.RunningTaskInfo` for `getTasks` / `getRunningTasks`:
+    /// deprecated `id` int followed by the same `TaskInfo` fields.
+    pub fn running_task_info(&self, task_id: i32) -> Option<Parcelable> {
+        let info = self.task_info_values(task_id)?;
+        let mut values = vec![Value::Int(task_id)];
+        values.extend(info);
+        Some(Parcelable::ordered(
+            crate::parcelable::RUNNING_TASK_INFO_CLASS,
+            values,
+        ))
+    }
+
+    /// `RecentTasks.getRecentTasksImpl`: front-to-back task ids, honouring
+    /// `FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS` unless `RECENT_WITH_EXCLUDED`.
+    pub fn recent_task_ids(&self, max_num: i32, flags: i32) -> Vec<i32> {
+        const RECENT_WITH_EXCLUDED: i32 = 0x0001;
+        let with_excluded = flags & RECENT_WITH_EXCLUDED != 0;
+        let mut ordered_ids: Vec<i32> = self.ams.tasks.iter().rev().map(|t| t.id).collect();
+        for activity in self.activities.iter().rev() {
+            if !activity.finished && !ordered_ids.contains(&activity.task_id) {
+                ordered_ids.push(activity.task_id);
+            }
+        }
+        let mut ids = Vec::new();
+        for (index, task_id) in ordered_ids.into_iter().enumerate() {
+            if ids.len() as i32 >= max_num {
+                break;
+            }
+            let excluded = self
+                .ams
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .and_then(|t| t.base_intent.as_ref())
+                .is_some_and(|intent| intent.flags & crate::ams::EXCLUDE_FROM_RECENTS != 0);
+            if excluded && !with_excluded && index != 0 {
+                continue;
+            }
+            if self.task_info_values(task_id).is_none() {
+                continue;
+            }
+            ids.push(task_id);
+        }
+        ids
+    }
+
+    /// `ActivityTaskManagerService.getTasks`: front-to-back running task ids.
+    pub fn running_task_ids(&self, max_num: i32) -> Vec<i32> {
+        if max_num <= 0 {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for task in self.ams.tasks.iter().rev() {
+            if ids.len() as i32 >= max_num {
+                break;
+            }
+            let has_live = task.activities.iter().any(|token| {
+                self.activities
+                    .iter()
+                    .any(|a| a.token == *token && !a.finished)
+            });
+            if has_live {
+                ids.push(task.id);
+            }
+        }
+        for activity in self.activities.iter().rev() {
+            if ids.len() as i32 >= max_num {
+                break;
+            }
+            if !activity.finished
+                && activity.token != FIXTURE_ACTIVITY_TOKEN
+                && !ids.contains(&activity.task_id)
+            {
+                ids.push(activity.task_id);
+            }
+        }
+        ids
+    }
+
+    /// `IAppTask.moveToFront` / `ActivityTaskSupervisor.startActivityFromRecents`:
+    /// bring a live task to the front and resume its top activity.
+    pub fn move_task_to_front(&mut self, task_id: i32) -> bool {
+        let token = {
+            let Some(task) = self.ams.tasks.iter().find(|t| t.id == task_id) else {
+                return false;
+            };
+            let Some(token) = task.activities.iter().rev().copied().find(|token| {
+                self.activities.iter().any(|a| {
+                    a.token == *token
+                        && !a.finished
+                        && a.lifecycle != ActivityLifecycle::Destroyed
+                })
+            }) else {
+                return false;
+            };
+            token
+        };
+        self.ams.bring_task_to_front(task_id);
+        let tag = process_tag_of(token);
+        if self.tops.get(&tag) == Some(&token) && self.focused_live_token() == Some(token) {
+            return true;
+        }
+        self.ams.pending_resumes.push(token);
+        self.enqueue_pending_resumes();
+        true
+    }
+
+    /// `IAppTask.startActivity`: add the new activity to `task_id`'s task.
+    pub fn start_activity_in_task(
+        &mut self,
+        task_id: i32,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<i32> {
+        let result = self
+            .ams
+            .start_activity_in_task(task_id, intent, Some(PRIMARY_PROCESS_TAG))?;
+        self.enqueue_pending_resumes();
+        if matches!(
+            result,
+            crate::ams::START_TASK_TO_FRONT | crate::ams::START_DELIVERED_TO_TOP
+        ) {
+            let top = self
+                .ams
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .and_then(|t| {
+                    t.activities.iter().rev().copied().find(|token| {
+                        self.activities.iter().any(|a| a.token == *token && !a.finished)
+                    })
+                });
+            if let (Some(top), Some(pid)) = (top, self.top_process.as_ref()) {
+                pid.store(process_tag_of(top), std::sync::atomic::Ordering::Release);
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -4408,11 +4576,59 @@ fn take_receiver_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDe
 pub struct AppTaskService {
     state: Arc<Mutex<AtmsState>>,
     task_id: i32,
+    calling_uid: u32,
 }
 
 impl AppTaskService {
     pub fn new(state: Arc<Mutex<AtmsState>>, task_id: i32) -> Self {
-        Self { state, task_id }
+        Self::new_for_caller(state, task_id, acos_parcel::calling_uid())
+    }
+
+    pub fn new_for_caller(state: Arc<Mutex<AtmsState>>, task_id: i32, calling_uid: u32) -> Self {
+        Self {
+            state,
+            task_id,
+            calling_uid,
+        }
+    }
+
+    fn write_failure(reply: &mut acos_parcel::Parcel, code: i32, message: String) -> Result<()> {
+        crate::exception::write_exception(reply, code, &message).map_err(ServiceError::Parcel)
+    }
+
+    fn check_caller(&self, calling_uid: u32) -> std::result::Result<(), (i32, String)> {
+        if self.calling_uid == calling_uid
+            || calling_uid == crate::permissions::SYSTEM_UID
+            || calling_uid == 0
+        {
+            Ok(())
+        } else {
+            Err((
+                crate::exception::EX_SECURITY,
+                format!(
+                    "Caller {} does not match caller of getAppTasks(): {calling_uid}",
+                    self.calling_uid
+                ),
+            ))
+        }
+    }
+
+    fn check_package(
+        state: &AtmsState,
+        package: &str,
+        calling_uid: u32,
+    ) -> std::result::Result<(), (i32, String)> {
+        if calling_uid == 0
+            || calling_uid == crate::permissions::SYSTEM_UID
+            || state.ams.package_matches_uid(package, calling_uid)
+        {
+            Ok(())
+        } else {
+            Err((
+                crate::exception::EX_SECURITY,
+                format!("Permission Denial: package={package} does not belong to uid={calling_uid}"),
+            ))
+        }
     }
 }
 
@@ -4434,11 +4650,16 @@ impl ServiceObject for AppTaskService {
         &mut self,
         interface: &str,
         code: u32,
-        _data: &mut acos_parcel::Parcel,
+        data: &mut acos_parcel::Parcel,
         reply: &mut acos_parcel::Parcel,
     ) -> Result<bool> {
         if interface != "android.app.IAppTask" {
             return Ok(false);
+        }
+        let calling_uid = acos_parcel::calling_uid();
+        if let Err((exception_code, message)) = self.check_caller(calling_uid) {
+            Self::write_failure(reply, exception_code, message)?;
+            return Ok(true);
         }
         match code {
             1 => {
@@ -4446,12 +4667,11 @@ impl ServiceObject for AppTaskService {
                 if state.remove_task(self.task_id) {
                     crate::exception::write_no_exception(reply);
                 } else {
-                    crate::exception::write_exception(
+                    Self::write_failure(
                         reply,
                         crate::exception::EX_ILLEGAL_ARGUMENT,
-                        &format!("Unable to find task ID {}", self.task_id),
-                    )
-                    .map_err(ServiceError::Parcel)?;
+                        format!("Unable to find task ID {}", self.task_id),
+                    )?;
                 }
                 Ok(true)
             }
@@ -4463,24 +4683,110 @@ impl ServiceObject for AppTaskService {
                         reply.write_int32(1);
                         parcelable::write_payload(reply, &info)?;
                     }
-                    None => {
-                        crate::exception::write_exception(
-                            reply,
-                            crate::exception::EX_ILLEGAL_ARGUMENT,
-                            &format!("Unable to find task ID {}", self.task_id),
-                        )
-                        .map_err(ServiceError::Parcel)?;
-                    }
+                    None => Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Unable to find task ID {}", self.task_id),
+                    )?,
                 }
                 Ok(true)
             }
-            3 | 4 | 5 => {
-                crate::exception::write_exception(
-                    reply,
-                    crate::exception::EX_UNSUPPORTED_OPERATION,
-                    "IAppTask method is not supported by ACOS",
-                )
-                .map_err(ServiceError::Parcel)?;
+            3 => {
+                // `moveToFront(IApplicationThread appThread, String callingPackage)`.
+                let _app_thread = data.read_strong_binder()?;
+                let package = data.read_string16()?.unwrap_or_default();
+                let mut state = self.state.lock().unwrap();
+                if let Err((exception_code, message)) =
+                    Self::check_package(&state, &package, calling_uid)
+                {
+                    Self::write_failure(reply, exception_code, message)?;
+                    return Ok(true);
+                }
+                let exists = state.ams.tasks.iter().any(|t| t.id == self.task_id);
+                if !exists || !state.move_task_to_front(self.task_id) {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("startActivityFromRecents: Task {} not found.", self.task_id),
+                    )?;
+                } else {
+                    crate::exception::write_no_exception(reply);
+                }
+                Ok(true)
+            }
+            4 => {
+                // `startActivity(IBinder whoThread, String callingPackage,
+                // String callingFeatureId, Intent intent, String resolvedType,
+                // Bundle bOptions)`.
+                let who_thread = data.read_strong_binder()?;
+                let package = data.read_string16()?.unwrap_or_default();
+                let _feature = data.read_string16()?;
+                let has_intent = data.read_int32()? != 0;
+                let intent = if has_intent {
+                    let payload = parcelable::read_payload(parcelable::INTENT_CLASS, data)?;
+                    Some(crate::ams::IntentFacts::from_parcelable(&payload))
+                } else {
+                    None
+                };
+                let mut state = self.state.lock().unwrap();
+                if let Err((exception_code, message)) =
+                    Self::check_package(&state, &package, calling_uid)
+                {
+                    Self::write_failure(reply, exception_code, message)?;
+                    return Ok(true);
+                }
+                if !state.ams.tasks.iter().any(|t| t.id == self.task_id) {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Unable to find task ID {}", self.task_id),
+                    )?;
+                    return Ok(true);
+                }
+                if who_thread.is_none() {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "Bad app thread null".into(),
+                    )?;
+                    return Ok(true);
+                }
+                let Some(intent) = intent else {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_NULL_POINTER,
+                        "Bad intent null".into(),
+                    )?;
+                    return Ok(true);
+                };
+                match state.start_activity_in_task(self.task_id, &intent) {
+                    Ok(result) => {
+                        crate::exception::write_no_exception(reply);
+                        reply.write_int32(result);
+                    }
+                    Err(ServiceError::Android {
+                        code,
+                        message,
+                    }) => Self::write_failure(reply, code, message)?,
+                    Err(other) => return Err(other),
+                }
+                Ok(true)
+            }
+            5 => {
+                let exclude = data.read_bool()?;
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .ams
+                    .set_task_exclude_from_recents(self.task_id, exclude)
+                {
+                    crate::exception::write_no_exception(reply);
+                } else {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Unable to find task ID {}", self.task_id),
+                    )?;
+                }
                 Ok(true)
             }
             _ => Ok(false),
@@ -4511,16 +4817,49 @@ impl AtmsService {
         let reply = match (self.interface, method.name.as_str()) {
             (AtmsInterface::ActivityTaskManager, "getAppTasks") => {
                 let package = args.first().and_then(Value::as_str).unwrap_or_default();
-                let task_ids = state.app_task_ids(package);
+                let calling_uid = acos_parcel::calling_uid();
+                if let Err((exception_code, message)) =
+                    AppTaskService::check_package(state, package, calling_uid)
+                {
+                    return Err(ServiceError::android(exception_code, message));
+                }
+                let task_ids = state.app_task_ids_for(package, calling_uid);
                 let mut tasks = Vec::with_capacity(task_ids.len());
                 for task_id in task_ids {
                     let binder = self.wiring.nodes.register(
                         "android.app.IAppTask",
-                        Box::new(AppTaskService::new(Arc::clone(&self.state), task_id)),
+                        Box::new(AppTaskService::new_for_caller(
+                            Arc::clone(&self.state),
+                            task_id,
+                            calling_uid,
+                        )),
                     );
                     tasks.push(Value::Binder(Some(binder)));
                 }
                 vec![Value::List(Some(tasks))]
+            }
+            (AtmsInterface::ActivityTaskManager, "getTasks")
+            | (AtmsInterface::ActivityManager, "getTasks") => {
+                let max_num = args.first().and_then(Value::as_int).unwrap_or(0);
+                let list = state
+                    .running_task_ids(max_num)
+                    .into_iter()
+                    .filter_map(|task_id| state.running_task_info(task_id))
+                    .map(Value::Parcelable)
+                    .collect();
+                vec![Value::List(Some(list))]
+            }
+            (AtmsInterface::ActivityTaskManager, "getRecentTasks")
+            | (AtmsInterface::ActivityManager, "getRecentTasks") => {
+                let max_num = args.first().and_then(Value::as_int).unwrap_or(0);
+                let flags = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                let items = state
+                    .recent_task_ids(max_num, flags)
+                    .into_iter()
+                    .filter_map(|task_id| state.recent_task_info(task_id))
+                    .map(Value::TypedObject)
+                    .collect();
+                vec![Value::TypedObject(parcelable::parceled_list_of(items))]
             }
             (AtmsInterface::ActivityManager, "checkPermission") => {
                 // `IActivityManager.checkPermission(String permission, int pid,

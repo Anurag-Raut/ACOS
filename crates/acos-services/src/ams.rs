@@ -1796,7 +1796,7 @@ pub struct ActivityEntry {
 }
 
 /// One task/back-stack.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Task {
     /// Monotonic task id.
     pub id: i32,
@@ -1807,6 +1807,10 @@ pub struct Task {
     /// keeps the first identity; `relinquishTaskIdentity` is not modelled).
     /// `None` matches no lookup.
     pub root: Option<TaskRoot>,
+    /// `Task.getBaseIntent()`: the launch intent of the task's root activity,
+    /// including flags mutated by `IAppTask.setExcludeFromRecents` and the
+    /// manifest attributes applied to it.
+    pub base_intent: Option<IntentFacts>,
 }
 
 /// The identity AOSP `FindTaskHelper` compares when it looks for a task.
@@ -2637,7 +2641,7 @@ impl AmsState {
         }
     }
 
-    fn package_matches_uid(&self, package: &str, uid: u32) -> bool {
+    pub(crate) fn package_matches_uid(&self, package: &str, uid: u32) -> bool {
         let target_app_id = uid % 100_000;
         if let Some(store) = self.runtime_permissions.as_ref() {
             let store = store
@@ -3545,7 +3549,10 @@ impl AmsState {
         } else {
             None
         };
-        let task_id = cleared_task.unwrap_or_else(|| self.task_for(&component, behaviour));
+        let task_id = cleared_task.unwrap_or_else(|| self.task_for(&component, behaviour, &intent));
+        if cleared_task.is_some() {
+            self.task_mut(task_id).base_intent = Some(intent.clone());
+        }
         let token = self.next_token;
         self.next_token += 1;
         self.activities.push(ActivityEntry {
@@ -3863,7 +3870,10 @@ impl AmsState {
         } else {
             None
         };
-        let task_id = cleared_task.unwrap_or_else(|| self.task_for(&component, behaviour));
+        let task_id = cleared_task.unwrap_or_else(|| self.task_for(&component, behaviour, intent));
+        if cleared_task.is_some() {
+            self.task_mut(task_id).base_intent = Some(intent.clone());
+        }
         // A caller this start just cleared cannot receive a result.
         let result_to = if self.pending_finishes.contains(&result_to) {
             0
@@ -3939,6 +3949,172 @@ impl AmsState {
             persistent_state: None,
         });
         Ok(START_SUCCESS)
+    }
+
+    /// `IAppTask.startActivity` (`AppTaskImpl.startActivity`): launch an
+    /// activity into the task named by `task_id` (`ActivityStarter.setInTask`).
+    ///
+    /// AOSP runs the same starter with `inTask` set and `sourceRecord == null`:
+    /// an empty task adopts the new intent as its base intent; a non-empty task
+    /// with `NEW_TASK` only comes to the front (delivering `onNewIntent` for a
+    /// `singleTop` top); otherwise the new activity is added to that task's top.
+    pub fn start_activity_in_task(
+        &mut self,
+        task_id: i32,
+        intent: &IntentFacts,
+        caller_tag: Option<u32>,
+    ) -> Result<i32> {
+        check_start_flags(0, intent.flags)?;
+        let flags = intent.flags;
+        let component = match self.manifests.resolve_activity(intent) {
+            Ok(component) => component,
+            Err(ServiceError::IllegalState { .. }) => return Ok(START_NOT_FOUND),
+            Err(other) => return Err(other),
+        };
+        let Some(task_index) = self.tasks.iter().position(|task| task.id == task_id) else {
+            return Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                format!("Unable to find task ID {task_id}"),
+            ));
+        };
+        let intent = if intent.component.is_none() {
+            let mut resolved = intent.clone();
+            resolved.component = Some((component.package.clone(), component.class.clone()));
+            resolved
+        } else {
+            intent.clone()
+        };
+        let intent = &intent;
+        let live: Vec<u64> = self.tasks[task_index]
+            .activities
+            .iter()
+            .copied()
+            .filter(|token| {
+                self.activities
+                    .iter()
+                    .any(|a| a.token == *token && !a.finished)
+            })
+            .collect();
+        let matches_target = |a: &ActivityEntry| {
+            !a.finished && a.package == component.package && a.class == component.class
+        };
+        if live.is_empty() {
+            self.task_mut(task_id).base_intent = Some(intent.clone());
+        } else if flags & NEW_TASK != 0 && flags & MULTIPLE_TASK == 0 {
+            self.bring_task_to_front(task_id);
+            let top = *live.last().expect("non-empty");
+            let top_matches = self
+                .activities
+                .iter()
+                .find(|a| a.token == top)
+                .is_some_and(matches_target);
+            if top_matches && (flags & SINGLE_TOP != 0 || component.launch_mode == 1) {
+                self.new_intents.push((top, intent.clone()));
+                self.pending_new_intents.push((top, intent.clone()));
+                return Ok(START_DELIVERED_TO_TOP);
+            }
+            self.pending_resumes.push(top);
+            return Ok(START_TASK_TO_FRONT);
+        } else if flags & CLEAR_TOP != 0 {
+            if let Some(position) = live.iter().rposition(|token| {
+                self.activities
+                    .iter()
+                    .find(|a| a.token == *token)
+                    .is_some_and(matches_target)
+            }) {
+                let target_token = live[position];
+                let top = *live.last().expect("non-empty");
+                let reuse = flags & SINGLE_TOP != 0
+                    || matches!(component.launch_mode, 1 | 2);
+                if target_token == top && reuse {
+                    self.bring_task_to_front(task_id);
+                    self.new_intents.push((target_token, intent.clone()));
+                    self.pending_new_intents.push((target_token, intent.clone()));
+                    return Ok(START_DELIVERED_TO_TOP);
+                }
+                let first_removed = if reuse { position + 1 } else { position };
+                let removed: Vec<u64> = live[first_removed..].to_vec();
+                for token in &removed {
+                    if let Some(a) = self.activities.iter_mut().find(|a| a.token == *token) {
+                        a.finished = true;
+                    }
+                    self.pending_finishes.push(*token);
+                }
+                self.bring_task_to_front(task_id);
+                if reuse {
+                    self.new_intents.push((target_token, intent.clone()));
+                    self.pending_new_intents.push((target_token, intent.clone()));
+                    return Ok(START_DELIVERED_TO_TOP);
+                }
+            }
+        } else if let Some(&top) = live.last() {
+            let top_matches = self
+                .activities
+                .iter()
+                .find(|a| a.token == top)
+                .is_some_and(matches_target);
+            if top_matches && (flags & SINGLE_TOP != 0 || component.launch_mode == 1) {
+                self.bring_task_to_front(task_id);
+                self.new_intents.push((top, intent.clone()));
+                self.pending_new_intents.push((top, intent.clone()));
+                return Ok(START_DELIVERED_TO_TOP);
+            }
+        }
+        self.bring_task_to_front(task_id);
+        let token = self.next_token;
+        self.next_token += 1;
+        self.activities.push(ActivityEntry {
+            token,
+            package: component.package.clone(),
+            class: component.class.clone(),
+            task_id,
+            finished: false,
+            reused: false,
+        });
+        self.task_mut(task_id).activities.push(token);
+        self.request_process(&component.package, &component.class, "startActivity");
+        self.pending_launches.push(PendingLaunch {
+            token,
+            package: component.package.clone(),
+            class: component.class.clone(),
+            intent: intent.clone(),
+            task_id,
+            result_to: 0,
+            request_code: -1,
+            result_who: None,
+            origin: LaunchOrigin::Guest,
+            caller_tag,
+            launched_from_uid: i32::try_from(acos_parcel::calling_uid())
+                .unwrap_or(crate::atms::INVALID_UID),
+            share_identity: false,
+            state: None,
+            persistent_state: None,
+        });
+        Ok(START_SUCCESS)
+    }
+
+    /// `IAppTask.setExcludeFromRecents`: add or clear
+    /// `FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS` on the task's base intent.
+    pub fn set_task_exclude_from_recents(&mut self, task_id: i32, exclude: bool) -> bool {
+        let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) else {
+            return false;
+        };
+        let mut intent = task
+            .base_intent
+            .clone()
+            .or_else(|| {
+                task.root
+                    .as_ref()
+                    .map(|root| IntentFacts::explicit(&root.package, &root.class))
+            })
+            .unwrap_or_default();
+        if exclude {
+            intent.flags |= EXCLUDE_FROM_RECENTS;
+        } else {
+            intent.flags &= !EXCLUDE_FROM_RECENTS;
+        }
+        task.base_intent = Some(intent);
+        true
     }
 
     /// True when the framework's permission request can be handed to the guest
@@ -4194,6 +4370,7 @@ impl AmsState {
                 id: task_id,
                 activities: vec![token],
                 root: Some(self.manifests.task_root(package, class)),
+                base_intent: Some(IntentFacts::explicit(package, class)),
             },
         );
         self.activities.push(ActivityEntry {
@@ -4296,7 +4473,7 @@ impl AmsState {
         std::mem::take(&mut self.pending_resumes)
     }
 
-    fn bring_task_to_front(&mut self, task_id: i32) {
+    pub(crate) fn bring_task_to_front(&mut self, task_id: i32) {
         if let Some(pos) = self.tasks.iter().position(|t| t.id == task_id) {
             let task = self.tasks.remove(pos);
             self.tasks.push(task);
@@ -5174,7 +5351,12 @@ impl AmsState {
         std::mem::take(&mut self.pending_manifest_receivers)
     }
 
-    fn task_for(&mut self, component: &DeclaredComponent, behaviour: LaunchBehaviour) -> i32 {
+    fn task_for(
+        &mut self,
+        component: &DeclaredComponent,
+        behaviour: LaunchBehaviour,
+        intent: &IntentFacts,
+    ) -> i32 {
         if behaviour == LaunchBehaviour::NewTask || self.tasks.is_empty() {
             let id = self.next_task_id;
             self.next_task_id += 1;
@@ -5185,6 +5367,7 @@ impl AmsState {
                     self.manifests
                         .task_root(&component.package, &component.class),
                 ),
+                base_intent: Some(intent.clone()),
             });
             return id;
         }
@@ -5243,6 +5426,8 @@ pub(crate) const NO_ANIMATION: i32 = 0x0001_0000;
 /// `mUserLeaving` (`ActivityStarter.java:2520`), so the previous activity does
 /// not receive `onUserLeaveHint`.
 pub(crate) const NO_USER_ACTION: i32 = 0x0004_0000;
+/// `Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS` (`Intent.java`).
+pub(crate) const EXCLUDE_FROM_RECENTS: i32 = 0x0080_0000;
 /// Plain `Intent` flags API 34 defines for activity starts: they stay on the
 /// intent. ACOS has no background-start gate (`FROM_BACKGROUND`), no package
 /// stopped state (`EXCLUDE_STOPPED_PACKAGES`/`INCLUDE_STOPPED_PACKAGES`), no
