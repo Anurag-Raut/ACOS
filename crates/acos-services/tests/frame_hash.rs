@@ -74,6 +74,38 @@ fn frame_hash_sees_swapped_blocks_and_pixels() {
     assert_ne!(hash, frame_hash(&swapped_pixels).0);
 }
 
+/// A one-step hash let the change of one high bit be cancelled by fixed bits of
+/// the next word in the lane (bytes 7, 35 and 39 with `0x80`). No one-bit change
+/// may be cancelled by any one or two bits of the next word.
+#[test]
+fn frame_hash_has_no_fixed_cancelling_pattern() {
+    let mixed: Vec<u8> = (0..64)
+        .map(|i| ((i as u32 * 73 + 19) % 251) as u8)
+        .collect();
+    for base in [mixed, vec![0u8; 64], vec![0xffu8; 64]] {
+        let hash = frame_hash(&base).0;
+        let mut reported = base.clone();
+        for byte in [7, 35, 39] {
+            reported[byte] ^= 0x80;
+        }
+        assert_ne!(hash, frame_hash(&reported).0);
+        for first in 0..64 {
+            let mut one = base.clone();
+            one[first / 8] ^= 1 << (first % 8);
+            for i in 0..64 {
+                for j in i..64 {
+                    let mut changed = one.clone();
+                    changed[32 + i / 8] ^= 1 << (i % 8);
+                    if j != i {
+                        changed[32 + j / 8] ^= 1 << (j % 8);
+                    }
+                    assert_ne!(hash, frame_hash(&changed).0, "bits {first}, {i}, {j}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn frame_hash_sees_row_padding_bytes() {
     let width = 3usize;

@@ -21,6 +21,17 @@ pub fn fnv1a_pixels(pixels: &[u8]) -> (u64, usize) {
     (hash, non_zero)
 }
 
+/// One lane step. It is a bijection of `lane ^ word`, so a changed word always
+/// changes the lane, and two multiplications with a fold after each spread the
+/// change over all bits, so a fixed change in the next words cannot cancel it.
+#[inline(always)]
+fn step(lane: u64, word: u64) -> u64 {
+    let mut x = (lane ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 32;
+    x = x.wrapping_mul(0xd6e8_feb8_6659_fd93);
+    x ^ (x >> 29)
+}
+
 fn mix64(mut x: u64) -> u64 {
     x ^= x >> 30;
     x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -33,7 +44,6 @@ fn mix64(mut x: u64) -> u64 {
 /// Every byte, including row padding and a partial final block, changes the
 /// result. The value is only for equality comparisons inside one process.
 pub fn frame_hash(pixels: &[u8]) -> (u64, usize) {
-    const K: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut lanes = [1u64, 2, 3, 4];
     let mut non_zero = 0usize;
     let mut blocks = pixels.chunks_exact(32);
@@ -41,8 +51,7 @@ pub fn frame_hash(pixels: &[u8]) -> (u64, usize) {
         for (lane, word) in lanes.iter_mut().zip(block.chunks_exact(8)) {
             let word = u64::from_le_bytes(word.try_into().unwrap());
             non_zero += usize::from(word as u32 != 0) + usize::from((word >> 32) as u32 != 0);
-            *lane = (*lane ^ word).wrapping_mul(K);
-            *lane ^= *lane >> 32;
+            *lane = step(*lane, word);
         }
     }
     let remainder = blocks.remainder();
@@ -55,9 +64,7 @@ pub fn frame_hash(pixels: &[u8]) -> (u64, usize) {
     for chunk in remainder.chunks(8) {
         let mut bytes = [0u8; 8];
         bytes[..chunk.len()].copy_from_slice(chunk);
-        let word = u64::from_le_bytes(bytes);
-        a = (a ^ word).wrapping_mul(K);
-        a ^= a >> 32;
+        a = step(a, u64::from_le_bytes(bytes));
     }
     let mut hash = mix64(a);
     hash = mix64(hash ^ b);
