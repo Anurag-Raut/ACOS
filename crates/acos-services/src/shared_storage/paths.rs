@@ -59,6 +59,21 @@ pub struct PathStat {
     pub ctime: (i64, i64),
 }
 
+impl PathStat {
+    pub(super) fn from_stat(stat: &rustix::fs::Stat) -> Self {
+        Self {
+            is_dir: FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
+            ino: stat.st_ino,
+            mode: stat.st_mode & 0o777,
+            size: stat.st_size,
+            blocks: stat.st_blocks,
+            atime: (stat.st_atime, stat.st_atime_nsec as i64),
+            mtime: (stat.st_mtime, stat.st_mtime_nsec as i64),
+            ctime: (stat.st_ctime, stat.st_ctime_nsec as i64),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DirAccess {
     Read,
@@ -234,7 +249,7 @@ impl SharedStorage {
 
     /// Shared storage compares names without case. Return the stored spelling of
     /// every component that exists.
-    fn stored_name(&mut self, rel: &str) -> Result<String, i32> {
+    pub(super) fn stored_name(&mut self, rel: &str) -> Result<String, i32> {
         let volume = self.volume()?;
         let mut out = String::new();
         for part in parts(rel) {
@@ -330,12 +345,8 @@ impl SharedStorage {
             if caller.legacy {
                 return Err(EPERM);
             }
-            if let Some(row) = existing {
-                return if caller.owns(row.owner.as_deref()) {
-                    Ok(false)
-                } else {
-                    Err(EEXIST)
-                };
+            if existing.is_some() {
+                return Err(EEXIST);
             }
             if !mime_fits(rel, mime) && !is_own_media(rel, caller) {
                 return Err(EPERM);
@@ -442,17 +453,7 @@ impl SharedStorage {
             return Err(ENOENT);
         }
         let rel = &self.stored_name(rel)?;
-        let stat = self.lookup(rel)?;
-        Ok(PathStat {
-            is_dir: FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
-            ino: stat.st_ino,
-            mode: stat.st_mode & 0o777,
-            size: stat.st_size,
-            blocks: stat.st_blocks,
-            atime: (stat.st_atime, stat.st_atime_nsec as i64),
-            mtime: (stat.st_mtime, stat.st_mtime_nsec as i64),
-            ctime: (stat.st_ctime, stat.st_ctime_nsec as i64),
-        })
+        self.lookup(rel).map(|stat| PathStat::from_stat(&stat))
     }
 
     /// `access(2)`. Shared storage is mounted `noexec`.
@@ -705,6 +706,28 @@ impl SharedStorage {
         self.refresh(rel);
         self.notify_row(rel, NOTIFY_UPDATE);
         Ok(())
+    }
+
+    /// Open the file of a row for the provider, after its own checks. A file that
+    /// does not exist yet is made only for a write.
+    pub(crate) fn open_row(&mut self, rel: &str, flags: OFlags) -> Result<OwnedFd, i32> {
+        if flags.contains(OFlags::CREATE) {
+            if let Some((parent, _)) = rel.rsplit_once('/') {
+                self.make_directories(parent)?;
+            }
+        }
+        let (parent, name) = self.parent_of(rel)?;
+        let fd = rustix::fs::openat(
+            &parent,
+            name.as_str(),
+            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(errno)?;
+        if flags.intersects(OFlags::WRONLY | OFlags::RDWR) {
+            self.written.insert(rel.to_string());
+        }
+        Ok(fd)
     }
 
     /// `File.mkdirs` for the provider itself.

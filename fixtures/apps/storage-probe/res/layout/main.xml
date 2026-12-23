@@ -49,4 +49,16 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="Query audio" />
+
+    <Button
+        android:id="@+id/btn_paths_own"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Own paths" />
+
+    <Button
+        android:id="@+id/btn_paths_other"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Paths of the second app" />
 </LinearLayout>

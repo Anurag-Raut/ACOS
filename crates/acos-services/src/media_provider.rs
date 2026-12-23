@@ -13,7 +13,7 @@ use crate::error::{Result, ServiceError};
 use crate::exception::write_no_exception;
 use crate::host::{CallResult, PendingDelivery, ServiceObject};
 use crate::parcelable;
-use crate::permissions::{PermissionStore, PERMISSION_GRANTED};
+use crate::permissions::PermissionStore;
 use crate::picker_provider::CONTENT_PROVIDER_DESCRIPTOR;
 use crate::shared_storage::{
     self as shared_storage, Collection, Order, QueryOptions, Row, SharedStorage, StorageCaller,
@@ -30,13 +30,6 @@ pub const MEDIA_CLASS: &str = "com.android.providers.media.MediaProvider";
 /// Provider process.
 pub const MEDIA_PROCESS: &str = "android.process.media";
 
-const MANAGE_EXTERNAL_STORAGE: &str = "android.permission.MANAGE_EXTERNAL_STORAGE";
-const READ_EXTERNAL_STORAGE: &str = "android.permission.READ_EXTERNAL_STORAGE";
-const WRITE_EXTERNAL_STORAGE: &str = "android.permission.WRITE_EXTERNAL_STORAGE";
-const READ_MEDIA_IMAGES: &str = "android.permission.READ_MEDIA_IMAGES";
-const READ_MEDIA_VIDEO: &str = "android.permission.READ_MEDIA_VIDEO";
-const READ_MEDIA_AUDIO: &str = "android.permission.READ_MEDIA_AUDIO";
-const SHELL_UID: i32 = 2000;
 
 const ASSET_UNKNOWN_LENGTH: i64 = -1;
 /// `DatabaseUtils.writeExceptionToParcel` code for `FileNotFoundException`.
@@ -113,38 +106,14 @@ impl MediaProviderService {
         }
     }
 
-    fn store(&self) -> std::sync::MutexGuard<'_, PermissionStore> {
-        self.permissions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn caller(&self) -> StorageCaller {
-        let uid = acos_parcel::calling_uid() as i32;
-        let app_id = uid % 100_000;
-        if app_id == 0 || app_id == 1000 || uid == SHELL_UID {
-            return StorageCaller::shell();
-        }
-        let store = self.store();
-        let package = store.package_for_uid(uid as u32).unwrap_or_default();
-        let granted = |permission: &str| {
-            store.check_uid_permission(uid as u32, permission) == PERMISSION_GRANTED
-        };
-        let all_files = store
-            .entry(MANAGE_EXTERNAL_STORAGE)
-            .is_some_and(|entry| entry.granted)
-            || granted(MANAGE_EXTERNAL_STORAGE);
-        StorageCaller {
-            package,
-            target_sdk: 34,
-            legacy: false,
-            read_external: granted(READ_EXTERNAL_STORAGE),
-            write_external: granted(WRITE_EXTERNAL_STORAGE),
-            images: granted(READ_MEDIA_IMAGES),
-            video: granted(READ_MEDIA_VIDEO),
-            audio: granted(READ_MEDIA_AUDIO),
-            all_files,
-        }
+        StorageCaller::for_uid(
+            &self
+                .permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            acos_parcel::calling_uid(),
+        )
     }
 
     fn flush_notifications(&mut self) {
@@ -265,23 +234,20 @@ impl MediaProviderService {
                 })?
         };
         let flags = flags_for_mode(mode)?;
-        let fd = {
-            let mut shared = self
-                .shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if flags.contains(OFlags::CREATE) {
-                if let Some((parent, _)) = row.rel.rsplit_once('/') {
-                    shared
-                        .make_directories(parent)
-                        .map_err(errno_error("openFile"))?;
-                }
-            }
-            shared
-                .open(&caller, &row.rel, flags.bits() as i32)
-                .map_err(errno_error("openFile"))?
-                .fd
-        };
+        if flags.intersects(OFlags::RDWR | OFlags::WRONLY)
+            && !caller.can_write(row.owner.as_deref())
+        {
+            return Err(ServiceError::android(
+                crate::exception::EX_SECURITY,
+                format!("{} has no access to {uri}", caller.package),
+            ));
+        }
+        let fd = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .open_row(&row.rel, flags)
+            .map_err(errno_error("openFile"))?;
         Ok(ParcelFd::from_owned(fd))
     }
 
@@ -522,6 +488,7 @@ impl ServiceObject for MediaProviderService {
                 let _signal = data.read_strong_binder()?;
                 let fd = match self.open_file(&uri, &mode) {
                     Ok(fd) => fd,
+                    Err(error @ ServiceError::Android { .. }) => return Err(error),
                     Err(error) => {
                         reply.reset();
                         reply.write_int32(DB_EX_FILE_NOT_FOUND);
@@ -594,6 +561,8 @@ impl ServiceObject for MediaProviderService {
     }
 
     fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        // A path operation or an agent operation also changes rows.
+        self.flush_notifications();
         std::mem::take(&mut self.deliveries)
     }
 }

@@ -48,6 +48,9 @@ use serde_json::{json, Value};
 use crate::permission_catalog;
 use crate::value::{Parcelable, Value as WireValue};
 
+/// The permission of op 92, all-files access.
+pub const MANAGE_EXTERNAL_STORAGE: &str = "android.permission.MANAGE_EXTERNAL_STORAGE";
+
 /// `Process.SYSTEM_UID`: `system_server`, the uid every host-originated binder
 /// transaction runs as (BINDERPID).
 pub const SYSTEM_UID: u32 = 1000;
@@ -396,6 +399,11 @@ pub struct PermissionStore {
     /// `(uid, package, permissions)`. Empty unless a verified microG Session is
     /// active.
     pub microg_verified: Vec<(i32, String, Vec<String>)>,
+    /// `(package, targetSdkVersion, requestLegacyExternalStorage)` of every
+    /// installed package, published by the PMS.
+    storage_targets: Vec<(String, i32, bool)>,
+    /// Packages other than [`Self::package`] that hold op 92.
+    all_files: std::collections::BTreeSet<String>,
 }
 
 impl PermissionStore {
@@ -419,6 +427,8 @@ impl PermissionStore {
             dialogs: false,
             uid_grants: Vec::new(),
             microg_verified: Vec::new(),
+            storage_targets: Vec::new(),
+            all_files: std::collections::BTreeSet::new(),
         }
     }
 
@@ -753,6 +763,47 @@ impl PermissionStore {
     /// Publish the verified active microG package table (cleared on detach).
     pub fn set_microg_verified(&mut self, packages: Vec<(i32, String, Vec<String>)>) {
         self.microg_verified = packages;
+    }
+
+    /// Publish the manifest facts of the scoped storage rules.
+    pub fn set_storage_targets(&mut self, targets: Vec<(String, i32, bool)>) {
+        self.storage_targets = targets;
+    }
+
+    /// `targetSdkVersion` and `requestLegacyExternalStorage` of a package.
+    #[must_use]
+    pub fn storage_target(&self, package: &str) -> (i32, bool) {
+        self.storage_targets
+            .iter()
+            .find(|(name, _, _)| name == package)
+            .map_or((34, false), |(_, target, legacy)| (*target, *legacy))
+    }
+
+    /// Whether `package` holds `OP_MANAGE_EXTERNAL_STORAGE`. The op belongs to
+    /// one package: a grant to the launched app says nothing about another app.
+    #[must_use]
+    pub fn all_files_access(&self, package: &str) -> bool {
+        if package == self.package {
+            self.entry(MANAGE_EXTERNAL_STORAGE)
+                .is_some_and(|entry| entry.granted)
+        } else {
+            self.all_files.contains(package)
+        }
+    }
+
+    /// Set `OP_MANAGE_EXTERNAL_STORAGE` of `package`.
+    pub fn set_all_files_access(&mut self, package: &str, allowed: bool) {
+        if package == self.package {
+            if allowed {
+                self.grant(MANAGE_EXTERNAL_STORAGE);
+            } else {
+                self.deny(MANAGE_EXTERNAL_STORAGE, false);
+            }
+        } else if allowed {
+            self.all_files.insert(package.to_string());
+        } else {
+            self.all_files.remove(package);
+        }
     }
 
     /// Resolve the single package that owns `uid` in the published UID table.

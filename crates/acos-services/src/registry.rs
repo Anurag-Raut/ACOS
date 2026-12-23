@@ -589,6 +589,7 @@ pub fn install_with_handles_and_insets(
                     &state.primary().declared_permissions.clone(),
                 );
                 store.set_uid_grants(state.uid_grants());
+                store.set_storage_targets(state.storage_targets());
             }
             let pms = Arc::clone(&pms_state);
             Box::new(crate::pms::PmsService::new(pms, w)) as Box<dyn ServiceObject>

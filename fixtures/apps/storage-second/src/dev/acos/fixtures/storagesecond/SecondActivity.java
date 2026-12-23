@@ -7,11 +7,13 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Process;
 import android.provider.MediaStore;
 import android.util.Log;
 import android.widget.TextView;
 
+import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
@@ -51,6 +53,14 @@ public class SecondActivity extends Activity {
             ContentValues done = new ContentValues();
             done.put(MediaStore.MediaColumns.IS_PENDING, 0);
             resolver.update(uri, done, null, null);
+            for (String path : new String[] {
+                "/Download/second-path.txt", "/Pictures/second-path.jpg"
+            }) {
+                try (FileOutputStream out = new FileOutputStream(
+                        Environment.getExternalStorageDirectory() + path)) {
+                    out.write("second".getBytes(StandardCharsets.UTF_8));
+                }
+            }
             int count = 0;
             long size = -1;
             try (Cursor cursor = resolver.query(

@@ -131,10 +131,14 @@ pub fn write_plan(dir: &Path) -> Result<bool> {
 /// Validate one extra read-write guest path added by a scoped per-run plan.
 ///
 /// A per-run plan may only widen the default root list with the package's
-/// `files`/`cache` directories under `/storage/emulated/0/Android/data/<pkg>`
-/// or one DRM render node. Anything else is refused rather than silently
+/// `files`/`cache` directories under `/storage/emulated/0/Android/data/<pkg>`,
+/// the FUSE mount of shared storage, whose server checks every operation, or one
+/// DRM render node. Anything else is refused rather than silently
 /// granting a broader writable root.
 fn validate_scoped_root(root: &str) -> Result<()> {
+    if root == "/storage/emulated/0" {
+        return Ok(());
+    }
     if root.starts_with("/storage/emulated/0/Android/data/") {
         let rest = &root["/storage/emulated/0/Android/data/".len()..];
         let mut parts = rest.split('/');

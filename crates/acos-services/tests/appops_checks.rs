@@ -40,6 +40,11 @@ impl IdentityGuard {
         acos_parcel::push_calling_identity(APP_UID as u32, 2000);
         Self
     }
+
+    fn system() -> Self {
+        acos_parcel::push_calling_identity(1000, 1000);
+        Self
+    }
 }
 
 impl Drop for IdentityGuard {
@@ -286,17 +291,18 @@ fn all_files_access_is_controlled_by_op_92() {
     let _caller = IdentityGuard::app();
 
     assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ERRORED);
-    call(
-        &mut host,
-        "setMode",
-        &[
-            Value::Int(92),
-            Value::Int(APP_UID),
-            Value::Str(Some(PKG.to_string())),
-            Value::Int(MODE_ALLOWED),
-        ],
-    )
-    .expect("setMode op 92 replies");
+    let allow = [
+        Value::Int(92),
+        Value::Int(APP_UID),
+        Value::Str(Some(PKG.to_string())),
+        Value::Int(MODE_ALLOWED),
+    ];
+    call(&mut host, "setMode", &allow).expect_err("an app cannot grant itself op 92");
+    assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ERRORED);
+    {
+        let _system = IdentityGuard::system();
+        call(&mut host, "setMode", &allow).expect("setMode op 92 replies");
+    }
     assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ALLOWED);
     {
         let store = store_of(&host);
@@ -304,12 +310,15 @@ fn all_files_access_is_controlled_by_op_92() {
         assert!(store.entry(ALL_FILES).is_some_and(|entry| entry.granted));
     }
 
-    call(
-        &mut host,
-        "setUidMode",
-        &[Value::Int(92), Value::Int(APP_UID), Value::Int(MODE_IGNORED)],
-    )
-    .expect("setUidMode op 92 replies");
+    {
+        let _system = IdentityGuard::system();
+        call(
+            &mut host,
+            "setUidMode",
+            &[Value::Int(92), Value::Int(APP_UID), Value::Int(MODE_IGNORED)],
+        )
+        .expect("setUidMode op 92 replies");
+    }
     assert_eq!(check_mode(&mut host, 92, APP_UID, PKG), MODE_ERRORED);
     {
         let store = store_of(&host);

@@ -1,12 +1,11 @@
 //! The Session's shared storage volume (`/storage/emulated/0`) and its index.
 //!
 //! On a device the FUSE daemon of the MediaProvider module answers every path
-//! operation on shared storage, and `MediaProvider` keeps one row per file. ACOS
-//! has no FUSE mount: the MediaStore provider and the agent shared-file
-//! operations reach this one state in the Session Controller, so a file and its
-//! row cannot disagree and one place applies the scoped storage rules of API 34.
-//! The `bwrap` sandbox mounts only the per-package view at `/storage/emulated/0`,
-//! so guest libc path calls do not reach this volume yet.
+//! operation on shared storage, and `MediaProvider` keeps one row per file. In
+//! ACOS the FUSE server ([`fuse`]), the MediaStore provider and the agent
+//! shared-file operations reach this one state in the Session Controller, so a
+//! file and its row cannot disagree and one place applies the scoped storage
+//! rules of API 34.
 //!
 //! The volume is a private directory of the Session
 //! (`<app data>.storage/@shared`), never a Host folder of the user. Nothing here
@@ -15,7 +14,9 @@
 //! The rules follow `MediaProvider.java` and `AccessChecker.java` of
 //! `android-14.0.0_r75`. The function comments name the AOSP method.
 
+pub mod fuse;
 mod index;
+mod mounts;
 mod paths;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,7 @@ pub use index::{
     media_type_of, mime_of_name, Collection, Order, QueryOptions, Row, StorageError, StorageResult,
     Values, MIME_UNKNOWN, TYPE_AUDIO, TYPE_IMAGE, TYPE_VIDEO,
 };
+pub use mounts::SharedMounts;
 pub use paths::{relative, OpenedFile, PathStat};
 
 use std::collections::{HashMap, HashSet};
@@ -32,6 +34,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use acos_parcel::BinderId;
 use acos_sqlite::Database;
+
+use crate::permissions::{PermissionStore, PERMISSION_GRANTED};
 
 /// The guest path of the volume root.
 pub const GUEST_ROOT: &str = "/storage/emulated/0";
@@ -81,6 +85,34 @@ pub struct StorageCaller {
 }
 
 impl StorageCaller {
+    /// The storage grants that the packages of `uid` hold now.
+    #[must_use]
+    pub fn for_uid(store: &PermissionStore, uid: u32) -> Self {
+        let app_id = uid % 100_000;
+        if matches!(app_id, 0 | 1000 | 2000) {
+            return Self::shell();
+        }
+        let package = store.package_for_uid(uid).unwrap_or_default();
+        let granted = |permission: &str| {
+            store.check_uid_permission(uid, permission) == PERMISSION_GRANTED
+        };
+        let (target_sdk, requested_legacy) = store.storage_target(&package);
+        // `PermissionManagerService` grants READ with WRITE: they share a group
+        // and the platform declares the split permission.
+        let write_external = granted("android.permission.WRITE_EXTERNAL_STORAGE");
+        Self {
+            all_files: store.all_files_access(&package),
+            target_sdk,
+            legacy: Self::is_legacy(target_sdk, requested_legacy),
+            read_external: write_external || granted("android.permission.READ_EXTERNAL_STORAGE"),
+            write_external,
+            images: granted("android.permission.READ_MEDIA_IMAGES"),
+            video: granted("android.permission.READ_MEDIA_VIDEO"),
+            audio: granted("android.permission.READ_MEDIA_AUDIO"),
+            package,
+        }
+    }
+
     /// The agent on the Host, with the rights of `adb shell`.
     #[must_use]
     pub fn shell() -> Self {
@@ -126,7 +158,7 @@ impl StorageCaller {
     }
 
     /// Whether this caller may change a file with this owner.
-    fn can_write(&self, owner: Option<&str>) -> bool {
+    pub(crate) fn can_write(&self, owner: Option<&str>) -> bool {
         self.bypass(true) || self.owns(owner)
     }
 

@@ -79,6 +79,10 @@ public class MainActivity extends Activity {
                 probeAudio();
             }
         });
+        findViewById(R.id.btn_paths_own).setOnClickListener(
+                view -> report(new PathProbe(getContentResolver()).own()));
+        findViewById(R.id.btn_paths_other).setOnClickListener(
+                view -> report(new PathProbe(getContentResolver()).other()));
         Log.i(TAG, "ACOSSTORAGE ready package=" + getPackageName());
     }
 
@@ -88,6 +92,11 @@ public class MainActivity extends Activity {
         boolean manager = Environment.isExternalStorageManager();
         managerState.setText("manager=" + manager);
         Log.i(TAG, "ACOSSTORAGE resume manager=" + manager + " package=" + getPackageName());
+    }
+
+    private void report(String result) {
+        Log.i(TAG, "ACOSSTORAGE paths " + result);
+        status.setText(result);
     }
 
     private void roundtrip() {

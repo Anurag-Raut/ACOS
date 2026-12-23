@@ -57,6 +57,8 @@ use crate::error::{Result, ServiceError};
 use crate::host::{CallResult, ServiceObject};
 use crate::value::Value;
 
+const OP_LEGACY_STORAGE: i32 = 87;
+const OP_MANAGE_EXTERNAL_STORAGE: i32 = 92;
 /// `AppOpsManager.MODE_ALLOWED`.
 pub const MODE_ALLOWED: i32 = 0;
 /// `AppOpsManager.MODE_IGNORED`.
@@ -825,15 +827,24 @@ impl AppOpsService {
         uid: i32,
         store: Option<&crate::permissions::PermissionStore>,
     ) -> i32 {
-        if code == 92 {
-            let permission = "android.permission.MANAGE_EXTERNAL_STORAGE";
+        if matches!(code, OP_LEGACY_STORAGE | OP_MANAGE_EXTERNAL_STORAGE) {
             let granted = match store {
-                Some(store) => store.entry(permission).is_some_and(|entry| entry.granted),
-                None => self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .legacy_granted(permission),
+                Some(store) => {
+                    let caller = crate::shared_storage::StorageCaller::for_uid(store, uid as u32);
+                    if code == OP_LEGACY_STORAGE {
+                        caller.legacy
+                    } else {
+                        caller.all_files
+                    }
+                }
+                None => {
+                    code == OP_MANAGE_EXTERNAL_STORAGE
+                        && self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .legacy_granted(crate::permissions::MANAGE_EXTERNAL_STORAGE)
+                }
             };
             return if granted { MODE_ALLOWED } else { MODE_ERRORED };
         }
@@ -900,6 +911,13 @@ fn caller_may_act_for(uid: i32, store: &crate::permissions::PermissionStore) -> 
     }
     store.check_uid_permission(caller, "android.permission.UPDATE_APP_OPS_STATS")
         == crate::permissions::PERMISSION_GRANTED
+}
+
+/// `MANAGE_APP_OPS_MODES` is a signature permission: the system, the shell and
+/// the Settings app hold it. An app cannot give itself all-files access.
+fn may_manage_modes(caller: u32, store: &crate::permissions::PermissionStore) -> bool {
+    matches!(caller % 100_000, 0 | 1000 | 2000)
+        || store.package_for_uid(caller).as_deref() == Some("com.android.settings")
 }
 
 /// Validate the requested package against the published UID table. Root and
@@ -1401,79 +1419,47 @@ impl ServiceObject for AppOpsService {
                     ],
                 ))]
             }
-            "setMode" => {
+            "setMode" | "setUidMode" => {
                 let code = int_arg(args, 0);
                 let uid = int_arg(args, 1);
-                let package = str_arg(args, 2);
-                let mode = int_arg(args, 3);
-                self.state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .mode_changes
-                    .push((code, uid, mode, package.clone()));
-                if code != 92 {
+                let (named, mode) = if method.name == "setMode" {
+                    (Some(str_arg(args, 2)), int_arg(args, 3))
+                } else {
+                    (None, int_arg(args, 2))
+                };
+                if code != OP_MANAGE_EXTERNAL_STORAGE {
                     return Err(unsupported(interface, method));
                 }
-                if let Some(store) = &self.store {
-                    let mut store = store
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let permission = "android.permission.MANAGE_EXTERNAL_STORAGE";
-                    let same_package = package.is_empty()
-                        || package == store.package
-                        || store
-                            .uid_for_package(&package)
-                            .is_some_and(|owner| owner as i32 == uid);
-                    if same_package {
-                        if mode == MODE_ALLOWED {
-                            store.grant(permission);
-                        } else {
-                            store.deny(permission, false);
-                        }
-                    }
+                let Some(store) = &self.store else {
+                    return Err(unsupported(interface, method));
+                };
+                let mut store = store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let caller = acos_parcel::calling_uid();
+                if !may_manage_modes(caller, &store) {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!(
+                            "uid {caller} does not have android.permission.MANAGE_APP_OPS_MODES."
+                        ),
+                    ));
                 }
-                Vec::new()
-            }
-            "setUidMode" => {
-                let code = int_arg(args, 0);
-                let uid = int_arg(args, 1);
-                let mode = int_arg(args, 2);
-                let package = self
-                    .store
-                    .as_ref()
-                    .and_then(|store| {
-                        store
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .package_for_uid(uid as u32)
-                    })
+                let package = named
+                    .or_else(|| store.package_for_uid(uid as u32))
                     .unwrap_or_default();
+                if !package_valid_for_uid(&store, uid, &package) {
+                    return Err(ServiceError::android(
+                        crate::exception::EX_SECURITY,
+                        format!("Package {package} does not belong to {uid}"),
+                    ));
+                }
+                store.set_all_files_access(&package, mode == MODE_ALLOWED);
                 self.state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .mode_changes
-                    .push((code, uid, mode, package.clone()));
-                if code != 92 {
-                    return Err(unsupported(interface, method));
-                }
-                if let Some(store) = &self.store {
-                    let mut store = store
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let permission = "android.permission.MANAGE_EXTERNAL_STORAGE";
-                    let current = store.uid_for_package(&store.package.clone());
-                    let applies = match current {
-                        Some(owner) => owner as i32 == uid,
-                        None => store.uid_grants.is_empty(),
-                    };
-                    if applies {
-                        if mode == MODE_ALLOWED {
-                            store.grant(permission);
-                        } else {
-                            store.deny(permission, false);
-                        }
-                    }
-                }
+                    .push((code, uid, mode, package));
                 Vec::new()
             }
             _ => return Err(unsupported(interface, method)),
