@@ -235,6 +235,13 @@ pub trait ServiceObject: Send {
         Ok(false)
     }
 
+    /// Whether this object's transactions carry no interface token, as the plain
+    /// `Binder` subclasses `ParcelableListBinder` and the `ParceledListSlice`
+    /// retriever do. The host then skips the token check for this node.
+    fn tokenless(&self) -> bool {
+        false
+    }
+
     /// `IContentProvider.query`: a provider returns its rows here and the host
     /// allocates the `IBulkCursor` binder and writes the framework's
     /// `BulkCursorDescriptor` + `CursorWindow` reply.
@@ -4549,14 +4556,22 @@ impl ServiceHost {
 
         // The interface token is authoritative (it is what `enforceInterface`
         // checks). A missing token is a malformed request.
-        let descriptor = match data.peek_interface_token()? {
-            Some(d) => d,
-            None => {
-                return Err(ServiceError::BadRequest {
-                    interface: binder_descriptor,
-                    method: format!("code {code}"),
-                    detail: "missing interface token".into(),
-                })
+        let tokenless = self
+            .dynamic
+            .get(&binder.0)
+            .is_some_and(|object| object.tokenless());
+        let descriptor = if tokenless {
+            binder_descriptor
+        } else {
+            match data.peek_interface_token()? {
+                Some(d) => d,
+                None => {
+                    return Err(ServiceError::BadRequest {
+                        interface: binder_descriptor,
+                        method: format!("code {code}"),
+                        detail: "missing interface token".into(),
+                    })
+                }
             }
         };
 
@@ -4585,7 +4600,9 @@ impl ServiceHost {
         // hand-written `Binder` subclass in the framework. Its transactions are
         // answered by the object itself, in the framework's own reply shape.
         if self.dynamic.contains_key(&binder.0) {
-            data.enforce_interface(&descriptor)?;
+            if !tokenless {
+                data.enforce_interface(&descriptor)?;
+            }
             if descriptor == "android.content.IContentProvider" && code == 1 {
                 let cursor = {
                     let object = self.dynamic.get_mut(&binder.0).expect("checked above");

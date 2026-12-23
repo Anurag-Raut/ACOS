@@ -2383,6 +2383,14 @@ impl PlayerTracker {
         self.players.get(&piid)
     }
 
+    /// Whether a player of `uid` is started (`AudioPlayerStateMonitor`).
+    #[must_use]
+    pub fn uid_is_playing(&self, uid: u32) -> bool {
+        self.players
+            .values()
+            .any(|player| player.owner_uid == uid && player.state == PLAYER_STATE_STARTED)
+    }
+
     fn owned_mut(
         &mut self,
         piid: i32,
@@ -3758,6 +3766,77 @@ impl ServiceObject for VirtualDeviceService {
         }
         let reply = match method.name.as_str() {
             "getDeviceIdForDisplayId" => vec![Value::Int(0)],
+            _ => {
+                return Err(ServiceError::UnsupportedAndroidApi {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: method.name.clone(),
+                })
+            }
+        };
+        Ok(CallResult {
+            reply,
+            deliveries: Vec::new(),
+        })
+    }
+}
+
+/// `IMediaRouterService` of a device whose only output is the built-in speaker.
+///
+/// `MediaRouter` builds the speaker route in the app from `IAudioService`. The
+/// service only knows global routes of route providers, and there are none.
+/// AOSP gives the global state only to a client that holds the signature
+/// permission `CONFIGURE_WIFI_DISPLAY`, so an app reads null. An app can make a
+/// discovery request or select its own route, and neither has an effect outside
+/// its process (`MediaRouterService.setSelectedRouteLocked`, not trusted).
+/// `MediaRouter2` and the volume of a global route are refused.
+pub struct MediaRouterService {
+    pms: Arc<Mutex<crate::pms::PmsState>>,
+    audio: Arc<Mutex<AudioState>>,
+}
+
+impl MediaRouterService {
+    /// A router over the package table and the shared audio state.
+    #[must_use]
+    pub fn new(pms: Arc<Mutex<crate::pms::PmsState>>, audio: Arc<Mutex<AudioState>>) -> Self {
+        Self { pms, audio }
+    }
+}
+
+impl ServiceObject for MediaRouterService {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &MethodInfo,
+        args: &[Value],
+    ) -> Result<CallResult> {
+        let reply = match method.name.as_str() {
+            "registerClientAsUser" => {
+                if args.first().and_then(Value::as_binder).is_none() {
+                    return Err(ServiceError::BadRequest {
+                        interface: interface.to_string(),
+                        method: method.name.clone(),
+                        detail: "client must not be null".into(),
+                    });
+                }
+                let package = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                if !crate::extras::caller_owns_package(Some(&self.pms), package) {
+                    return Err(ServiceError::Android {
+                        code: crate::exception::EX_SECURITY,
+                        message: "packageName must match the calling uid".into(),
+                    });
+                }
+                Vec::new()
+            }
+            "unregisterClient" | "setDiscoveryRequest" | "setSelectedRoute" => Vec::new(),
+            "getState" => vec![Value::TypedObject(Parcelable::Null)],
+            "isPlaybackActive" => vec![Value::Bool(
+                self.audio
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .players
+                    .uid_is_playing(acos_parcel::calling_uid()),
+            )],
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
                     interface: interface.to_string(),

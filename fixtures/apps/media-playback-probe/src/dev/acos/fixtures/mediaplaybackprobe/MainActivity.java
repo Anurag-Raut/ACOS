@@ -20,6 +20,7 @@ import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaPlayer;
+import android.media.MediaRouter;
 import android.media.SoundPool;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -286,6 +287,13 @@ public final class MainActivity extends Activity {
                 reqFocusRes = "err:" + t.getClass().getSimpleName() + ":" + t.getMessage();
             }
 
+            MediaRouter router = (MediaRouter) getSystemService(Context.MEDIA_ROUTER_SERVICE);
+            MediaRouter.RouteInfo route =
+                    router.getSelectedRoute(MediaRouter.ROUTE_TYPE_LIVE_AUDIO);
+            log("ROUTER routes=" + router.getRouteCount()
+                    + " default=" + (route == router.getDefaultRoute())
+                    + " playback=" + route.getPlaybackType()
+                    + " vol=" + route.getVolume() + "/" + route.getVolumeMax());
             log("AUDIO mode=" + mode
                     + " music=" + music
                     + " fixed=" + fixed

@@ -2309,6 +2309,14 @@ pub static SPECS: &[ParcelableSpec] = &[
         fields: &[FieldOp::Bundle, FieldOp::Int],
         verification: Verification::Full,
     },
+    ParcelableSpec {
+        class: "android.media.session.MediaSession$Token",
+        fields: &[
+            FieldOp::Int,    // mUid
+            FieldOp::Binder, // mBinder (ISessionController)
+        ],
+        verification: Verification::Full,
+    },
     // `PlaybackState.writeToParcel` (image order: state, position, speed,
     // updateTime, bufferedPosition, actions, customActions, activeItemId,
     // errorMessage, extras).
@@ -6143,7 +6151,50 @@ const CLIP_DATA_PARCEL_CLASS: &str = "android.content.ClipData";
 const CLIP_ITEM_CLASS: &str = "android.content.ClipData$Item";
 const URI_CLASS: &str = "android.net.Uri";
 
-fn read_bitmap(parcel: &mut Parcel) -> Result<Parcelable> {
+const BITMAP_BLOB_IN_PLACE: i32 = 0;
+const BITMAP_BLOB_ASHMEM: i32 = 1;
+/// `RecordingCanvas.MAX_BITMAP_SIZE`: Android refuses to draw a larger bitmap.
+const MAX_BITMAP_BYTES: usize = 100 * 1024 * 1024;
+
+/// Copy the pixels of a `Bitmap` that the sender put in shared memory
+/// (`writeBlobFromFd` in `Bitmap.cpp`: size, then a `ParcelFileDescriptor`).
+fn read_ashmem_blob(parcel: &mut Parcel) -> Result<Vec<u8>> {
+    let size = usize::try_from(parcel.read_int32()?)
+        .ok()
+        .filter(|size| *size <= MAX_BITMAP_BYTES)
+        .ok_or_else(|| bad("Bitmap ashmem blob size is out of range"))?;
+    if parcel.read_int32()? != 1 || parcel.read_int32()? != 0 {
+        return Err(bad("Bitmap ashmem blob without a plain ParcelFileDescriptor"));
+    }
+    let fd = parcel
+        .read_file_descriptor()?
+        .and_then(|raw| parcel.borrowed_file_descriptor(raw))
+        .ok_or_else(|| bad("Bitmap ashmem blob without a descriptor"))?;
+    let file = std::fs::File::from(acos_parcel::ParcelFd::dup(fd)?.into_owned());
+    let unreadable = |error: std::io::Error| bad(format!("Bitmap ashmem blob: {error}"));
+    if file.metadata().map_err(unreadable)?.len() < size as u64 {
+        return Err(bad("Bitmap ashmem blob is smaller than its size"));
+    }
+    let mut pixels = vec![0; size];
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut pixels, 0).map_err(unreadable)?;
+    Ok(pixels)
+}
+
+fn write_ashmem_blob(parcel: &mut Parcel, pixels: &[u8]) -> Result<()> {
+    let size = i32::try_from(pixels.len()).map_err(|_| bad("Bitmap is too large"))?;
+    let memfd = acos_parcel::ParcelFd::memfd("bitmap")?;
+    let file = std::fs::File::from(acos_parcel::ParcelFd::dup(memfd.as_fd())?.into_owned());
+    std::os::unix::fs::FileExt::write_all_at(&file, pixels, 0)
+        .map_err(|error| bad(format!("Bitmap ashmem blob: {error}")))?;
+    parcel.write_int32(BITMAP_BLOB_ASHMEM);
+    parcel.write_int32(size);
+    parcel.write_int32(1);
+    parcel.write_int32(0);
+    parcel.write_file_descriptor(memfd.as_fd())?;
+    Ok(())
+}
+
+pub(crate) fn read_bitmap(parcel: &mut Parcel) -> Result<Parcelable> {
     let mutable = parcel.read_int32()?;
     let color_type = parcel.read_int32()?;
     let alpha_type = parcel.read_int32()?;
@@ -6153,10 +6204,11 @@ fn read_bitmap(parcel: &mut Parcel) -> Result<Parcelable> {
     let row_bytes = parcel.read_int32()?;
     let density = parcel.read_int32()?;
     let blob_kind = parcel.read_int32()?;
-    if blob_kind != 0 {
-        return Err(unsupported("android.graphics.Bitmap ashmem blob"));
-    }
-    let blob = parcel.read_byte_array()?;
+    let blob = match blob_kind {
+        BITMAP_BLOB_IN_PLACE => parcel.read_byte_array()?,
+        BITMAP_BLOB_ASHMEM => Some(read_ashmem_blob(parcel)?),
+        other => return Err(bad(format!("Bitmap blob type {other}"))),
+    };
     let gainmap = parcel.read_int32()?;
     if gainmap != 0 {
         return Err(unsupported("android.graphics.Bitmap with a gainmap"));
@@ -6194,12 +6246,18 @@ fn write_bitmap(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     parcel.write_int32(expect_int(&values[5])?);
     parcel.write_int32(expect_int(&values[6])?);
     parcel.write_int32(expect_int(&values[7])?);
-    let kind = expect_int(&values[8])?;
-    if kind != 0 {
-        return Err(unsupported("android.graphics.Bitmap ashmem blob"));
+    let blob = expect_byte_array(&values[9])?;
+    match expect_int(&values[8])? {
+        BITMAP_BLOB_IN_PLACE => {
+            parcel.write_int32(BITMAP_BLOB_IN_PLACE);
+            parcel.write_byte_array(blob)?;
+        }
+        BITMAP_BLOB_ASHMEM => {
+            let blob = blob.ok_or_else(|| bad("Bitmap ashmem blob without pixels"))?;
+            write_ashmem_blob(parcel, blob)?;
+        }
+        other => return Err(bad(format!("Bitmap blob type {other}"))),
     }
-    parcel.write_int32(kind);
-    parcel.write_byte_array(expect_byte_array(&values[9])?)?;
     let gainmap = expect_int(&values[10])?;
     if gainmap != 0 {
         return Err(unsupported("android.graphics.Bitmap with a gainmap"));

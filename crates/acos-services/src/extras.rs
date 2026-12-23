@@ -214,7 +214,7 @@ fn parse_app_storage_path(raw: &str) -> std::result::Result<(String, Vec<String>
 ///
 /// Root/system uids get no implicit authority: the caller must have a valid
 /// nonzero verified uid that the package manager maps to `package` in user 0.
-fn caller_owns_package(pms: Option<&Arc<Mutex<PmsState>>>, package: &str) -> bool {
+pub(crate) fn caller_owns_package(pms: Option<&Arc<Mutex<PmsState>>>, package: &str) -> bool {
     let Some(pms) = pms else {
         return false;
     };

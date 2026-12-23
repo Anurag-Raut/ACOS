@@ -1897,19 +1897,21 @@ fn round_trip(class: &str, value: &Parcelable) -> Parcelable {
 }
 
 #[test]
-fn bitmap_payload_round_trips_and_refuses_ashmem() {
+fn bitmap_payload_round_trips_in_place_and_in_shared_memory() {
     let bitmap = bitmap_payload();
     assert_eq!(round_trip("android.graphics.Bitmap", &bitmap), bitmap);
 
     let fields = bitmap.fields().expect("ordered").to_vec();
     let mut ashmem = fields;
     ashmem[8] = Value::Int(1);
+    let ashmem = Parcelable::ordered("android.graphics.Bitmap", ashmem);
     let mut parcel = acos_parcel::Parcel::new();
-    assert!(parcelable::write_payload(
-        &mut parcel,
-        &Parcelable::ordered("android.graphics.Bitmap", ashmem)
-    )
-    .is_err());
+    parcelable::write_payload(&mut parcel, &ashmem).expect("write ashmem bitmap");
+    assert_eq!(parcel.owned_file_descriptors().len(), 1);
+    parcel.set_data_position(0);
+    let decoded = parcelable::read_payload("android.graphics.Bitmap", &mut parcel)
+        .expect("read ashmem bitmap");
+    assert_eq!(decoded, ashmem);
 
     let mut raw = acos_parcel::Parcel::new();
     raw.write_int32(1);
@@ -2199,5 +2201,30 @@ fn size_configuration_buckets_flags_guard_the_arrays() {
     assert!(
         parcelable::write_payload(&mut parcel, &inconsistent).is_err(),
         "a clear array flag with an array must fail"
+    );
+}
+
+/// `Notification.MediaStyle` puts the session token in the extras of the
+/// notification that `Service.startForeground` sends.
+#[test]
+fn a_media_session_token_in_a_bundle_round_trips() {
+    let mut extras = Bundle::new();
+    extras.put(
+        "android.mediaSession",
+        Value::Parcelable(Parcelable::ordered(
+            "android.media.session.MediaSession$Token",
+            vec![
+                Value::Int(10_401),
+                Value::Binder(Some(acos_parcel::BinderId(31))),
+            ],
+        )),
+    );
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_bundle(&mut parcel, Some(&extras)).expect("write extras");
+    parcel.set_data_position(0);
+    let decoded = parcelable::read_bundle(&mut parcel).expect("read extras");
+    assert_eq!(
+        decoded.expect("a bundle").get("android.mediaSession"),
+        extras.get("android.mediaSession")
     );
 }

@@ -34,42 +34,40 @@
 //! (decoded with the `MediaMetadata` codec; **kept as the framework's own bytes**
 //! and replayed to a controller), `setPlaybackState` (the same), `setQueueTitle`
 //! and `setExtras` (kept as the framework's own bytes and replayed to a
-//! controller), `setRatingType`, `getController`, `destroySession`.
+//! controller), `setQueue`/`resetQueue` (each item kept as the framework's own
+//! bytes), `setRatingType`, `getController`, `destroySession`.
 //! `setMediaButtonReceiver`, `setMediaButtonBroadcastReceiver`,
-//! `sendEvent`, `setPlaybackToLocal/Remote`, `setCurrentVolume` and
-//! `resetQueue` are accepted and listed under `ignored` in `state` — ACOS has
+//! `sendEvent`, `setPlaybackToLocal/Remote` and `setCurrentVolume` are
+//! accepted and listed under `ignored` in `state` — ACOS has
 //! no media-key router or volume UI to give them meaning.
 //! `setLaunchPendingIntent` stores the `PendingIntent`'s `IIntentSender` binder
 //! with a host strong reference (`null` clears it); a non-null `PendingIntent`
 //! without a sender binder is malformed.
 //!
 //! `ISessionController` (one node per session): `getPlaybackState`,
-//! `getMetadata`, `getQueue` (null: queue items are not modelled),
+//! `getMetadata`, `getQueue`,
 //! `getQueueTitle`, `getExtras`, `getSessionInfo`, `getLaunchPendingIntent`
 //! (the stored sender binder or null), `getPackageName`, `getTag`, `getFlags`,
 //! `getRatingType`, `registerCallback`/`unregisterCallback` (a registered
 //! `ISessionControllerCallback` is told `onPlaybackStateChanged`,
-//! `onMetadataChanged`, `onQueueTitleChanged`, `onExtrasChanged`,
+//! `onMetadataChanged`, `onQueueChanged`, `onQueueTitleChanged`, `onExtrasChanged`,
 //! `onSessionDestroyed`), and the transport methods (`play`, `pause`, `stop`,
 //! `next`, `previous`, `fastForward`, `rewind`, `seekTo`, `skipToQueueItem`,
 //! `prepare`, `sendCustomAction`), which a `MediaController` in any app calls
 //! and which are forwarded to the session's `ISessionCallback`.
 //!
-//! Everything else (queue items, `getSessions`, `addSessionsListener`,
+//! Everything else (`getSessions`, `addSessionsListener`,
 //! media key dispatch, remote sessions) answers a structured
-//! `UNSUPPORTED_ANDROID_API` naming the method. `media_router` is served by this
-//! module only to **say so**: every call is a structured
-//! `UNSUPPORTED_ANDROID_API` (the same answer the unattached tombstone gives,
-//! kept so attaching the sessions module does not turn `MediaRouter` into a
-//! null-binder NPE).
+//! `UNSUPPORTED_ANDROID_API` naming the method. `media_router` belongs to `core`
+//! ([`crate::misc::MediaRouterService`]).
 //!
 //! # Limits that matter
 //!
-//! * A `MediaMetadata` bundle that holds a value the host cannot decode (album
-//!   art `Bitmap`: an ashmem-backed parcelable) is accepted by `setMetadata` —
-//!   the app must not crash — but is recorded as `unreadable` with the reason,
-//!   and a controller's `getMetadata` then answers a structured error instead of
-//!   an invented value.
+//! * Album art in shared memory is kept as its file descriptor and goes to a
+//!   controller unchanged. A `MediaMetadata` bundle that holds a value the host
+//!   cannot decode is accepted by `setMetadata` (the app must not crash), but is
+//!   recorded as `unreadable` with the reason, and a controller's `getMetadata`
+//!   then answers a structured error instead of an invented value.
 //! * The command source is `dev.acos.agent` (pid 0, uid 2000): the caller
 //!   `MediaSession.Callback` sees through `getCurrentControllerInfo()`.
 //!
@@ -102,12 +100,15 @@ pub const MODULE_ID: &str = "media.session";
 pub const MANAGER_NAME: &str = "media_session";
 /// `ISessionManager`.
 pub const MANAGER_DESCRIPTOR: &str = "android.media.session.ISessionManager";
-/// `ServiceManager` name of the (unimplemented) router.
-pub const ROUTER_NAME: &str = "media_router";
-/// `IMediaRouterService`.
-pub const ROUTER_DESCRIPTOR: &str = "android.media.IMediaRouterService";
 /// `ISession`.
 pub const SESSION_DESCRIPTOR: &str = "android.media.session.ISession";
+/// `ParcelableListBinder`, the receiver of `MediaSession.setQueue`.
+const QUEUE_RECEIVER_DESCRIPTOR: &str = "android.media.session.ParcelableListBinder";
+/// The retriever binder of a `ParceledListSlice`.
+const QUEUE_RETRIEVER_DESCRIPTOR: &str = "android.content.pm.BaseParceledListSlice";
+const QUEUE_ITEM_CLASS: &str = "android.media.session.MediaSession$QueueItem";
+/// `IBinder.getSuggestedMaxIpcSizeBytes()`.
+const MAX_SLICE_BYTES: usize = 64 * 1024;
 /// `ISessionController`.
 pub const CONTROLLER_DESCRIPTOR: &str = "android.media.session.ISessionController";
 /// `ISessionCallback` (the app's `MediaSession.CallbackStub`).
@@ -153,15 +154,73 @@ pub fn playback_state_name(state: i32) -> &'static str {
     }
 }
 
+/// The bytes of a parcelable as the app wrote them, with the file descriptors in
+/// them (the shared memory of an artwork `Bitmap`), so that a replay is complete.
+#[derive(Debug, Clone)]
+struct RawParcelable {
+    bytes: Vec<u8>,
+    fds: Vec<(usize, Arc<acos_parcel::ParcelFd>)>,
+}
+
+impl RawParcelable {
+    /// Keep the bytes from `start` to the current position of `data`.
+    fn since(data: &mut acos_parcel::Parcel, start: usize) -> Result<Self> {
+        let end = data.data_position();
+        let offsets: Vec<usize> = data
+            .objects()
+            .iter()
+            .copied()
+            .filter(|offset| (start..end).contains(offset))
+            .collect();
+        let mut fds = Vec::new();
+        for offset in offsets {
+            data.set_data_position(offset);
+            let Ok(Some(raw)) = data.read_file_descriptor() else {
+                continue;
+            };
+            if let Some(fd) = data.borrowed_file_descriptor(raw) {
+                fds.push((offset - start, Arc::new(acos_parcel::ParcelFd::dup(fd)?)));
+            }
+        }
+        data.set_data_position(end);
+        Ok(Self {
+            bytes: data.marshall()[start..end].to_vec(),
+            fds,
+        })
+    }
+
+    fn write(&self, out: &mut acos_parcel::Parcel) -> Result<()> {
+        let mut written = 0;
+        for (offset, fd) in &self.fds {
+            out.write_raw_bytes(&self.bytes[written..*offset]);
+            let before = out.data_position();
+            out.write_file_descriptor(fd.as_fd())?;
+            written = offset + (out.data_position() - before);
+        }
+        out.write_raw_bytes(&self.bytes[written..]);
+        Ok(())
+    }
+}
+
 /// One `setMetadata`/`setPlaybackState` value: the framework's own bytes (replayed
 /// to a controller) and what the host could read of them.
 #[derive(Debug, Clone)]
 struct Stored {
     /// The parcelable payload exactly as the app's `writeToParcel` produced it;
     /// `None` when the host could not decode it (see `reason`).
-    raw: Option<Vec<u8>>,
+    raw: Option<RawParcelable>,
     summary: Value,
     reason: Option<String>,
+}
+
+/// The play queue an app published with `MediaSession.setQueue`. Each item is the
+/// `writeToParcel` bytes of a `QueueItem`, replayed to a controller unchanged.
+#[derive(Debug, Clone, Default)]
+struct Queue {
+    items: Vec<RawParcelable>,
+    titles: Vec<Value>,
+    /// Why the host could not read an item; the queue then has no items.
+    unreadable: Option<String>,
 }
 
 /// One live `MediaSession`.
@@ -182,6 +241,7 @@ struct SessionRecord {
     launch_pending_intent: Option<u64>,
     metadata: Option<Stored>,
     playback: Option<Stored>,
+    queue: Option<Queue>,
     queue_title: Option<Stored>,
     extras: Option<Stored>,
     session_info: Option<Stored>,
@@ -252,6 +312,10 @@ fn session_json(session: &SessionRecord) -> Value {
         "rating_type": session.rating_type,
         "playback": session.playback.as_ref().map(|stored| &stored.summary),
         "metadata": session.metadata.as_ref().map(|stored| &stored.summary),
+        "queue": session.queue.as_ref().map(|queue| match &queue.unreadable {
+            Some(reason) => json!({"unreadable": reason}),
+            None => json!({"size": queue.items.len(), "titles": queue.titles}),
+        }),
         "queue_title": session.queue_title.as_ref().map(|stored| &stored.summary),
         "extras": session.extras.as_ref().map(|stored| &stored.summary),
         "session_info": session.session_info.as_ref().map(|stored| &stored.summary),
@@ -462,10 +526,9 @@ fn read_typed(data: &mut acos_parcel::Parcel, class: &str) -> Result<Option<Stor
     }
     let start = data.data_position();
     let parsed = parcelable::read_payload(class, data);
-    let end = data.data_position();
     Ok(Some(match parsed {
         Ok(parcelable) => {
-            let raw = data.marshall().get(start..end).map(<[u8]>::to_vec);
+            let raw = Some(RawParcelable::since(data, start)?);
             let summary = summarize(class, &parcelable);
             Stored {
                 raw,
@@ -495,10 +558,9 @@ fn read_optional_bundle(
         1 => {
             let start = data.data_position();
             let parsed = parcelable::read_bundle(data);
-            let end = data.data_position();
             Ok(Some(match parsed {
                 Ok(bundle) => Stored {
-                    raw: data.marshall().get(start..end).map(<[u8]>::to_vec),
+                    raw: Some(RawParcelable::since(data, start)?),
                     summary: bundle.as_ref().map_or(Value::Null, bundle_summary),
                     reason: None,
                 },
@@ -531,10 +593,9 @@ fn read_optional_char_sequence(
         1 => {
             let start = data.data_position();
             let parsed = crate::ime_wire::read_char_sequence(data);
-            let end = data.data_position();
             Ok(Some(match parsed {
                 Ok(text) => Stored {
-                    raw: data.marshall().get(start..end).map(<[u8]>::to_vec),
+                    raw: Some(RawParcelable::since(data, start)?),
                     summary: json!(text),
                     reason: None,
                 },
@@ -646,12 +707,12 @@ fn controller_callback_delivery(
     target: u64,
     code: u32,
     method: &str,
-    body: impl FnOnce(&mut acos_parcel::Parcel),
+    body: impl FnOnce(&mut acos_parcel::Parcel) -> Result<()>,
 ) -> Option<PendingDelivery> {
     let mut data = acos_parcel::Parcel::new();
     data.write_interface_token(CONTROLLER_CALLBACK_DESCRIPTOR)
         .ok()?;
-    body(&mut data);
+    body(&mut data).ok()?;
     Some(PendingDelivery {
         target: acos_parcel::BinderId(target),
         interface: CONTROLLER_CALLBACK_DESCRIPTOR.to_string(),
@@ -805,15 +866,11 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "media sessions: stub (record what apps publish) / scripted (agent play, pause, next, seek reach MediaSession.Callback); volume keys adjust the shared audio stream and broadcast through IAudioService; no queue, media-key routing, remote sessions or router",
+        summary: "media sessions: stub (record what apps publish) / scripted (agent play, pause, next, seek reach MediaSession.Callback); volume keys adjust the shared audio stream and broadcast through IAudioService; no media-key routing or remote sessions",
         services: &[
             ServiceProvide {
                 name: MANAGER_NAME,
                 descriptor: MANAGER_DESCRIPTOR,
-            },
-            ServiceProvide {
-                name: ROUTER_NAME,
-                descriptor: ROUTER_DESCRIPTOR,
             },
         ],
         replaces: &[],
@@ -869,43 +926,6 @@ impl Default for MediaSessionModule {
 // ---------------------------------------------------------------------------
 // The nodes
 // ---------------------------------------------------------------------------
-
-/// `IMediaRouterService`: every call says it is not modelled.
-struct RouterService;
-
-impl ServiceObject for RouterService {
-    fn call(
-        &mut self,
-        interface: &str,
-        method: &acos_aidl::MethodInfo,
-        _args: &[crate::value::Value],
-    ) -> Result<crate::host::CallResult> {
-        Err(ServiceError::UnsupportedAndroidApi {
-            interface: interface.to_string(),
-            code: method.code,
-            method: format!(
-                "{MODULE_ID}: {} (media_router is not modelled; the module serves sessions only)",
-                method.name
-            ),
-        })
-    }
-
-    fn raw_transact(
-        &mut self,
-        interface: &str,
-        code: u32,
-        _data: &mut acos_parcel::Parcel,
-        _reply: &mut acos_parcel::Parcel,
-    ) -> Result<bool> {
-        Err(ServiceError::UnsupportedAndroidApi {
-            interface: interface.to_string(),
-            code,
-            method: format!(
-                "{MODULE_ID}: media_router is not modelled; the module serves sessions only"
-            ),
-        })
-    }
-}
 
 struct ManagerService {
     state: Arc<Mutex<MediaState>>,
@@ -1149,6 +1169,7 @@ impl ServiceObject for ManagerService {
                     Box::new(SessionNode {
                         state: Arc::clone(&self.state),
                         id: session_id,
+                        nodes: self.nodes.clone(),
                         queued: Vec::new(),
                     }),
                 );
@@ -1157,6 +1178,7 @@ impl ServiceObject for ManagerService {
                     Box::new(ControllerNode {
                         state: Arc::clone(&self.state),
                         id: session_id,
+                        nodes: self.nodes.clone(),
                         queued: Vec::new(),
                     }),
                 );
@@ -1179,6 +1201,7 @@ impl ServiceObject for ManagerService {
                         launch_pending_intent: None,
                         metadata: None,
                         playback: None,
+                        queue: None,
                         queue_title: None,
                         extras: None,
                         session_info,
@@ -1245,7 +1268,7 @@ fn controller_updates(
             let raw = raw.clone();
             controller_callback_delivery(*callback, code, method, move |data| {
                 data.write_int32(1);
-                data.write_raw_bytes(&raw);
+                raw.write(data)
             })
         })
         .collect()
@@ -1277,10 +1300,11 @@ fn controller_optional_updates(
                 match &payload {
                     None => {
                         data.write_int32(0);
+                        Ok(())
                     }
                     Some(raw) => {
                         data.write_int32(1);
-                        data.write_raw_bytes(raw);
+                        raw.write(data)
                     }
                 }
             })
@@ -1305,7 +1329,7 @@ fn write_optional_stored_reply(
         Some(Stored { raw: Some(raw), .. }) => {
             write_no_exception(reply);
             reply.write_int32(1);
-            reply.write_raw_bytes(&raw);
+            raw.write(reply)?;
         }
         Some(Stored { reason, .. }) => {
             return Err(ServiceError::UnsupportedAndroidApi {
@@ -1324,6 +1348,7 @@ fn write_optional_stored_reply(
 struct SessionNode {
     state: Arc<Mutex<MediaState>>,
     id: u32,
+    nodes: NodeRegistrar,
     queued: Vec<PendingDelivery>,
 }
 
@@ -1489,7 +1514,7 @@ impl ServiceObject for SessionNode {
                                 *callback,
                                 2,
                                 "onSessionDestroyed",
-                                |_| {},
+                                |_| Ok(()),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -1514,7 +1539,33 @@ impl ServiceObject for SessionNode {
                 })?;
                 self.queued.extend(deliveries);
             }
-            11 => with_session(&self.state, self.id, interface, ignored("resetQueue"))?,
+            // void resetQueue()
+            11 => {
+                let deliveries = with_session(&self.state, self.id, interface, |session, _| {
+                    session.queue = None;
+                    queue_updates(session, &self.nodes)
+                })?;
+                self.queued.extend(deliveries);
+            }
+            // IBinder getBinderForSetQueue()
+            12 => {
+                with_session(&self.state, self.id, interface, |_, _| ())?;
+                let receiver = self.nodes.register(
+                    QUEUE_RECEIVER_DESCRIPTOR,
+                    Box::new(QueueReceiver {
+                        state: Arc::clone(&self.state),
+                        id: self.id,
+                        nodes: self.nodes.clone(),
+                        expected: None,
+                        queue: Queue::default(),
+                        done: false,
+                        queued: Vec::new(),
+                    }),
+                );
+                write_no_exception(reply);
+                reply.write_strong_binder(receiver);
+                return Ok(true);
+            }
             // void setQueueTitle(CharSequence title)
             13 => {
                 let title = read_optional_char_sequence(data, interface, "setQueueTitle")?;
@@ -1570,9 +1621,253 @@ impl ServiceObject for SessionNode {
     }
 }
 
+/// Read one `writeParcelable` of a `MediaSession.QueueItem` and return its title.
+/// The caller keeps the bytes; this only finds where the item ends.
+fn read_queue_item(data: &mut acos_parcel::Parcel) -> Result<Option<String>> {
+    let bad = |detail: String| ServiceError::BadRequest {
+        interface: SESSION_DESCRIPTOR.to_string(),
+        method: "setQueue".to_string(),
+        detail,
+    };
+    let read_uri = |data: &mut acos_parcel::Parcel| -> Result<()> {
+        if let Some(class) = data.read_string16()? {
+            if !class.starts_with("android.net.Uri$") {
+                return Err(bad(format!("expected a Uri, got {class}")));
+            }
+            parcelable::read_payload("android.net.Uri", data)?;
+        }
+        Ok(())
+    };
+    let _media_id = data.read_string16()?;
+    let title = crate::ime_wire::read_char_sequence(data)?;
+    let _subtitle = crate::ime_wire::read_char_sequence(data)?;
+    let _description = crate::ime_wire::read_char_sequence(data)?;
+    if let Some(class) = data.read_string16()? {
+        if class != parcelable::BITMAP_CLASS {
+            return Err(bad(format!("expected a Bitmap, got {class}")));
+        }
+        parcelable::read_bitmap(data)?;
+    }
+    read_uri(data)?;
+    parcelable::read_bundle(data)?;
+    read_uri(data)?;
+    data.read_int64()?;
+    Ok(title)
+}
+
+/// Write a nullable `ParceledListSlice<QueueItem>`. Items after the first
+/// `MAX_SLICE_BYTES` stay on the host, and the reader fetches them from the
+/// retriever binder in the slice.
+fn write_queue(
+    out: &mut acos_parcel::Parcel,
+    queue: Option<&Queue>,
+    nodes: &NodeRegistrar,
+) -> Result<()> {
+    let Some(queue) = queue else {
+        out.write_int32(0);
+        return Ok(());
+    };
+    out.write_int32(1);
+    out.write_int32(i32::try_from(queue.items.len()).unwrap_or(i32::MAX));
+    if queue.items.is_empty() {
+        return Ok(());
+    }
+    let _ = out.write_string16(QUEUE_ITEM_CLASS);
+    let next = write_queue_items(out, &queue.items, 0)?;
+    if next < queue.items.len() {
+        let retriever = nodes.register(
+            QUEUE_RETRIEVER_DESCRIPTOR,
+            Box::new(QueueRetriever {
+                items: queue.items.clone(),
+                done: false,
+            }),
+        );
+        out.write_strong_binder(retriever);
+    }
+    Ok(())
+}
+
+/// Write items from `start` until the parcel is full, then the end mark when
+/// items are left. Returns the index of the first item that was not written.
+fn write_queue_items(
+    out: &mut acos_parcel::Parcel,
+    items: &[RawParcelable],
+    start: usize,
+) -> Result<usize> {
+    let mut next = start;
+    while next < items.len() && out.data_size() < MAX_SLICE_BYTES {
+        out.write_int32(1);
+        items[next].write(out)?;
+        next += 1;
+    }
+    if next < items.len() {
+        out.write_int32(0);
+    }
+    Ok(next)
+}
+
+/// `onQueueChanged` for every controller of the session.
+fn queue_updates(session: &SessionRecord, nodes: &NodeRegistrar) -> Vec<PendingDelivery> {
+    if session
+        .queue
+        .as_ref()
+        .is_some_and(|queue| queue.unreadable.is_some())
+    {
+        return Vec::new();
+    }
+    session
+        .controller_callbacks
+        .iter()
+        .filter_map(|callback| {
+            controller_callback_delivery(*callback, 5, "onQueueChanged", |data| {
+                write_queue(data, session.queue.as_ref(), nodes)
+            })
+        })
+        .collect()
+}
+
+/// The host half of `ParcelableListBinder`: it receives the queue in one or more
+/// transactions and publishes it when the last item has arrived.
+struct QueueReceiver {
+    state: Arc<Mutex<MediaState>>,
+    id: u32,
+    nodes: NodeRegistrar,
+    expected: Option<usize>,
+    queue: Queue,
+    done: bool,
+    queued: Vec<PendingDelivery>,
+}
+
+impl QueueReceiver {
+    fn receive(&mut self, data: &mut acos_parcel::Parcel) -> Result<()> {
+        let expected = match self.expected {
+            Some(expected) => expected,
+            None => {
+                let count = usize::try_from(data.read_int32()?).unwrap_or(0);
+                *self.expected.insert(count)
+            }
+        };
+        while self.queue.items.len() < expected && data.read_int32()? != 0 {
+            match data.read_string16()? {
+                Some(class) if class == QUEUE_ITEM_CLASS => {}
+                other => return Err(rejected(format!("a queue item has the class {other:?}"))),
+            }
+            let start = data.data_position();
+            let title = read_queue_item(data)?;
+            self.queue.items.push(RawParcelable::since(data, start)?);
+            self.queue.titles.push(json!(title));
+        }
+        self.done = self.queue.items.len() >= expected;
+        Ok(())
+    }
+}
+
+impl ServiceObject for QueueReceiver {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &acos_aidl::MethodInfo,
+        _args: &[crate::value::Value],
+    ) -> Result<crate::host::CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+
+    fn tokenless(&self) -> bool {
+        true
+    }
+
+    fn finished(&self) -> bool {
+        self.done
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        std::mem::take(&mut self.queued)
+    }
+
+    fn raw_transact(
+        &mut self,
+        interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        _reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if code != 1 {
+            return Ok(false);
+        }
+        if self.queue.unreadable.is_some() {
+            return Ok(true);
+        }
+        if let Err(error) = self.receive(data) {
+            self.queue = Queue {
+                unreadable: Some(error.to_string()),
+                ..Queue::default()
+            };
+        }
+        if self.done || self.queue.unreadable.is_some() {
+            let queue = self.queue.clone();
+            let deliveries = with_session(&self.state, self.id, interface, |session, _| {
+                session.queue = Some(queue);
+                queue_updates(session, &self.nodes)
+            })?;
+            self.queued.extend(deliveries);
+        }
+        Ok(true)
+    }
+}
+
+/// The retriever of a `ParceledListSlice` that did not fit in one transaction.
+struct QueueRetriever {
+    items: Vec<RawParcelable>,
+    done: bool,
+}
+
+impl ServiceObject for QueueRetriever {
+    fn call(
+        &mut self,
+        interface: &str,
+        method: &acos_aidl::MethodInfo,
+        _args: &[crate::value::Value],
+    ) -> Result<crate::host::CallResult> {
+        Err(ServiceError::UnsupportedAndroidApi {
+            interface: interface.to_string(),
+            code: method.code,
+            method: method.name.clone(),
+        })
+    }
+
+    fn tokenless(&self) -> bool {
+        true
+    }
+
+    fn finished(&self) -> bool {
+        self.done
+    }
+
+    fn raw_transact(
+        &mut self,
+        _interface: &str,
+        code: u32,
+        data: &mut acos_parcel::Parcel,
+        reply: &mut acos_parcel::Parcel,
+    ) -> Result<bool> {
+        if code != 1 {
+            return Ok(false);
+        }
+        let start = usize::try_from(data.read_int32()?).unwrap_or(usize::MAX);
+        write_no_exception(reply);
+        self.done = write_queue_items(reply, &self.items, start)? >= self.items.len();
+        Ok(true)
+    }
+}
+
 struct ControllerNode {
     state: Arc<Mutex<MediaState>>,
     id: u32,
+    nodes: NodeRegistrar,
     queued: Vec<PendingDelivery>,
 }
 
@@ -1773,7 +2068,7 @@ impl ServiceObject for ControllerNode {
                     Some(Stored { raw: Some(raw), .. }) => {
                         write_no_exception(reply);
                         reply.write_int32(1);
-                        reply.write_raw_bytes(&raw);
+                        raw.write(reply)?;
                     }
                     Some(Stored { reason, .. }) => {
                         return Err(ServiceError::UnsupportedAndroidApi {
@@ -1789,10 +2084,21 @@ impl ServiceObject for ControllerNode {
                 }
                 return Ok(true);
             }
-            // ParceledListSlice getQueue(): no queue items are modelled
+            // ParceledListSlice getQueue()
             34 => {
+                let queue =
+                    with_session(&state, id, interface, |session, _| session.queue.clone())?;
+                if let Some(reason) = queue.as_ref().and_then(|queue| queue.unreadable.as_ref()) {
+                    return Err(ServiceError::UnsupportedAndroidApi {
+                        interface: interface.to_string(),
+                        code,
+                        method: format!(
+                            "{MODULE_ID}: the session published a queue the host could not decode ({reason})"
+                        ),
+                    });
+                }
                 write_no_exception(reply);
-                reply.write_int32(0);
+                write_queue(reply, queue.as_ref(), &self.nodes)?;
                 return Ok(true);
             }
             // CharSequence getQueueTitle()
@@ -1865,7 +2171,6 @@ impl Module for MediaSessionModule {
                 audio,
             }),
         );
-        host.register_dynamic_named(ROUTER_NAME, ROUTER_DESCRIPTOR, Box::new(RouterService));
         self.state = Some(state);
         self.profile = profile;
         Ok(())
@@ -1967,7 +2272,7 @@ impl Module for MediaSessionModule {
                 .as_ref()
                 .map_or(0, |state| lock(state).sessions.len());
             report.reason = Some(format!(
-                "{} profile: sessions are recorded and commands are delivered to the app's MediaSession.Callback; {count} session(s) so far; volume keys and suggested-stream adjustments update the shared IAudioService state and queue its broadcasts; no queue, media-key routing, remote sessions or media router (UNSUPPORTED_ANDROID_API); metadata with an undecodable value (album art) is accepted but reported unreadable",
+                "{} profile: sessions are recorded and commands are delivered to the app's MediaSession.Callback; {count} session(s) so far; volume keys and suggested-stream adjustments update the shared IAudioService state and queue its broadcasts; no media-key routing or remote sessions (UNSUPPORTED_ANDROID_API); metadata with an undecodable value is accepted but reported unreadable",
                 self.profile
             ));
         }
