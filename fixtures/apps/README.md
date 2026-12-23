@@ -212,6 +212,44 @@ Manifest facts: package `dev.acos.fixtures.prefsseed`, versionCode `1`,
 versionName `1.0`, minSdk `26`, targetSdk `34`, one launcher activity
 `.MainActivity`, label `Prefs Seed`.
 
+## pip-probe
+
+`dev.acos.fixtures.pip` — Picture-in-picture fixture. `PipActivity` declares
+`supportsPictureInPicture="true"` and the config changes for window bounds;
+`PlainActivity` declares neither and is the negative twin.
+
+`PipActivity` controls:
+
+| id | action |
+|---|---|
+| `pip_state` | text: `inPip`, `pipCb`, `lastPip`, `mw`, `wmode`, `feature`, `fired` |
+| `pip_params` | text: requested ratio, auto enter, seamless resize, actions, hint, error |
+| `btn_params` | store 16:9 params with two actions, close action, source hint `[0,0,800,1200]`, auto enter, seamless off |
+| `btn_bad_ratio` | call `setPictureInPictureParams` with `Rational(20, 1)` (stock `IllegalArgumentException`) |
+| `btn_auto` | store 16:9 params with `setAutoEnterEnabled(true)` |
+| `btn_leave` | store 16:9 params with auto enter off and arm `onUserLeaveHint` entry |
+| `btn_enter` | call `enterPictureInPictureMode` with 16:9 params |
+| `btn_plain` | start `PlainActivity` |
+
+`PlainActivity` has `plain_state` and `plain_enter`; its `enterPictureInPictureMode`
+call throws the stock `IllegalStateException`.
+
+Log tag **`AcosPip`** records `enter result=…`, `leaveEnter result=…`,
+`onPictureInPictureModeChanged inPip=… cb=… wmode=…`,
+`onMultiWindowModeChanged mw=…`, `onConfigurationChanged wmode=…`,
+`onUserLeaveHint …`, lifecycle callbacks, `actionFired action=… count=…`
+(PendingIntent broadcasts), `badRatio=…`, and `plainEnter …`.
+
+Scenarios: `scenarios/pip-lifecycle.yaml` (params, app enter, callbacks,
+bounds, menu tap/actions, drag/snap, expand, close), `scenarios/pip-home-auto.yaml`
+(Home auto-enter, legacy `onUserLeaveHint`, expand, `close_pip`), and negative
+twins `scenarios/negative/negative-pip-non-pip-wrong.yaml` and
+`scenarios/negative/negative-pip-bad-ratio-wrong.yaml`.
+
+Manifest facts: package `dev.acos.fixtures.pip`, versionCode `1`,
+versionName `1.0`, minSdk `26`, targetSdk `34`, launcher activity `.PipActivity`,
+label `PiP Probe`.
+
 ## slow-first-frame
 
 `dev.acos.fixtures.slowfirstframe` — a red first screen with an application
@@ -219,6 +257,18 @@ overlay on top. **`Open second`** starts a green Activity whose first draw takes
 400 ms. `scenarios/slow-first-frame.yaml` asserts that the reply shows the green
 pixels; `scenarios/negative/slow-first-frame-stale-pixels.yaml` claims the red
 ones and must fail.
+
+## storage-probe and storage-second
+
+`dev.acos.fixtures.storageprobe` uses shared storage through MediaStore and by
+path (`PathProbe.java`: `java.io.File`, `android.system.Os`, `mmap` and a child
+process). `dev.acos.fixtures.storagesecond` owns one MediaStore image and two
+files that it writes by path. `scenarios/storage-paths-own.yaml` checks what an
+app without a permission does with its own files, and the errno of each refusal.
+`scenarios/storage-paths-other.yaml` checks the files of the second app without a
+permission, with `READ_MEDIA_IMAGES`, with all-files access and after each
+revoke. The other `scenarios/storage-*.yaml` files check MediaStore, the Settings
+switch and the pickers. Each one has a twin in `scenarios/negative/`.
 
 ## Device verification status
 

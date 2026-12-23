@@ -62,7 +62,10 @@ pub(super) struct Entry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Scope {
     Tmp,
+    /// The own `Android/data` directory of the live package.
     Storage { package: String },
+    /// The shared storage volume, below this storage root.
+    Shared { root: PathBuf },
     Private { package: String },
 }
 
@@ -83,6 +86,9 @@ impl Location {
     pub(super) fn writable(&self) -> bool {
         match &self.scope {
             Scope::Tmp | Scope::Private { .. } => true,
+            Scope::Shared { .. } => !(self.rel.len() > 1
+                && self.rel[0].eq_ignore_ascii_case("Android")
+                && self.rel[1].eq_ignore_ascii_case("data")),
             Scope::Storage { package } => {
                 self.rel.len() > 4
                     && self.rel[0] == "Android"
@@ -103,6 +109,18 @@ impl Location {
             scope: self.scope.clone(),
             shown,
         }
+    }
+
+    /// Keep MediaStore in step after a change of the shared volume.
+    fn note_change(&self) -> Result<(), String> {
+        let Scope::Shared { root } = &self.scope else {
+            return Ok(());
+        };
+        acos_services::shared_storage::SharedStorage::for_session(root)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_change(&self.rel.join("/"))
+            .map_err(|error| error.message)
     }
 
     fn open_base(&self, create: bool) -> io::Result<OwnedFd> {
@@ -242,7 +260,8 @@ impl Location {
         let (parent, name) = self.prepare_write_parent(create_parents)?;
         let mut pending = PendingWrite::create(parent, &name).map_err(|error| io_text(&error))?;
         pending.write_all(bytes).map_err(|error| io_text(&error))?;
-        pending.commit(&name, mode, mtime).map_err(|error| io_text(&error))
+        pending.commit(&name, mode, mtime).map_err(|error| io_text(&error))?;
+        self.note_change()
     }
 
     pub(super) fn copy_to(&self, destination: &Location) -> Result<(), String> {
@@ -254,7 +273,10 @@ impl Location {
         let (parent, name) = destination.prepare_write_parent(false)?;
         let mut pending = PendingWrite::create(parent, &name).map_err(|error| io_text(&error))?;
         io::copy(&mut source, pending.file_mut()).map_err(|error| io_text(&error))?;
-        pending.commit(&name, stat.mode & 0o777, None).map_err(|error| io_text(&error))
+        pending
+            .commit(&name, stat.mode & 0o777, None)
+            .map_err(|error| io_text(&error))?;
+        destination.note_change()
     }
 
     pub(super) fn create_dir(&self, parents: bool) -> Result<(), String> {
@@ -297,14 +319,15 @@ impl Location {
             if !recursive {
                 return Err("Is a directory".into());
             }
-            return self.remove_tree();
+            self.remove_tree()?;
+            return self.note_change();
         }
         let (parent, name) = self.open_parent_io(false).map_err(|error| io_text(&error))?;
         let cname = c_name(&name).map_err(|error| io_text(&error))?;
         if unsafe { libc::unlinkat(parent.as_raw_fd(), cname.as_ptr(), 0) } != 0 {
             return Err(io_text(&io::Error::last_os_error()));
         }
-        Ok(())
+        self.note_change()
     }
 
     fn remove_tree(&self) -> Result<(), String> {
@@ -398,7 +421,17 @@ fn resolve(
         let [_, base] = device.data_dirs(&package)?;
         let rel = rest.to_vec();
         let shown = join_guest("/storage/emulated/0", &rel);
-        return Ok(Location::new(base, rel, Scope::Storage { package }, shown));
+        if rel.len() >= 3 && rel[..2] == ["Android", "data"] && rel[2] == package {
+            return Ok(Location::new(base, rel, Scope::Storage { package }, shown));
+        }
+        let root = base.parent().ok_or("invalid storage path")?.to_path_buf();
+        let state = acos_services::shared_storage::SharedStorage::for_session(&root);
+        let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let os_error = |code| io_text(&io::Error::from_raw_os_error(code));
+        let volume = state.volume().map_err(os_error)?;
+        let stored = state.stored_name(&rel.join("/")).map_err(os_error)?;
+        let rel = stored.split('/').filter(|part| !part.is_empty()).map(Into::into).collect();
+        return Ok(Location::new(volume, rel, Scope::Shared { root }, shown));
     }
     let private_parts = if parts.len() >= 3 && parts[0] == "data" && parts[1] == "app-data" {
         Some((&parts[2], &parts[3..]))
@@ -1251,14 +1284,14 @@ fn sync_send(
         sync_fail(stream, message)?;
         return Ok(());
     };
-    let mut pending: Option<(PendingWrite, String)> = None;
+    let mut pending: Option<(PendingWrite, String, Location)> = None;
     let mut failure: Option<String> = None;
     match resolve(device, engine, id, path, None) {
         Err(reason) => failure = Some(format!("{path}: {reason}")),
         Ok(location) => match location.prepare_write_parent(true) {
             Err(reason) => failure = Some(format!("{path}: {reason}")),
             Ok((parent, name)) => match PendingWrite::create(parent, &name) {
-                Ok(write) => pending = Some((write, name)),
+                Ok(write) => pending = Some((write, name, location)),
                 Err(error) => failure = Some(format!("{path}: {}", io_text(&error))),
             },
         },
@@ -1276,7 +1309,7 @@ fn sync_send(
             let data = stream.read_exact(size)?;
             if failure.is_none() {
                 let result = match pending.as_mut() {
-                    Some((write, _)) => write.write_all(&data).map_err(|error| io_text(&error)),
+                    Some((write, ..)) => write.write_all(&data).map_err(|error| io_text(&error)),
                     None => Ok(()),
                 };
                 if let Err(error) = result {
@@ -1295,12 +1328,16 @@ fn sync_send(
         let _ = sync_fail(stream, &message);
         return Ok(());
     }
-    let Some((write, name)) = pending else {
+    let Some((write, name, location)) = pending else {
         let _ = sync_fail(stream, "couldn't create file");
         return Ok(());
     };
     if let Err(error) = write.commit(&name, mode, (mtime != 0).then_some(mtime)) {
         let _ = sync_fail(stream, &io_text(&error));
+        return Ok(());
+    }
+    if let Err(message) = location.note_change() {
+        let _ = sync_fail(stream, &message);
         return Ok(());
     }
     sync_okay(stream)

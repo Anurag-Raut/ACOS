@@ -777,6 +777,8 @@ struct SecondaryShared {
     net_join_token_file: Option<PathBuf>,
     net_join_token_cache: Arc<Mutex<Option<String>>>,
     relay_root: PathBuf,
+    /// The `storage-exec` helper and the FUSE mounts of this Session.
+    shared_mounts: Option<(&'static Path, Arc<acos_services::shared_storage::SharedMounts>)>,
 }
 
 impl SecondaryShared {
@@ -883,6 +885,12 @@ impl SecondaryShared {
             )));
         };
         sb.app_uid(uid as u32);
+        if let (Some((helper, mounts)), Some(dir)) = (&self.shared_mounts, peer_sock.parent()) {
+            mounts
+                .expect(&dir.join(crate::shared_mount::SOCKET), &spec.package, uid as u32)
+                .map_err(Error::Io)?;
+            sb.shared_mount(helper, dir);
+        }
         sb.seccomp_guest(true);
         sb.inet_allowed(spec.internet);
         sb.with_shim(false);
@@ -2686,6 +2694,10 @@ pub(crate) fn launch_session(
         let handles = session_modules
             .take_session_handles()
             .expect("core publishes the session handles at attach");
+        acos_services::shared_storage::SharedStorage::bind(
+            &handles.shared,
+            &crate::session_data::storage_root_for(&app_data),
+        );
         let (host, registry) = session_modules.into_parts();
         let mut host = host;
         // MPROC8: this session runs real app processes, so the host performs
@@ -2806,6 +2818,20 @@ pub(crate) fn launch_session(
     };
     let (peer_host, live, peer_registry, primary_uid, primary_internet, session_has_home) =
         live_handles;
+    let shared_mounts = match (crate::shared_mount::helper(), peer_host.permission_store()) {
+        (Some(helper), Some(permissions)) => Some((
+            helper,
+            Arc::new(
+                acos_services::shared_storage::SharedMounts::new(
+                    Arc::clone(&live.shared),
+                    permissions,
+                    Arc::clone(&delivery_wake),
+                )
+                .map_err(Error::Io)?,
+            ),
+        )),
+        _ => None,
+    };
     {
         let wms = Arc::clone(&live.wms);
         let input = live.input.clone();
@@ -2857,8 +2883,13 @@ pub(crate) fn launch_session(
         let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&atms.orientation_targets)
     };
+    let pip_commands_for_peer = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.pip.commands)
+    };
     let (orientation_tx, orientation_rx) = mpsc::sync_channel::<()>(1);
     let listeners_for_peer = authorized_listeners.clone();
+    let mounts_for_peer = shared_mounts.as_ref().map(|(_, mounts)| Arc::clone(mounts));
     let instrumentation_for_peer = opts
         .instrumentation
         .as_ref()
@@ -2871,6 +2902,9 @@ pub(crate) fn launch_session(
             // hello-views fixture (and never a fabricated null).
             let mut peer = Peer::with_host(peer_host, Some(peer_log));
             peer.set_enforce_authorized_processes(true);
+            if let Some(mounts) = mounts_for_peer {
+                peer.set_shared_mounts(mounts);
+            }
             if let Some((run, input)) = instrumentation_for_peer {
                 peer.set_instrumentation(run, input);
             }
@@ -2963,10 +2997,15 @@ pub(crate) fn launch_session(
             let last_live_prompt_seq = std::sync::atomic::AtomicU64::new(0);
             let notify_settle = || {
                 settle_change_for_peer.notify();
-                if !orientation_queue_for_peer
+                let pip_pending = !pip_commands_for_peer
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .is_empty()
+                    .is_empty();
+                if pip_pending
+                    || !orientation_queue_for_peer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty()
                 {
                     let _ = orientation_tx.try_send(());
                 }
@@ -3391,6 +3430,7 @@ pub(crate) fn launch_session(
         net_join_token_file: net_join_token_file.clone(),
         net_join_token_cache: Arc::new(Mutex::new(None)),
         relay_root: run.relay_dir().to_path_buf(),
+        shared_mounts: shared_mounts.clone(),
     };
     let mut secondary_pool = SecondaryPool::new(
         secondary_specs,
@@ -3452,6 +3492,14 @@ pub(crate) fn launch_session(
     // its own contract directory (`/sessions/<tag>`, measured: EACCES). With
     // the zygote seam unset this expression is exactly `session_dir.is_none()`.
     sb.seccomp_guest(session_dir.is_none() && zygote_app.is_none());
+    if let (Some((helper, mounts)), Some(dir), Some(uid)) =
+        (&shared_mounts, &direct_peer_sock_dir, primary_uid)
+    {
+        mounts
+            .expect(&dir.0.join(crate::shared_mount::SOCKET), &package, uid)
+            .map_err(Error::Io)?;
+        sb.shared_mount(helper, &dir.0);
+    }
     sb.inet_allowed(primary_internet);
     sb.with_shim(false);
     sb.ro_bind(&shims.art_shim, "/data/shim/libartshim.so");
@@ -8099,6 +8147,22 @@ fn pick_file_host_path(args: &serde_json::Value) -> Option<&str> {
         .filter(|p| !p.trim().is_empty())
 }
 
+/// Add the pinned PiP snapshot to a tree or screenshot reply. No key is added
+/// when no task is pinned, so non-PiP replies keep their exact shape.
+fn attach_pip_snapshot(
+    live: &acos_services::registry::LiveHandles,
+    reply: &mut serde_json::Value,
+) {
+    let snapshot = live
+        .atms
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .picture_in_picture_snapshot();
+    if let (Some(pip), Some(map)) = (snapshot, reply.as_object_mut()) {
+        map.insert("pip".into(), pip);
+    }
+}
+
 fn protocol_write(value: &serde_json::Value) {
     use std::io::Write;
     // P12: every reply for this session states the animation scales it ran
@@ -8634,6 +8698,26 @@ enum SettleEnd {
     GuestExited(std::process::ExitStatus),
     /// The guest's `startActivity` guard fired during this gesture (W27).
     Unsupported(serde_json::Value),
+}
+
+/// Whether a swipe starts in the display's top gesture edge and pulls down far
+/// enough to open the notification shade.
+fn is_shade_pull_down(display: &acos_wm::DisplaySpec, from: (f32, f32), to: (f32, f32)) -> bool {
+    let frame = display.frame;
+    let mut edge = display.bars.mandatory_system_gestures_top.height().max(0);
+    let status = display.bars.status_bar;
+    if status.top == frame.top && status.width() == frame.width() {
+        edge = edge.max(status.height());
+    }
+    let edge = edge.min(frame.height());
+    let dy = to.1 - from.1;
+    let dx = to.0 - from.0;
+    from.0 >= frame.left as f32
+        && from.0 <= frame.right as f32
+        && from.1 >= frame.top as f32
+        && from.1 <= (frame.top + edge) as f32
+        && dy >= 120.0
+        && dy > dx.abs()
 }
 
 /// Wait until the newest C1 frame and the newest in-guest tree sample describe
@@ -10554,6 +10638,63 @@ fn orientation_queue_pending(live: &acos_services::registry::LiveHandles) -> boo
     pending
 }
 
+/// Queue drains: app-initiated PiP entry and aspect-ratio changes leave
+/// `PIPWINDOW` commands for the process whose window is now pinned.
+fn pip_queue_pending(live: &acos_services::registry::LiveHandles) -> bool {
+    let queue = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.pip.commands)
+    };
+    let pending = !queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    pending
+}
+
+fn drain_pip_commands(
+    live: &acos_services::registry::LiveHandles,
+    primary_stdin: &mut Option<GuestProbeChannel>,
+    secondary: &mut SecondaryPool,
+) -> bool {
+    use std::io::Write as _;
+    let queue = {
+        let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&atms.pip.commands)
+    };
+    let commands: Vec<acos_services::GuestCommand> = queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect();
+    let mut drained = false;
+    for command in commands {
+        drained = true;
+        let tag = command.process();
+        let line = command.control_line();
+        let writer = if tag == 0 {
+            primary_stdin.as_mut()
+        } else {
+            secondary
+                .guests
+                .get_mut(&tag)
+                .and_then(|guest| guest.control.as_mut())
+        };
+        let Some(writer) = writer else {
+            eprintln!(
+                "acos-art: pip: process {tag} has no stdin control pipe for `{line}`"
+            );
+            continue;
+        };
+        if let Err(error) = writeln!(writer, "{line}").and_then(|()| writer.flush()) {
+            eprintln!(
+                "acos-art: pip: failed writing `{line}` to process {tag}: {error}"
+            );
+        }
+    }
+    drained
+}
+
 fn orientation_token_is_live(
     live: &acos_services::registry::LiveHandles,
     token: u64,
@@ -11988,6 +12129,433 @@ fn split_focus_handoff(
 }
 
 
+fn host_pip_error_reply(cmd: &str, code: &str, error: String) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "cmd": cmd,
+        "code": code,
+        "error": error,
+    })
+}
+
+/// Submit one `multiwindow` module control for a host-handled PiP gesture and
+/// deliver any guest commands it queued. Expand/close queue a counted `WINDOW`
+/// or `SPLITFINISH` command; this waits for the guest's own command counter to
+/// prove it ran and returns the post-apply probe sample.
+#[allow(clippy::too_many_arguments)]
+fn submit_host_pip_control(
+    control: &ServiceControl,
+    ctl_op: &str,
+    args: serde_json::Value,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    child: &mut std::process::Child,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    window_cmds_sent: &mut u64,
+    window_failed_seen: &mut u64,
+    frame_wait: Duration,
+    cmd: &str,
+) -> std::result::Result<Option<ProbeSample>, serde_json::Value> {
+    let request = serde_json::json!({
+        "op": "ctl",
+        "id": acos_services::modules::multiwindow::MODULE_ID,
+        "ctl_op": ctl_op,
+        "args": args,
+    });
+    let Some(answer) = control.submit(request, Duration::from_secs(10)) else {
+        return Err(host_pip_error_reply(
+            cmd,
+            "SERVICE_CONTROL_TIMEOUT",
+            format!("the peer thread did not answer multiwindow.{ctl_op} within 10 s"),
+        ));
+    };
+    let ok = answer
+        .reply
+        .get("ok")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let code = answer
+            .reply
+            .get("code")
+            .and_then(|value| value.as_str())
+            .unwrap_or("PIP_CONTROL_FAILED");
+        let error = answer
+            .reply
+            .get("error")
+            .and_then(|value| value.as_str())
+            .unwrap_or("the multiwindow control failed")
+            .to_string();
+        return Err(host_pip_error_reply(cmd, code, error));
+    }
+    if answer.guest_commands.is_empty() {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
+    for command in &answer.guest_commands {
+        let process = command.process();
+        if process != 0 {
+            return Err(host_pip_error_reply(
+                cmd,
+                "UNSUPPORTED_ANDROID_API",
+                format!(
+                    "guest command `{}` targets secondary process {process}; PiP gesture commands are delivered only to the primary guest process",
+                    command.control_line()
+                ),
+            ));
+        }
+        let Some(writer) = guest_stdin.as_mut() else {
+            return Err(host_pip_error_reply(
+                cmd,
+                "NO_GUEST_CONTROL",
+                "the guest has no stdin control pipe for the PiP GuestCommand".to_string(),
+            ));
+        };
+        if let Err(err) = writeln!(writer, "{}", command.control_line())
+            .and_then(|()| writer.flush())
+        {
+            return Err(host_pip_error_reply(
+                cmd,
+                "GUEST_IO",
+                format!("failed writing guest command: {err}"),
+            ));
+        }
+        *window_cmds_sent += 1;
+    }
+    while Instant::now() < deadline {
+        if let Some(sample) = command_ack_probe(probe_state, 0) {
+            match window_ack(&sample, *window_cmds_sent, *window_failed_seen) {
+                WindowAck::Applied => {
+                    return Ok(Some(
+                        window_reply_sample(probe_state, 0, *window_cmds_sent, *window_failed_seen)
+                            .unwrap_or(sample),
+                    ));
+                }
+                WindowAck::Failed => {
+                    *window_failed_seen = sample
+                        .window_cmd
+                        .map(|c| c.failed)
+                        .unwrap_or(*window_failed_seen);
+                    return Err(host_pip_error_reply(
+                        cmd,
+                        "GUEST_WINDOW_FAILED",
+                        "the guest failed to apply the PiP window command (see its `ACOSLAUNCH MARK window-failed` line)".to_string(),
+                    ));
+                }
+                WindowAck::Pending => {}
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(guest_exit_reply(
+                cmd,
+                format!("the guest exited before it acknowledged the PiP command: {status}"),
+                probe_state,
+                Some(status),
+                serde_json::json!({}),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(host_pip_error_reply(
+        cmd,
+        "NO_FRESH_TREE",
+        "the guest published no probe sample acknowledging the PiP command".to_string(),
+    ))
+}
+
+/// Wait briefly for the pinned process to publish a probe sample newer than
+/// `after_seq`. Used after a host-side action that has no guest command ack.
+fn wait_for_host_pip_probe(
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    process_tag: u32,
+    after_seq: u64,
+    timeout: Duration,
+) -> Option<ProbeSample> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(sample) = command_ack_probe(probe_state, process_tag) {
+            if sample.seq > after_seq {
+                return Some(sample);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Host-handled input on a pinned PiP window and its menu. Returns `None` when
+/// the touch is outside the pinned window (with the menu closed) and must take
+/// the normal input path. A handled touch consumes the gesture on the host:
+/// no guest `InputEvent` is published, and the reply carries the host's own
+/// fresh C1 capture plus the updated probe tree/snapshot.
+#[allow(clippy::too_many_arguments)]
+fn handle_host_pip_gesture(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    control: &ServiceControl,
+    child: &mut std::process::Child,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    secondary: &mut SecondaryPool,
+    window_cmds_sent: &mut u64,
+    window_failed_seen: &mut u64,
+    frames_dir: &Path,
+    captures: &mut u64,
+    last_capture_hash: &mut Option<u128>,
+    frame_wait: Duration,
+    cmd: &str,
+    x: i32,
+    y: i32,
+    swipe: Option<((i32, i32), (i32, i32))>,
+    mode: SettleMode,
+) -> Option<serde_json::Value> {
+    let pinned = {
+        let guard = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pip.pinned.clone()?
+    };
+    let started = Instant::now();
+    let baseline_hash = last_capture_hash.or_else(|| {
+        let state = live
+            .compositor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.capture_latest().map(|frame| frame.pixel_hash)
+    });
+    let p0 = command_ack_probe(probe_state, pinned.process_tag)
+        .or_else(|| latest_probe(probe_state))
+        .map(|sample| sample.seq)
+        .unwrap_or(0);
+    let gesture_kind;
+    let mut fresh_sample: Option<ProbeSample> = None;
+    if cmd == "swipe" {
+        let (from, to) = swipe?;
+        let outcome = {
+            let mut guard = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+            guard.host_pip_swipe(from, to)
+        };
+        match outcome {
+            acos_services::atms::PipSwipeOutcome::NotHandled => return None,
+            acos_services::atms::PipSwipeOutcome::DismissedMenu => {
+                gesture_kind = "menu_dismissed";
+            }
+            acos_services::atms::PipSwipeOutcome::Moved { transition, changed } => {
+                gesture_kind = if changed { "drag" } else { "drag_snap" };
+                if changed {
+                    drain_pip_commands(live, guest_stdin, secondary);
+                    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
+                    while Instant::now() < deadline {
+                        if let Some(sample) = command_ack_probe(probe_state, transition.process) {
+                            if sample.seq > p0 {
+                                fresh_sample = Some(sample);
+                                break;
+                            }
+                        }
+                        if let Ok(Some(status)) = child.try_wait() {
+                            return Some(guest_exit_reply(
+                                cmd,
+                                format!(
+                                    "the guest exited before it published a probe after the PiP drag: {status}"
+                                ),
+                                probe_state,
+                                Some(status),
+                                serde_json::json!({}),
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if fresh_sample.is_none() {
+                        return Some(host_pip_error_reply(
+                            cmd,
+                            "NO_FRESH_TREE",
+                            "the guest published no probe sample after it applied PIPWINDOW"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    } else if cmd == "tap" {
+        let outcome = {
+            let mut guard = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+            guard.host_pip_tap(x, y)
+        };
+        let control_op: Option<(&str, serde_json::Value)> = match outcome {
+            acos_services::atms::PipMenuTap::NotHandled => return None,
+            acos_services::atms::PipMenuTap::Toggled { open: true } => {
+                gesture_kind = "menu_open";
+                None
+            }
+            acos_services::atms::PipMenuTap::Toggled { open: false } => {
+                gesture_kind = "menu_closed";
+                None
+            }
+            acos_services::atms::PipMenuTap::Dismissed => {
+                gesture_kind = "menu_dismissed";
+                None
+            }
+            acos_services::atms::PipMenuTap::Action {
+                enabled: false, ..
+            } => {
+                gesture_kind = "action_disabled";
+                None
+            }
+            acos_services::atms::PipMenuTap::Action { index, enabled: true } => {
+                gesture_kind = "action";
+                Some(("pip_action", serde_json::json!({"index": index})))
+            }
+            acos_services::atms::PipMenuTap::Close => {
+                gesture_kind = "close";
+                Some(("close_pip", serde_json::Value::Null))
+            }
+            acos_services::atms::PipMenuTap::Expand => {
+                gesture_kind = "expand";
+                Some(("expand_pip", serde_json::Value::Null))
+            }
+        };
+        if let Some((ctl_op, args)) = control_op {
+            match submit_host_pip_control(
+                control,
+                ctl_op,
+                args,
+                probe_state,
+                child,
+                guest_stdin,
+                window_cmds_sent,
+                window_failed_seen,
+                frame_wait,
+                cmd,
+            ) {
+                Ok(sample) => fresh_sample = sample,
+                Err(reply) => return Some(reply),
+            }
+        }
+    } else {
+        return None;
+    }
+    if fresh_sample.is_none() {
+        fresh_sample = wait_for_host_pip_probe(
+            probe_state,
+            pinned.process_tag,
+            p0,
+            if gesture_kind == "action" {
+                frame_wait.min(Duration::from_millis(750))
+            } else {
+                Duration::ZERO
+            },
+        )
+        .or_else(|| command_ack_probe(probe_state, pinned.process_tag))
+        .or_else(|| latest_probe(probe_state));
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let frame = {
+        let state = live
+            .compositor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.capture_latest()
+    };
+    let capture = match write_capture(frame, frames_dir, captures) {
+        Ok(capture) => capture,
+        Err(error) => {
+            let code = if is_disk_full(&error) {
+                "HOST_DISK_FULL"
+            } else {
+                "INTERNAL"
+            };
+            let mut reply = host_pip_error_reply(
+                cmd,
+                code,
+                format!("cannot write the C1 capture: {error}"),
+            );
+            if is_disk_full(&error) {
+                if let Some(map) = reply.as_object_mut() {
+                    map.insert("retryable".into(), serde_json::json!(true));
+                }
+            }
+            return Some(reply);
+        }
+    };
+    let window_removed = gesture_kind == "close"
+        && live
+            .atms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .picture_in_picture_snapshot()
+            .is_none();
+    let pixels_changed = capture
+        .as_ref()
+        .and_then(|capture| baseline_hash.map(|before| before != capture.pixel_hash));
+    let mut reply = match &capture {
+        Some(capture) => {
+            *last_capture_hash = Some(capture.pixel_hash);
+            capture.fields()
+        }
+        // ROT8: closing the pinned window finishes its task and removes the
+        // last visible layer, so C1 holds no buffer to bind. The host removal
+        // is the evidence; advance the logical frame id without inventing one.
+        None if window_removed => {
+            *captures += 1;
+            serde_json::json!({
+                "frame_seq": *captures,
+                "pixels": false,
+                "capture_source": CAPTURE_SOURCE,
+                "frame_identity": "no frame: the app's task finished and no window layer remains",
+                "window_gone": true,
+                "task_finished": true,
+            })
+        }
+        None => serde_json::json!({
+            "frame_seq": *captures,
+            "capture_source": CAPTURE_SOURCE,
+            "frame_identity": "no C1 buffer has been stored yet",
+        }),
+    };
+    let map = reply.as_object_mut().expect("host-pip reply is an object");
+    map.insert("ok".into(), serde_json::json!(true));
+    map.insert("cmd".into(), serde_json::json!(cmd));
+    if let Some(sample) = &fresh_sample {
+        map.insert("tree".into(), sample.tree.clone());
+        map.insert("probe_seq".into(), serde_json::json!(sample.seq));
+        map.insert("probe_at_ms".into(), serde_json::json!(sample.at_ms));
+    }
+    let state_changed = if window_removed {
+        true
+    } else {
+        pixels_changed.map_or(false, |changed| changed)
+    };
+    let mut gesture = serde_json::json!({
+        "x": x,
+        "y": y,
+        "handled_by": "pip",
+        "kind": gesture_kind,
+        "seqs": [],
+        "acks": [],
+        "window_removed": window_removed,
+    });
+    if let Some((from, to)) = swipe {
+        gesture["from"] = serde_json::json!([from.0, from.1]);
+        gesture["to"] = serde_json::json!([to.0, to.1]);
+    }
+    map.insert("gesture".into(), gesture);
+    map.insert(
+        "settle".into(),
+        serde_json::json!({
+            "mode": mode.as_str(),
+            "settled": true,
+            "ack_ms": elapsed_ms,
+            "first_change_ms": pixels_changed.filter(|changed| *changed).map(|_| 0u64),
+            "frame_ms": elapsed_ms,
+            "state_changed": state_changed,
+            "pixels_changed": pixels_changed,
+            "bound": "host-pip",
+            "handled_by": "pip",
+            "meaning": "the host consumed this gesture on the pinned picture-in-picture window; no guest InputEvent was published",
+        }),
+    );
+    attach_pip_snapshot(live, &mut reply);
+    Some(reply)
+}
+
 fn is_paired_enter_split(svc_id: &str, request: &serde_json::Value, reply: &serde_json::Value) -> bool {
     svc_id == acos_services::modules::multiwindow::MODULE_ID
         && request.get("op").and_then(|v| v.as_str()) == Some("ctl")
@@ -12408,6 +12976,7 @@ fn interactive_serve(
             &mut evidence,
             frame_wait,
         );
+        let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         let marker_path = staging.join("activity-resumed.marker");
         let marker = marker_path.is_file();
         // Read the marker once it carries the evidence field (a partial read is
@@ -12424,7 +12993,7 @@ fn interactive_serve(
         if marker && probe.is_some() && generation > 0 {
             // U3: never publish ready while a startup orientation request is
             // still unread; a request published after the drain above runs now.
-            if orientation_queue_pending(live) {
+            if orientation_queue_pending(live) || pip_queue_pending(live) {
                 continue;
             }
             break;
@@ -12694,6 +13263,7 @@ fn interactive_serve(
             &mut evidence,
             frame_wait,
         );
+        let _ = drain_pip_commands(live, &mut guest_stdin, secondary);
         // MPROC5c: the idle kill runs before every wait, and the wait itself is
         // bounded by the next idle deadline, so an idle process is killed on
         // time without a polling timer.
@@ -13198,6 +13768,7 @@ fn interactive_serve(
                             serde_json::json!("C1 buffer metadata (no pixel copy)"),
                         );
                     }
+                    attach_pip_snapshot(live, &mut reply);
                     let p3_t_built = p3_now_us();
                     protocol_write(&reply);
                     let p3_t_reply = p3_now_us();
@@ -13242,6 +13813,7 @@ fn interactive_serve(
                             map.insert("probe_at_ms".into(), serde_json::json!(probe.at_ms));
                             map.insert("settle".into(), settle_json);
                             attach_probe_activity(&mut reply, probe.activity.as_deref());
+                            attach_pip_snapshot(live, &mut reply);
                             let p3_t_built = p3_now_us();
                             protocol_write(&reply);
                             let p3_t_reply = p3_now_us();
@@ -13301,6 +13873,7 @@ fn interactive_serve(
                     map.insert("ok".into(), serde_json::json!(true));
                     map.insert("cmd".into(), serde_json::json!("screenshot"));
                     map.insert("tree".into(), serde_json::Value::Null);
+                    attach_pip_snapshot(live, &mut reply);
                     protocol_write(&reply);
                     evidence.push(serde_json::json!({
                         "cmd": "screenshot", "ok": true, "frame_seq": capture.seq,
@@ -14786,6 +15359,45 @@ fn interactive_serve(
                         continue;
                     }
                 };
+                if cmd == "tap" || cmd == "swipe" {
+                    let swipe_points = (cmd == "swipe").then(|| {
+                        (
+                            (swipe_from.0.round() as i32, swipe_from.1.round() as i32),
+                            (swipe_to.0.round() as i32, swipe_to.1.round() as i32),
+                        )
+                    });
+                    if let Some(reply) = handle_host_pip_gesture(
+                        live,
+                        probe_state,
+                        control,
+                        child,
+                        &mut guest_stdin,
+                        secondary,
+                        &mut window_cmds_sent,
+                        &mut window_failed_seen,
+                        frames_dir,
+                        &mut captures,
+                        &mut last_capture_hash,
+                        frame_wait,
+                        cmd,
+                        x.round() as i32,
+                        y.round() as i32,
+                        swipe_points,
+                        mode,
+                    ) {
+                        evidence.push(serde_json::json!({
+                            "cmd": cmd,
+                            "ok": reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "handled_by": "pip",
+                            "frame_seq": reply.get("frame_seq").cloned().unwrap_or(serde_json::Value::Null),
+                            "probe_seq": reply.get("probe_seq").cloned().unwrap_or(serde_json::Value::Null),
+                            "x": x.round() as i32,
+                            "y": y.round() as i32,
+                        }));
+                        protocol_write(&reply);
+                        continue;
+                    }
+                }
                 if cmd == "tap" || cmd == "swipe" || cmd == "long_press" {
                     if let Err(reply) = split_focus_handoff(
                         live,
@@ -14876,6 +15488,10 @@ fn interactive_serve(
                     }
                 }
                 let is_home_key = cmd == "key" && key_code == Some(3);
+                let shade_pull = cmd == "swipe" && {
+                    let wms = live.wms.lock().unwrap_or_else(|error| error.into_inner());
+                    is_shade_pull_down(&wms.wm.display, swipe_from, swipe_to)
+                };
                 let mut no_focused_editor = false;
                 let injected = if is_home_key {
                     match control.submit(
@@ -14917,6 +15533,64 @@ fn interactive_serve(
                                 seqs: Vec::new(),
                                 acks: Vec::new(),
                             })
+                        }
+                    }
+                } else if shade_pull {
+                    match control.submit(
+                        serde_json::json!({
+                            "cmd": "services",
+                            "op": "ctl",
+                            "id": "system.notifications",
+                            "ctl_op": "open_shade",
+                            "args": null,
+                        }),
+                        Duration::from_secs(10),
+                    ) {
+                        None => {
+                            let reply = serde_json::json!({
+                                "ok": false,
+                                "cmd": cmd,
+                                "code": "SERVICE_CONTROL_TIMEOUT",
+                                "error": "the peer thread did not answer open_shade within 10 s",
+                            });
+                            protocol_write(&reply);
+                            evidence.push(reply);
+                            continue;
+                        }
+                        Some(ServiceControlReply {
+                            reply: shade_reply,
+                            ..
+                        }) => {
+                            if shade_reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                Ok(acos_services::window_session::input_dispatch::InjectedGesture {
+                                    token: acos_parcel::BinderId(0),
+                                    seqs: Vec::new(),
+                                    acks: Vec::new(),
+                                })
+                            } else if shade_reply.get("code").and_then(|v| v.as_str())
+                                == Some("SERVICE_MODULE_REJECTED")
+                            {
+                                live.input
+                                    .swipe(swipe_from, swipe_to, swipe_duration, ack_wait)
+                            } else {
+                                let code = shade_reply
+                                    .get("code")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("SHADE_UNAVAILABLE");
+                                let error = shade_reply
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("the notification shade did not open");
+                                let reply = serde_json::json!({
+                                    "ok": false,
+                                    "cmd": cmd,
+                                    "code": code,
+                                    "error": error,
+                                });
+                                protocol_write(&reply);
+                                evidence.push(reply);
+                                continue;
+                            }
                         }
                     }
                 } else {
@@ -17499,6 +18173,10 @@ fn recents_key_reply(cmd: &str, key_code: i32) -> Option<serde_json::Value> {
 #[cfg(test)]
 #[path = "recents_key_tests.rs"]
 mod recents_key_tests;
+
+#[cfg(test)]
+#[path = "shade_gesture_tests.rs"]
+mod shade_gesture_tests;
 
 #[cfg(test)]
 #[path = "wait_for_alarm_completion_tests.rs"]

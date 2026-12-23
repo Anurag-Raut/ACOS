@@ -506,7 +506,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         "properties": {
             "request_id": {"type": "string"},
             "session_id": {"type": "string"}
-        }
+        },
+        "additionalProperties": false
     });
     // ARGS: a closed object. An unknown argument is a caller error, not a flag
     // to ignore: `acos_observe_tree {"screenshot": true}` on a build without it
@@ -694,6 +695,7 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                  "type": {"type": "string", "enum": ["string", "int", "long", "float", "double", "boolean", "string_array", "parcelable"]},
                                  "value": {}
                              },
+                             "additionalProperties": false,
                              "description": "explicit type: pins long vs int and float vs double; a \
                                              `parcelable` extra is refused with UNSUPPORTED_ANDROID_API \
                                              naming the key and class"}
@@ -1069,12 +1071,16 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 "from": {
                     "type": "object",
                     "description": "Gesture start point `{x,y}` in display pixels.",
-                    "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}
+                    "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                    "required": ["x", "y"],
+                    "additionalProperties": false
                 },
                 "to": {
                     "type": "object",
                     "description": "Gesture end point `{x,y}` in display pixels.",
-                    "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}
+                    "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                    "required": ["x", "y"],
+                    "additionalProperties": false
                 },
                 "direction": {
                     "type": "string",
@@ -1098,7 +1104,15 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                     "type": "object",
                     "description": "Selector to scroll into view (`id`/`content_desc`/`text`); the \
                                     call repeats the swipe up to `max_attempts` and reports \
-                                    `until.found` only from a settled observation."
+                                    `until.found` only from a settled observation.",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "content_desc": {"type": "string"},
+                        "text": {"type": "string"},
+                        "index": {"type": "integer", "minimum": 0},
+                        "bounds": {"type": "string"}
+                    },
+                    "additionalProperties": false
                 },
                 "max_attempts": {
                     "type": "integer",
@@ -1116,8 +1130,6 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                                     holds. `changes.baseline:\"none\"` means the session held no \
                                     pre-action tree (no diff is invented)."
                 },
-                "from": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]},
-                "to": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]},
                 "duration_ms": {"type": "integer", "minimum": 1},
                 "settle": {
                     "type": "string", "enum": ["fast", "strict", "content"],
@@ -1162,7 +1174,8 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
         ),
         "acos_files" => (
             "Seed and inspect the held app's private data directory (the Android \
-             `/data/data/<package>` equivalent) without an emulator or `adb run-as`. `op` is \
+             `/data/data/<package>` equivalent) or the Session's shared storage volume \
+             (`/storage/emulated/0`) without an emulator or `adb run-as`. `op` is \
              `push` (copy `host_path` to data-relative `path`), `pull` (copy `path` to \
              `host_path`), `ls` (list one directory), `rm` (remove one file or empty directory) \
              or `read` (return a file's bytes and sha256, with UTF-8 text inline only when it is \
@@ -1174,23 +1187,30 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              `shared_prefs/` or `databases/` of a running app returns `live_cache_warning`: the \
              live SharedPreferencesImpl/SQLite cache will not see it; repeat with \
              `restart_task: true` (restart the task, keep app data) or call \
-             `acos_reset {scope: \"task\"}`. Common errors: SESSION_NOT_FOUND, UNSAFE_PATH (path \
-             or host_path outside the roots), ELEMENT_NOT_FOUND (missing path), INVALID_ARGUMENT \
-             (an existing file without `overwrite: true`).",
+             `acos_reset {scope: \"task\"}`. The shared-storage ops act as the shell \
+             (`com.android.shell`) on the same Session volume: `shared_put` copies `host_path` \
+             to `path` relative to the shared root (creating parent directories; existing files \
+             need `overwrite: true`), `shared_ls` lists one shared directory (`path` empty or \
+             `.` for the root), `shared_read` returns a shared file's bytes/sha256 and inline \
+             text, and `shared_rm` removes a shared file or empty directory. `..`, absolute \
+             paths and `host_path` for any op except push/pull/shared_put are refused. Common \
+             errors: SESSION_NOT_FOUND, UNSAFE_PATH (path or host_path outside the roots), \
+             ELEMENT_NOT_FOUND (missing path), INVALID_ARGUMENT (an existing file without \
+             `overwrite: true`).",
             {
                 let mut schema = with_base(json!({
                 "op": {
                     "type": "string",
-                    "enum": ["push", "pull", "ls", "rm", "read"],
-                    "description": "`push`/`pull` copy between `host_path` and `path`; `ls` lists one data directory; `rm` removes one file or empty directory; `read` returns bytes+sha256 with small text inline."
+                    "enum": ["push", "pull", "ls", "rm", "read", "shared_put", "shared_ls", "shared_read", "shared_rm"],
+                    "description": "`push`/`pull` copy between `host_path` and private `path`; `ls` lists one private data directory; `rm` removes one private file or empty directory; `read` returns private bytes+sha256 with small text inline. `shared_put` copies `host_path` into shared storage, `shared_ls` lists one shared directory, `shared_read` reads one shared file, and `shared_rm` removes one shared file or empty directory."
                 },
                 "path": {
                     "type": "string",
-                    "description": "Path relative to the app's private data directory, rooted at `files/`, `shared_prefs/`, `databases/`, `cache/` or `no_backup/`. `..`, absolute paths and symlinks are refused."
+                    "description": "For private ops, path relative to the app's private data directory, rooted at `files/`, `shared_prefs/`, `databases/`, `cache/` or `no_backup/`. For shared ops, path relative to the shared storage root (`/storage/emulated/0`), such as `Download/report.txt` (empty or `.` lists the root). `..`, absolute paths and symlinks are refused."
                 },
                 "host_path": {
                     "type": "string",
-                    "description": "Absolute host path under ACOS_ALLOWED_ROOTS (required by push/pull, refused by ls/rm/read)."
+                    "description": "Absolute host path under ACOS_ALLOWED_ROOTS (required by push/pull/shared_put, refused by ls/rm/read/shared_ls/shared_read/shared_rm)."
                 },
                 "overwrite": {
                     "type": "boolean",
@@ -1352,7 +1372,26 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                 },
                 "nodes": {
                     "type": "array",
-                    "items": {"type": "object"},
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "class": {"type": "string"},
+                            "resource_id": {"type": "string"},
+                            "text": {"type": "string"},
+                            "content_desc": {"type": "string"},
+                            "package": {"type": "string"},
+                            "activity": {"type": "string"},
+                            "window": {"type": "string"},
+                            "clickable": {"type": "boolean"},
+                            "enabled": {"type": "boolean"},
+                            "scrollable": {"type": "boolean"},
+                            "bounds": {"anyOf": [
+                                {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
+                                {"type": "string"}
+                            ]}
+                        }
+                    },
                     "description": "`add`: matched Android UI node metadata snapshots (class, resource_id, text, content_desc, bounds, clickable)."
                 },
                 "activity": {

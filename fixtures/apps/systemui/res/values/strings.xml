@@ -3,4 +3,7 @@
     <string name="app_name">System UI</string>
     <string name="shade_title">Notifications</string>
     <string name="shade_empty">No notifications</string>
+    <string name="shade_clear_all">Clear all</string>
+    <string name="shade_reply_hint">Reply</string>
+    <string name="shade_reply_send">Send</string>
 </resources>

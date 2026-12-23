@@ -224,6 +224,91 @@ fn a_same_process_resume_queues_nothing() {
 }
 
 #[test]
+fn a_shade_overlay_takes_the_top_without_pausing_the_app() {
+    let mut atms = state();
+    let top = Arc::new(AtomicU32::new(0));
+    atms.top_process = Some(Arc::clone(&top));
+    let app = token(0, 0x110);
+    create_and_start(&mut atms, app, "dev.acos.fixtures.proca/.ProcAActivity");
+    atms.activity_resumed(app, true).expect("app resumes");
+    atms.process_started(
+        2,
+        acos_services::modules::notifications::SHADE_PACKAGE,
+        0,
+        0,
+    );
+    let shade = token(2, 0x210);
+    create_and_start(
+        &mut atms,
+        shade,
+        acos_services::modules::notifications::SHADE_ACTIVITY,
+    );
+    atms.activity_resumed(shade, true).expect("shade resumes");
+
+    assert!(
+        atms.pending_lifecycle_calls.is_empty(),
+        "the app stays resumed and gets no Pause or Stop"
+    );
+    assert!(
+        atms.activities
+            .iter()
+            .find(|a| a.token == app)
+            .expect("app record")
+            .resumed
+    );
+    assert_eq!(atms.tops.get(&2), Some(&shade));
+    assert_eq!(atms.tops.get(&0), None);
+    assert_eq!(atms.previous_top, Some((0, app)));
+    assert_eq!(top.load(Ordering::Relaxed), 2);
+
+    atms.finish_activity(shade, 0, None).expect("shade finishes");
+    assert!(
+        atms.pending_lifecycle_calls.is_empty(),
+        "the resumed app is not resumed a second time"
+    );
+    assert_eq!(atms.tops.get(&0), Some(&app));
+    assert_eq!(top.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_normal_activity_on_top_pauses_stops_and_resumes_the_app() {
+    let mut atms = state();
+    let top = Arc::new(AtomicU32::new(0));
+    atms.top_process = Some(Arc::clone(&top));
+    let app = token(0, 0x111);
+    create_and_start(&mut atms, app, "dev.acos.fixtures.proca/.ProcAActivity");
+    atms.activity_resumed(app, true).expect("app resumes");
+    let other = token(1, 0x211);
+    create_and_start(&mut atms, other, "dev.acos.fixtures.procb/.ProcBActivity");
+    atms.activity_resumed(other, true).expect("other resumes");
+
+    assert_eq!(atms.pending_lifecycle_calls.len(), 2);
+    assert_eq!(
+        encoded(&atms.pending_lifecycle_calls[0]),
+        ("PauseActivityItem".to_string(), app)
+    );
+    assert_eq!(
+        encoded(&atms.pending_lifecycle_calls[1]),
+        ("StopActivityItem".to_string(), app)
+    );
+    assert_eq!(top.load(Ordering::Relaxed), 1);
+
+    atms.activity_paused(app).expect("app pauses");
+    atms.activity_stopped(app, None).expect("app stops");
+    atms.pending_lifecycle_calls.clear();
+    atms.finish_activity(other, 0, None)
+        .expect("other finishes");
+
+    assert_eq!(atms.pending_lifecycle_calls.len(), 1);
+    assert_eq!(
+        encoded(&atms.pending_lifecycle_calls[0]),
+        ("ResumeActivityItem".to_string(), app)
+    );
+    assert_eq!(atms.tops.get(&0), Some(&app));
+    assert_eq!(top.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn the_status_is_data_not_a_guess() {
     let mut atms = AtmsState::new();
     atms.process_started(0, "pkg", 1, 0);
@@ -270,7 +355,7 @@ fn an_adopted_token_resumes_through_create_start_and_resume() {
 /// token (MPROC5b run0: `proc-a-paused-or-stopped-under-b` FAIL).
 #[test]
 fn the_lifecycle_transaction_parcels_exactly_like_the_image() {
-    let item = acos_services::atms::ClientTransactionItem::PauseActivity { finished: false };
+    let item = acos_services::atms::ClientTransactionItem::PauseActivity { finished: false, user_leaving: false, auto_entering_pip: false };
     let token = token(0, 0x101);
     let transaction = acos_services::atms::ClientTransaction::lifecycle_parcelable(&item, token)
         .expect("PauseActivityItem has a decoded shape");

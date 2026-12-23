@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -391,10 +392,20 @@ class Runner:
             return "not_reached"
         tree = value.get("tree") or {}
         node = find_node(tree, cfg["assert_id"])
-        text = node_text(node) if node else ""
-        if cfg["assert_mode"] == "exact":
-            return "pass" if text.strip() == cfg["assert_text"] else "fail"
-        return "pass" if cfg["assert_text"] in text else "fail"
+        if node is None:
+            return "fail"
+        expect = cfg.get("assert_text")
+        if not isinstance(expect, str) or not expect:
+            return "fail"
+        text = node_text(node)
+        mode = cfg.get("assert_mode")
+        if mode == "exact":
+            return "pass" if text.strip() == expect else "fail"
+        if mode == "contains":
+            return "pass" if expect in text else "fail"
+        if mode == "regex":
+            return "pass" if re.search(expect, text) is not None else "fail"
+        return "fail"
 
 
 def collect_controls(daemon: Daemon, cfg: dict, count: int = 5) -> dict:

@@ -584,6 +584,8 @@ pub struct LayerRecord {
     pub alpha: f32,
     /// The window manager's placement, when this layer is a window surface.
     pub placement: Option<LayerPlacement>,
+    /// The owning window's chrome bits for the optional status bar strip.
+    pub chrome: Option<crate::status_strip::WindowChrome>,
     /// `layer_state_t.destinationFrame` (BLAST's `Rect(mSize)`, the buffer's
     /// display size). Empty means "no destination frame", i.e. the
     /// position/matrix path (`RequestedLayerState.cpp:363`).
@@ -693,6 +695,8 @@ pub struct SurfaceState {
     /// Monotonic entry generation for [`SurfaceState::buffer_cache`] so
     /// destroying an older layer cannot evict a newer replacement entry.
     next_cache_gen: u64,
+    /// The opt-in status bar strip; `None` while off.
+    status_strip: Option<std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>>,
     /// Layer-handle binder ids that were destroyed (W42). A transaction that
     /// still names one must not resurrect the record: the auto-insert in
     /// [`apply_layer_state`] is how a destroyed layer would otherwise come back
@@ -737,6 +741,7 @@ impl SurfaceState {
             buffer_cache: HashMap::new(),
             buffer_cache_order: Vec::new(),
             next_cache_gen: 1,
+            status_strip: None,
             destroyed: std::collections::HashSet::new(),
             destroyed_layers: 0,
             released: std::collections::HashSet::new(),
@@ -1399,7 +1404,31 @@ impl SurfaceState {
                 && p.row.dim_amount <= 0.0
                 && p.snapshot.alpha >= 1.0
             {
-                return Self::capture_layer(p.row.record, buffer);
+                let mut frame = Self::capture_layer(p.row.record, buffer)?;
+                if let (Some(strip), Some(chrome)) = (
+                    &self.status_strip,
+                    self.inherited_chrome(p.row.record).filter(|chrome| chrome.is_app),
+                ) {
+                    let state = strip
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    crate::status_strip::draw_status_strip(
+                        &mut frame.rgba,
+                        frame.row_bytes,
+                        frame.width,
+                        frame.height,
+                        0,
+                        0,
+                        self.display.width,
+                        &state,
+                        chrome,
+                        crate::status_strip::host_now_ms(),
+                    );
+                    let (pixel_hash, non_zero_pixels) = frame_hash(&frame.rgba);
+                    frame.pixel_hash = pixel_hash;
+                    frame.non_zero_pixels = non_zero_pixels;
+                }
+                return Ok(frame);
             }
         }
 
@@ -1450,6 +1479,10 @@ impl SurfaceState {
                 list.join(" + ")
             );
         }
+        let strip_chrome = placed
+            .iter()
+            .rev()
+            .find_map(|p| self.inherited_chrome(p.row.record).filter(|chrome| chrome.is_app));
         let mut canvas = vec![0u8; row * height as usize];
         let (top_layer, top_buffer) = {
             let last = placed.last().expect("non-empty");
@@ -1486,6 +1519,23 @@ impl SurfaceState {
             };
             blend_layer(&mut canvas, row, width, height, &pixels, src_stride, &spec);
             drawn += 1;
+        }
+        if let (Some(strip), Some(chrome)) = (&self.status_strip, strip_chrome) {
+            let state = strip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::status_strip::draw_status_strip(
+                &mut canvas,
+                row,
+                width,
+                height,
+                min_x,
+                min_y,
+                self.display.width,
+                &state,
+                chrome,
+                crate::status_strip::host_now_ms(),
+            );
         }
         let (pixel_hash, non_zero_pixels) = frame_hash(&canvas);
         Ok(FrameCapture {
@@ -1571,6 +1621,90 @@ impl SurfaceState {
         }
     }
 
+    /// Record the owning window's status bar chrome bits for a bound layer.
+    pub fn set_layer_chrome(
+        &mut self,
+        handle: BinderId,
+        chrome: crate::status_strip::WindowChrome,
+    ) -> bool {
+        match self.layers.get_mut(&handle.0) {
+            Some(layer) => {
+                layer.chrome = Some(chrome);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Install or remove the opt-in status bar strip; `None` keeps capture
+    /// pixel-identical and does no strip work.
+    pub fn set_status_strip(
+        &mut self,
+        strip: Option<std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>>,
+    ) {
+        self.status_strip = strip;
+    }
+
+    /// True while the opt-in status bar strip is installed.
+    #[must_use]
+    pub const fn status_strip_enabled(&self) -> bool {
+        self.status_strip.is_some()
+    }
+
+    /// Create a host-owned RGBA_8888 layer with one already-rendered buffer,
+    /// for a SystemUI-style overlay (the pinned PiP menu). The layer has no
+    /// parent and carries its own placement, so it draws above the app windows
+    /// at the requested z without touching any guest window or surface.
+    pub fn create_host_layer(
+        &mut self,
+        name: &str,
+        placement: LayerPlacement,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<BinderId> {
+        use std::io::Write as _;
+        let bytes = checked_buffer_bytes(width, height, width)?;
+        if bytes != rgba.len() as u64 {
+            return None;
+        }
+        let memfd = acos_parcel::ParcelFd::memfd_sized("acos-host-overlay", bytes).ok()?;
+        let mut writer = std::fs::File::from(memfd.try_clone().ok()?.into_owned());
+        writer.write_all(rgba).ok()?;
+        writer.flush().ok()?;
+        let fd = memfd.into_owned();
+        let (handle, _layer_id) = self.create_layer(
+            name,
+            width,
+            height,
+            HAL_PIXEL_FORMAT_RGBA_8888,
+            0,
+            None,
+        )?;
+        self.buffer_generations = self.buffer_generations.saturating_add(1);
+        let generation = self.buffer_generations;
+        let record = self.layers.get_mut(&handle.0)?;
+        record.placement = Some(placement);
+        record.alpha = 1.0;
+        record.latest = Some(LatestBuffer {
+            fd,
+            width,
+            height,
+            stride: width,
+            format: HAL_PIXEL_FORMAT_RGBA_8888,
+            frame_number: generation,
+            buffer_id: generation,
+            cached_token: BinderId(0),
+            cache_gen: 0,
+            producer_id: 0,
+            crop: None,
+        });
+        record.latest_generation = generation;
+        record.transactions += 1;
+        record.posted_frames.push(generation);
+        Some(handle)
+    }
+
     /// A layer by its handle binder.
     #[must_use]
     pub fn layer(&self, handle: BinderId) -> Option<&LayerRecord> {
@@ -1590,6 +1724,29 @@ impl SurfaceState {
         self.layers
             .values()
             .any(|layer| layer.placement.is_some_and(|placement| placement.secure) && !layer.hidden)
+    }
+
+    /// The status bar chrome bits of `layer` or its nearest ancestor window
+    /// surface (the buffer may sit on a BLAST child layer).
+    fn inherited_chrome(&self, layer: &LayerRecord) -> Option<crate::status_strip::WindowChrome> {
+        const MAX_DEPTH: usize = 8;
+        let mut current = layer;
+        for _ in 0..MAX_DEPTH {
+            if let Some(chrome) = current.chrome {
+                return Some(chrome);
+            }
+            let Some(parent) = current.parent else {
+                break;
+            };
+            let Some(next) = self.layers.get(&parent.0) else {
+                break;
+            };
+            if next.handle == current.handle {
+                break;
+            }
+            current = next;
+        }
+        None
     }
 
     /// Every layer (callers should key by handle; the map order is not a
@@ -1658,6 +1815,7 @@ impl SurfaceState {
             geometry: LayerGeometry::default(),
             alpha: 1.0,
             placement: None,
+            chrome: None,
             destination_frame: None,
             crop: None,
             task_crop: None,
@@ -2235,6 +2393,7 @@ fn apply_layer_state(
         geometry: LayerGeometry::default(),
         alpha: 1.0,
         placement: None,
+        chrome: None,
         destination_frame: None,
         crop: None,
         task_crop: None,

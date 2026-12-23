@@ -40,8 +40,7 @@ steps:
   - set_theme:
       theme: light
   - wait_for:
-      selector: {id: label}
-      text: {contains: "night=false mode=1 bg=ffffffff"}
+      selector: {id: label, text: {contains: "night=false mode=1 bg=ffffffff"}}
       timeout_ms: 10000
   - assert_text:
       selector: {id: label}
@@ -65,5 +64,4 @@ steps:
         - "onSaveInstanceState count=1"
         - "onDestroy"
         - "onCreate count=1 night=false"
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

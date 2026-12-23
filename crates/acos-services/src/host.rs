@@ -528,17 +528,29 @@ pub type FireSender = Arc<
         + Sync,
 >;
 
-/// SYSUI2: `(the result Intent a system-UI app set) -> the sender binders the
-/// system must fire`.
+/// One sender a system-UI result asks the AMS to fire, with an optional
+/// fill-in intent (inline reply carries `RemoteInput` results in its clip and
+/// extras).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemUiFire {
+    /// The `PendingIntent` sender binder to send.
+    pub sender: u64,
+    /// Optional fill-in facts; `None` sends with `FillIn::None`.
+    pub fill_in: Option<crate::ams::IntentFacts>,
+}
+
+/// SYSUI2: `(the result Intent a system-UI app set) -> the senders the system
+/// must fire`.
 ///
-/// The shade answers a row tap with `acos.shade.tapped`; the notification layer
-/// owns the record (which notification that key names, and that the row leaves
-/// the list), while the `PendingIntent` sender table and the activity start live
-/// in the AMS. Publishing one closure keeps the notification records out of the
-/// ATMS while still letting the tap fire the real content sender, which is what
+/// The shade answers a row tap/dismiss/action/reply through its result intent;
+/// the notification module owns the records (which notification that key
+/// names, whether it leaves the list, and the reply fill-in), while the
+/// `PendingIntent` sender table and the activity start live in the AMS.
+/// Publishing one closure keeps the notification records out of the ATMS
+/// while still letting the result fire the real senders, which is what
 /// systemui's own process does on a device.
 pub type SystemUiResultSink =
-    Arc<dyn Fn(&crate::ams::IntentFacts) -> Vec<u64> + Send + Sync>;
+    Arc<dyn Fn(&crate::ams::IntentFacts) -> Vec<SystemUiFire> + Send + Sync>;
 
 /// The slot an [`crate::atms::AtmsState`] holds for a [`SystemUiResultSink`].
 ///
@@ -735,6 +747,9 @@ pub struct ServiceHost {
     /// a text toast from `NotificationManagerService` in the system process;
     /// ACOS has one process, so the runtime renders the recorded request.
     notification: Option<std::sync::Arc<std::sync::Mutex<crate::declared::NotificationState>>>,
+    /// The `IStatusBarService` state, so a module can install the system-UI
+    /// action behind `expandNotificationsPanel`.
+    statusbar: Option<std::sync::Arc<std::sync::Mutex<crate::declared::StatusBarState>>>,
     /// The accessibility module's state, when a session installed it. The
     /// dispatcher needs it for the two system -> app steps that are not an
     /// `IAccessibilityManager` call: capturing the app thread from
@@ -826,7 +841,13 @@ pub struct ServiceHost {
     alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
     audio: Option<std::sync::Arc<std::sync::Mutex<crate::misc::AudioState>>>,
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
+    shared_storage: Option<std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
+    wifi: Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>>,
+    status_strip: Option<
+        std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>,
+    >,
+    status_strip_timezone: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pending_alarm_completion: Option<std::sync::Arc<crate::alarm_manager::AlarmCompletion>>,
     alarm_delivery_watch: Vec<(BinderId, std::sync::Arc<crate::alarm_manager::AlarmCompletion>)>,
 }
@@ -851,6 +872,16 @@ pub enum GuestCommand {
         app_bounds: acos_wm::RectI,
         /// `WindowConfiguration.WINDOWING_MODE_*` (`1` = fullscreen, `6` = multi-window, …).
         windowing_mode: i32,
+        activity: Option<String>,
+    },
+    /// Deliver an app-initiated PiP window update to the owning guest process
+    /// (`PIPWINDOW <l> <t> <r> <b> <al> <at> <ar> <ab> [activity]`), i.e.
+    /// `WINDOW 2 …` without consuming the multi-window command ack counter.
+    PipWindow {
+        task: i32,
+        process: u32,
+        rect: acos_wm::RectI,
+        app_bounds: acos_wm::RectI,
         activity: Option<String>,
     },
     LaunchAdjacent {
@@ -885,6 +916,7 @@ impl GuestCommand {
     pub fn process(&self) -> u32 {
         match self {
             Self::Window { process, .. }
+            | Self::PipWindow { process, .. }
             | Self::LaunchAdjacent { process, .. }
             | Self::FinishActivity { process, .. }
             | Self::TopResumed { process, .. }
@@ -910,6 +942,28 @@ impl GuestCommand {
             } => {
                 let base = format!(
                     "WINDOW {windowing_mode} {} {} {} {} {} {} {} {}",
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    app_bounds.left,
+                    app_bounds.top,
+                    app_bounds.right,
+                    app_bounds.bottom
+                );
+                match activity {
+                    Some(activity) => format!("{base} {activity}"),
+                    None => base,
+                }
+            }
+            Self::PipWindow {
+                rect,
+                app_bounds,
+                activity,
+                ..
+            } => {
+                let base = format!(
+                    "PIPWINDOW {} {} {} {} {} {} {} {}",
                     rect.left,
                     rect.top,
                     rect.right,
@@ -1114,6 +1168,7 @@ impl ServiceHost {
             seq: AtomicU64::new(1),
             constructions: 0,
             notification: None,
+            statusbar: None,
             a11y: None,
             connectivity: None,
             a11y_connection: None,
@@ -1137,7 +1192,11 @@ impl ServiceHost {
             alarm: None,
             audio: None,
             picker: None,
+            shared_storage: None,
             battery: None,
+            wifi: None,
+            status_strip: None,
+            status_strip_timezone: std::sync::Arc::new(std::sync::Mutex::new(None)),
             pending_alarm_completion: None,
             alarm_delivery_watch: Vec::new(),
         }
@@ -2912,6 +2971,134 @@ impl ServiceHost {
         self.battery.clone()
     }
 
+    pub fn set_wifi_state(
+        &mut self,
+        state: Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>>,
+    ) {
+        self.wifi = state;
+        self.refresh_status_strip();
+    }
+
+    #[must_use]
+    pub fn wifi_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::modules::wifi::WifiState>>> {
+        self.wifi.clone()
+    }
+
+    pub fn set_status_strip_timezone(&mut self, timezone: Option<String>) {
+        *self
+            .status_strip_timezone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timezone;
+        self.refresh_status_strip();
+    }
+
+    fn ensure_status_strip(
+        &mut self,
+    ) -> std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>> {
+        self.status_strip
+            .get_or_insert_with(|| {
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::status_strip::StatusStripState::default(),
+                ))
+            })
+            .clone()
+    }
+
+    #[must_use]
+    pub fn status_strip_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>> {
+        self.status_strip.clone()
+    }
+
+    /// Refresh the strip snapshot from the session's scripted time, battery,
+    /// Wi-Fi and notification state.
+    pub fn refresh_status_strip(&mut self) {
+        let strip = self.ensure_status_strip();
+        let offset_ms = self
+            .guest_clock_offset_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let timezone = self
+            .status_strip_timezone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (battery_level, battery_charging) = self
+            .battery
+            .as_ref()
+            .map(|battery| {
+                let battery = battery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (battery.level.clamp(0, 100), battery.charging)
+            })
+            .unwrap_or((100, false));
+        let (wifi_enabled, wifi_connected) = self
+            .wifi
+            .as_ref()
+            .map(|wifi| {
+                let wifi = wifi
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (wifi.enabled, wifi.is_associated())
+            })
+            .unwrap_or((false, false));
+        let mut strip = strip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        strip.offset_ms = offset_ms;
+        strip.timezone = timezone;
+        strip.battery_level = battery_level;
+        strip.battery_charging = battery_charging;
+        strip.wifi_enabled = wifi_enabled;
+        strip.wifi_connected = wifi_connected;
+    }
+
+    /// Turn the opt-in status bar strip on or off; off removes it from the
+    /// compositor so capture is pixel-identical with no strip work.
+    pub fn set_status_strip_enabled(&mut self, enabled: bool) {
+        let strip = self.ensure_status_strip();
+        self.refresh_status_strip();
+        strip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enabled = enabled;
+        let compositor = self.compositor.get();
+        if let Some(compositor) = &compositor {
+            compositor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_status_strip(enabled.then(|| strip.clone()));
+        }
+        if enabled {
+            if let (Some(wms), Some(compositor)) = (&self.wms, &compositor) {
+                wms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .refresh_bound_layer_placements(compositor);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn status_strip_snapshot(&mut self) -> serde_json::Value {
+        self.refresh_status_strip();
+        let chrome = self
+            .wms
+            .as_ref()
+            .and_then(|wms| {
+                wms.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .status_bar_chrome()
+            });
+        let strip = self.ensure_status_strip();
+        let strip = strip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        strip.snapshot(crate::status_strip::host_now_ms(), chrome)
+    }
+
     /// The state behind the `connectivity` service that is answering right now.
     #[must_use]
     pub fn connectivity_state(
@@ -2990,6 +3177,23 @@ impl ServiceHost {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::declared::NotificationState>>> {
         self.notification.as_ref().map(std::sync::Arc::clone)
+    }
+
+    /// Register the `IStatusBarService` state (called by
+    /// [`crate::registry::install`]).
+    pub fn set_statusbar_state(
+        &mut self,
+        state: std::sync::Arc<std::sync::Mutex<crate::declared::StatusBarState>>,
+    ) {
+        self.statusbar = Some(state);
+    }
+
+    /// The `IStatusBarService` state, when the standard set is installed.
+    #[must_use]
+    pub fn statusbar_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::declared::StatusBarState>>> {
+        self.statusbar.as_ref().map(std::sync::Arc::clone)
     }
 
     /// Publish the session's `PendingIntent` delivery path (called by
@@ -4013,6 +4217,22 @@ impl ServiceHost {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>> {
         self.picker.clone()
+    }
+
+    /// Attach the session's shared storage state.
+    pub fn set_shared_storage(
+        &mut self,
+        shared: std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>,
+    ) {
+        self.shared_storage = Some(shared);
+    }
+
+    /// Shared handle to the session's shared storage state, if wired.
+    #[must_use]
+    pub fn shared_storage(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::shared_storage::SharedStorage>>> {
+        self.shared_storage.clone()
     }
 
     /// Deliver a host-initiated deep link (`ACTION_VIEW`) through ATMS to a

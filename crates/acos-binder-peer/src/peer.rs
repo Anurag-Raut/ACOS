@@ -451,6 +451,8 @@ pub struct Peer {
     authorized: HashMap<u32, AuthorizedProcess>,
     /// When true, connections must present a launcher-authorized identity.
     enforce_authorized_processes: bool,
+    /// The FUSE mounts of shared storage that the serve loop watches.
+    shared_mounts: Option<std::sync::Arc<acos_services::shared_storage::SharedMounts>>,
     /// The `am instrument` run of this session, when it has one.
     instrumentation: Option<InstrumentationSeat>,
 }
@@ -540,6 +542,7 @@ impl Peer {
             foreign_released: 0,
             authorized: HashMap::new(),
             enforce_authorized_processes: false,
+            shared_mounts: None,
             instrumentation: None,
         }
     }
@@ -838,6 +841,22 @@ impl Peer {
             .get_mut(tag as usize)
             .and_then(Option::as_mut)
             .map(|c| &mut c.launch)
+    }
+
+    /// Let the serve loop start the shared storage of a process on its first use.
+    pub fn set_shared_mounts(
+        &mut self,
+        mounts: std::sync::Arc<acos_services::shared_storage::SharedMounts>,
+    ) {
+        self.shared_mounts = Some(mounts);
+    }
+
+    /// The mounts that [`Self::set_shared_mounts`] attached.
+    #[must_use]
+    pub fn shared_mounts(
+        &self,
+    ) -> Option<&std::sync::Arc<acos_services::shared_storage::SharedMounts>> {
+        self.shared_mounts.as_ref()
     }
 
     /// Turn on strict process authorization. When enabled, a connection is

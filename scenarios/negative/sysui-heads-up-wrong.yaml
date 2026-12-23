@@ -1,0 +1,71 @@
+# Negative control for scenarios/sysui5-heads-up.yaml: a default-importance
+# notification (channel importance 3) must not show a heads-up overlay. The
+# scenario asserts the heads-up is visible and must fail with ASSERTION_FAILED.
+version: 1
+name: sysui-heads-up-wrong
+description: >-
+  Negative twin of sysui5-heads-up: post the default-importance fixture
+  notification, verify no heads-up node exists, then assert the notifications
+  module reports a non-empty heads-up list. ACOS must fail with
+  ASSERTION_FAILED because importance below HIGH never opens a heads-up.
+app: fixtures/build/apps/notif-perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.notifpermprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: posted}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: posted}
+      text: {exact: "posted: id 7"}
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: false
+      timeout_ms: 10000
+      ordered: true
+      patterns:
+        - '^channel created id=probe$'
+        - '^notified tag=probe-notification id=7$'
+  - assert_not_visible:
+      selector: {id: shade_heads_up}
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        ok: true
+        value:
+          posted:
+            - id: 7
+              tag: probe-notification
+          heads_up:
+            - key: 8:heads-up
+              full_screen_intent: false
+              critical_call: false
+          top_heads_up: 8:heads-up

@@ -9,6 +9,7 @@
 
 use acos_parcel::binder::BinderId;
 use acos_parcel::Parcel;
+use acos_services::atms::AtmsService;
 use acos_services::module::{ModuleConfig, ModuleRegistry, Profile};
 use acos_services::parcelable::write_payload;
 use acos_services::value::{Parcelable, Value};
@@ -16,6 +17,7 @@ use acos_services::{Bundle, ServiceHost};
 
 const NOTIFICATION_MANAGER: &str = "android.app.INotificationManager";
 const ACTIVITY_MANAGER: &str = "android.app.IActivityManager";
+const STATUS_BAR: &str = "com.android.internal.statusbar.IStatusBarService";
 /// `enqueueNotificationWithTag` (API-34 table, code 7).
 const ENQUEUE_NOTIFICATION_WITH_TAG: u32 = 7;
 /// `areNotificationsEnabled` (code 20).
@@ -417,6 +419,79 @@ fn attaching_the_module_takes_the_name_over_and_detach_restores_core() {
 
 /// Item 2: `getIntentSender` answers a sender, and `send` replays the stored
 /// intent through the real start path.
+#[test]
+fn expand_notifications_panel_opens_the_shade_and_detach_clears_the_hook() {
+    let apk = std::path::Path::new("../../fixtures/build/apps/systemui.apk");
+    assert!(
+        apk.exists(),
+        "the systemui fixture is built: {}",
+        apk.display()
+    );
+    let (mut host, mut registry) = installed_session();
+    {
+        let object = host
+            .ensure("android.app.IActivityTaskManager")
+            .expect("atms");
+        let atms = object
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<AtmsService>())
+            .expect("atms");
+        atms.seed_manifest_from_apk(apk).expect("seed systemui manifest");
+    }
+    let statusbar = binder_of(&mut host, "statusbar");
+    let reply = host
+        .invoke(statusbar, STATUS_BAR, "expandNotificationsPanel", &[])
+        .expect("expandNotificationsPanel");
+    assert!(reply.is_empty(), "expandNotificationsPanel returns void");
+    let spawns = {
+        let object = host
+            .ensure("android.app.IActivityTaskManager")
+            .expect("atms");
+        let atms = object
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<AtmsService>())
+            .expect("atms");
+        atms.take_spawn_requests()
+    };
+    assert_eq!(spawns.len(), 1, "the shade system app is spawned: {spawns:?}");
+    assert_eq!(spawns[0].package, "com.android.systemui");
+    assert_eq!(
+        spawns[0].component,
+        "com.android.systemui/com.android.systemui.ShadeActivity"
+    );
+    assert_eq!(spawns[0].reason, "startActivity");
+
+    registry
+        .detach(&mut host, "system.notifications")
+        .expect("detach");
+    let reply = host
+        .invoke(statusbar, STATUS_BAR, "expandNotificationsPanel", &[])
+        .expect("expandNotificationsPanel without the module");
+    assert!(reply.is_empty());
+    let spawns = {
+        let object = host
+            .ensure("android.app.IActivityTaskManager")
+            .expect("atms");
+        let atms = object
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<AtmsService>())
+            .expect("atms");
+        atms.take_spawn_requests()
+    };
+    assert!(
+        spawns.is_empty(),
+        "detach clears the expand hook, so nothing spawns: {spawns:?}"
+    );
+    let calls = host
+        .statusbar_state()
+        .expect("statusbar state")
+        .lock()
+        .expect("lock")
+        .calls
+        .clone();
+    assert_eq!(calls, vec!["expandNotificationsPanel", "expandNotificationsPanel"]);
+}
+
 #[test]
 fn get_intent_sender_returns_a_sender_whose_send_starts_the_activity() {
     let apk = std::path::Path::new("../../fixtures/build/apps/hello-views.apk");

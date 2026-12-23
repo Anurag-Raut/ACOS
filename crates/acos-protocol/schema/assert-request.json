@@ -1,10 +1,12 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
   "definitions": {
     "Assertion": {
       "description": "Any assertion the `assert` command can evaluate.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "Node text (and optional bounds).",
           "properties": {
             "bounds": {
@@ -69,6 +71,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Node visibility.",
           "properties": {
             "bounds": {
@@ -124,6 +127,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Node invisibility.",
           "properties": {
             "bounds": {
@@ -179,6 +183,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Node state flags.",
           "properties": {
             "checked": {
@@ -272,6 +277,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Log line sequence.",
           "properties": {
             "kind": {
@@ -328,6 +334,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "No crash/ANR.",
           "properties": {
             "kind": {
@@ -352,6 +359,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Screenshot regression.",
           "properties": {
             "baseline": {
@@ -401,6 +409,7 @@
       "description": "The display a session renders to.\n\n`none` is headless: capture/observe must return `NO_DISPLAY` instead of silently allocating a surface.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "No display at all (headless logic/storage tests).",
           "properties": {
             "mode": {
@@ -416,6 +425,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Offscreen software surface with an explicit size and density.",
           "properties": {
             "density_dpi": {
@@ -494,6 +504,7 @@
       ]
     },
     "RegionMask": {
+      "additionalProperties": false,
       "description": "A rectangle excluded from screenshot comparison (clock, status bar, ...).\n\nBounds are **display pixels**, like every other rectangle in the scenario format; the executor maps them onto the frame with the frame's `display_origin`.",
       "properties": {
         "bounds": {
@@ -518,6 +529,7 @@
       "type": "object"
     },
     "RequestBase": {
+      "additionalProperties": false,
       "description": "Identity fields present on every request.",
       "properties": {
         "budget": {
@@ -594,6 +606,7 @@
       "type": "object"
     },
     "ResourceBudget": {
+      "additionalProperties": false,
       "description": "Hard resource budgets for one request or one scenario.\n\nEvery field is opt-in; `None` means \"use the engine default\". The engine must return `RESOURCE_LIMIT`/`TIMEOUT` when a budget is exhausted instead of silently exceeding it.",
       "properties": {
         "cpu_ms": {
@@ -627,6 +640,7 @@
       "type": "object"
     },
     "Selector": {
+      "additionalProperties": false,
       "description": "A node selector. See the module docs for the stable matching rules.",
       "properties": {
         "bounds": {
@@ -730,6 +744,7 @@
       ]
     },
     "TextMatch": {
+      "additionalProperties": false,
       "description": "A text matching rule: exactly one of `exact`, `contains`, `regex`.\n\nA struct rather than an enum so the agent-facing YAML/JSON form is a plain map (`text: {exact: \"Greet\"}`) and not a YAML `!tag`.",
       "properties": {
         "contains": {

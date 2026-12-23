@@ -68,6 +68,7 @@ impl std::fmt::Display for IsolationLevel {
 /// silently allocating a surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
+#[serde(deny_unknown_fields)]
 pub enum DisplaySpec {
     /// No display at all (headless logic/storage tests).
     None,
@@ -116,6 +117,7 @@ impl DisplaySpec {
 /// must return `RESOURCE_LIMIT`/`TIMEOUT` when a budget is exhausted instead of
 /// silently exceeding it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceBudget {
     /// Maximum resident memory attributable to this request/session, in MiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]

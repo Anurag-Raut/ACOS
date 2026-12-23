@@ -141,5 +141,4 @@ steps:
       selector: {id: start_b, text: {exact: "Start B"}}
       timeout_ms: 20000
 
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

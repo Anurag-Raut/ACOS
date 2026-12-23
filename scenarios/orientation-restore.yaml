@@ -144,5 +144,4 @@ steps:
       h: 2400
       min_distinct_colors: 2
 
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

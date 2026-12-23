@@ -146,5 +146,4 @@ steps:
       text: {exact: "2"}
       bounds: [42, 317, 63, 368]
 
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

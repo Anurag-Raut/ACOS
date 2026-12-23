@@ -98,6 +98,7 @@ impl CommandName {
 
 /// Identity fields present on every request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RequestBase {
     /// Client-chosen request id, echoed in the envelope and used as the frame
     /// `cause_id` for actions that produce a frame.
@@ -171,6 +172,7 @@ impl RequestBase {
 
 /// `inspect`: static APK analysis.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct InspectRequest {
     /// Identity fields.
     pub base: RequestBase,
@@ -483,6 +485,7 @@ pub struct InspectResult {
 
 /// `run-dex`: execute a DEX `main`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunDexRequest {
     /// Identity fields.
     pub base: RequestBase,
@@ -551,6 +554,7 @@ pub enum DataPolicy {
 
 /// `run`: launch an app and create a session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunRequest {
     /// Identity fields; `isolation` and `display` are honoured here.
     pub base: RequestBase,
@@ -603,6 +607,7 @@ pub struct RunResponse {
 
 /// `observe`: UI tree, text and frame metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ObserveRequest {
     /// Identity fields.
     pub base: RequestBase,
@@ -704,6 +709,7 @@ pub enum CaptureFormat {
 
 /// `capture`: obtain a fresh frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureRequest {
     /// Identity fields.
     pub base: RequestBase,
@@ -749,6 +755,7 @@ pub struct CaptureResponse {
 
 /// A point in screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Point {
     /// X coordinate.
     pub x: i32,
@@ -803,6 +810,7 @@ pub enum KeyName {
 /// One input action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum Action {
     /// Tap a selector or a point.
     Tap {
@@ -1025,6 +1033,7 @@ pub enum ActionDiff {
 
 /// `action`: deliver one input action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ActionRequest {
     /// Identity fields.
     pub base: RequestBase,
@@ -1072,6 +1081,7 @@ pub struct ActionResponse {
 
 /// `assert`: evaluate an assertion.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AssertRequest {
     /// Identity fields.
     pub base: RequestBase,
@@ -1100,6 +1110,7 @@ pub struct AssertResponse {
 
 /// `events`: read the session event stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EventsRequest {
     /// Identity fields.
     pub base: RequestBase,
@@ -1151,6 +1162,7 @@ pub enum ResetScope {
 
 /// `reset`: reset session/app/data state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ResetRequest {
     /// Identity fields.
     pub base: RequestBase,
@@ -1178,6 +1190,7 @@ pub struct ResetResponse {
 
 /// `profile`: collect metrics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileRequest {
     /// Identity fields.
     pub base: RequestBase,
@@ -1206,6 +1219,7 @@ pub struct ProfileResponse {
 
 /// `destroy`: tear down a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DestroyRequest {
     /// Identity fields.
     pub base: RequestBase,
@@ -1300,6 +1314,7 @@ impl VerifyEngine {
 
 /// `verify`: run an APK + scenario and produce artifacts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct VerifyRequest {
     /// Identity fields.
     pub base: RequestBase,
@@ -1418,6 +1433,7 @@ pub struct CapabilityCheck {
 
 /// `capability-report`: what this engine can do for an APK/scenario.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilityReportRequest {
     /// Identity fields.
     pub base: RequestBase,
@@ -1466,6 +1482,7 @@ pub struct CapabilityReport {
 /// A request for any command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "command", content = "request", rename_all = "kebab-case")]
+#[serde(deny_unknown_fields)]
 pub enum CommandRequest {
     /// `inspect`.
     Inspect(InspectRequest),

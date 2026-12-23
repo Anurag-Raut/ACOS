@@ -29,8 +29,7 @@ steps:
   - set_theme:
       theme: dark
   - wait_for:
-      selector: {id: label}
-      text: {contains: "night=true mode=2 cb=1 bg=ff101820 fg=ffffffff"}
+      selector: {id: label, text: {contains: "night=true mode=2 cb=1 bg=ff101820 fg=ffffffff"}}
       timeout_ms: 10000
   - assert_log:
       tag: AcosThemeConfig
@@ -46,8 +45,7 @@ steps:
   - set_theme:
       theme: light
   - wait_for:
-      selector: {id: label}
-      text: {contains: "night=false mode=1 cb=2 bg=ffffffff fg=ff000000"}
+      selector: {id: label, text: {contains: "night=false mode=1 cb=2 bg=ffffffff fg=ff000000"}}
       timeout_ms: 10000
   - assert_log:
       tag: AcosThemeConfig
@@ -60,5 +58,4 @@ steps:
       w: 100
       h: 100
       hash: "e2ce7238a89a97ffcf46b9a0b4af34fb4e189f0fb18bd15e2cfa527833f776bf"
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

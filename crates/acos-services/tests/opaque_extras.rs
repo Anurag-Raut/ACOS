@@ -493,7 +493,7 @@ fn a_styled_element_and_an_impossible_count_are_refused() {
         p.write_int32(1);
         p.write_int32(0);
         p.write_string8("styled").unwrap();
-        p.write_int32(0);
+        p.write_int32(1);
     });
     let error = parcelable::read_dynamic(&mut rewound(&styled)).expect_err("spans have no length");
     assert!(matches!(error, ServiceError::UnsupportedParcelable { .. }), "{error:?}");

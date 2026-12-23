@@ -118,6 +118,7 @@ pub const KNOWN_NEEDS_ENV: &[&str] = &["pasta", "metro"];
 /// **exactly one** is present. (A Rust enum would map to YAML `!tag` syntax with
 /// `serde_yaml_ng`, which is not the agent-facing format.)
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Step {
     /// Launch the app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -569,6 +570,7 @@ impl Step {
 /// It has no target: Back goes to the focused window. SE1's opt-in
 /// `expect_change` is the only field, so `- back: {}` keeps parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BackStep {
     /// SE1: fail the step when the settled frame's pixels are unchanged.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -580,6 +582,7 @@ pub struct BackStep {
 
 /// `launch`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LaunchStep {
     /// Explicit component (`pkg/.Activity` or `.Activity`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -632,6 +635,7 @@ pub struct LaunchStep {
 /// `timeout_ms` to wait for a state the app reaches. The step's observation
 /// records `waited_ms`, so the verdict shows the delay actually elapsed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WaitStep {
     /// Milliseconds to wait (1..=600000).
     pub ms: u64,
@@ -645,6 +649,7 @@ pub struct WaitStep {
 /// RN/RefApp screen). A `wait_for` that passed on a content-settled tree says so
 /// in its `settle` record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WaitForStep {
     /// Selector to wait for.
     pub selector: Selector,
@@ -689,6 +694,7 @@ pub enum StepSettle {
 
 /// `tap`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TapStep {
     /// Target selector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -837,6 +843,7 @@ impl SwipeDirection {
 /// Geometry: explicit `from`/`to` points, or `direction` (+ optional `distance`)
 /// over the display. Exactly one form is accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SwipeStep {
     /// Gesture start (finger down), in display pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -882,6 +889,7 @@ pub struct SwipeStep {
 /// a miss is a structured `ELEMENT_NOT_FOUND` naming the attempts and the last
 /// tree's texts - never a pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ScrollUntilStep {
     /// The node to scroll into view.
     pub selector: Selector,
@@ -913,6 +921,7 @@ pub struct ScrollUntilStep {
 
 /// `type`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TypeStep {
     /// Target selector (absent = current focus).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -940,6 +949,7 @@ pub struct TypeStep {
 
 /// `key`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct KeyStep {
     /// Symbolic key.
     pub key: KeyName,
@@ -961,6 +971,7 @@ pub struct KeyStep {
 
 /// `rotate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RotateStep {
     /// Requested orientation.
     pub orientation: Orientation,
@@ -1070,6 +1081,7 @@ impl RecordAction {
 
 /// `reset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ResetStep {
     /// Reset scope.
     pub scope: ResetScope,
@@ -1080,6 +1092,7 @@ pub struct ResetStep {
 
 /// One mocked HTTP response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkRule {
     /// HTTP method (defaults to any).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1104,6 +1117,7 @@ pub struct NetworkRule {
 
 /// `set_network`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkSetup {
     /// Force offline/online state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1134,6 +1148,7 @@ pub enum PermissionState {
 /// that is drawn and tapped above an activity can only pass when the reported
 /// stack actually says so.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WindowOrderAssertion {
     /// Expected window kinds, bottom to top (`application`,
     /// `application_overlay`, `sub_window`, …). The count must match exactly:
@@ -1155,6 +1170,7 @@ pub struct WindowOrderAssertion {
 
 /// `set_permission`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PermissionSetup {
     /// Fully qualified permission name.
     pub permission: String,
@@ -1164,6 +1180,7 @@ pub struct PermissionSetup {
 
 /// `set_locale`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LocaleSetup {
     /// BCP-47-ish locale (`en-US`, `pt_BR`).
     pub locale: String,
@@ -1171,6 +1188,7 @@ pub struct LocaleSetup {
 
 /// `set_density`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DensitySetup {
     /// Density in dpi.
     pub density_dpi: u32,
@@ -1190,6 +1208,7 @@ pub enum Theme {
 
 /// `set_theme`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ThemeSetup {
     /// Theme to apply.
     pub theme: Theme,
@@ -1197,6 +1216,7 @@ pub struct ThemeSetup {
 
 /// `set_time`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TimeSetup {
     /// RFC 3339 UTC timestamp.
     pub timestamp: String,
@@ -1513,6 +1533,7 @@ pub struct TreeSizeAssertion {
 
 /// `call_activity_method` (optional; debug/source-owned builds only).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CallActivityMethodStep {
     /// Activity component (defaults to the launched activity).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1526,6 +1547,7 @@ pub struct CallActivityMethodStep {
 
 /// Artifact options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct OutputOptions {
     /// Write the event trace (`events.jsonl`).
     #[serde(default = "default_true")]
@@ -1571,6 +1593,7 @@ const fn default_timeout_ms() -> u64 {
 
 /// A negative scenario's pinned failure (see [`Scenario::expect_error`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ExpectedError {
     /// Error code the run must report (`ASSERTION_FAILED`, `TIMEOUT`, ...).
     pub code: String,
@@ -1582,6 +1605,7 @@ pub struct ExpectedError {
 
 /// A complete scenario.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Scenario {
     /// Format version; must be [`SCENARIO_VERSION`].
     pub version: u32,
@@ -1654,6 +1678,9 @@ pub struct Scenario {
     /// another code/reason is a harness error, never a successful negative.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_error: Option<ExpectedError>,
+    /// Trust classification for this run (`trusted` default, `untrusted` opt-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
     /// W7b: per-session app-window inset model (`carve`/`report`).
     ///
     /// Selects the model for this scenario exactly as `ACOS_WM_INSETS` does,
@@ -2442,6 +2469,11 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
             v.push("$.theme", "theme must be `light` or `dark`");
         }
     }
+    if let Some(trust) = &scenario.trust {
+        if trust != "trusted" && trust != "untrusted" {
+            v.push("$.trust", "trust must be `trusted` or `untrusted`");
+        }
+    }
     if let Some(insets) = &scenario.insets {
         if !insets.eq_ignore_ascii_case("carve") && !insets.eq_ignore_ascii_case("report") {
             v.push("$.insets", "insets must be `carve` or `report`");
@@ -2816,10 +2848,11 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     && assertion.clickable.is_none()
                     && assertion.scrollable.is_none()
                     && assertion.checked.is_none()
+                    && assertion.selected.is_none()
                 {
                     v.push(
                         &path,
-                        "assert_state needs at least one expected flag (visible/enabled/focused/clickable/scrollable/checked)",
+                        "assert_state needs at least one expected flag (visible/enabled/focused/clickable/scrollable/checked/selected)",
                     );
                 }
                 validate_timeout(&mut v, &format!("{path}.timeout_ms"), assertion.timeout_ms);
@@ -3007,14 +3040,24 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     }
                 }
                 if let Some(expect) = &record.expect {
-                    if let Some(object) = expect.as_object() {
-                        for key in ["min_frames", "min_duration_ms"] {
-                            if let Some(value) = object.get(key) {
-                                if value.as_u64().is_none() {
-                                    v.push(
-                                        format!("{path}.expect.{key}"),
-                                        format!("{key} must be a non-negative integer"),
-                                    );
+                    match expect.as_object() {
+                        None => v.push(
+                            format!("{path}.expect"),
+                            "record.expect must be an object (a JSON subset of the reply)",
+                        ),
+                        Some(object) if object.is_empty() => v.push(
+                            format!("{path}.expect"),
+                            "record.expect must not be empty; omit it or name at least one field",
+                        ),
+                        Some(object) => {
+                            for key in ["min_frames", "min_duration_ms"] {
+                                if let Some(value) = object.get(key) {
+                                    if value.as_u64().is_none() {
+                                        v.push(
+                                            format!("{path}.expect.{key}"),
+                                            format!("{key} must be a non-negative integer"),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3189,6 +3232,14 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 if let Some(args) = &ctl.args {
                     if !args.is_object() && !args.is_null() {
                         v.push(format!("{path}.args"), "args must be an object");
+                    }
+                }
+                if let Some(expect) = &ctl.expect {
+                    if expect.as_object().is_some_and(|object| object.is_empty()) {
+                        v.push(
+                            format!("{path}.expect"),
+                            "service_ctl.expect must not be empty; omit it or name at least one field",
+                        );
                     }
                 }
                 if let Some(timeout) = ctl.timeout_ms {
@@ -3441,13 +3492,21 @@ fn schema_matches(root: &Value, schema: &Value, value: &Value, path: &str) -> bo
                 }
             }
         }
-        if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
-            let unknown = match properties {
-                Some(properties) => object.keys().any(|key| !properties.contains_key(key)),
-                None => !object.is_empty(),
-            };
-            if unknown {
-                return false;
+        if let Some(additional) = schema.get("additionalProperties") {
+            if additional == &Value::Bool(false) {
+                let unknown = properties
+                    .is_none_or(|properties| object.keys().any(|key| !properties.contains_key(key)));
+                if unknown {
+                    return false;
+                }
+            } else {
+                for (key, child) in object {
+                    if properties.is_none_or(|properties| !properties.contains_key(key))
+                        && !schema_matches(root, additional, child, &schema_child_path(path, key))
+                    {
+                        return false;
+                    }
+                }
             }
         }
     }
@@ -3671,16 +3730,37 @@ fn collect_schema_errors(
                     validation,
                 );
             }
-            if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
-                for key in object.keys() {
-                    if !properties.contains_key(key) {
-                        let child = schema_child_path(path, key);
-                        validation.push(
+        }
+        if let Some(additional) = schema.get("additionalProperties") {
+            if additional != &Value::Bool(false) {
+                for (key, child) in object {
+                    if properties.is_none_or(|properties| !properties.contains_key(key)) {
+                        collect_schema_errors(
+                            root,
+                            additional,
                             child,
-                            format!("YAML/format parse failed: {path}: unknown field `{key}`"),
+                            &schema_child_path(path, key),
+                            validation,
                         );
                     }
                 }
+            }
+        }
+        if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+            let unknown: Vec<&String> = object
+                .keys()
+                .filter(|key| properties.is_none_or(|properties| !properties.contains_key(*key)))
+                .collect();
+            for key in unknown {
+                let child = schema_child_path(path, key);
+                let message = if key == "text" && object.contains_key("selector") {
+                    format!(
+                        "YAML/format parse failed: {path}: unknown field `text` beside `selector`; put the matcher in the selector, e.g. selector: {{id: ..., text: {{...}}}}"
+                    )
+                } else {
+                    format!("YAML/format parse failed: {path}: unknown field `{key}`")
+                };
+                validation.push(child, message);
             }
         }
     }
@@ -4624,5 +4704,42 @@ steps:
                     && error.message.contains("microg")),
             "{rejected:?}"
         );
+    }
+
+    #[test]
+    fn empty_assertions_and_expectations_are_rejected_not_skipped() {
+        let head = "version: 1\nname: strict\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - launch: {activity: a.b/.Main}\n";
+
+        let empty_state = Scenario::from_yaml_str(&format!(
+            "{head}  - assert_state: {{selector: {{id: status}}}}\n"
+        ))
+        .expect_err("assert_state with no flags must be rejected");
+        assert!(
+            empty_state
+                .errors
+                .iter()
+                .any(|error| error.message.contains("at least one expected flag")),
+            "{empty_state:?}"
+        );
+        Scenario::from_yaml_str(&format!(
+            "{head}  - assert_state: {{selector: {{id: status}}, selected: true}}\n"
+        ))
+        .expect("selected is a real state flag");
+
+        for step in [
+            "  - record: {action: start, expect: {}}\n",
+            "  - record: {action: start, expect: [frames]}\n",
+            "  - service_ctl: {module: ui, op: set_theme, args: {theme: dark}, expect: {}}\n",
+        ] {
+            let error = Scenario::from_yaml_str(&format!("{head}{step}"))
+                .expect_err("empty or non-object expectation must be rejected");
+            assert!(
+                error
+                    .errors
+                    .iter()
+                    .any(|error| error.message.contains("expect must")),
+                "{step}: {error:?}"
+            );
+        }
     }
 }

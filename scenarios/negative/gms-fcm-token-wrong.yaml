@@ -83,5 +83,4 @@ steps:
         - '^reply req=102 token=second-token-xyz789$'
         - '^send req=103 delete=true$'
         - '^reply req=103 error=SERVICE_NOT_AVAILABLE$'
-  - assert_no_crash:
-      timeout_ms: 5000
+  - assert_no_crash: {}

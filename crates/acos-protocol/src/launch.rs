@@ -361,6 +361,7 @@ impl JsonSchema for ExtraValue {
                 object: Some(Box::new(ObjectValidation {
                     properties,
                     required,
+                    additional_properties: Some(Box::new(Schema::Bool(false))),
                     ..ObjectValidation::default()
                 })),
                 metadata: Some(Box::new(Metadata {
@@ -405,6 +406,7 @@ impl JsonSchema for ExtraValue {
 /// `extras` is keyed by the extra name; the map is ordered so the encoded
 /// `Bundle` is deterministic.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LaunchIntent {
     /// `Intent.setAction` (absent keeps the launcher's `ACTION_MAIN`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

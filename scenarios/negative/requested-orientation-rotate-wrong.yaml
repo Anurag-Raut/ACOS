@@ -22,18 +22,15 @@ steps:
       extras: {u3: handler}
       clear_state: true
   - wait_for:
-      selector: {id: label}
-      text: {contains: "event=config create=1 resume=1 dup=0 cb=1 ori=land"}
+      selector: {id: label, text: {contains: "event=config create=1 resume=1 dup=0 cb=1 ori=land"}}
       timeout_ms: 15000
   - tap: {selector: {id: start_second}}
   - wait_for:
-      selector: {id: label}
-      text: {contains: "event=resume create=1 resume=1 dup=0 cfg=0 restored=false state=0 ori=land"}
+      selector: {id: label, text: {contains: "event=resume create=1 resume=1 dup=0 cfg=0 restored=false state=0 ori=land"}}
       timeout_ms: 10000
   - tap: {selector: {id: request_portrait}}
   - wait_for:
-      selector: {id: label}
-      text: {contains: "event=resume create=2 resume=2 dup=0 cfg=0 restored=true state=0 ori=port"}
+      selector: {id: label, text: {contains: "event=resume create=2 resume=2 dup=0 cfg=0 restored=true state=0 ori=port"}}
       timeout_ms: 15000
   - assert_text:
       selector: {id: label}

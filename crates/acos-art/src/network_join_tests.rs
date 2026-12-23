@@ -117,6 +117,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
     let relay_root = root_dir.join("relay");
     crate::secure_private_dir(&relay_root).expect("relay root");
     let shared = SecondaryShared {
+        shared_mounts: None,
         root,
         image: None,
         substrate: data.join("substrate.so"),
@@ -144,7 +145,7 @@ fn secondary_command_joins_primary_network_only_when_network_is_real() {
         control_session: String::new(),
         rotation: Arc::new(AtomicU8::new(0)),
         media_shim: None,
-        media_session_props: None,
+        session_props: None,
         app_data: data.join("app-data"),
         net_session: Some("shared-net".to_string()),
         net_join_token_file: Some(crate::spike_net::join_token_file(&relay_root)),

@@ -1,0 +1,161 @@
+# SYSUI11: the status bar strip is opt-in and off by default.
+#
+# Without the status_bar launch config or control, the strip paints nothing:
+# the status bar band stays one solid colour, the window stack contains only the
+# application, and no system-UI window or process is started. The runtime
+# control op can turn the strip on for the session and off again, restoring the
+# exact original pixels.
+version: 1
+name: sysui11-status-bar-off
+description: >-
+  Launch with system.notifications attached and no status_bar config. Assert the
+  runtime snapshot reports enabled false and visible false, the top status bar
+  region is one solid colour, and only the application window exists. Enable the
+  strip with the status_bar control op and assert pixels appear with the
+  application still the only window; disable it and assert the exact solid hash
+  returns and the app stays focused with zero focus losses.
+app: fixtures/build/apps/notif-perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
+  - id: net.wifi
+    profile: scripted
+  - id: system.battery
+    profile: scripted
+    config:
+      level: 33
+      charging: true
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.notifpermprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: posted}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: focus_losses}
+      text: {exact: "focus_losses=0"}
+
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        ok: true
+        value:
+          enabled: false
+          visible: false
+          light_icons: false
+          icon_color: "#FFFFFF"
+          timezone: "UTC"
+          offset_ms: 0
+          notifications: 1
+          battery_level: 33
+          battery_charging: true
+          wifi_enabled: true
+          wifi_connected: true
+  - assert_windows:
+      order: [application]
+      focus: application
+      focus_type: TYPE_BASE_APPLICATION
+      types: [TYPE_BASE_APPLICATION]
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      max_distinct_colors: 1
+      hash: "ea12fa50c1bdd9bdd1cecc0e3312f67df6bfbb5d8c62972e0d3ec7c153402047"
+
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {enabled: true}
+      expect:
+        ok: true
+        value:
+          enabled: true
+          visible: true
+          light_icons: false
+          icon_color: "#FFFFFF"
+          notifications: 1
+          battery_level: 33
+          battery_charging: true
+          wifi_enabled: true
+          wifi_connected: true
+  - assert_windows:
+      order: [application]
+      focus: application
+      focus_type: TYPE_BASE_APPLICATION
+      types: [TYPE_BASE_APPLICATION]
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      min_distinct_colors: 2
+
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {enabled: false}
+      expect:
+        ok: true
+        value:
+          enabled: false
+          visible: false
+          light_icons: false
+          icon_color: "#FFFFFF"
+          notifications: 1
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      max_distinct_colors: 1
+      hash: "ea12fa50c1bdd9bdd1cecc0e3312f67df6bfbb5d8c62972e0d3ec7c153402047"
+  - assert_windows:
+      order: [application]
+      focus: application
+      focus_type: TYPE_BASE_APPLICATION
+      types: [TYPE_BASE_APPLICATION]
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: focus_losses}
+      text: {exact: "focus_losses=0"}
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        value:
+          enabled: false
+          visible: false
+          notifications: 1

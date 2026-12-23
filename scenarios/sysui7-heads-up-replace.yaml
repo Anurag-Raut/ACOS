@@ -1,0 +1,142 @@
+# SYSUI7: a newer high-importance notification replaces the visible heads-up
+# row, restarts the stock timer, and keeps both notifications posted in the
+# shade. Hiding the replacement removes only the active heads-up entry.
+version: 1
+name: sysui7-heads-up-replace
+description: >-
+  Post a high-importance notification and assert its heads-up appears with the
+  5700 ms timer. Post a second high-importance notification while the first row
+  is visible and assert the same heads-up window replaces its row with the
+  second notification, logs the replacement and a fresh 5700 ms timer, and
+  lists only the second key as active heads-up with both notifications posted.
+  Swipe up hides the replacement and leaves both posted.
+app: fixtures/build/apps/notif-perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.notifpermprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: posted}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: heads_up}
+      settle_timeout_ms: 30000
+  - wait_for:
+      selector: {id: shade_heads_up}
+      timeout_ms: 30000
+  - assert_log:
+      tag: AcosSystemUI
+      since_previous_step: false
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^heads-up created rows=1 keys=8:heads-up$'
+        - '^heads-up timer key=8:heads-up delay=5700$'
+  - assert_text:
+      selector: {text: {exact: "Heads-up title"}}
+      text: {exact: "Heads-up title"}
+
+  - wait: {ms: 900}
+  - tap:
+      x: 255
+      y: 1013
+      settle: content
+      settle_timeout_ms: 30000
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: true
+      timeout_ms: 20000
+      patterns:
+        - '^app_tap x=255 y=1013$'
+        - '^heads-up-second posted id=11$'
+  - wait_for:
+      selector: {text: {exact: "Second title"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {text: {exact: "Second text"}}
+      text: {exact: "Second text"}
+  - assert_not_visible:
+      selector: {text: {exact: "Heads-up title"}}
+  - assert_log:
+      tag: AcosSystemUI
+      since_previous_step: false
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^heads-up replaced rows=1 keys=11:heads-up-second$'
+        - '^heads-up timer key=11:heads-up-second delay=5700$'
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 7
+              tag: probe-notification
+            - id: 8
+              tag: heads-up
+            - id: 11
+              tag: heads-up-second
+          heads_up:
+            - key: 11:heads-up-second
+              full_screen_intent: false
+              critical_call: false
+          top_heads_up: 11:heads-up-second
+
+  - swipe:
+      from: {x: 540, y: 280}
+      to: {x: 540, y: 20}
+      duration_ms: 150
+  - assert_log:
+      tag: AcosSystemUI
+      timeout_ms: 20000
+      patterns:
+        - '^closed reason=swipe_up heads_up=11:heads-up-second$'
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+  - assert_not_visible:
+      selector: {id: shade_heads_up}
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 7
+              tag: probe-notification
+            - id: 8
+              tag: heads-up
+            - id: 11
+              tag: heads-up-second
+          heads_up: []
+          top_heads_up: null

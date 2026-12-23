@@ -1,0 +1,253 @@
+# PiP slice 6: Home key entry on the ART engine.
+#
+# Drives `pip-probe.apk` with the multiwindow and system.launcher modules:
+#   1. `Auto Enter` stores setAutoEnterEnabled(true) (16:9) then HOME starts
+#      the launcher and auto-enters PiP before Home shows; the callbacks fire
+#      and the pinned task stays above the launcher window.
+#   2. `expand_pip` restores PipActivity fullscreen.
+#   3. `Enter On Leave` stores auto=false; the next HOME sends
+#      user_leaving=true, the activity's onUserLeaveHint calls
+#      enterPictureInPictureMode (no second pause, stop suppressed) and pins
+#      again.
+#   4. `close_pip` finishes the pinned activity.
+version: 1
+name: pip-home-auto
+description: >-
+  Press HOME with auto-enter enabled and again with a legacy onUserLeaveHint
+  entry on pip-probe; assert PiP callbacks, pinned bounds, expand_pip back to
+  fullscreen, and close_pip finishing the activity.
+app: fixtures/build/apps/pip-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - ui.screenshot
+  - input
+services:
+  - id: multiwindow
+    profile: real
+  - id: system.launcher
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pip/.PipActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: pip_state}
+      timeout_ms: 20000
+
+  - assert_text:
+      selector: {id: pip_state}
+      text: {exact: "inPip=false pipCb=0 lastPip=false mw=false wmode=0 feature=true fired=0"}
+
+  # ---- auto-enter on HOME ------------------------------------------------
+  - tap:
+      selector: {id: btn_auto}
+
+  - wait_for:
+      selector: {id: pip_params, text: {exact: "ratio=16:9 auto=true seamless=true actions=0 hint=false err=none"}}
+      timeout_ms: 10000
+
+  - key:
+      key: home
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "onPictureInPictureModeChanged inPip=true cb=1 wmode=2"
+        - "onMultiWindowModeChanged mw=true"
+        - "onConfigurationChanged wmode=2"
+      ordered: true
+      timeout_ms: 30000
+
+  # Home is the foreground process now; its tree is the served one. The pinned
+  # PiP window must still composite above the launcher background (region has
+  # the fixture's text/buttons, not the launcher's flat background). The wait
+  # for the launcher title may auto-fall back to `settle: content`, which is not
+  # pixel evidence, so take a fresh strict capture before the region assertion.
+  - wait_for:
+      selector: {id: launcher_title}
+      timeout_ms: 15000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      timeout_ms: 15000
+      expect:
+        ok: true
+        value:
+          mode: pinned
+          active: true
+          windowing_mode: 2
+          bounds: [440, 1959, 1038, 2295]
+          app_bounds: [440, 1959, 1038, 2295]
+          pip:
+            mode: pinned
+            active: true
+            activity: dev.acos.fixtures.pip.PipActivity
+            windowing_mode: 2
+            in_picture_in_picture_mode: true
+            bounds: [440, 1959, 1038, 2295]
+            menu_open: false
+            params:
+              has_set_aspect_ratio: true
+              aspect_ratio: [16, 9]
+              has_set_actions: false
+              actions: []
+              auto_enter_enabled: true
+              seamless_resize_enabled: true
+
+  - capture:
+      name: pip-over-launcher
+      format: png
+      fresh: true
+
+  - assert_region:
+      x: 440
+      y: 1959
+      w: 598
+      h: 336
+      min_distinct_colors: 5
+
+  # ---- expand_pip restores fullscreen -------------------------------------
+  - service_ctl:
+      module: multiwindow
+      op: expand_pip
+      args: {}
+      expect:
+        ok: true
+        value:
+          mode: fullscreen
+          expanded: true
+          activity: dev.acos.fixtures.pip.PipActivity
+          windowing_mode: 1
+          in_picture_in_picture_mode: false
+          bounds: [0, 0, 1080, 2400]
+          app_bounds: [0, 0, 1080, 2400]
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "onPictureInPictureModeChanged inPip=false cb=2 wmode=1"
+        - "onMultiWindowModeChanged mw=false"
+        - "onConfigurationChanged wmode=1"
+      ordered: true
+      timeout_ms: 15000
+
+  - wait_for:
+      selector: {id: pip_state, text: {exact: "inPip=false pipCb=2 lastPip=false mw=false wmode=1 feature=true fired=0"}}
+      timeout_ms: 10000
+
+  # ---- legacy onUserLeaveHint entry on HOME -------------------------------
+  - tap:
+      selector: {id: btn_leave}
+
+  - wait_for:
+      selector: {id: pip_params, text: {exact: "ratio=16:9 auto=false seamless=true actions=0 hint=false err=none"}}
+      timeout_ms: 10000
+
+  - key:
+      key: home
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "onUserLeaveHint enterOnLeave=true inPip=false"
+        - "leaveEnter result=true"
+        - "onPictureInPictureModeChanged inPip=true cb=3 wmode=2"
+        - "onMultiWindowModeChanged mw=true"
+        - "onConfigurationChanged wmode=2"
+      ordered: true
+      timeout_ms: 30000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      timeout_ms: 15000
+      expect:
+        ok: true
+        value:
+          mode: pinned
+          active: true
+          windowing_mode: 2
+          bounds: [440, 1959, 1038, 2295]
+          app_bounds: [440, 1959, 1038, 2295]
+          pip:
+            mode: pinned
+            active: true
+            activity: dev.acos.fixtures.pip.PipActivity
+            windowing_mode: 2
+            in_picture_in_picture_mode: true
+            bounds: [440, 1959, 1038, 2295]
+            menu_open: false
+            params:
+              has_set_aspect_ratio: true
+              aspect_ratio: [16, 9]
+              actions: []
+              auto_enter_enabled: false
+
+  - wait_for:
+      selector: {id: launcher_title}
+      timeout_ms: 15000
+
+  - capture:
+      name: pip-over-launcher-leave
+      format: png
+      fresh: true
+
+  - assert_region:
+      x: 440
+      y: 1959
+      w: 598
+      h: 336
+      min_distinct_colors: 5
+
+  # ---- close_pip finishes the pinned activity -----------------------------
+  - service_ctl:
+      module: multiwindow
+      op: close_pip
+      args: {}
+      expect:
+        ok: true
+        value:
+          mode: fullscreen
+          closed: true
+          finished: true
+          activity: dev.acos.fixtures.pip.PipActivity
+          windowing_mode: 1
+          in_picture_in_picture_mode: false
+          bounds: [0, 0, 1080, 2400]
+          app_bounds: [0, 0, 1080, 2400]
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "Pip.onDestroy"
+      timeout_ms: 15000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      timeout_ms: 10000
+      expect:
+        ok: true
+        value:
+          mode: fullscreen
+          active: false
+          windowing_mode: 1
+
+  - assert_no_crash: {}

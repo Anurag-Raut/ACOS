@@ -1,0 +1,46 @@
+# Negative twin of storage-paths-own.
+version: 1
+name: storage-paths-own-wrong
+description: >-
+  Negative twin of storage-paths-own: it claims that an app can create a text
+  file in Pictures and a file in the volume root.
+app: fixtures/build/apps/storage-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_paths_own}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "own root="}}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: status}
+      text:
+        contains: "wrong_type=ok in_root=ok"
+
+  - assert_no_crash: {}

@@ -9,6 +9,7 @@
          a *declaration*, not a grant: `targetSdk >= 33` starts denied until the
          session's permission store grants it. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
     <application
         android:label="@string/app_name"
@@ -28,6 +29,15 @@
              sender's `{start_result}`, not this window. -->
         <activity
             android:name=".TargetActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ShadeRowsActivity"
+            android:exported="true" />
+        <activity
+            android:name=".ReplyActivity"
+            android:exported="false" />
+        <activity
+            android:name=".CustomActivity"
             android:exported="false" />
     </application>
 </manifest>

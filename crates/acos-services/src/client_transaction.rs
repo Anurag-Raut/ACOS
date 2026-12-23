@@ -142,24 +142,7 @@ pub fn intent(facts: &IntentFacts) -> Result<Parcelable> {
             class: format!("intent extra `{key}` (ACOS recorded no value)"),
         });
     }
-    let bundle = crate::ams::encode_extras(&facts.extras);
-    Ok(intent_payload_with_data(
-        facts.action.as_deref(),
-        facts.data.as_deref(),
-        facts.mime_type.as_deref(),
-        facts.flags,
-        facts.package.as_deref(),
-        facts
-            .component
-            .as_ref()
-            .map(|(p, c)| (p.as_str(), c.as_str())),
-        &facts.categories,
-        if bundle.is_empty() {
-            None
-        } else {
-            Some(bundle)
-        },
-    ))
+    Ok(facts.to_parcelable())
 }
 
 /// A bare `android.content.Intent` payload in `Intent.writeToParcel` order.
