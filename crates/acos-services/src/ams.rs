@@ -1645,6 +1645,8 @@ fn launch_mode_code(mode: Option<&str>) -> i32 {
 
 /// `ActivityManager.START_SUCCESS`.
 pub const START_SUCCESS: i32 = 0;
+/// `ActivityManager.START_RETURN_INTENT_TO_CALLER`.
+pub const START_RETURN_INTENT_TO_CALLER: i32 = 1;
 /// `ActivityManager.START_CANCELED`.
 pub const START_CANCELED: i32 = 2;
 /// `ActivityManager.START_INTENT_NOT_RESOLVED` (`FIRST_START_FATAL_ERROR_CODE + 9 = -91`),
@@ -2923,8 +2925,13 @@ impl AmsState {
     ///
     /// `start_flags` is the separate Binder `startFlags` word. Only `0` and
     /// `ActivityManager.START_FLAG_ONLY_IF_NEEDED` (`0x1`) are accepted
-    /// ([`check_start_flags`]). In the `Intent` the bit `0x1` is
-    /// `FLAG_GRANT_READ_URI_PERMISSION`, which stays refused.
+    /// ([`check_start_flags`]). When the caller is the started component, the
+    /// start returns `START_RETURN_INTENT_TO_CALLER` without a launch. In the
+    /// `Intent`, `FLAG_GRANT_READ_URI_PERMISSION` (`0x1`),
+    /// `FLAG_GRANT_WRITE_URI_PERMISSION` (`0x2`),
+    /// `FLAG_GRANT_PERSISTABLE_URI_PERMISSION` (`0x40`), and
+    /// `FLAG_GRANT_PREFIX_URI_PERMISSION` (`0x80`) are accepted and recorded
+    /// on the launched intent.
     pub fn start_activity(
         &mut self,
         intent: &IntentFacts,
@@ -3410,8 +3417,9 @@ impl AmsState {
         };
         // `ActivityStarter.setInitialState`: the flag matters only when the
         // caller (or the front task's top, for an unknown caller) is the
-        // component being started; otherwise the start is always needed. The
-        // "not needed" answer (`START_RETURN_INTENT_TO_CALLER`) is not modelled.
+        // component being started; otherwise the start is always needed. When
+        // the component matches, the activity is already there, so AOSP
+        // returns `START_RETURN_INTENT_TO_CALLER` without a launch.
         if only_if_needed {
             let live = |token: &u64| {
                 self.activities
@@ -3430,12 +3438,7 @@ impl AmsState {
                             .manifests
                             .resolve_activity_alias(&component.package, &component.class)
             }) {
-                return Err(ServiceError::UnsupportedAndroidApi {
-                    interface: "android.app.IActivityManager".into(),
-                    code: 14,
-                    method: "startActivity START_FLAG_ONLY_IF_NEEDED for the caller's own component"
-                        .into(),
-                });
+                return Ok(START_RETURN_INTENT_TO_CALLER);
             }
         }
         // AOSP's `ActivityStarter` resolves an implicit intent and hands the
@@ -4958,12 +4961,26 @@ const CLEAR_TASK: i32 = 0x0000_8000;
 /// the only Binder `startFlags` bit ACOS honours.
 pub(crate) const START_FLAG_ONLY_IF_NEEDED: i32 = 1;
 
+/// Four `Intent.FLAG_GRANT_*_URI_PERMISSION` bits (`Intent.java:7100-7166`):
+/// the intent carries them to the launched activity unchanged. ACOS has no
+/// cross-process content-URI permission check, so the grant needs no extra
+/// state.
+const INTENT_URI_GRANT_FLAGS: i32 = crate::intents::FLAG_GRANT_READ_URI_PERMISSION
+    | crate::intents::FLAG_GRANT_WRITE_URI_PERMISSION
+    | crate::intents::FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+    | crate::intents::FLAG_GRANT_PREFIX_URI_PERMISSION;
+
 /// Refuse a start whose Binder `startFlags` or `Intent` flags hold a bit ACOS does
 /// not honour. Each word has its own set: the same bit means different things in
 /// them, and neither can supply a flag for the other.
 pub(crate) fn check_start_flags(start_flags: i32, intent_flags: i32) -> Result<()> {
-    const HONOURED: i32 =
-        NEW_TASK | CLEAR_TOP | SINGLE_TOP | RESET_TASK_IF_NEEDED | MULTIPLE_TASK | CLEAR_TASK;
+    const HONOURED: i32 = NEW_TASK
+        | CLEAR_TOP
+        | SINGLE_TOP
+        | RESET_TASK_IF_NEEDED
+        | MULTIPLE_TASK
+        | CLEAR_TASK
+        | INTENT_URI_GRANT_FLAGS;
     let method = if start_flags & !START_FLAG_ONLY_IF_NEEDED != 0 {
         format!("startActivity startFlags {start_flags:#x}")
     } else if intent_flags & !HONOURED != 0 {

@@ -73,6 +73,10 @@ pub const EXTRA_MIME_TYPES: &str = "android.intent.extra.MIME_TYPES";
 pub const FLAG_GRANT_READ_URI_PERMISSION: i32 = 0x0000_0001;
 /// `Intent.FLAG_GRANT_WRITE_URI_PERMISSION`.
 pub const FLAG_GRANT_WRITE_URI_PERMISSION: i32 = 0x0000_0002;
+/// `Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION`.
+pub const FLAG_GRANT_PERSISTABLE_URI_PERMISSION: i32 = 0x0000_0040;
+/// `Intent.FLAG_GRANT_PREFIX_URI_PERMISSION`.
+pub const FLAG_GRANT_PREFIX_URI_PERMISSION: i32 = 0x0000_0080;
 
 /// True when `action` is one of Android's file/photo picker actions.
 #[must_use]
