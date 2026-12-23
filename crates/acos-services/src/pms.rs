@@ -36,6 +36,8 @@ use crate::value::{Bundle, Parcelable, Value};
 /// infos (`Component.metaData`); `generateApplicationInfo`/
 /// `generateActivityInfo`/`generateServiceInfo`/`generateProviderInfo` copy it
 /// into the reply only when this flag is set (`PackageParser.copyNeeded`).
+/// `PackageManager.GET_ACTIVITIES`: include `PackageInfo.activities`.
+pub const GET_ACTIVITIES: i64 = 0x0000_0001;
 pub const GET_META_DATA: i64 = 0x0000_0080;
 pub const MATCH_DISABLED_COMPONENTS: i64 = 0x0000_0200;
 
@@ -1006,8 +1008,21 @@ impl PackageInfo {
                 Value::Long(self.first_install_time),
                 Value::Long(self.last_update_time),
                 Value::IntArray(None), // gids
-                Value::List(None),     // activities
-                Value::List(None),     // receivers
+                Value::List(if flags & GET_ACTIVITIES != 0 {
+                    Some(
+                        self.activities
+                            .iter()
+                            .map(|activity| {
+                                Value::Parcelable(
+                                    activity.to_parcelable_with_flags(&self.application, flags),
+                                )
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                }), // activities
+                Value::List(None), // receivers
                 Value::List(None),     // services
                 Value::List(None),     // providers
                 Value::List(None),     // instrumentation
