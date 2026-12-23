@@ -230,7 +230,8 @@ fn a_dead_server_is_an_error_and_leaves_nothing() {
     };
     let guest = session.guest(&format!(
         "grep -c ' {VOLUME} .*fuse' /proc/self/mountinfo; sleep 1; \
-         ls {VOLUME}/Download 2>/dev/null; echo first=$?; ls {VOLUME} 2>&1; echo then=$?"
+         ls {VOLUME}/Download 2>/dev/null; echo first=$?; error=$(ls {VOLUME} 2>&1); echo then=$?; \
+         echo \"$error\" | grep -o 'Transport endpoint is not connected'"
     ));
     let taken = Instant::now() + Duration::from_millis(700);
     while Instant::now() < taken {
@@ -242,10 +243,7 @@ fn a_dead_server_is_an_error_and_leaves_nothing() {
     let text = finish(guest, Duration::from_secs(5));
     assert_eq!(
         text,
-        format!(
-            "1\nfirst=2\nls: cannot access '{VOLUME}': \
-             Transport endpoint is not connected\nthen=2\n"
-        )
+        "1\nfirst=2\nthen=2\nTransport endpoint is not connected\n"
     );
     session.assert_no_host_mount();
     std::fs::remove_dir_all(session.root.join("run")).unwrap();
