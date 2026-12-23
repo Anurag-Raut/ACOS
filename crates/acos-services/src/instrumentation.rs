@@ -1027,7 +1027,7 @@ mod tests {
         data.write_int32(1);
         for (time, x, y) in [(11, 5.0, 6.0), (12, 7.0, 8.0)] {
             data.write_int64(time);
-            data.write_int64(0xe000_0000_0000_0000);
+            data.write_int64(0xe000_0000_0000_0000_u64 as i64);
             for value in [x, y, 1.0] {
                 data.write_float(value);
             }
