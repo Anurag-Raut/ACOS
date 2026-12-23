@@ -283,3 +283,23 @@ fn every_first_use_audio_method_is_answered_by_the_attached_module() {
         );
     }
 }
+
+#[test]
+fn the_audio_route_is_the_built_in_speaker_and_attaches_nothing() {
+    let (mut session, _) = session(&[], Ok(()));
+    let audio = binder(&mut session, AUDIO_SERVICE_NAME);
+    let mut reply = call(
+        &mut session,
+        audio,
+        AUDIO_SERVICE_DESCRIPTOR,
+        audio_code("startWatchingRoutes"),
+        |p| p.write_strong_binder_opt(None),
+    )
+    .expect("startWatchingRoutes");
+    assert!(reply.read_parcelable_marker().expect("AudioRoutesInfo marker"));
+    assert_eq!(reply.read_int32().expect("CharSequence kind"), 1);
+    assert_eq!(reply.read_string8().expect("bluetoothName"), None);
+    assert_eq!(reply.read_int32().expect("mainType"), 0);
+    assert_eq!(reply.data_position(), reply.data_size());
+    assert_eq!(row(&session)["profile"], "off");
+}

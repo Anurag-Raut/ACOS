@@ -1123,6 +1123,32 @@ pub static SPECS: &[ParcelableSpec] = &[
         fields: &[FieldOp::Int, FieldOp::Int],
         verification: Verification::Curated,
     },
+    // `WifiDisplayStatus.writeToParcel` with no active display and no known
+    // displays, followed by `WifiDisplaySessionInfo.writeToParcel`.
+    ParcelableSpec {
+        class: "android.hardware.display.WifiDisplayStatus",
+        fields: &[
+            FieldOp::Int,   // mFeatureState
+            FieldOp::Int,   // mScanState
+            FieldOp::Int,   // mActiveDisplayState
+            FieldOp::Int,   // mActiveDisplay present
+            FieldOp::Int,   // mDisplays.length
+            FieldOp::Int,   // mClient
+            FieldOp::Int,   // mSessionId
+            FieldOp::Str16, // mGroupId
+            FieldOp::Str16, // mPassphrase
+            FieldOp::Str16, // mIP
+        ],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.media.AudioRoutesInfo",
+        fields: &[
+            FieldOp::CharSequence, // bluetoothName
+            FieldOp::Int,          // mainType
+        ],
+        verification: Verification::Curated,
+    },
     ParcelableSpec {
         class: "android.hardware.OverlayProperties",
         fields: &[FieldOp::Bool, FieldOp::Bool],

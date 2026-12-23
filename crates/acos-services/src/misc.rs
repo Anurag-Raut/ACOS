@@ -3459,6 +3459,12 @@ impl ServiceObject for AudioService {
                     state.capture_policy(acos_parcel::calling_uid()),
                 )]
             }
+            // The built-in speaker route without Bluetooth is the only one a
+            // Session has, so the observer is never called.
+            "startWatchingRoutes" => vec![Value::TypedObject(Parcelable::ordered(
+                "android.media.AudioRoutesInfo",
+                vec![Value::Str(None), Value::Int(0)],
+            ))],
             "abandonAudioFocus" => vec![Value::Int(1)],
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {
