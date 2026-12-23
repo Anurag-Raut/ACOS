@@ -924,6 +924,12 @@ pub struct AtmsState {
     /// below it in the task stack; ACOS keeps one task per process, so the
     /// record that just lost the top is the one below.
     pub previous_top: Option<(u32, u64)>,
+    /// Token displaced by HOME whose next PauseActivity carries
+    /// `user_leaving=true` (`onPictureInPictureRequested` + `onUserLeaveHint`).
+    pub home_leave_target: Option<u64>,
+    /// Token whose HOME user-leaving pause was sent. Its StopActivity waits for
+    /// `activityPaused` and is skipped when it entered PiP there.
+    pub home_leave_paused: Option<u64>,
     /// MPROC5: the session's foreground process tag, published to the launcher
     /// (`LiveHandles::top_process`) so the served probe tree/screenshot come
     /// from the process whose window is on top.
@@ -1024,6 +1030,8 @@ impl AtmsState {
             pending_app_thread_calls: Vec::new(),
             tops: std::collections::BTreeMap::new(),
             previous_top: None,
+            home_leave_target: None,
+            home_leave_paused: None,
             pending_lifecycle_calls: Vec::new(),
             display_rotation: 0,
             user_rotation: 0,
@@ -2539,22 +2547,41 @@ impl AtmsState {
                 self.tops.remove(&other_tag);
                 continue;
             }
+            // A pinned activity stays paused and visible above the fullscreen
+            // task. Switching to Home must not pause or stop it a second time.
+            if self.pip.pinned.as_ref().is_some_and(|p| p.token == other_token) {
+                if self.home_leave_target == Some(other_token) {
+                    self.home_leave_target = None;
+                }
+                self.tops.remove(&other_tag);
+                continue;
+            }
+            let home_leaving = self.home_leave_target == Some(other_token);
+            if home_leaving {
+                self.home_leave_target = None;
+            }
             // `resumed` is the flag the app's own `activityResumed` set; a
             // record can be `Started` in this model while the app has already
             // reported the resume, and stock ATMS pauses exactly the activity
             // that is resumed on screen.
-            if record.resumed || matches!(record.lifecycle, ActivityLifecycle::Resumed) {
+            let resumed = record.resumed || matches!(record.lifecycle, ActivityLifecycle::Resumed);
+            if resumed {
                 self.queue_lifecycle(
                     other_tag,
                     other_token,
                     ClientTransactionItem::PauseActivity {
                         finished: false,
-                        user_leaving: false,
+                        user_leaving: home_leaving,
                         auto_entering_pip: false,
                     },
                 );
             }
-            if matches!(
+            if home_leaving && resumed {
+                // Stock lets an activity enter PiP from `onUserLeaveHint`/
+                // `onPictureInPictureRequested` before it stops: defer the stop
+                // until `activityPaused` reports whether it entered PiP.
+                self.home_leave_paused = Some(other_token);
+            } else if matches!(
                 record.lifecycle,
                 ActivityLifecycle::Resumed | ActivityLifecycle::Started | ActivityLifecycle::Paused
             ) {
@@ -2771,8 +2798,21 @@ impl AtmsState {
 
     /// Report `activityPaused`.
     pub fn activity_paused(&mut self, token: u64) -> Result<()> {
-        self.ensure_known(token)?;
-        self.transition(token, Transition::Pause).map(|_| ())
+        let index = self.ensure_known(token)?;
+        self.transition(token, Transition::Pause)?;
+        if self.home_leave_paused == Some(token) {
+            self.home_leave_paused = None;
+            let pinned = self.pip.pinned.as_ref().is_some_and(|p| p.token == token);
+            if !pinned && !self.activities[index].finished {
+                let tag = self.activity_tag(token);
+                self.queue_lifecycle(
+                    tag,
+                    token,
+                    ClientTransactionItem::StopActivity { show_window: false },
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Report `activityStopped` (with saved state).
@@ -4078,6 +4118,21 @@ impl AtmsState {
         )
     }
 
+    /// Auto-PiP on HOME only applies to a fullscreen task; split and freeform
+    /// tasks keep their multi-window state until the module exits them.
+    fn pip_task_is_fullscreen(&self, task_id: i32) -> bool {
+        let Some(wms) = &self.wms else {
+            return true;
+        };
+        let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+        guard.task_bounds(task_id).is_none_or(|task| {
+            matches!(
+                task.windowing_mode,
+                acos_wm::WINDOWING_MODE_FULLSCREEN | acos_wm::WINDOWING_MODE_UNDEFINED
+            )
+        })
+    }
+
     /// Display-space bounds of the pinned task: the live WMS task bounds when
     /// one exists, else the bounds recorded at entry.
     fn pinned_pip_rect(&self) -> Option<RectI> {
@@ -4414,16 +4469,21 @@ impl AtmsState {
         }
         // The activity is paused but remains visible: stock enters PiP by
         // moving to the pinned task and scheduling pause with autoEnteringPip.
-        self.withdraw_pending_pause_stop(tag, token);
-        self.queue_lifecycle(
-            tag,
-            token,
-            ClientTransactionItem::PauseActivity {
-                finished: false,
-                user_leaving: false,
-                auto_entering_pip: true,
-            },
-        );
+        // A legacy entry from `onUserLeaveHint` already runs inside the HOME
+        // user-leaving PauseActivityItem: keep that item and do not schedule a
+        // second pause.
+        if self.home_leave_paused != Some(token) {
+            self.withdraw_pending_pause_stop(tag, token);
+            self.queue_lifecycle(
+                tag,
+                token,
+                ClientTransactionItem::PauseActivity {
+                    finished: false,
+                    user_leaving: false,
+                    auto_entering_pip: true,
+                },
+            );
+        }
         Ok(true)
     }
 
@@ -5429,6 +5489,11 @@ impl AtmsService {
     }
 
     /// Host-initiated HOME launch (`ACTION_MAIN` + `CATEGORY_HOME`).
+    ///
+    /// Stock API 34 behavior: a resumed foreground activity with
+    /// `setAutoEnterEnabled(true)` enters PiP before HOME shows; otherwise the
+    /// activity receives a `userLeaving=true` pause so `onUserLeaveHint` /
+    /// `onPictureInPictureRequested` may enter PiP, then stops normally.
     /// Fails honestly (`IllegalState`) when no HOME activity is installed.
     pub fn launch_home(&mut self) -> Result<i32> {
         let mut state = self.state.lock().unwrap();
@@ -5437,10 +5502,64 @@ impl AtmsService {
             categories: vec!["android.intent.category.HOME".into()],
             ..Default::default()
         };
-        // FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+        let home_component = state.ams.manifests.resolve_activity(&intent).ok();
+        let top = state.foreground_activity_index();
+        // Start HOME first so a missing HOME handler fails before any PiP
+        // mutation. The launch is asynchronous; the old top is still foreground
+        // in ATMS until HOME reports `activityResumed`.
         let code = state
             .ams
             .start_activity_from_host(&intent, 0x1020_0000, 0, 0)?;
+        state.home_leave_target = None;
+        let top_displaced = top.filter(|index| {
+            let record = &state.activities[*index];
+            if record.finished
+                || !matches!(
+                    record.lifecycle,
+                    ActivityLifecycle::Resumed | ActivityLifecycle::Started
+                )
+            {
+                return false;
+            }
+            !home_component.as_ref().is_some_and(|home| {
+                state.package_for_activity(record) == home.package
+                    && record.activity == home.class
+            })
+        });
+        let mut auto_entered = false;
+        if let Some(index) = top_displaced {
+            let token = state.activities[index].token;
+            let auto_enter = state.pip.pinned.is_none()
+                && state.supports_picture_in_picture
+                && state.activity_supports_picture_in_picture(index)
+                && (state.activities[index].resumed
+                    || state.activities[index].lifecycle == ActivityLifecycle::Resumed)
+                && state.pip_task_is_fullscreen(state.activities[index].task_id)
+                && state
+                    .pip
+                    .params
+                    .get(&token)
+                    .is_some_and(PipParams::is_auto_enter_enabled);
+            if auto_enter {
+                let params = state
+                    .pip
+                    .params
+                    .get(&token)
+                    .cloned()
+                    .unwrap_or_else(PipParams::empty);
+                auto_entered =
+                    state.pin_activity_in_picture_in_picture(index, token, &params, true)?;
+            }
+            if !auto_entered
+                && !state
+                    .pip
+                    .pinned
+                    .as_ref()
+                    .is_some_and(|pinned| pinned.token == token)
+            {
+                state.home_leave_target = Some(token);
+            }
+        }
         state.enqueue_pending_resumes();
         Ok(code)
     }

@@ -7,6 +7,7 @@ mod c1_rig;
 use std::sync::{Arc, Mutex};
 
 use acos_parcel::binder::BinderId;
+use acos_services::ams::{DeclaredComponent, Filter, PackageRecord, START_SUCCESS};
 use acos_services::atms::{
     ActivityLifecycle, AtmsInterface, AtmsService, AtmsState, ClientTransactionItem, PipAction,
     PipParams, PIP_DEFAULT_ASPECT_RATIO,
@@ -1266,6 +1267,305 @@ fn host_pip_menu_overlay_is_a_c1_layer_and_clears_when_closed() {
         .unwrap()
         .layers()
         .any(|layer| layer.name == "acos-pip-menu"));
+}
+
+const HOME_PKG: &str = "com.acos.launcher";
+const HOME_ACTIVITY: &str = "com.acos.launcher.LauncherActivity";
+const HOME_TAG: u32 = 1;
+const HOME_TOKEN: u64 = GUEST_TAG | ((HOME_TAG as u64) << 34) | 0x51;
+
+fn install_home(state: &mut AtmsState) {
+    state.process_started(HOME_TAG, HOME_PKG, 0x1001, 0);
+    state.ams.manifests.packages.push(PackageRecord {
+        package: HOME_PKG.into(),
+        uid: 0x1001,
+        activities: vec![DeclaredComponent {
+            package: HOME_PKG.into(),
+            class: HOME_ACTIVITY.into(),
+            exported: true,
+            launch_mode: 2,
+            filters: vec![Filter {
+                actions: vec!["android.intent.action.MAIN".into()],
+                categories: vec![
+                    "android.intent.category.HOME".into(),
+                    "android.intent.category.DEFAULT".into(),
+                ],
+                ..Default::default()
+            }],
+            permission: None,
+        }],
+        ..Default::default()
+    });
+}
+
+fn home_resumed(state: &mut AtmsState) {
+    state.ensure_activity(HOME_TOKEN, HOME_ACTIVITY);
+    state.activity_resumed(HOME_TOKEN, true).expect("HOME resumes");
+}
+
+fn lifecycle_calls(state: &AtmsState) -> Vec<(u32, u64, ClientTransactionItem)> {
+    state
+        .pending_lifecycle_calls
+        .iter()
+        .map(|call| (call.tag, call.token, call.item.clone()))
+        .collect()
+}
+
+#[test]
+fn home_key_auto_enters_pip_before_showing_home() {
+    let shared = state_with_activity(ACTIVITY);
+    let mut service = controller(&shared);
+    call(
+        &mut service,
+        "setPictureInPictureParams",
+        &[
+            token_value(),
+            pip_params(Some((16, 9)), None, None, Some(true), None),
+        ],
+    )
+    .expect("enable auto-enter");
+    {
+        let mut guard = shared.lock().unwrap();
+        install_home(&mut guard);
+        guard.pending_lifecycle_calls.clear();
+        guard.pip.commands.lock().unwrap().clear();
+    }
+
+    let code = service.launch_home().expect("HOME launch");
+    assert_eq!(code, START_SUCCESS);
+    {
+        let mut guard = shared.lock().unwrap();
+        let pinned = guard.pip.pinned.as_ref().expect("HOME auto-entered PiP");
+        assert_eq!(pinned.token, TOKEN);
+        assert_eq!(pinned.activity, ACTIVITY);
+        assert_eq!(guard.home_leave_target, None);
+        assert_eq!(
+            guard.pip.commands.lock().unwrap()[0].control_line(),
+            format!("PIPWINDOW 440 1959 1038 2295 440 1959 1038 2295 {ACTIVITY}")
+        );
+        assert_eq!(
+            lifecycle_calls(&guard),
+            vec![(
+                0,
+                TOKEN,
+                ClientTransactionItem::PauseActivity {
+                    finished: false,
+                    user_leaving: false,
+                    auto_entering_pip: true,
+                }
+            )],
+            "auto PiP pauses for the PiP transition before HOME shows"
+        );
+
+        home_resumed(&mut guard);
+        assert!(
+            lifecycle_calls(&guard).len() == 1
+                && !lifecycle_calls(&guard).iter().any(|(_, _, item)| matches!(
+                    item,
+                    ClientTransactionItem::StopActivity { .. }
+                )),
+            "pinned activity is not paused or stopped again when HOME resumes"
+        );
+        assert_eq!(guard.tops.get(&HOME_TAG), Some(&HOME_TOKEN));
+        assert_eq!(guard.tops.get(&0), None);
+    }
+}
+
+#[test]
+fn home_key_pauses_user_leaving_then_stops_without_pip_entry() {
+    let shared = state_with_activity(ACTIVITY);
+    let mut service = controller(&shared);
+    {
+        let mut guard = shared.lock().unwrap();
+        install_home(&mut guard);
+        guard.pending_lifecycle_calls.clear();
+    }
+    assert_eq!(service.launch_home().expect("HOME launch"), START_SUCCESS);
+    {
+        let mut guard = shared.lock().unwrap();
+        assert!(guard.pip.pinned.is_none());
+        assert_eq!(guard.home_leave_target, Some(TOKEN));
+        assert!(guard.pending_lifecycle_calls.is_empty());
+
+        home_resumed(&mut guard);
+        assert_eq!(
+            lifecycle_calls(&guard),
+            vec![(
+                0,
+                TOKEN,
+                ClientTransactionItem::PauseActivity {
+                    finished: false,
+                    user_leaving: true,
+                    auto_entering_pip: false,
+                }
+            )],
+            "HOME sends the stock user-leaving pause and defers the stop"
+        );
+        assert_eq!(guard.home_leave_paused, Some(TOKEN));
+
+        guard.activity_paused(TOKEN).expect("guest pauses");
+        assert_eq!(
+            lifecycle_calls(&guard),
+            vec![
+                (
+                    0,
+                    TOKEN,
+                    ClientTransactionItem::PauseActivity {
+                        finished: false,
+                        user_leaving: true,
+                        auto_entering_pip: false,
+                    }
+                ),
+                (
+                    0,
+                    TOKEN,
+                    ClientTransactionItem::StopActivity { show_window: false }
+                ),
+            ],
+            "without PiP entry the activity stops after it reports paused"
+        );
+        assert_eq!(guard.home_leave_paused, None);
+    }
+}
+
+#[test]
+fn legacy_on_user_leave_hint_entry_enters_pip_without_extra_pause_or_stop() {
+    let shared = state_with_activity(ACTIVITY);
+    let mut service = controller(&shared);
+    {
+        let mut guard = shared.lock().unwrap();
+        install_home(&mut guard);
+        guard.pending_lifecycle_calls.clear();
+        guard.pip.commands.lock().unwrap().clear();
+    }
+    assert_eq!(service.launch_home().expect("HOME launch"), START_SUCCESS);
+    {
+        let mut guard = shared.lock().unwrap();
+        home_resumed(&mut guard);
+        assert_eq!(guard.home_leave_paused, Some(TOKEN));
+        assert_eq!(guard.pending_lifecycle_calls.len(), 1);
+    }
+
+    let entered = call(
+        &mut service,
+        "enterPictureInPictureMode",
+        &[
+            token_value(),
+            pip_params(Some((16, 9)), None, None, Some(false), None),
+        ],
+    )
+    .expect("legacy entry inside onUserLeaveHint");
+    assert_eq!(entered.reply, vec![Value::Bool(true)]);
+    {
+        let mut guard = shared.lock().unwrap();
+        let pinned = guard.pip.pinned.as_ref().expect("pinned by legacy entry");
+        assert_eq!(pinned.token, TOKEN);
+        assert_eq!(guard.pip.commands.lock().unwrap().len(), 1);
+        let messages: Vec<String> = guard
+            .protocol_events
+            .iter()
+            .filter_map(|event| match &event.body {
+                acos_protocol::EventBody::Log { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.contains("user_leaving: true"))
+                .count(),
+            1,
+            "the user-leaving pause was queued once"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.contains("auto_entering_pip: true")),
+            "legacy entry does not add an autoEnteringPip pause"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.contains("withdrew superseded")),
+            "legacy entry keeps the in-flight user-leaving pause"
+        );
+
+        guard.activity_paused(TOKEN).expect("guest pauses");
+        assert_eq!(guard.home_leave_paused, None);
+        assert!(
+            lifecycle_calls(&guard).is_empty(),
+            "a pinned activity is not stopped after its HOME pause"
+        );
+        assert_eq!(
+            guard
+                .activities
+                .iter()
+                .find(|record| record.token == TOKEN)
+                .unwrap()
+                .lifecycle,
+            ActivityLifecycle::Paused
+        );
+    }
+}
+
+#[test]
+fn home_without_installed_launcher_fails_without_mutating_pip() {
+    let shared = state_with_activity(ACTIVITY);
+    let mut service = controller(&shared);
+    shared.lock().unwrap().pending_lifecycle_calls.clear();
+    let err = service.launch_home().expect_err("no HOME installed");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+    let guard = shared.lock().unwrap();
+    assert!(guard.pip.pinned.is_none());
+    assert_eq!(guard.home_leave_target, None);
+    assert_eq!(guard.home_leave_paused, None);
+    assert!(guard.pending_lifecycle_calls.is_empty());
+}
+
+#[test]
+fn pinned_window_stays_above_new_fullscreen_home_window() {
+    let shared = state_with_activity(ACTIVITY);
+    let wms = attach_wms(&shared);
+    {
+        let mut guard = wms.lock().unwrap();
+        let params = LayoutParams::application(PKG, ACTIVITY);
+        let app = guard
+            .add_to_display_as_user(BinderId(0x9301), params.clone(), 0)
+            .unwrap()
+            .window;
+        guard.relayout(app, params, 1).unwrap();
+    }
+    shared
+        .lock()
+        .unwrap()
+        .host_enter_picture_in_picture()
+        .expect("enter PiP");
+    let task_id = shared.lock().unwrap().pip.pinned.as_ref().unwrap().task_id;
+
+    let mut guard = wms.lock().unwrap();
+    assert_eq!(guard.task_activity(task_id).as_deref(), Some(ACTIVITY));
+    let app = guard
+        .wm
+        .windows
+        .iter()
+        .find(|(_, window)| window.params.title.as_deref() == Some(ACTIVITY))
+        .map(|(id, _)| *id)
+        .expect("pinned window");
+    let params = LayoutParams::application(HOME_PKG, HOME_ACTIVITY);
+    let home = guard
+        .add_to_display_as_user(BinderId(0x9302), params.clone(), 0)
+        .unwrap()
+        .window;
+    let relayout = guard.relayout(home, params, 2).unwrap();
+    assert_eq!(
+        relayout.frames.frame,
+        DisplaySpec::reference_1080x2400().frame,
+        "HOME keeps fullscreen bounds, not the pinned task bounds"
+    );
+    assert!(
+        guard.wm.windows.get(&app).unwrap().z > guard.wm.windows.get(&home).unwrap().z,
+        "the pinned PiP window stays above the new fullscreen HOME window"
+    );
 }
 
 #[test]

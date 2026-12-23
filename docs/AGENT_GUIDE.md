@@ -1627,6 +1627,12 @@ reports `gesture.handled_by: "pip"` with `settle.bound: "host-pip"`; a disabled
 action is consumed and leaves the menu open. `close_pip` and the close menu
 item fire the enabled custom close action (`setCloseAction`) before finishing.
 
+On the Home key, a resumed fullscreen activity with
+`setAutoEnterEnabled(true)` enters PiP before Home shows. The pinned task stays
+above Home windows. Without auto-enter, Home sends a `user_leaving=true` pause
+so `onUserLeaveHint` / `onPictureInPictureRequested` can enter PiP before the
+activity stops. Without either path the activity stops normally.
+
 Honest limits: `resizeableActivity=false` targets are refused
 (`UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`); empty, inverted, off-display, or
 smaller-than-`220dp` bounds are refused (`SERVICE_BAD_REQUEST`); secondary-process
@@ -1634,8 +1640,8 @@ smaller-than-`220dp` bounds are refused (`SERVICE_BAD_REQUEST`); secondary-proce
 `rotate` (call `exit` first); active split or freeform also blocks `enter_pip`,
 and a pinned task blocks split/freeform controls until `expand_pip` or
 `close_pip`. PiP entry requires the manifest `supportsPictureInPicture` flag
-and keeps the stock `IllegalStateException` messages otherwise. Home
-auto-enter and fixture scenarios arrive in later commits on this branch.
+and keeps the stock `IllegalStateException` messages otherwise. Fixture
+scenarios arrive in a later commit on this branch.
 
 ### React Native Metro dev loop (`dev_server`, `assert_tree`, `assert_js_error`)
 

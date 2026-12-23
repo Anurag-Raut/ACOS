@@ -6,9 +6,9 @@ freeform task bounds with move/resize), see §9. Decision §7 item 5 was taken a
 option A (guest-command outbox). Slice 5 (PiP) is in progress on the
 `multiwindow` module: lifecycle and params, pinned task bounds/layer, agent
 controls (`enter_pip`, `expand_pip`, `close_pip`, `pip_action`, `pip` snapshot
-in `observe`), and the host-drawn menu strip with tap/drag handling; Home
-auto-enter and fixture scenarios are added later on the same branch. No ADR
-conflict.
+in `observe`), the host-drawn menu strip with tap/drag handling, and Home
+auto-enter with legacy `onUserLeaveHint` entry; fixture scenarios are added
+later on the same branch. No ADR conflict.
 
 Inputs: `docs/OWNER_DIRECTION_2026-11-18.md` (near-total compatibility, reuse
 AOSP behaviour, modules are attachable building blocks), ADR-0029 (modules,
@@ -351,6 +351,14 @@ or expand. A swipe starting on the pinned window drags it within the display
 insets and snaps to the nearest horizontal edge; an outside swipe dismisses
 an open menu. The launcher consumes those gestures before guest input and
 reports `gesture.handled_by: "pip"`, `settle.bound: "host-pip"`.
+
+On the Home key, ATMS starts Home and auto-enters PiP for a resumed fullscreen
+top activity with `setAutoEnterEnabled(true)` and manifest PiP support. The
+pinned task stays paused and visible above Home windows. Without auto-enter,
+Home sends a `user_leaving=true` pause and defers the stop until the activity
+reports `activityPaused`; a legacy `enterPictureInPictureMode` call from
+`onUserLeaveHint` / `onPictureInPictureRequested` pins the task without a
+second pause and suppresses the stop.
 
 `enter_split` with `bottom` is the two-activity split (both `top` and
 `bottom` required, same package as the session's primary process; another

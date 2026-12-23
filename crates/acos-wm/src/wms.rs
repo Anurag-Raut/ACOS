@@ -478,6 +478,7 @@ impl WindowManager {
                 self.raise_task_windows(focused);
             }
         }
+        self.raise_pinned_task_windows();
 
         // Measured launch order: visibility → focus → insetsControlChanged.
         self.callbacks
@@ -694,6 +695,7 @@ impl WindowManager {
         };
         if changed {
             self.renumber_z();
+            self.raise_pinned_task_windows();
             self.publish_focus_transition();
         }
         Ok(changed)
@@ -1257,6 +1259,20 @@ impl WindowManager {
         self.renumber_z();
     }
 
+    /// Keep pinned-task windows above any fullscreen task window that appears
+    /// later (e.g. Home launched after PiP auto-entry).
+    fn raise_pinned_task_windows(&mut self) {
+        let pinned: Vec<i32> = self
+            .tasks
+            .iter()
+            .filter(|(_, task)| task.windowing_mode == crate::display::WINDOWING_MODE_PINNED)
+            .map(|(task_id, _)| *task_id)
+            .collect();
+        for task_id in pinned {
+            self.raise_task_windows(task_id);
+        }
+    }
+
     /// Current task bounds override for `task_id`, if any.
     #[must_use]
     pub fn task_bounds(&self, task_id: i32) -> Option<TaskRecord> {
@@ -1289,11 +1305,23 @@ impl WindowManager {
         ) {
             return None;
         }
-        let task_id = self
-            .window_task
-            .get(&window)
-            .copied()
-            .or(self.active_task)?;
+        // Pinned tasks own only the windows bound to their activity title. A
+        // later fullscreen window (e.g. Home launched during PiP) must not
+        // inherit the pinned task's bounds through `active_task`.
+        let task_id = match self.window_task.get(&window).copied() {
+            Some(bound) => bound,
+            None => {
+                let active = self.active_task?;
+                if self
+                    .tasks
+                    .get(&active)
+                    .is_some_and(|task| task.windowing_mode == crate::display::WINDOWING_MODE_PINNED)
+                {
+                    return None;
+                }
+                active
+            }
+        };
         self.tasks.get(&task_id).copied()
     }
 
