@@ -2848,10 +2848,11 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     && assertion.clickable.is_none()
                     && assertion.scrollable.is_none()
                     && assertion.checked.is_none()
+                    && assertion.selected.is_none()
                 {
                     v.push(
                         &path,
-                        "assert_state needs at least one expected flag (visible/enabled/focused/clickable/scrollable/checked)",
+                        "assert_state needs at least one expected flag (visible/enabled/focused/clickable/scrollable/checked/selected)",
                     );
                 }
                 validate_timeout(&mut v, &format!("{path}.timeout_ms"), assertion.timeout_ms);
@@ -3039,14 +3040,24 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                     }
                 }
                 if let Some(expect) = &record.expect {
-                    if let Some(object) = expect.as_object() {
-                        for key in ["min_frames", "min_duration_ms"] {
-                            if let Some(value) = object.get(key) {
-                                if value.as_u64().is_none() {
-                                    v.push(
-                                        format!("{path}.expect.{key}"),
-                                        format!("{key} must be a non-negative integer"),
-                                    );
+                    match expect.as_object() {
+                        None => v.push(
+                            format!("{path}.expect"),
+                            "record.expect must be an object (a JSON subset of the reply)",
+                        ),
+                        Some(object) if object.is_empty() => v.push(
+                            format!("{path}.expect"),
+                            "record.expect must not be empty; omit it or name at least one field",
+                        ),
+                        Some(object) => {
+                            for key in ["min_frames", "min_duration_ms"] {
+                                if let Some(value) = object.get(key) {
+                                    if value.as_u64().is_none() {
+                                        v.push(
+                                            format!("{path}.expect.{key}"),
+                                            format!("{key} must be a non-negative integer"),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3221,6 +3232,14 @@ pub fn validate_scenario(scenario: &Scenario) -> ScenarioValidation {
                 if let Some(args) = &ctl.args {
                     if !args.is_object() && !args.is_null() {
                         v.push(format!("{path}.args"), "args must be an object");
+                    }
+                }
+                if let Some(expect) = &ctl.expect {
+                    if expect.as_object().is_some_and(|object| object.is_empty()) {
+                        v.push(
+                            format!("{path}.expect"),
+                            "service_ctl.expect must not be empty; omit it or name at least one field",
+                        );
                     }
                 }
                 if let Some(timeout) = ctl.timeout_ms {
@@ -4677,5 +4696,42 @@ steps:
                     && error.message.contains("microg")),
             "{rejected:?}"
         );
+    }
+
+    #[test]
+    fn empty_assertions_and_expectations_are_rejected_not_skipped() {
+        let head = "version: 1\nname: strict\napp: a.apk\nisolation: process\ndisplay: {mode: offscreen, width: 8, height: 8, density_dpi: 420}\nsteps:\n  - launch: {activity: a.b/.Main}\n";
+
+        let empty_state = Scenario::from_yaml_str(&format!(
+            "{head}  - assert_state: {{selector: {{id: status}}}}\n"
+        ))
+        .expect_err("assert_state with no flags must be rejected");
+        assert!(
+            empty_state
+                .errors
+                .iter()
+                .any(|error| error.message.contains("at least one expected flag")),
+            "{empty_state:?}"
+        );
+        Scenario::from_yaml_str(&format!(
+            "{head}  - assert_state: {{selector: {{id: status}}, selected: true}}\n"
+        ))
+        .expect("selected is a real state flag");
+
+        for step in [
+            "  - record: {action: start, expect: {}}\n",
+            "  - record: {action: start, expect: [frames]}\n",
+            "  - service_ctl: {module: ui, op: set_theme, args: {theme: dark}, expect: {}}\n",
+        ] {
+            let error = Scenario::from_yaml_str(&format!("{head}{step}"))
+                .expect_err("empty or non-object expectation must be rejected");
+            assert!(
+                error
+                    .errors
+                    .iter()
+                    .any(|error| error.message.contains("expect must")),
+                "{step}: {error:?}"
+            );
+        }
     }
 }

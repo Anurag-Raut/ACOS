@@ -4964,40 +4964,78 @@ fn assert_needs_fresh_content_settle(bound_settle: Option<&Value>) -> bool {
 /// One round trip instead of "observe_tree then compare in the client". It is
 /// a pass only when the node is found **and** its text matches; anything else is
 /// a structured failure (never a quiet `ok: true`).
-fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value, BackendError> {
-    // P1: an assertion is strict by construction. A caller may pass
-    // `settle:"strict"` (redundant); `settle:"fast"` is rejected rather than
-    // silently ignored, because fast frames may be mid-animation.
-    match args.get("settle").and_then(Value::as_str) {
-        None | Some("strict") => {}
-        Some("fast") => {
-            return Err(BackendError::Failed {
-                code: ErrorCode::InvalidArgument,
-                detail: "acos_assert always uses strict settle: fast frames may be                          mid-animation and can never justify an assertion"
-                    .to_string(),
-            })
+fn validate_assert_settle(args: &Value) -> Result<(), BackendError> {
+    match args.get("settle") {
+        None => Ok(()),
+        Some(Value::String(settle)) if settle == "strict" => Ok(()),
+        Some(Value::String(settle)) if settle == "fast" => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: "acos_assert always uses strict settle: fast frames may be                          mid-animation and can never justify an assertion"
+                .to_string(),
+        }),
+        Some(Value::String(other)) => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: format!(
+                "settle must be \"fast\" or \"strict\" (got {other:?}); assertions only accept strict"
+            ),
+        }),
+        Some(other) => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: format!(
+                "settle must be a string (\"strict\"); assertions only accept strict (got {other})"
+            ),
+        }),
+    }
+}
+
+fn parse_assert_mode_and_expect(args: &Value) -> Result<(String, String), BackendError> {
+    let mode = match args.get("mode") {
+        None => "exact".to_string(),
+        Some(Value::String(mode))
+            if matches!(mode.as_str(), "exact" | "contains" | "regex") =>
+        {
+            mode.clone()
         }
         Some(other) => {
             return Err(BackendError::Failed {
                 code: ErrorCode::InvalidArgument,
                 detail: format!(
-                    "settle must be \"fast\" or \"strict\" (got {other:?}); assertions only accept strict"
+                    "mode must be one of exact, contains, regex (got {other})"
                 ),
             })
         }
-    }
+    };
+    let expect = match args.get("expect").or_else(|| args.get("text")) {
+        Some(Value::String(expect)) => expect.clone(),
+        Some(other) => {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!("expect must be a string (got {other})"),
+            })
+        }
+        None => {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: "acos_assert needs a string `expect` (or `text`) to compare against"
+                    .to_string(),
+            })
+        }
+    };
+    Ok((mode, expect))
+}
+
+fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value, BackendError> {
+    // P1: an assertion is strict by construction. A caller may pass
+    // `settle:"strict"` (redundant); `settle:"fast"` is rejected rather than
+    // silently ignored, because fast frames may be mid-animation.
+    validate_assert_settle(args)?;
     if trust == Trust::Untrusted {
         return Err(BackendError::Failed {
             code: ErrorCode::InsufficientHostEvidence,
             detail: "acos_assert cannot pass on an untrusted run (guest-asserted tree)".to_string(),
         });
     }
-    let mode = args.get("mode").and_then(Value::as_str).unwrap_or("exact");
-    let expect = args
-        .get("expect")
-        .or_else(|| args.get("text"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let (mode, expect) = parse_assert_mode_and_expect(args)?;
     // SE2/SE2b: after a `settle: content` step the ONLY honest evidence is a
     // **new** content settle. The bound settle record is session-sticky (it
     // describes the last tree reply), so serving the cached tree here let an
@@ -5037,9 +5075,9 @@ fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value,
     })?;
     let node = resolve_assert_node(&tree, &selector, &describe)?;
     let actual = node.text.clone();
-    let matched = match (mode, expect.as_deref()) {
-        ("contains", Some(expect)) => actual.contains(expect),
-        ("regex", Some(expect)) => match regex_lite_matches(expect, &actual) {
+    let matched = match mode.as_str() {
+        "contains" => actual.contains(&expect),
+        "regex" => match regex_lite_matches(&expect, &actual) {
             Ok(matched) => matched,
             Err(detail) => {
                 return Err(BackendError::Failed {
@@ -5048,18 +5086,13 @@ fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value,
                 })
             }
         },
-        ("exact" | _, Some(expect)) => actual.trim() == expect,
-        (_, None) => true,
+        _ => actual.trim() == expect,
     };
     if !matched {
         return Err(BackendError::Failed {
             code: ErrorCode::AssertionFailed,
             detail: format!(
-                "assert {} ({}): text {:?} does not match expected {:?}",
-                describe,
-                mode,
-                actual,
-                expect.unwrap_or_default()
+                "assert {describe} ({mode}): text {actual:?} does not match expected {expect:?}"
             ),
         });
     }

@@ -1,7 +1,7 @@
     use super::{
-    display_override_arg,
-        idle_kill_seconds_arg, keep_log_record, launch_intent_arg, log_level_rank,
-        parse_extra_argument,
+        display_override_arg, idle_kill_seconds_arg, keep_log_record, launch_intent_arg,
+        log_level_rank, parse_assert_mode_and_expect, parse_extra_argument,
+        validate_assert_settle,
     };
     use acos_protocol::LogLevel;
     use serde_json::json;
@@ -1910,6 +1910,50 @@
             err.to_string().contains("tree-only mode"),
             "content+pixels must be refused, got {err}"
         );
+    }
+
+    #[test]
+    fn daemon_assert_rejects_invalid_settle_mode_and_missing_expect() {
+        for settle in [json!("fast"), json!("quick"), json!(true), json!(null)] {
+            let error = validate_assert_settle(&json!({"settle": settle}))
+                .expect_err("invalid settle must be rejected");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{settle}");
+        }
+        assert!(validate_assert_settle(&json!({})).is_ok());
+        assert!(validate_assert_settle(&json!({"settle": "strict"})).is_ok());
+
+        for mode in [json!("fuzzy"), json!(true), json!(null)] {
+            let error = parse_assert_mode_and_expect(&json!({
+                "mode": mode,
+                "id": "status",
+                "expect": "ready"
+            }))
+            .expect_err("invalid mode must be rejected");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{mode}");
+        }
+        assert_eq!(
+            parse_assert_mode_and_expect(&json!({"id": "status", "expect": "ready"})).unwrap(),
+            ("exact".to_string(), "ready".to_string())
+        );
+        assert_eq!(
+            parse_assert_mode_and_expect(&json!({
+                "mode": "regex",
+                "id": "status",
+                "expect": "^ready$"
+            }))
+            .unwrap(),
+            ("regex".to_string(), "^ready$".to_string())
+        );
+
+        for args in [
+            json!({"id": "status"}),
+            json!({"id": "status", "expect": 5}),
+            json!({"id": "status", "expect": null, "text": "ready"}),
+        ] {
+            let error = parse_assert_mode_and_expect(&args)
+                .expect_err("missing or non-string expect must be rejected");
+            assert_eq!(error.code(), ErrorCode::InvalidArgument, "{args}");
+        }
     }
 
     /// SE2b finding 2: a content-mode `acos_assert` must take a **new** content

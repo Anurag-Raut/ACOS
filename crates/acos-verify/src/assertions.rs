@@ -595,6 +595,23 @@ pub fn eval_state(assertion: &StateAssertion, observation: &SessionObservation) 
         ("checked", assertion.checked, node.checked),
         ("selected", assertion.selected, node.selected),
     ];
+    if checks.iter().all(|(_, expected, _)| expected.is_none()) {
+        return Evaluated::fail(
+            "state",
+            matched,
+            AssertionDiff {
+                expected: json!({"selector": assertion.selector}),
+                actual: Value::Null,
+                path: None,
+                detail: Some("state assertion requests no flags".to_string()),
+            },
+            BackendError::Failed {
+                code: ErrorCode::AssertionFailed,
+                detail: "state assertion requests no flags; name at least one of visible/enabled/focused/clickable/scrollable/checked/selected"
+                    .to_string(),
+            },
+        );
+    }
     for (field, expected, actual) in checks {
         if let Some(expected) = expected {
             if expected != actual {
@@ -668,6 +685,25 @@ pub fn eval_log(assertion: &LogAssertion, logs: &[LogRecord]) -> Evaluated {
                 .unwrap_or(true)
         })
         .collect();
+    if assertion.patterns.is_empty() {
+        return Evaluated::fail(
+            "log",
+            Vec::new(),
+            AssertionDiff {
+                expected: json!([]),
+                actual: json!(filtered
+                    .iter()
+                    .map(|record| format!("{}: {}", record.tag, record.message))
+                    .collect::<Vec<String>>()),
+                path: None,
+                detail: Some("log assertion has no patterns".to_string()),
+            },
+            BackendError::Failed {
+                code: ErrorCode::AssertionFailed,
+                detail: "log assertion has no patterns; name at least one pattern".to_string(),
+            },
+        );
+    }
     let regexes: Result<Vec<Regex>, _> = assertion
         .patterns
         .iter()
@@ -1411,6 +1447,44 @@ mod tests {
         assert_eq!(
             evaluated.error.as_ref().unwrap().code(),
             ErrorCode::ElementNotFound
+        );
+    }
+
+    #[test]
+    fn empty_state_and_log_assertions_fail_instead_of_passing() {
+        let state = eval_state(
+            &StateAssertion {
+                selector: Selector::by_id("result"),
+                visible: None,
+                enabled: None,
+                focused: None,
+                clickable: None,
+                scrollable: None,
+                checked: None,
+                selected: None,
+                timeout_ms: None,
+                settle: None,
+            },
+            &observation(),
+        );
+        assert!(!state.result.passed);
+        assert_eq!(
+            state.error.as_ref().unwrap().code(),
+            ErrorCode::AssertionFailed
+        );
+
+        let logs = vec![LogRecord {
+            seq: 1,
+            timestamp_ms: 1,
+            level: LogLevel::Info,
+            tag: "AcosFixture".to_string(),
+            message: "onCreate".to_string(),
+        }];
+        let log = assert_log(&logs, &[]);
+        assert!(!log.result.passed);
+        assert_eq!(
+            log.error.as_ref().unwrap().code(),
+            ErrorCode::AssertionFailed
         );
     }
 
