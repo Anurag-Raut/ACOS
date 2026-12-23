@@ -7538,7 +7538,7 @@ public final class LaunchMain {
                 // traversal instead of sleeping 200 ms.
                 long readyDeadline = Math.min(
                         System.currentTimeMillis() + sResumeReadyMs, adeadline);
-                if (!awaitFirstTraversal(activity, readyDeadline)) {
+                if (!awaitFirstTraversal(thread, activity, readyDeadline)) {
                     System.out.println("ACOSLAUNCH MARK activity-not-ready"
                             + " reason=first-traversal-timeout deadline_ms=" + sResumeReadyMs
                             + " draw_skip=" + (sTraversalSkipReason == null
@@ -7657,93 +7657,80 @@ public final class LaunchMain {
      *
      * @return true when the first traversal completed, false on the deadline.
      */
-    static boolean awaitFirstTraversal(final Object activity, long deadlineMs) {
+    static boolean awaitFirstTraversal(
+            final Object thread, final Object activity, long deadlineMs) {
         final java.util.concurrent.CountDownLatch latch =
                 new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.atomic.AtomicBoolean ready =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
-        try {
-            android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
-            main.post(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        Object window = activity.getClass().getMethod("getWindow").invoke(activity);
-                        if (window == null) return;
-                        Object decorObj = window.getClass().getMethod("getDecorView").invoke(window);
-                        if (!(decorObj instanceof View)) return;
-                        final View decor = (View) decorObj;
-                        // A window path that already traversed synchronously
-                        // (not the normal Choreographer path) has no pending
-                        // draw to observe; report the state we actually see.
-                        // This is main's readiness rule unchanged (S3PERF):
-                        // waiting for the draw here costs one frame on *every*
-                        // launch, because the normal first traversal runs
-                        // before the host's oneway `dispatchAppVisibility(true)`
-                        // and therefore skips its draw (AOSP sets `mFirst=false`
-                        // before the draw decision, ViewRootImpl:4015 vs
-                        // performDraw:4093). So a skipped traversal is
-                        // *evidence*, never a gate: its reason and the state
-                        // the check saw go into the marker / `ACOSLAUNCH` line,
-                        // and the launcher's no-frame loop turns "skipped and
-                        // still no C1 frame" into `POST_RESUME_NOT_READY`.
-                        if (firstTraversalDone(decor)) {
-                            String skip = drawSkipReason(decor);
-                            sTraversalSkipReason = skip;
-                            sFirstTraversalEvidence = firstTraversalEvidence(decor, skip);
-                            System.out.println("ACOSLAUNCH MARK "
-                                    + (skip == null ? "first-traversal-drew"
-                                                    : "first-traversal-skipped " + skip)
-                                    + " " + sFirstTraversalEvidence);
-                            System.out.flush();
-                            ready.set(true);
-                            latch.countDown();
-                            return;
+        final android.os.Handler main = new android.os.Handler(Looper.getMainLooper());
+        final Runnable[] self = new Runnable[1];
+        final View[] watchedDecor = new View[1];
+        final ViewTreeObserver.OnDrawListener[] watchedListener =
+                new ViewTreeObserver.OnDrawListener[1];
+        self[0] = new Runnable() {
+            @Override
+            public void run() {
+                if (ready.get()) return;
+                try {
+                    // A launch trampoline can start another Activity and finish
+                    // before its own window traverses. Track the current resumed
+                    // Activity instead of the first one this watcher observed.
+                    Object current = resumedActivity(thread);
+                    if (current == null) current = activity;
+                    Object window = current.getClass().getMethod("getWindow").invoke(current);
+                    if (window == null) return;
+                    Object decorObj = window.getClass().getMethod("getDecorView").invoke(window);
+                    if (!(decorObj instanceof View)) return;
+                    final View decor = (View) decorObj;
+                    if (firstTraversalDone(decor)) {
+                        String skip = drawSkipReason(decor);
+                        sTraversalSkipReason = skip;
+                        sFirstTraversalEvidence = firstTraversalEvidence(decor, skip);
+                        System.out.println("ACOSLAUNCH MARK "
+                                + (skip == null ? "first-traversal-drew"
+                                                : "first-traversal-skipped " + skip)
+                                + " " + sFirstTraversalEvidence);
+                        System.out.flush();
+                        ready.set(true);
+                        main.removeCallbacks(self[0]);
+                        latch.countDown();
+                        return;
+                    }
+                    if (watchedDecor[0] != decor) {
+                        if (watchedDecor[0] != null && watchedListener[0] != null) {
+                            try {
+                                watchedDecor[0].getViewTreeObserver()
+                                        .removeOnDrawListener(watchedListener[0]);
+                            } catch (Throwable ignored) {
+                            }
                         }
+                        watchedDecor[0] = decor;
                         final ViewTreeObserver observer = decor.getViewTreeObserver();
-                        final ViewTreeObserver.OnDrawListener[] self =
-                                new ViewTreeObserver.OnDrawListener[1];
-                        self[0] = new ViewTreeObserver.OnDrawListener() {
+                        watchedListener[0] = new ViewTreeObserver.OnDrawListener() {
                             @Override
                             public void onDraw() {
-                                // An OnDrawListener cannot be removed from
-                                // inside onDraw (ViewTreeObserver.java:794).
-                                // The post also puts the signal behind the
-                                // rest of performTraversals.
-                                new android.os.Handler(Looper.getMainLooper()).post(
-                                        new Runnable() {
-                                            @Override
-                                            public void run() {
-                                                try {
-                                                    observer.removeOnDrawListener(self[0]);
-                                                } catch (Throwable ignored) {
-                                                }
-                                                // The first traversal ran after
-                                                // this check was posted and drew:
-                                                // record the evidence the marker
-                                                // publishes (no gate, no wait
-                                                // beyond main's own rule).
-                                                sTraversalSkipReason = null;
-                                                sFirstTraversalEvidence =
-                                                        "traversed=true source=onDraw skip=none";
-                                                ready.set(true);
-                                                latch.countDown();
-                                            }
-                                        });
+                                new android.os.Handler(Looper.getMainLooper()).post(self[0]);
                             }
                         };
-                        observer.addOnDrawListener(self[0]);
-                    } catch (Throwable x) {
-                        System.out.println("ACOSLAUNCH MARK first-traversal-error " + x);
+                        observer.addOnDrawListener(watchedListener[0]);
                     }
+                    if (System.currentTimeMillis() < deadlineMs) {
+                        main.postDelayed(self[0], 50L);
+                    }
+                } catch (Throwable x) {
+                    System.out.println("ACOSLAUNCH MARK first-traversal-error " + x);
                 }
-            });
-            long remaining = deadlineMs - System.currentTimeMillis();
-            if (remaining <= 0) return false;
+            }
+        };
+        main.post(self[0]);
+        long remaining = deadlineMs - System.currentTimeMillis();
+        if (remaining <= 0) return false;
+        try {
             return latch.await(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)
                     && ready.get();
-        } catch (Throwable x) {
-            System.out.println("ACOSLAUNCH MARK first-traversal-error " + x);
+        } catch (InterruptedException x) {
+            Thread.currentThread().interrupt();
             return false;
         }
     }
