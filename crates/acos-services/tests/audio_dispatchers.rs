@@ -226,7 +226,6 @@ fn null_dispatcher_follows_aosp() {
 fn unimplemented_audio_methods_stay_unsupported() {
     let mut host = ServiceHost::standard();
     for name in [
-        "setMode",
         "setSpeakerphoneOn",
         "setMicrophoneMute",
         "registerStreamAliasingDispatcher",
@@ -250,19 +249,18 @@ fn unimplemented_audio_methods_stay_unsupported() {
         assert_eq!(error.code(), "UNSUPPORTED_ANDROID_API", "{name}");
     }
 
-    // The same answer through the wire path for the mutator Jitsi calls next.
-    let method = acos_aidl::lookup(AUDIO_DESC, 49).expect("setMode");
-    assert_eq!(method.name, "setMode");
+    // The same answer through the wire path for a method the core still lacks.
+    let method = acos_aidl::lookup(AUDIO_DESC, 62).expect("setSpeakerphoneOn");
+    assert_eq!(method.name, "setSpeakerphoneOn");
     let mut data = acos_services::codec::build_request(
         AUDIO_DESC,
         method,
         &[
-            Value::Int(3),
             Value::Binder(Some(guest(0x700))),
-            Value::Str(Some("dev.acos.test".into())),
+            Value::Bool(false),
         ],
     )
     .unwrap();
-    let error = transact(&mut host, 100, 49, &mut data).expect_err("setMode");
+    let error = transact(&mut host, 100, 62, &mut data).expect_err("setSpeakerphoneOn");
     assert_eq!(error.code(), "UNSUPPORTED_ANDROID_API");
 }

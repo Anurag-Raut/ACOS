@@ -821,6 +821,7 @@ pub struct ServiceHost {
     job_bind: Option<std::sync::Weak<std::sync::Mutex<crate::job_bind::JobBindState>>>,
     job_history: Option<std::sync::Weak<std::sync::Mutex<crate::modules::jobs::JobHistory>>>,
     alarm: Option<std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>>,
+    audio: Option<std::sync::Arc<std::sync::Mutex<crate::misc::AudioState>>>,
     picker: Option<std::sync::Arc<std::sync::Mutex<crate::picker_provider::PickerRegistry>>>,
     battery: Option<std::sync::Arc<std::sync::Mutex<crate::modules::battery::BatteryState>>>,
     pending_alarm_completion: Option<std::sync::Arc<crate::alarm_manager::AlarmCompletion>>,
@@ -1130,6 +1131,7 @@ impl ServiceHost {
             job_bind: None,
             job_history: None,
             alarm: None,
+            audio: None,
             picker: None,
             battery: None,
             pending_alarm_completion: None,
@@ -2658,6 +2660,20 @@ impl ServiceHost {
         alarm: std::sync::Arc<std::sync::Mutex<crate::alarm_manager::AlarmState>>,
     ) {
         self.alarm = Some(alarm);
+    }
+
+    pub fn set_audio_state(
+        &mut self,
+        audio: std::sync::Arc<std::sync::Mutex<crate::misc::AudioState>>,
+    ) {
+        self.audio = Some(audio);
+    }
+
+    #[must_use]
+    pub fn audio_state(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::misc::AudioState>>> {
+        self.audio.clone()
     }
 
     #[must_use]

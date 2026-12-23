@@ -1514,6 +1514,7 @@ pub fn module_attach_hint(module_id: &str) -> (AttachMode, Profile) {
 /// A service object that answers every transaction with the tombstone error.
 struct TombstoneService {
     tombstone: &'static Tombstone,
+    audio: Option<Arc<Mutex<crate::misc::AudioState>>>,
 }
 
 impl ServiceObject for TombstoneService {
@@ -1533,11 +1534,33 @@ impl ServiceObject for TombstoneService {
         &mut self,
         interface: &str,
         code: u32,
-        _data: &mut acos_parcel::Parcel,
+        data: &mut acos_parcel::Parcel,
         reply: &mut acos_parcel::Parcel,
     ) -> Result<bool> {
-        let _ = (code, reply);
+        if self.tombstone.descriptor == crate::modules::media_session::MANAGER_DESCRIPTOR
+            && matches!(code, 7 | 8 | 9)
+        {
+            let audio = self.audio.get_or_insert_with(|| {
+                Arc::new(Mutex::new(crate::misc::AudioState::new()))
+            });
+            return crate::modules::media_session::dispatch_volume_transaction(
+                code, interface, data, reply, audio,
+            );
+        }
+        let _ = (code, data, reply);
         Err(self.tombstone.error(interface))
+    }
+
+    fn drain_broadcasts(&mut self) -> Vec<crate::ams::IntentFacts> {
+        self.audio
+            .as_ref()
+            .map(|audio| {
+                audio
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain_broadcasts()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -1550,10 +1573,11 @@ pub fn install_tombstone(
     host: &mut ServiceHost,
     tombstone: &'static Tombstone,
 ) -> acos_parcel::BinderId {
+    let audio = host.audio_state();
     host.register_dynamic_named(
         tombstone.name,
         tombstone.descriptor,
-        Box::new(TombstoneService { tombstone }),
+        Box::new(TombstoneService { tombstone, audio }),
     )
 }
 

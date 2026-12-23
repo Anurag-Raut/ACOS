@@ -493,6 +493,7 @@ pub fn install_with_handles_and_insets(
     let textservices = Arc::new(Mutex::new(crate::misc::TextServicesState::new()));
     let autofill = Arc::new(Mutex::new(crate::misc::AutofillState::new()));
     let audio = Arc::new(Mutex::new(crate::misc::AudioState::new()));
+    host.set_audio_state(Arc::clone(&audio));
     let gfx = Arc::new(Mutex::new(crate::misc::GraphicsStatsState::new()));
     let net = Arc::new(Mutex::new(crate::misc::NetState::new()));
     let game = Arc::new(Mutex::new(crate::misc::GameState::new()));
@@ -650,8 +651,14 @@ pub fn install_with_handles_and_insets(
             ))) as Box<dyn ServiceObject>
         },
     );
-    host.register("audio", "android.media.IAudioService", move |_w| {
-        Box::new(crate::misc::AudioService::new(Arc::clone(&audio))) as Box<dyn ServiceObject>
+    host.register("audio", "android.media.IAudioService", {
+        let audio_permissions = Arc::clone(&permissions);
+        move |_w| {
+            Box::new(crate::misc::AudioService::with_permissions(
+                Arc::clone(&audio),
+                Some(Arc::clone(&audio_permissions)),
+            )) as Box<dyn ServiceObject>
+        }
     });
     host.register("graphicsstats", "android.view.IGraphicsStats", move |_w| {
         Box::new(crate::misc::GraphicsStatsService::new(Arc::clone(&gfx))) as Box<dyn ServiceObject>
