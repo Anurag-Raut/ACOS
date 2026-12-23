@@ -1571,6 +1571,60 @@ impl SurfaceState {
         }
     }
 
+    /// Create a host-owned RGBA_8888 layer with one already-rendered buffer,
+    /// for a SystemUI-style overlay (the pinned PiP menu). The layer has no
+    /// parent and carries its own placement, so it draws above the app windows
+    /// at the requested z without touching any guest window or surface.
+    pub fn create_host_layer(
+        &mut self,
+        name: &str,
+        placement: LayerPlacement,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<BinderId> {
+        use std::io::Write as _;
+        let bytes = checked_buffer_bytes(width, height, width)?;
+        if bytes != rgba.len() as u64 {
+            return None;
+        }
+        let memfd = acos_parcel::ParcelFd::memfd_sized("acos-host-overlay", bytes).ok()?;
+        let mut writer = std::fs::File::from(memfd.try_clone().ok()?.into_owned());
+        writer.write_all(rgba).ok()?;
+        writer.flush().ok()?;
+        let fd = memfd.into_owned();
+        let (handle, _layer_id) = self.create_layer(
+            name,
+            width,
+            height,
+            HAL_PIXEL_FORMAT_RGBA_8888,
+            0,
+            None,
+        )?;
+        self.buffer_generations = self.buffer_generations.saturating_add(1);
+        let generation = self.buffer_generations;
+        let record = self.layers.get_mut(&handle.0)?;
+        record.placement = Some(placement);
+        record.alpha = 1.0;
+        record.latest = Some(LatestBuffer {
+            fd,
+            width,
+            height,
+            stride: width,
+            format: HAL_PIXEL_FORMAT_RGBA_8888,
+            frame_number: generation,
+            buffer_id: generation,
+            cached_token: BinderId(0),
+            cache_gen: 0,
+            producer_id: 0,
+            crop: None,
+        });
+        record.latest_generation = generation;
+        record.transactions += 1;
+        record.posted_frames.push(generation);
+        Some(handle)
+    }
+
     /// A layer by its handle binder.
     #[must_use]
     pub fn layer(&self, handle: BinderId) -> Option<&LayerRecord> {

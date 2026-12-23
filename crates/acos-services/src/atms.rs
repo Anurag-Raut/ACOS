@@ -570,6 +570,9 @@ pub struct PipState {
     pub aspect_ratio_events: Vec<(String, std::time::Instant)>,
     /// Whether the PiP menu is open on the pinned window.
     pub menu_open: bool,
+    /// Host compositor layer handle of the visible PiP menu, when one was
+    /// created (`None` until the menu opens, and in hosts without C1).
+    pub menu_layer: Option<u64>,
     /// Guest commands queued by app-initiated PiP calls, drained by the
     /// launcher's live serve loop.
     pub commands: Arc<Mutex<std::collections::VecDeque<crate::host::GuestCommand>>>,
@@ -590,6 +593,50 @@ pub struct PipControlTransition {
     pub bounds: RectI,
     /// Task app bounds in display pixels after the transition.
     pub app_bounds: RectI,
+}
+
+/// What a tap at a display point did to the pinned PiP window and its menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipMenuTap {
+    /// The point is outside the pinned window and the menu was closed: deliver
+    /// the touch to the app below as usual.
+    NotHandled,
+    /// The menu opened or closed with no item hit.
+    Toggled {
+        /// Menu state after the tap.
+        open: bool,
+    },
+    /// The close button was hit.
+    Close,
+    /// The expand button was hit.
+    Expand,
+    /// A remote action slot was hit.
+    Action {
+        /// Zero-based action index.
+        index: usize,
+        /// Whether the action was enabled (`RemoteAction.isEnabled()`).
+        enabled: bool,
+    },
+    /// The menu was open and the tap landed outside the pinned window; the
+    /// tap dismissed the menu and did not reach an app.
+    Dismissed,
+}
+
+/// What a swipe did to the pinned PiP window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipSwipeOutcome {
+    /// The swipe neither started on the pinned window nor dismissed its menu.
+    NotHandled,
+    /// The swipe dismissed an open PiP menu.
+    DismissedMenu,
+    /// The swipe started on the pinned window and moved it (possibly snapped
+    /// back to the same edge).
+    Moved {
+        /// Pinned task state after the drag.
+        transition: PipControlTransition,
+        /// Whether the snapped bounds differ from the bounds before the drag.
+        changed: bool,
+    },
 }
 
 /// Result of firing one PiP remote action.
@@ -4031,6 +4078,141 @@ impl AtmsState {
         )
     }
 
+    /// Display-space bounds of the pinned task: the live WMS task bounds when
+    /// one exists, else the bounds recorded at entry.
+    fn pinned_pip_rect(&self) -> Option<RectI> {
+        let pinned = self.pip.pinned.as_ref()?;
+        let recorded = RectI::new(
+            pinned.bounds[0],
+            pinned.bounds[1],
+            pinned.bounds[2],
+            pinned.bounds[3],
+        );
+        if let Some(wms) = &self.wms {
+            let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(task) = guard.task_bounds(pinned.task_id) {
+                return Some(task.bounds);
+            }
+        }
+        Some(recorded)
+    }
+
+    fn pip_menu_items_for(&self, bounds: RectI) -> Vec<crate::pip_bounds::PipMenuItem> {
+        let display = self.pip_display();
+        let action_count = self.pip.pinned.as_ref().map_or(0, |pinned| {
+            self.pip
+                .params
+                .get(&pinned.token)
+                .map_or(pinned.action_count, |params| params.actions.len())
+        });
+        crate::pip_bounds::menu_items(bounds, action_count, display.density)
+    }
+
+    /// Destroy the host overlay layer of the visible PiP menu, if one exists.
+    fn destroy_pip_menu_layer(&mut self) {
+        let Some(handle) = self.pip.menu_layer.take() else {
+            return;
+        };
+        let compositor = self.wms.as_ref().and_then(|wms| {
+            wms.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .compositor
+                .clone()
+        });
+        if let Some(compositor) = compositor {
+            compositor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .destroy_layer_tree(acos_parcel::BinderId(handle));
+        }
+    }
+
+    /// Create (or recreate) the host C1 overlay layer for the open PiP menu.
+    /// The layer draws a rendered menu strip above every window and owns no
+    /// guest surface; closing the menu destroys it so an idle PiP window pays
+    /// no compositor layer cost.
+    fn install_pip_menu_layer(
+        &mut self,
+        bounds: RectI,
+        items: &[crate::pip_bounds::PipMenuItem],
+    ) {
+        self.destroy_pip_menu_layer();
+        if !self.pip.menu_open || items.is_empty() {
+            return;
+        }
+        let strip_top = items
+            .iter()
+            .map(|item| item.bounds.top)
+            .min()
+            .unwrap_or(bounds.top);
+        let Ok(width) = u32::try_from(bounds.width()) else {
+            return;
+        };
+        let Ok(height) = u32::try_from(bounds.bottom - strip_top) else {
+            return;
+        };
+        if width == 0 || height == 0 {
+            return;
+        }
+        let Some((compositor, z)) = self.wms.as_ref().and_then(|wms| {
+            let guard = wms.lock().unwrap_or_else(|e| e.into_inner());
+            let compositor = guard.compositor.clone()?;
+            let max_z = guard.wm.windows.values().map(|w| w.z).max().unwrap_or(0);
+            let z = i32::try_from(max_z.saturating_add(1)).unwrap_or(i32::MAX);
+            Some((compositor, z))
+        }) else {
+            return;
+        };
+        let rgba = render_pip_menu_overlay(width, height, bounds, strip_top, items);
+        let placement = crate::surface_client::LayerPlacement {
+            x: bounds.left,
+            y: strip_top,
+            z,
+            alpha: 1.0,
+            dim_amount: 0.0,
+            secure: false,
+        };
+        let layer = compositor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .create_host_layer("acos-pip-menu", placement, width, height, &rgba);
+        if let Some(handle) = layer {
+            self.pip.menu_layer = Some(handle.0);
+        }
+    }
+
+    fn refresh_pip_menu_overlay(&mut self) {
+        let Some(bounds) = self.pinned_pip_rect() else {
+            self.destroy_pip_menu_layer();
+            return;
+        };
+        let items = self.pip_menu_items_for(bounds);
+        self.install_pip_menu_layer(bounds, &items);
+    }
+
+    fn set_pip_menu_state(&mut self, open: bool) {
+        self.pip.menu_open = open;
+        self.refresh_pip_menu_overlay();
+    }
+
+    /// Open or close the pinned task's menu overlay.
+    pub fn set_pip_menu(&mut self, open: bool) -> Result<()> {
+        if self.pip.pinned.is_none() {
+            return Err(ServiceError::IllegalState {
+                component: "atms",
+                detail: "no task is pinned in picture-in-picture".to_string(),
+            });
+        }
+        self.set_pip_menu_state(open);
+        Ok(())
+    }
+
+    /// Close the menu and destroy its overlay layer.
+    fn close_pip_menu(&mut self) {
+        self.pip.menu_open = false;
+        self.destroy_pip_menu_layer();
+    }
+
     /// Current task bounds for the source-hint offset. A fullscreen task has
     /// the display frame; a split/freeform/pinned task has its WMS bounds.
     fn amm_pip_task_bounds(&self, task_id: i32) -> Option<[i32; 4]> {
@@ -4161,6 +4343,9 @@ impl AtmsState {
                 self.queue_pip_window(task_id, process, adjusted, app_bounds, &activity);
             }
         }
+        if self.pip.menu_open {
+            self.refresh_pip_menu_overlay();
+        }
         Ok(())
     }
 
@@ -4207,6 +4392,7 @@ impl AtmsState {
         )
         .map(|rect| [rect.left, rect.top, rect.right, rect.bottom]);
         let app_bounds = self.set_wms_pinned_task(record.task_id, &record.activity, bounds);
+        self.close_pip_menu();
         self.pip.pinned = Some(PinnedPip {
             token,
             activity: record.activity.clone(),
@@ -4413,7 +4599,7 @@ impl AtmsState {
             });
         }
         self.pip.pinned = None;
-        self.pip.menu_open = false;
+        self.close_pip_menu();
         self.discard_queued_pip_windows(pinned.task_id);
         let display = self.pip_display();
         let (bounds, app_bounds) = match &self.wms {
@@ -4463,8 +4649,13 @@ impl AtmsState {
             });
         };
         self.ensure_known(pinned.token)?;
+        let close_action = self
+            .pip
+            .params
+            .get(&pinned.token)
+            .and_then(|params| params.close_action.clone());
         self.pip.pinned = None;
-        self.pip.menu_open = false;
+        self.close_pip_menu();
         self.discard_queued_pip_windows(pinned.task_id);
         let display = self.pip_display();
         let (bounds, app_bounds) = match &self.wms {
@@ -4480,6 +4671,17 @@ impl AtmsState {
             }
             None => (display.frame, display.window_frame()),
         };
+        // Stock invokes a custom close action before the default finish. The
+        // action is best-effort: a disabled or dead sender never blocks close.
+        if let Some(action) = close_action {
+            if action.enabled && action.pending_intent != 0 {
+                let _ = self.ams.send_pending_intent_with_fill_in(
+                    action.pending_intent,
+                    0,
+                    crate::pending_intent::FillIn::None,
+                );
+            }
+        }
         self.finish_activity(pinned.token, 0, None)?;
         Ok(PipControlTransition {
             task_id: pinned.task_id,
@@ -4563,13 +4765,134 @@ impl AtmsState {
                 });
             }
         };
-        self.pip.menu_open = false;
+        self.close_pip_menu();
         Ok(PipActionFired {
             index,
             title: action.title,
             sender,
             start_result,
         })
+    }
+
+    /// Handle a host tap at display-space `(x, y)` on the pinned window and its
+    /// menu. A tap outside the pinned window with the menu closed returns
+    /// [`PipMenuTap::NotHandled`] so the normal input path delivers it.
+    pub fn host_pip_tap(&mut self, x: i32, y: i32) -> PipMenuTap {
+        let Some(pinned) = self.pip.pinned.as_ref() else {
+            return PipMenuTap::NotHandled;
+        };
+        let token = pinned.token;
+        let action_count = self
+            .pip
+            .params
+            .get(&token)
+            .map_or(pinned.action_count, |params| params.actions.len());
+        let Some(bounds) = self.pinned_pip_rect() else {
+            return PipMenuTap::NotHandled;
+        };
+        let display = self.pip_display();
+        let items = crate::pip_bounds::menu_items(bounds, action_count, display.density);
+        if self.pip.menu_open {
+            if !bounds.contains(x, y) {
+                self.close_pip_menu();
+                return PipMenuTap::Dismissed;
+            }
+            for item in &items {
+                if !item.bounds.contains(x, y) {
+                    continue;
+                }
+                return match item.kind {
+                    crate::pip_bounds::PipMenuKind::Close => PipMenuTap::Close,
+                    crate::pip_bounds::PipMenuKind::Expand => PipMenuTap::Expand,
+                    crate::pip_bounds::PipMenuKind::Action(index) => {
+                        let enabled = self
+                            .pip
+                            .params
+                            .get(&token)
+                            .and_then(|params| params.actions.get(index))
+                            .is_some_and(|action| action.enabled);
+                        PipMenuTap::Action { index, enabled }
+                    }
+                };
+            }
+            self.close_pip_menu();
+            return PipMenuTap::Toggled { open: false };
+        }
+        if bounds.contains(x, y) {
+            self.set_pip_menu_state(true);
+            return PipMenuTap::Toggled { open: true };
+        }
+        PipMenuTap::NotHandled
+    }
+
+    /// Handle a host swipe from `from` to `to` in display coordinates. A swipe
+    /// that starts on the pinned window closes its menu and moves/snaps the
+    /// pinned bounds; a swipe outside an open menu dismisses the menu.
+    pub fn host_pip_swipe(&mut self, from: (i32, i32), to: (i32, i32)) -> PipSwipeOutcome {
+        let Some(pinned) = self.pip.pinned.clone() else {
+            return PipSwipeOutcome::NotHandled;
+        };
+        let Some(bounds) = self.pinned_pip_rect() else {
+            return PipSwipeOutcome::NotHandled;
+        };
+        let started_inside = bounds.contains(from.0, from.1);
+        if self.pip.menu_open {
+            if !started_inside {
+                self.close_pip_menu();
+                return PipSwipeOutcome::DismissedMenu;
+            }
+            self.close_pip_menu();
+        } else if !started_inside {
+            return PipSwipeOutcome::NotHandled;
+        }
+        let display = self.pip_display();
+        let dx = to.0.saturating_sub(from.0);
+        let dy = to.1.saturating_sub(from.1);
+        let moved = crate::pip_bounds::drag_bounds(&display, bounds, dx, dy);
+        if moved == bounds {
+            let app_bounds = self
+                .wms
+                .as_ref()
+                .and_then(|wms| {
+                    wms.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .task_bounds(pinned.task_id)
+                })
+                .map_or_else(|| display.task_app_bounds(bounds), |task| task.app_bounds);
+            return PipSwipeOutcome::Moved {
+                transition: PipControlTransition {
+                    task_id: pinned.task_id,
+                    process: pinned.process_tag,
+                    activity: pinned.activity,
+                    windowing_mode: acos_wm::WINDOWING_MODE_PINNED,
+                    bounds,
+                    app_bounds,
+                },
+                changed: false,
+            };
+        }
+        let app_bounds = self.set_wms_pinned_task(pinned.task_id, &pinned.activity, moved);
+        if let Some(record) = self.pip.pinned.as_mut() {
+            record.bounds = [moved.left, moved.top, moved.right, moved.bottom];
+        }
+        self.queue_pip_window(
+            pinned.task_id,
+            pinned.process_tag,
+            moved,
+            app_bounds,
+            &pinned.activity,
+        );
+        PipSwipeOutcome::Moved {
+            transition: PipControlTransition {
+                task_id: pinned.task_id,
+                process: pinned.process_tag,
+                activity: pinned.activity,
+                windowing_mode: acos_wm::WINDOWING_MODE_PINNED,
+                bounds: moved,
+                app_bounds,
+            },
+            changed: true,
+        }
     }
 
     /// JSON snapshot of the pinned PiP task for `multiwindow status` and
@@ -4608,6 +4931,53 @@ impl AtmsState {
             .get(&pinned.token)
             .cloned()
             .unwrap_or_else(PipParams::empty);
+        let items = crate::pip_bounds::menu_items(bounds, params.actions.len(), display.density);
+        let strip_top = items
+            .first()
+            .map_or(bounds.top, |item| item.bounds.top);
+        let menu_bounds = [bounds.left, strip_top, bounds.right, bounds.bottom];
+        let menu_items: Vec<serde_json::Value> = items
+            .iter()
+            .map(|item| match item.kind {
+                crate::pip_bounds::PipMenuKind::Close => serde_json::json!({
+                    "kind": "close",
+                    "title": "Close",
+                    "enabled": true,
+                    "bounds": [
+                        item.bounds.left,
+                        item.bounds.top,
+                        item.bounds.right,
+                        item.bounds.bottom,
+                    ],
+                }),
+                crate::pip_bounds::PipMenuKind::Expand => serde_json::json!({
+                    "kind": "expand",
+                    "title": "Expand",
+                    "enabled": true,
+                    "bounds": [
+                        item.bounds.left,
+                        item.bounds.top,
+                        item.bounds.right,
+                        item.bounds.bottom,
+                    ],
+                }),
+                crate::pip_bounds::PipMenuKind::Action(index) => {
+                    let action = params.actions.get(index);
+                    serde_json::json!({
+                        "kind": "action",
+                        "index": index,
+                        "title": action.and_then(|a| a.title.clone()),
+                        "enabled": action.is_some_and(|a| a.enabled),
+                        "bounds": [
+                            item.bounds.left,
+                            item.bounds.top,
+                            item.bounds.right,
+                            item.bounds.bottom,
+                        ],
+                    })
+                }
+            })
+            .collect();
         Some(serde_json::json!({
             "mode": "pinned",
             "active": true,
@@ -4619,6 +4989,11 @@ impl AtmsState {
             "bounds": [bounds.left, bounds.top, bounds.right, bounds.bottom],
             "app_bounds": [app_bounds.left, app_bounds.top, app_bounds.right, app_bounds.bottom],
             "menu_open": self.pip.menu_open,
+            "menu": {
+                "open": self.pip.menu_open,
+                "bounds": menu_bounds,
+                "items": menu_items,
+            },
             "source_rect_hint": pinned.source_rect_hint,
             "params": params.to_json(),
         }))
@@ -4637,13 +5012,155 @@ impl AtmsState {
             }
         }
         self.pip.params.clear();
-        self.pip.menu_open = false;
+        self.close_pip_menu();
         self.pip
             .commands
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+}
+
+fn fill_pip_overlay_rect(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    px: [u8; 4],
+) {
+    let x0 = x0.clamp(0, width as i32);
+    let y0 = y0.clamp(0, height as i32);
+    let x1 = x1.clamp(0, width as i32);
+    let y1 = y1.clamp(0, height as i32);
+    for y in y0..y1 {
+        let row = y as usize * width as usize * 4;
+        for x in x0..x1 {
+            let at = row + x as usize * 4;
+            if let Some(slot) = buf.get_mut(at..at + 4) {
+                slot.copy_from_slice(&px);
+            }
+        }
+    }
+}
+
+/// Render the pinned window's stock-style menu strip into an RGBA_8888 buffer:
+/// a dark scrim over the bottom strip with a lightweight button per item.
+fn render_pip_menu_overlay(
+    width: u32,
+    height: u32,
+    bounds: RectI,
+    strip_top: i32,
+    items: &[crate::pip_bounds::PipMenuItem],
+) -> Vec<u8> {
+    let mut buf = vec![0u8; width as usize * height as usize * 4];
+    fill_pip_overlay_rect(
+        &mut buf,
+        width,
+        height,
+        0,
+        0,
+        width as i32,
+        height as i32,
+        [18, 18, 22, 235],
+    );
+    for item in items {
+        let x0 = item.bounds.left - bounds.left + 6;
+        let y0 = item.bounds.top - strip_top + 6;
+        let x1 = item.bounds.right - bounds.left - 6;
+        let y1 = item.bounds.bottom - strip_top - 6;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let (card, icon) = match item.kind {
+            crate::pip_bounds::PipMenuKind::Close => ([132, 42, 42, 245], [255, 255, 255, 255]),
+            crate::pip_bounds::PipMenuKind::Expand => ([42, 90, 138, 245], [255, 255, 255, 255]),
+            crate::pip_bounds::PipMenuKind::Action(_) => ([62, 62, 72, 245], [240, 240, 240, 255]),
+        };
+        fill_pip_overlay_rect(&mut buf, width, height, x0, y0, x1, y1, card);
+        let cx = (x0 + x1) / 2;
+        let cy = (y0 + y1) / 2;
+        let radius = ((x1 - x0).min(y1 - y0) / 5).clamp(4, 14);
+        match item.kind {
+            crate::pip_bounds::PipMenuKind::Close => {
+                for offset in -radius..=radius {
+                    for t in -2..=2 {
+                        fill_pip_overlay_rect(
+                            &mut buf,
+                            width,
+                            height,
+                            cx + offset + t,
+                            cy + offset,
+                            cx + offset + t + 1,
+                            cy + offset + 1,
+                            icon,
+                        );
+                        fill_pip_overlay_rect(
+                            &mut buf,
+                            width,
+                            height,
+                            cx + offset + t,
+                            cy - offset,
+                            cx + offset + t + 1,
+                            cy - offset + 1,
+                            icon,
+                        );
+                    }
+                }
+            }
+            crate::pip_bounds::PipMenuKind::Expand => {
+                let arm = (radius * 2 / 3).max(3);
+                for delta in 0..arm {
+                    fill_pip_overlay_rect(
+                        &mut buf,
+                        width,
+                        height,
+                        cx - radius,
+                        cy - radius + delta,
+                        cx - radius + arm,
+                        cy - radius + delta + 2,
+                        icon,
+                    );
+                    fill_pip_overlay_rect(
+                        &mut buf,
+                        width,
+                        height,
+                        cx + radius - arm,
+                        cy + radius - 2 - delta,
+                        cx + radius,
+                        cy + radius - delta,
+                        icon,
+                    );
+                }
+            }
+            crate::pip_bounds::PipMenuKind::Action(_) => {
+                let r = radius * 2 / 3;
+                fill_pip_overlay_rect(
+                    &mut buf,
+                    width,
+                    height,
+                    cx - r,
+                    cy - r,
+                    cx + r,
+                    cy + r,
+                    icon,
+                );
+                fill_pip_overlay_rect(
+                    &mut buf,
+                    width,
+                    height,
+                    cx - r / 2,
+                    cy - r / 2,
+                    cx + r / 2,
+                    cy + r / 2,
+                    card,
+                );
+            }
+        }
+    }
+    buf
 }
 
 impl Default for AtmsState {

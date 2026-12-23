@@ -4,10 +4,11 @@ Status: **slices 1, 2, 3 and 4 built** (single-task split; two-activity split
 with multi-resume, focus and tap routing; divider resize of both tasks;
 freeform task bounds with move/resize), see §9. Decision §7 item 5 was taken as
 option A (guest-command outbox). Slice 5 (PiP) is in progress on the
-`multiwindow` module: lifecycle and params, pinned task bounds/layer, and agent
+`multiwindow` module: lifecycle and params, pinned task bounds/layer, agent
 controls (`enter_pip`, `expand_pip`, `close_pip`, `pip_action`, `pip` snapshot
-in `observe`); the tap menu, drag, Home auto-enter and fixture scenarios are
-added later on the same branch. No ADR conflict.
+in `observe`), and the host-drawn menu strip with tap/drag handling; Home
+auto-enter and fixture scenarios are added later on the same branch. No ADR
+conflict.
 
 Inputs: `docs/OWNER_DIRECTION_2026-11-18.md` (near-total compatibility, reuse
 AOSP behaviour, modules are attachable building blocks), ADR-0029 (modules,
@@ -340,7 +341,16 @@ scenario `service_ctl:` step; both already exist):
 | `expand_pip` | none | clear the pinned task's bounds, raise and focus it, resume its activity (withdraw stale pause/stop, deliver `ResumeActivity` when needed) and send the mode-1 `Window` command; refused when nothing is pinned |
 | `close_pip` | none | clear the pinned task's bounds and menu, finish its activity and send `FinishActivity`; refused when nothing is pinned |
 | `pip_action` | `{index: i32}` (0-based) | fire the enabled `RemoteAction` at `index` through its stored `PendingIntent`, dismiss the menu and report `{action, title, fired, start_result, sender, menu_open, pip}`; refused for an out-of-range index, a disabled action, a missing or cancelled sender, or when nothing is pinned |
-| `status` | none | `mode` is `fullscreen`, `single_task`, `two_activity`, `freeform` or `pinned` (freeform adds `bounds`, `app_bounds`, `width_dp`, `height_dp`, `smallest_width_dp`; pinned adds the `pip` snapshot `{mode, active, task_id, activity, process, windowing_mode, in_picture_in_picture_mode, bounds, app_bounds, menu_open, source_rect_hint, params}`); every task with `{id, activity, bounds, app_bounds, windowing_mode, resumed, focused, visible}`, plus the last transition and the probe sample it was bound to |
+| `status` | none | `mode` is `fullscreen`, `single_task`, `two_activity`, `freeform` or `pinned` (freeform adds `bounds`, `app_bounds`, `width_dp`, `height_dp`, `smallest_width_dp`; pinned adds the `pip` snapshot `{mode, active, task_id, activity, process, windowing_mode, in_picture_in_picture_mode, bounds, app_bounds, menu_open, menu: {open, bounds, items}, source_rect_hint, params}` with item `kind`/`bounds`/`enabled`/`title` and action `index`); every task with `{id, activity, bounds, app_bounds, windowing_mode, resumed, focused, visible}`, plus the last transition and the probe sample it was bound to |
+
+While a task is pinned, the host draws the 48dp bottom menu strip (close,
+actions, expand) as C1 overlay layer `acos-pip-menu` above the top window.
+A tap in the pinned window toggles the menu, outside closes it, and a menu
+item runs close (firing the enabled custom close action first), `pip_action`,
+or expand. A swipe starting on the pinned window drags it within the display
+insets and snaps to the nearest horizontal edge; an outside swipe dismisses
+an open menu. The launcher consumes those gestures before guest input and
+reports `gesture.handled_by: "pip"`, `settle.bound: "host-pip"`.
 
 `enter_split` with `bottom` is the two-activity split (both `top` and
 `bottom` required, same package as the session's primary process; another
@@ -359,7 +369,9 @@ the live session (VM engine, no WMS) answers
   task's root window has its own `bounds`, so `assert_windows order` + a bounds
   assertion is enough to prove MW-1/MW-4. While a task is pinned, `observe` /
   `observe_tree` add the launcher's `pip` snapshot copied from the pinned ATMS
-  record; the key is present only while pinned.
+  record (including the `menu` overlay bounds and items); the key is present
+  only while pinned. Host-consumed PiP taps/swipes report
+  `gesture.handled_by: "pip"` and `settle.bound: "host-pip"`.
 * A verdict that relied on the module says `multiwindow:real` in its `modules`
   row (ADR-0029 item 5). `core` keeps `WINDOWING_MODE_FULLSCREEN` when the
   module is `off`.

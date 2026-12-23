@@ -910,6 +910,364 @@ fn host_pip_action_fires_enabled_actions_and_refuses_disabled_missing_or_cancell
     assert!(cancelled.to_string().contains("cancelled"), "{cancelled}");
 }
 
+fn params_with_actions(
+    shared: &Arc<Mutex<AtmsState>>,
+    sender: u64,
+    close_sender: Option<(u64, bool)>,
+) {
+    let mut guard = shared.lock().unwrap();
+    let mut params = PipParams::empty();
+    params.actions_set = true;
+    params.actions = vec![
+        PipAction {
+            title: Some("Pause".to_string()),
+            description: Some("Pause playback".to_string()),
+            enabled: true,
+            should_show_icon: true,
+            pending_intent: sender,
+        },
+        PipAction {
+            title: Some("Disabled".to_string()),
+            description: None,
+            enabled: false,
+            should_show_icon: true,
+            pending_intent: sender,
+        },
+    ];
+    if let Some((close_sender, enabled)) = close_sender {
+        params.close_action_set = true;
+        params.close_action = Some(PipAction {
+            title: Some("Close".to_string()),
+            description: None,
+            enabled,
+            should_show_icon: true,
+            pending_intent: close_sender,
+        });
+    }
+    guard.pip.params.insert(TOKEN, params);
+}
+
+#[test]
+fn host_pip_menu_tap_hit_tests_items_toggles_and_dismisses() {
+    let shared = state_with_activity(ACTIVITY);
+    let wms = attach_wms(&shared);
+    let _ = wms;
+    params_with_actions(&shared, 0, None);
+    shared
+        .lock()
+        .unwrap()
+        .host_enter_picture_in_picture()
+        .expect("enter PiP");
+    let tap = |x: i32, y: i32| {
+        shared
+            .lock()
+            .unwrap()
+            .host_pip_tap(x, y)
+    };
+    assert_eq!(tap(10, 10), acos_services::atms::PipMenuTap::NotHandled);
+    assert_eq!(
+        tap(500, 2000),
+        acos_services::atms::PipMenuTap::Toggled { open: true }
+    );
+    let snapshot = shared
+        .lock()
+        .unwrap()
+        .picture_in_picture_snapshot()
+        .expect("pinned snapshot");
+    assert_eq!(snapshot["menu_open"], true);
+    assert_eq!(snapshot["menu"]["open"], true);
+    let bounds = snapshot["bounds"].as_array().unwrap();
+    assert_eq!(
+        bounds.iter().map(|v| v.as_i64().unwrap()).collect::<Vec<_>>(),
+        vec![440, 1959, 1038, 2295]
+    );
+    let menu_bounds = snapshot["menu"]["bounds"].as_array().unwrap();
+    assert_eq!(
+        menu_bounds.iter().map(|v| v.as_i64().unwrap()).collect::<Vec<_>>(),
+        vec![440, 2169, 1038, 2295]
+    );
+    let items = snapshot["menu"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["kind"], "close");
+    assert_eq!(items[0]["enabled"], true);
+    assert_eq!(items[0]["bounds"], serde_json::json!([440, 2169, 589, 2295]));
+    assert_eq!(items[1]["kind"], "action");
+    assert_eq!(items[1]["index"], 0);
+    assert_eq!(items[1]["title"], "Pause");
+    assert_eq!(items[1]["enabled"], true);
+    assert_eq!(items[2]["kind"], "action");
+    assert_eq!(items[2]["index"], 1);
+    assert_eq!(items[2]["title"], "Disabled");
+    assert_eq!(items[2]["enabled"], false);
+    assert_eq!(items[3]["kind"], "expand");
+    assert_eq!(items[3]["bounds"], serde_json::json!([888, 2169, 1038, 2295]));
+    let center = |item: &serde_json::Value| {
+        let bounds = item["bounds"].as_array().unwrap();
+        (
+            (bounds[0].as_i64().unwrap() + bounds[2].as_i64().unwrap()) as i32 / 2,
+            (bounds[1].as_i64().unwrap() + bounds[3].as_i64().unwrap()) as i32 / 2,
+        )
+    };
+    let (x, y) = center(&items[2]);
+    assert_eq!(
+        tap(x, y),
+        acos_services::atms::PipMenuTap::Action {
+            index: 1,
+            enabled: false
+        }
+    );
+    assert!(
+        shared.lock().unwrap().pip.menu_open,
+        "a disabled action leaves the menu open"
+    );
+    let (x, y) = center(&items[1]);
+    assert_eq!(
+        tap(x, y),
+        acos_services::atms::PipMenuTap::Action {
+            index: 0,
+            enabled: true
+        }
+    );
+    let (x, y) = center(&items[0]);
+    assert_eq!(tap(x, y), acos_services::atms::PipMenuTap::Close);
+    let (x, y) = center(&items[3]);
+    assert_eq!(tap(x, y), acos_services::atms::PipMenuTap::Expand);
+    // A tap inside the pinned window but outside the menu strip closes the menu.
+    assert_eq!(
+        tap(500, 2000),
+        acos_services::atms::PipMenuTap::Toggled { open: false }
+    );
+    assert!(!shared.lock().unwrap().pip.menu_open);
+    assert_eq!(
+        tap(500, 2000),
+        acos_services::atms::PipMenuTap::Toggled { open: true }
+    );
+    assert_eq!(tap(10, 10), acos_services::atms::PipMenuTap::Dismissed);
+    assert!(!shared.lock().unwrap().pip.menu_open);
+    assert_eq!(tap(10, 10), acos_services::atms::PipMenuTap::NotHandled);
+    shared
+        .lock()
+        .unwrap()
+        .set_pip_menu(true)
+        .expect("set_pip_menu while pinned");
+    shared
+        .lock()
+        .unwrap()
+        .host_close_picture_in_picture()
+        .expect("close PiP");
+    let err = shared
+        .lock()
+        .unwrap()
+        .set_pip_menu(true)
+        .expect_err("no pinned task");
+    assert!(matches!(err, ServiceError::IllegalState { .. }), "{err:?}");
+}
+
+#[test]
+fn host_close_fires_custom_close_action_before_finishing() {
+    let shared = state_with_activity(ACTIVITY);
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.ams.manifests.packages.push(acos_services::ams::PackageRecord {
+            package: PKG.to_string(),
+            uid: 0x1000,
+            activities: vec![acos_services::ams::DeclaredComponent {
+                package: PKG.to_string(),
+                class: ACTIVITY.to_string(),
+                exported: true,
+                launch_mode: 0,
+                filters: Vec::new(),
+                permission: None,
+            }],
+            ..Default::default()
+        });
+    }
+    let sender = register_sender(&shared, 701);
+    let _wms = attach_wms(&shared);
+    params_with_actions(&shared, sender, Some((sender, true)));
+    shared
+        .lock()
+        .unwrap()
+        .host_enter_picture_in_picture()
+        .expect("enter PiP");
+    {
+        let mut guard = shared.lock().unwrap();
+        assert!(guard.host_pip_tap(500, 2000).eq(&acos_services::atms::PipMenuTap::Toggled { open: true }));
+    }
+    let closed = shared
+        .lock()
+        .unwrap()
+        .host_close_picture_in_picture()
+        .expect("close PiP");
+    assert_eq!(closed.activity, ACTIVITY);
+    let guard = shared.lock().unwrap();
+    let record = guard.ams.intent_senders.record(sender).expect("sender record");
+    assert_eq!(
+        record.sends.len(),
+        1,
+        "the custom close action is invoked before the default close"
+    );
+    assert!(guard.pip.pinned.is_none());
+    assert!(!guard.pip.menu_open);
+}
+
+#[test]
+fn host_pip_swipe_drags_snaps_and_queues_pip_window() {
+    let shared = state_with_activity(ACTIVITY);
+    let wms = attach_wms(&shared);
+    params_with_actions(&shared, 0, None);
+    let transition = shared
+        .lock()
+        .unwrap()
+        .host_enter_picture_in_picture()
+        .expect("enter PiP");
+    let task_id = transition.task_id;
+    {
+        let mut guard = shared.lock().unwrap();
+        assert_eq!(guard.host_pip_swipe((10, 10), (100, 100)), acos_services::atms::PipSwipeOutcome::NotHandled);
+        assert!(guard.host_pip_tap(500, 2000).eq(&acos_services::atms::PipMenuTap::Toggled { open: true }));
+    }
+    assert_eq!(
+        shared.lock().unwrap().host_pip_swipe((10, 10), (100, 100)),
+        acos_services::atms::PipSwipeOutcome::DismissedMenu
+    );
+    assert!(shared.lock().unwrap().host_pip_tap(500, 2000).eq(&acos_services::atms::PipMenuTap::Toggled { open: true }));
+    let outcome = shared
+        .lock()
+        .unwrap()
+        .host_pip_swipe((700, 2100), (200, 2100));
+    let acos_services::atms::PipSwipeOutcome::Moved { transition, changed } = outcome else {
+        panic!("expected a moved PiP window, got {outcome:?}");
+    };
+    assert!(changed);
+    assert_eq!(transition.bounds, RectI::new(42, 1959, 640, 2295));
+    assert_eq!(transition.app_bounds, RectI::new(42, 1959, 640, 2295));
+    assert_eq!(transition.windowing_mode, WINDOWING_MODE_PINNED);
+    {
+        let guard = wms.lock().unwrap();
+        let task = guard.task_bounds(task_id).expect("pinned bounds");
+        assert_eq!(task.bounds, RectI::new(42, 1959, 640, 2295));
+        assert_eq!(task.windowing_mode, WINDOWING_MODE_PINNED);
+    }
+    {
+        let guard = shared.lock().unwrap();
+        assert!(!guard.pip.menu_open);
+        assert_eq!(
+            guard.pip.pinned.as_ref().unwrap().bounds,
+            [42, 1959, 640, 2295]
+        );
+        let commands = guard.pip.commands.lock().unwrap().clone();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(
+            commands[0].control_line(),
+            format!("PIPWINDOW 42 1959 640 2295 42 1959 640 2295 {ACTIVITY}")
+        );
+    }
+    let outcome = shared
+        .lock()
+        .unwrap()
+        .host_pip_swipe((300, 2200), (300, 2200));
+    let acos_services::atms::PipSwipeOutcome::Moved { transition, changed } = outcome else {
+        panic!("expected an unchanged PiP window, got {outcome:?}");
+    };
+    assert!(!changed);
+    assert_eq!(transition.bounds, RectI::new(42, 1959, 640, 2295));
+    assert_eq!(shared.lock().unwrap().pip.commands.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn host_pip_menu_overlay_is_a_c1_layer_and_clears_when_closed() {
+    let rig = c1_rig::rig();
+    let shared = state_with_activity(ACTIVITY);
+    let wms = Arc::new(Mutex::new(WmsState::new_with_insets(InsetsMode::Report)));
+    wms.lock()
+        .unwrap()
+        .set_compositor(Arc::clone(&rig.state));
+    shared.lock().unwrap().wms = Some(Arc::clone(&wms));
+    let base_pixels = vec![255u8; 4 * 4 * 4];
+    rig.state
+        .lock()
+        .unwrap()
+        .create_host_layer(
+            "base",
+            acos_services::surface_client::LayerPlacement {
+                x: 0,
+                y: 0,
+                z: 0,
+                alpha: 1.0,
+                dim_amount: 0.0,
+                secure: false,
+            },
+            4,
+            4,
+            &base_pixels,
+        )
+        .expect("base host layer");
+    let capture_hash = || {
+        rig.state
+            .lock()
+            .unwrap()
+            .capture_composite()
+            .map(|frame| (frame.pixel_hash, frame.layers))
+    };
+    let (before_hash, before_layers) = capture_hash().expect("base capture");
+    assert_eq!(before_layers, 1);
+    shared
+        .lock()
+        .unwrap()
+        .host_enter_picture_in_picture()
+        .expect("enter PiP");
+    assert_eq!(
+        shared.lock().unwrap().host_pip_tap(500, 2000),
+        acos_services::atms::PipMenuTap::Toggled { open: true }
+    );
+    {
+        let guard = shared.lock().unwrap();
+        assert!(guard.pip.menu_layer.is_some(), "menu overlay layer created");
+    }
+    {
+        let state = rig.state.lock().unwrap();
+        assert!(
+            state.layers().any(|layer| layer.name == "acos-pip-menu"),
+            "host menu layer exists in C1"
+        );
+    }
+    let (menu_hash, menu_layers) = capture_hash().expect("menu capture");
+    assert!(menu_layers >= 2, "menu layer composites above the window");
+    assert_ne!(menu_hash, before_hash, "menu pixels reach the C1 frame");
+    assert_eq!(
+        shared.lock().unwrap().host_pip_tap(10, 10),
+        acos_services::atms::PipMenuTap::Dismissed
+    );
+    assert!(shared.lock().unwrap().pip.menu_layer.is_none());
+    assert!(
+        !rig.state
+            .lock()
+            .unwrap()
+            .layers()
+            .any(|layer| layer.name == "acos-pip-menu"),
+        "closing the menu destroys its layer"
+    );
+    let (closed_hash, closed_layers) = capture_hash().expect("closed capture");
+    assert_eq!(closed_layers, 1);
+    assert_eq!(closed_hash, before_hash);
+    assert_eq!(
+        shared.lock().unwrap().host_pip_tap(500, 2000),
+        acos_services::atms::PipMenuTap::Toggled { open: true }
+    );
+    shared
+        .lock()
+        .unwrap()
+        .host_expand_picture_in_picture()
+        .expect("expand PiP");
+    assert!(shared.lock().unwrap().pip.menu_layer.is_none());
+    assert!(!rig.state
+        .lock()
+        .unwrap()
+        .layers()
+        .any(|layer| layer.name == "acos-pip-menu"));
+}
+
 #[test]
 fn stock_bounds_match_api34_shell_resources() {
     let display = reference();

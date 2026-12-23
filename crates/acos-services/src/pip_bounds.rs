@@ -341,3 +341,80 @@ pub fn valid_source_hint(
         None
     }
 }
+
+/// `config_defaultPictureInPictureMenuHeight`-like control strip height: one
+/// 48 dp row inside the pinned window, clamped to the window height.
+pub const PIP_MENU_STRIP_DP: f32 = 48.0;
+
+/// One clickable slot of the pinned window's menu (SystemUI's PiP menu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipMenuKind {
+    /// Close button (left edge); runs a custom close action first when set.
+    Close,
+    /// A remote action from `PictureInPictureParams.getActions()`.
+    Action(usize),
+    /// Expand button (right edge).
+    Expand,
+}
+
+/// One PiP menu slot with its display-space hit rectangle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipMenuItem {
+    /// Button kind and action index.
+    pub kind: PipMenuKind,
+    /// Clickable rectangle in display pixels.
+    pub bounds: RectI,
+}
+
+/// Lay out the stock-style PiP menu over the bottom strip of `bounds`: close at
+/// the left edge, remote actions in the middle, expand at the right edge.
+#[must_use]
+pub fn menu_items(bounds: RectI, action_count: usize, density: f32) -> Vec<PipMenuItem> {
+    let slots = action_count.saturating_add(2).max(2);
+    let width = bounds.width().max(1);
+    let strip_height = dp_to_px(PIP_MENU_STRIP_DP, density)
+        .max(1)
+        .min(bounds.height().max(1));
+    let strip_top = bounds.bottom - strip_height;
+    let mut items = Vec::with_capacity(slots);
+    for index in 0..slots {
+        let left = bounds.left + width * index as i32 / slots as i32;
+        let right = if index + 1 == slots {
+            bounds.right
+        } else {
+            bounds.left + width * (index + 1) as i32 / slots as i32
+        };
+        let kind = if index == 0 {
+            PipMenuKind::Close
+        } else if index + 1 == slots {
+            PipMenuKind::Expand
+        } else {
+            PipMenuKind::Action(index - 1)
+        };
+        items.push(PipMenuItem {
+            kind,
+            bounds: RectI::new(left, strip_top, right.max(left + 1), bounds.bottom),
+        });
+    }
+    items
+}
+
+/// Stock drag result (`PipBoundsAlgorithm.getMovementBounds` +
+/// `PipSnapAlgorithm.snapRectToClosestEdge`): move `current` by `(dx, dy)`
+/// inside the PiP inset bounds, then snap to the closest edge.
+#[must_use]
+pub fn drag_bounds(display: &DisplaySpec, current: RectI, dx: i32, dy: i32) -> RectI {
+    let inset = inset_bounds(display);
+    let movement = movement_bounds_for(inset, current);
+    let max_left = movement.right.max(movement.left);
+    let max_top = movement.bottom.max(movement.top);
+    let left = current.left.saturating_add(dx).clamp(movement.left, max_left);
+    let top = current.top.saturating_add(dy).clamp(movement.top, max_top);
+    let moved = RectI::new(
+        left,
+        top,
+        left + current.width(),
+        top + current.height(),
+    );
+    snap_to_closest_edge(moved, movement)
+}

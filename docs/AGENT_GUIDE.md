@@ -1611,8 +1611,21 @@ acos_service_ctl {"module": "multiwindow", "op": "expand_pip"}
 While a task is pinned, `acos_observe` / `acos_observe_tree` include a `pip`
 snapshot (`mode`, `active`, `task_id`, `activity`, `process`,
 `windowing_mode`, `in_picture_in_picture_mode`, `bounds`, `app_bounds`,
-`menu_open`, `source_rect_hint`, `params`); the key is absent when no task is
-pinned.
+`menu_open`, `menu`, `source_rect_hint`, `params`); the key is absent when no
+task is pinned. `menu` holds `{open, bounds, items}`; each item has `kind`
+(`close`, `action`, `expand`), `bounds`, `enabled`, `title`, and actions also
+have a 0-based `index`.
+
+The host draws the PiP menu strip (48dp at the bottom of the pinned window:
+close, actions, expand) as a C1 overlay layer `acos-pip-menu` above all
+windows. A tap in the pinned window toggles the menu, a tap outside closes it,
+and a tap on a menu item runs close, `pip_action`, or expand. A swipe that
+starts on the pinned window or its menu drags the window within the display
+insets and snaps it to the closest horizontal edge; a swipe outside an open
+menu dismisses it. The launcher consumes these gestures before guest input and
+reports `gesture.handled_by: "pip"` with `settle.bound: "host-pip"`; a disabled
+action is consumed and leaves the menu open. `close_pip` and the close menu
+item fire the enabled custom close action (`setCloseAction`) before finishing.
 
 Honest limits: `resizeableActivity=false` targets are refused
 (`UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`); empty, inverted, off-display, or
@@ -1621,9 +1634,8 @@ smaller-than-`220dp` bounds are refused (`SERVICE_BAD_REQUEST`); secondary-proce
 `rotate` (call `exit` first); active split or freeform also blocks `enter_pip`,
 and a pinned task blocks split/freeform controls until `expand_pip` or
 `close_pip`. PiP entry requires the manifest `supportsPictureInPicture` flag
-and keeps the stock `IllegalStateException` messages otherwise. The PiP menu
-tap and drag, Home auto-enter, and fixture scenarios arrive in later commits on
-this branch.
+and keeps the stock `IllegalStateException` messages otherwise. Home
+auto-enter and fixture scenarios arrive in later commits on this branch.
 
 ### React Native Metro dev loop (`dev_server`, `assert_tree`, `assert_js_error`)
 

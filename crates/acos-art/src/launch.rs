@@ -11936,6 +11936,407 @@ fn split_focus_handoff(
 }
 
 
+fn host_pip_error_reply(cmd: &str, code: &str, error: String) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "cmd": cmd,
+        "code": code,
+        "error": error,
+    })
+}
+
+/// Submit one `multiwindow` module control for a host-handled PiP gesture and
+/// deliver any guest commands it queued. Expand/close queue a counted `WINDOW`
+/// or `SPLITFINISH` command; this waits for the guest's own command counter to
+/// prove it ran and returns the post-apply probe sample.
+#[allow(clippy::too_many_arguments)]
+fn submit_host_pip_control(
+    control: &ServiceControl,
+    ctl_op: &str,
+    args: serde_json::Value,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    child: &mut std::process::Child,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    window_cmds_sent: &mut u64,
+    window_failed_seen: &mut u64,
+    frame_wait: Duration,
+    cmd: &str,
+) -> std::result::Result<Option<ProbeSample>, serde_json::Value> {
+    let request = serde_json::json!({
+        "op": "ctl",
+        "id": acos_services::modules::multiwindow::MODULE_ID,
+        "ctl_op": ctl_op,
+        "args": args,
+    });
+    let Some(answer) = control.submit(request, Duration::from_secs(10)) else {
+        return Err(host_pip_error_reply(
+            cmd,
+            "SERVICE_CONTROL_TIMEOUT",
+            format!("the peer thread did not answer multiwindow.{ctl_op} within 10 s"),
+        ));
+    };
+    let ok = answer
+        .reply
+        .get("ok")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let code = answer
+            .reply
+            .get("code")
+            .and_then(|value| value.as_str())
+            .unwrap_or("PIP_CONTROL_FAILED");
+        let error = answer
+            .reply
+            .get("error")
+            .and_then(|value| value.as_str())
+            .unwrap_or("the multiwindow control failed")
+            .to_string();
+        return Err(host_pip_error_reply(cmd, code, error));
+    }
+    if answer.guest_commands.is_empty() {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
+    for command in &answer.guest_commands {
+        let process = command.process();
+        if process != 0 {
+            return Err(host_pip_error_reply(
+                cmd,
+                "UNSUPPORTED_ANDROID_API",
+                format!(
+                    "guest command `{}` targets secondary process {process}; PiP gesture commands are delivered only to the primary guest process",
+                    command.control_line()
+                ),
+            ));
+        }
+        let Some(writer) = guest_stdin.as_mut() else {
+            return Err(host_pip_error_reply(
+                cmd,
+                "NO_GUEST_CONTROL",
+                "the guest has no stdin control pipe for the PiP GuestCommand".to_string(),
+            ));
+        };
+        if let Err(err) = writeln!(writer, "{}", command.control_line())
+            .and_then(|()| writer.flush())
+        {
+            return Err(host_pip_error_reply(
+                cmd,
+                "GUEST_IO",
+                format!("failed writing guest command: {err}"),
+            ));
+        }
+        *window_cmds_sent += 1;
+    }
+    while Instant::now() < deadline {
+        if let Some(sample) = command_ack_probe(probe_state, 0) {
+            match window_ack(&sample, *window_cmds_sent, *window_failed_seen) {
+                WindowAck::Applied => {
+                    return Ok(Some(
+                        window_reply_sample(probe_state, 0, *window_cmds_sent, *window_failed_seen)
+                            .unwrap_or(sample),
+                    ));
+                }
+                WindowAck::Failed => {
+                    *window_failed_seen = sample
+                        .window_cmd
+                        .map(|c| c.failed)
+                        .unwrap_or(*window_failed_seen);
+                    return Err(host_pip_error_reply(
+                        cmd,
+                        "GUEST_WINDOW_FAILED",
+                        "the guest failed to apply the PiP window command (see its `ACOSLAUNCH MARK window-failed` line)".to_string(),
+                    ));
+                }
+                WindowAck::Pending => {}
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(guest_exit_reply(
+                cmd,
+                format!("the guest exited before it acknowledged the PiP command: {status}"),
+                probe_state,
+                Some(status),
+                serde_json::json!({}),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(host_pip_error_reply(
+        cmd,
+        "NO_FRESH_TREE",
+        "the guest published no probe sample acknowledging the PiP command".to_string(),
+    ))
+}
+
+/// Wait briefly for the pinned process to publish a probe sample newer than
+/// `after_seq`. Used after a host-side action that has no guest command ack.
+fn wait_for_host_pip_probe(
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    process_tag: u32,
+    after_seq: u64,
+    timeout: Duration,
+) -> Option<ProbeSample> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(sample) = command_ack_probe(probe_state, process_tag) {
+            if sample.seq > after_seq {
+                return Some(sample);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Host-handled input on a pinned PiP window and its menu. Returns `None` when
+/// the touch is outside the pinned window (with the menu closed) and must take
+/// the normal input path. A handled touch consumes the gesture on the host:
+/// no guest `InputEvent` is published, and the reply carries the host's own
+/// fresh C1 capture plus the updated probe tree/snapshot.
+#[allow(clippy::too_many_arguments)]
+fn handle_host_pip_gesture(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    control: &ServiceControl,
+    child: &mut std::process::Child,
+    guest_stdin: &mut Option<GuestProbeChannel>,
+    secondary: &mut SecondaryPool,
+    window_cmds_sent: &mut u64,
+    window_failed_seen: &mut u64,
+    frames_dir: &Path,
+    captures: &mut u64,
+    last_capture_hash: &mut Option<u128>,
+    frame_wait: Duration,
+    cmd: &str,
+    x: i32,
+    y: i32,
+    swipe: Option<((i32, i32), (i32, i32))>,
+    mode: SettleMode,
+) -> Option<serde_json::Value> {
+    let pinned = {
+        let guard = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pip.pinned.clone()?
+    };
+    let started = Instant::now();
+    let baseline_hash = last_capture_hash.or_else(|| {
+        let state = live
+            .compositor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.capture_latest().map(|frame| frame.pixel_hash)
+    });
+    let p0 = command_ack_probe(probe_state, pinned.process_tag)
+        .or_else(|| latest_probe(probe_state))
+        .map(|sample| sample.seq)
+        .unwrap_or(0);
+    let gesture_kind;
+    let mut fresh_sample: Option<ProbeSample> = None;
+    if cmd == "swipe" {
+        let (from, to) = swipe?;
+        let outcome = {
+            let mut guard = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+            guard.host_pip_swipe(from, to)
+        };
+        match outcome {
+            acos_services::atms::PipSwipeOutcome::NotHandled => return None,
+            acos_services::atms::PipSwipeOutcome::DismissedMenu => {
+                gesture_kind = "menu_dismissed";
+            }
+            acos_services::atms::PipSwipeOutcome::Moved { transition, changed } => {
+                gesture_kind = if changed { "drag" } else { "drag_snap" };
+                if changed {
+                    drain_pip_commands(live, guest_stdin, secondary);
+                    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
+                    while Instant::now() < deadline {
+                        if let Some(sample) = command_ack_probe(probe_state, transition.process) {
+                            if sample.seq > p0 {
+                                fresh_sample = Some(sample);
+                                break;
+                            }
+                        }
+                        if let Ok(Some(status)) = child.try_wait() {
+                            return Some(guest_exit_reply(
+                                cmd,
+                                format!(
+                                    "the guest exited before it published a probe after the PiP drag: {status}"
+                                ),
+                                probe_state,
+                                Some(status),
+                                serde_json::json!({}),
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if fresh_sample.is_none() {
+                        return Some(host_pip_error_reply(
+                            cmd,
+                            "NO_FRESH_TREE",
+                            "the guest published no probe sample after it applied PIPWINDOW"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    } else if cmd == "tap" {
+        let outcome = {
+            let mut guard = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+            guard.host_pip_tap(x, y)
+        };
+        let control_op: Option<(&str, serde_json::Value)> = match outcome {
+            acos_services::atms::PipMenuTap::NotHandled => return None,
+            acos_services::atms::PipMenuTap::Toggled { open: true } => {
+                gesture_kind = "menu_open";
+                None
+            }
+            acos_services::atms::PipMenuTap::Toggled { open: false } => {
+                gesture_kind = "menu_closed";
+                None
+            }
+            acos_services::atms::PipMenuTap::Dismissed => {
+                gesture_kind = "menu_dismissed";
+                None
+            }
+            acos_services::atms::PipMenuTap::Action {
+                enabled: false, ..
+            } => {
+                gesture_kind = "action_disabled";
+                None
+            }
+            acos_services::atms::PipMenuTap::Action { index, enabled: true } => {
+                gesture_kind = "action";
+                Some(("pip_action", serde_json::json!({"index": index})))
+            }
+            acos_services::atms::PipMenuTap::Close => {
+                gesture_kind = "close";
+                Some(("close_pip", serde_json::Value::Null))
+            }
+            acos_services::atms::PipMenuTap::Expand => {
+                gesture_kind = "expand";
+                Some(("expand_pip", serde_json::Value::Null))
+            }
+        };
+        if let Some((ctl_op, args)) = control_op {
+            match submit_host_pip_control(
+                control,
+                ctl_op,
+                args,
+                probe_state,
+                child,
+                guest_stdin,
+                window_cmds_sent,
+                window_failed_seen,
+                frame_wait,
+                cmd,
+            ) {
+                Ok(sample) => fresh_sample = sample,
+                Err(reply) => return Some(reply),
+            }
+        }
+    } else {
+        return None;
+    }
+    if fresh_sample.is_none() {
+        fresh_sample = wait_for_host_pip_probe(
+            probe_state,
+            pinned.process_tag,
+            p0,
+            if gesture_kind == "action" {
+                frame_wait.min(Duration::from_millis(750))
+            } else {
+                Duration::ZERO
+            },
+        )
+        .or_else(|| command_ack_probe(probe_state, pinned.process_tag))
+        .or_else(|| latest_probe(probe_state));
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let frame = {
+        let state = live
+            .compositor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.capture_latest()
+    };
+    let capture = match write_capture(frame, frames_dir, captures) {
+        Ok(capture) => capture,
+        Err(error) => {
+            let code = if is_disk_full(&error) {
+                "HOST_DISK_FULL"
+            } else {
+                "INTERNAL"
+            };
+            let mut reply = host_pip_error_reply(
+                cmd,
+                code,
+                format!("cannot write the C1 capture: {error}"),
+            );
+            if is_disk_full(&error) {
+                if let Some(map) = reply.as_object_mut() {
+                    map.insert("retryable".into(), serde_json::json!(true));
+                }
+            }
+            return Some(reply);
+        }
+    };
+    let pixels_changed = capture
+        .as_ref()
+        .and_then(|capture| baseline_hash.map(|before| before != capture.pixel_hash));
+    let mut reply = match &capture {
+        Some(capture) => {
+            *last_capture_hash = Some(capture.pixel_hash);
+            capture.fields()
+        }
+        None => serde_json::json!({
+            "frame_seq": *captures,
+            "capture_source": CAPTURE_SOURCE,
+            "frame_identity": "no C1 buffer has been stored yet",
+        }),
+    };
+    let map = reply.as_object_mut().expect("host-pip reply is an object");
+    map.insert("ok".into(), serde_json::json!(true));
+    map.insert("cmd".into(), serde_json::json!(cmd));
+    if let Some(sample) = &fresh_sample {
+        map.insert("tree".into(), sample.tree.clone());
+        map.insert("probe_seq".into(), serde_json::json!(sample.seq));
+        map.insert("probe_at_ms".into(), serde_json::json!(sample.at_ms));
+    }
+    let mut gesture = serde_json::json!({
+        "x": x,
+        "y": y,
+        "handled_by": "pip",
+        "kind": gesture_kind,
+        "seqs": [],
+        "acks": [],
+        "window_removed": false,
+    });
+    if let Some((from, to)) = swipe {
+        gesture["from"] = serde_json::json!([from.0, from.1]);
+        gesture["to"] = serde_json::json!([to.0, to.1]);
+    }
+    map.insert("gesture".into(), gesture);
+    map.insert(
+        "settle".into(),
+        serde_json::json!({
+            "mode": mode.as_str(),
+            "settled": true,
+            "ack_ms": elapsed_ms,
+            "first_change_ms": pixels_changed.filter(|changed| *changed).map(|_| 0u64),
+            "frame_ms": elapsed_ms,
+            "state_changed": pixels_changed.map_or(false, |changed| changed),
+            "pixels_changed": pixels_changed,
+            "bound": "host-pip",
+            "handled_by": "pip",
+            "meaning": "the host consumed this gesture on the pinned picture-in-picture window; no guest InputEvent was published",
+        }),
+    );
+    attach_pip_snapshot(live, &mut reply);
+    Some(reply)
+}
+
 fn is_paired_enter_split(svc_id: &str, request: &serde_json::Value, reply: &serde_json::Value) -> bool {
     svc_id == acos_services::modules::multiwindow::MODULE_ID
         && request.get("op").and_then(|v| v.as_str()) == Some("ctl")
@@ -14728,6 +15129,45 @@ fn interactive_serve(
                         continue;
                     }
                 };
+                if cmd == "tap" || cmd == "swipe" {
+                    let swipe_points = (cmd == "swipe").then(|| {
+                        (
+                            (swipe_from.0.round() as i32, swipe_from.1.round() as i32),
+                            (swipe_to.0.round() as i32, swipe_to.1.round() as i32),
+                        )
+                    });
+                    if let Some(reply) = handle_host_pip_gesture(
+                        live,
+                        probe_state,
+                        control,
+                        child,
+                        &mut guest_stdin,
+                        secondary,
+                        &mut window_cmds_sent,
+                        &mut window_failed_seen,
+                        frames_dir,
+                        &mut captures,
+                        &mut last_capture_hash,
+                        frame_wait,
+                        cmd,
+                        x.round() as i32,
+                        y.round() as i32,
+                        swipe_points,
+                        mode,
+                    ) {
+                        evidence.push(serde_json::json!({
+                            "cmd": cmd,
+                            "ok": reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "handled_by": "pip",
+                            "frame_seq": reply.get("frame_seq").cloned().unwrap_or(serde_json::Value::Null),
+                            "probe_seq": reply.get("probe_seq").cloned().unwrap_or(serde_json::Value::Null),
+                            "x": x.round() as i32,
+                            "y": y.round() as i32,
+                        }));
+                        protocol_write(&reply);
+                        continue;
+                    }
+                }
                 if cmd == "tap" || cmd == "swipe" || cmd == "long_press" {
                     if let Err(reply) = split_focus_handoff(
                         live,
