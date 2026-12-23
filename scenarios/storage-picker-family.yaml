@@ -1,0 +1,80 @@
+# W-STORAGE: system picker family in one session.
+#
+# ACTION_OPEN_DOCUMENT and ACTION_PICK_IMAGES are accepted by the picker broker
+# and wait for a scripted pick result instead of throwing. ACTION_OPEN_DOCUMENT_TREE
+# is refused with ActivityNotFoundException instead of a fake tree URI.
+version: 1
+name: storage-picker-family
+description: >-
+  ACTION_OPEN_DOCUMENT and PICK_IMAGES requests are accepted and captured by
+  the session picker broker; ACTION_OPEN_DOCUMENT_TREE throws an honest
+  ActivityNotFoundException.
+app: fixtures/build/apps/picker-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pickerprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: btn_open_document}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_open_document}
+
+  - wait_for:
+      selector: {id: status, text: {exact: "open-request recorded"}}
+      timeout_ms: 20000
+
+  - assert_log:
+      tag: AcosPickerProbe
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSPROBE pick-request action=android\.intent\.action\.OPEN_DOCUMENT type=image/\* request=50$'
+
+  - tap:
+      selector: {id: btn_pick_images}
+
+  - wait_for:
+      selector: {id: status, text: {exact: "pick-request recorded"}}
+      timeout_ms: 20000
+
+  - assert_log:
+      tag: AcosPickerProbe
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSPROBE pick-request action=android\.provider\.action\.PICK_IMAGES type=image/\* request=51$'
+
+  - tap:
+      selector: {id: btn_tree}
+
+  - wait_for:
+      selector: {id: status, text: {exact: "tree-refused=ActivityNotFoundException"}}
+      timeout_ms: 20000
+
+  - assert_log:
+      tag: AcosPickerProbe
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSPROBE tree-refused class=android\.content\.ActivityNotFoundException$'
+
+  - assert_no_crash: {}

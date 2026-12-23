@@ -666,3 +666,25 @@ fn hex(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// Without a Wi-Fi display adapter the answer is `new WifiDisplayStatus()`
+/// (`WifiDisplayStatus.java:101-104`, `WifiDisplaySessionInfo.java:58-60`).
+#[test]
+fn wifi_display_status_is_the_unavailable_default() {
+    let mut host = ServiceHost::standard_with_insets(acos_services::wms::InsetsMode::Carve);
+    let binder = display_binder(&mut host);
+    let mut data = Parcel::new();
+    data.write_interface_token(IDISPLAY_MANAGER).expect("token");
+    data.set_data_position(0);
+    let mut reply = Parcel::new();
+    host.transact(binder, 14, &mut data, &mut reply, 0)
+        .expect("getWifiDisplayStatus");
+    let mut expected = Parcel::new();
+    for word in [0, 1, 0, 0, 0, 0, 0, 1, 0] {
+        expected.write_int32(word);
+    }
+    for _ in 0..3 {
+        expected.write_string16("").expect("string");
+    }
+    assert_eq!(reply.marshall(), expected.marshall());
+}

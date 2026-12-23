@@ -283,13 +283,13 @@ pub static SPECS: &[ParcelableSpec] = &[
             FieldOp::Int,          // maybeWriteSquashed marker (0 = not squashed)
             FieldOp::Str8,         // PackageItemInfo.name
             FieldOp::Str8,         // PackageItemInfo.packageName
-            FieldOp::Int,          // banner
+            FieldOp::Int,          // labelRes
             FieldOp::CharSequence, // label (TextUtils.writeToParcel)
             FieldOp::Int,          // icon
-            FieldOp::Int,          // labelRes
-            FieldOp::Bundle,
-            FieldOp::Int,                                               // showUser
-            FieldOp::Int,                                               // showBadge (isArchived)
+            FieldOp::Int,          // logo
+            FieldOp::Bundle,       // metaData
+            FieldOp::Int,          // banner
+            FieldOp::Int,          // showUser
             FieldOp::Str8,                                              // taskAffinity
             FieldOp::Str8,                                              // permission
             FieldOp::Str8,                                              // processName
@@ -1121,6 +1121,32 @@ pub static SPECS: &[ParcelableSpec] = &[
     ParcelableSpec {
         class: "android.hardware.input.HostUsiVersion",
         fields: &[FieldOp::Int, FieldOp::Int],
+        verification: Verification::Curated,
+    },
+    // `WifiDisplayStatus.writeToParcel` with no active display and no known
+    // displays, followed by `WifiDisplaySessionInfo.writeToParcel`.
+    ParcelableSpec {
+        class: "android.hardware.display.WifiDisplayStatus",
+        fields: &[
+            FieldOp::Int,   // mFeatureState
+            FieldOp::Int,   // mScanState
+            FieldOp::Int,   // mActiveDisplayState
+            FieldOp::Int,   // mActiveDisplay present
+            FieldOp::Int,   // mDisplays.length
+            FieldOp::Int,   // mClient
+            FieldOp::Int,   // mSessionId
+            FieldOp::Str16, // mGroupId
+            FieldOp::Str16, // mPassphrase
+            FieldOp::Str16, // mIP
+        ],
+        verification: Verification::Curated,
+    },
+    ParcelableSpec {
+        class: "android.media.AudioRoutesInfo",
+        fields: &[
+            FieldOp::CharSequence, // bluetoothName
+            FieldOp::Int,          // mainType
+        ],
         verification: Verification::Curated,
     },
     ParcelableSpec {
@@ -2529,6 +2555,45 @@ pub static SPECS: &[ParcelableSpec] = &[
         fields: &[],
         verification: Verification::Curated,
     },
+    // `PictureInPictureParams.writeToParcel` (API 34): two nullable
+    // `Rational` pairs, optional action list, optional close action,
+    // source-rect hint, three nullable booleans, title, subtitle and
+    // launch-into-PiP flag.
+    ParcelableSpec {
+        class: "android.app.PictureInPictureParams",
+        fields: &[
+            FieldOp::Cond(&[FieldOp::Int, FieldOp::Int]),
+            FieldOp::Cond(&[FieldOp::Int, FieldOp::Int]),
+            FieldOp::Cond(&[FieldOp::TypedList("android.app.RemoteAction")]),
+            FieldOp::Typed("android.app.RemoteAction"),
+            FieldOp::Cond(&[FieldOp::Nested("android.graphics.Rect")]),
+            FieldOp::Cond(&[FieldOp::Bool]),
+            FieldOp::Cond(&[FieldOp::Bool]),
+            FieldOp::Cond(&[FieldOp::CharSequence]),
+            FieldOp::Cond(&[FieldOp::CharSequence]),
+            FieldOp::Cond(&[FieldOp::Bool]),
+        ],
+        verification: Verification::Full,
+    },
+    // `RemoteAction.writeToParcel` (API 34): icon, title, content
+    // description, pending intent, enabled and should-show-icon flags.
+    ParcelableSpec {
+        class: "android.app.RemoteAction",
+        fields: &[
+            FieldOp::Icon,
+            FieldOp::CharSequence,
+            FieldOp::CharSequence,
+            FieldOp::Nested("android.app.PendingIntent"),
+            FieldOp::Bool,
+            FieldOp::Bool,
+        ],
+        verification: Verification::Full,
+    },
+    ParcelableSpec {
+        class: "android.app.PictureInPictureUiState",
+        fields: &[FieldOp::Bool],
+        verification: Verification::Full,
+    },
     ParcelableSpec {
         // `BluetoothDevice.writeToParcel` (image dex `BluetoothDevice.writeToParcel`:
         // `writeString(mAddress)` then `writeInt(mAddressType)`; the image's
@@ -3148,6 +3213,18 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
     if class == ICON_CLASS {
         return read_icon(parcel).map(Some);
     }
+    if class == BITMAP_CLASS {
+        return read_bitmap(parcel).map(Some);
+    }
+    if class == REMOTE_INPUT_CLASS {
+        return read_remote_input(parcel).map(Some);
+    }
+    if class == REMOTE_VIEWS_CLASS {
+        return read_remote_views(parcel).map(Some);
+    }
+    if class == CLIP_DATA_PARCEL_CLASS {
+        return read_clip_parcelable(parcel).map(Some);
+    }
     if class == AUDIO_ATTRIBUTES_CLASS {
         return read_audio_attributes(parcel).map(Some);
     }
@@ -3246,6 +3323,18 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     }
     if class == ICON_CLASS {
         return write_icon(parcel, value);
+    }
+    if class == BITMAP_CLASS {
+        return write_bitmap(parcel, value);
+    }
+    if class == REMOTE_INPUT_CLASS {
+        return write_remote_input(parcel, value);
+    }
+    if class == REMOTE_VIEWS_CLASS {
+        return write_remote_views(parcel, value);
+    }
+    if class == CLIP_DATA_PARCEL_CLASS {
+        return write_clip_parcelable(parcel, value);
     }
     if class == PARCELABLE_IBINDER_CLASS {
         if values.len() != 1 {
@@ -4664,7 +4753,7 @@ const URI_TYPE_STRING: i32 = 1;
 const URI_TYPE_OPAQUE: i32 = 2;
 /// `Uri.CREATOR` type tag: `Uri$HierarchicalUri` (`Builder.build`).
 const URI_TYPE_HIERARCHICAL: i32 = 3;
-/// `android.content.ClipData` — no codec exists; a present clip is refused.
+/// `android.content.ClipData` (shape reader for the clipboard path).
 const CLIP_DATA_CLASS: &str = "android.content.ClipData";
 
 /// Field indices in the [`Parcelable::Ordered`] value [`read_intent`] returns
@@ -4688,7 +4777,7 @@ pub const INTENT_SOURCE_BOUNDS: usize = 7;
 pub const INTENT_CATEGORIES: usize = 8;
 /// `mSelector` (a nested `Intent`, or `Null`).
 pub const INTENT_SELECTOR: usize = 9;
-/// `mClipData` (`Null` only).
+/// `mClipData` (a `ClipData` parcelable, or `Null`).
 pub const INTENT_CLIP_DATA: usize = 10;
 /// `mContentUserHint`.
 pub const INTENT_CONTENT_USER_HINT: usize = 11;
@@ -4788,7 +4877,10 @@ pub fn write_intent(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     write_nested_intent(parcel, &values[INTENT_SELECTOR])?;
     match expect_parcelable(&values[INTENT_CLIP_DATA])? {
         Parcelable::Null => parcel.write_int32(0),
-        _ => return Err(unsupported(CLIP_DATA_CLASS)),
+        clip => {
+            parcel.write_int32(1);
+            write_clip_parcelable(parcel, clip)?;
+        }
     }
     parcel.write_int32(expect_int(&values[INTENT_CONTENT_USER_HINT])?);
     write_bundle(parcel, expect_bundle(&values[INTENT_EXTRAS])?)?;
@@ -4890,12 +4982,8 @@ fn read_intent_at(parcel: &mut Parcel, depth: usize) -> Result<Parcelable> {
     // `Instrumentation.execStartActivity` calls `Intent.migrateExtraStreamToClipData`,
     // so the framework itself puts a ClipData on any `ACTION_SEND` text/image
     // intent before the binder call — refusing it made every share unsupported.
-    // The payload is consumed field by field (the wire stays aligned for the
-    // fields after it) and not retained: no ACOS consumer reads `clipData`, and
-    // the SEND text is also in `EXTRA_TEXT`, which the capture records.
     let clip_data = if parcel.read_int32()? != 0 {
-        read_clip_data(parcel, false)?;
-        Value::Parcelable(Parcelable::Null)
+        Value::Parcelable(read_clip_parcelable(parcel)?)
     } else {
         Value::Parcelable(Parcelable::Null)
     };
@@ -5264,7 +5352,7 @@ pub fn write_bundle(parcel: &mut Parcel, bundle: Option<&Bundle>) -> Result<()> 
     }
 }
 
-fn dynamic_to_value(v: crate::value::DynamicValue) -> Value {
+pub(crate) fn dynamic_to_value(v: crate::value::DynamicValue) -> Value {
     use crate::value::DynamicValue as D;
     match v {
         D::String(s) => Value::Str(s),
@@ -6023,7 +6111,7 @@ fn read_icon(parcel: &mut Parcel) -> Result<Parcelable> {
             values.push(Value::ByteArray(parcel.read_byte_array()?));
         }
         ICON_TYPE_BITMAP | ICON_TYPE_ADAPTIVE_BITMAP => {
-            return Err(unsupported("android.graphics.Bitmap"));
+            values.push(Value::Parcelable(read_bitmap(parcel)?));
         }
         other => return Err(bad(format!("unmodelled Icon type {other}"))),
     }
@@ -6051,13 +6139,17 @@ fn write_icon(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
         }
         ICON_TYPE_DATA => parcel.write_byte_array(expect_byte_array(&values[1])?)?,
         ICON_TYPE_BITMAP | ICON_TYPE_ADAPTIVE_BITMAP => {
-            return Err(unsupported("android.graphics.Bitmap"));
+            write_bitmap(parcel, expect_parcelable(&values[1])?)?;
         }
         other => return Err(bad(format!("unmodelled Icon type {other}"))),
     }
     let tint_index = match kind {
         ICON_TYPE_RESOURCE => 3,
-        ICON_TYPE_DATA | ICON_TYPE_URI | ICON_TYPE_URI_ADAPTIVE_BITMAP => 2,
+        ICON_TYPE_DATA
+        | ICON_TYPE_URI
+        | ICON_TYPE_URI_ADAPTIVE_BITMAP
+        | ICON_TYPE_BITMAP
+        | ICON_TYPE_ADAPTIVE_BITMAP => 2,
         _ => unreachable!(),
     };
     match values.get(tint_index) {
@@ -6072,6 +6164,628 @@ fn write_icon(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
 }
 
 pub const ICON_CLASS: &str = "android.graphics.drawable.Icon";
+pub const BITMAP_CLASS: &str = "android.graphics.Bitmap";
+pub const REMOTE_INPUT_CLASS: &str = "android.app.RemoteInput";
+pub const REMOTE_VIEWS_CLASS: &str = "android.widget.RemoteViews";
+const REMOTE_VIEWS_ACTION_CLASS: &str = "android.widget.RemoteViews$Action";
+const CLIP_DATA_PARCEL_CLASS: &str = "android.content.ClipData";
+const CLIP_ITEM_CLASS: &str = "android.content.ClipData$Item";
+const URI_CLASS: &str = "android.net.Uri";
+
+fn read_bitmap(parcel: &mut Parcel) -> Result<Parcelable> {
+    let mutable = parcel.read_int32()?;
+    let color_type = parcel.read_int32()?;
+    let alpha_type = parcel.read_int32()?;
+    let color_space = parcel.read_byte_array()?;
+    let width = parcel.read_int32()?;
+    let height = parcel.read_int32()?;
+    let row_bytes = parcel.read_int32()?;
+    let density = parcel.read_int32()?;
+    let blob_kind = parcel.read_int32()?;
+    if blob_kind != 0 {
+        return Err(unsupported("android.graphics.Bitmap ashmem blob"));
+    }
+    let blob = parcel.read_byte_array()?;
+    let gainmap = parcel.read_int32()?;
+    if gainmap != 0 {
+        return Err(unsupported("android.graphics.Bitmap with a gainmap"));
+    }
+    Ok(Parcelable::ordered(
+        BITMAP_CLASS,
+        vec![
+            Value::Int(mutable),
+            Value::Int(color_type),
+            Value::Int(alpha_type),
+            Value::ByteArray(color_space),
+            Value::Int(width),
+            Value::Int(height),
+            Value::Int(row_bytes),
+            Value::Int(density),
+            Value::Int(blob_kind),
+            Value::ByteArray(blob),
+            Value::Int(gainmap),
+        ],
+    ))
+}
+
+fn write_bitmap(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad("Bitmap payload is not an ordered parcelable"));
+    };
+    if class != BITMAP_CLASS || values.len() != 11 {
+        return Err(bad(format!("expected {BITMAP_CLASS} with 11 fields")));
+    }
+    parcel.write_int32(expect_int(&values[0])?);
+    parcel.write_int32(expect_int(&values[1])?);
+    parcel.write_int32(expect_int(&values[2])?);
+    parcel.write_byte_array(expect_byte_array(&values[3])?)?;
+    parcel.write_int32(expect_int(&values[4])?);
+    parcel.write_int32(expect_int(&values[5])?);
+    parcel.write_int32(expect_int(&values[6])?);
+    parcel.write_int32(expect_int(&values[7])?);
+    let kind = expect_int(&values[8])?;
+    if kind != 0 {
+        return Err(unsupported("android.graphics.Bitmap ashmem blob"));
+    }
+    parcel.write_int32(kind);
+    parcel.write_byte_array(expect_byte_array(&values[9])?)?;
+    let gainmap = expect_int(&values[10])?;
+    if gainmap != 0 {
+        return Err(unsupported("android.graphics.Bitmap with a gainmap"));
+    }
+    parcel.write_int32(gainmap);
+    Ok(())
+}
+
+fn read_wire_string_list(parcel: &mut Parcel) -> Result<Value> {
+    let n = parcel.read_int32()?;
+    if n < 0 {
+        return Ok(Value::StringList(None));
+    }
+    let mut items = Vec::with_capacity((n as usize).min(parcel.remaining()));
+    for _ in 0..n {
+        items.push(parcel.read_string16()?);
+    }
+    Ok(Value::StringList(Some(items)))
+}
+
+fn write_wire_string_list(parcel: &mut Parcel, value: &Value) -> Result<()> {
+    let items = match value {
+        Value::StringList(None) | Value::StringArray(None) => None,
+        Value::StringList(Some(items)) | Value::StringArray(Some(items)) => Some(items),
+        other => return Err(bad(format!("expected a string list, got {other:?}"))),
+    };
+    match items {
+        None => parcel.write_int32(-1),
+        Some(items) => {
+            parcel.write_int32(
+                i32::try_from(items.len()).map_err(|_| bad("string list too large"))?,
+            );
+            for item in items {
+                parcel.write_string16_opt(item.as_deref())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_remote_input(parcel: &mut Parcel) -> Result<Parcelable> {
+    let key = Value::Str(parcel.read_string16()?);
+    let label = read_field(FieldOp::CharSequence, parcel)?;
+    let choice_count = parcel.read_int32()?;
+    let choices = if choice_count < 0 {
+        Value::List(None)
+    } else {
+        let mut items = Vec::with_capacity((choice_count as usize).min(parcel.remaining()));
+        for _ in 0..choice_count {
+            items.push(read_field(FieldOp::CharSequence, parcel)?);
+        }
+        Value::List(Some(items))
+    };
+    let flags = Value::Int(parcel.read_int32()?);
+    let edit = Value::Int(parcel.read_int32()?);
+    let extras = Value::Bundle(read_bundle(parcel)?);
+    let set_count = parcel.read_int32()?;
+    let allowed = if set_count < 0 {
+        Value::List(None)
+    } else {
+        let mut items = Vec::with_capacity((set_count as usize).min(parcel.remaining()));
+        for _ in 0..set_count {
+            items.push(Value::Dynamic(read_dynamic(parcel)?));
+        }
+        Value::List(Some(items))
+    };
+    Ok(Parcelable::ordered(
+        REMOTE_INPUT_CLASS,
+        vec![key, label, choices, flags, edit, extras, allowed],
+    ))
+}
+
+fn write_remote_input(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad("RemoteInput payload is not an ordered parcelable"));
+    };
+    if class != REMOTE_INPUT_CLASS || values.len() != 7 {
+        return Err(bad(format!("expected {REMOTE_INPUT_CLASS} with 7 fields")));
+    }
+    parcel.write_string16_opt(expect_str(&values[0])?)?;
+    write_field(FieldOp::CharSequence, parcel, &values[1])?;
+    match &values[2] {
+        Value::List(None) => parcel.write_int32(-1),
+        Value::List(Some(items)) => {
+            parcel.write_int32(
+                i32::try_from(items.len()).map_err(|_| bad("RemoteInput choices too large"))?,
+            );
+            for item in items {
+                write_field(FieldOp::CharSequence, parcel, item)?;
+            }
+        }
+        other => return Err(bad(format!("expected RemoteInput choices, got {other:?}"))),
+    }
+    parcel.write_int32(expect_int(&values[3])?);
+    parcel.write_int32(expect_int(&values[4])?);
+    write_bundle(parcel, expect_bundle(&values[5])?)?;
+    match &values[6] {
+        Value::List(None) => parcel.write_int32(-1),
+        Value::List(Some(items)) => {
+            parcel.write_int32(
+                i32::try_from(items.len()).map_err(|_| bad("RemoteInput data types too large"))?,
+            );
+            for item in items {
+                let Value::Dynamic(d) = item else {
+                    return Err(bad("RemoteInput data type is not dynamic"));
+                };
+                write_dynamic(parcel, d)?;
+            }
+        }
+        other => return Err(bad(format!("expected RemoteInput data types, got {other:?}"))),
+    }
+    Ok(())
+}
+
+fn read_typed_parcel_value(
+    parcel: &mut Parcel,
+    read: impl FnOnce(&mut Parcel) -> Result<Parcelable>,
+) -> Result<Value> {
+    if parcel.read_int32()? == 0 {
+        Ok(Value::Parcelable(Parcelable::Null))
+    } else {
+        Ok(Value::Parcelable(read(parcel)?))
+    }
+}
+
+fn write_typed_parcel_value(
+    parcel: &mut Parcel,
+    value: &Value,
+    write: impl FnOnce(&mut Parcel, &Parcelable) -> Result<()>,
+) -> Result<()> {
+    match expect_parcelable(value)? {
+        Parcelable::Null => {
+            parcel.write_int32(0);
+            Ok(())
+        }
+        p => {
+            parcel.write_int32(1);
+            write(parcel, p)
+        }
+    }
+}
+
+fn read_typed_uri(parcel: &mut Parcel) -> Result<Parcelable> {
+    let kind = parcel.read_int32()?;
+    match kind {
+        URI_TYPE_NULL => Ok(Parcelable::ordered(URI_CLASS, vec![Value::Int(kind), Value::Str(None)])),
+        URI_TYPE_STRING | URI_TYPE_OPAQUE | URI_TYPE_HIERARCHICAL => Ok(Parcelable::ordered(
+            URI_CLASS,
+            vec![Value::Int(kind), Value::Str(parcel.read_string8()?)],
+        )),
+        other => Err(bad(format!("unknown Uri type {other}"))),
+    }
+}
+
+fn write_typed_uri(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let fields = value
+        .fields()
+        .ok_or_else(|| bad("Uri payload is not ordered"))?;
+    if value.class() != Some(URI_CLASS) || fields.len() != 2 {
+        return Err(bad("expected an android.net.Uri payload"));
+    }
+    let kind = expect_int(&fields[0])?;
+    parcel.write_int32(kind);
+    match kind {
+        URI_TYPE_NULL => Ok(()),
+        URI_TYPE_STRING | URI_TYPE_OPAQUE | URI_TYPE_HIERARCHICAL => {
+            Ok(parcel.write_string8_opt(expect_str(&fields[1])?)?)
+        }
+        other => Err(bad(format!("unknown Uri type {other}"))),
+    }
+}
+
+fn read_remote_views_action(parcel: &mut Parcel) -> Result<Parcelable> {
+    let tag = parcel.read_int32()?;
+    let mut values = vec![Value::Int(tag)];
+    match tag {
+        1 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            let binder = parcel.read_strong_binder()?;
+            let pending = binder.is_some();
+            values.push(Value::Binder(binder));
+            if pending {
+                values.push(Value::Parcelable(Parcelable::Null));
+            } else {
+                values.push(read_typed_parcel_value(parcel, read_intent)?);
+            }
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::IntArray(parcel.read_int32_array()?));
+            values.push(read_wire_string_list(parcel)?);
+        }
+        2 | 24 | 25 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Str8(parcel.read_string8()?));
+            let typ = parcel.read_int32()?;
+            values.push(Value::Int(typ));
+            if tag == 2 {
+                let v = match typ {
+                    1 => Value::Bool(parcel.read_bool()?),
+                    2 => Value::Byte(parcel.read_byte()?),
+                    3 | 4 | 8 | 17 => Value::Int(parcel.read_int32()?),
+                    5 => Value::Long(parcel.read_int64()?),
+                    6 => Value::Float(parcel.read_float()?),
+                    7 => Value::Double(parcel.read_double()?),
+                    9 => Value::Str8(parcel.read_string8()?),
+                    10 => read_field(FieldOp::CharSequence, parcel)?,
+                    11 => read_typed_parcel_value(parcel, read_typed_uri)?,
+                    12 => read_typed_parcel_value(parcel, read_bitmap)?,
+                    13 => Value::Bundle(read_bundle(parcel)?),
+                    14 => read_typed_parcel_value(parcel, read_intent)?,
+                    15 => {
+                        if parcel.read_int32()? != 0 {
+                            return Err(unsupported("android.content.res.ColorStateList"));
+                        }
+                        Value::Parcelable(Parcelable::Null)
+                    }
+                    16 => read_typed_parcel_value(parcel, read_icon)?,
+                    other => return Err(bad(format!("unmodelled RemoteViews value type {other}"))),
+                };
+                values.push(v);
+            } else if tag == 24 {
+                values.push(Value::Int(parcel.read_int32()?));
+                values.push(Value::Int(parcel.read_int32()?));
+            } else {
+                values.push(Value::Float(parcel.read_float()?));
+                values.push(Value::Int(parcel.read_int32()?));
+            }
+        }
+        12 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Str8(parcel.read_string8()?));
+            values.push(Value::Int(parcel.read_int32()?));
+        }
+        other => {
+            return Err(ServiceError::UnsupportedParcelable {
+                class: format!("android.widget.RemoteViews (action tag {other})"),
+            })
+        }
+    }
+    Ok(Parcelable::ordered(REMOTE_VIEWS_ACTION_CLASS, values))
+}
+
+fn write_remote_views_action(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let fields = value
+        .fields()
+        .ok_or_else(|| bad("RemoteViews action is not ordered"))?;
+    if value.class() != Some(REMOTE_VIEWS_ACTION_CLASS) {
+        return Err(bad("expected a RemoteViews action"));
+    }
+    let tag = expect_int(&fields[0])?;
+    parcel.write_int32(tag);
+    match tag {
+        1 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            let binder = match &fields[2] {
+                Value::Binder(b) => *b,
+                _ => return Err(bad("RemoteViews click action has no binder")),
+            };
+            parcel.write_strong_binder_opt(binder);
+            if binder.is_none() {
+                write_typed_parcel_value(parcel, &fields[3], write_intent)?;
+            }
+            parcel.write_int32(expect_int(&fields[4])?);
+            parcel.write_int32_array(expect_int_array(&fields[5])?)?;
+            write_wire_string_list(parcel, &fields[6])?;
+        }
+        2 | 24 | 25 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            parcel.write_string8_opt(expect_str(&fields[2])?)?;
+            let typ = expect_int(&fields[3])?;
+            parcel.write_int32(typ);
+            if tag == 2 {
+                match typ {
+                    1 => parcel.write_bool(expect_bool(&fields[4])?),
+                    2 => parcel.write_byte(expect_byte(&fields[4])?),
+                    3 | 4 | 8 | 17 => parcel.write_int32(expect_int(&fields[4])?),
+                    5 => parcel.write_int64(expect_long(&fields[4])?),
+                    6 => parcel.write_float(expect_float(&fields[4])?),
+                    7 => parcel.write_double(expect_double(&fields[4])?),
+                    9 => parcel.write_string8_opt(expect_str(&fields[4])?)?,
+                    10 => write_field(FieldOp::CharSequence, parcel, &fields[4])?,
+                    11 => write_typed_parcel_value(parcel, &fields[4], write_typed_uri)?,
+                    12 => write_typed_parcel_value(parcel, &fields[4], write_bitmap)?,
+                    13 => write_bundle(parcel, expect_bundle(&fields[4])?)?,
+                    14 => write_typed_parcel_value(parcel, &fields[4], write_intent)?,
+                    15 => {
+                        if !matches!(expect_parcelable(&fields[4])?, Parcelable::Null) {
+                            return Err(unsupported("android.content.res.ColorStateList"));
+                        }
+                        parcel.write_int32(0);
+                    }
+                    16 => write_typed_parcel_value(parcel, &fields[4], write_icon)?,
+                    other => return Err(bad(format!("unmodelled RemoteViews value type {other}"))),
+                }
+            } else if tag == 24 {
+                parcel.write_int32(expect_int(&fields[4])?);
+                parcel.write_int32(expect_int(&fields[5])?);
+            } else {
+                parcel.write_float(expect_float(&fields[4])?);
+                parcel.write_int32(expect_int(&fields[5])?);
+            }
+        }
+        12 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            parcel.write_string8_opt(expect_str(&fields[2])?)?;
+            parcel.write_int32(expect_int(&fields[3])?);
+        }
+        other => {
+            return Err(ServiceError::UnsupportedParcelable {
+                class: format!("android.widget.RemoteViews (action tag {other})"),
+            })
+        }
+    }
+    Ok(())
+}
+
+fn read_remote_views(parcel: &mut Parcel) -> Result<Parcelable> {
+    let mode = parcel.read_int32()?;
+    if mode != 0 {
+        return Err(ServiceError::UnsupportedParcelable {
+            class: format!("android.widget.RemoteViews (mode {mode})"),
+        });
+    }
+    let bitmap_count = parcel.read_int32()?;
+    let mut bitmaps = Vec::new();
+    for _ in 0..bitmap_count.max(0) {
+        let present = parcel.read_int32()? != 0;
+        if present {
+            bitmaps.push(Value::Parcelable(read_bitmap(parcel)?));
+        } else {
+            bitmaps.push(Value::Parcelable(Parcelable::Null));
+        }
+    }
+    let app_info = read_payload("android.content.pm.ApplicationInfo", parcel)?;
+    let ideal_present = parcel.read_int32()? != 0;
+    let ideal = if ideal_present {
+        Value::Cond {
+            present: true,
+            values: vec![
+                Value::Float(parcel.read_float()?),
+                Value::Float(parcel.read_float()?),
+            ],
+        }
+    } else {
+        Value::Cond {
+            present: false,
+            values: Vec::new(),
+        }
+    };
+    let layout_id = parcel.read_int32()?;
+    let view_id = parcel.read_int32()?;
+    let light_layout_id = parcel.read_int32()?;
+    let action_count = parcel.read_int32()?;
+    let mut actions = Vec::new();
+    for _ in 0..action_count.max(0) {
+        actions.push(Value::Parcelable(read_remote_views_action(parcel)?));
+    }
+    let apply_flags = parcel.read_int32()?;
+    let provider_instance_id = parcel.read_int64()?;
+    Ok(Parcelable::ordered(
+        REMOTE_VIEWS_CLASS,
+        vec![
+            Value::Int(mode),
+            if bitmap_count < 0 {
+                Value::List(None)
+            } else {
+                Value::List(Some(bitmaps))
+            },
+            Value::Parcelable(app_info),
+            ideal,
+            Value::Int(layout_id),
+            Value::Int(view_id),
+            Value::Int(light_layout_id),
+            Value::List(Some(actions)),
+            Value::Int(apply_flags),
+            Value::Long(provider_instance_id),
+        ],
+    ))
+}
+
+fn write_remote_views(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad("RemoteViews payload is not an ordered parcelable"));
+    };
+    if class != REMOTE_VIEWS_CLASS || values.len() != 10 {
+        return Err(bad(format!("expected {REMOTE_VIEWS_CLASS} with 10 fields")));
+    }
+    if expect_int(&values[0])? != 0 {
+        return Err(unsupported("android.widget.RemoteViews mode"));
+    }
+    parcel.write_int32(0);
+    match &values[1] {
+        Value::List(None) => parcel.write_int32(-1),
+        Value::List(Some(items)) => {
+            parcel.write_int32(
+                i32::try_from(items.len()).map_err(|_| bad("RemoteViews bitmap cache too large"))?,
+            );
+            for item in items {
+                write_typed_parcel_value(parcel, item, write_bitmap)?;
+            }
+        }
+        other => return Err(bad(format!("expected RemoteViews bitmap cache, got {other:?}"))),
+    }
+    write_payload(parcel, expect_parcelable(&values[2])?)?;
+    match &values[3] {
+        Value::Cond { present: false, .. } => parcel.write_int32(0),
+        Value::Cond {
+            present: true,
+            values: size,
+        } if size.len() == 2 => {
+            parcel.write_int32(1);
+            parcel.write_float(expect_float(&size[0])?);
+            parcel.write_float(expect_float(&size[1])?);
+        }
+        other => return Err(bad(format!("expected RemoteViews ideal size, got {other:?}"))),
+    }
+    parcel.write_int32(expect_int(&values[4])?);
+    parcel.write_int32(expect_int(&values[5])?);
+    parcel.write_int32(expect_int(&values[6])?);
+    match &values[7] {
+        Value::List(None) => parcel.write_int32(0),
+        Value::List(Some(actions)) => {
+            parcel.write_int32(
+                i32::try_from(actions.len()).map_err(|_| bad("RemoteViews actions too large"))?,
+            );
+            for action in actions {
+                write_remote_views_action(parcel, expect_parcelable(action)?)?;
+            }
+        }
+        other => return Err(bad(format!("expected RemoteViews actions, got {other:?}"))),
+    }
+    parcel.write_int32(expect_int(&values[8])?);
+    parcel.write_int64(expect_long(&values[9])?);
+    Ok(())
+}
+
+fn read_clip_parcelable(parcel: &mut Parcel) -> Result<Parcelable> {
+    let label = read_field(FieldOp::CharSequence, parcel)?;
+    let mimes = read_wire_string_list(parcel)?;
+    let extras = Value::Bundle(read_bundle(parcel)?);
+    let timestamp = Value::Long(parcel.read_int64()?);
+    let styled = Value::Bool(parcel.read_bool()?);
+    let classification = Value::Int(parcel.read_int32()?);
+    let confidences = Value::Bundle(read_bundle(parcel)?);
+    let icon = read_typed_parcel_value(parcel, read_bitmap)?;
+    let item_count = parcel.read_int32()?;
+    let mut items = Vec::new();
+    for _ in 0..item_count.max(0) {
+        let text = read_field(FieldOp::CharSequence, parcel)?;
+        let html = Value::Str8(parcel.read_string8()?);
+        let intent = read_typed_parcel_value(parcel, read_intent)?;
+        let uri = read_typed_parcel_value(parcel, read_typed_uri)?;
+        for _ in 0..2 {
+            if parcel.read_int32()? != 0 {
+                return Err(ServiceError::UnsupportedParcelable {
+                    class: "android.content.ClipData (item payload)".into(),
+                });
+            }
+        }
+        items.push(Value::Parcelable(Parcelable::ordered(
+            CLIP_ITEM_CLASS,
+            vec![text, html, intent, uri],
+        )));
+    }
+    Ok(Parcelable::ordered(
+        CLIP_DATA_PARCEL_CLASS,
+        vec![
+            label,
+            mimes,
+            extras,
+            timestamp,
+            styled,
+            classification,
+            confidences,
+            icon,
+            Value::List(Some(items)),
+        ],
+    ))
+}
+
+fn write_clip_parcelable(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad("ClipData payload is not an ordered parcelable"));
+    };
+    if class != CLIP_DATA_PARCEL_CLASS || values.len() != 9 {
+        return Err(bad(format!("expected {CLIP_DATA_PARCEL_CLASS} with 9 fields")));
+    }
+    write_field(FieldOp::CharSequence, parcel, &values[0])?;
+    write_wire_string_list(parcel, &values[1])?;
+    write_bundle(parcel, expect_bundle(&values[2])?)?;
+    parcel.write_int64(expect_long(&values[3])?);
+    parcel.write_bool(expect_bool(&values[4])?);
+    parcel.write_int32(expect_int(&values[5])?);
+    write_bundle(parcel, expect_bundle(&values[6])?)?;
+    write_typed_parcel_value(parcel, &values[7], write_bitmap)?;
+    match &values[8] {
+        Value::List(Some(items)) => {
+            parcel.write_int32(
+                i32::try_from(items.len()).map_err(|_| bad("ClipData items too large"))?,
+            );
+            for item in items {
+                let item = expect_parcelable(item)?;
+                let fields = item
+                    .fields()
+                    .ok_or_else(|| bad("ClipData item is not ordered"))?;
+                if item.class() != Some(CLIP_ITEM_CLASS) || fields.len() != 4 {
+                    return Err(bad("expected a ClipData item"));
+                }
+                write_field(FieldOp::CharSequence, parcel, &fields[0])?;
+                parcel.write_string8_opt(expect_str(&fields[1])?)?;
+                write_typed_parcel_value(parcel, &fields[2], write_intent)?;
+                write_typed_parcel_value(parcel, &fields[3], write_typed_uri)?;
+                parcel.write_int32(0);
+                parcel.write_int32(0);
+            }
+        }
+        _ => return Err(bad("ClipData items must be a list")),
+    }
+    Ok(())
+}
+
+pub fn remote_input_results_clip(result_key: &str, text: &str) -> Parcelable {
+    let mut results = crate::value::Bundle::new();
+    results.put(result_key, Value::Str(Some(text.to_string())));
+    let mut extras = std::collections::BTreeMap::new();
+    extras.insert(
+        "android.remoteinput.resultsData".to_string(),
+        crate::ams::Extra::Bundle(results),
+    );
+    let clip_intent = crate::ams::IntentFacts {
+        extras,
+        ..crate::ams::IntentFacts::default()
+    }
+    .to_parcelable();
+    let item = Parcelable::ordered(
+        CLIP_ITEM_CLASS,
+        vec![
+            Value::Str(None),
+            Value::Str8(None),
+            Value::Parcelable(clip_intent),
+            Value::Parcelable(Parcelable::Null),
+        ],
+    );
+    Parcelable::ordered(
+        CLIP_DATA_PARCEL_CLASS,
+        vec![
+            Value::Str(Some("android.remoteinput.results".to_string())),
+            Value::StringList(Some(vec![Some("text/vnd.android.intent".to_string())])),
+            Value::Bundle(None),
+            Value::Long(0),
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Bundle(Some(crate::value::Bundle::new())),
+            Value::Parcelable(Parcelable::Null),
+            Value::List(Some(vec![Value::Parcelable(item)])),
+        ],
+    )
+}
 
 pub const RECENT_TASK_INFO_CLASS: &str = "android.app.ActivityManager$RecentTaskInfo";
 
@@ -6941,7 +7655,7 @@ pub mod scan {
             out.calls.push("writeParcelable".to_string());
             out.delegates.push(m.class.to_string());
         } else if m.name.starts_with("write")
-            && m.parameters.first() == Some(&"Landroid/os/Parcel;")
+            && m.parameters.iter().any(|p| *p == "Landroid/os/Parcel;")
         {
             // A private helper that writes into the Parcel
             // (`LinkProperties.writeAddresses`/`writeAddress`,

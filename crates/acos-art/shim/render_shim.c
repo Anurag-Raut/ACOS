@@ -1001,33 +1001,141 @@ JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_cameraSinkRelease(
     return released;
 }
 
-extern int __system_property_get(const char* name, char* value) __attribute__((weak));
+/*
+ * media.playback codec bridge.
+ *
+ * The stock media libraries are linked before the app runs, so the functions
+ * the bridge replaces need an owner in the preload set. Each stub below owns
+ * one of them and jumps, with the arguments untouched, to the bridge or to the
+ * stock function:
+ *
+ *   stub -> acos_media_target -> bridge staged?  yes: libacos_media.so
+ *                                                no:  stock library
+ *
+ * The Session Controller stages the bridge file only when `media.playback`
+ * attaches as real, so the file is also the attached flag. A stub marked
+ * `use` first makes one IAudioFlingerService call, which is the call that lets
+ * the controller attach the module; without the module nothing is loaded. The
+ * call is synchronous on every thread: `AudioSystem` hands a second thread its
+ * service before the first thread's registration has been answered.
+ */
+#define ACOS_MEDIA_BRIDGE "/data/media-bridge/libacos_media.so"
+#define ACOS_SWCODEC_LIBS "/apex/com.android.media.swcodec/lib64"
+
+extern int __system_property_set(const char* name, const char* value);
+void* acos_empty_codec_list(void** out_sp);
+
+#define ACOS_CODEC2(rest) "_ZN7android12Codec2Client" rest
+#define ACOS_STR "RKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE"
+
+enum { ACOS_MEDIA_QUIET = 0, ACOS_MEDIA_USE = 1 };
+
+#define ACOS_LOCAL_CODEC_LIST 1
+#define AUDIO_UNIQUE_ID_USE_SESSION 1
+
+#define ACOS_MEDIA_STUBS(X) \
+    X(0, ACOS_MEDIA_USE, "libstagefright.so", "_ZN7android14MediaCodecList11getInstanceEv") \
+    X(1, ACOS_MEDIA_USE, "libstagefright.so", "_ZN7android14MediaCodecList16getLocalInstanceEv") \
+    X(2, ACOS_MEDIA_USE, "libstagefright.so", "_ZN7android21MediaExtractorFactory6CreateERKNS_2spINS_10DataSourceEEEPKc") \
+    X(3, ACOS_MEDIA_USE, "libstagefright.so", "_ZN7android21MediaExtractorFactory17CreateFromServiceERKNS_2spINS_10DataSourceEEEPKc") \
+    X(4, ACOS_MEDIA_USE, "libmedia.so", "_ZN7android19IMediaDeathNotifier21getMediaPlayerServiceEv") \
+    X(5, ACOS_MEDIA_USE, "libmedia.so", "_ZN7android22MediaMetadataRetriever10getServiceEv") \
+    X(6, ACOS_MEDIA_QUIET, "libhidlbase.so", "_ZN7android8hardware7details21getRawServiceInternalERKNSt3__112basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEESA_bb") \
+    X(7, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("15GetServiceNamesEv")) \
+    X(8, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("16_CreateFromIndexEm")) \
+    X(9, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("17CreateFromServiceEPKcb")) \
+    X(10, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("21CreateFromAllServicesEv")) \
+    X(11, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("14ForAllServicesE" ACOS_STR "mNS1_8functionIF11c2_status_tRKNS1_10shared_ptrIS0_EEEEE")) \
+    X(12, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("14ListComponentsEv")) \
+    X(13, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("21CreateComponentByNameEPKcRKNSt3__110shared_ptrINS0_8ListenerEEEPNS4_INS0_9ComponentEEEPNS4_IS0_EEm")) \
+    X(14, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("21CreateInterfaceByNameEPKcPNSt3__110shared_ptrIS0_EEm")) \
+    X(15, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("18CreateInputSurfaceEPKc")) \
+    X(16, ACOS_MEDIA_QUIET, "libcodec2_client.so", "_ZNK7android12Codec2Client14getServiceNameEv")
+
+struct acos_media_stub {
+    const char* symbol;
+    const char* library;
+    int use;
+    void* bridged;
+};
+
+#define ACOS_MEDIA_ROW(id, use, lib, sym) [id] = {sym, lib, use, NULL},
+static struct acos_media_stub g_media_stubs[] = {ACOS_MEDIA_STUBS(ACOS_MEDIA_ROW)};
+
+static pthread_mutex_t g_media_lock = PTHREAD_MUTEX_INITIALIZER;
+static void* g_media_bridge = NULL;
+
+/* The bridge handle, loaded once after the module attached, or NULL. */
+static void* acos_media_bridge(int use) {
+    void* bridge = __atomic_load_n(&g_media_bridge, __ATOMIC_ACQUIRE);
+    if (bridge) return bridge;
+    if (access(ACOS_MEDIA_BRIDGE, R_OK) != 0) {
+        if (!use) return NULL;
+        int (*new_unique_id)(int) = (int (*)(int))dlsym(
+            RTLD_DEFAULT, "_ZN7android11AudioSystem16newAudioUniqueIdE21audio_unique_id_use_t");
+        if (new_unique_id) new_unique_id(AUDIO_UNIQUE_ID_USE_SESSION);
+        if (access(ACOS_MEDIA_BRIDGE, R_OK) != 0) return NULL;
+    }
+    pthread_mutex_lock(&g_media_lock);
+    bridge = g_media_bridge;
+    if (!bridge) {
+        void* dl = dlopen("libdl_android.so", RTLD_NOW);
+        void (*set_paths)(const char*) =
+            dl ? (void (*)(const char*))dlsym(dl, "android_update_LD_LIBRARY_PATH") : NULL;
+        if (set_paths) {
+            const char* env = getenv("LD_LIBRARY_PATH");
+            char paths[1024];
+            snprintf(paths, sizeof(paths), "%s%s%s", env ? env : "", env && *env ? ":" : "",
+                     ACOS_SWCODEC_LIBS);
+            set_paths(paths);
+        }
+        __system_property_set("debug.stagefright.c2-poolmask", "655360");
+        __system_property_set("media.stagefright.extractremote", "false");
+        bridge = dlopen(ACOS_MEDIA_BRIDGE, RTLD_NOW | RTLD_GLOBAL);
+        if (!bridge) LOG("media bridge: %s", dlerror());
+        __atomic_store_n(&g_media_bridge, bridge, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_media_lock);
+    return bridge;
+}
+
+/* The function stub `id` jumps to; the stock one is found past this library. */
+__attribute__((used, visibility("hidden"))) void* acos_media_target(int id) {
+    struct acos_media_stub* stub = &g_media_stubs[id];
+    void* target = __atomic_load_n(&stub->bridged, __ATOMIC_ACQUIRE);
+    if (target) return target;
+    void* bridge = acos_media_bridge(stub->use);
+    if (bridge && (target = dlsym(bridge, stub->symbol)) != NULL) {
+        __atomic_store_n(&stub->bridged, target, __ATOMIC_RELEASE);
+        return target;
+    }
+    if (id == ACOS_LOCAL_CODEC_LIST) return (void*)acos_empty_codec_list;
+    void* library = dlopen(stub->library, RTLD_NOW);
+    target = library ? dlsym(library, stub->symbol) : NULL;
+    if (!target) {
+        LOG("media stub: %s has no %s", stub->library, stub->symbol);
+        abort();
+    }
+    return target;
+}
+
+#define ACOS_MEDIA_ASM(id, use, lib, sym) \
+    __asm__(".text\n.globl " sym "\n.type " sym ",@function\n" sym ":\n" \
+            "push %rdi\npush %rsi\npush %rdx\npush %rcx\npush %r8\npush %r9\nsub $8,%rsp\n" \
+            "mov $" #id ",%edi\ncall acos_media_target\nmov %rax,%r11\n" \
+            "add $8,%rsp\npop %r9\npop %r8\npop %rcx\npop %rdx\npop %rsi\npop %rdi\n" \
+            "jmp *%r11\n.size " sym ",.-" sym "\n");
+ACOS_MEDIA_STUBS(ACOS_MEDIA_ASM)
 
 typedef void* (*acos_op_new_fn)(size_t);
 typedef void (*acos_mcl_ctor_fn)(void*, const void*);
 typedef void (*acos_inc_strong_fn)(const void*, const void*);
-typedef void* (*acos_get_local_mcl_fn)(void*);
 
 static pthread_mutex_t g_mcl_lock = PTHREAD_MUTEX_INITIALIZER;
 static void* g_empty_mcl = NULL;
 
-static int acos_media_codecs_enabled(void) {
-    const char* env = getenv("ACOS_MEDIA_CODECS");
-    if (env && strcmp(env, "1") == 0) return 1;
-    char val[92];
-    val[0] = '\0';
-    if (__system_property_get && __system_property_get("acos.media.codecs", val) > 0) {
-        if (strcmp(val, "1") == 0) return 1;
-    }
-    return 0;
-}
-
-void* _ZN7android14MediaCodecList16getLocalInstanceEv(void** out_sp) {
-    if (acos_media_codecs_enabled()) {
-        acos_get_local_mcl_fn real_fn = (acos_get_local_mcl_fn)dlsym(
-            RTLD_NEXT, "_ZN7android14MediaCodecList16getLocalInstanceEv");
-        if (real_fn) return real_fn(out_sp);
-    }
+/* `MediaCodecList::getLocalInstance` without the module: a list of 0 codecs. */
+void* acos_empty_codec_list(void** out_sp) {
     acos_inc_strong_fn inc = (acos_inc_strong_fn)dlsym(
         RTLD_DEFAULT, "_ZNK7android7RefBase9incStrongEPKv");
     if (!inc) {

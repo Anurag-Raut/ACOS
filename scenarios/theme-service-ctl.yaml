@@ -15,8 +15,7 @@ budgets: {memory_mib: 1024, wall_ms: 120000}
 steps:
   - launch: {activity: dev.acos.fixtures.themeconfigprobe/.MainActivity, clear_state: true}
   - wait_for:
-      selector: {id: label}
-      text: {contains: "night=false mode=1 cb=0 bg=ffffffff fg=ff000000"}
+      selector: {id: label, text: {contains: "night=false mode=1 cb=0 bg=ffffffff fg=ff000000"}}
       timeout_ms: 10000
   - assert_region:
       x: 500
@@ -35,8 +34,7 @@ steps:
         theme: dark
         ui_mode: 33
   - wait_for:
-      selector: {id: label}
-      text: {contains: "night=true mode=2 cb=1 bg=ff101820 fg=ffffffff"}
+      selector: {id: label, text: {contains: "night=true mode=2 cb=1 bg=ff101820 fg=ffffffff"}}
       timeout_ms: 10000
   - assert_region:
       x: 500
@@ -55,8 +53,7 @@ steps:
         theme: light
         ui_mode: 17
   - wait_for:
-      selector: {id: label}
-      text: {contains: "night=false mode=1 cb=2 bg=ffffffff fg=ff000000"}
+      selector: {id: label, text: {contains: "night=false mode=1 cb=2 bg=ffffffff fg=ff000000"}}
       timeout_ms: 10000
   - assert_region:
       x: 500
@@ -72,5 +69,4 @@ steps:
         - "onCreate night=false"
         - "onConfigurationChanged night=true cb=1"
         - "onConfigurationChanged night=false cb=2"
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

@@ -1498,8 +1498,7 @@ pub fn build_render_shim(root: &ArtRoot) -> Result<PathBuf> {
     Ok(installed[0].clone())
 }
 
-pub fn build_media_shim(root: &ArtRoot) -> Result<PathBuf> {
-    let dir = root.data.join("shim");
+pub fn build_media_shim(root: &ArtRoot, dir: &Path) -> Result<PathBuf> {
     let clang = ndk_clang()?;
     let clangxx = PathBuf::from(format!("{}++", clang.display()));
     if !clangxx.is_file() {
@@ -1528,7 +1527,7 @@ pub fn build_media_shim(root: &ArtRoot) -> Result<PathBuf> {
         "_LIBCPP_ABI_NAMESPACE __1",
     );
     let key = crate::build_cache::digest(&[
-        b"acos-art/media-shim/v1",
+        b"acos-art/media-shim/v2",
         MEDIA_SHIM_SOURCE.as_bytes(),
         patched_site.as_bytes(),
         crate::build_cache::file_id(&clangxx).as_bytes(),
@@ -1556,7 +1555,7 @@ pub fn build_media_shim(root: &ArtRoot) -> Result<PathBuf> {
             .arg(&out)
             .arg(&src)
             .arg(&sysroot_libcpp)
-            .args(["-ldl", "-llog", "-Wl,--no-undefined"])
+            .args(["-ldl", "-llog", "-Wl,--no-undefined", "-Wl,-z,global"])
             .status()
             .map_err(|e| Error::Tool(format!("running {}: {e}", clangxx.display())))?;
         if !st.success() {
@@ -1570,7 +1569,7 @@ pub fn build_media_shim(root: &ArtRoot) -> Result<PathBuf> {
         let _ = fs::remove_dir_all(&inc);
         Ok(())
     })?;
-    let installed = crate::build_cache::install(&built, &["libacos_media.so"], &dir)?;
+    let installed = crate::build_cache::install(&built, &["libacos_media.so"], dir)?;
     Ok(installed[0].clone())
 }
 

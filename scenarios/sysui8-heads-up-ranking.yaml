@@ -1,0 +1,273 @@
+# SYSUI8: heads-up ranking follows the stock rules. A full-screen intent is
+# sticky (no timer) and stays on screen when a newer normal notification
+# arrives. A critical ongoing call replaces a normal heads-up and cannot be
+# replaced by a newer normal notification.
+version: 1
+name: sysui8-heads-up-ranking
+description: >-
+  Post a full-screen-intent notification and assert its heads-up is sticky,
+  remains visible past the 5700 ms normal timeout, rejects a newer normal
+  notification, and lists only the FSI key as active. Hide it by swipe, then
+  post a normal heads-up and an ongoing call notification to assert the call
+  replaces the normal row with a fresh timer, a newer normal notification does
+  not replace the call, and each swipe hides the active row.
+app: fixtures/build/apps/notif-perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.notifpermprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: posted}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: heads_up_fsi}
+      settle_timeout_ms: 30000
+  - wait_for:
+      selector: {id: shade_heads_up}
+      timeout_ms: 30000
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: false
+      timeout_ms: 20000
+      patterns:
+        - '^heads-up-fsi posted id=9$'
+  - assert_log:
+      tag: AcosSystemUI
+      since_previous_step: false
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^heads-up created rows=1 keys=9:heads-up-fsi$'
+        - '^heads-up sticky key=9:heads-up-fsi$'
+  - assert_text:
+      selector: {text: {exact: "FSI title"}}
+      text: {exact: "FSI title"}
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 7
+              tag: probe-notification
+            - id: 9
+              tag: heads-up-fsi
+              full_screen_intent: true
+              critical_call: false
+          heads_up:
+            - key: 9:heads-up-fsi
+              full_screen_intent: true
+              critical_call: false
+          top_heads_up: 9:heads-up-fsi
+          fired: []
+
+  - wait: {ms: 6200}
+  - assert_text:
+      selector: {text: {exact: "FSI title"}}
+      text: {exact: "FSI title"}
+  - tap:
+      x: 190
+      y: 761
+      settle: content
+      settle_timeout_ms: 30000
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: true
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^app_tap x=190 y=761$'
+        - '^heads-up posted id=8$'
+  - wait: {ms: 400}
+  - assert_text:
+      selector: {text: {exact: "FSI title"}}
+      text: {exact: "FSI title"}
+  - assert_not_visible:
+      selector: {text: {exact: "Heads-up title"}}
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 7
+              tag: probe-notification
+            - id: 9
+              tag: heads-up-fsi
+            - id: 8
+              tag: heads-up
+          heads_up:
+            - key: 9:heads-up-fsi
+              full_screen_intent: true
+              critical_call: false
+          top_heads_up: 9:heads-up-fsi
+
+  - swipe:
+      from: {x: 540, y: 280}
+      to: {x: 540, y: 20}
+      duration_ms: 150
+  - assert_log:
+      tag: AcosSystemUI
+      timeout_ms: 20000
+      patterns:
+        - '^closed reason=swipe_up heads_up=9:heads-up-fsi$'
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+  - assert_not_visible:
+      selector: {id: shade_heads_up}
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 7
+              tag: probe-notification
+            - id: 9
+              tag: heads-up-fsi
+            - id: 8
+              tag: heads-up
+          heads_up: []
+          top_heads_up: null
+
+  - tap:
+      selector: {id: heads_up}
+      settle_timeout_ms: 30000
+  - wait_for:
+      selector: {id: shade_heads_up}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {text: {exact: "Heads-up title"}}
+      text: {exact: "Heads-up title"}
+  - wait: {ms: 900}
+  - tap:
+      x: 214
+      y: 1139
+      settle: content
+      settle_timeout_ms: 30000
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: true
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^app_tap x=214 y=1139$'
+        - '^call-ongoing posted id=10$'
+  - wait_for:
+      selector: {text: {exact: "Call title"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {text: {exact: "Call text"}}
+      text: {exact: "Call text"}
+  - assert_not_visible:
+      selector: {text: {exact: "Heads-up title"}}
+  - assert_log:
+      tag: AcosSystemUI
+      since_previous_step: false
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^heads-up replaced rows=1 keys=10:call-ongoing$'
+        - '^heads-up timer key=10:call-ongoing delay=5700$'
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          posted:
+            - id: 7
+              tag: probe-notification
+            - id: 9
+              tag: heads-up-fsi
+            - id: 8
+              tag: heads-up
+            - id: 10
+              tag: call-ongoing
+              ongoing: true
+              critical_call: true
+          heads_up:
+            - key: 10:call-ongoing
+              full_screen_intent: false
+              critical_call: true
+          top_heads_up: 10:call-ongoing
+
+  - wait: {ms: 400}
+  - tap:
+      x: 190
+      y: 761
+      settle: content
+      settle_timeout_ms: 30000
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: true
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^app_tap x=190 y=761$'
+        - '^heads-up posted id=8$'
+  - wait: {ms: 400}
+  - assert_text:
+      selector: {text: {exact: "Call title"}}
+      text: {exact: "Call title"}
+  - assert_not_visible:
+      selector: {text: {exact: "Heads-up title"}}
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          heads_up:
+            - key: 10:call-ongoing
+              full_screen_intent: false
+              critical_call: true
+          top_heads_up: 10:call-ongoing
+
+  - swipe:
+      from: {x: 540, y: 280}
+      to: {x: 540, y: 20}
+      duration_ms: 150
+  - assert_log:
+      tag: AcosSystemUI
+      timeout_ms: 20000
+      patterns:
+        - '^closed reason=swipe_up heads_up=10:call-ongoing$'
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: system.notifications
+      op: list
+      expect:
+        value:
+          heads_up: []
+          top_heads_up: null

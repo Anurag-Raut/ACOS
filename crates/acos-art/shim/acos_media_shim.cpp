@@ -93,7 +93,6 @@ struct IComponentStore {
 
 namespace {
 
-typedef void* (*dlopen_fn_t)(const char*, int);
 typedef void (*inc_strong_fn_t)(const void*, const void*);
 typedef void (*register_codec_services_fn_t)();
 typedef std::shared_ptr<void> (*get_platform_store_fn_t)();
@@ -134,14 +133,9 @@ std::vector<android::Codec2Client::ComponentTraits>* g_traits_cache = nullptr;
 void* g_mps = nullptr;
 void* g_stagefright = nullptr;
 
-dlopen_fn_t g_real_dlopen = nullptr;
 inc_strong_fn_t g_inc_strong = nullptr;
 
 bool g_dl_helpers_ready = false;
-
-dlopen_fn_t real_dlopen() {
-    return __atomic_load_n(&g_real_dlopen, __ATOMIC_ACQUIRE);
-}
 
 inc_strong_fn_t inc_strong_fn() {
     return __atomic_load_n(&g_inc_strong, __ATOMIC_ACQUIRE);
@@ -151,12 +145,6 @@ void init_dl_helpers() {
     if (__atomic_load_n(&g_dl_helpers_ready, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&g_dl_init_lock);
     if (!__atomic_load_n(&g_dl_helpers_ready, __ATOMIC_ACQUIRE)) {
-        if (!real_dlopen()) {
-            __atomic_store_n(
-                &g_real_dlopen,
-                reinterpret_cast<dlopen_fn_t>(dlsym(RTLD_NEXT, "dlopen")),
-                __ATOMIC_RELEASE);
-        }
         if (!inc_strong_fn()) {
             __atomic_store_n(
                 &g_inc_strong,
@@ -164,7 +152,7 @@ void init_dl_helpers() {
                     dlsym(RTLD_DEFAULT, "_ZNK7android7RefBase9incStrongEPKv")),
                 __ATOMIC_RELEASE);
         }
-        if (real_dlopen() && inc_strong_fn()) {
+        if (inc_strong_fn()) {
             __atomic_store_n(&g_dl_helpers_ready, true, __ATOMIC_RELEASE);
         }
     }
@@ -183,13 +171,10 @@ void inc_strong_obj(void* obj, const void* id) {
 void* stagefright_handle() {
     void* handle = __atomic_load_n(&g_stagefright, __ATOMIC_ACQUIRE);
     if (handle) return handle;
-    init_dl_helpers();
-    dlopen_fn_t open_fn = real_dlopen();
-    if (!open_fn) return nullptr;
     pthread_mutex_lock(&g_stagefright_lock);
     handle = __atomic_load_n(&g_stagefright, __ATOMIC_ACQUIRE);
     if (!handle) {
-        handle = open_fn("/system/lib64/libstagefright.so", RTLD_NOW | RTLD_GLOBAL);
+        handle = dlopen("/system/lib64/libstagefright.so", RTLD_NOW | RTLD_GLOBAL);
         __atomic_store_n(&g_stagefright, handle, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_stagefright_lock);
@@ -197,9 +182,6 @@ void* stagefright_handle() {
 }
 
 void preload_swcodec_apex() {
-    init_dl_helpers();
-    dlopen_fn_t open_fn = real_dlopen();
-    if (!open_fn) return;
     static const char* const kLibs[] = {
         "/apex/com.android.media.swcodec/lib64/libcodec2.so",
         "/apex/com.android.media.swcodec/lib64/libsfplugin_ccodec_utils.so",
@@ -217,7 +199,7 @@ void preload_swcodec_apex() {
         "/apex/com.android.media.swcodec/lib64/libmedia_codecserviceregistrant.so",
     };
     for (const char* path : kLibs) {
-        open_fn(path, RTLD_NOW | RTLD_GLOBAL);
+        dlopen(path, RTLD_NOW | RTLD_GLOBAL);
     }
 }
 
@@ -309,9 +291,7 @@ void* ensure_mps() {
     ensure_registered();
     ensure_extractors_loaded();
     init_dl_helpers();
-    if (dlopen_fn_t open_fn = real_dlopen()) {
-        open_fn("/system/lib64/libmediaplayerservice.so", RTLD_NOW | RTLD_GLOBAL);
-    }
+    dlopen("/system/lib64/libmediaplayerservice.so", RTLD_NOW | RTLD_GLOBAL);
     auto ctor = reinterpret_cast<mps_ctor_fn_t>(
         dlsym(RTLD_DEFAULT, "_ZN7android18MediaPlayerServiceC1Ev"));
     if (ctor) {
@@ -325,21 +305,6 @@ void* ensure_mps() {
     return g_mps;
 }
 
-}
-
-extern "C" void* dlopen(const char* filename, int flags) {
-    init_dl_helpers();
-    dlopen_fn_t open_fn = real_dlopen();
-    if (!open_fn) return nullptr;
-    if (filename && strncmp(filename, "libcodec2_soft_", 15) == 0 && strchr(filename, '/') == nullptr) {
-        ensure_registered();
-        char buf[512];
-        int n = snprintf(buf, sizeof(buf), "/apex/com.android.media.swcodec/lib64/%s", filename);
-        if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
-            return open_fn(buf, flags);
-        }
-    }
-    return open_fn(filename, flags);
 }
 
 extern "C" void* acos_mcl_get_instance(void** out_sp)

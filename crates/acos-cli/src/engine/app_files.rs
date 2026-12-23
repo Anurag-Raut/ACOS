@@ -2,7 +2,7 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -403,6 +403,10 @@ fn read_guest(
 /// Read one file from the app's private data directory.
 pub fn read(app_data: &Path, package: &str, path: &AppDataPath) -> io::Result<ReadFacts> {
     let (mode, bytes) = read_guest(app_data, package, path)?;
+    Ok(read_facts(mode, bytes))
+}
+
+fn read_facts(mode: u32, bytes: Vec<u8>) -> ReadFacts {
     let (content, content_omitted) = if bytes.len() <= READ_INLINE_CAP {
         match String::from_utf8(bytes.clone()) {
             Ok(text) => (Some(text), None),
@@ -411,13 +415,13 @@ pub fn read(app_data: &Path, package: &str, path: &AppDataPath) -> io::Result<Re
     } else {
         (None, Some("too_large"))
     };
-    Ok(ReadFacts {
+    ReadFacts {
         bytes: bytes.len() as u64,
         sha256: sha256_bytes(&bytes),
         mode,
         content,
         content_omitted,
-    })
+    }
 }
 
 /// List one directory inside the app's private data directory.
@@ -490,6 +494,163 @@ pub fn remove(app_data: &Path, package: &str, path: &AppDataPath) -> io::Result<
         kind,
         bytes: stat.st_size.max(0) as u64,
     })
+}
+
+fn shared_volume(app_data: &Path) -> std::sync::Arc<std::sync::Mutex<acos_services::shared_storage::SharedStorage>> {
+    let root = acos_art::session_data::storage_root_for(app_data);
+    acos_services::shared_storage::SharedStorage::for_session(&root)
+}
+
+fn ensure_shared_directories(
+    storage: &mut acos_services::shared_storage::SharedStorage,
+    rel: &str,
+) -> io::Result<()> {
+    let caller = acos_services::shared_storage::StorageCaller::shell();
+    let Some((parent, _)) = rel.rsplit_once('/') else {
+        return Ok(());
+    };
+    let mut prefix = String::new();
+    for part in parent.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        match storage.mkdir(&caller, &prefix) {
+            Ok(()) => {}
+            Err(code) if code == libc::EEXIST => {
+                if !storage.stat(&caller, &prefix).map(|stat| stat.is_dir).unwrap_or(false) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+            }
+            Err(code) => return Err(io::Error::from_raw_os_error(code)),
+        }
+    }
+    Ok(())
+}
+
+/// Copy one host file into the Session's shared storage volume.
+pub fn shared_put(
+    app_data: &Path,
+    path: &str,
+    host_path: &Path,
+    overwrite: bool,
+) -> io::Result<PushFacts> {
+    let bytes = read_host(host_path)?;
+    let volume = shared_volume(app_data);
+    let caller = acos_services::shared_storage::StorageCaller::shell();
+    let existed = {
+        let mut storage = volume.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_shared_directories(&mut storage, path)?;
+        storage.stat(&caller, path).is_ok()
+    };
+    let flags = if overwrite {
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC
+    } else {
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
+    };
+    let opened = volume
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .open(&caller, path, flags)
+        .map_err(io::Error::from_raw_os_error)?;
+    let mut file = File::from(opened.fd);
+    file.write_all(&bytes)?;
+    file.flush()?;
+    let mode = file.metadata()?.mode() & 0o777;
+    drop(file);
+    volume
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .refresh_row(path);
+    Ok(PushFacts {
+        bytes: bytes.len() as u64,
+        sha256: sha256_bytes(&bytes),
+        mode,
+        overwritten: existed && overwrite,
+    })
+}
+
+/// List one directory of the Session's shared storage volume.
+pub fn shared_list(app_data: &Path, path: &str) -> io::Result<Vec<LsEntry>> {
+    let volume = shared_volume(app_data);
+    let caller = acos_services::shared_storage::StorageCaller::shell();
+    let mut storage = volume.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let listed = storage
+        .list(&caller, path)
+        .map_err(io::Error::from_raw_os_error)?;
+    let mut entries = Vec::with_capacity(listed.len());
+    for (name, is_dir, _) in listed {
+        let rel = if path.is_empty() {
+            name.clone()
+        } else {
+            format!("{path}/{name}")
+        };
+        let Ok(stat) = storage.stat(&caller, &rel) else {
+            continue;
+        };
+        entries.push(LsEntry {
+            name,
+            kind: if is_dir { "dir" } else { "file" },
+            bytes: if is_dir { 0 } else { stat.size.max(0) as u64 },
+            mode: stat.mode,
+        });
+    }
+    Ok(entries)
+}
+
+/// Read one file from the Session's shared storage volume.
+pub fn shared_read(app_data: &Path, path: &str) -> io::Result<ReadFacts> {
+    let volume = shared_volume(app_data);
+    let caller = acos_services::shared_storage::StorageCaller::shell();
+    let opened = volume
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .open(&caller, path, libc::O_RDONLY)
+        .map_err(io::Error::from_raw_os_error)?;
+    let file = File::from(opened.fd);
+    let meta = file.metadata()?;
+    let mode = meta.mode() & 0o777;
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(invalid(format!(
+            "{path} is {} bytes; the limit is {MAX_FILE_BYTES}",
+            meta.len()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(invalid(format!(
+            "{path} grew past the {MAX_FILE_BYTES} byte limit while it was read"
+        )));
+    }
+    Ok(read_facts(mode, bytes))
+}
+
+/// Remove one file or empty directory from the Session's shared storage volume.
+pub fn shared_remove(app_data: &Path, path: &str) -> io::Result<RemoveFacts> {
+    let volume = shared_volume(app_data);
+    let caller = acos_services::shared_storage::StorageCaller::shell();
+    let mut storage = volume.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stat = storage
+        .stat(&caller, path)
+        .map_err(io::Error::from_raw_os_error)?;
+    if stat.is_dir {
+        storage
+            .rmdir(&caller, path)
+            .map_err(io::Error::from_raw_os_error)?;
+        Ok(RemoveFacts {
+            kind: "dir",
+            bytes: 0,
+        })
+    } else {
+        storage
+            .unlink(&caller, path)
+            .map_err(io::Error::from_raw_os_error)?;
+        Ok(RemoveFacts {
+            kind: "file",
+            bytes: stat.size.max(0) as u64,
+        })
+    }
 }
 
 /// Seed host files before a guest starts, in order.

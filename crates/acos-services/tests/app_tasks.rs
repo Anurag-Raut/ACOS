@@ -603,7 +603,7 @@ fn remove_task_resumes_the_lower_task_in_the_same_process() {
             (
                 0,
                 upper,
-                ClientTransactionItem::PauseActivity { finished: true, user_leaving: false }
+                ClientTransactionItem::PauseActivity { finished: true, user_leaving: false, auto_entering_pip: false }
             ),
             (0, lower, ClientTransactionItem::ResumeActivity),
             (
@@ -660,7 +660,7 @@ fn remove_task_destroys_a_multi_process_task_without_a_stray_resume() {
             (
                 1,
                 top,
-                ClientTransactionItem::PauseActivity { finished: true, user_leaving: false }
+                ClientTransactionItem::PauseActivity { finished: true, user_leaving: false, auto_entering_pip: false }
             ),
             (
                 1,
@@ -765,7 +765,7 @@ fn remove_task_finds_a_live_activity_below_a_finished_top_entry() {
             (
                 0,
                 upper,
-                ClientTransactionItem::PauseActivity { finished: true, user_leaving: false }
+                ClientTransactionItem::PauseActivity { finished: true, user_leaving: false, auto_entering_pip: false }
             ),
             (0, lower, ClientTransactionItem::ResumeActivity),
             (
@@ -908,7 +908,7 @@ fn remove_task_cancels_a_cross_task_result() {
             (
                 0,
                 child,
-                ClientTransactionItem::PauseActivity { finished: true, user_leaving: false }
+                ClientTransactionItem::PauseActivity { finished: true, user_leaving: false, auto_entering_pip: false }
             ),
             (0, caller, ClientTransactionItem::ResumeActivity),
             (

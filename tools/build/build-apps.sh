@@ -29,6 +29,8 @@
 #   fixtures/build/apps/settings.apk   (LAUNCHER2: minimal Settings stub system app)
 #   fixtures/build/apps/settings-probe.apk (LAUNCHER2: Settings intent probe)
 #   fixtures/build/apps/jobs-probe.apk (JOBS: JobScheduler/AlarmManager state, framework-only)
+#   fixtures/build/apps/storage-probe.apk / storage-second.apk (W-STORAGE: MediaStore, shared storage, all-files)
+#   fixtures/build/apps/picker-probe.apk (W-STORAGE: PICK_IMAGES capture, tree picker refusal)
 #
 #
 # `tools/verify/run-matrix.sh` calls this script with ACOS_APP_ONLY for any scenario
@@ -315,11 +317,12 @@ build_apk native-hostile "$HOSTILE_JNI_WORK:lib"
 # sensor-probe (MODSENS), notif-perm-probe (MODNOTIF5),
 # permissioncontroller + perm-probe (SYSUI1), systemui (SYSUI2),
 # launch-extras-probe (LAUNCHEXTRAS), opaque-extras-probe (app-defined extras), jobs-probe (JOBS: JobScheduler/AlarmManager).
-for app in counter tree-cap widget-gallery todo-list multi-activity two-activity finish-start form-validation settle-lab anim-hw-probe \
+for app in counter tree-cap widget-gallery todo-list multi-activity two-activity pip-probe finish-start form-validation settle-lab anim-hw-probe \
            hw-bitmap-probe thread-heavy svg-viewbox offscreen-pager looper-wake sensor-probe \
            notif-perm-probe permissioncontroller perm-probe systemui \
            launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
-           theme-probe theme-config-probe emu-config-probe prefs-seed; do
+           theme-probe theme-config-probe emu-config-probe prefs-seed storage-probe storage-second \
+           picker-probe; do
     build_apk "$app"
 done
 

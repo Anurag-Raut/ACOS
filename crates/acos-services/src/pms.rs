@@ -283,7 +283,11 @@ impl AppInfo {
             native_library_dir,
             uid,
             flags,
-            private_flags: 0,
+            private_flags: if manifest.application.request_legacy_external_storage == Some(true) {
+                PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE
+            } else {
+                0
+            },
             target_sdk,
             min_sdk: manifest.min_sdk.unwrap_or(26) as i32,
             process_name,
@@ -373,8 +377,8 @@ impl AppInfo {
                     present: false,
                     values: Vec::new(),
                 }, // storageUuid
-                Value::Str8(None), // scanSourceDir
-                Value::Str8(None), // scanPublicSourceDir
+                Value::Str8(Some(self.source_dir.clone())), // scanSourceDir
+                Value::Str8(Some(self.public_source_dir.clone())), // scanPublicSourceDir
                 Value::Str8(Some(self.source_dir.clone())),
                 Value::Str8(Some(self.public_source_dir.clone())),
                 Value::StringArray(strings(&self.split_names)),
@@ -1433,6 +1437,12 @@ impl InstalledPackage {
         let app = AppInfo::from_manifest(&manifest, path, uid);
         let widget_providers =
             crate::extras::app_widget_providers_from_apk(&manifest, apk, &app);
+        let pip_activities: std::collections::BTreeSet<String> = manifest
+            .activities
+            .iter()
+            .filter(|c| c.supports_picture_in_picture == Some(true))
+            .map(|c| acos_apk::manifest::fq_name(&manifest.package, &c.name))
+            .collect();
         let activities = manifest
             .activities
             .iter()
@@ -1444,6 +1454,13 @@ impl InstalledPackage {
                 }
                 if c.no_history == Some(true) {
                     info_flags |= 0x0080; // ActivityInfo.FLAG_NO_HISTORY
+                }
+                let supports_pip = c.supports_picture_in_picture == Some(true)
+                    || c.target_activity.as_deref().is_some_and(|target| {
+                        pip_activities.contains(&acos_apk::manifest::fq_name(&manifest.package, target))
+                    });
+                if supports_pip {
+                    info_flags |= 0x0040_0000; // ActivityInfo.FLAG_SUPPORTS_PICTURE_IN_PICTURE
                 }
                 ActivityInfo {
                     name: acos_apk::manifest::fq_name(&manifest.package, &c.name),
@@ -1752,6 +1769,8 @@ const PLATFORM_GUEST_APK: &str = "/system/framework/framework-res.apk";
 const PLATFORM_HOST_APK: &str = ".cache/boot/android-34/framework-res.apk";
 const FLAG_SYSTEM: i32 = 1;
 const PRIVATE_FLAG_PRIVILEGED: i32 = 1 << 3;
+/// `ApplicationInfo.PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE`.
+const PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE: i32 = 1 << 29;
 const PRIVATE_FLAG_SIGNED_WITH_PLATFORM_KEY: i32 = 1 << 20;
 
 /// The image's own `android` package, read from its `framework-res.apk` on the
@@ -2998,6 +3017,22 @@ impl PmsState {
             .collect()
     }
 
+    /// `(package, targetSdkVersion, requestLegacyExternalStorage)` of every
+    /// installed package: the manifest half of the scoped storage rules.
+    #[must_use]
+    pub fn storage_targets(&self) -> Vec<(String, i32, bool)> {
+        self.packages
+            .iter()
+            .map(|p| {
+                (
+                    p.app.package_name.clone(),
+                    p.app.target_sdk,
+                    p.app.private_flags & PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE != 0,
+                )
+            })
+            .collect()
+    }
+
     /// Republish [`Self::uid_grants`] into the session's permission table.
     ///
     /// Called whenever the installed set changes (first install, extra package):
@@ -3010,6 +3045,7 @@ impl PmsState {
         };
         if let Ok(mut store) = store.lock() {
             store.set_uid_grants(self.uid_grants());
+            store.set_storage_targets(self.storage_targets());
             store.set_microg_verified(self.microg_verified_grants());
         }
     }

@@ -89,6 +89,13 @@ fn parse_extra_arg(raw: &str) -> std::result::Result<(String, acos_protocol::Ext
 }
 
 fn main() -> ExitCode {
+    // Before the process guards: their thread would forbid the user namespace.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == acos_art::shared_mount::COMMAND) {
+        let error = acos_art::shared_mount::exec(&args.collect::<Vec<_>>());
+        eprintln!("acos-art: storage-exec: {error}");
+        return ExitCode::from(127);
+    }
     match real_main() {
         Ok(code) => code,
         Err(e) => {

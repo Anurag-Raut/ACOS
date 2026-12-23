@@ -451,6 +451,8 @@ pub struct Peer {
     authorized: HashMap<u32, AuthorizedProcess>,
     /// When true, connections must present a launcher-authorized identity.
     enforce_authorized_processes: bool,
+    /// The FUSE mounts of shared storage that the serve loop watches.
+    shared_mounts: Option<std::sync::Arc<acos_services::shared_storage::SharedMounts>>,
     /// The `am instrument` run of this session, when it has one.
     instrumentation: Option<InstrumentationSeat>,
 }
@@ -540,6 +542,7 @@ impl Peer {
             foreign_released: 0,
             authorized: HashMap::new(),
             enforce_authorized_processes: false,
+            shared_mounts: None,
             instrumentation: None,
         }
     }
@@ -838,6 +841,22 @@ impl Peer {
             .get_mut(tag as usize)
             .and_then(Option::as_mut)
             .map(|c| &mut c.launch)
+    }
+
+    /// Let the serve loop start the shared storage of a process on its first use.
+    pub fn set_shared_mounts(
+        &mut self,
+        mounts: std::sync::Arc<acos_services::shared_storage::SharedMounts>,
+    ) {
+        self.shared_mounts = Some(mounts);
+    }
+
+    /// The mounts that [`Self::set_shared_mounts`] attached.
+    #[must_use]
+    pub fn shared_mounts(
+        &self,
+    ) -> Option<&std::sync::Arc<acos_services::shared_storage::SharedMounts>> {
+        self.shared_mounts.as_ref()
     }
 
     /// Turn on strict process authorization. When enabled, a connection is
@@ -2379,6 +2398,14 @@ impl Peer {
         let descriptor = descriptor.map_or_else(|| "<unknown>".to_string(), str::to_string);
         let method = acos_aidl::lookup(&descriptor, code)
             .map(|m| m.name.clone())
+            .or_else(|| match err {
+                ServiceError::UnsupportedAndroidApi { method, .. }
+                    if !method.starts_with("tx_") =>
+                {
+                    Some(method.clone())
+                }
+                _ => None,
+            })
             .unwrap_or_else(|| format!("code {code}"));
         let record = UnsupportedRecord {
             descriptor,
@@ -2466,12 +2493,16 @@ impl Peer {
                 return self.error_reply(frame, &err);
             }
             let token = self.host.register_activity_token(tag);
-            if let Some(atms) = self.atms_service_mut() {
+            let auto_pip = if let Some(atms) = self.atms_service_mut() {
                 atms.note_host_minted_activity_token(token.0);
-            }
+                atms.take_local_launch_auto_pip(tag)
+            } else {
+                false
+            };
             let mut reply = Parcel::new();
             exception::write_no_exception(&mut reply);
             reply.write_strong_binder(token);
+            reply.write_bool(auto_pip);
             let exported = self.export_for_process(tag, &reply);
             return frame_from_parcel(F_RSP, frame, &exported);
         }

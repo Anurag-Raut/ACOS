@@ -148,6 +148,7 @@ pub struct BoundsParseError(pub String);
 /// A struct rather than an enum so the agent-facing YAML/JSON form is a plain
 /// map (`text: {exact: "Greet"}`) and not a YAML `!tag`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TextMatch {
     /// Full string equality (no trimming or normalisation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +254,7 @@ impl TextMatch {
 
 /// A node selector. See the module docs for the stable matching rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Selector {
     /// Android resource id (`pkg:id/name`), or a bare local id (`name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

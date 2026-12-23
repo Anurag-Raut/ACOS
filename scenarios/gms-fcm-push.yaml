@@ -107,5 +107,4 @@ steps:
         - '^push id=push-msg-1 from=test-sender data=alpha=one,beta=two exported=1 private=0 missing_grant=0$'
         - '^ack req=201 ack=true$'
         - '^ack req=202 ack=false$'
-  - assert_no_crash:
-      timeout_ms: 5000
+  - assert_no_crash: {}

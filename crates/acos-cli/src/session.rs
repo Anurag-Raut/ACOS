@@ -1912,6 +1912,32 @@ pub enum SessionFilesCommand {
         /// Data-relative path.
         path: String,
     },
+    /// Copy a host file into the Session's shared storage volume.
+    SharedPut {
+        /// Path relative to the shared storage root (`Download/report.txt`).
+        path: String,
+        /// Host file under ACOS_ALLOWED_ROOTS.
+        #[arg(long = "host-path")]
+        host_path: PathBuf,
+        /// Replace an existing shared-storage file.
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// List one directory in the Session's shared storage volume.
+    SharedLs {
+        /// Path relative to the shared storage root (or `.` for the root).
+        path: String,
+    },
+    /// Read one file from the Session's shared storage volume.
+    SharedRead {
+        /// Path relative to the shared storage root.
+        path: String,
+    },
+    /// Remove one file or empty directory from the Session's shared storage volume.
+    SharedRm {
+        /// Path relative to the shared storage root.
+        path: String,
+    },
 }
 
 fn resolve_cli_host_path(path: &std::path::Path) -> String {
@@ -1956,6 +1982,28 @@ fn session_files_daemon_args(args: &SessionFilesArgs) -> Value {
             daemon_args["op"] = json!("rm");
             daemon_args["path"] = json!(path);
         }
+        SessionFilesCommand::SharedPut {
+            path,
+            host_path,
+            overwrite,
+        } => {
+            daemon_args["op"] = json!("shared_put");
+            daemon_args["path"] = json!(path);
+            daemon_args["host_path"] = json!(resolve_cli_host_path(host_path));
+            daemon_args["overwrite"] = json!(overwrite);
+        }
+        SessionFilesCommand::SharedLs { path } => {
+            daemon_args["op"] = json!("shared_ls");
+            daemon_args["path"] = json!(path);
+        }
+        SessionFilesCommand::SharedRead { path } => {
+            daemon_args["op"] = json!("shared_read");
+            daemon_args["path"] = json!(path);
+        }
+        SessionFilesCommand::SharedRm { path } => {
+            daemon_args["op"] = json!("shared_rm");
+            daemon_args["path"] = json!(path);
+        }
     }
     daemon_args
 }
@@ -1986,7 +2034,7 @@ fn session_files_text(envelope: &Envelope) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default();
     match op {
-        "ls" => {
+        "ls" | "shared_ls" => {
             let entries = result
                 .get("entries")
                 .and_then(Value::as_array)
@@ -2004,11 +2052,11 @@ fn session_files_text(envelope: &Envelope) -> String {
             }
             out
         }
-        "rm" => format!(
+        "rm" | "shared_rm" => format!(
             "removed {path} ({})\n",
             result.get("kind").and_then(Value::as_str).unwrap_or("entry")
         ),
-        "read" => {
+        "read" | "shared_read" => {
             let mut out = format!(
                 "{path}: {} bytes sha256={}\n",
                 result.get("bytes").and_then(Value::as_u64).unwrap_or(0),

@@ -529,6 +529,24 @@ empty directory; `read` returns `bytes` + `sha256` with UTF-8 text inline only
 when it is at most 16 KiB (`content_omitted` says `too_large` or `not_utf8`
 otherwise).
 
+The Session's shared storage volume (`/storage/emulated/0`) has four shell-side
+operations on the same tool. `path` is relative to the shared root, such as
+`Download/report.txt`; `..`, absolute paths and symlinks are refused:
+
+```
+acos_files {"op": "shared_put", "path": "Download/report.txt", "host_path": "/abs/report.txt"}
+acos_files {"op": "shared_ls", "path": "Download"}
+acos_files {"op": "shared_read", "path": "Download/report.txt"}
+acos_files {"op": "shared_rm", "path": "Download/report.txt"}
+```
+
+`shared_put` creates missing parent directories and needs `overwrite: true` to
+replace an existing file. `shared_ls` accepts `.` or an empty path for the root.
+`shared_read` returns `bytes`, `sha256` and inline UTF-8 text within the same
+16 KiB cap. Shared replies carry `scope: "shared"` and `guest_path` under
+`/storage/emulated/0`; an existing file without `overwrite: true` is
+`INVALID_ARGUMENT`, and a missing path is `ELEMENT_NOT_FOUND`.
+
 <!-- /topic:workflow -->
 
 <!-- topic:cli -->
@@ -579,6 +597,10 @@ acos session files push shared_prefs/refapp_lookup_tally.xml --host-path fixture
 acos session files pull shared_prefs/refapp_lookup_tally.xml --host-path /abs/out/refapp.xml --json
 acos session files ls shared_prefs --json
 acos session files rm files/seed.bin --json
+acos session files shared-put Download/report.txt --host-path /abs/report.txt --json
+acos session files shared-ls Download --json
+acos session files shared-read Download/report.txt --json
+acos session files shared-rm Download/report.txt --json
 acos session reset --json
 acos session destroy --json
 acos verify scenarios/counter.yaml --artifacts out/counter --json
@@ -842,9 +864,27 @@ must see the sensors.
 
 ### Media playback (`media.playback`)
 
-`media.playback` lets an app play real audio and video. It is `off` by default
-(0 ms, 0 MiB: nothing is loaded, `MediaCodecList` is empty, `MediaPlayer` and
-`MediaExtractor` fail in well under a second). Attach it **at launch** (`acos launch app.apk --engine art --service media.playback:real`, or `services:` in a scenario); a hot attach is refused because the codec bridge is loaded into the guest at launch. `real` requires the exec launch path (refused on the Zygote seams `ACOS_ZYGOTE_SESSION` / `ACOS_ZYGOTE_APP`) and builds `libacos_media.so` on the host with NDK `clang++` (cached by content hash).
+`media.playback` lets an app play real audio and video. You do not have to name
+it: a default Session starts with it `off` (0 ms, 0 MiB, nothing loaded), and the
+first call that needs audio output, audio focus, a codec, an extractor or a media
+player attaches it once as `real`. The verdict and `acos_services` then show
+`media.playback` with `auto: first media.playback transaction`, and a scenario can
+use `service_ctl media.playback` without a `services:` entry. Volume keys, stream
+volume and audio mode never attach it; `core` and the module share one volume,
+mute and mode state, so a value set before the attach stays after it.
+
+Set `media.playback: "off"` to test an app without playback: nothing attaches,
+`MediaCodecList` is empty, and `AudioTrack`, `MediaPlayer` and `MediaExtractor`
+fail in well under a second. `real`, `stub` and `scripted` can still be named at
+launch (`--service media.playback:real`, or `services:` in a scenario); a live
+`attach` is refused. Neither first use nor `real` works on the Zygote seams
+`ACOS_ZYGOTE_SESSION` / `ACOS_ZYGOTE_APP`. The codec bridge `libacos_media.so` is
+built once per Host with NDK `clang++` and cached by content hash.
+
+A Session has no speaker, no microphone and no audio effect library.
+`AudioRecord.getMinBufferSize` answers `ERROR_BAD_VALUE`; `Equalizer` and the
+other `AudioEffect` classes are refused and listed as
+`IAudioFlingerService.createEffect`.
 
 `real` runs the stock API-34 software codecs and extractors **inside the Guest
 App Process**: a small bridge library (`libacos_media.so`) answers the codec
@@ -873,6 +913,7 @@ agent script focus, volume and errors (`fidelity` says which one you got).
 | `events` / `reset` | `{limit?}` / none | the ordered event log / clear the counters |
 
 ```
+acos verify scenarios/media-first-use-video.yaml --engine art --json       # default modules, attach on first use
 acos verify scenarios/media-player-av-real.yaml --engine art --json        # MediaPlayer + VideoView + extractor
 acos verify scenarios/media-codec-video-surface-real.yaml --engine art --json   # H.264 -> SurfaceView pixels
 acos verify scenarios/negative/media-corrupt-bitstream-wrong.yaml --engine art --json   # must fail
@@ -1580,11 +1621,12 @@ that re-lays the overlay out on every `MOVE` makes the guest batch the stream an
 only the first sample's position survives, so move the window on `ACTION_UP` (or
 read `getRawX()` at `UP`).
 
-### Multi-window & freeform (`multiwindow`)
+### Multi-window, freeform & PiP (`multiwindow`)
 
 `multiwindow` (`off` by default / `real`, `hot` attach, no `stub`/`scripted`
 profile) mutates real `WmsState` task bounds and delivers `Configuration` +
-`onMultiWindowModeChanged` / relaunch per `android:configChanges`.
+`onMultiWindowModeChanged` / relaunch per `android:configChanges`. Attaching
+it also publishes the `android.software.picture_in_picture` feature.
 
 | control op | arguments | effect |
 |---|---|---|
@@ -1593,20 +1635,56 @@ profile) mutates real `WmsState` task bounds and delivers `Configuration` +
 | `enter_freeform` | `{bounds: [l, t, r, b], task_id?, activity?}` | put the task in `WINDOWING_MODE_FREEFORM` (display px, inside display frame, `>= 220dp` per side; `appBounds == bounds`, recomputing `smallestScreenWidthDp` and `orientation`) |
 | `move_resize` | `{bounds: [l, t, r, b], task_id?}` | move/resize the active freeform task with the same bounds validation |
 | `exit` | `{task?}` (or `{}`) | restore `WINDOWING_MODE_FULLSCREEN` (two-activity split keeps `top` fullscreen and finishes `bottom`) |
-| `status` | none | current mode (`fullscreen` / `single_task` / `two_activity` / `freeform`), panes, bounds, dp sizes, resumed/focused flags |
+| `enter_pip` | `{}` | pin the foreground activity in `WINDOWING_MODE_PINNED` (2) at the stock PiP default bounds using its stored `PictureInPictureParams` (or stock defaults), pause it with `autoEnteringPip=true` and send the mode-2 window update; refused while a split or freeform is active, when the activity manifest lacks `supportsPictureInPicture`, or when nothing is resumed |
+| `expand_pip` | `{}` | expand the pinned task back to fullscreen: clear its bounds, raise and focus it, resume its activity and send the mode-1 window update |
+| `close_pip` | `{}` | close the pinned task: clear its bounds and menu, finish its activity and send the guest finish command |
+| `pip_action` | `{index: i32}` (0-based) | fire the enabled remote action at `index` from the pinned activity's `PictureInPictureParams` through its `PendingIntent`, dismiss the menu and report the delivery result; refused for a disabled action, an out-of-range index, or a missing or cancelled sender |
+| `status` | none | current mode (`fullscreen` / `single_task` / `two_activity` / `freeform` / `pinned`), panes, bounds, dp sizes, resumed/focused flags, and the pinned `pip` snapshot (task, bounds, params, menu state) only while pinned |
 
 ```
 acos_service_ctl {"module": "multiwindow", "op": "enter_freeform", "args": {"bounds": [120, 200, 720, 1000]}}
 acos_service_ctl {"module": "multiwindow", "op": "move_resize", "args": {"bounds": [240, 500, 960, 1500]}}
 acos_service_ctl {"module": "multiwindow", "op": "exit"}
+acos_service_ctl {"module": "multiwindow", "op": "enter_pip"}
+acos_service_ctl {"module": "multiwindow", "op": "expand_pip"}
 ```
+
+While a task is pinned, `acos_observe` / `acos_observe_tree` include a `pip`
+snapshot (`mode`, `active`, `task_id`, `activity`, `process`,
+`windowing_mode`, `in_picture_in_picture_mode`, `bounds`, `app_bounds`,
+`menu_open`, `menu`, `source_rect_hint`, `params`); the key is absent when no
+task is pinned. `menu` holds `{open, bounds, items}`; each item has `kind`
+(`close`, `action`, `expand`), `bounds`, `enabled`, `title`, and actions also
+have a 0-based `index`.
+
+The host draws the PiP menu strip (48dp at the bottom of the pinned window:
+close, actions, expand) as a C1 overlay layer `acos-pip-menu` above all
+windows. A tap in the pinned window toggles the menu, a tap outside closes it,
+and a tap on a menu item runs close, `pip_action`, or expand. A swipe that
+starts on the pinned window or its menu drags the window within the display
+insets and snaps it to the closest horizontal edge; a swipe outside an open
+menu dismisses it. The launcher consumes these gestures before guest input and
+reports `gesture.handled_by: "pip"` with `settle.bound: "host-pip"`; a disabled
+action is consumed and leaves the menu open. `close_pip` and the close menu
+item fire the enabled custom close action (`setCloseAction`) before finishing.
+
+On the Home key, a resumed fullscreen activity with
+`setAutoEnterEnabled(true)` enters PiP before Home shows. The pinned task stays
+above Home windows. Without auto-enter, Home sends a `user_leaving=true` pause
+so `onUserLeaveHint` / `onPictureInPictureRequested` can enter PiP before the
+activity stops. Without either path the activity stops normally.
 
 Honest limits: `resizeableActivity=false` targets are refused
 (`UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`); empty, inverted, off-display, or
 smaller-than-`220dp` bounds are refused (`SERVICE_BAD_REQUEST`); secondary-process
 `enter_freeform` is unsupported; active split or freeform blocks display
-`rotate` (call `exit` first); Picture-in-Picture (`WINDOWING_MODE_PINNED`) is
-not modelled.
+`rotate` (call `exit` first); active split or freeform also blocks `enter_pip`,
+and a pinned task blocks split/freeform controls until `expand_pip` or
+`close_pip`. PiP entry requires the manifest `supportsPictureInPicture` flag
+and keeps the stock `IllegalStateException` messages otherwise.
+`scenarios/pip-lifecycle.yaml`, `scenarios/pip-home-auto.yaml`, and the
+negative twins under `scenarios/negative/negative-pip-*.yaml` drive the
+`pip-probe` fixture on the ART engine.
 
 ### React Native Metro dev loop (`dev_server`, `assert_tree`, `assert_js_error`)
 
@@ -1990,21 +2068,46 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `..`, absolute paths and symlinks. A push to prefs/databases of a running app
   warns that the live in-memory cache will not see it; `restart_task: true` (or
   `acos_reset {"scope": "task"}`) restarts the guest with app data preserved.
-  A scenario seeds before boot with `launch.app_files[]`.
+  A scenario seeds before boot with `launch.app_files[]`. The `shared_put`,
+  `shared_ls`, `shared_read` and `shared_rm` ops act as the shell on the
+  Session's private shared storage volume (`/storage/emulated/0`).
+* **Shared storage is one private volume per Session.** `/storage/emulated/0`
+  (also `/sdcard`) is a FUSE mount of the volume at
+  `<app data>.storage/@shared/volume`. No Host folder is in it. Each Guest App
+  Process has its own mount, so the volume knows the caller of each operation:
+  `java.io.File`, libc, a raw syscall and a child process follow the same rules
+  and get the errno of the API 34 `MediaProvider`. An app without a permission
+  uses its own files in the standard folders, `READ_MEDIA_*` adds the media of
+  other apps, and all-files access opens the volume. The MediaStore provider
+  (`content://media/...`) shows the same files with the same owners.
+* **Change a storage permission during the run** with `system.permissions`
+  `grant` or `revoke`, also for `android.permission.MANAGE_EXTERNAL_STORAGE`, or
+  with the switch in the Settings app (attach `system.settings`; without it an
+  app gets `ActivityNotFoundException` for the all-files screen). The next path
+  operation uses the new state. A descriptor that is open keeps its access.
+  Android stops the app when all-files access is revoked; ACOS keeps it alive,
+  so restart it with `acos_reset {"scope": "task"}` to test that path. That reset
+  also clears the grants.
+* **Limits of shared storage.** ACOS does not read the tags or the EXIF data of a
+  file: columns such as `duration`, `artist` and `width` are `NULL`, and location
+  data in a picture is not removed for an app without `ACCESS_MEDIA_LOCATION`. A
+  query of audio artists, albums, genres or playlists is empty while the caller
+  can see no audio, and `UNSUPPORTED_ANDROID_API` after that. `FileObserver` sees
+  only the changes of its own process. Two processes that map one file with
+  `MAP_SHARED` do not see each other's writes. A file that the agent adds sends no
+  observer message to the app. The directory tree picker is not available.
+* **When the Host allows no FUSE mount** (no `/dev/fuse`, or no unprivileged user
+  namespaces, as in many containers), and with the opt-in Host Zygote
+  (`ACOS_ART_ZYGOTE=on`), an app sees only a read-only `/storage/emulated/0` with
+  its own `Android/data/<package>`. MediaStore and the agent operations still
+  work. The launcher writes `shared storage has no FUSE mount on this Host` to its
+  log.
 * **External app files are Session-private.** Each Session provisions its own
   `/storage/emulated/0/Android/data/<package>/{files,cache}` tree for
-  `getExternalFilesDir()` and `getExternalCacheDir()`. `/storage/emulated/0` is a
-  read-only package view, only the package `files` and `cache` subtrees are
-  writable, and the per-run Landlock plan grants no broader storage write root.
-  Parent writes, sibling packages, symlink escapes and other Sessions cannot
-  read or write the package tree. `reset` scope `task` preserves this tree with
-  app data; `app`, `data` and `all` clear it. Shared storage outside the app's
-  own `Android/data/<package>` tree (other packages, `/sdcard`, arbitrary
-  `/storage/emulated/0` paths) is not exposed. The persistent Host Zygote
-  (`ACOS_ART_ZYGOTE=on`) mounts the same view in each child: the volume reports
-  `mounted` and `mkdirs` creates real directories. Only a child mount test covers
-  that path; no app-level storage scenario ran under the Host Zygote. A package
-  without a provisioned view gets `unmounted`, and `mkdirs` fails honestly.
+  `getExternalFilesDir()` and `getExternalCacheDir()`. It is a native bind mount
+  inside the shared volume, so it costs no FUSE request. Other packages and other
+  Sessions cannot read or write it. `reset` scope `task` preserves this tree with
+  app data; `app`, `data` and `all` clear it.
 * **v0.8.0 reset-scope migration**: `task` is now the CLI default and preserves
   app data. Existing clean-state automation that relied on bare `acos session
   reset` wiping data must pass `--scope all` (or `--scope app`). For 0.7

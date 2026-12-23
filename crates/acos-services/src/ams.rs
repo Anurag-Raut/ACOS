@@ -1126,6 +1126,8 @@ pub struct ManifestDb {
     /// Installed packages.
     pub packages: Vec<PackageRecord>,
     pub non_resizeable_activities: std::collections::BTreeSet<(String, String)>,
+    /// Activities whose manifest sets `android:supportsPictureInPicture="true"`.
+    pub picture_in_picture_activities: std::collections::BTreeSet<(String, String)>,
     pub activity_aliases: std::collections::BTreeMap<(String, String), String>,
     /// Declared `android:screenOrientation` per `(package, activity class)`.
     pub activity_orientations: std::collections::BTreeMap<(String, String), i32>,
@@ -1222,6 +1224,8 @@ impl ManifestDb {
     fn clear_activity_attributes(&mut self, package: &str) {
         self.non_resizeable_activities
             .retain(|(name, _)| name != package);
+        self.picture_in_picture_activities
+            .retain(|(name, _)| name != package);
         self.activity_aliases.retain(|(name, _), _| name != package);
         self.activity_orientations
             .retain(|(name, _), _| name != package);
@@ -1246,20 +1250,22 @@ impl ManifestDb {
         self.record_manifest_activity_attributes(manifest);
         let app_default = manifest.application.resizeable_activity;
         for activity in &manifest.activities {
+            let class = acos_apk::manifest::fq_name(&manifest.package, &activity.name);
             if let Some(target) = activity.target_activity.as_deref() {
                 self.activity_aliases.insert(
-                    (
-                        manifest.package.clone(),
-                        acos_apk::manifest::fq_name(&manifest.package, &activity.name),
-                    ),
+                    (manifest.package.clone(), class.clone()),
                     acos_apk::manifest::fq_name(&manifest.package, target),
                 );
             }
             if activity.resizeable_activity.or(app_default) == Some(false) {
-                self.non_resizeable_activities.insert((
-                    manifest.package.clone(),
-                    acos_apk::manifest::fq_name(&manifest.package, &activity.name),
-                ));
+                self.non_resizeable_activities
+                    .insert((manifest.package.clone(), class.clone()));
+            }
+            if activity.kind == acos_apk::manifest::ComponentKind::Activity
+                && activity.supports_picture_in_picture == Some(true)
+            {
+                self.picture_in_picture_activities
+                    .insert((manifest.package.clone(), class));
             }
         }
         if let Some(existing) = self
@@ -1303,6 +1309,15 @@ impl ManifestDb {
         let target = self.resolve_activity_alias(package, class);
         !self
             .non_resizeable_activities
+            .contains(&(package.to_string(), target))
+    }
+
+    /// Whether the manifest sets `android:supportsPictureInPicture="true"` on
+    /// the activity (or on the target of an activity alias).
+    #[must_use]
+    pub fn supports_picture_in_picture_activity(&self, package: &str, class: &str) -> bool {
+        let target = self.resolve_activity_alias(package, class);
+        self.picture_in_picture_activities
             .contains(&(package.to_string(), target))
     }
 
@@ -2862,6 +2877,9 @@ pub struct AmsState {
     /// Tokens of existing paused/stopped activities that must be brought to the
     /// front (`ResumeActivityItem`) by a `NEW_TASK` / task-switch start.
     pub pending_resumes: Vec<u64>,
+    /// User-leaving flag for each token in `pending_resumes`, from the
+    /// `FLAG_ACTIVITY_NO_USER_ACTION` bit of the start that resumed it.
+    pub pending_resume_user_leaving: BTreeMap<u64, bool>,
     /// Activities a `NEW_TASK | CLEAR_TASK` start removed from their task, bottom
     /// to top, that the ATMS still has to pause and destroy in the guest.
     pub pending_finishes: Vec<u64>,
@@ -3960,6 +3978,25 @@ impl AmsState {
                         // S3: a launch aimed at Google Play services / the Play
                         // Store that nothing handles is a probe answered absent.
                         self.note_gms_probe_intent(intent);
+                        if crate::intents::is_unsupported_picker_action(action) {
+                            if let Some(prompts) = self.prompts.as_ref() {
+                                if let Ok(mut prompts) = prompts.lock() {
+                                    prompts.record_unsupported_picker(
+                                        action,
+                                        crate::intents::now_ms(),
+                                    );
+                                }
+                            }
+                            return Err(ServiceError::IllegalState {
+                                component: "atms",
+                                detail: format!(
+                                    "{action} (directory tree picker) is unsupported: ACOS \
+                                     serves single files through ACTION_OPEN_DOCUMENT, \
+                                     ACTION_CREATE_DOCUMENT or PICK_IMAGES; no DocumentsUI tree \
+                                     provider is installed"
+                                ),
+                            });
+                        }
                         if crate::capability_prompts::settings_action_supported(action)
                             && self
                                 .manifests
@@ -4260,8 +4297,20 @@ impl AmsState {
                     }
                     self.new_intents.push((root, delivered.clone()));
                     self.pending_new_intents.push((root, delivered));
+                } else if flags & SINGLE_TOP != 0
+                    && self.activities.iter().any(|a| {
+                        a.token == top_live
+                            && !a.finished
+                            && a.package == component.package
+                            && a.class == component.class
+                    })
+                {
+                    self.new_intents.push((top_live, delivered.clone()));
+                    self.pending_new_intents.push((top_live, delivered));
                 } else {
                     self.pending_resumes.push(top_live);
+                    self.pending_resume_user_leaving
+                        .insert(top_live, flags & NO_USER_ACTION == 0);
                 }
                 self.finish_no_history_activities();
                 return Ok(reuse_result);
@@ -4514,6 +4563,8 @@ impl AmsState {
                 return Ok(START_DELIVERED_TO_TOP);
             }
             self.pending_resumes.push(top);
+            self.pending_resume_user_leaving
+                .insert(top, flags & NO_USER_ACTION == 0);
             self.finish_no_history_activities();
             return Ok(START_TASK_TO_FRONT);
         } else if flags & CLEAR_TOP != 0 {
@@ -5165,12 +5216,19 @@ impl AmsState {
         self.pending_new_intents
             .retain(|(token, _)| !cleared.contains(token));
         self.pending_resumes.retain(|token| !cleared.contains(token));
+        self.pending_resume_user_leaving
+            .retain(|token, _| !cleared.contains(token));
         Some(task_id)
     }
 
     /// Drain tokens of existing activities that a task-to-front start must resume.
     pub fn take_pending_resumes(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.pending_resumes)
+    }
+
+    /// Consume the user-leaving flag of the start that resumed `token`.
+    pub fn take_resume_user_leaving(&mut self, token: u64) -> Option<bool> {
+        self.pending_resume_user_leaving.remove(&token)
     }
 
     pub(crate) fn bring_task_to_front(&mut self, task_id: i32) {

@@ -187,6 +187,8 @@ pub struct A11yState {
     /// The enabled-service list the clients were last told about (see
     /// `notified_flags`).
     pub notified_services: Vec<String>,
+    /// The packed UI-timeout pair clients were last told about.
+    pub notified_ui_timeout: Option<i64>,
     /// The most recent events (bounded, newest last).
     pub events: Vec<A11yEvent>,
     /// Every interaction connection the app registered.
@@ -397,6 +399,7 @@ impl A11yState {
             observed_secure_generation: None,
             notified_flags: 0,
             notified_services: Vec::new(),
+            notified_ui_timeout: None,
             events: Vec::new(),
             connections: Vec::new(),
             unsupported: Vec::new(),
@@ -428,6 +431,29 @@ impl A11yState {
             delivered_counts: std::collections::BTreeMap::new(),
             dropped_counts: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// `AccessibilityManagerService.getRecommendedTimeoutMillisLocked`:
+    /// `IntPair.of(interactive, nonInteractive)` packed into one long, read
+    /// from the secure settings keys the accessibility settings UI writes.
+    #[must_use]
+    pub fn ui_timeout_packed(&self) -> i64 {
+        let read = |key: &str| -> i64 {
+            self.settings
+                .as_ref()
+                .and_then(|settings| {
+                    settings
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .secure
+                        .get(key)
+                        .and_then(|value| value.trim().parse::<i32>().ok())
+                })
+                .map_or(0, i64::from)
+        };
+        let interactive = read("accessibility_interactive_ui_timeout_ms");
+        let non_interactive = read("accessibility_non_interactive_ui_timeout_ms");
+        (interactive << 32) | (non_interactive & 0xffff_ffff)
     }
 
     /// New disabled state that writes through to `settings`.
@@ -1598,6 +1624,7 @@ impl ServiceObject for A11yService {
                 // client id leaves `isEnabled()` false, which is what the
                 // pre-module service did.
                 let state_flags = state.flags();
+                let ui_timeout = state.ui_timeout_packed();
                 if let Some(client) = args.first().and_then(Value::as_binder) {
                     if !state.clients.contains(&client.0) {
                         if state.clients.is_empty() {
@@ -1605,6 +1632,7 @@ impl ServiceObject for A11yService {
                             // told the current state by this very reply.
                             state.notified_flags = state_flags;
                             state.notified_services = state.enabled_services.clone();
+                            state.notified_ui_timeout = Some(ui_timeout);
                         }
                         state.clients.push(client.0);
                     }
@@ -1757,7 +1785,7 @@ impl ServiceObject for A11yService {
                 })
             }
             "getRecommendedTimeoutMillis" => Ok(CallResult {
-                reply: vec![Value::Long(0)],
+                reply: vec![Value::Long(state.ui_timeout_packed())],
                 deliveries: Vec::new(),
             }),
             "setAccessibilityWindowAttributes" => {
@@ -2725,8 +2753,119 @@ pub struct AudioDispatcher {
     pub owner_pid: i32,
 }
 
+/// `AudioSystem.getNumStreamTypes()`.
+pub const AUDIO_STREAM_COUNT: usize = 12;
+/// `AudioManager.STREAM_MUSIC`.
+pub const STREAM_MUSIC: i32 = 3;
+/// `AudioManager.ADJUST_SAME`.
+pub const ADJUST_SAME: i32 = 0;
+/// `AudioManager.ADJUST_RAISE`.
+pub const ADJUST_RAISE: i32 = 1;
+/// `AudioManager.ADJUST_LOWER`.
+pub const ADJUST_LOWER: i32 = -1;
+/// `AudioManager.ADJUST_MUTE`.
+pub const ADJUST_MUTE: i32 = -100;
+/// `AudioManager.ADJUST_UNMUTE`.
+pub const ADJUST_UNMUTE: i32 = 100;
+/// `AudioManager.ADJUST_TOGGLE_MUTE`.
+pub const ADJUST_TOGGLE_MUTE: i32 = 101;
+/// `AudioManager.USE_DEFAULT_STREAM_TYPE`.
+pub const USE_DEFAULT_STREAM_TYPE: i32 = i32::MIN;
+/// `AudioSystem.AUDIO_STATUS_OK`.
+pub const AUDIO_STATUS_OK: i32 = 0;
+/// `AudioAttributes.ALLOW_CAPTURE_BY_ALL`.
+pub const ALLOW_CAPTURE_BY_ALL: i32 = 1;
+/// `AudioAttributes.ALLOW_CAPTURE_BY_SYSTEM`.
+pub const ALLOW_CAPTURE_BY_SYSTEM: i32 = 2;
+/// `AudioAttributes.ALLOW_CAPTURE_BY_NONE`.
+pub const ALLOW_CAPTURE_BY_NONE: i32 = 3;
+/// `AudioSystem.MODE_CURRENT`.
+pub const MODE_CURRENT: i32 = -1;
+/// `AudioSystem.MODE_NORMAL`.
+pub const MODE_NORMAL: i32 = 0;
+/// `AudioSystem.MODE_IN_CALL`.
+pub const MODE_IN_CALL: i32 = 2;
+/// `AudioSystem.MODE_CALL_SCREENING`.
+pub const MODE_CALL_SCREENING: i32 = 4;
+/// `AudioSystem.MODE_CALL_REDIRECT`.
+pub const MODE_CALL_REDIRECT: i32 = 5;
+/// `AudioSystem.MODE_COMMUNICATION_REDIRECT`.
+pub const MODE_COMMUNICATION_REDIRECT: i32 = 6;
+/// `AudioSystem.NUM_MODES`.
+pub const AUDIO_MODE_COUNT: i32 = 7;
+
+fn audio_status_ok() -> Vec<Value> {
+    vec![Value::Int(AUDIO_STATUS_OK)]
+}
+
+fn volume_changed_intent(stream: i32, value: i32, prev_value: i32) -> crate::ams::IntentFacts {
+    use crate::ams::{Extra, IntentFacts};
+    use std::collections::BTreeMap;
+    let mut extras = BTreeMap::new();
+    extras.insert(
+        "android.media.EXTRA_VOLUME_STREAM_TYPE".to_string(),
+        Extra::Int(stream),
+    );
+    extras.insert(
+        "android.media.EXTRA_VOLUME_STREAM_VALUE".to_string(),
+        Extra::Int(value),
+    );
+    extras.insert(
+        "android.media.EXTRA_PREV_VOLUME_STREAM_VALUE".to_string(),
+        Extra::Int(prev_value),
+    );
+    extras.insert(
+        "android.media.EXTRA_VOLUME_STREAM_TYPE_ALIAS".to_string(),
+        Extra::Int(stream),
+    );
+    IntentFacts {
+        action: Some("android.media.VOLUME_CHANGED_ACTION".to_string()),
+        data: None,
+        mime_type: None,
+        identifier: None,
+        flags: 0x0400_0000,
+        package: None,
+        component: None,
+        source_bounds: None,
+        categories: Vec::new(),
+        selector: None,
+        clip_data: None,
+        content_user_hint: -2,
+        extras,
+    }
+}
+
+fn stream_mute_changed_intent(stream: i32, muted: bool) -> crate::ams::IntentFacts {
+    use crate::ams::{Extra, IntentFacts};
+    use std::collections::BTreeMap;
+    let mut extras = BTreeMap::new();
+    extras.insert(
+        "android.media.EXTRA_VOLUME_STREAM_TYPE".to_string(),
+        Extra::Int(stream),
+    );
+    extras.insert(
+        "android.media.EXTRA_STREAM_VOLUME_MUTED".to_string(),
+        Extra::Bool(muted),
+    );
+    IntentFacts {
+        action: Some("android.media.STREAM_MUTE_CHANGED_ACTION".to_string()),
+        data: None,
+        mime_type: None,
+        identifier: None,
+        flags: 0,
+        package: None,
+        component: None,
+        source_bounds: None,
+        categories: Vec::new(),
+        selector: None,
+        clip_data: None,
+        content_user_hint: -2,
+        extras,
+    }
+}
+
 /// `IAudioService` state (silent, no audio device).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AudioState {
     /// Sound effects requested for evidence.
     pub effects: Vec<(i32, i32)>,
@@ -2736,6 +2875,41 @@ pub struct AudioState {
     pub dispatchers: Vec<AudioDispatcher>,
     /// Strong references held on registered `IPlayer` and dispatcher binders.
     pub refs: crate::refs::GuestRefs,
+    stream_volumes: [i32; AUDIO_STREAM_COUNT],
+    stream_min_volumes: [i32; AUDIO_STREAM_COUNT],
+    stream_max_volumes: [i32; AUDIO_STREAM_COUNT],
+    stream_mutes: [bool; AUDIO_STREAM_COUNT],
+    master_mute: bool,
+    mode: i32,
+    music_active: bool,
+    capture_policies: std::collections::BTreeMap<u32, i32>,
+    pending_broadcasts: Vec<crate::ams::IntentFacts>,
+}
+
+impl Default for AudioState {
+    fn default() -> Self {
+        let mut stream_volumes = [10; AUDIO_STREAM_COUNT];
+        stream_volumes[0] = 5;
+        stream_volumes[1] = 7;
+        stream_volumes[2] = 7;
+        stream_volumes[4] = 7;
+        stream_volumes[5] = 7;
+        Self {
+            effects: Vec::new(),
+            players: PlayerTracker::default(),
+            dispatchers: Vec::new(),
+            refs: crate::refs::GuestRefs::new(),
+            stream_volumes,
+            stream_min_volumes: [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0],
+            stream_max_volumes: [5, 7, 7, 15, 7, 7, 15, 7, 15, 15, 15, 15],
+            stream_mutes: [false; AUDIO_STREAM_COUNT],
+            master_mute: false,
+            mode: MODE_NORMAL,
+            music_active: false,
+            capture_policies: std::collections::BTreeMap::new(),
+            pending_broadcasts: Vec::new(),
+        }
+    }
 }
 
 impl AudioState {
@@ -2743,6 +2917,258 @@ impl AudioState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn resolve_stream(&self, stream: i32) -> usize {
+        if (0..AUDIO_STREAM_COUNT as i32).contains(&stream) {
+            stream as usize
+        } else {
+            STREAM_MUSIC as usize
+        }
+    }
+
+    fn require_stream(&self, stream: i32, method: &str) -> Result<usize> {
+        if (0..AUDIO_STREAM_COUNT as i32).contains(&stream) {
+            Ok(stream as usize)
+        } else {
+            Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                format!("{method}: unknown stream type {stream}"),
+            ))
+        }
+    }
+
+    fn require_direction(direction: i32, method: &str) -> Result<()> {
+        if matches!(
+            direction,
+            ADJUST_SAME
+                | ADJUST_RAISE
+                | ADJUST_LOWER
+                | ADJUST_MUTE
+                | ADJUST_UNMUTE
+                | ADJUST_TOGGLE_MUTE
+        ) {
+            Ok(())
+        } else {
+            Err(ServiceError::android(
+                crate::exception::EX_ILLEGAL_ARGUMENT,
+                format!("{method}: invalid direction {direction}"),
+            ))
+        }
+    }
+
+    /// Current stream volume index (`IAudioService.getStreamVolume`).
+    pub fn stream_volume(&self, stream: i32) -> Result<i32> {
+        let idx = self.require_stream(stream, "getStreamVolume")?;
+        Ok(self.stream_volumes[idx])
+    }
+
+    /// Minimum stream volume index.
+    pub fn stream_min_volume(&self, stream: i32) -> Result<i32> {
+        let idx = self.require_stream(stream, "getStreamMinVolume")?;
+        Ok(self.stream_min_volumes[idx])
+    }
+
+    /// Maximum stream volume index.
+    pub fn stream_max_volume(&self, stream: i32) -> Result<i32> {
+        let idx = self.require_stream(stream, "getStreamMaxVolume")?;
+        Ok(self.stream_max_volumes[idx])
+    }
+
+    /// Whether a stream is muted.
+    pub fn stream_muted(&self, stream: i32) -> Result<bool> {
+        let idx = self.require_stream(stream, "isStreamMute")?;
+        Ok(self.stream_mutes[idx])
+    }
+
+    /// Master mute state.
+    #[must_use]
+    pub fn master_muted(&self) -> bool {
+        self.master_mute
+    }
+
+    /// Set master mute.
+    pub fn set_master_muted(&mut self, muted: bool) {
+        self.master_mute = muted;
+    }
+
+    /// Current audio mode.
+    #[must_use]
+    pub fn mode(&self) -> i32 {
+        self.mode
+    }
+
+    /// Set the current audio mode after validation and permission checks.
+    pub fn set_mode_value(&mut self, mode: i32) {
+        self.mode = if mode == MODE_CURRENT { self.mode } else { mode };
+    }
+
+    /// Per-uid playback capture policy (`ALLOW_CAPTURE_BY_ALL` by default).
+    #[must_use]
+    pub fn capture_policy(&self, uid: u32) -> i32 {
+        self.capture_policies
+            .get(&uid)
+            .copied()
+            .unwrap_or(ALLOW_CAPTURE_BY_ALL)
+    }
+
+    /// Validate and store a per-uid playback capture policy.
+    pub fn set_capture_policy(&mut self, uid: u32, policy: i32) -> Result<()> {
+        match policy {
+            ALLOW_CAPTURE_BY_ALL | ALLOW_CAPTURE_BY_SYSTEM | ALLOW_CAPTURE_BY_NONE => {}
+            _ => {
+                return Err(ServiceError::android(
+                    crate::exception::EX_ILLEGAL_ARGUMENT,
+                    "Unknown allow playback capture policy".to_string(),
+                ))
+            }
+        }
+        if policy == ALLOW_CAPTURE_BY_ALL {
+            self.capture_policies.remove(&uid);
+        } else {
+            self.capture_policies.insert(uid, policy);
+        }
+        Ok(())
+    }
+
+    /// Set one stream's volume index, clamped to its range, and queue the
+    /// `VOLUME_CHANGED_ACTION` broadcast when the value changed.
+    pub fn set_stream_volume(&mut self, stream: i32, index: i32) -> Result<i32> {
+        let idx = self.require_stream(stream, "setStreamVolume")?;
+        let prev = self.stream_volumes[idx];
+        let next = index.clamp(self.stream_min_volumes[idx], self.stream_max_volumes[idx]);
+        self.stream_volumes[idx] = next;
+        if next != prev {
+            self.pending_broadcasts
+                .push(volume_changed_intent(idx as i32, next, prev));
+        }
+        Ok(next)
+    }
+
+    /// Apply one volume direction to a stream (`ADJUST_*`), clamping to the
+    /// stream's range and queueing the matching broadcast when volume changed.
+    pub fn adjust_stream_volume(&mut self, stream: i32, direction: i32) -> Result<i32> {
+        let idx = self.require_stream(stream, "adjustStreamVolume")?;
+        Self::require_direction(direction, "adjustStreamVolume")?;
+        self.adjust_stream_index(idx, direction);
+        Ok(self.stream_volumes[idx])
+    }
+
+    fn adjust_stream_index(&mut self, idx: usize, direction: i32) {
+        match direction {
+            ADJUST_RAISE | ADJUST_LOWER => {
+                if direction == ADJUST_RAISE && self.stream_mutes[idx] {
+                    self.stream_mutes[idx] = false;
+                    self.pending_broadcasts
+                        .push(stream_mute_changed_intent(idx as i32, false));
+                }
+                let prev = self.stream_volumes[idx];
+                let delta = if direction == ADJUST_RAISE { 1 } else { -1 };
+                let next = (prev + delta)
+                    .clamp(self.stream_min_volumes[idx], self.stream_max_volumes[idx]);
+                self.stream_volumes[idx] = next;
+                if next != prev {
+                    self.pending_broadcasts
+                        .push(volume_changed_intent(idx as i32, next, prev));
+                }
+            }
+            ADJUST_MUTE | ADJUST_UNMUTE | ADJUST_TOGGLE_MUTE => {
+                let next = match direction {
+                    ADJUST_MUTE => true,
+                    ADJUST_UNMUTE => false,
+                    _ => !self.stream_mutes[idx],
+                };
+                if next != self.stream_mutes[idx] {
+                    self.stream_mutes[idx] = next;
+                    self.pending_broadcasts
+                        .push(stream_mute_changed_intent(idx as i32, next));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Dispatch a hardware volume-key event against the shared audio state.
+    ///
+    /// Mirrors `MediaSessionService.dispatchVolumeKeyEventLocked`: volume
+    /// up/down step once on `ACTION_DOWN` and do nothing on `ACTION_UP`; mute
+    /// toggles on a non-repeating `ACTION_DOWN`.
+    pub fn dispatch_volume_key(
+        &mut self,
+        key_code: i32,
+        action: i32,
+        repeat_count: i32,
+        suggested_stream: i32,
+        music_only: bool,
+    ) {
+        let down = action == 0;
+        let up = action == 1;
+        if !down && !up {
+            return;
+        }
+        let idx = self.resolve_stream(suggested_stream);
+        match key_code {
+            24 | 25 => {
+                if up || (music_only && !self.is_music_active()) {
+                    return;
+                }
+                let direction = if key_code == 24 {
+                    ADJUST_RAISE
+                } else {
+                    ADJUST_LOWER
+                };
+                self.adjust_stream_index(idx, direction);
+            }
+            164 => {
+                if down && repeat_count == 0 && !(music_only && !self.is_music_active()) {
+                    self.adjust_stream_index(idx, ADJUST_TOGGLE_MUTE);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `AudioService.isMusicActive`: true only while `media.playback` reports a
+    /// playing track.
+    #[must_use]
+    pub fn is_music_active(&self) -> bool {
+        self.music_active
+    }
+
+    /// Record whether an audio track plays now.
+    pub fn set_music_active(&mut self, active: bool) {
+        self.music_active = active;
+    }
+
+    /// Volume index of every stream.
+    #[must_use]
+    pub fn stream_volumes(&self) -> [i32; AUDIO_STREAM_COUNT] {
+        self.stream_volumes
+    }
+
+    fn resolve_volume_stream(&self, suggested_stream: i32) -> i32 {
+        if (0..AUDIO_STREAM_COUNT as i32).contains(&suggested_stream) {
+            suggested_stream
+        } else {
+            STREAM_MUSIC
+        }
+    }
+
+    /// Apply a suggested-stream direction from `dispatchAdjustVolume` or the
+    /// volume-key path, naming the resolved stream for diagnostics.
+    pub fn adjust_suggested_stream_volume(
+        &mut self,
+        suggested_stream: i32,
+        direction: i32,
+    ) -> Result<i32> {
+        Self::require_direction(direction, "adjustSuggestedStreamVolume")?;
+        let resolved = self.resolve_volume_stream(suggested_stream);
+        self.adjust_stream_volume(resolved, direction)
+    }
+
+    /// Take queued system broadcasts for delivery after the transaction.
+    pub(crate) fn drain_broadcasts(&mut self) -> Vec<crate::ams::IntentFacts> {
+        std::mem::take(&mut self.pending_broadcasts)
     }
 
     /// Add or remove one dispatcher registration and its strong reference.
@@ -2813,19 +3239,60 @@ impl AudioState {
 /// `IAudioService` handler.
 pub struct AudioService {
     state: Arc<Mutex<AudioState>>,
+    permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
 }
 
 impl AudioService {
     /// Wrap shared state.
     #[must_use]
     pub fn new(state: Arc<Mutex<AudioState>>) -> Self {
-        Self { state }
+        Self {
+            state,
+            permissions: None,
+        }
     }
+
+    /// Wrap shared state with the session's runtime permission table.
+    #[must_use]
+    pub fn with_permissions(
+        state: Arc<Mutex<AudioState>>,
+        permissions: Option<Arc<Mutex<crate::permissions::PermissionStore>>>,
+    ) -> Self {
+        Self { state, permissions }
+    }
+
+    fn has_permission(&self, uid: u32, permission: &str) -> bool {
+        if let Some(store) = &self.permissions {
+            let guard = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return guard.check_uid_permission(uid, permission)
+                == crate::permissions::PERMISSION_GRANTED;
+        }
+        let app_id = uid % 100_000;
+        app_id == 0 || app_id == crate::permissions::SYSTEM_UID
+    }
+}
+
+fn update_audio_dispatcher(
+    state: &mut AudioState,
+    method_name: &str,
+    args: &[Value],
+    family: AudioDispatcherFamily,
+) -> Result<Vec<Value>> {
+    let register = method_name.starts_with("register");
+    state
+        .update_dispatcher(family, register, method_name, args)
+        .map(|()| Vec::new())
 }
 
 impl ServiceObject for AudioService {
     fn serves_raw(&self, interface: &str, method: &str) -> bool {
         is_audio_player_method(interface, method)
+    }
+
+    fn drain_broadcasts(&mut self) -> Vec<crate::ams::IntentFacts> {
+        self.state.lock().unwrap().drain_broadcasts()
     }
 
     fn raw_transact(
@@ -2893,28 +3360,48 @@ impl ServiceObject for AudioService {
                 method: method.name.clone(),
             });
         }
-        let mut state = self.state.lock().unwrap();
-        let mut update_dispatcher = |family| {
-            let register = method.name.starts_with("register");
-            state
-                .update_dispatcher(family, register, &method.name, args)
-                .map(|()| Vec::new())
-        };
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
         let reply = match method.name.as_str() {
             "registerRecordingCallback" | "unregisterRecordingCallback" => {
-                update_dispatcher(AudioDispatcherFamily::Recording)?
+                update_audio_dispatcher(
+                    state,
+                    &method.name,
+                    args,
+                    AudioDispatcherFamily::Recording,
+                )?
             }
             "registerPlaybackCallback" | "unregisterPlaybackCallback" => {
-                update_dispatcher(AudioDispatcherFamily::Playback)?
+                update_audio_dispatcher(
+                    state,
+                    &method.name,
+                    args,
+                    AudioDispatcherFamily::Playback,
+                )?
             }
             "registerAudioServerStateDispatcher" | "unregisterAudioServerStateDispatcher" => {
-                update_dispatcher(AudioDispatcherFamily::AudioServerState)?
+                update_audio_dispatcher(
+                    state,
+                    &method.name,
+                    args,
+                    AudioDispatcherFamily::AudioServerState,
+                )?
             }
             "registerCommunicationDeviceDispatcher" | "unregisterCommunicationDeviceDispatcher" => {
-                update_dispatcher(AudioDispatcherFamily::CommunicationDevice)?
+                update_audio_dispatcher(
+                    state,
+                    &method.name,
+                    args,
+                    AudioDispatcherFamily::CommunicationDevice,
+                )?
             }
             "registerModeDispatcher" | "unregisterModeDispatcher" => {
-                update_dispatcher(AudioDispatcherFamily::Mode)?
+                update_audio_dispatcher(
+                    state,
+                    &method.name,
+                    args,
+                    AudioDispatcherFamily::Mode,
+                )?
             }
             "areNavigationRepeatSoundEffectsEnabled" => vec![Value::Bool(false)],
             "playSoundEffect" => {
@@ -2924,12 +3411,88 @@ impl ServiceObject for AudioService {
                 Vec::new()
             }
             "playSoundEffectVolume" => Vec::new(),
-            "isMasterMute" | "isStreamMute" | "isMusicActive" | "isVolumeFixed" => {
-                vec![Value::Bool(false)]
+            "isMasterMute" => vec![Value::Bool(state.master_muted())],
+            "setMasterMute" => {
+                let muted = args.first().and_then(Value::as_bool).unwrap_or(false);
+                state.set_master_muted(muted);
+                Vec::new()
             }
-            "getMode" | "getStreamMinVolume" => vec![Value::Int(0)],
-            "getStreamVolume" => vec![Value::Int(10)],
-            "getStreamMaxVolume" => vec![Value::Int(15)],
+            "isStreamMute" => {
+                let stream = args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC);
+                vec![Value::Bool(state.stream_muted(stream)?)]
+            }
+            "isMusicActive" => vec![Value::Bool(state.is_music_active())],
+            "isVolumeFixed" => vec![Value::Bool(false)],
+            "getMode" => vec![Value::Int(state.mode())],
+            "setMode" => {
+                let mode = args.first().and_then(Value::as_int).unwrap_or(0);
+                let has_callback = args.get(1).and_then(Value::as_binder).is_some();
+                if has_callback && self.has_permission(
+                    acos_parcel::calling_uid(),
+                    "android.permission.MODIFY_AUDIO_SETTINGS",
+                ) && (MODE_CURRENT..AUDIO_MODE_COUNT).contains(&mode) {
+                    let resolved = if mode == MODE_CURRENT {
+                        state.mode()
+                    } else {
+                        mode
+                    };
+                    let needs_phone_state = matches!(
+                        resolved,
+                        MODE_IN_CALL | MODE_CALL_REDIRECT | MODE_COMMUNICATION_REDIRECT
+                    );
+                    let call_screening = resolved == MODE_CALL_SCREENING;
+                    if !call_screening
+                        && (!needs_phone_state
+                            || self.has_permission(
+                                acos_parcel::calling_uid(),
+                                "android.permission.MODIFY_PHONE_STATE",
+                            ))
+                    {
+                        state.set_mode_value(resolved);
+                    }
+                }
+                Vec::new()
+            }
+            "getStreamMinVolume" => {
+                let stream = args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC);
+                vec![Value::Int(state.stream_min_volume(stream)?)]
+            }
+            "getStreamMaxVolume" => {
+                let stream = args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC);
+                vec![Value::Int(state.stream_max_volume(stream)?)]
+            }
+            "getStreamVolume" | "getLastAudibleStreamVolume" => {
+                let stream = args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC);
+                vec![Value::Int(state.stream_volume(stream)?)]
+            }
+            "setStreamVolume" | "setStreamVolumeWithAttribution" => {
+                let stream = args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC);
+                let index = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                state.set_stream_volume(stream, index)?;
+                Vec::new()
+            }
+            "adjustStreamVolume" | "adjustStreamVolumeWithAttribution" => {
+                let stream = args.first().and_then(Value::as_int).unwrap_or(STREAM_MUSIC);
+                let direction = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                state.adjust_stream_volume(stream, direction)?;
+                Vec::new()
+            }
+            "setAllowedCapturePolicy" => {
+                let policy = args.first().and_then(Value::as_int).unwrap_or(0);
+                state.set_capture_policy(acos_parcel::calling_uid(), policy)?;
+                audio_status_ok()
+            }
+            "getAllowedCapturePolicy" => {
+                vec![Value::Int(
+                    state.capture_policy(acos_parcel::calling_uid()),
+                )]
+            }
+            // The built-in speaker route without Bluetooth is the only one a
+            // Session has, so the observer is never called.
+            "startWatchingRoutes" => vec![Value::TypedObject(Parcelable::ordered(
+                "android.media.AudioRoutesInfo",
+                vec![Value::Str(None), Value::Int(0)],
+            ))],
             "abandonAudioFocus" => vec![Value::Int(1)],
             _ => {
                 return Err(ServiceError::UnsupportedAndroidApi {

@@ -65,6 +65,7 @@ pub mod rn_prefs;
 pub mod seccomp;
 pub mod session;
 pub mod session_data;
+pub mod shared_mount;
 // WV4: the guest path ⇄ host path mapping of the WebView session socket.
 /// SPIKE-NET (ADR-0030 gate): pasta networking, gated on `ACOS_SPIKE_NET=1`.
 pub mod spike_net;
@@ -1588,6 +1589,8 @@ pub struct Sandbox<'a> {
     net_join_token_file: Option<PathBuf>,
     /// Relay arm: host path of the guest PID published by the `acos-netd` proxy.
     net_pid_file: Option<PathBuf>,
+    /// The `storage-exec` helper and the private Host directory of its socket.
+    shared_mount: Option<(PathBuf, PathBuf)>,
 }
 
 /// The guest's `ANDROID_ROOT`.
@@ -1631,7 +1634,8 @@ impl<'a> Sandbox<'a> {
                 "/apex/com.android.tzdata".into(),
             ),
             ("ANDROID_DATA".into(), "/data".into()),
-            ("ANDROID_STORAGE".into(), "/data".into()),
+            ("ANDROID_STORAGE".into(), "/storage".into()),
+            ("EXTERNAL_STORAGE".into(), "/sdcard".into()),
             ("ANDROID_TMP".into(), "/data/tmp".into()),
             (
                 "ANDROID_ART_PROPERTIES".into(),
@@ -1658,7 +1662,15 @@ impl<'a> Sandbox<'a> {
             net_join: None,
             net_join_token_file: None,
             net_pid_file: None,
+            shared_mount: None,
         }
+    }
+
+    /// Mount shared storage for this process with `helper`, which reports to
+    /// the socket in the private Host directory `dir`.
+    pub fn shared_mount(&mut self, helper: &Path, dir: &Path) -> &mut Self {
+        self.shared_mount = Some((helper.to_path_buf(), dir.to_path_buf()));
+        self
     }
 
     /// NET2: name the relay session after the caller's session id, so
@@ -1789,8 +1801,25 @@ impl<'a> Sandbox<'a> {
         self
     }
 
-    /// Build the bwrap [`Command`] for `program` (an on-device path).
+    /// Build the bwrap [`Command`] for `program` (an on-device path), with the
+    /// shared storage helper in front of `bwrap` when this process has one.
     pub fn command(&self, program: &str, argv: &[String]) -> Result<Command> {
+        let mut view = None;
+        let command = self.bwrap_command(program, argv, &mut view)?;
+        Ok(match (&self.shared_mount, view) {
+            (Some((helper, dir)), Some((package, view_root))) => {
+                shared_mount::wrap(&command, helper, dir, &view_root, &package)
+            }
+            _ => command,
+        })
+    }
+
+    fn bwrap_command(
+        &self,
+        program: &str,
+        argv: &[String],
+        view: &mut Option<(String, PathBuf)>,
+    ) -> Result<Command> {
         let r = self.root;
         let process_package = self
             .env
@@ -1934,15 +1963,21 @@ impl<'a> Sandbox<'a> {
                     if self.seccomp_guest {
                         // Present only this package's view at /storage/emulated/0:
                         // the parent is read-only and only files/cache are writable.
-                        a.push("--ro-bind".into());
-                        a.push(storage.view_root.clone().into());
-                        a.push("/storage/emulated/0".into());
-                        a.push("--bind".into());
-                        a.push(storage.files.clone().into());
-                        a.push(format!("/storage/emulated/0/Android/data/{package}/files").into());
-                        a.push("--bind".into());
-                        a.push(storage.cache.clone().into());
-                        a.push(format!("/storage/emulated/0/Android/data/{package}/cache").into());
+                        // `storage-exec` replaces these arguments with the FUSE
+                        // mount of the shared volume.
+                        a.extend(shared_mount::view_args(&storage.view_root, &package));
+                        for (target, link) in [
+                            ("/storage/emulated/0", "/storage/self/primary"),
+                            ("/storage/self/primary", "/sdcard"),
+                            ("/storage/self/primary", "/mnt/sdcard"),
+                        ] {
+                            a.push("--symlink".into());
+                            a.push(target.into());
+                            a.push(link.into());
+                        }
+                    }
+                    if self.seccomp_guest {
+                        *view = Some((package.clone(), storage.view_root.clone()));
                     }
                     package_name = Some(package);
                     package_storage = Some(storage);
@@ -2143,6 +2178,11 @@ impl<'a> Sandbox<'a> {
             if let Some(package) = &package_name {
                 extra_rw.push(format!("/storage/emulated/0/Android/data/{package}/files"));
                 extra_rw.push(format!("/storage/emulated/0/Android/data/{package}/cache"));
+                if self.shared_mount.is_some() {
+                    // The FUSE server decides per file. Without the mount this
+                    // root is a read-only bind.
+                    extra_rw.push("/storage/emulated/0".into());
+                }
             }
             if !extra_rw.is_empty() || gpu_render_node.is_some() {
                 let plan_dir = run_root

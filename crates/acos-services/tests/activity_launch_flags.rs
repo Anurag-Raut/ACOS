@@ -525,7 +525,7 @@ fn cleared_activities_are_paused_and_destroyed_and_the_new_root_becomes_top() {
         items,
         vec![
             (ROOT, ClientTransactionItem::DestroyActivity { finished: true }),
-            (SECOND, ClientTransactionItem::PauseActivity { finished: true, user_leaving: false }),
+            (SECOND, ClientTransactionItem::PauseActivity { finished: true, user_leaving: false, auto_entering_pip: false }),
             (SECOND, ClientTransactionItem::DestroyActivity { finished: true }),
         ]
     );
@@ -888,12 +888,14 @@ fn no_user_action_clears_user_leaving_and_default_keeps_it() {
         let ClientTransactionItem::PauseActivity {
             finished,
             user_leaving,
+            auto_entering_pip,
         } = pause.item
         else {
             unreachable!()
         };
         assert!(!finished, "{flags:#x}");
         assert_eq!(user_leaving, expected, "{flags:#x}");
+        assert!(!auto_entering_pip, "{flags:#x}");
     }
 }
 
@@ -1142,4 +1144,115 @@ fn host_open_url_launch_flags_cases() {
         assert_eq!(ct.activities.len(), 2);
         assert!(ct.pending_launches.is_empty());
     }
+}
+
+fn auto_pip_session() -> Session {
+    let session = Session::new();
+    session.resumed(ROOT);
+    let mut state = session.state.lock().unwrap();
+    state.supports_picture_in_picture = true;
+    state
+        .ams
+        .manifests
+        .picture_in_picture_activities
+        .insert((PKG.into(), MAIN.into()));
+    let mut params = acos_services::atms::PipParams::empty();
+    params.auto_enter_enabled = Some(true);
+    state.pip.params.insert(ROOT, params);
+    state.pending_lifecycle_calls.clear();
+    drop(state);
+    session
+}
+
+fn no_user_action() -> i32 {
+    0x0004_0000
+}
+
+#[test]
+fn same_task_start_does_not_auto_enter_pip() {
+    let session = auto_pip_session();
+    let delivered = session.start(ROOT, STANDARD, 0);
+    assert!(delivered.is_empty(), "primary local launch pauses itself: {delivered:?}");
+    let mut state = session.state.lock().unwrap();
+    assert!(state.pip.pinned.is_none(), "same-task start is not a task switch");
+    let placeholder = state.ams.pending_launches.last().unwrap().token;
+    assert!(!state.auto_pip_pending.contains(&placeholder));
+    assert!(!state.take_local_launch_auto_pip(0));
+    assert!(
+        state.pending_lifecycle_calls.is_empty(),
+        "the host queues no pause for a same-process local launch"
+    );
+}
+
+#[test]
+fn task_switch_start_auto_enters_pip_and_primary_guest_schedules_the_pause() {
+    let session = auto_pip_session();
+    let delivered = session.start(ROOT, STANDARD, NEW_TASK);
+    assert!(
+        delivered.is_empty(),
+        "the guest schedules its own autoEnteringPip pause: {delivered:?}"
+    );
+    let mut state = session.state.lock().unwrap();
+    let pinned = state.pip.pinned.as_ref().expect("old task is pinned");
+    assert_eq!(pinned.token, ROOT);
+    assert_eq!(pinned.activity, MAIN);
+    let placeholder = state.ams.pending_launches.last().unwrap().token;
+    assert!(state.auto_pip_pending.contains(&placeholder));
+    assert!(state.pending_lifecycle_calls.is_empty());
+    assert!(state.take_local_launch_auto_pip(0));
+    assert!(!state.take_local_launch_auto_pip(0), "the flag is consumed once");
+}
+
+#[test]
+fn no_user_action_suppresses_task_switch_auto_pip() {
+    let session = auto_pip_session();
+    let delivered = session.start(ROOT, STANDARD, NEW_TASK | no_user_action());
+    assert!(delivered.is_empty());
+    let mut state = session.state.lock().unwrap();
+    assert!(state.pip.pinned.is_none());
+    assert!(state.auto_pip_pending.is_empty());
+    assert!(!state.take_local_launch_auto_pip(0));
+}
+
+#[test]
+fn task_switch_from_another_process_queues_auto_enter_pip_pause() {
+    let session = auto_pip_session();
+    let caller_thread = GUEST_TAG | (1u64 << 34) | 0x20;
+    let delivered = session
+        .try_call(
+            AtmsInterface::ActivityTaskManager,
+            ATM,
+            "startActivity",
+            &[
+                Value::Binder(Some(BinderId(caller_thread))),
+                Value::Str(Some(PKG.into())),
+                Value::Str(None),
+                Value::Parcelable(component_intent(STANDARD, NEW_TASK).to_parcelable()),
+                Value::Str(None),
+                Value::Binder(Some(BinderId(ROOT))),
+                Value::Str(None),
+                Value::Int(-1),
+                Value::Int(0),
+            ],
+        )
+        .expect("start");
+    assert_eq!(delivered, vec!["scheduleTransaction"]);
+    let state = session.state.lock().unwrap();
+    let pinned = state.pip.pinned.as_ref().expect("old task is pinned");
+    assert_eq!(pinned.token, ROOT);
+    assert!(state.auto_pip_pending.is_empty(), "host owns this pause");
+    let messages: Vec<String> = state
+        .protocol_events
+        .iter()
+        .filter_map(|event| match &event.body {
+            acos_protocol::EventBody::Log { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        messages.iter().any(|message| message.contains(
+            "PauseActivity { finished: false, user_leaving: false, auto_entering_pip: true }"
+        )),
+        "host queues the stock autoEnteringPip pause: {messages:?}"
+    );
 }

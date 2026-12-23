@@ -19,8 +19,7 @@ steps:
       intent_action: dev.acos.fixtures.themeconfigprobe.ACTION_THEME_OVERRIDE
       clear_state: true
   - wait_for:
-      selector: {id: label}
-      text: {contains: "theme-activity=main color=ff224466"}
+      selector: {id: label, text: {contains: "theme-activity=main color=ff224466"}}
       timeout_ms: 15000
   - assert_text:
       selector: {id: label}
@@ -28,8 +27,7 @@ steps:
   - tap:
       selector: {id: inc}
   - wait_for:
-      selector: {id: label}
-      text: {contains: "theme-activity=alpha color=ffcc3311"}
+      selector: {id: label, text: {contains: "theme-activity=alpha color=ffcc3311"}}
       timeout_ms: 15000
   - assert_text:
       selector: {id: label}
@@ -37,8 +35,7 @@ steps:
   - tap:
       selector: {id: inc}
   - wait_for:
-      selector: {id: label}
-      text: {contains: "theme-activity=beta color=ff1188cc"}
+      selector: {id: label, text: {contains: "theme-activity=beta color=ff1188cc"}}
       timeout_ms: 15000
   - assert_text:
       selector: {id: label}
@@ -46,8 +43,7 @@ steps:
   - tap:
       selector: {id: inc}
   - wait_for:
-      selector: {id: label}
-      text: {contains: "theme-activity=main color=ff224466"}
+      selector: {id: label, text: {contains: "theme-activity=main color=ff224466"}}
       timeout_ms: 15000
   - assert_text:
       selector: {id: label}
@@ -61,5 +57,4 @@ steps:
         - "themeOverride activity=alpha color=ffcc3311"
         - "themeOverride activity=beta color=ff1188cc"
         - "themeOverride activity=main color=ff224466"
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

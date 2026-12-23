@@ -1,7 +1,9 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
   "definitions": {
     "AppFile": {
+      "additionalProperties": false,
       "description": "One host file seeded into the app's private data directory at launch.",
       "properties": {
         "host_path": {
@@ -20,6 +22,7 @@
       "type": "object"
     },
     "BackStep": {
+      "additionalProperties": false,
       "description": "The `back` payload (`- back: {}`).\n\nIt has no target: Back goes to the focused window. SE1's opt-in `expect_change` is the only field, so `- back: {}` keeps parsing.",
       "properties": {
         "expect_change": {
@@ -47,6 +50,7 @@
       "type": "array"
     },
     "CallActivityMethodStep": {
+      "additionalProperties": false,
       "description": "`call_activity_method` (optional; debug/source-owned builds only).",
       "properties": {
         "activity": {
@@ -140,6 +144,7 @@
       "type": "object"
     },
     "DensitySetup": {
+      "additionalProperties": false,
       "description": "`set_density`.",
       "properties": {
         "density_dpi": {
@@ -318,6 +323,7 @@
       "description": "The display a session renders to.\n\n`none` is headless: capture/observe must return `NO_DISPLAY` instead of silently allocating a surface.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "No display at all (headless logic/storage tests).",
           "properties": {
             "mode": {
@@ -333,6 +339,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Offscreen software surface with an explicit size and density.",
           "properties": {
             "density_dpi": {
@@ -423,6 +430,7 @@
       ]
     },
     "ExpectedError": {
+      "additionalProperties": false,
       "description": "A negative scenario's pinned failure (see [`Scenario::expect_error`]).",
       "properties": {
         "code": {
@@ -469,6 +477,7 @@
           "type": "array"
         },
         {
+          "additionalProperties": false,
           "description": "explicit form: {type: <java type>, value: <value>}; pins long vs int, float vs double, and names a refused parcelable extra",
           "properties": {
             "type": {
@@ -732,6 +741,7 @@
       ]
     },
     "KeyStep": {
+      "additionalProperties": false,
       "description": "`key`.",
       "properties": {
         "expect_change": {
@@ -780,6 +790,7 @@
       "type": "object"
     },
     "LaunchStep": {
+      "additionalProperties": false,
       "description": "`launch`.",
       "properties": {
         "activity": {
@@ -855,6 +866,7 @@
       "type": "object"
     },
     "LocaleSetup": {
+      "additionalProperties": false,
       "description": "`set_locale`.",
       "properties": {
         "locale": {
@@ -868,6 +880,7 @@
       "type": "object"
     },
     "LogAssertion": {
+      "additionalProperties": false,
       "description": "Assert a logcat-style line sequence.\n\nEach pattern is a Rust regex. With `ordered: true` the patterns must match in order (extra lines are allowed); with `ordered: false` each pattern must match at least once.",
       "properties": {
         "min_matches": {
@@ -989,6 +1002,7 @@
       "type": "object"
     },
     "NetworkRule": {
+      "additionalProperties": false,
       "description": "One mocked HTTP response.",
       "properties": {
         "body": {
@@ -1048,6 +1062,7 @@
       "type": "object"
     },
     "NetworkSetup": {
+      "additionalProperties": false,
       "description": "`set_network`.",
       "properties": {
         "offline": {
@@ -1069,6 +1084,7 @@
       "type": "object"
     },
     "NoCrashAssertion": {
+      "additionalProperties": false,
       "description": "Assert that no crash/ANR event occurred.",
       "properties": {
         "since_seq": {
@@ -1103,6 +1119,7 @@
       ]
     },
     "OutputOptions": {
+      "additionalProperties": false,
       "description": "Artifact options.",
       "properties": {
         "logs": {
@@ -1134,6 +1151,7 @@
       "type": "object"
     },
     "PermissionSetup": {
+      "additionalProperties": false,
       "description": "`set_permission`.",
       "properties": {
         "permission": {
@@ -1189,6 +1207,7 @@
       ]
     },
     "Point": {
+      "additionalProperties": false,
       "description": "A point in screen pixels.",
       "properties": {
         "x": {
@@ -1307,6 +1326,7 @@
       "type": "object"
     },
     "RegionAssertion": {
+      "additionalProperties": false,
       "description": "A host-side pixel/region assertion over one freshly captured frame.\n\n**Coordinates are display pixels** (the same space as UI-tree bounds and tap `x`/`y`), not PNG pixels. The executor converts them with the frame's [`acos_protocol::FrameMeta::display_origin`]; a region the frame does not cover (the status bar or navigation band above/below the ART app-area capture) fails loudly instead of cropping a shifted region.\n\nAt least one criterion must be present; `text_ocr` is recognised but has no implementation in this build (the executor returns `UNSUPPORTED_ASSERTION`, never a pass). `hash` is the lowercase/uppercase hex SHA-256 of the cropped region's tightly packed RGBA8 bytes (row-major). `equals_png` names a PNG relative to the scenario file; it must be the same size as the region, or the same size as the frame (in which case the same region is cropped from it).",
       "properties": {
         "equals_png": {
@@ -1380,6 +1400,7 @@
       "type": "object"
     },
     "RegionMask": {
+      "additionalProperties": false,
       "description": "A rectangle excluded from screenshot comparison (clock, status bar, ...).\n\nBounds are **display pixels**, like every other rectangle in the scenario format; the executor maps them onto the frame with the frame's `display_origin`.",
       "properties": {
         "bounds": {
@@ -1437,6 +1458,7 @@
       ]
     },
     "ResetStep": {
+      "additionalProperties": false,
       "description": "`reset`.",
       "properties": {
         "scope": {
@@ -1463,6 +1485,7 @@
       "type": "object"
     },
     "ResourceBudget": {
+      "additionalProperties": false,
       "description": "Hard resource budgets for one request or one scenario.\n\nEvery field is opt-in; `None` means \"use the engine default\". The engine must return `RESOURCE_LIMIT`/`TIMEOUT` when a budget is exhausted instead of silently exceeding it.",
       "properties": {
         "cpu_ms": {
@@ -1496,6 +1519,7 @@
       "type": "object"
     },
     "RotateStep": {
+      "additionalProperties": false,
       "description": "`rotate`.",
       "properties": {
         "orientation": {
@@ -1513,6 +1537,7 @@
       "type": "object"
     },
     "ScreenshotAssertion": {
+      "additionalProperties": false,
       "description": "Screenshot regression assertion.",
       "properties": {
         "baseline": {
@@ -1540,6 +1565,7 @@
       "type": "object"
     },
     "ScrollUntilStep": {
+      "additionalProperties": false,
       "description": "`scroll_until`.\n\nSwipe repeatedly until `selector` is visible in a **settled** observation. Every attempt is one real gesture followed by a fresh traversal (never a cached tree), so a found node is always backed by a frame the framework was showing after the gesture settled. The search is bounded by `max_attempts`; a miss is a structured `ELEMENT_NOT_FOUND` naming the attempts and the last tree's texts - never a pass.",
       "properties": {
         "direction": {
@@ -1630,6 +1656,7 @@
       "type": "object"
     },
     "Selector": {
+      "additionalProperties": false,
       "description": "A node selector. See the module docs for the stable matching rules.",
       "properties": {
         "bounds": {
@@ -1775,6 +1802,7 @@
       "type": "object"
     },
     "StateAssertion": {
+      "additionalProperties": false,
       "description": "Assert node state flags.",
       "properties": {
         "checked": {
@@ -1861,6 +1889,7 @@
       "type": "object"
     },
     "Step": {
+      "additionalProperties": false,
       "description": "A scenario step.\n\nOn the wire a step is a one-key map: `- launch: {activity: .MainActivity}`. The struct has one optional field per step kind; validation enforces that **exactly one** is present. (A Rust enum would map to YAML `!tag` syntax with `serde_yaml_ng`, which is not the agent-facing format.)",
       "properties": {
         "assert_js_error": {
@@ -2307,6 +2336,7 @@
       ]
     },
     "SwipeStep": {
+      "additionalProperties": false,
       "description": "`swipe`.\n\nOne real touch gesture: `DOWN`, interpolated `MOVE`s at the display refresh cadence, `UP`, delivered through the same live input channel a tap uses. The list's own physics decides whether it scrolls/flings; the engine only publishes the finger stream. The step settles with the scenario's settle rule (strict by default) and reports the app's `finishInputEvent(handled)` answer like every other input step (REL3E).\n\nGeometry: explicit `from`/`to` points, or `direction` (+ optional `distance`) over the display. Exactly one form is accepted.",
       "properties": {
         "direction": {
@@ -2399,6 +2429,7 @@
       "type": "object"
     },
     "TapStep": {
+      "additionalProperties": false,
       "description": "`tap`.",
       "properties": {
         "expect_change": {
@@ -2475,6 +2506,7 @@
       "type": "object"
     },
     "TextAssertion": {
+      "additionalProperties": false,
       "description": "Assert a node's text (and optionally its exact bounds).",
       "properties": {
         "bounds": {
@@ -2532,6 +2564,7 @@
       "type": "object"
     },
     "TextMatch": {
+      "additionalProperties": false,
       "description": "A text matching rule: exactly one of `exact`, `contains`, `regex`.\n\nA struct rather than an enum so the agent-facing YAML/JSON form is a plain map (`text: {exact: \"Greet\"}`) and not a YAML `!tag`.",
       "properties": {
         "contains": {
@@ -2585,6 +2618,7 @@
       ]
     },
     "ThemeSetup": {
+      "additionalProperties": false,
       "description": "`set_theme`.",
       "properties": {
         "theme": {
@@ -2602,6 +2636,7 @@
       "type": "object"
     },
     "TimeSetup": {
+      "additionalProperties": false,
       "description": "`set_time`.",
       "properties": {
         "timestamp": {
@@ -2663,6 +2698,7 @@
       "type": "object"
     },
     "TypeStep": {
+      "additionalProperties": false,
       "description": "`type`.",
       "properties": {
         "clear": {
@@ -2723,6 +2759,7 @@
       "type": "object"
     },
     "VisibilityAssertion": {
+      "additionalProperties": false,
       "description": "Assert a node is visible.",
       "properties": {
         "bounds": {
@@ -2771,6 +2808,7 @@
       "type": "object"
     },
     "WaitForStep": {
+      "additionalProperties": false,
       "description": "`wait_for`.\n\nREL3A: `wait_for` accepts a settle rule like every other observation step. Its default (no `settle`) is *auto*: strict first, then the content-stable rule when strict never settles but the tree is stable (the always-animating RN/RefApp screen). A `wait_for` that passed on a content-settled tree says so in its `settle` record.",
       "properties": {
         "require_visible": {
@@ -2820,6 +2858,7 @@
       "type": "object"
     },
     "WaitStep": {
+      "additionalProperties": false,
       "description": "`wait`: a fixed timeline delay.\n\nIt asserts nothing; it exists so a scenario can prove **time-based** behaviour (the launcher's idle kill, a timeout) because that is what the test is about. It is **never** a synchronisation primitive: waiting a fixed number of milliseconds before an assertion races the app (too early on a fast host, flaky on a loaded one). Use `wait_for` or an assertion's own `timeout_ms` to wait for a state the app reaches. The step's observation records `waited_ms`, so the verdict shows the delay actually elapsed.",
       "properties": {
         "ms": {
@@ -2835,6 +2874,7 @@
       "type": "object"
     },
     "WindowOrderAssertion": {
+      "additionalProperties": false,
       "description": "`assert_windows`: the window stack in policy z order, bottom first.\n\nThis is the LAYER1 assertion: it reads the tree's `windows[]` block (the host's AOSP layer policy, not insertion order), so an application overlay that is drawn and tapped above an activity can only pass when the reported stack actually says so.",
       "properties": {
         "focus": {
@@ -3043,6 +3083,13 @@
     },
     "theme": {
       "description": "Launch theme.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust": {
+      "description": "Trust classification for this run (`trusted` default, `untrusted` opt-in).",
       "type": [
         "string",
         "null"

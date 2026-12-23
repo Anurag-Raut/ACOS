@@ -1057,6 +1057,7 @@ pub fn synthetic_manifest() -> acos_apk::manifest::Manifest {
             document_launch_mode: None,
             max_recents: None,
             auto_remove_from_recents: None,
+            supports_picture_in_picture: None,
         }],
         receivers: Vec::new(),
         providers: Vec::new(),

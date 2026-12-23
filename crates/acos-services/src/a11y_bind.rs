@@ -1909,7 +1909,7 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
         // module's back, and `enable_services` already keeps the state in step.
         return Vec::new();
     };
-    let (enabled, services, generation, written) = {
+    let (enabled, services, generation, written, ui_timeout) = {
         let settings = settings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1922,6 +1922,15 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
             || settings
                 .secure
                 .contains_key("enabled_accessibility_services");
+        let read_timeout = |key: &str| -> i64 {
+            settings
+                .secure
+                .get(key)
+                .and_then(|value| value.trim().parse::<i32>().ok())
+                .map_or(0, i64::from)
+        };
+        let interactive = read_timeout("accessibility_interactive_ui_timeout_ms");
+        let non_interactive = read_timeout("accessibility_non_interactive_ui_timeout_ms");
         (
             settings
                 .secure
@@ -1939,10 +1948,31 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
                 .unwrap_or_default(),
             settings.generation(crate::provider::Namespace::Secure),
             written,
+            (interactive << 32) | (non_interactive & 0xffff_ffff),
         )
     };
+    let timeout_changed = state.notified_ui_timeout != Some(ui_timeout);
     if !written {
-        return Vec::new();
+        let mut deliveries = Vec::new();
+        if timeout_changed {
+            const MANAGER_CLIENT: &str =
+                "android.view.accessibility.IAccessibilityManagerClient";
+            for &client in &state.clients {
+                let mut notify = Parcel::new();
+                if notify.write_interface_token(MANAGER_CLIENT).is_ok() {
+                    notify.write_int64(ui_timeout);
+                    deliveries.push(PendingDelivery {
+                        target: BinderId(client),
+                        interface: MANAGER_CLIENT.to_string(),
+                        code: 2,
+                        method: "notifyServicesStateChanged".into(),
+                        data: notify,
+                    });
+                }
+            }
+            state.notified_ui_timeout = Some(ui_timeout);
+        }
+        return deliveries;
     }
     // The observer runs when the `Settings.Secure` generation moves — whether
     // the write came from a guest `ContentResolver` or from the module's own
@@ -1952,6 +1982,7 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
     if state.observed_secure_generation == Some(generation)
         && enabled == state.enabled
         && services == state.enabled_services
+        && !timeout_changed
     {
         return retry_waiting_bind(state);
     }
@@ -1966,6 +1997,7 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
     let new_flags = state.flags();
     state.notified_flags = new_flags;
     state.notified_services = state.enabled_services.clone();
+    state.notified_ui_timeout = Some(ui_timeout);
     // A service that is no longer enabled (or was replaced by another one) is
     // unbound first: `setEnabledServices` unbinds the services that left the
     // set before it binds the ones that joined it.
@@ -2006,7 +2038,9 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
     // process that called `addClient` before the user toggled the service in
     // Settings) so `AccessibilityManager.isEnabled()` and service-state
     // listeners update live without restarting the app.
-    if (new_flags != prev_flags || state.enabled_services != prev_services)
+    if (new_flags != prev_flags
+        || state.enabled_services != prev_services
+        || timeout_changed)
         && !state.clients.is_empty()
     {
         const MANAGER_CLIENT: &str = "android.view.accessibility.IAccessibilityManagerClient";
@@ -2026,7 +2060,7 @@ pub fn sync_enabled_services(state: &mut A11yState) -> Vec<PendingDelivery> {
             }
             let mut notify = Parcel::new();
             if notify.write_interface_token(MANAGER_CLIENT).is_ok() {
-                notify.write_int64(0);
+                notify.write_int64(ui_timeout);
                 deliveries.push(PendingDelivery {
                     target: BinderId(client),
                     interface: MANAGER_CLIENT.to_string(),

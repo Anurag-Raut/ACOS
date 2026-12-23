@@ -1,0 +1,441 @@
+# SYSUI10: the opt-in status bar strip draws scripted session state only when
+# enabled by the launch config or the runtime control op.
+#
+# The strip is host-rendered from session state: clock and timezone from
+# system.time, notification count from posted records, battery from
+# system.battery, Wi-Fi from net.wifi, and icon colour from the app's
+# system-bars appearance. Hiding system bars hides the strip and leaves the
+# status bar inset unchanged.
+version: 1
+name: sysui10-status-bar
+description: >-
+  Enable the status bar strip with launch config status_bar true and assert the
+  runtime snapshot reports scripted time, notifications, battery and Wi-Fi.
+  Fix the session clock with system.time so the top strip hash repeats, change
+  timezone to Asia/Tokyo and back, switch light and dark icons, dismiss the
+  notification, change battery state, disable and re-enable Wi-Fi, hide and show
+  system bars with inset_top kept at 128, and disable and re-enable the strip
+  with the status_bar control op. Each state asserts the strip pixels.
+app: fixtures/build/apps/notif-perm-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.POST_NOTIFICATIONS
+  - id: system.notifications
+    profile: real
+    config:
+      status_bar: true
+  - id: net.wifi
+    profile: scripted
+  - id: system.battery
+    profile: scripted
+    config:
+      level: 33
+      charging: true
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.notifpermprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: posted}
+      timeout_ms: 20000
+  - wait_for:
+      selector: {id: state, text: {exact: "resume=1 pause=0 stop=0 focus=true"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: posted}
+      text: {exact: "posted: id 7"}
+
+  # Fixed session time makes the strip pixels repeat across runs.
+  - set_time:
+      timestamp: "2035-06-15T12:34:00Z"
+      timezone: UTC
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        ok: true
+        value:
+          enabled: true
+          visible: true
+          light_icons: false
+          icon_color: "#FFFFFF"
+          timezone: "UTC"
+          clock: "12:34"
+          notifications: 1
+          battery_level: 33
+          battery_charging: true
+          wifi_enabled: true
+          wifi_connected: true
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      min_distinct_colors: 2
+      hash: "39bd1cd553d83f748fdf34ddcd75f8f192e658523e4b3924e699b9b34b16c00d"
+
+  # System timezone shift moves the clock and changes the picture.
+  - set_time:
+      timestamp: "2035-06-15T12:34:00Z"
+      timezone: Asia/Tokyo
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        value:
+          timezone: "Asia/Tokyo"
+          clock: "21:34"
+          enabled: true
+          visible: true
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      min_distinct_colors: 2
+      hash: "b1b5480ec9a213e4af52ecdd8ed7085cd5f102c4aaf001b4510da5058cd41e28"
+
+  # Returning to the same UTC timestamp reproduces the first hash.
+  - set_time:
+      timestamp: "2035-06-15T12:34:00Z"
+      timezone: UTC
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        value:
+          timezone: "UTC"
+          clock: "12:34"
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      hash: "39bd1cd553d83f748fdf34ddcd75f8f192e658523e4b3924e699b9b34b16c00d"
+
+  # App appearance switches the icon colour.
+  - tap:
+      selector: {id: status_light}
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: true
+      timeout_ms: 10000
+      patterns:
+        - '^status icons light=true$'
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        value:
+          light_icons: true
+          icon_color: "#000000"
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      min_distinct_colors: 2
+      hash: "016941f80b087911bdb67daa2a1441b300d86e32e449f709ecfcfe5d87a56a3f"
+  - tap:
+      selector: {id: status_dark}
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: true
+      timeout_ms: 10000
+      patterns:
+        - '^status icons light=false$'
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        value:
+          light_icons: false
+          icon_color: "#FFFFFF"
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      hash: "39bd1cd553d83f748fdf34ddcd75f8f192e658523e4b3924e699b9b34b16c00d"
+
+  # Dismissing the notification removes one bell icon.
+  - service_ctl:
+      module: system.notifications
+      op: dismiss
+      args: {id: 7}
+      expect:
+        ok: true
+        value:
+          remaining: 0
+  - set_time:
+      timestamp: "2035-06-15T12:34:00Z"
+      timezone: UTC
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        value:
+          enabled: true
+          visible: true
+          clock: "12:34"
+          notifications: 0
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      min_distinct_colors: 2
+      hash: "d24e863b04549bebc28f5c8a73b1649f02c78d8715fc9b06fa5a3483dd395027"
+
+  # Scripted battery level and charging state change the battery glyph.
+  - service_ctl:
+      module: system.battery
+      op: set
+      args: {level: 20, charging: false}
+      expect:
+        ok: true
+        value:
+          level: 20
+          charging: false
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        value:
+          battery_level: 20
+          battery_charging: false
+  - set_time:
+      timestamp: "2035-06-15T12:34:00Z"
+      timezone: UTC
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      min_distinct_colors: 2
+      hash: "e6960896f632bf0d559873c44c7f103b9983b3f128b4fcb3c8add67fec23d0ac"
+  - service_ctl:
+      module: system.battery
+      op: set
+      args: {level: 33, charging: true}
+      expect:
+        ok: true
+        value:
+          level: 33
+          charging: true
+  - set_time:
+      timestamp: "2035-06-15T12:34:00Z"
+      timezone: UTC
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        value:
+          battery_level: 33
+          battery_charging: true
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      hash: "d24e863b04549bebc28f5c8a73b1649f02c78d8715fc9b06fa5a3483dd395027"
+
+  # Disabling and re-enabling the scripted radio changes the Wi-Fi glyph.
+  - service_ctl:
+      module: net.wifi
+      op: enable
+      args: {on: false}
+      expect:
+        ok: true
+        value:
+          enabled: false
+          changed: true
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        value:
+          wifi_enabled: false
+          wifi_connected: false
+  - set_time:
+      timestamp: "2035-06-15T12:34:00Z"
+      timezone: UTC
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      min_distinct_colors: 2
+      hash: "2fe4b10b011c28c5fb7fcc3da14a82e18330035cfaa4c4b220b51f94e00dd1c3"
+  - service_ctl:
+      module: net.wifi
+      op: enable
+      args: {on: true}
+      expect:
+        ok: true
+        value:
+          enabled: true
+          changed: true
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        value:
+          wifi_enabled: true
+          wifi_connected: true
+  - set_time:
+      timestamp: "2035-06-15T12:34:00Z"
+      timezone: UTC
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      hash: "d24e863b04549bebc28f5c8a73b1649f02c78d8715fc9b06fa5a3483dd395027"
+
+  # Hiding system bars hides the strip without changing the status bar inset.
+  - tap:
+      selector: {id: hide_bars}
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: true
+      timeout_ms: 10000
+      patterns:
+        - '^bars hidden=true$'
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        value:
+          enabled: true
+          visible: false
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      max_distinct_colors: 1
+      hash: "c45d44e8c04779439a8f20e8e83279f1474f00827b8d5728fbe2791ce2231c25"
+  - assert_windows:
+      order: [application]
+      types: [TYPE_BASE_APPLICATION]
+
+  - tap:
+      selector: {id: show_bars}
+  - assert_log:
+      tag: AcosNotifProbe
+      since_previous_step: true
+      timeout_ms: 10000
+      patterns:
+        - '^bars hidden=false$'
+  - set_time:
+      timestamp: "2035-06-15T12:34:00Z"
+      timezone: UTC
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        value:
+          enabled: true
+          visible: true
+          clock: "12:34"
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      min_distinct_colors: 2
+      hash: "d24e863b04549bebc28f5c8a73b1649f02c78d8715fc9b06fa5a3483dd395027"
+
+  # The runtime control op turns the strip off and on again.
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {enabled: false}
+      expect:
+        ok: true
+        value:
+          enabled: false
+          visible: false
+          light_icons: false
+          icon_color: "#FFFFFF"
+          notifications: 0
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      max_distinct_colors: 1
+      hash: "ea12fa50c1bdd9bdd1cecc0e3312f67df6bfbb5d8c62972e0d3ec7c153402047"
+  - assert_windows:
+      order: [application]
+      types: [TYPE_BASE_APPLICATION]
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {enabled: true}
+      expect:
+        ok: true
+        value:
+          enabled: true
+          visible: true
+          light_icons: false
+          icon_color: "#FFFFFF"
+          notifications: 0
+          battery_level: 33
+          battery_charging: true
+          wifi_enabled: true
+          wifi_connected: true
+  - set_time:
+      timestamp: "2035-06-15T12:34:00Z"
+      timezone: UTC
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 128
+      min_distinct_colors: 2
+      hash: "d24e863b04549bebc28f5c8a73b1649f02c78d8715fc9b06fa5a3483dd395027"
+  - service_ctl:
+      module: system.notifications
+      op: status_bar
+      args: {}
+      expect:
+        ok: true
+        value:
+          enabled: true
+          visible: true
+          timezone: "UTC"
+          clock: "12:34"

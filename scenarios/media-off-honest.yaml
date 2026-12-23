@@ -20,6 +20,9 @@ capabilities:
   - ui.offscreen
   - ui.text
   - input
+services:
+  - id: media.playback
+    profile: "off"
 expectation: pass
 budgets:
   memory_mib: 640

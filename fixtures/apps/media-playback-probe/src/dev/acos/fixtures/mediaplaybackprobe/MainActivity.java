@@ -20,6 +20,7 @@ import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaPlayer;
+import android.media.SoundPool;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -60,6 +61,8 @@ public final class MainActivity extends Activity {
     private TextureView textureView;
     private VideoView videoView;
     private MediaPlayer player;
+    private SoundPool pool;
+    private int loaded;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -110,7 +113,7 @@ public final class MainActivity extends Activity {
                 button("PlayVid", v -> playAv("video-only.mp4", "PLAYVID"))));
         root.addView(buttonRow(
                 button("SurfTex", v -> playSurfaceTexture()),
-                button("Ping2", v -> log("PING2 alive"))));
+                button("SoundPool", v -> playSoundPool())));
 
         videoHost = new FrameLayout(this);
         surfaceView = new SurfaceView(this);
@@ -431,7 +434,11 @@ public final class MainActivity extends Activity {
             int vol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
             int min = am.getStreamMinVolume(AudioManager.STREAM_MUSIC);
             int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            log("VOL stream=3 cur=" + vol + " min=" + min + " max=" + max);
+            am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            int inCall = am.getMode();
+            am.setMode(AudioManager.MODE_NORMAL);
+            log("VOL stream=3 cur=" + vol + " min=" + min + " max=" + max
+                    + " mode=" + inCall + "," + am.getMode());
         } catch (Throwable t) {
             log("VOL err=" + t.getClass().getSimpleName() + ":" + t.getMessage());
         }
@@ -1034,6 +1041,30 @@ public final class MainActivity extends Activity {
             mp.prepareAsync();
         } catch (Throwable t) {
             log(tag + " err=" + errOf(t));
+        }
+    }
+
+    /** Loads a short WAV four times (SoundPool uses several loader threads), plays the last one and logs the stream id. */
+    private void playSoundPool() {
+        try {
+            pool = new SoundPool.Builder().setMaxStreams(2).build();
+            pool.setOnLoadCompleteListener((p, id, loadStatus) -> {
+                if (loadStatus == 0 && ++loaded < 4) {
+                    return;
+                }
+                int stream = loadStatus == 0 ? p.play(id, 1f, 1f, 1, 0, 1f) : 0;
+                mainHandler.postDelayed(() -> {
+                    p.release();
+                    log("SOUNDPOOL load=" + loadStatus + " playing=" + (stream != 0));
+                }, 500);
+            });
+            String wav = asset("sample.wav").getAbsolutePath();
+            loaded = 0;
+            for (int i = 0; i < 4; i++) {
+                log("SOUNDPOOL sample=" + pool.load(wav, 1));
+            }
+        } catch (Throwable t) {
+            log("SOUNDPOOL err=" + errOf(t));
         }
     }
 

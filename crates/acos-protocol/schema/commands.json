@@ -5,6 +5,7 @@
       "description": "One input action.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "Tap a selector or a point.",
           "properties": {
             "kind": {
@@ -56,6 +57,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Long-press a selector or point.",
           "properties": {
             "duration_ms": {
@@ -105,6 +107,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Swipe/drag between two points.",
           "properties": {
             "duration_ms": {
@@ -145,6 +148,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Type text, optionally into a selected node first.",
           "properties": {
             "clear": {
@@ -190,6 +194,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Press a symbolic key.",
           "properties": {
             "key": {
@@ -214,6 +219,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Press Back.",
           "properties": {
             "kind": {
@@ -229,6 +235,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Rotate the display.",
           "properties": {
             "kind": {
@@ -253,6 +260,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Wait for a selector (event-driven, not a polling sleep).",
           "properties": {
             "kind": {
@@ -322,6 +330,7 @@
       ]
     },
     "ActionRequest": {
+      "additionalProperties": false,
       "description": "`action`: deliver one input action.",
       "properties": {
         "action": {
@@ -393,6 +402,7 @@
       "type": "object"
     },
     "AssertRequest": {
+      "additionalProperties": false,
       "description": "`assert`: evaluate an assertion.",
       "properties": {
         "assertion": {
@@ -427,6 +437,7 @@
       "description": "Any assertion the `assert` command can evaluate.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "Node text (and optional bounds).",
           "properties": {
             "bounds": {
@@ -491,6 +502,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Node visibility.",
           "properties": {
             "bounds": {
@@ -546,6 +558,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Node invisibility.",
           "properties": {
             "bounds": {
@@ -601,6 +614,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Node state flags.",
           "properties": {
             "checked": {
@@ -694,6 +708,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Log line sequence.",
           "properties": {
             "kind": {
@@ -750,6 +765,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "No crash/ANR.",
           "properties": {
             "kind": {
@@ -774,6 +790,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Screenshot regression.",
           "properties": {
             "baseline": {
@@ -820,6 +837,7 @@
       "type": "array"
     },
     "CapabilityReportRequest": {
+      "additionalProperties": false,
       "description": "`capability-report`: what this engine can do for an APK/scenario.",
       "properties": {
         "apk": {
@@ -873,6 +891,7 @@
       ]
     },
     "CaptureRequest": {
+      "additionalProperties": false,
       "description": "`capture`: obtain a fresh frame.",
       "properties": {
         "after_cause": {
@@ -953,6 +972,7 @@
       ]
     },
     "DestroyRequest": {
+      "additionalProperties": false,
       "description": "`destroy`: tear down a session.",
       "properties": {
         "base": {
@@ -973,6 +993,7 @@
       "description": "The display a session renders to.\n\n`none` is headless: capture/observe must return `NO_DISPLAY` instead of silently allocating a surface.",
       "oneOf": [
         {
+          "additionalProperties": false,
           "description": "No display at all (headless logic/storage tests).",
           "properties": {
             "mode": {
@@ -988,6 +1009,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "Offscreen software surface with an explicit size and density.",
           "properties": {
             "density_dpi": {
@@ -1073,6 +1095,7 @@
       ]
     },
     "EventsRequest": {
+      "additionalProperties": false,
       "description": "`events`: read the session event stream.",
       "properties": {
         "base": {
@@ -1151,6 +1174,7 @@
           "type": "array"
         },
         {
+          "additionalProperties": false,
           "description": "explicit form: {type: <java type>, value: <value>}; pins long vs int, float vs double, and names a refused parcelable extra",
           "properties": {
             "type": {
@@ -1223,6 +1247,7 @@
       ]
     },
     "InspectRequest": {
+      "additionalProperties": false,
       "description": "`inspect`: static APK analysis.",
       "properties": {
         "abi_map": {
@@ -1398,6 +1423,7 @@
       ]
     },
     "ObserveRequest": {
+      "additionalProperties": false,
       "description": "`observe`: UI tree, text and frame metadata.",
       "properties": {
         "base": {
@@ -1470,6 +1496,7 @@
       ]
     },
     "Point": {
+      "additionalProperties": false,
       "description": "A point in screen pixels.",
       "properties": {
         "x": {
@@ -1490,6 +1517,7 @@
       "type": "object"
     },
     "ProfileRequest": {
+      "additionalProperties": false,
       "description": "`profile`: collect metrics.",
       "properties": {
         "base": {
@@ -1531,6 +1559,7 @@
       "type": "object"
     },
     "RegionMask": {
+      "additionalProperties": false,
       "description": "A rectangle excluded from screenshot comparison (clock, status bar, ...).\n\nBounds are **display pixels**, like every other rectangle in the scenario format; the executor maps them onto the frame with the frame's `display_origin`.",
       "properties": {
         "bounds": {
@@ -1555,6 +1584,7 @@
       "type": "object"
     },
     "RequestBase": {
+      "additionalProperties": false,
       "description": "Identity fields present on every request.",
       "properties": {
         "budget": {
@@ -1631,6 +1661,7 @@
       "type": "object"
     },
     "ResetRequest": {
+      "additionalProperties": false,
       "description": "`reset`: reset session/app/data state.",
       "properties": {
         "base": {
@@ -1697,6 +1728,7 @@
       ]
     },
     "ResourceBudget": {
+      "additionalProperties": false,
       "description": "Hard resource budgets for one request or one scenario.\n\nEvery field is opt-in; `None` means \"use the engine default\". The engine must return `RESOURCE_LIMIT`/`TIMEOUT` when a budget is exhausted instead of silently exceeding it.",
       "properties": {
         "cpu_ms": {
@@ -1730,6 +1762,7 @@
       "type": "object"
     },
     "RunDexRequest": {
+      "additionalProperties": false,
       "description": "`run-dex`: execute a DEX `main`.",
       "properties": {
         "args": {
@@ -1779,6 +1812,7 @@
       "type": "object"
     },
     "RunRequest": {
+      "additionalProperties": false,
       "description": "`run`: launch an app and create a session.",
       "properties": {
         "activity": {
@@ -1847,6 +1881,7 @@
       "type": "object"
     },
     "Selector": {
+      "additionalProperties": false,
       "description": "A node selector. See the module docs for the stable matching rules.",
       "properties": {
         "bounds": {
@@ -1950,6 +1985,7 @@
       ]
     },
     "TextMatch": {
+      "additionalProperties": false,
       "description": "A text matching rule: exactly one of `exact`, `contains`, `regex`.\n\nA struct rather than an enum so the agent-facing YAML/JSON form is a plain map (`text: {exact: \"Greet\"}`) and not a YAML `!tag`.",
       "properties": {
         "contains": {
@@ -1996,6 +2032,7 @@
       ]
     },
     "VerifyRequest": {
+      "additionalProperties": false,
       "description": "`verify`: run an APK + scenario and produce artifacts.",
       "properties": {
         "animations": {
@@ -2085,6 +2122,7 @@
   "description": "A request for any command.",
   "oneOf": [
     {
+      "additionalProperties": false,
       "description": "`inspect`.",
       "properties": {
         "command": {
@@ -2104,6 +2142,7 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "description": "`run-dex`.",
       "properties": {
         "command": {
@@ -2123,6 +2162,7 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "description": "`run`.",
       "properties": {
         "command": {
@@ -2142,6 +2182,7 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "description": "`observe`.",
       "properties": {
         "command": {
@@ -2161,6 +2202,7 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "description": "`capture`.",
       "properties": {
         "command": {
@@ -2180,6 +2222,7 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "description": "`action`.",
       "properties": {
         "command": {
@@ -2199,6 +2242,7 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "description": "`assert`.",
       "properties": {
         "command": {
@@ -2218,6 +2262,7 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "description": "`events`.",
       "properties": {
         "command": {
@@ -2237,6 +2282,7 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "description": "`reset`.",
       "properties": {
         "command": {
@@ -2256,6 +2302,7 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "description": "`profile`.",
       "properties": {
         "command": {
@@ -2275,6 +2322,7 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "description": "`destroy`.",
       "properties": {
         "command": {
@@ -2294,6 +2342,7 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "description": "`verify`.",
       "properties": {
         "command": {
@@ -2313,6 +2362,7 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "description": "`capability-report`.",
       "properties": {
         "command": {

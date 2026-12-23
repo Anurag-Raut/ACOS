@@ -35,5 +35,4 @@ steps:
       patterns:
         - '^create ori=port cache=10368000 bounds=0,0,1080,2400 app=0,0,1080,2400 max=0,0,1080,2400 cb=0$'
         - '^config ori=land cache=10368000 bounds=0,0,2400,1080 app=0,0,2400,1080 max=0,0,2400,1080 cb=1$'
-  - assert_no_crash:
-      allow_anr: false
+  - assert_no_crash: {}

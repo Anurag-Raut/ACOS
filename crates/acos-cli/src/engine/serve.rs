@@ -3916,6 +3916,16 @@ fn write_screenshot_with_temp_root(
     Ok(())
 }
 
+/// Add the cached pinned PiP snapshot to an observation reply. The key is
+/// present only while a task is pinned, so other replies keep their shape.
+fn attach_pip(session: &ArtSession, result: &mut Value) {
+    if let Some(pip) = session.last_pip() {
+        if let Some(object) = result.as_object_mut() {
+            object.insert("pip".into(), pip.clone());
+        }
+    }
+}
+
 fn observe_tree(
     session: &mut ArtSession,
     artifacts: &Path,
@@ -4000,6 +4010,7 @@ fn observe_tree(
     if let (Some(shot), false) = (result.get_mut("screenshot"), tree.windows.is_empty()) {
         shot["windows"] = json!(tree.windows.len());
     }
+    attach_pip(session, &mut result);
     Ok(result)
 }
 
@@ -4124,6 +4135,7 @@ fn observe(
         if let (Some(shot), false) = (result.get_mut("screenshot"), tree.windows.is_empty()) {
             shot["windows"] = json!(tree.windows.len());
         }
+        attach_pip(session, &mut result);
         return Ok(result);
     }
     // A frame-only observe is a real, fresh host capture.
@@ -4145,6 +4157,7 @@ fn observe(
             "bytes": frame.bytes,
         },
     });
+    attach_pip(session, &mut result);
     // FB2: the capture above *is* the frame this verb answers with, so the
     // screenshot is written from it (never a second capture) and reported with
     // its `display_origin`. No `screenshot` argument keeps the previous shape:
@@ -4964,40 +4977,78 @@ fn assert_needs_fresh_content_settle(bound_settle: Option<&Value>) -> bool {
 /// One round trip instead of "observe_tree then compare in the client". It is
 /// a pass only when the node is found **and** its text matches; anything else is
 /// a structured failure (never a quiet `ok: true`).
-fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value, BackendError> {
-    // P1: an assertion is strict by construction. A caller may pass
-    // `settle:"strict"` (redundant); `settle:"fast"` is rejected rather than
-    // silently ignored, because fast frames may be mid-animation.
-    match args.get("settle").and_then(Value::as_str) {
-        None | Some("strict") => {}
-        Some("fast") => {
-            return Err(BackendError::Failed {
-                code: ErrorCode::InvalidArgument,
-                detail: "acos_assert always uses strict settle: fast frames may be                          mid-animation and can never justify an assertion"
-                    .to_string(),
-            })
+fn validate_assert_settle(args: &Value) -> Result<(), BackendError> {
+    match args.get("settle") {
+        None => Ok(()),
+        Some(Value::String(settle)) if settle == "strict" => Ok(()),
+        Some(Value::String(settle)) if settle == "fast" => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: "acos_assert always uses strict settle: fast frames may be                          mid-animation and can never justify an assertion"
+                .to_string(),
+        }),
+        Some(Value::String(other)) => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: format!(
+                "settle must be \"fast\" or \"strict\" (got {other:?}); assertions only accept strict"
+            ),
+        }),
+        Some(other) => Err(BackendError::Failed {
+            code: ErrorCode::InvalidArgument,
+            detail: format!(
+                "settle must be a string (\"strict\"); assertions only accept strict (got {other})"
+            ),
+        }),
+    }
+}
+
+fn parse_assert_mode_and_expect(args: &Value) -> Result<(String, String), BackendError> {
+    let mode = match args.get("mode") {
+        None => "exact".to_string(),
+        Some(Value::String(mode))
+            if matches!(mode.as_str(), "exact" | "contains" | "regex") =>
+        {
+            mode.clone()
         }
         Some(other) => {
             return Err(BackendError::Failed {
                 code: ErrorCode::InvalidArgument,
                 detail: format!(
-                    "settle must be \"fast\" or \"strict\" (got {other:?}); assertions only accept strict"
+                    "mode must be one of exact, contains, regex (got {other})"
                 ),
             })
         }
-    }
+    };
+    let expect = match args.get("expect").or_else(|| args.get("text")) {
+        Some(Value::String(expect)) => expect.clone(),
+        Some(other) => {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: format!("expect must be a string (got {other})"),
+            })
+        }
+        None => {
+            return Err(BackendError::Failed {
+                code: ErrorCode::InvalidArgument,
+                detail: "acos_assert needs a string `expect` (or `text`) to compare against"
+                    .to_string(),
+            })
+        }
+    };
+    Ok((mode, expect))
+}
+
+fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value, BackendError> {
+    // P1: an assertion is strict by construction. A caller may pass
+    // `settle:"strict"` (redundant); `settle:"fast"` is rejected rather than
+    // silently ignored, because fast frames may be mid-animation.
+    validate_assert_settle(args)?;
     if trust == Trust::Untrusted {
         return Err(BackendError::Failed {
             code: ErrorCode::InsufficientHostEvidence,
             detail: "acos_assert cannot pass on an untrusted run (guest-asserted tree)".to_string(),
         });
     }
-    let mode = args.get("mode").and_then(Value::as_str).unwrap_or("exact");
-    let expect = args
-        .get("expect")
-        .or_else(|| args.get("text"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let (mode, expect) = parse_assert_mode_and_expect(args)?;
     // SE2/SE2b: after a `settle: content` step the ONLY honest evidence is a
     // **new** content settle. The bound settle record is session-sticky (it
     // describes the last tree reply), so serving the cached tree here let an
@@ -5037,9 +5088,9 @@ fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value,
     })?;
     let node = resolve_assert_node(&tree, &selector, &describe)?;
     let actual = node.text.clone();
-    let matched = match (mode, expect.as_deref()) {
-        ("contains", Some(expect)) => actual.contains(expect),
-        ("regex", Some(expect)) => match regex_lite_matches(expect, &actual) {
+    let matched = match mode.as_str() {
+        "contains" => actual.contains(&expect),
+        "regex" => match regex_lite_matches(&expect, &actual) {
             Ok(matched) => matched,
             Err(detail) => {
                 return Err(BackendError::Failed {
@@ -5048,18 +5099,13 @@ fn assert(session: &mut ArtSession, args: &Value, trust: Trust) -> Result<Value,
                 })
             }
         },
-        ("exact" | _, Some(expect)) => actual.trim() == expect,
-        (_, None) => true,
+        _ => actual.trim() == expect,
     };
     if !matched {
         return Err(BackendError::Failed {
             code: ErrorCode::AssertionFailed,
             detail: format!(
-                "assert {} ({}): text {:?} does not match expected {:?}",
-                describe,
-                mode,
-                actual,
-                expect.unwrap_or_default()
+                "assert {describe} ({mode}): text {actual:?} does not match expected {expect:?}"
             ),
         });
     }
@@ -6151,10 +6197,23 @@ fn files_verb(
     allowed_roots: &[PathBuf],
 ) -> Result<Value, BackendError> {
     let op = match args.get("op").and_then(Value::as_str) {
-        Some(op @ ("push" | "pull" | "ls" | "rm" | "read")) => op,
+        Some(
+            op @ ("push"
+            | "pull"
+            | "ls"
+            | "rm"
+            | "read"
+            | "shared_put"
+            | "shared_ls"
+            | "shared_read"
+            | "shared_rm"),
+        ) => op,
         Some(other) => {
             return Err(files_invalid(
-                format!("unknown acos_files op `{other}`; expected push, pull, ls, rm or read"),
+                format!(
+                    "unknown acos_files op `{other}`; expected push, pull, ls, rm, read, shared_put, \
+                     shared_ls, shared_read or shared_rm"
+                ),
                 "op",
                 Some(json!(other)),
             ))
@@ -6165,9 +6224,6 @@ fn files_verb(
         Some(path) => path,
         None => return Err(files_invalid("acos_files needs a string `path`", "path", None)),
     };
-    let path = acos_protocol::AppDataPath::parse(raw_path).map_err(|reason| {
-        files_unsafe_path(reason, "path", allowed_roots)
-    })?;
     let overwrite = match args.get("overwrite") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
@@ -6208,14 +6264,14 @@ fn files_verb(
             ))
         }
     };
-    if matches!(op, "push" | "pull") && host_path.is_none() {
+    if matches!(op, "push" | "pull" | "shared_put") && host_path.is_none() {
         return Err(files_invalid(
             format!("acos_files {op} needs a string `host_path`"),
             "host_path",
             None,
         ));
     }
-    if matches!(op, "ls" | "rm" | "read") && host_path.is_some() {
+    if !matches!(op, "push" | "pull" | "shared_put") && host_path.is_some() {
         return Err(files_invalid(
             format!("acos_files {op} does not take `host_path`"),
             "host_path",
@@ -6228,6 +6284,9 @@ fn files_verb(
         hint: None,
         details: Some(json!({"field": "session_id"})),
     })?;
+    if op.starts_with("shared_") {
+        return files_shared_verb(op, raw_path, host_path, overwrite, data, allowed_roots);
+    }
     let package = session.package();
     if package.is_empty() {
         return Err(BackendError::Protocol {
@@ -6237,6 +6296,9 @@ fn files_verb(
             details: Some(json!({"field": "session_id"})),
         });
     }
+    let path = acos_protocol::AppDataPath::parse(raw_path).map_err(|reason| {
+        files_unsafe_path(reason, "path", allowed_roots)
+    })?;
     let guest_path = format!("/data/app-data/{package}/{}", path.as_str());
     let mut result = json!({
         "op": op,
@@ -6353,6 +6415,142 @@ fn files_verb(
             if let Some(reason) = facts.content_omitted {
                 result["content_omitted"] = json!(reason);
             }
+        }
+        _ => unreachable!(),
+    }
+    Ok(result)
+}
+
+fn parse_shared_path(raw: &str, allow_root: bool) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("shared storage path must not contain NUL".to_string());
+    }
+    if raw.starts_with('/') {
+        return Err(
+            "shared storage path must be relative to the shared storage root (`/storage/emulated/0`)"
+                .to_string(),
+        );
+    }
+    if raw.is_empty() || raw == "." {
+        if allow_root {
+            return Ok(String::new());
+        }
+        return Err("shared storage path must name a file or directory inside the shared volume"
+            .to_string());
+    }
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!(
+                "invalid shared storage path `{raw}`: empty, `.` and `..` components are refused"
+            ));
+        }
+        if part.len() > 255 {
+            return Err(format!(
+                "invalid shared storage path `{raw}`: a component is longer than 255 bytes"
+            ));
+        }
+        parts.push(part);
+    }
+    Ok(parts.join("/"))
+}
+
+fn files_shared_verb(
+    op: &str,
+    raw_path: &str,
+    host_path: Option<&str>,
+    overwrite: bool,
+    app_data: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<Value, BackendError> {
+    let rel = parse_shared_path(raw_path, op == "shared_ls")
+        .map_err(|reason| files_unsafe_path(reason, "path", allowed_roots))?;
+    let guest_path = if rel.is_empty() {
+        acos_services::shared_storage::GUEST_ROOT.to_string()
+    } else {
+        format!(
+            "{}/{}",
+            acos_services::shared_storage::GUEST_ROOT,
+            rel
+        )
+    };
+    let mut result = json!({
+        "op": op,
+        "scope": "shared",
+        "path": rel,
+        "guest_path": guest_path,
+    });
+    match op {
+        "shared_put" => {
+            let raw_host = host_path.expect("checked");
+            let canonical = acos_mcp::safety::validate_path(raw_host, allowed_roots).map_err(
+                |reason| {
+                    files_unsafe_path(
+                        format!("refusing host_path `{raw_host}`: {reason}"),
+                        "host_path",
+                        allowed_roots,
+                    )
+                },
+            )?;
+            if !canonical.is_file() {
+                return Err(files_invalid(
+                    format!("host_path `{raw_host}` is not a regular file"),
+                    "host_path",
+                    Some(json!(raw_host)),
+                ));
+            }
+            let facts = crate::engine::app_files::shared_put(
+                app_data,
+                &rel,
+                &canonical,
+                overwrite,
+            )
+            .map_err(|error| files_io(error, op, raw_path))?;
+            result["bytes"] = json!(facts.bytes);
+            result["sha256"] = json!(facts.sha256);
+            result["mode"] = json!(format!("{:04o}", facts.mode));
+            result["overwritten"] = json!(facts.overwritten);
+            result["overwrite"] = json!(overwrite);
+        }
+        "shared_ls" => {
+            let entries = crate::engine::app_files::shared_list(app_data, &rel)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            let count = entries.len();
+            let rows: Vec<Value> = entries
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "name": entry.name,
+                        "kind": entry.kind,
+                        "bytes": entry.bytes,
+                        "mode": format!("{:04o}", entry.mode),
+                    })
+                })
+                .collect();
+            result["entries"] = json!(rows);
+            result["count"] = json!(count);
+        }
+        "shared_read" => {
+            let facts = crate::engine::app_files::shared_read(app_data, &rel)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            result["bytes"] = json!(facts.bytes);
+            result["sha256"] = json!(facts.sha256);
+            result["mode"] = json!(format!("{:04o}", facts.mode));
+            result["content_inline_cap"] = json!(crate::engine::app_files::READ_INLINE_CAP);
+            match facts.content {
+                Some(content) => result["content"] = json!(content),
+                None => result["content"] = Value::Null,
+            }
+            if let Some(reason) = facts.content_omitted {
+                result["content_omitted"] = json!(reason);
+            }
+        }
+        "shared_rm" => {
+            let facts = crate::engine::app_files::shared_remove(app_data, &rel)
+                .map_err(|error| files_io(error, op, raw_path))?;
+            result["removed"] = json!(true);
+            result["kind"] = json!(facts.kind);
+            result["bytes"] = json!(facts.bytes);
         }
         _ => unreachable!(),
     }
@@ -6574,6 +6772,7 @@ fn attach_observation(
             json!({"tree": true, "png": false, "round_trip": "same-acos-art-reply"}),
         );
     }
+    attach_pip(session, result);
     Ok(())
 }
 
