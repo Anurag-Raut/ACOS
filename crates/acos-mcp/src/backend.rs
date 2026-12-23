@@ -701,6 +701,74 @@ impl CliBackend {
         envelope_from_captured(&captured, request_id, CommandName::Verify, ctx)
     }
 
+    /// Run `acos test --json` for the `acos_test` server tool.
+    pub fn call_test(&self, request_id: &str, args: &Value, ctx: &CallContext) -> Envelope {
+        let Some(binary) = self.resolved_binary() else {
+            return Envelope::failure(
+                request_id,
+                command_backend(CommandName::Verify),
+                Fidelity::NativeRuntime,
+                ProtocolError::new(
+                    ErrorCode::UnsupportedBackend,
+                    "no `acos` binary found, so `acos test` cannot run",
+                )
+                .with_hint("Set ACOS_BIN to the built `acos` binary."),
+                Metrics::wall_ms(0),
+            );
+        };
+        if args.get("test_apk").and_then(Value::as_str).is_none() {
+            return invalid_argument(request_id, "test_apk", "missing required string `test_apk`");
+        }
+        let mut argv = vec!["test".to_string(), "--json".to_string()];
+        for (field, flag) in [
+            ("test_apk", "--test"),
+            ("apk", "--app"),
+            ("artifacts", "--artifacts"),
+        ] {
+            let Some(path) = args.get(field).and_then(Value::as_str) else {
+                continue;
+            };
+            match safety::validate_path(path, &ctx.allowed_roots) {
+                Ok(valid) => argv.extend([flag.to_string(), valid.display().to_string()]),
+                Err(reason) => return unsafe_path(request_id, path, &reason, &ctx.allowed_roots),
+            }
+        }
+        if args.get("artifacts").is_none() {
+            let dir = ctx.artifacts_dir.join(format!("test-{request_id}"));
+            argv.extend(["--artifacts".to_string(), dir.display().to_string()]);
+        }
+        for (field, flag) in [("runner", "--runner"), ("animations", "--animations")] {
+            if let Some(value) = args.get(field).and_then(Value::as_str) {
+                argv.extend([flag.to_string(), value.to_string()]);
+            }
+        }
+        if let Some(extra) = args.get("args").and_then(Value::as_object) {
+            for (key, value) in extra {
+                let Some(value) = value.as_str() else {
+                    return invalid_argument(request_id, "args", "each value must be a string");
+                };
+                argv.extend(["-e".to_string(), key.clone(), value.to_string()]);
+            }
+        }
+        // The run must end before the call does, so the report reaches the
+        // caller instead of a killed child.
+        let left = ctx
+            .deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs()
+            .saturating_sub(20)
+            .max(1);
+        let limit = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .map_or(left, |wanted| wanted.min(left));
+        argv.extend(["--timeout".to_string(), limit.to_string()]);
+        match run_child(&binary, &argv, &self.config.extra_env, ctx) {
+            Ok(captured) => envelope_from_captured(&captured, request_id, CommandName::Verify, ctx),
+            Err(err) => run_error_envelope(request_id, CommandName::Verify, err, ctx),
+        }
+    }
+
     /// Run `acos doctor --json` for the `acos_doctor` server tool.
     ///
     /// The report is the raw `acos doctor --json` object, not an ACOS envelope.
@@ -864,10 +932,10 @@ impl Backend for CliBackend {
         }
     }
 
-    /// The bare CLI backend still serves `acos_doctor`: it delegates to
-    /// `acos doctor --json` and holds no session state.
+    /// The bare CLI backend still serves `acos_doctor` and `acos_test`: they
+    /// run `acos doctor` / `acos test` and hold no session state.
     fn session_call(&self, name: &str, args: &Value, ctx: &CallContext) -> Option<Envelope> {
-        if name != "acos_doctor" {
+        if name != "acos_doctor" && name != "acos_test" {
             return None;
         }
         let request_id = args
@@ -875,7 +943,10 @@ impl Backend for CliBackend {
             .and_then(Value::as_str)
             .unwrap_or("req_mcp")
             .to_string();
-        Some(self.call_doctor(&request_id, args, ctx))
+        Some(match name {
+            "acos_test" => self.call_test(&request_id, args, ctx),
+            _ => self.call_doctor(&request_id, args, ctx),
+        })
     }
 }
 

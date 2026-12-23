@@ -3977,3 +3977,77 @@
             .iter()
             .any(|d| d.target == acos_parcel::BinderId(0x721)));
     }
+
+    fn shell_state() -> AmsState {
+        let mut state = AmsState::new();
+        let mut db = db_with_fixture();
+        let activity = |class: &str, exported: bool| DeclaredComponent {
+            package: "dev.acos.fixtures.svcprovider".into(),
+            class: format!("dev.acos.fixtures.svcprovider.{class}"),
+            exported,
+            launch_mode: 0,
+            filters: vec![],
+            permission: None,
+        };
+        db.packages[0].activities.extend([
+            activity("Detail", true),
+            activity("Private", false),
+            activity("Off", true),
+        ]);
+        db.packages[0]
+            .disabled
+            .insert("dev.acos.fixtures.svcprovider.Off".into());
+        state.manifests = db;
+        state
+    }
+
+    fn shell_start(
+        state: &mut AmsState,
+        class: &str,
+        data: Option<&str>,
+    ) -> std::result::Result<ShellStartOutcome, ShellStartError> {
+        let mut intent = IntentFacts::explicit(
+            "dev.acos.fixtures.svcprovider",
+            format!("dev.acos.fixtures.svcprovider.{class}"),
+        );
+        intent.data = data.map(str::to_string);
+        state.start_activity_from_shell(&intent).expect("no service error")
+    }
+
+    #[test]
+    fn a_shell_start_tells_a_new_activity_from_a_task_brought_to_front() {
+        let mut state = shell_state();
+        let first = shell_start(&mut state, "MainActivity", None).expect("start");
+        assert_eq!(first.start_result, START_SUCCESS);
+        let again = shell_start(&mut state, "MainActivity", None).expect("again");
+        assert_eq!(again.start_result, START_TASK_TO_FRONT);
+        assert!(state.pending_resumes.is_empty(), "the front task is already resumed");
+        let detail = shell_start(&mut state, "Detail", None).expect("detail");
+        assert_eq!(detail.start_result, START_SUCCESS);
+        let link = shell_start(&mut state, "MainActivity", Some("acos://x")).expect("link");
+        assert_eq!(link.start_result, START_SUCCESS);
+        assert_eq!(state.tasks.len(), 1, "one affinity, one task");
+        assert_eq!(state.take_pending_launches().len(), 3);
+    }
+
+    #[test]
+    fn a_shell_start_refuses_missing_disabled_private_and_unresolved_targets() {
+        let mut state = shell_state();
+        for class in ["Missing", "Off"] {
+            assert!(matches!(
+                shell_start(&mut state, class, None),
+                Err(ShellStartError::NoSuchClass { .. })
+            ));
+        }
+        assert!(matches!(
+            shell_start(&mut state, "Private", None),
+            Err(ShellStartError::NotExported { .. })
+        ));
+        assert_eq!(
+            state
+                .start_activity_from_shell(&IntentFacts::action("com.example.NOPE"))
+                .expect("no service error"),
+            Err(ShellStartError::Unresolved)
+        );
+        assert!(state.take_pending_launches().is_empty());
+    }

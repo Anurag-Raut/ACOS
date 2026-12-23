@@ -415,13 +415,40 @@ pub struct LaunchIntent {
     /// `Intent.putExtra` values, typed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extras: BTreeMap<String, ExtraValue>,
+    /// `Intent.setType`: the explicit MIME type (`am start -t`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// `Intent.setPackage`: resolve only inside this package (`am start -p`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// `Intent.setComponent` as `package/fully.qualified.Class` (`am start -n`).
+    /// Absent starts the manifest's launcher activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    /// `Intent.addCategory`, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    /// Extra `Intent` flags. A session launch always adds `NEW_TASK`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub flags: i32,
+}
+
+fn is_zero(flags: &i32) -> bool {
+    *flags == 0
 }
 
 impl LaunchIntent {
     /// `true` when the caller declared nothing (today's manifest launch).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.action.is_none() && self.data.is_none() && self.extras.is_empty()
+        *self == Self::default()
+    }
+
+    /// [`Self::component`] as `(package, class)`; `None` when it is absent or has
+    /// no `/`.
+    #[must_use]
+    pub fn component_parts(&self) -> Option<(&str, &str)> {
+        self.component.as_deref()?.split_once('/')
     }
 
     /// The first extra whose type the launcher cannot carry, as

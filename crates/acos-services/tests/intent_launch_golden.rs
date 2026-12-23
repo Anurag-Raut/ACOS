@@ -43,6 +43,7 @@ fn launch_intent() -> LaunchIntent {
                 ExtraValue::StringArray(vec!["alpha".to_string(), "beta".to_string()]),
             ),
         ]),
+        ..LaunchIntent::default()
     }
 }
 
@@ -142,6 +143,7 @@ fn a_parcelable_extra_is_a_structured_refusal() {
             "device".to_string(),
             ExtraValue::Parcelable("android.os.Bundle".to_string()),
         )]),
+        ..LaunchIntent::default()
     };
     let error = ctx::encode_launch_intent(PACKAGE, ACTIVITY, &intent)
         .expect_err("a Parcelable extra is refused");
@@ -177,4 +179,28 @@ fn the_stock_launch_intent_keeps_main_and_the_launcher_category() {
             vec![Value::Str(Some(PACKAGE.to_string())), Value::Str(Some(ACTIVITY.to_string()))]
         ))
     );
+}
+
+#[test]
+fn a_named_component_keeps_a_null_action_and_adds_its_own_fields() {
+    let explicit = LaunchIntent {
+        component: Some(format!("{PACKAGE}/{ACTIVITY}")),
+        mime_type: Some("text/plain".to_string()),
+        categories: vec!["dev.acos.CATEGORY".to_string()],
+        flags: 0x2000_0000,
+        ..LaunchIntent::default()
+    };
+    let expected = ctx::intent_payload_with_data(
+        None,
+        None,
+        Some("text/plain"),
+        0x3000_0000,
+        None,
+        Some((PACKAGE, ACTIVITY)),
+        &explicit.categories,
+        None,
+    );
+    assert_eq!(ctx::launch_intent(PACKAGE, ACTIVITY, &explicit).expect("intent"), expected);
+    let stock = ctx::launch_intent(PACKAGE, ACTIVITY, &LaunchIntent::default()).expect("stock");
+    assert_ne!(stock, expected);
 }

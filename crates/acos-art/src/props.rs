@@ -580,6 +580,11 @@ impl Props {
         self.entries.get(key).map(String::as_str)
     }
 
+    /// Every property, by name.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries.iter().map(|(key, value)| (key.as_str(), value.as_str()))
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

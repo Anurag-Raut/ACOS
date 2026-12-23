@@ -45,6 +45,11 @@ USAGE:
                                             # session (repeatable)
                      # `ACOSLAUNCH_INTENT` carries the same Intent as one JSON
                      # object (the engine's spelling).
+  acos-art instrument --test FILE [--app FILE] [--runner COMPONENT]
+                     [--instrument-arg KEY=VALUE]... [--out DIR] [--raw]
+                     # `am instrument -w`: run the test APK's own runner.
+                     # Takes the display, --animations, --theme, --service and
+                     # --extra-apk options of `launch`. --json prints the report.
   acos-art session --apk FILE [--out DIR] [--package PKG] [--activity CLASS]
                      [--width PX] [--panel-height PX] [--status-inset PX]
                      [--nav-inset PX] [--density DPI] [--session-id ID]
@@ -136,6 +141,11 @@ fn real_main() -> Result<ExitCode> {
     let mut expected: Option<PathBuf> = None;
     let mut apk: Option<PathBuf> = None;
     let mut until = "application-created".to_string();
+    let mut app_apk: Option<PathBuf> = None;
+    let mut test_apk: Option<PathBuf> = None;
+    let mut runner: Option<String> = None;
+    let mut instrument_args: Vec<(String, String)> = Vec::new();
+    let mut raw = false;
     let mut animations = acos_art::launch::Animations::On;
     let mut theme = std::env::var("ACOSLAUNCH_THEME").unwrap_or_else(|_| "light".to_string());
     let mut extra_apks: Vec<PathBuf> = Vec::new();
@@ -218,6 +228,17 @@ fn real_main() -> Result<ExitCode> {
             "--out" => out = Some(PathBuf::from(next(&mut i)?)),
             "--apk" => apk = Some(PathBuf::from(next(&mut i)?)),
             "--until" => until = next(&mut i)?,
+            "--app" => app_apk = Some(PathBuf::from(next(&mut i)?)),
+            "--test" => test_apk = Some(PathBuf::from(next(&mut i)?)),
+            "--runner" => runner = Some(next(&mut i)?),
+            "--instrument-arg" => {
+                let pair = next(&mut i)?;
+                let (key, value) = pair.split_once('=').ok_or_else(|| {
+                    Error::Layout(format!("--instrument-arg {pair}: expected KEY=VALUE"))
+                })?;
+                instrument_args.push((key.to_string(), value.to_string()));
+            }
+            "--raw" => raw = true,
             "--animations" => {
                 let value = next(&mut i)?;
                 animations = acos_art::launch::Animations::parse(&value).map_err(Error::Layout)?;
@@ -471,10 +492,48 @@ fn real_main() -> Result<ExitCode> {
                 extra_apks,
                 intent,
                 idle_kill_secs,
+                instrumentation: None,
             };
             let res = acos_art::launch::launch(&root, &opts)?;
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
             Ok(if res.outcome == acos_art::Outcome::Ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+        "instrument" => {
+            let test = test_apk
+                .ok_or_else(|| Error::Layout("instrument needs --test FILE".into()))?;
+            let opts = acos_art::instrument::InstrumentOpts {
+                app: app_apk,
+                test,
+                runner,
+                args: instrument_args,
+                out: out.unwrap_or_else(|| PathBuf::from("out/acos-test")),
+                launch: acos_art::launch::LaunchOpts {
+                    timeout: Duration::from_secs(timeout),
+                    width: size.0,
+                    panel_height,
+                    density_dpi: size.2,
+                    status_inset,
+                    nav_inset,
+                    insets,
+                    animations,
+                    theme,
+                    services,
+                    extra_apks,
+                    idle_kill_secs,
+                    ..acos_art::launch::LaunchOpts::default()
+                },
+            };
+            let report = acos_art::instrument::instrument(&root, &opts)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                print!("{}", if raw { &report.raw } else { &report.pretty });
+            }
+            Ok(if report.passed {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

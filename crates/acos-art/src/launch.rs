@@ -96,7 +96,8 @@ impl Animations {
 pub struct LaunchOpts {
     /// Host path of the APK.
     pub apk: PathBuf,
-    /// Stop point: `application-created` or `activity-resumed`.
+    /// Stop point: `application-created`, `activity-resumed`, or
+    /// `instrumentation` (with [`Self::instrumentation`]).
     pub until: String,
     /// Output directory for the result + marker.
     pub out: Option<PathBuf>,
@@ -142,6 +143,20 @@ pub struct LaunchOpts {
     /// its `ProcessRecord` and window sessions go, and the next intent spawns it
     /// again. `0` disables it. `--idle-kill-seconds`, default 30.
     pub idle_kill_secs: u64,
+    /// The `am instrument` run this launch serves (`until` is
+    /// `instrumentation`). `None` creates no node and no guest class.
+    pub instrumentation: Option<InstrumentationLaunch>,
+}
+
+/// What [`crate::instrument`] gives to the launch of an instrumented process.
+#[derive(Debug, Clone)]
+pub struct InstrumentationLaunch {
+    /// `package/class` of the runner.
+    pub component: String,
+    /// The `-e KEY VALUE` pairs.
+    pub args: Vec<(String, String)>,
+    /// The shared run state: the watcher writes it, the launch loop reads it.
+    pub run: acos_services::instrumentation::Instrumentation,
 }
 
 impl Default for LaunchOpts {
@@ -163,6 +178,7 @@ impl Default for LaunchOpts {
             extra_apks: Vec::new(),
             intent: acos_protocol::LaunchIntent::default(),
             idle_kill_secs: 30,
+            instrumentation: None,
         }
     }
 }
@@ -525,7 +541,14 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     if !opts.apk.is_file() {
         return Err(Error::Layout(format!("no APK at {}", opts.apk.display())));
     }
-    if opts.until != "application-created" && opts.until != "activity-resumed" {
+    let instrumented = opts.until == "instrumentation";
+    if instrumented != opts.instrumentation.is_some() {
+        return Err(Error::Layout(
+            "launch --until instrumentation needs an instrumentation run: use `acos-art instrument`"
+                .into(),
+        ));
+    }
+    if !instrumented && opts.until != "application-created" && opts.until != "activity-resumed" {
         return Err(Error::Layout(format!(
             "launch --until {} is not implemented (application-created, activity-resumed)",
             opts.until
@@ -540,7 +563,7 @@ pub fn launch(root: &ArtRoot, opts: &LaunchOpts) -> Result<LaunchResult> {
     crate::stage("linkerconfig");
     root.ensure_classpath_env(false)?;
     crate::stage("classpath");
-    // Guest dex (contains AppMain, LaunchMain and LaunchMain$Instr), the
+    // Guest dex (contains AppMain and LaunchMain), the
     // substrate JNI shim and the mini-root shim.
     let _guest = build_launch_guest(root)?;
     crate::stage("guest-dex");
@@ -1261,7 +1284,7 @@ fn build_secondary_spec(
         Some(uid) => acos_services::pms::PmsState::from_apk_with_uid(&extra.staged, uid).ok(),
         None => acos_services::pms::PmsState::from_apk(&extra.staged).ok(),
     };
-    let launcher = apk_launcher_activity(&extra.staged).ok();
+    let launcher = apk_launcher_activity(&extra.staged, &acos_protocol::LaunchIntent::default()).ok();
     let labels = acos_services::pms::manifest_labels(&extra.staged).ok();
     let run_root = run_root_base.join("secondary").join(format!("tag-{tag}"));
     let out_dir = out_base.join(format!("process-{tag}"));
@@ -2640,9 +2663,12 @@ pub(crate) fn launch_session(
                 "acos-art: launch: the activity service did not take the primary package {package}"
             );
         }
-        if let Ok(l) = acos_services::manifest_resolve::launcher_activity(&opts.apk) {
-            let cls = l.target.unwrap_or(l.component);
-            let _ = host.seed_primary_activity(&package, &cls);
+        // An instrumented process starts with no activity: the test launches it.
+        if opts.instrumentation.is_none() {
+            if let Ok(l) = acos_services::manifest_resolve::launch_activity(&opts.apk, &opts.intent) {
+                let cls = l.target.unwrap_or(l.component);
+                let _ = host.seed_primary_activity(&package, &cls);
+            }
         }
         // K3d: the PMS publishes the APK path the **guest** can open
         // (`/data/app/<name>.apk`, read-only bound by the sandbox), not the host
@@ -2777,6 +2803,10 @@ pub(crate) fn launch_session(
     };
     let (orientation_tx, orientation_rx) = mpsc::sync_channel::<()>(1);
     let listeners_for_peer = authorized_listeners.clone();
+    let instrumentation_for_peer = opts
+        .instrumentation
+        .as_ref()
+        .map(|launch| (launch.run.clone(), live.input.clone()));
     let peer_thread = std::thread::spawn(move || {
         let summary = (|| -> std::io::Result<PeerSummary> {
             // The real ServiceHost, with its package manager pointed at the APK
@@ -2785,6 +2815,9 @@ pub(crate) fn launch_session(
             // hello-views fixture (and never a fabricated null).
             let mut peer = Peer::with_host(peer_host, Some(peer_log));
             peer.set_enforce_authorized_processes(true);
+            if let Some((run, input)) = instrumentation_for_peer {
+                peer.set_instrumentation(run, input);
+            }
             let mut peer_registry = peer_registry;
             // MPROC2 step 3a + ADR-0029 item 4 in one loop: the session serves N
             // tagged driver connections (one per app process) and the launcher's
@@ -2979,7 +3012,7 @@ pub(crate) fn launch_session(
 
     // --- guest -------------------------------------------------------------
     let launcher = if opts.until == "activity-resumed" {
-        Some(apk_launcher_activity(&opts.apk)?)
+        Some(apk_launcher_activity(&opts.apk, &opts.intent)?)
     } else {
         None
     };
@@ -3283,7 +3316,7 @@ pub(crate) fn launch_session(
         screen_layout: acos_services::wms::REFERENCE_SCREEN_LAYOUT.max(0) as u32,
         animations: opts.animations.as_str(),
         theme,
-        live_probe: interactive,
+        live_probe: interactive || opts.instrumentation.is_some(),
         session_apks: std::iter::once((apk.clone(), guest_apk.clone()))
             .chain(extras.iter().map(|e| (e.staged.clone(), e.guest_path.clone())))
             .collect(),
@@ -3307,7 +3340,7 @@ pub(crate) fn launch_session(
         run.path().to_path_buf(),
         out.clone(),
     );
-    if !interactive && !secondary_pool.specs.is_empty() {
+    if !interactive && opts.instrumentation.is_none() && !secondary_pool.specs.is_empty() {
         eprintln!(
             "acos-art: launch: {} secondary package(s) installed; a non-interactive session has \
              no spawn loop, so no secondary process can be started in it",
@@ -3523,7 +3556,8 @@ pub(crate) fn launch_session(
     // above. The staged file is a byte copy of it made earlier in this launch, so
     // the facts are the same, and the cached facts answer without another open of
     // a fresh per-run path (a cache miss that opened the APK on every launch).
-    let launcher = acos_services::manifest_resolve::launcher_activity(&opts.apk).ok();
+    let launcher =
+        acos_services::manifest_resolve::launch_activity(&opts.apk, &opts.intent).ok();
     let config_changes = launcher.as_ref().map_or(0, |l| l.config_changes);
     sb.env("ACOSLAUNCH_CONFIG_CHANGES", &config_changes.to_string());
     let activity_config_changes = launcher
@@ -3715,6 +3749,15 @@ pub(crate) fn launch_session(
     // device; ACOS's WMS runs no transition animations, so there is nothing to
     // scale beyond the app-side animator scale.
     sb.env("ACOS_ANIMATIONS", opts.animations.as_str());
+    if let Some(launch) = &opts.instrumentation {
+        let args: Vec<String> = launch
+            .args
+            .iter()
+            .map(|(key, value)| format!("{}=s{}", meta_spec_escape(key), meta_spec_escape(value)))
+            .collect();
+        sb.env("ACOSLAUNCH_INSTRUMENTATION", &launch.component);
+        sb.env("ACOSLAUNCH_INSTRUMENTATION_ARGS", &args.join(";"));
+    }
     sb.env("ACOSLAUNCH_THEME", theme);
     // K5 / K4 / ADR-0029 `security.keystore`: `real` enables the software
     // AndroidKeyStore JCA provider eagerly (`ACOS_ART_KEYSTORE=on`); explicit
@@ -4028,6 +4071,26 @@ pub(crate) fn launch_session(
                     return Err(Error::Io(e));
                 }
             }
+            if let Some(launch) = &opts.instrumentation {
+                // The test APK's own activities (ActivityScenario's
+                // `EmptyActivity`) run in that package's process.
+                while let Ok(request) = spawn_rx.try_recv() {
+                    secondary_pool.spawn(&request, &probe_state, Arc::clone(&live.compositor));
+                }
+                for record in secondary_pool.reap(&probe_state) {
+                    eprintln!("acos-art: launch: secondary process ended: {record}");
+                }
+                // AOSP: `finishInstrumentationLocked` force-stops the target.
+                if launch.run.finished() {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    cgroup.kill();
+                    interactive_clean = true;
+                    break child.wait().ok();
+                }
+            }
             if let Some(d) = &dog {
                 if d.trip().is_some() {
                     let _ = child.wait();
@@ -4208,7 +4271,7 @@ pub(crate) fn launch_session(
         };
     // A session that reached `ready` and was closed by its caller has done what
     // it was asked: the process ending there is the session's own teardown.
-    if interactive_clean && activity_resumed {
+    if interactive_clean && (activity_resumed || opts.instrumentation.is_some()) {
         outcome = Outcome::Ok;
         code = None;
     }
@@ -5502,6 +5565,7 @@ fn write_final_logd(out: &Path, logs: &[crate::LogEntry], dropped: u64) {
             "tag": entry.tag,
             "message": entry.message,
             "ts_ms": entry.ts_ms,
+            "pid": entry.pid,
         });
         let _ = writeln!(writer, "{line}");
     }
@@ -7512,32 +7576,37 @@ fn session_ctl(
         .get("args")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
-    if op == "open_url" {
-        let Some(url) = args
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-        else {
-            return serde_json::json!({
-                "ok": false, "cmd": "ctl", "module": module, "op": op,
-                "code": "BAD_REQUEST",
-                "error": "intents.open_url requires a non-empty string `url`",
+    if matches!(op, "open_url" | "start_activity" | "broadcast") {
+        let forward = if op == "open_url" {
+            let Some(url) = args
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            else {
+                return serde_json::json!({
+                    "ok": false, "cmd": "ctl", "module": module, "op": op,
+                    "code": "BAD_REQUEST",
+                    "error": "intents.open_url requires a non-empty string `url`",
+                });
+            };
+            let mut forward = serde_json::json!({
+                "op": "open_url",
+                "url": url,
             });
+            if let Some(pkg) = args.get("package").and_then(serde_json::Value::as_str) {
+                forward["package"] = serde_json::json!(pkg);
+            }
+            if let Some(mime) = args.get("mime_type").and_then(serde_json::Value::as_str) {
+                forward["mime_type"] = serde_json::json!(mime);
+            }
+            if let Some(flags) = args.get("flags") {
+                forward["flags"] = flags.clone();
+            }
+            forward
+        } else {
+            serde_json::json!({"op": op, "intent": args.get("intent")})
         };
-        let mut forward = serde_json::json!({
-            "op": "open_url",
-            "url": url,
-        });
-        if let Some(pkg) = args.get("package").and_then(serde_json::Value::as_str) {
-            forward["package"] = serde_json::json!(pkg);
-        }
-        if let Some(mime) = args.get("mime_type").and_then(serde_json::Value::as_str) {
-            forward["mime_type"] = serde_json::json!(mime);
-        }
-        if let Some(flags) = args.get("flags") {
-            forward["flags"] = flags.clone();
-        }
         let g0 = latest_generation(live);
         return match control.submit(forward, Duration::from_secs(10)) {
             Some(ServiceControlReply { mut reply, .. }) => {
@@ -7553,7 +7622,7 @@ fn session_ctl(
                     );
                     let deadline = Instant::now() + frame_wait.min(Duration::from_secs(3));
                     let mut frame_advanced = false;
-                    while Instant::now() < deadline {
+                    while op != "broadcast" && Instant::now() < deadline {
                         drain_pending_spawns(
                             Some((pending_spawns, secondary)),
                             probe_state,
@@ -7584,7 +7653,7 @@ fn session_ctl(
             None => serde_json::json!({
                 "ok": false, "cmd": "ctl", "module": module, "op": op,
                 "code": "TIMEOUT",
-                "error": "timed out waiting for the binder peer to resolve open_url",
+                "error": format!("timed out waiting for the binder peer to run {op}"),
             }),
         };
     }
@@ -15365,6 +15434,16 @@ fn interactive_serve(
                     "png": capture.path.display().to_string(),
                 }));
             }
+            "logs" if request.get("since").is_some() => {
+                let since = request["since"].as_u64().unwrap_or(0);
+                let (entries, stats) = logd.since(since);
+                protocol_write(&serde_json::json!({
+                    "ok": true, "cmd": "logs",
+                    "total": stats.total,
+                    "dropped": stats.dropped,
+                    "entries": entries,
+                }));
+            }
             "logs" => {
                 // W22: the guest's own logd sink, snapshotted live. The CLI maps
                 // an entry's absolute ordinal to `LogRecord.seq`; entries are
@@ -16422,6 +16501,53 @@ fn service_request(
                 Err(error) => Err(error),
             }
         }
+        "activity_stack" => peer.host_mut().activity_stack().map(|tasks| {
+            serde_json::json!({"tasks": tasks.iter().map(|(id, activities)| {
+                serde_json::json!({"id": id, "activities": activities})
+            }).collect::<Vec<_>>()})
+        }),
+        "shell_settings" => {
+            let text = |key: &str| request.get(key).and_then(|v| v.as_str());
+            peer.host_mut()
+                .shell_settings(
+                    text("verb").unwrap_or(""),
+                    text("namespace").unwrap_or(""),
+                    text("key").unwrap_or(""),
+                    text("value"),
+                )
+                .map(|value| serde_json::json!({"value": value}))
+        }
+        "start_activity" | "broadcast" => {
+            let intent = match shell_intent(request.get("intent")) {
+                Ok(intent) => intent,
+                Err(error) => {
+                    return serde_json::json!({
+                        "ok": false, "cmd": "services", "op": op, "code": "BAD_REQUEST",
+                        "error": error,
+                    });
+                }
+            };
+            if op == "broadcast" {
+                peer.host_mut().broadcast_from_shell(&intent).map(|(matched, queued, skipped)| {
+                    serde_json::json!({"matched": matched, "queued": queued, "skipped": skipped})
+                })
+            } else {
+                match peer.host_mut().start_activity_from_shell(&intent) {
+                    Ok(Ok(started)) => Ok(serde_json::json!({
+                        "package": started.package,
+                        "class": started.class,
+                        "start_result": started.start_result,
+                    })),
+                    Ok(Err(refused)) => {
+                        return serde_json::json!({
+                            "ok": false, "cmd": "services", "op": op, "code": "START_NOT_FOUND",
+                            "error": format!("the running session cannot start this intent: {refused:?}"),
+                        });
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
         // METRO5: React Native's reload receiver (`DevSupportManagerBase`
         // registers `<package>.RELOAD_APP_ACTION`), delivered as a broadcast
         // the session's own activity manager originates — what `adb shell am
@@ -16644,6 +16770,19 @@ fn open_url_flags(value: Option<&serde_json::Value>) -> std::result::Result<i32,
             .as_i64()
             .and_then(|v| i32::try_from(v).ok())
             .ok_or_else(|| format!("open_url `flags` must be a 32-bit integer, got {value}")),
+    }
+}
+
+/// The `LaunchIntent` of an `am` control op, as the activity manager's facts.
+fn shell_intent(
+    value: Option<&serde_json::Value>,
+) -> std::result::Result<acos_services::ams::IntentFacts, String> {
+    let intent: acos_protocol::LaunchIntent =
+        serde_json::from_value(value.cloned().unwrap_or(serde_json::Value::Null))
+            .map_err(|e| format!("`intent` is not a launch intent: {e}"))?;
+    match intent.unsupported_detail() {
+        Some(detail) => Err(detail),
+        None => Ok((&intent).into()),
     }
 }
 
@@ -16998,8 +17137,11 @@ fn ndk_clang() -> Result<PathBuf> {
 
 /// The APK's launcher component, from the parsed manifest (`PackageParser`
 /// rules: `<activity>` or `<activity-alias>` with MAIN/LAUNCHER).
-fn apk_launcher_activity(apk: &Path) -> Result<acos_services::manifest_resolve::LauncherActivity> {
-    acos_services::manifest_resolve::launcher_activity(apk).map_err(|e| {
+fn apk_launcher_activity(
+    apk: &Path,
+    intent: &acos_protocol::LaunchIntent,
+) -> Result<acos_services::manifest_resolve::LauncherActivity> {
+    acos_services::manifest_resolve::launch_activity(apk, intent).map_err(|e| {
         Error::Tool(format!(
             "{}: {} ({}; resolved from AndroidManifest.xml, not aapt2 badging)",
             apk.display(),
