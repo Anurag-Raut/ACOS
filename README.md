@@ -124,6 +124,7 @@ cd ACOS
 tools/fetch/extract-bootclasspath.sh
 tools/fetch/art-sysroot.sh
 tools/release/install.sh --prefix ~/.local --register-mcp
+export PATH="$HOME/.local/bin:$PATH"
 acos doctor
 ```
 
@@ -167,6 +168,8 @@ steps:
 ```
 
 ```bash
+# build the fixture APK this scenario uses (fresh clones have no fixtures/build)
+ACOS_APP_ONLY="counter" tools/build/build-apps.sh
 acos verify scenarios/counter.yaml --artifacts out/counter --json
 ```
 
@@ -180,9 +183,9 @@ Start a persistent real-ART Session in the background daemon, inspect the UI tre
 acos launch fixtures/build/apps/counter.apk --engine art --keep --json
 acos observe --tree --json
 acos tap --id inc --json
-acos observe --screenshot out/after-tap.png --json
-acos logs --tag AcosCounter --json
-acos view
+acos observe --screenshot "$PWD/out/after-tap.png" --json
+acos logs --tag AcosCounter --min-priority I --json
+acos view                       # Ctrl+C to stop viewing
 acos session destroy --json
 ```
 

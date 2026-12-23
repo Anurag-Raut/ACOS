@@ -91,6 +91,9 @@ tools/release/install.sh --prefix ~/.local --from-target target
 # reuse binaries already built in <dir>/release
 ```
 
+The installer writes the `acos` and `acos-mcp` wrappers to `<prefix>/bin`; add
+that directory to `PATH` to call them by name.
+
 Options: `--prefix DIR` (default `$ACOS_PREFIX`, else `~/.local`), `--version V`
 (default: workspace version in `Cargo.toml`), `--from-target DIR`, `--pasta PATH`, `--force`,
 `--register-mcp`, `--strip`, `--symbols-dir DIR`, `--no-boot-image`. It prints the install size and the next steps. The installer needs
