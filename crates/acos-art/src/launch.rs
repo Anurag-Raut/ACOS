@@ -8718,6 +8718,31 @@ enum SettleEnd {
     Unsupported(serde_json::Value),
 }
 
+fn strict_event_timeout(
+    generation: u64,
+    probe_seq: u64,
+    first_change_ms: Option<u64>,
+    reason: String,
+    pixels_changed: Option<bool>,
+) -> SettleEnd {
+    SettleEnd::Timeout {
+        generation,
+        probe_seq,
+        timing: SettleTiming {
+            mode: SettleMode::Strict,
+            first_change_ms,
+            frame_ms: None,
+            state_changed: None,
+            bound: "timeout",
+            rule: Some("event"),
+            reason: Some(reason),
+            pixels_changed,
+            task_finished: false,
+            window_reshown: None,
+        },
+    }
+}
+
 /// Whether a swipe starts in the display's top gesture edge and pulls down far
 /// enough to open the notification shade.
 fn is_shade_pull_down(display: &acos_wm::DisplaySpec, from: (f32, f32), to: (f32, f32)) -> bool {
@@ -9064,6 +9089,15 @@ fn wait_for_event_settled(
                             sample.seq
                         ),
                     );
+                    if Instant::now() >= deadline {
+                        return strict_event_timeout(
+                            generation,
+                            sample.seq,
+                            first_change_ms,
+                            "deadline".to_string(),
+                            timing.pixels_changed,
+                        );
+                    }
                     return SettleEnd::Settled(Settled {
                         probe: sample.clone(),
                         generation,
@@ -9119,6 +9153,15 @@ fn wait_for_event_settled(
                                 sample.seq, sample.draw_seq, sample.settled
                             ),
                         );
+                        if Instant::now() >= deadline {
+                            return strict_event_timeout(
+                                generation,
+                                sample.seq,
+                                first_change_ms,
+                                "deadline".to_string(),
+                                timing.pixels_changed,
+                            );
+                        }
                         return SettleEnd::Settled(Settled {
                             probe: sample.clone(),
                             generation,
@@ -9158,6 +9201,15 @@ fn wait_for_event_settled(
                             current != Some(previous) && current.is_some()
                         }
                     };
+                    if Instant::now() >= deadline {
+                        return strict_event_timeout(
+                            generation,
+                            sample.seq,
+                            first_change_ms,
+                            "deadline".to_string(),
+                            Some(pixels_changed),
+                        );
+                    }
                     let timing = SettleTiming {
                         mode: SettleMode::Strict,
                         first_change_ms: Some(sample.at_ms.saturating_sub(publish_epoch_ms)),
@@ -9236,6 +9288,15 @@ fn wait_for_event_settled(
                                 current != Some(previous) && current.is_some()
                             }
                         };
+                        if Instant::now() >= deadline {
+                            return strict_event_timeout(
+                                generation,
+                                sample.seq,
+                                first_change_ms,
+                                "deadline".to_string(),
+                                Some(pixels_changed),
+                            );
+                        }
                         let timing = SettleTiming {
                             mode: SettleMode::Strict,
                             first_change_ms: None,
@@ -9290,6 +9351,15 @@ fn wait_for_event_settled(
                 }
             };
             last_pixels_changed = Some(pixels_changed);
+            if Instant::now() >= deadline {
+                return strict_event_timeout(
+                    generation,
+                    sample.seq,
+                    first_change_ms,
+                    "deadline".to_string(),
+                    Some(pixels_changed),
+                );
+            }
             if pixel_guard && !pixels_changed {
                 last_reason = "pixels-unchanged".to_string();
                 candidate = None;
@@ -9314,6 +9384,15 @@ fn wait_for_event_settled(
                     && candidate_since.elapsed() >= confirm
                     && sample.generation == generation
                 {
+                    if Instant::now() >= deadline {
+                        return strict_event_timeout(
+                            generation,
+                            sample.seq,
+                            first_change_ms,
+                            "deadline".to_string(),
+                            last_pixels_changed,
+                        );
+                    }
                     let bound = if removal_binds {
                         // REL3I3: the screen changed because the window this
                         // input was delivered to was removed (a dismissed
@@ -13477,9 +13556,17 @@ fn interactive_serve(
                 // G3f1: how a successful strict settle bound the reply (a fully
                 // settled sample, or a draw commit after the caller's baseline).
                 let mut tree_bind: Option<SettleTiming> = None;
+                let tree_deadline = Instant::now()
+                    + request_settle_timeout(
+                        &request,
+                        if mode == SettleMode::Fast {
+                            Duration::from_millis(750)
+                        } else {
+                            Duration::from_millis(1500)
+                        },
+                    );
                 let probe = if mode == SettleMode::Fast {
-                    let deadline = Instant::now()
-                        + request_settle_timeout(&request, Duration::from_millis(750));
+                    let deadline = tree_deadline;
                     let mut ctx = SettleContext {
                         guest_stdin: &mut guest_stdin,
                         secondary,
@@ -13554,8 +13641,7 @@ fn interactive_serve(
                         live,
                         probe_state,
                         &mut ctx,
-                        Instant::now()
-                            + request_settle_timeout(&request, Duration::from_millis(1500)),
+                        tree_deadline,
                         0,
                         0,
                         None,
@@ -13623,6 +13709,27 @@ fn interactive_serve(
                 let p3_t_settled = p3_now_us();
                 let tree_age_ms = host_ms().saturating_sub(probe.at_ms);
                 let strict_event = mode == SettleMode::Strict;
+                let (block, (bound_frame, bound_meta)) = read_bound(live, &probe, |state| {
+                    if want_pixels {
+                        (state.capture_latest(), None)
+                    } else {
+                        (None, state.latest_frame_metadata())
+                    }
+                });
+                if strict_event && tree_timeout.is_none() && Instant::now() >= tree_deadline {
+                    tree_timeout = Some(SettleTiming {
+                        mode: SettleMode::Strict,
+                        first_change_ms: tree_bind.as_ref().and_then(|timing| timing.first_change_ms),
+                        frame_ms: None,
+                        state_changed: None,
+                        bound: "timeout",
+                        rule: Some("event"),
+                        reason: Some("deadline".to_string()),
+                        pixels_changed: None,
+                        task_finished: false,
+                        window_reshown: None,
+                    });
+                }
                 // G3f1: a draw-commit bind is a fresh frame, not a settled one.
                 let draw_commit = tree_timeout.is_none()
                     && tree_bind
@@ -13723,13 +13830,6 @@ fn interactive_serve(
                         );
                     }
                 }
-                let (block, (bound_frame, bound_meta)) = read_bound(live, &probe, |state| {
-                    if want_pixels {
-                        (state.capture_latest(), None)
-                    } else {
-                        (None, state.latest_frame_metadata())
-                    }
-                });
                 if let Some(reason) = block {
                     mark_frame_blocked(&mut settle_json, reason);
                 }
@@ -15884,26 +15984,30 @@ fn interactive_serve(
                     };
                     let (block, frame) =
                         read_bound(live, &bound.probe, |state| state.capture_latest());
-                    let Some(reason) = block else {
-                        if mode == SettleMode::Strict {
-                            bound.timing.pixels_changed = baseline_hash
-                                .zip(frame.as_ref())
-                                .map(|(before, frame)| frame.pixel_hash != before);
-                        }
-                        break (SettleEnd::Settled(bound), frame);
-                    };
+                    if mode == SettleMode::Strict {
+                        bound.timing.pixels_changed = baseline_hash
+                            .zip(frame.as_ref())
+                            .map(|(before, frame)| frame.pixel_hash != before);
+                    }
                     if Instant::now() >= settle_deadline {
                         let end = SettleEnd::Timeout {
                             generation: bound.generation,
                             probe_seq: bound.probe.seq,
                             timing: SettleTiming {
                                 bound: "timeout",
-                                reason: Some(reason.to_string()),
+                                reason: Some(
+                                    block
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| "deadline".to_string()),
+                                ),
                                 ..bound.timing
                             },
                         };
                         break (end, None);
                     }
+                    let Some(_reason) = block else {
+                        break (SettleEnd::Settled(bound), frame);
+                    };
                 };
                 let (settled_probe, g1, p1, settle_timing) = match settled {
                     SettleEnd::Settled(settled) => (

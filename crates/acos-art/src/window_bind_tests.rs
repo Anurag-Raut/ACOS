@@ -248,6 +248,10 @@ impl Scene {
     }
 
     fn settle(&mut self, mode: SettleMode, action: &Action) -> SettleEnd {
+        self.settle_for(mode, action, Duration::from_millis(400))
+    }
+
+    fn settle_for(&mut self, mode: SettleMode, action: &Action, timeout: Duration) -> SettleEnd {
         wait_for_settled_observation(
             &mut self.child,
             &mut self.cgroup,
@@ -258,7 +262,7 @@ impl Scene {
                 secondary: &mut self.pool,
                 pending_spawns: None,
             },
-            Instant::now() + Duration::from_millis(400),
+            Instant::now() + timeout,
             action.generation,
             action.seq,
             None,
@@ -308,6 +312,26 @@ impl Scene {
         self.draw(&mut a);
         self.sample(0, "a", &[&a]);
         a
+    }
+}
+
+#[test]
+fn a_strict_result_after_the_deadline_is_a_timeout() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let tap = s.act();
+    s.draw(&mut a);
+    s.sample(0, "a2", &[&a]);
+    match s.settle_for(SettleMode::Strict, &tap, Duration::from_millis(26)) {
+        SettleEnd::Timeout { timing, .. } => {
+            assert_eq!(timing.bound, "timeout");
+        }
+        SettleEnd::Settled(settled) => panic!(
+            "settled after the deadline via {} at {:?}",
+            settled.timing.bound, settled.probe.tree
+        ),
+        _ => panic!("the guest did not run"),
     }
 }
 
