@@ -224,6 +224,12 @@ public final class WebViewChromiumCore {
     private volatile boolean mFrameDirtyDuringFlight;
     private int mFrameRequests;
     private int mFrameRetries;
+    private long mPumpStart;
+    private int mPumpFrames;
+    private int mPumpStable;
+    private static final int PUMP_MAX_FRAMES = 40;
+    private static final int PUMP_MAX_STABLE = 8;
+    private static final long PUMP_MAX_MS = 600;
     private final AtomicInteger mDraws = new AtomicInteger();
 
     // -- settings -----------------------------------------------------------
@@ -2546,13 +2552,15 @@ public final class WebViewChromiumCore {
 
     // -- painting -----------------------------------------------------------
 
-    void setFrame(byte[] png, long seq) {
+    boolean setFrame(byte[] png, long seq) {
         mFrameDraws.incrementAndGet();
         Bitmap decoded = BitmapFactory.decodeByteArray(png, 0, png.length);
         if (decoded == null) {
             Log.w(TAG, "frame did not decode as an image (" + png.length + " bytes)");
-            return;
+            return false;
         }
+        Bitmap previous = mFrame;
+        boolean changed = previous == null || !previous.sameAs(decoded);
         mFrame = decoded;
         mFrameSeq = seq;
         mFrameDirty = false;
@@ -2569,6 +2577,7 @@ public final class WebViewChromiumCore {
                 + " attached=" + (target != null && target.isAttachedToWindow())
                 + " handler=" + (target == null ? "null" : String.valueOf(target.getHandler())));
         invalidate();
+        return changed;
     }
 
     /** v1.1: copy the engine's content size / scroll offset into the guest. */
@@ -2689,6 +2698,34 @@ public final class WebViewChromiumCore {
         requestFrame();
     }
 
+    private boolean pumpFrame(boolean changed) {
+        long now = android.os.SystemClock.uptimeMillis();
+        synchronized (mFrameLock) {
+            if (mPumpFrames == 0) {
+                mPumpStart = now;
+            }
+            if (changed) {
+                mPumpStable = 0;
+            } else {
+                mPumpStable++;
+            }
+            if (mPumpStable >= PUMP_MAX_STABLE
+                    || now - mPumpStart > PUMP_MAX_MS
+                    || mPumpFrames >= PUMP_MAX_FRAMES) {
+                return false;
+            }
+            mPumpFrames++;
+            return true;
+        }
+    }
+
+    private void resetPump() {
+        synchronized (mFrameLock) {
+            mPumpFrames = 0;
+            mPumpStable = 0;
+        }
+    }
+
     /** One `render` per invalidation, and only while the View can be seen. */
     private void requestFrame() {
         if (!renderable() || !mFrameDirty) {
@@ -2709,9 +2746,16 @@ public final class WebViewChromiumCore {
                 AcosWebViewTransport.Frame f = mTransport.render(mView);
                 JSONObject result = f.result();
                 long seq = result == null ? 0 : result.optLong("seq", 0);
+                boolean hasDamage = result != null && result.optBoolean("hasDamage", false);
                 updateEngineMetrics(result);
                 if (f.blob != null && f.blob.length > 0) {
-                    setFrame(f.blob, seq);
+                    boolean changed = setFrame(f.blob, seq);
+                    if (hasDamage && pumpFrame(changed)) {
+                        synchronized (mFrameLock) {
+                            mFrameDirty = true;
+                        }
+                        mUi.postDelayed(() -> invalidate(), 16);
+                    }
                 } else {
                     Log.w(TAG, "render returned no frame data");
                 }
@@ -3358,6 +3402,7 @@ public final class WebViewChromiumCore {
                     // Coalesced by the broker: one pull per invalidation, never
                     // one per pixel (`WIRE.md` §5.1). The pull happens in
                     // `onDraw` so it is the View's own draw that asks.
+                    resetPump();
                     if (mFrameInFlight) {
                         mFrameDirtyDuringFlight = true;
                     }

@@ -908,6 +908,53 @@ public class MainActivity extends Activity {
         return "application/octet-stream";
     }
 
+
+    private static final String ANIM_PAGE =
+            "<!doctype html><html><head><meta charset='utf-8'><title>acos anim page</title>"
+            + "<style>html,body{margin:0;height:100%;background:#ff0000}"
+            + "@keyframes acosanim{from{background:#ff0000}to{background:#0000ff}}"
+            + "body{animation:acosanim 300ms linear forwards}</style></head>"
+            + "<body></body></html>";
+
+    private static final String ANIM_PAGE_B64;
+    static {
+        String b64 = "";
+        try {
+            b64 = android.util.Base64.encodeToString(
+                    ANIM_PAGE.getBytes("UTF-8"), android.util.Base64.NO_WRAP);
+        } catch (Exception e) {
+            b64 = "";
+        }
+        ANIM_PAGE_B64 = b64;
+    }
+
+    private void runAnimation() {
+        final LinearLayout root = statusRoot();
+        final ProbeWebView wv = new ProbeWebView(this, "anim", "data:text/html;base64," + ANIM_PAGE_B64);
+        wv.setId(R.id.webview);
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                append("anim page finished");
+                view.postDelayed(() -> {
+                    android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                            900, 560, android.graphics.Bitmap.Config.ARGB_8888);
+                    android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
+                    view.draw(canvas);
+                    int px = bmp.getPixel(450, 280);
+                    int r = android.graphics.Color.red(px);
+                    int g = android.graphics.Color.green(px);
+                    int b = android.graphics.Color.blue(px);
+                    append("anim pixel r=" + r + " g=" + g + " b=" + b
+                            + (b > 180 && r < 60 ? " anim blue" : " anim stuck"));
+                    append("anim done");
+                }, 800);
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 560));
+        setContentView(root);
+    }
+
     private void runHybrid() {
         final LinearLayout root = statusRoot();
         final String origin = "https://localhost";
@@ -1209,6 +1256,10 @@ public class MainActivity extends Activity {
         }
         if (getIntent() != null && "hybrid".equals(getIntent().getStringExtra("arm"))) {
             runHybrid();
+            return;
+        }
+        if (getIntent() != null && "anim".equals(getIntent().getStringExtra("arm"))) {
+            runAnimation();
             return;
         }
         if (getIntent() != null && "cache".equals(getIntent().getStringExtra("arm"))) {
