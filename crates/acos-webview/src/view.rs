@@ -306,6 +306,132 @@ const FILE_FETCH_SHIM_SOURCE: &str = r#"
 
 const DOM_STORAGE_DISABLE_SOURCE: &str = "(()=>{for(const k of ['localStorage','sessionStorage']){try{Object.defineProperty(window,k,{get:()=>null,enumerable:true,configurable:false});}catch(e){}}})();";
 
+/// Page and worker side of `CookieManager.setAcceptCookie(false)`.
+///
+/// The engine itself strips the `Cookie` header, disables `document.cookie` and
+/// refuses WebSockets. This script covers what DevTools cannot reach: it empties
+/// `cookieStore`, and it refuses service workers, shared workers, nested workers
+/// and speculation rules, whose requests no DevTools session can pause.
+const COOKIES_OFF_SOURCE: &str = r#"
+(() => {
+  if ('__acosCookiesOn' in self) return;
+  const undo = [];
+  const refuse = (what) => {
+    const text = `ACOS UNSUPPORTED: ${what} while CookieManager.setAcceptCookie(false) is active`;
+    console.error(text);
+    return new DOMException(text, 'NotSupportedError');
+  };
+  const swap = (owner, key, value) => {
+    const old = owner && Object.getOwnPropertyDescriptor(owner, key);
+    if (!old) return;
+    Object.defineProperty(owner, key, { ...old, value });
+    undo.push(() => Object.defineProperty(owner, key, old));
+  };
+  const store = self.CookieStore && CookieStore.prototype;
+  const rejectWrite = async () => {
+    throw new DOMException('An unknown error occurred while writing the cookie.', 'UnknownError');
+  };
+  swap(store, 'getAll', async () => []);
+  swap(store, 'get', async () => null);
+  swap(store, 'set', rejectWrite);
+  swap(store, 'delete', rejectWrite);
+  if (self.cookieStore) {
+    const drop = (event) => event.stopImmediatePropagation();
+    cookieStore.addEventListener('change', drop);
+    undo.push(() => cookieStore.removeEventListener('change', drop));
+  }
+  swap(self.ServiceWorkerContainer && ServiceWorkerContainer.prototype, 'register',
+    async () => { throw refuse('a service worker'); });
+  swap(self, 'SharedWorker', function SharedWorker() { throw refuse('a shared worker'); });
+  if (self.document) {
+    const rules = (node) => node.localName === 'script' && /^\s*speculationrules\s*$/i.test(node.type);
+    const observer = new MutationObserver((records) => {
+      for (const record of records) for (const node of record.addedNodes) {
+        if (node.nodeType !== 1) continue;
+        for (const script of [node, ...node.querySelectorAll('script')]) {
+          if (rules(script)) { script.remove(); refuse('speculation rules'); }
+        }
+      }
+    });
+    observer.observe(document, { childList: true, subtree: true });
+    undo.push(() => observer.disconnect());
+  } else {
+    swap(self, 'Worker', function Worker() { throw refuse('a nested worker'); });
+  }
+  Object.defineProperty(self, '__acosCookiesOn', {
+    configurable: true,
+    value: () => { undo.forEach((step) => step()); delete self.__acosCookiesOn; },
+  });
+})();
+"#;
+const COOKIES_ON_SOURCE: &str = "self.__acosCookiesOn && self.__acosCookiesOn();";
+
+fn websocket_offline_rules() -> Vec<Value> {
+    ["ws://*:*/*", "wss://*:*/*"]
+        .iter()
+        .map(|pattern| {
+            json!({"urlPattern": pattern, "offline": true, "latency": 0,
+                   "downloadThroughput": -1, "uploadThroughput": -1})
+        })
+        .collect()
+}
+
+/// Turn cookies off for the page behind one DevTools session, using controls the
+/// engine enforces: no `document.cookie`, and no WebSocket handshake, because a
+/// handshake cannot be paused to remove its `Cookie` header. The `Fetch` patterns
+/// that strip the header from every other request are set by the caller.
+fn engine_block_cookies(browser: &Browser, session: &str, blocked: bool) -> Result<()> {
+    let rules = if blocked { websocket_offline_rules() } else { Vec::new() };
+    for (method, params) in [
+        ("Network.enable", json!({})),
+        (
+            "Network.emulateNetworkConditionsByRule",
+            json!({"matchedNetworkConditions": rules}),
+        ),
+        (
+            "Emulation.setDocumentCookieDisabled",
+            json!({"disabled": blocked}),
+        ),
+    ] {
+        browser
+            .cdp
+            .call(method, params, Some(session), browser.call_timeout)?;
+    }
+    Ok(())
+}
+
+/// The worker half of [`engine_block_cookies`]; a worker has no
+/// `document.cookie`, and the page's `Fetch` patterns already cover its requests.
+fn engine_block_worker(browser: &Browser, worker: &str) -> Result<()> {
+    for (method, params) in [
+        ("Network.enable", json!({})),
+        (
+            "Network.emulateNetworkConditionsByRule",
+            json!({"matchedNetworkConditions": websocket_offline_rules()}),
+        ),
+        ("Runtime.evaluate", json!({"expression": COOKIES_OFF_SOURCE})),
+    ] {
+        browser
+            .cdp
+            .call(method, params, Some(worker), browser.call_timeout)?;
+    }
+    Ok(())
+}
+
+/// The `Cookie: ""` override makes the engine ignore the cookie store for this
+/// request. An absent header does not: the engine would add the stored cookies.
+fn headers_without_cookies(headers: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = headers
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("cookie"))
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect();
+    out.push(json!({"name": "Cookie", "value": ""}));
+    out
+}
+
 impl Default for EngineSettings {
     fn default() -> Self {
         Self {
@@ -3352,6 +3478,13 @@ pub struct View {
     /// next attempt therefore drains it first and keeps its pixels.
     pending_frame: Mutex<Option<PendingReply>>,
     screencast_started: AtomicBool,
+    /// `CookieManager.setAcceptCookie(false)` is active for this page.
+    cookies_blocked: AtomicBool,
+    cookies_off_script: Mutex<Option<String>>,
+    cookies_off_workers: Mutex<Vec<String>>,
+    /// Clear the context's cookie store after every response. Held during the
+    /// clear, so a restore never races with it.
+    discard_cookies: Mutex<bool>,
     pub closed: AtomicBool,
     pub created: Instant,
 }
@@ -3457,6 +3590,10 @@ impl View {
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
             screencast_started: AtomicBool::new(false),
+            cookies_blocked: AtomicBool::new(false),
+            cookies_off_script: Mutex::new(None),
+            cookies_off_workers: Mutex::new(Vec::new()),
+            discard_cookies: Mutex::new(false),
             closed: AtomicBool::new(false),
             created: Instant::now(),
         };
@@ -3605,6 +3742,10 @@ impl View {
             frames: Frames::default(),
             pending_frame: Mutex::new(None),
             screencast_started: AtomicBool::new(false),
+            cookies_blocked: AtomicBool::new(false),
+            cookies_off_script: Mutex::new(None),
+            cookies_off_workers: Mutex::new(Vec::new()),
+            discard_cookies: Mutex::new(false),
             closed: AtomicBool::new(false),
             created: Instant::now(),
         });
@@ -3660,6 +3801,12 @@ impl View {
     }
 
     fn fetch_patterns_with(&self, force_mixed: bool) -> Vec<Value> {
+        if self.cookies_blocked.load(Ordering::SeqCst) {
+            return vec![
+                json!({"urlPattern": "*", "requestStage": "Request"}),
+                json!({"urlPattern": "*", "requestStage": "Response"}),
+            ];
+        }
         if self.intercept_all.load(Ordering::SeqCst) {
             return vec![json!({"urlPattern": "*", "requestStage": "Request"})];
         }
@@ -3716,8 +3863,156 @@ impl View {
         }
     }
 
-    pub(crate) fn arm_popup_paused(&self, session: &str) -> Result<EngineSettings> {
+    /// Apply or lift `CookieManager.setAcceptCookie(false)` for this page, its
+    /// frames and its workers.
+    pub(crate) fn set_cookies_blocked(&self, blocked: bool) -> Result<()> {
+        if blocked && self.cookies_blocked.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if !blocked {
+            self.cookies_blocked.store(false, Ordering::SeqCst);
+        }
+        let timeout = self.browser.call_timeout;
+        engine_block_cookies(&self.browser, &self.cdp_session, blocked)?;
+        self.engine_settings
+            .lock()
+            .expect("engine settings")
+            .network_enabled = true;
+        let run_in_all_frames = |source: &str| -> Result<Option<String>> {
+            let res = self.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"runImmediately": true, "source": source}),
+                timeout,
+            )?;
+            Ok(res["identifier"].as_str().map(str::to_string))
+        };
+        if blocked {
+            *self.cookies_off_script.lock().expect("cookies off script") =
+                run_in_all_frames(COOKIES_OFF_SOURCE)?;
+        } else {
+            let off = self
+                .cookies_off_script
+                .lock()
+                .expect("cookies off script")
+                .take();
+            let on = run_in_all_frames(COOKIES_ON_SOURCE)?;
+            for id in [off, on].into_iter().flatten() {
+                self.call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({"identifier": id}),
+                    timeout,
+                )?;
+            }
+            for worker in self
+                .cookies_off_workers
+                .lock()
+                .expect("cookies off workers")
+                .drain(..)
+            {
+                let _ = self.browser.cdp.send(
+                    "Runtime.evaluate",
+                    json!({"expression": COOKIES_ON_SOURCE}),
+                    Some(&worker),
+                );
+            }
+        }
+        self.cookies_blocked.store(blocked, Ordering::SeqCst);
+        let mut attach =
+            json!({"autoAttach": blocked, "waitForDebuggerOnStart": blocked, "flatten": true});
+        if blocked {
+            attach["filter"] = json!([{"type": "worker"}]);
+        }
+        self.call("Target.setAutoAttach", attach, timeout)?;
+        self.apply_fetch_patterns()
+    }
+
+    pub(crate) fn set_discard_cookies(&self, discard: bool) {
+        *self.discard_cookies.lock().expect("discard cookies") = discard;
+    }
+
+    /// Prepare a dedicated worker of a page whose cookies are off. A new worker
+    /// is paused before its first statement. If a control fails it stays paused,
+    /// because it could otherwise send cookies on a WebSocket.
+    fn arm_cookies_off_worker(&self, params: &Value) {
+        let Some(worker) = params["sessionId"].as_str() else {
+            return;
+        };
+        let cdp = &self.browser.cdp;
+        if self.cookies_blocked.load(Ordering::SeqCst) {
+            self.cookies_off_workers
+                .lock()
+                .expect("cookies off workers")
+                .push(worker.to_string());
+            if let Err(e) = engine_block_worker(&self.browser, worker) {
+                eprintln!(
+                    "acos-webview: UNSUPPORTED: a worker is not resumed, its cookies cannot be turned off: {e}"
+                );
+                return;
+            }
+        }
+        let _ = cdp.send("Runtime.runIfWaitingForDebugger", json!({}), Some(worker));
+    }
+
+    /// A paused response while cookies are off: forget the cookies the engine
+    /// stored for it, then let the page see it. A `Speculation-Rules` header is
+    /// removed, because the requests it starts cannot be paused.
+    fn continue_response(&self, params: &Value) {
+        {
+            let discard = self.discard_cookies.lock().expect("discard cookies");
+            if *discard {
+                if let Err(e) = self.browser.clear_cookies(&self.context_id) {
+                    eprintln!("acos-webview: clearing cookies after a response failed: {e}");
+                }
+            }
+        }
+        for worker in self
+            .cookies_off_workers
+            .lock()
+            .expect("cookies off workers")
+            .iter()
+        {
+            self.browser.cdp.queue(worker).drain_items();
+        }
+        let request_id = &params["requestId"];
+        let is_rules = |header: &Value| {
+            header["name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("speculation-rules"))
+        };
+        let headers = params["responseHeaders"].as_array();
+        let result = match headers.filter(|headers| headers.iter().any(is_rules)) {
+            Some(headers) => {
+                let kept: Vec<&Value> = headers.iter().filter(|h| !is_rules(h)).collect();
+                self.call(
+                    "Fetch.continueResponse",
+                    json!({
+                        "requestId": request_id,
+                        "responseCode": params["responseStatusCode"],
+                        "responseHeaders": kept,
+                    }),
+                    self.browser.call_timeout,
+                )
+            }
+            None => self.call(
+                "Fetch.continueRequest",
+                json!({"requestId": request_id}),
+                self.browser.call_timeout,
+            ),
+        };
+        if let Err(e) = result {
+            eprintln!("acos-webview: continuing a paused response failed: {e}");
+        }
+    }
+
+    pub(crate) fn arm_popup_paused(
+        &self,
+        session: &str,
+        cookies_blocked: bool,
+    ) -> Result<EngineSettings> {
         let settings = self.popup_initial_settings();
+        if cookies_blocked {
+            engine_block_cookies(&self.browser, session, true)?;
+        }
         self.browser.cdp.call(
             "Fetch.enable",
             json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
@@ -5618,7 +5913,11 @@ impl View {
     ) -> Result<()> {
         let mut hdrs = vec![json!({"name": "content-type", "value": mime})];
         if let Some(obj) = headers.as_object() {
+            let cookies_blocked = self.cookies_blocked.load(Ordering::SeqCst);
             for (k, v) in obj {
+                if cookies_blocked && k.eq_ignore_ascii_case("set-cookie") {
+                    continue;
+                }
                 if let Some(v) = v.as_str() {
                     hdrs.push(json!({"name": k, "value": v}));
                 }
@@ -5637,10 +5936,14 @@ impl View {
         Ok(())
     }
 
-    pub fn continue_request(&self, request_id: &str) -> Result<()> {
+    pub fn continue_request(&self, request_id: &str, headers: &Value) -> Result<()> {
+        let mut params = json!({"requestId": request_id});
+        if self.cookies_blocked.load(Ordering::SeqCst) {
+            params["headers"] = json!(headers_without_cookies(headers));
+        }
         self.call(
             "Fetch.continueRequest",
-            json!({"requestId": request_id}),
+            params,
             self.browser.call_timeout,
         )?;
         Ok(())
@@ -5999,6 +6302,25 @@ impl View {
                     payload,
                     execution_context_id,
                 }]
+            }
+            "Fetch.requestPaused"
+                if p.get("responseStatusCode").is_some()
+                    || p.get("responseErrorReason").is_some() =>
+            {
+                self.continue_response(&p);
+                Vec::new()
+            }
+            "Target.attachedToTarget" => {
+                self.arm_cookies_off_worker(&p);
+                Vec::new()
+            }
+            "Network.webSocketCreated" if self.cookies_blocked.load(Ordering::SeqCst) => {
+                eprintln!(
+                    "acos-webview: UNSUPPORTED: view {} WebSocket refused while \
+                     CookieManager.setAcceptCookie(false) is active",
+                    self.id
+                );
+                Vec::new()
             }
             "Fetch.requestPaused" => {
                 let url = p["request"]["url"].as_str().unwrap_or("").to_string();
