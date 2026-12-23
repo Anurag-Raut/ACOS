@@ -39,6 +39,11 @@ budgets:
 services:
   - id: network
     profile: real
+  - id: system.permissions
+    profile: real
+    config:
+      grant:
+        - android.permission.ACCESS_FINE_LOCATION
   - id: net.wifi
     profile: scripted
     config:

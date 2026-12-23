@@ -529,10 +529,7 @@ fn the_standard_install_attaches_core_and_tombstones_the_gaps() {
             "core must register {name}"
         );
     }
-    assert!(host
-        .check_service("wifi")
-        .expect("lookup is infallible")
-        .is_none());
+    assert!(registry.profile("net.wifi").is_some());
     assert!(host
         .check_service("vibrator_manager")
         .expect("lookup is infallible")
