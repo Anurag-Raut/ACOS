@@ -472,6 +472,7 @@ impl WindowManager {
         if let Some(s) = self.sessions.get_mut(&session) {
             s.windows.push(id);
         }
+        self.raise_above_base(id);
         self.renumber_z();
         if let (Some(focused), Some(new_task)) = (self.focused_task, task.map(|t| t.task_id)) {
             if focused != new_task && self.tasks.contains_key(&focused) {
@@ -693,10 +694,40 @@ impl WindowManager {
             }
         };
         if changed {
+            self.raise_above_base(window);
             self.renumber_z();
             self.publish_focus_transition();
         }
         Ok(changed)
+    }
+
+    /// `ActivityRecord.isFirstChildWindowGreaterThanSecond`: the base window of
+    /// an activity is below every other window of that activity. An app that
+    /// shows a dialog in `onCreate` adds the dialog first.
+    fn raise_above_base(&mut self, base: WindowId) {
+        let Some(token) = self
+            .windows
+            .get(&base)
+            .filter(|win| win.params.type_ == crate::layers::TYPE_BASE_APPLICATION)
+            .and_then(|win| win.params.token)
+        else {
+            return;
+        };
+        let mut above: Vec<(u64, WindowId)> = self
+            .windows
+            .iter()
+            .filter(|(id, win)| {
+                **id != base && win.kind.is_application() && win.params.token == Some(token)
+            })
+            .map(|(id, win)| (win.seq, *id))
+            .collect();
+        above.sort_unstable();
+        for (_, id) in above {
+            if let Some(record) = self.windows.get_mut(&id) {
+                record.seq = self.next_window_seq;
+                self.next_window_seq += 1;
+            }
+        }
     }
 
     /// Update window visibility from `relayout` / `relayoutAsync`, ignoring an
@@ -2616,6 +2647,24 @@ mod tests {
         assert_eq!(wm.focus_target(), Some(activity));
         // It is still drawn: composition order does not depend on touchability.
         assert_eq!(wm.layer_stack().z_of(0x10), Some(1));
+    }
+
+    /// A dialog of the same activity stays above the base window that is added
+    /// after it. The base window of another activity goes on top.
+    #[test]
+    fn a_dialog_added_before_the_base_window_stays_above_it() {
+        use crate::layers::{TYPE_APPLICATION, TYPE_BASE_APPLICATION};
+        let mut wm = WindowManager::new(DisplaySpec::reference_1080x2400());
+        let (sess, _b) = wm.open_session(None);
+        let mut add = |id: u64, type_: i32, token: u64| {
+            let mut params = overlay_params(type_, 0);
+            params.token = Some(BinderId(token));
+            wm.add_to_display_as_user(sess, BinderId(id), params, 0).unwrap();
+            wm.focus_target()
+        };
+        assert_eq!(add(0x01, TYPE_APPLICATION, 0xA), Some(0x01));
+        assert_eq!(add(0x02, TYPE_BASE_APPLICATION, 0xA), Some(0x01));
+        assert_eq!(add(0x03, TYPE_BASE_APPLICATION, 0xB), Some(0x03));
     }
 
     /// WVTAP: the input host needs the **ordered** candidates under a point
