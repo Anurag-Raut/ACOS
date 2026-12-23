@@ -86,7 +86,7 @@ Verified measurements from `DENSITY20` (`results/handoff/DENSITY20/README.md`), 
 | Per-session network (`netns` + `veth` + `dnsproxyd`) | **Per-Session (opt-in)** | **~0–2 MiB/session** | Manifest budget: 2 MiB (`network` module) |
 | Per-session WebView (`BrowserContext` + gate socket) | **Per-Session (opt-in)** | **~4 MiB/session** | Manifest budget: 4 MiB (`webview` module; ~32 MiB PSS when actively rendering complex pages) |
 | Attachable in-process Rust modules (`accessibility`, `system.permissions`, `system.notifications`, `sensors`, `location`, `net.wifi`, `net.telephony`, `hw.bluetooth`, `hw.biometric`, `media.session`, `feedback.vibrator`) | **Per-Session (opt-in)** | **0 MiB when `off`**, **1–2 MiB** budget each | Pure Rust state inside the Session Controller |
-| Lazy system app PIDs (`permissioncontroller`, `systemui`) | **Per-App (lazy)** | **0 MiB until triggered** | Spawned only when permission dialog or notification shade opens |
+| Lazy system app PIDs (`permissioncontroller`, `systemui`) | **Per-App (lazy)** | **0 MiB until triggered** | Spawned only when the permission dialog or notification shade opens, or a high-importance notification shows a heads-up |
 
 ### Scaling vs Stock AOSP Emulator
 

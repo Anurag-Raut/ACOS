@@ -144,7 +144,7 @@ const CONTROL_OPS: [ControlOp; 6] = [
     },
     ControlOp {
         name: OPEN_SHADE,
-        args: "none — open the notification shade: start the com.android.systemui system app's ShadeActivity with one stock content-view row per posted notification (the guest rebuilds each row with Notification.Builder.recoverBuilder().createContentView/createBigContentView)",
+        args: "none — open the notification shade: start the com.android.systemui system app's ShadeActivity with one stock content-view row per posted notification; top-edge swipe down, expandNotificationsPanel and Back/swipe-up/outside-close keep the app resumed and toggle its window focus; an IMPORTANCE_HIGH post opens a heads-up overlay",
     },
 ];
 
@@ -152,7 +152,7 @@ fn manifest_ref() -> &'static ModuleManifest {
     static MANIFEST: ModuleManifest = ModuleManifest {
         id: MODULE_ID,
         version: "1.0.0",
-        summary: "notification channels, posting with the POST_NOTIFICATIONS gate, taps/actions fired through the real PendingIntent sender, dismiss (no status-bar pixels: the shade is the system-UI track)",
+        summary: "notification channels, POST_NOTIFICATIONS gate, posted records with stock content-view shade and heads-up rows in the system-UI app, taps/actions/inline replies fired through the real PendingIntent sender, dismiss/clear (no status-bar pixels)",
         services: SERVICES,
         replaces: &[SERVICE_NAME],
         process_initializers: &[],
