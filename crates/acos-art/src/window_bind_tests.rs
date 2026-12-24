@@ -873,3 +873,51 @@ fn an_ended_primary_process_is_told_from_a_missing_frame() {
     s.live.atms.lock().unwrap().process_died(0);
     assert!(primary_process_gone(&s.live));
 }
+
+/// A fast launch asks while its first draw is still on its way to C1.
+#[test]
+fn a_fast_launch_waits_for_the_frame_of_its_first_tree() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.open(app, "A");
+    s.sample(0, "a", &[&a]);
+    let mut ask = |await_frame, draw: bool| {
+        let Scene { rig, child, cgroup, live, probes, pool, .. } = &mut s;
+        let buffer = Buf::solid(8, 8, 8, 0x77_0000_0001, [9, 9, 9, 255]);
+        std::thread::scope(|scope| {
+            if draw {
+                a.queued = 1;
+                let ui = a.ui;
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    rig.apply(&mut transaction(&[buffered(ui.0, ui.1, 1, &buffer)]));
+                });
+            }
+            let end = wait_for_fast_tree(
+                child,
+                cgroup,
+                live,
+                probes,
+                &mut SettleContext {
+                    guest_stdin: &mut None,
+                    secondary: pool,
+                    pending_spawns: None,
+                },
+                Instant::now() + Duration::from_millis(if draw { 5_000 } else { 60 }),
+                0,
+                await_frame,
+            );
+            match end {
+                FastTreeEnd::Ready(probe, read) => (probe.seq, read),
+                _ => panic!("the sample is usable"),
+            }
+        })
+    };
+    assert!(ask(false, false).1.is_none(), "other fast trees do not wait");
+    let (seq, missed) = ask(true, false);
+    assert_eq!(missed.expect("read").0, Some(WINDOW_UNDRAWN));
+    let (same, bound) = ask(true, true);
+    let (block, frame) = bound.expect("read");
+    assert_eq!((same, block), (seq, None));
+    assert_eq!(frame.map(|f| f.frame_number), Some(1));
+}

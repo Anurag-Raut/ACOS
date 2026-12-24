@@ -11860,8 +11860,15 @@ fn try_guest_clear_text(
     }
 }
 
+/// The bind verdict of a sample and the C1 frame identity read with it.
+type FrameRead = (
+    Option<&'static str>,
+    Option<acos_services::surface_client::FrameMetadata>,
+);
+
 enum FastTreeEnd {
-    Ready(ProbeSample),
+    /// The sample, and its frame when the request waited for one.
+    Ready(ProbeSample, Option<FrameRead>),
     Timeout { probe_seq: u64 },
     GuestExited(std::process::ExitStatus),
     Unsupported(serde_json::Value),
@@ -11870,6 +11877,11 @@ enum FastTreeEnd {
 /// P3b fast tree: return a probe sample that is bound to a frame at least as
 /// new as the request's entry generation, triggering one immediate guest probe
 /// if the newest sample predates it. No quiet window is waited for.
+///
+/// With `await_frame` (a launch or a reset) the sample must also pass the frame
+/// rule of [`read_bound`]: the first draw is often still on its way to C1. Each
+/// store and each sample wakes the loop. At the deadline the newest usable
+/// sample is returned with the reason that still blocks it.
 #[allow(clippy::too_many_arguments)]
 fn wait_for_fast_tree(
     child: &mut std::process::Child,
@@ -11879,12 +11891,17 @@ fn wait_for_fast_tree(
     ctx: &mut SettleContext<'_>,
     deadline: Instant,
     min_probe_seq: u64,
+    await_frame: bool,
 ) -> FastTreeEnd {
     let entry_generation = latest_generation(live);
     let (unsupported_baseline, _) = latest_unsupported(probe_state);
     let base_seq = latest_probe(probe_state).map(|p| p.seq).unwrap_or(0);
     let mut requested = false;
+    let mut blocked_ask = Instant::now();
+    let wake = settle_wake(probe_state);
+    let mut seen = 0u64;
     loop {
+        ctx.drain_spawns(probe_state, &live.compositor);
         let (unsupported_seq, marker) = latest_unsupported(probe_state);
         if unsupported_seq > unsupported_baseline {
             return FastTreeEnd::Unsupported(marker.unwrap_or(serde_json::Value::Null));
@@ -11898,17 +11915,30 @@ fn wait_for_fast_tree(
             if probe_usable_for_fast_tree(probe, entry_generation, min_probe_seq)
                 && (!requested || probe.seq > base_seq)
             {
+                let read = await_frame
+                    .then(|| read_bound(live, probe, |state| state.latest_frame_metadata()));
+                let block = read.as_ref().and_then(|(block, _)| *block);
+                if block.is_some() && Instant::now() < deadline {
+                    if blocked_ask.elapsed() >= Duration::from_millis(20) {
+                        ctx.request_probe(live, probe_state, false);
+                        blocked_ask = Instant::now();
+                    }
+                    cgroup.sample();
+                    wait_for_change(&wake, &mut seen);
+                    continue;
+                }
                 trace_host(
                     probe_state,
                     &format!(
                         "fast-tree ready probe_seq={} entry_gen={entry_generation} probe_gen={} \
-                         age_ms={} requested={requested}",
+                         age_ms={} requested={requested} block={}",
                         probe.seq,
                         probe.generation,
-                        host_ms().saturating_sub(probe.at_ms)
+                        host_ms().saturating_sub(probe.at_ms),
+                        block.unwrap_or("none")
                     ),
                 );
-                return FastTreeEnd::Ready(probe.clone());
+                return FastTreeEnd::Ready(probe.clone(), read);
             }
         }
         if !requested {
@@ -11922,7 +11952,7 @@ fn wait_for_fast_tree(
             };
         }
         cgroup.sample();
-        std::thread::sleep(Duration::from_millis(2));
+        wait_for_change(&wake, &mut seen);
     }
 }
 
@@ -13804,6 +13834,11 @@ fn interactive_serve(
                     .get("min_probe_seq")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
+                let await_frame = request
+                    .get("await_frame")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let mut fast_read: Option<FrameRead> = None;
                 let mut tree_timeout: Option<SettleTiming> = None;
                 // G3f1: how a successful strict settle bound the reply (a fully
                 // settled sample, or a draw commit after the caller's baseline).
@@ -13832,8 +13867,12 @@ fn interactive_serve(
                         &mut ctx,
                         deadline,
                         min_probe_seq,
+                        await_frame,
                     ) {
-                        FastTreeEnd::Ready(probe) => probe,
+                        FastTreeEnd::Ready(probe, read) => {
+                            fast_read = read;
+                            probe
+                        }
                         FastTreeEnd::Timeout { probe_seq } => {
                             let reply = serde_json::json!({
                                 "ok": false, "cmd": "tree", "code": "NO_FRESH_TREE",
@@ -13961,13 +14000,16 @@ fn interactive_serve(
                 let p3_t_settled = p3_now_us();
                 let tree_age_ms = host_ms().saturating_sub(probe.at_ms);
                 let strict_event = mode == SettleMode::Strict;
-                let (block, (bound_frame, bound_meta)) = read_bound(live, &probe, |state| {
-                    if want_pixels {
-                        (state.capture_latest(), None)
-                    } else {
-                        (None, state.latest_frame_metadata())
-                    }
-                });
+                let (block, (bound_frame, bound_meta)) = match fast_read {
+                    Some((block, meta)) => (block, (None, meta)),
+                    None => read_bound(live, &probe, |state| {
+                        if want_pixels {
+                            (state.capture_latest(), None)
+                        } else {
+                            (None, state.latest_frame_metadata())
+                        }
+                    }),
+                };
                 if strict_event && tree_timeout.is_none() && Instant::now() >= tree_deadline {
                     tree_timeout = Some(SettleTiming {
                         mode: SettleMode::Strict,
