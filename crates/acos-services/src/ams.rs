@@ -5072,6 +5072,11 @@ impl AmsState {
         self.pending_resume_user_leaving.remove(&token)
     }
 
+    /// The user-leaving flag of the start that resumes `token`.
+    pub(crate) fn resume_user_leaving(&self, token: u64) -> Option<bool> {
+        self.pending_resume_user_leaving.get(&token).copied()
+    }
+
     pub(crate) fn bring_task_to_front(&mut self, task_id: i32) {
         let returns_to_home = self.tasks.iter().find(|t| t.id == task_id).is_some_and(
             |task| !Self::is_home_task(task) && Self::task_returns_to_home(task),

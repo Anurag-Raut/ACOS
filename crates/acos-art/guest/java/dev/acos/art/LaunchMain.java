@@ -9493,6 +9493,100 @@ public final class LaunchMain {
     }
 
     /**
+     * Follow a foreground change that the host made: a launch it delivered itself
+     * (a PendingIntent, a notification, the shell) or a task it brought to front.
+     *
+     * <p>`token` just resumed. When the host names it as the top Activity of this
+     * process, it owns the foreground, the host's order replaces the recorded one,
+     * and the Activities below stop, as after a local launch. The owner a local
+     * launch set is left alone, so an Activity that resumes late under it changes
+     * nothing.
+     */
+    static void adoptHostForeground(final IBinder token) {
+        IBinder previous;
+        synchronized (sForegroundLock) {
+            previous = sCurrentToken;
+        }
+        if (token == null || previous == token || sHostLaunchAwaitingObservation) return;
+        try {
+            java.util.List<IBinder> chain = hostForegroundChain(token);
+            if (chain.isEmpty()) return;
+            synchronized (sForegroundLock) {
+                if (sCurrentToken != previous) return;
+                recordOrderLocked(chain);
+                sCurrentToken = token;
+            }
+            recordActivityToken(token);
+            if (chain.size() > 1) startStopWatcher(token, chain.get(1));
+            System.out.println("ACOSLAUNCH MARK host-foreground token=" + tokenName(token)
+                    + " previous=" + tokenName(previous) + " live=" + chain.size());
+        } catch (Throwable x) {
+            System.out.println("ACOSLAUNCH MARK host-foreground-error " + x);
+        }
+        System.out.flush();
+    }
+
+    /** Make `chain`, top first, the recorded order. Caller holds {@link #sForegroundLock}. */
+    static void recordOrderLocked(java.util.List<IBinder> chain) {
+        for (int i = 0; i < chain.size(); i++) {
+            if (i + 1 < chain.size()) {
+                sFinishPrevious.put(chain.get(i), chain.get(i + 1));
+            } else {
+                sFinishPrevious.remove(chain.get(i));
+            }
+        }
+    }
+
+    /**
+     * Take the Activities below the finished foreground `token` from the host: a
+     * start can move a task to the front under the new Activity, so the one it
+     * covered is not always the one that returns.
+     */
+    static void followHostOrder(IBinder token) {
+        try {
+            java.util.List<IBinder> below = hostForegroundChain(token);
+            if (below.isEmpty()) return;
+            synchronized (sForegroundLock) {
+                if (sCurrentToken != token) return;
+                recordOrderLocked(below);
+                sFinishPrevious.put(token, below.get(0));
+            }
+        } catch (Throwable x) {
+            System.out.println("ACOSLAUNCH MARK host-foreground-error " + x);
+        }
+    }
+
+    /**
+     * The live Activities of this process, top first, when `token` is the top one
+     * or has finished; empty when it is a covered one.
+     */
+    static java.util.List<IBinder> hostForegroundChain(IBinder token) throws Throwable {
+        Class<?> sm = Class.forName("android.os.ServiceManager");
+        Method get = sm.getDeclaredMethod("getService", String.class);
+        get.setAccessible(true);
+        IBinder launch = (IBinder) get.invoke(null, "acos.launch");
+        if (launch == null) throw new IllegalStateException("acos.launch binder is null");
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken("dev.acos.art.ILaunch");
+            data.writeStrongBinder(token);
+            if (!launch.transact(5, data, reply, 0)) {
+                throw new IllegalStateException("acos.launch chain transact returned false");
+            }
+            reply.readException();
+            java.util.List<IBinder> chain = new java.util.ArrayList<IBinder>();
+            for (int left = reply.readInt(); left > 0; left--) {
+                chain.add(reply.readStrongBinder());
+            }
+            return chain;
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    /**
      * W38: start the Activity the app asked for through the stock path.
      *
      * <p>The request has already been recorded host-side by
@@ -9927,6 +10021,9 @@ public final class LaunchMain {
                             throw e.getCause() == null ? e : e.getCause();
                         }
                         String n = m.getName();
+                        if ("activityResumed".equals(n)) {
+                            adoptHostForeground((IBinder) a[0]);
+                        }
                         if (Boolean.TRUE.equals(result)
                                 && ("finishActivity".equals(n)
                                         || "finishActivityAffinity".equals(n))) {
@@ -10037,6 +10134,7 @@ public final class LaunchMain {
                 @Override
                 public void run() {
                     try {
+                        followHostOrder(tkn);
                         runFinishSequence(tkn);
                     } catch (Throwable x) {
                         System.out.println("ACOSLAUNCH MARK late-finish-error " + x);
@@ -10150,6 +10248,7 @@ public final class LaunchMain {
                         sLocallyWatchedFinishes.remove(token);
                         return;
                     }
+                    followHostOrder(token);
                     runFinishSequence(token);
                 } catch (Throwable x) {
                     System.out.println("ACOSLAUNCH MARK finish-watcher-error " + x);

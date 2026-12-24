@@ -1225,3 +1225,136 @@ fn task_switch_from_another_process_queues_auto_enter_pip_pause() {
         "host queues the stock autoEnteringPip pause: {messages:?}"
     );
 }
+
+/// `flags_ams` with a second affinity for `SINGLE_TOP_ACT`, which is in front.
+fn two_task_ams() -> (AmsState, i32, i32) {
+    let mut ams = flags_ams();
+    ams.manifests
+        .activity_affinities
+        .insert((PKG.into(), SINGLE_TOP_ACT.into()), "dev.acos.other".into());
+    guest_start(&mut ams, MAIN, 0);
+    let first = ams.tasks[0].id;
+    guest_start(&mut ams, SINGLE_TOP_ACT, NEW_TASK);
+    let other = ams.tasks[1].id;
+    let _ = ams.take_pending_launches();
+    (ams, first, other)
+}
+
+#[test]
+fn new_task_joins_the_task_of_its_affinity() {
+    let (mut ams, first, other) = two_task_ams();
+    guest_start(&mut ams, STANDARD, NEW_TASK);
+    assert_eq!(ams.pending_launches[0].task_id, first);
+    assert_eq!(ams.tasks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![other, first]);
+    assert_eq!(ams.tasks[1].activities.len(), 2);
+
+    // `singleTask` implies NEW_TASK and has no instance yet.
+    let (mut ams, first, _) = two_task_ams();
+    guest_start(&mut ams, SINGLE_TASK_ACT, 0);
+    assert_eq!(ams.pending_launches[0].task_id, first);
+}
+
+#[test]
+fn no_start_joins_a_single_instance_task() {
+    let mut ams = flags_ams();
+    guest_start(&mut ams, SINGLE_INSTANCE_ACT, 0);
+    let single = ams.tasks[0].id;
+    guest_start(&mut ams, STANDARD, NEW_TASK);
+    guest_start(&mut ams, MAIN, 0);
+    let tasks: Vec<i32> = ams.pending_launches.iter().map(|l| l.task_id).collect();
+    assert_ne!(tasks[1], single);
+    assert_eq!(tasks[1], tasks[2]);
+}
+
+#[test]
+fn a_task_returns_as_it_is_only_for_its_own_intent() {
+    let (mut ams, first, _) = two_task_ams();
+    let same = atm_start_activity_wire(&mut ams, &component_intent(MAIN, NEW_TASK), 0)
+        .expect("start")
+        .expect("handled");
+    assert_eq!(same.reply, vec![Value::Int(START_TASK_TO_FRONT)]);
+    assert!(ams.pending_launches.is_empty() && ams.new_intents.is_empty());
+    assert_eq!(ams.tasks.last().unwrap().id, first);
+
+    let mut other_filter = component_intent(MAIN, NEW_TASK);
+    other_filter.action = Some("android.intent.action.VIEW".into());
+    let added = atm_start_activity_wire(&mut ams, &other_filter, 0)
+        .expect("start")
+        .expect("handled");
+    assert_eq!(added.reply, vec![Value::Int(START_SUCCESS)]);
+    assert_eq!(ams.pending_launches[0].task_id, first);
+    assert!(ams.new_intents.is_empty());
+
+    other_filter.flags |= SINGLE_TOP;
+    let _ = ams.take_pending_launches();
+    let delivered = atm_start_activity_wire(&mut ams, &other_filter, 0)
+        .expect("start")
+        .expect("handled");
+    assert_eq!(delivered.reply, vec![Value::Int(START_DELIVERED_TO_TOP)]);
+    assert_eq!(ams.new_intents.len(), 1);
+}
+
+#[test]
+fn single_top_on_top_of_the_new_task_target_gets_the_intent() {
+    let (mut ams, _, other) = two_task_ams();
+    guest_start(&mut ams, STANDARD, NEW_TASK);
+    let _ = ams.take_pending_launches();
+    let reply = atm_start_activity_wire(&mut ams, &component_intent(SINGLE_TOP_ACT, NEW_TASK), 0)
+        .expect("start")
+        .expect("handled");
+    assert_eq!(reply.reply, vec![Value::Int(START_TASK_TO_FRONT)]);
+    assert!(ams.pending_launches.is_empty());
+    assert_eq!(ams.new_intents.len(), 1);
+    assert_eq!(ams.tasks.last().unwrap().id, other);
+}
+
+#[test]
+fn a_cleared_top_is_destroyed_after_the_target_resumes() {
+    let session = Session::new();
+    session.resumed(ROOT);
+    session.start(ROOT, STANDARD, 0);
+    session.client("activityPaused", &[Value::Binder(Some(BinderId(ROOT)))]);
+    session.resumed(SECOND);
+    let items = session.items(|state| {
+        state
+            .ams
+            .start_activity_with_caller(
+                &component_intent(MAIN, CLEAR_TOP | SINGLE_TOP),
+                0,
+                SECOND,
+                -1,
+                None,
+                Some(0),
+            )
+            .expect("clear top");
+        state.enqueue_pending_resumes();
+    });
+    let pause = ClientTransactionItem::PauseActivity {
+        finished: true,
+        user_leaving: false,
+        auto_entering_pip: false,
+    };
+    assert_eq!(items, vec![(SECOND, pause)]);
+    {
+        let state = session.state.lock().unwrap();
+        assert_eq!(state.foreground_chain(0, SECOND), vec![ROOT]);
+        assert_eq!(state.foreground_chain(0, ROOT), vec![ROOT]);
+    }
+    let after = session.items(|state| state.activity_resumed(ROOT, true).expect("resumed"));
+    assert_eq!(after, vec![(SECOND, ClientTransactionItem::DestroyActivity { finished: true })]);
+}
+
+#[test]
+fn a_host_start_pauses_the_top_of_the_same_process_first() {
+    let session = Session::new();
+    session.resumed(ROOT);
+    let items = session.items(|state| state.pause_process_top_for(0, SECOND, true));
+    let pause = ClientTransactionItem::PauseActivity {
+        finished: false,
+        user_leaving: true,
+        auto_entering_pip: false,
+    };
+    assert_eq!(items, vec![(ROOT, pause)]);
+    assert!(session.items(|state| state.pause_process_top_for(0, ROOT, true)).is_empty());
+    assert!(session.items(|state| state.pause_process_top_for(1, SECOND, true)).is_empty());
+}

@@ -2939,7 +2939,84 @@ impl AtmsState {
         for token in resumes {
             let tag = self.activity_tag(token);
             self.withdraw_pending_pause_stop(tag, token);
+            let user_leaving = self.ams.resume_user_leaving(token).unwrap_or(true);
+            self.pause_process_top_for(tag, token, user_leaving);
             self.queue_lifecycle(tag, token, ClientTransactionItem::ResumeActivity);
+        }
+    }
+
+    /// Pause the top activity of process `tag` before the host resumes or creates
+    /// `next` over it in the same process (`TaskFragment.startPausing`).
+    ///
+    /// [`Self::top_of_task`] does this for the top of another process. The guest
+    /// stops the paused activity after `next` resumes: it reads the new order from
+    /// [`Self::foreground_chain`]. A top that is not in a fullscreen task stays
+    /// resumed beside `next`.
+    pub fn pause_process_top_for(&mut self, tag: u32, next: u64, user_leaving: bool) {
+        let resumed =
+            |a: &ActivityRecord| a.resumed || a.lifecycle == ActivityLifecycle::Resumed;
+        if self.activities.iter().any(|a| a.token == next && resumed(a)) {
+            return;
+        }
+        let top = self.tops.get(&tag).copied().filter(|top| *top != next);
+        let running = top.and_then(|top| self.activities.iter().find(|a| a.token == top));
+        let Some((top, task)) = running
+            .filter(|a| !a.finished && resumed(a))
+            .map(|a| (a.token, a.task_id))
+        else {
+            return;
+        };
+        if self.pip_task_is_fullscreen(self.token_task_id(top).unwrap_or(task)) {
+            self.queue_lifecycle(
+                tag,
+                top,
+                ClientTransactionItem::PauseActivity {
+                    finished: false,
+                    user_leaving,
+                    auto_entering_pip: false,
+                },
+            );
+        }
+    }
+
+    /// The unfinished activities of process `tag`, top first and without a pinned
+    /// one, when `token` is the top one or has finished. Empty when `token` is
+    /// covered, such as an activity that resumes late under a newer launch.
+    pub fn foreground_chain(&self, tag: u32, token: u64) -> Vec<u64> {
+        let package = self
+            .processes
+            .iter()
+            .find(|p| p.tag == tag)
+            .map(|p| p.package_name.as_str());
+        let chain: Vec<u64> = self
+            .ams
+            .tasks
+            .iter()
+            .rev()
+            .flat_map(|task| task.activities.iter().rev())
+            .copied()
+            .filter(|token| self.pip.pinned.as_ref().is_none_or(|p| p.token != *token))
+            .filter(|token| {
+                self.ams.activities.iter().any(|a| {
+                    a.token == *token
+                        && !a.finished
+                        && if self.activities.iter().any(|known| known.token == *token) {
+                            process_tag_of(*token) == tag
+                        } else {
+                            Some(a.package.as_str()) == package
+                        }
+                })
+            })
+            .collect();
+        let finished = !self
+            .ams
+            .activities
+            .iter()
+            .any(|a| a.token == token && !a.finished);
+        if finished || chain.first() == Some(&token) {
+            chain
+        } else {
+            Vec::new()
         }
     }
 
@@ -6150,6 +6227,15 @@ impl AtmsService {
         if let Ok(mut state) = self.state.lock() {
             state.note_host_minted_activity_token(token);
         }
+    }
+
+    /// See [`AtmsState::foreground_chain`].
+    #[must_use]
+    pub fn foreground_chain(&self, tag: u32, token: u64) -> Vec<u64> {
+        self.state
+            .lock()
+            .map(|state| state.foreground_chain(tag, token))
+            .unwrap_or_default()
     }
 
     /// Whether the primary guest's local launch for the start just recorded must
