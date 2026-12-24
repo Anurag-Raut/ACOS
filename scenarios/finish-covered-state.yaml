@@ -1,0 +1,59 @@
+version: 1
+name: finish-covered-state
+description: >-
+  Splash covers itself with CoveredActivity and stops without finishing. It is
+  not visible while covered, keeps its counter, and resumes with counter=1 when
+  Covered finishes.
+app: fixtures/build/apps/finish-start.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.finishstart/.SplashActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: cover}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: cover}
+  - assert_log:
+      tag: AcosFinishStart
+      since_previous_step: true
+      ordered: true
+      timeout_ms: 5000
+      patterns:
+        - '^Splash.onPause$'
+        - '^Covered.onResume$'
+        - '^Splash.onStop$'
+  - assert_text:
+      selector: {id: covered_title}
+      text: {exact: Covered}
+  - assert_not_visible:
+      selector: {id: title}
+  - assert_not_visible:
+      selector: {id: counter}
+  - back: {}
+  - assert_log:
+      tag: AcosFinishStart
+      since_previous_step: true
+      ordered: true
+      timeout_ms: 5000
+      patterns:
+        - '^Covered.onPause$'
+        - '^Splash.onResume$'
+        - '^Covered.onStop$'
+        - '^Covered.onDestroy$'
+  - assert_text:
+      selector: {id: counter}
+      text: {exact: counter=1}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: Splash}
+  - assert_not_visible:
+      selector: {id: covered_title}
+  - assert_no_crash: {}

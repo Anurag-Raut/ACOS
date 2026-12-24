@@ -235,6 +235,47 @@ fn a_pause_stop_that_was_already_sent_is_not_withdrawn() {
     );
 }
 
+#[test]
+fn a_finished_activity_delivers_its_result_when_it_pauses() {
+    let mut atms = state();
+    resumed(
+        &mut atms,
+        CALLER,
+        "dev.acos.fixtures.permprobe/.MainActivity",
+    );
+    resumed(
+        &mut atms,
+        DIALOG,
+        "com.android.permissioncontroller/permission.ui.GrantPermissionsActivity",
+    );
+    let dialog = atms
+        .activities
+        .iter_mut()
+        .find(|a| a.token == DIALOG)
+        .expect("the controller record");
+    dialog.result_to = CALLER;
+    dialog.request_code = 7;
+    dialog.result_code = -1;
+    atms.finish_activity(DIALOG, -1, None).expect("finish");
+    atms.pending_lifecycle_calls.clear();
+    atms.activity_paused(DIALOG).expect("pause");
+    assert!(
+        has_result_item(&atms),
+        "the caller gets ActivityResultItem + ResumeActivityItem when the finisher pauses"
+    );
+    assert_eq!(
+        atms.lifecycle_of(CALLER),
+        Some(ActivityLifecycle::Resumed),
+        "the result transaction resumes the caller before the finisher is destroyed"
+    );
+    atms.pending_lifecycle_calls.clear();
+    atms.activity_destroyed(DIALOG).expect("destroy");
+    assert!(
+        !has_result_item(&atms),
+        "the result is delivered once, not again at destroy"
+    );
+}
+
 /// The Markor flow: the app launches Settings (same task) and separately asks
 /// for a permission (dialog above Settings). Stock keeps the dialog's result on
 /// the finished record while Settings is the activity revealed below it; the
