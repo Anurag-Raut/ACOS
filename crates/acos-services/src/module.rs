@@ -3269,6 +3269,7 @@ impl ModuleRegistry {
             Box::new(crate::modules::camera::CameraModule::new()),
             Box::new(crate::modules::multiwindow::MultiwindowModule::new()),
             Box::new(crate::modules::launcher::LauncherModule::new()),
+            Box::new(crate::modules::widgets::WidgetsModule::new()),
             Box::new(crate::modules::settings::SettingsModule::new()),
             Box::new(crate::modules::keystore::KeystoreModule::new()),
             Box::new(crate::modules::jobs::JobsModule::new()),

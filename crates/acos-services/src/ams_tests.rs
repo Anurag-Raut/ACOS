@@ -47,6 +47,11 @@
             enabled: None,
             meta_data: Vec::new(),
             resizeable_activity: None,
+            no_history: None,
+            exclude_from_recents: None,
+            document_launch_mode: None,
+            max_recents: None,
+            auto_remove_from_recents: None,
             supports_picture_in_picture: None,
         };
         let declared = DeclaredComponent::from_apk("pkg", &component);
@@ -80,6 +85,11 @@
             enabled: None,
             meta_data: Vec::new(),
             resizeable_activity: None,
+            no_history: None,
+            exclude_from_recents: None,
+            document_launch_mode: None,
+            max_recents: None,
+            auto_remove_from_recents: None,
             supports_picture_in_picture: None,
         };
         let exported =
@@ -241,6 +251,43 @@
         // The second singleTask launch reuses the top instance: no new launch.
         state.start_activity(&detail, 0, 0, 0).unwrap();
         assert_eq!(state.take_pending_launches().len(), 1);
+        assert_eq!(state.new_intents.len(), 1);
+    }
+
+    #[test]
+    fn single_task_reuse_queues_a_resume_for_a_background_task_only() {
+        let mut state = AmsState::new();
+        let mut db = db_with_fixture();
+        db.packages[0].activities.push(DeclaredComponent {
+            package: "dev.acos.fixtures.svcprovider".into(),
+            class: "dev.acos.fixtures.svcprovider.DetailActivity".into(),
+            exported: false,
+            launch_mode: 2,
+            filters: vec![],
+            permission: None,
+        });
+        state.manifests = db;
+        let detail = IntentFacts::explicit(
+            "dev.acos.fixtures.svcprovider",
+            "dev.acos.fixtures.svcprovider.DetailActivity",
+        );
+        state.start_activity(&detail, 0, 0, 0).unwrap();
+        let detail_token = state.activities[0].token;
+        assert!(
+            state.take_pending_resumes().is_empty(),
+            "a fresh singleTask launch needs no resume"
+        );
+        let mut main = IntentFacts::explicit(
+            "dev.acos.fixtures.svcprovider",
+            "dev.acos.fixtures.svcprovider.MainActivity",
+        );
+        main.flags = 0x1000_0000;
+        state.start_activity(&main, 0, 0, 0).unwrap();
+        assert_eq!(state.tasks.len(), 2);
+        let detail_task = state.tasks[0].id;
+        assert_eq!(state.start_activity(&detail, 0, 0, 0).unwrap(), START_TASK_TO_FRONT);
+        assert_eq!(state.take_pending_resumes(), vec![detail_token]);
+        assert_eq!(state.tasks.last().map(|t| t.id), Some(detail_task));
         assert_eq!(state.new_intents.len(), 1);
     }
 
@@ -579,14 +626,18 @@
             "dev.acos.fixtures.svcprovider",
             "dev.acos.fixtures.svcprovider.MainActivity",
         );
-        for (start_flags, intent_flags) in [(0x20, 0), (0, 0x20)] {
-            let mut intent = intent.clone();
-            intent.flags = intent_flags;
-            let err = state
-                .start_activity(&intent, start_flags, 0, 0)
-                .expect_err("flags");
-            assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }));
-        }
+        let err = state
+            .start_activity(&intent, 0x20, 0, 0)
+            .expect_err("unknown start flag");
+        assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }));
+        // AOSP stores unknown Intent flags in the Intent word; they are not
+        // Binder start flags and must not be refused.
+        let mut intent = intent;
+        intent.flags = 0x20;
+        assert_eq!(
+            state.start_activity(&intent, 0, 0, 0).expect("plain intent flag"),
+            START_SUCCESS
+        );
     }
 
     fn dynamic_filter(actions: &[&str], categories: &[&str]) -> ReceiverFilter {
@@ -1161,7 +1212,7 @@
         assert_eq!(
             ams.start_activity_with_caller(&launch_app, 0, 0, 0, None, Some(1))
                 .expect("bring app to front"),
-            START_SUCCESS
+            START_TASK_TO_FRONT
         );
         assert_eq!(ams.take_pending_resumes(), vec![primary_token]);
         assert_eq!(
@@ -1625,6 +1676,7 @@
                     authorities: vec![],
                     paths: vec![],
                     mime_types: vec!["text/plain".into()],
+                    priority: 0,
                 }],
                 permission: None,
             }],
@@ -1826,6 +1878,7 @@
                 kind: 0,
             }],
             mime_types: Vec::new(),
+            priority: 0,
         };
         let intent = IntentFacts {
             action: Some("android.intent.action.VIEW".into()),
@@ -1859,6 +1912,7 @@
                 kind: 0,
             }],
             mime_types: Vec::new(),
+            priority: 0,
         };
         let prefix_exact_port = Filter {
             actions: vec!["android.intent.action.VIEW".into()],
@@ -1874,6 +1928,7 @@
                 kind: 1,
             }],
             mime_types: Vec::new(),
+            priority: 0,
         };
         let ranked_intent = IntentFacts {
             action: Some("android.intent.action.VIEW".into()),
@@ -1896,6 +1951,7 @@
                 kind: 0,
             }],
             mime_types: vec!["image/png".into()],
+            priority: 0,
         };
         let scheme_with_prefix = Filter {
             actions: vec!["android.intent.action.VIEW".into()],
@@ -1911,6 +1967,7 @@
                 kind: 1,
             }],
             mime_types: vec!["image/png".into()],
+            priority: 0,
         };
         let content_intent = IntentFacts {
             action: Some("android.intent.action.VIEW".into()),

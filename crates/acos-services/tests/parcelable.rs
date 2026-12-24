@@ -1979,11 +1979,9 @@ fn remote_views_payload_round_trips_and_refuses_unknown_action_tag() {
             Value::Str(Some("Custom text".into())),
         ],
     );
-    let set_click = Parcelable::ordered(
-        "android.widget.RemoteViews$Action",
+    let click_response = Parcelable::ordered(
+        "android.widget.RemoteViews$RemoteResponse",
         vec![
-            Value::Int(1),
-            Value::Int(0x7f_08_0002),
             Value::Binder(Some(acos_parcel::binder::BinderId(9))),
             Value::Parcelable(Parcelable::Null),
             Value::Int(0),
@@ -1991,10 +1989,17 @@ fn remote_views_payload_round_trips_and_refuses_unknown_action_tag() {
             Value::StringList(None),
         ],
     );
+    let set_click = Parcelable::ordered(
+        "android.widget.RemoteViews$Action",
+        vec![
+            Value::Int(1),
+            Value::Int(0x7f_08_0002),
+            Value::Parcelable(click_response),
+        ],
+    );
     let rv = Parcelable::ordered(
         "android.widget.RemoteViews",
         vec![
-            Value::Int(0),
             Value::List(Some(vec![Value::Parcelable(bitmap_payload())])),
             Value::Parcelable(app_info.clone()),
             Value::Cond {
@@ -2015,7 +2020,7 @@ fn remote_views_payload_round_trips_and_refuses_unknown_action_tag() {
     assert_eq!(round_trip("android.widget.RemoteViews", &rv), rv);
 
     let mut bad_rev = rv.fields().expect("ordered").to_vec();
-    bad_rev[7] = Value::List(Some(vec![Value::Parcelable(Parcelable::ordered(
+    bad_rev[6] = Value::List(Some(vec![Value::Parcelable(Parcelable::ordered(
         "android.widget.RemoteViews$Action",
         vec![Value::Int(99)],
     ))]));
@@ -2226,5 +2231,58 @@ fn a_media_session_token_in_a_bundle_round_trips() {
     assert_eq!(
         decoded.expect("a bundle").get("android.mediaSession"),
         extras.get("android.mediaSession")
+    );
+}
+
+/// `PackageManager.getPackageInfo(pkg, GET_ACTIVITIES)` returns the declared
+/// `ActivityInfo` list. Apps that inspect task tops against the package's
+/// activities (Element Classic `isTaskCorrupted`) otherwise see an empty list
+/// and restart their launcher forever.
+#[test]
+fn package_info_activities_follow_get_activities_flag() {
+    use acos_services::pms::{ActivityInfo, AppInfo, PackageInfo, GET_ACTIVITIES};
+
+    let app = AppInfo::hello_views_fallback(std::path::Path::new("probe.apk"));
+    let activity = ActivityInfo {
+        name: "dev.acos.fixtures.pmsprobe.MainActivity".into(),
+        package_name: app.package_name.clone(),
+        launch_mode: 0,
+        document_launch_mode: 0,
+        max_recents: 0,
+        flags: 0,
+        theme: 0,
+        label_res: 0,
+        non_localized_label: None,
+        exported: true,
+        parent_activity_name: String::new(),
+        meta_data: Vec::new(),
+    };
+    let info = PackageInfo {
+        package_name: app.package_name.clone(),
+        version_code: 1,
+        version_name: "1.0".into(),
+        application: app,
+        activities: vec![activity],
+        requested_permissions: Vec::new(),
+        first_install_time: 0,
+        last_update_time: 0,
+        signatures: Vec::new(),
+        signature_scheme: 0,
+    };
+
+    let without = info.to_parcelable_with_flags(0);
+    assert_eq!(without.field(13), Some(&Value::List(None)));
+
+    let with = info.to_parcelable_with_flags(GET_ACTIVITIES);
+    let Some(Value::List(Some(activities))) = with.field(13) else {
+        panic!("GET_ACTIVITIES must encode the declared activities");
+    };
+    assert_eq!(activities.len(), 1);
+    let Value::Parcelable(activity) = &activities[0] else {
+        panic!("each activity is an ActivityInfo parcelable");
+    };
+    assert_eq!(
+        activity.field(0).and_then(Value::as_str),
+        Some("dev.acos.fixtures.pmsprobe.MainActivity")
     );
 }

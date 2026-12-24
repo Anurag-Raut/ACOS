@@ -322,7 +322,7 @@ for app in counter tree-cap widget-gallery todo-list multi-activity two-activity
            notif-perm-probe permissioncontroller perm-probe systemui \
            launcher settings settings-probe launch-extras-probe opaque-extras-probe jobs-probe crash-button \
            theme-probe theme-config-probe emu-config-probe prefs-seed storage-probe storage-second \
-           picker-probe; do
+           storage-bench picker-probe; do
     build_apk "$app"
 done
 
@@ -464,6 +464,10 @@ build_apk gms-fcm-probe
 # provider discovery, load, JS) into its UI tree and logcat tag WVProbe.
 build_apk webview-probe "$APPS_DIR/webview-probe/assets:assets"
 build_apk webview-settings-probe
+
+# widget-probe is the W-WIDGET fixture: AppWidgetProvider lifecycle, configure
+# activity, RemoteViewsService collection and RemoteCollectionItems adapter.
+build_apk widget-probe
 
 # insets-probe is the W7 window-model fixture: an edge-to-edge Activity that
 # prints the frame and the reported system-bar insets. It is the only fixture

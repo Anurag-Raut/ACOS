@@ -899,6 +899,11 @@ pub struct InsetsSource {
 }
 
 impl InsetsSource {
+    /// `InsetsSource.FLAG_SUPPRESS_SCRIM` (`android/view/InsetsSource.java`):
+    /// the system does not draw the navigation-bar contrast scrim over this
+    /// source.
+    pub const FLAG_SUPPRESS_SCRIM: i32 = 1;
+
     /// A source with `type_` matching the reference dumpsys.
     #[must_use]
     pub fn new(id: i32, type_: i32, frame: RectI, visible: bool) -> Self {

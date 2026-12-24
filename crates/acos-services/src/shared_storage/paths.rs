@@ -5,6 +5,7 @@
 //! `MediaProvider.java`, because an app sees the difference between `ENOENT`,
 //! `EACCES` and `EPERM`.
 
+use std::collections::HashSet;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 
@@ -624,6 +625,19 @@ impl SharedStorage {
         }
         let directory = self.volume()?.join(rel);
         let visible_all = caller.bypass(false) || is_package_private(&parts(rel));
+        let visible: Option<HashSet<String>> = if visible_all {
+            None
+        } else {
+            let mut names = HashSet::new();
+            for (path, (owner, media_type, pending)) in self.visibility_rows(rel)? {
+                if caller.can_read(owner.as_deref(), media_type)
+                    && (!pending || caller.owns(owner.as_deref()))
+                {
+                    names.insert(path);
+                }
+            }
+            Some(names)
+        };
         let mut out = Vec::new();
         for entry in std::fs::read_dir(directory).map_err(|error| error.raw_os_error().unwrap_or(EIO))?
         {
@@ -640,11 +654,10 @@ impl SharedStorage {
                 format!("{rel}/{name}")
             };
             if kind.is_file() && !visible_all {
-                let visible = self.row_at(&path)?.is_some_and(|row| {
-                    caller.can_read(row.owner.as_deref(), row.media_type)
-                        && (!row.pending || caller.owns(row.owner.as_deref()))
-                });
-                if !visible {
+                let is_visible = visible
+                    .as_ref()
+                    .is_some_and(|names| names.contains(&path));
+                if !is_visible {
                     continue;
                 }
             }

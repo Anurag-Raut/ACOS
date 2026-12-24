@@ -1,0 +1,35 @@
+# Negative twin of w7-nav-bar-scrim: the old white contrast scrim hash at the
+# navigation-bar strip must fail with ASSERTION_FAILED. A pass would mean the
+# assertion cannot see the white strip.
+version: 1
+name: w7-nav-bar-scrim-wrong
+insets: report
+description: >-
+  Expecting the old white contrast-scrim hash across the navigation-bar strip
+  must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/insets-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - screenshot
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.insetsprobe/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: probe_mode}, timeout_ms: 20000}
+  - assert_text: {selector: {id: probe_mode}, text: {exact: "mode=edge-to-edge"}}
+  - capture: {name: w7-nav-bar-scrim-wrong, format: png, fresh: true}
+  - assert_region:
+      x: 0
+      y: 2337
+      w: 1080
+      h: 63
+      hash: "e333a5361ddc570689719a401fee8febbebca24f8e125c24f939c748a45bb1f6"
+  - assert_no_crash: {}

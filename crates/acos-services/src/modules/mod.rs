@@ -25,6 +25,7 @@ pub mod telephony;
 pub mod time;
 pub mod vibrator;
 pub mod webview;
+pub mod widgets;
 pub mod wifi;
 
 /// The host APK a module's declared `system_app` installs (ADR-0029: the
@@ -58,6 +59,7 @@ pub fn system_app_apk_for_profile(
             .or_else(|| permissions::system_app_apk(module, app, config))
             .or_else(|| notifications::system_app_apk(module, app, config))
             .or_else(|| launcher::system_app_apk(module, app, config))
+            .or_else(|| widgets::system_app_apk(module, app, config))
             .or_else(|| settings::system_app_apk(module, app, config)),
         crate::module::Profile::Microg => gms::system_app_apk(module, app, config),
         _ => None,

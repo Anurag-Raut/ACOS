@@ -42,6 +42,8 @@
 //! does (manifest `<uses-permission>` is a declaration, not a grant).
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -50,6 +52,21 @@ use crate::value::{Parcelable, Value as WireValue};
 
 /// The permission of op 92, all-files access.
 pub const MANAGE_EXTERNAL_STORAGE: &str = "android.permission.MANAGE_EXTERNAL_STORAGE";
+
+/// Host-side file in a Session's app-data root that carries permission and
+/// app-op state across a `reset` task relaunch. It is removed with the app data
+/// on a clearing scope (stock `pm clear`).
+pub const STATE_FILE_NAME: &str = ".acos-permission-state.json";
+
+/// `PermissionManager.KILL_APP_REASON_PERMISSIONS_REVOKED`
+/// (`PermissionManagerServiceImpl.onPermissionRevoked` passes it to
+/// `ActivityManager.killUidForPermissionChange`).
+pub const KILL_REASON_PERMISSIONS_REVOKED: &str = "permissions revoked";
+
+/// The reason `StorageManagerService.onAppOpsChanged` passes when op 92 leaves
+/// `MODE_ALLOWED` (`AppOpsManager.opToName(OP_MANAGE_EXTERNAL_STORAGE) +
+/// " changed."`).
+pub const KILL_REASON_MANAGE_EXTERNAL_STORAGE: &str = "MANAGE_EXTERNAL_STORAGE changed.";
 
 /// `Process.SYSTEM_UID`: `system_server`, the uid every host-originated binder
 /// transaction runs as (BINDERPID).
@@ -64,6 +81,65 @@ pub const PERMISSION_DENIED: i32 = -1;
 #[must_use]
 pub fn is_isolated_uid(uid: u32) -> bool {
     (90_000..100_000).contains(&(uid % 100_000))
+}
+
+fn write_state_file(path: &Path, doc: &Value) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", path.display()),
+        )
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid permission state path {}", path.display()),
+            )
+        })?;
+    let tmp = parent.join(format!(".{name}.tmp"));
+    let bytes = serde_json::to_vec(doc)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    fs::write(&tmp, bytes)?;
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Apply stock `pm clear`'s permission half (`clearApplicationUserData` ->
+/// `resetRuntimePermissions`): drop the runtime-grant entries and clear the
+/// user flags of the rest. Special app-op state (`MANAGE_EXTERNAL_STORAGE` and
+/// other packages' op-92 grants) stays, because stock does not reset AppOps
+/// modes when app data is cleared.
+pub fn reset_runtime_permissions_state(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut doc: Value = serde_json::from_slice(bytes).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("permission state is not JSON: {error}"),
+        )
+    })?;
+    let Some(root) = doc.as_object_mut() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "permission state is not a JSON object",
+        ));
+    };
+    if let Some(entries) = root.get_mut("entries").and_then(Value::as_object_mut) {
+        entries.retain(|name, _| !PermissionStore::is_dangerous(name));
+        for entry in entries.values_mut() {
+            if let Some(fields) = entry.as_object_mut() {
+                for flag in ["user_set", "user_fixed", "requested"] {
+                    fields.insert(flag.to_string(), json!(false));
+                }
+            }
+        }
+    }
+    serde_json::to_vec(&doc)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 /// Per-user app id (`UserHandle.getAppId`).
@@ -360,6 +436,17 @@ pub struct PermissionRequest {
     pub package: String,
 }
 
+/// One process stop requested by a permission or app-op revocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingProcessKill {
+    /// The package whose process must stop.
+    pub package: String,
+    /// The package UID, when the published UID table names one.
+    pub uid: Option<u32>,
+    /// The stock kill reason.
+    pub reason: String,
+}
+
 /// The runtime-permission table.
 ///
 /// ACOS installs one package per session, so the table is keyed by permission
@@ -404,6 +491,10 @@ pub struct PermissionStore {
     storage_targets: Vec<(String, i32, bool)>,
     /// Packages other than [`Self::package`] that hold op 92.
     all_files: std::collections::BTreeSet<String>,
+    /// Process stops the launcher must carry out, in request order.
+    pending_kills: Vec<PendingProcessKill>,
+    /// Where mutations are written so a `reset` relaunch keeps this state.
+    persist_path: Option<PathBuf>,
 }
 
 impl PermissionStore {
@@ -429,6 +520,112 @@ impl PermissionStore {
             microg_verified: Vec::new(),
             storage_targets: Vec::new(),
             all_files: std::collections::BTreeSet::new(),
+            pending_kills: Vec::new(),
+            persist_path: None,
+        }
+    }
+
+    /// Load a persisted permission/app-op snapshot, then write every later
+    /// mutation back to `path`. A missing file is a fresh install state.
+    pub fn attach_state_file(&mut self, path: PathBuf) -> std::io::Result<()> {
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let doc: Value = serde_json::from_slice(&bytes).map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("permission state {} is not JSON: {error}", path.display()),
+                    )
+                })?;
+                let same_package = doc
+                    .get("package")
+                    .and_then(Value::as_str)
+                    .map_or(true, |package| {
+                        self.package.is_empty() || package == self.package
+                    });
+                if same_package {
+                    let mut entries = BTreeMap::new();
+                    if let Some(map) = doc.get("entries").and_then(Value::as_object) {
+                        for (name, value) in map {
+                            let Some(fields) = value.as_object() else {
+                                continue;
+                            };
+                            entries.insert(
+                                name.clone(),
+                                PermissionEntry {
+                                    granted: fields
+                                        .get("granted")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    user_set: fields
+                                        .get("user_set")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    user_fixed: fields
+                                        .get("user_fixed")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    requested: fields
+                                        .get("requested")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                },
+                            );
+                        }
+                    }
+                    self.entries = entries;
+                    self.all_files = doc
+                        .get("all_files")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.persist_path = Some(path);
+        Ok(())
+    }
+
+    /// Write the runtime-permission table and op-92 grants to the state file.
+    /// Best-effort: a read-only or full disk is reported on stderr and never
+    /// turns a permission API answer into a failure.
+    fn persist_state(&self) {
+        let Some(path) = self.persist_path.as_deref() else {
+            return;
+        };
+        let entries: serde_json::Map<String, Value> = self
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    json!({
+                        "granted": entry.granted,
+                        "user_set": entry.user_set,
+                        "user_fixed": entry.user_fixed,
+                        "requested": entry.requested,
+                    }),
+                )
+            })
+            .collect();
+        let doc = json!({
+            "version": 1,
+            "package": self.package,
+            "entries": entries,
+            "all_files": self.all_files.iter().cloned().collect::<Vec<_>>(),
+        });
+        if let Err(error) = write_state_file(path, &doc) {
+            eprintln!(
+                "acos-services: permission state: cannot write {}: {error}",
+                path.display()
+            );
         }
     }
 
@@ -651,11 +848,13 @@ impl PermissionStore {
         entry.user_fixed = false;
         entry.requested = true;
         self.mutations.push(format!("grant:{permission}"));
+        self.persist_state();
     }
 
     /// The user answered "Don't allow" (`never_ask_again` = "Don't allow" plus
     /// the system's `USER_FIXED` flag).
     pub fn deny(&mut self, permission: &str, never_ask_again: bool) {
+        let before = self.check(permission);
         let entry = self.entries.entry(permission.to_string()).or_default();
         entry.granted = false;
         entry.user_set = true;
@@ -665,12 +864,79 @@ impl PermissionStore {
             "deny:{permission}{}",
             if never_ask_again { ":fixed" } else { "" }
         ));
+        if before == PERMISSION_GRANTED && self.check(permission) != PERMISSION_GRANTED {
+            let package = self.package.clone();
+            self.request_kill(&package, KILL_REASON_PERMISSIONS_REVOKED);
+        }
+        self.persist_state();
     }
 
     /// `revokeRuntimePermission`: forget the runtime state, back to install.
     pub fn revoke(&mut self, permission: &str) {
+        let before = self.check(permission);
         self.entries.remove(permission);
         self.mutations.push(format!("revoke:{permission}"));
+        if before == PERMISSION_GRANTED && self.check(permission) != PERMISSION_GRANTED {
+            let package = self.package.clone();
+            self.request_kill(&package, KILL_REASON_PERMISSIONS_REVOKED);
+        }
+        self.persist_state();
+    }
+
+    /// `revokeRuntimePermission(packageName, permissionName, userId, reason)`:
+    /// the package form the framework proxy calls. The runtime table describes
+    /// the session's primary package; a caller naming it (or no package) takes
+    /// the same path as [`Self::revoke`]. A named other package is still a
+    /// permission revocation of that package, so it requests its process stop
+    /// with the caller's reason.
+    pub fn revoke_runtime(&mut self, package: &str, permission: &str, reason: Option<&str>) {
+        if package.is_empty() || package == self.package {
+            let before = self.check(permission);
+            self.entries.remove(permission);
+            self.mutations.push(format!("revoke:{permission}"));
+            if before == PERMISSION_GRANTED && self.check(permission) != PERMISSION_GRANTED {
+                let package = self.package.clone();
+                self.request_kill(
+                    &package,
+                    reason.unwrap_or(KILL_REASON_PERMISSIONS_REVOKED),
+                );
+            }
+            self.persist_state();
+            return;
+        }
+        self.mutations
+            .push(format!("revoke:{package}:{permission}"));
+        self.request_kill(package, reason.unwrap_or(KILL_REASON_PERMISSIONS_REVOKED));
+    }
+
+    /// Queue a stop of `package`'s process. Empty packages without a UID
+    /// target nothing and are skipped.
+    fn request_kill(&mut self, package: &str, reason: &str) {
+        let package = if package.is_empty() {
+            self.package.clone()
+        } else {
+            package.to_string()
+        };
+        let uid = self.uid_for_package(&package);
+        if package.is_empty() && uid.is_none() {
+            return;
+        }
+        self.pending_kills.push(PendingProcessKill {
+            package,
+            uid,
+            reason: reason.to_string(),
+        });
+    }
+
+    /// Drain the queued process stops, in order.
+    pub fn take_pending_kills(&mut self) -> Vec<PendingProcessKill> {
+        std::mem::take(&mut self.pending_kills)
+    }
+
+    /// Queued process stops not yet drained by the launcher.
+    #[must_use]
+    pub fn pending_kills(&self) -> &[PendingProcessKill] {
+        &self.pending_kills
     }
 
     /// `updatePermissionFlags` with `FLAG_PERMISSION_USER_SET` in the mask.
@@ -679,6 +945,7 @@ impl PermissionStore {
         entry.user_set = value;
         self.mutations
             .push(format!("update_flags:{permission}:user_set={value}"));
+        self.persist_state();
     }
 
     /// `updatePermissionFlags` with `FLAG_PERMISSION_USER_FIXED` in the mask.
@@ -687,6 +954,7 @@ impl PermissionStore {
         entry.user_fixed = value;
         self.mutations
             .push(format!("update_flags:{permission}:user_fixed={value}"));
+        self.persist_state();
     }
 
     /// Record that the framework asked for these permissions. `requested` is
@@ -704,6 +972,7 @@ impl PermissionStore {
             request_code,
             package: package.to_string(),
         });
+        self.persist_state();
     }
 
     /// Record a request that never reached a dialog: the permission controller
@@ -711,6 +980,7 @@ impl PermissionStore {
     pub fn refuse_request(&mut self, permissions: &[String], package: &str) {
         self.refused
             .push((permissions.to_vec(), package.to_string()));
+        self.persist_state();
     }
 
     /// Record a request the dialog system app is answering (SYSUI1): the same
@@ -729,6 +999,7 @@ impl PermissionStore {
             request_code: -1,
             package: package.to_string(),
         });
+        self.persist_state();
     }
 
     /// Apply the controller's dialog answer to the table (SYSUI1).
@@ -797,13 +1068,29 @@ impl PermissionStore {
             if allowed {
                 self.grant(MANAGE_EXTERNAL_STORAGE);
             } else {
-                self.deny(MANAGE_EXTERNAL_STORAGE, false);
+                let entry = self
+                    .entries
+                    .entry(MANAGE_EXTERNAL_STORAGE.to_string())
+                    .or_default();
+                entry.granted = false;
+                entry.user_set = true;
+                entry.user_fixed = false;
+                entry.requested = true;
+                self.mutations
+                    .push(format!("deny:{MANAGE_EXTERNAL_STORAGE}"));
             }
         } else if allowed {
             self.all_files.insert(package.to_string());
         } else {
             self.all_files.remove(package);
         }
+        if !allowed {
+            // `StorageManagerService.onAppOpsChanged`:
+            // `OP_MANAGE_EXTERNAL_STORAGE` kills whenever the mode is not
+            // `MODE_ALLOWED`; granting never kills.
+            self.request_kill(package, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
+        }
+        self.persist_state();
     }
 
     /// Resolve the single package that owns `uid` in the published UID table.
@@ -1439,5 +1726,111 @@ mod tests {
             PERMISSION_DENIED,
             "unknown uid without a grant is denied"
         );
+    }
+
+    #[test]
+    fn revoking_a_granted_permission_queues_a_process_kill_and_granting_does_not() {
+        let mut store = store();
+        let camera = "android.permission.CAMERA";
+        store.grant(camera);
+        assert!(
+            store.pending_kills().is_empty(),
+            "granting runtime permission never kills the app"
+        );
+        assert_eq!(
+            store.check(camera),
+            PERMISSION_GRANTED,
+            "the test granted a real permission"
+        );
+        store.revoke(camera);
+        let kills = store.take_pending_kills();
+        assert_eq!(kills.len(), 1, "revoke queues one process stop");
+        assert_eq!(kills[0].package, "com.acos.probe");
+        assert_eq!(kills[0].reason, KILL_REASON_PERMISSIONS_REVOKED);
+        assert!(store.take_pending_kills().is_empty(), "drained once");
+
+        // Revoking an already-denied permission changes nothing and kills nothing.
+        store.revoke(camera);
+        assert!(store.pending_kills().is_empty());
+        // Denying the previously granted permission is also a revocation.
+        store.grant(camera);
+        let _ = store.take_pending_kills();
+        store.deny(camera, false);
+        assert_eq!(store.pending_kills().len(), 1);
+    }
+
+    #[test]
+    fn revoking_all_files_access_queues_a_kill_with_the_storage_reason() {
+        let mut store = store();
+        let package = "com.acos.probe";
+        store.set_all_files_access(package, true);
+        assert!(store.all_files_access(package));
+        assert!(store.pending_kills().is_empty(), "granting all files does not kill");
+        store.set_all_files_access(package, false);
+        assert!(!store.all_files_access(package));
+        let kills = store.take_pending_kills();
+        assert_eq!(kills.len(), 1, "revoking all files queues one stop");
+        assert_eq!(kills[0].package, package);
+        assert_eq!(kills[0].reason, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
+        // A secondary package's op-92 revoke names that package, too.
+        store.set_all_files_access("com.acos.second", true);
+        store.set_all_files_access("com.acos.second", false);
+        let kills = store.take_pending_kills();
+        assert_eq!(kills.len(), 1);
+        assert_eq!(kills[0].package, "com.acos.second");
+        assert_eq!(kills[0].reason, KILL_REASON_MANAGE_EXTERNAL_STORAGE);
+    }
+
+    #[test]
+    fn permission_and_app_op_state_survives_a_task_relaunch_and_pm_clear_resets_runtime_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "acos-permission-state-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(STATE_FILE_NAME);
+
+        let mut first = store();
+        first.attach_state_file(path.clone()).unwrap();
+        first.grant("android.permission.CAMERA");
+        first.deny("android.permission.READ_MEDIA_IMAGES", true);
+        first.set_all_files_access(MANAGE_EXTERNAL_STORAGE, true);
+        first.set_all_files_access("com.acos.second", true);
+
+        // A task reset relaunches acos-art and loads the same file.
+        let mut task_reset = store();
+        task_reset.attach_state_file(path.clone()).unwrap();
+        assert_eq!(
+            task_reset.check("android.permission.CAMERA"),
+            PERMISSION_GRANTED
+        );
+        assert_eq!(
+            task_reset.check("android.permission.READ_MEDIA_IMAGES"),
+            PERMISSION_DENIED
+        );
+        assert!(task_reset.never_ask_again("android.permission.READ_MEDIA_IMAGES"));
+        assert!(task_reset.all_files_access(MANAGE_EXTERNAL_STORAGE));
+        assert!(task_reset.all_files_access("com.acos.second"));
+
+        // Stock `pm clear` resets runtime permissions but not AppOps modes.
+        let cleared =
+            reset_runtime_permissions_state(&fs::read(&path).unwrap()).unwrap();
+        fs::write(&path, cleared).unwrap();
+        let mut data_reset = store();
+        data_reset.attach_state_file(path.clone()).unwrap();
+        assert_eq!(
+            data_reset.check("android.permission.CAMERA"),
+            PERMISSION_DENIED
+        );
+        assert_eq!(
+            data_reset.check("android.permission.READ_MEDIA_IMAGES"),
+            PERMISSION_DENIED
+        );
+        assert!(!data_reset.never_ask_again("android.permission.READ_MEDIA_IMAGES"));
+        assert!(data_reset.all_files_access(MANAGE_EXTERNAL_STORAGE));
+        assert!(data_reset.all_files_access("com.acos.second"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

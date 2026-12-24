@@ -1,0 +1,68 @@
+# W-STORAGE-C negative twin: after the revoke stops the app and reset relaunches
+# it, all-files access is still denied. Asserting the stale granted state must
+# fail with ASSERTION_FAILED.
+version: 1
+name: storage-revoke-stops-process-wrong
+description: >-
+  NEGATIVE: after revoking all-files access and relaunching the task the app is
+  still denied; asserting the granted state must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/storage-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.permissions
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.MANAGE_EXTERNAL_STORAGE"}
+      expect:
+        ok: true
+
+  - tap:
+      selector: {id: btn_probe_other}
+
+  - wait_for:
+      selector: {id: status, text: {exact: "other manager=true query=0 read=no-uri"}}
+      timeout_ms: 30000
+
+  - service_ctl:
+      module: system.permissions
+      op: revoke
+      args: {permission: "android.permission.MANAGE_EXTERNAL_STORAGE"}
+      expect:
+        ok: true
+
+  - reset: {scope: task}
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_probe_other}
+
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "other manager=true query=0 read=no-uri"}

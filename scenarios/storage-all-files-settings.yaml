@@ -108,21 +108,20 @@ steps:
   - tap:
       selector: {id: settings_all_files_switch}
 
-  - assert_log:
-      tag: AcosSettings
-      since_previous_step: false
-      patterns:
-        - '^ACOSPROBE settings_all_files package=dev\.acos\.fixtures\.storageprobe uid=[0-9]+ enabled=false mode=2$'
-
-  - assert_state:
-      selector: {id: settings_all_files_switch}
-      checked: false
-
-  - tap:
-      selector: {id: settings_back}
+  # The revoke stops the app process, as on stock Android. The Settings screen
+  # is a secondary process; resetting the task relaunches the app with its
+  # data and shared volume, and the revoked op remains denied.
+  - reset: {scope: task}
 
   - wait_for:
       selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: btn_second}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "second uri=content://media/external/images/media/"}}
       timeout_ms: 30000
 
   - tap:

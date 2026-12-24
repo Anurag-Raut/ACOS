@@ -54,4 +54,10 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="Open Plain" />
+
+    <Button
+        android:id="@+id/btn_plain_task"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Open Plain (New Task)" />
 </LinearLayout>

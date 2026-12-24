@@ -1364,7 +1364,12 @@ fn appwidget_provider_info(
     let initial_layout = widget_resource(root, "initialLayout", 0);
     let initial_keyguard_layout = widget_resource(root, "initialKeyguardLayout", 0);
     let configure = widget_string(root, "configure", resources)
-        .map(|class| {
+        .map(|raw| {
+            let class = if raw.starts_with('.') {
+                format!("{package}{raw}")
+            } else {
+                raw
+            };
             Value::TypedObject(Parcelable::ordered(
                 "android.content.ComponentName",
                 vec![
@@ -1482,6 +1487,8 @@ pub(crate) fn app_widget_providers_from_apk(
             name: class.clone(),
             package_name: manifest.package.clone(),
             launch_mode: 0,
+            document_launch_mode: 0,
+            max_recents: 0,
             flags: 0,
             theme: receiver.theme.unwrap_or(0) as i32,
             label_res: label_spec.res,

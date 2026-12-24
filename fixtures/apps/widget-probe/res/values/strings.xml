@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Widget Fixture</string>
+    <string name="widget_label">Fixture Widget</string>
+    <string name="widget_config_label">Fixture Config Widget</string>
+    <string name="widget_collection_label">Fixture Collection Widget</string>
+    <string name="widget_items_label">Fixture Items Widget</string>
+    <string name="widget_description">ACOS widget lifecycle fixture</string>
+    <string name="widget_collection_description">ACOS widget collection fixture</string>
+    <string name="widget_ready">Widget fixture ready</string>
+    <string name="widget_initial">Fixture Widget</string>
+    <string name="widget_collection_title">Collection Widget</string>
+    <string name="widget_item_initial">Collection Item</string>
+    <string name="configure_widget">Configure widget</string>
+    <string name="pin_widget">Pin widget</string>
+</resources>

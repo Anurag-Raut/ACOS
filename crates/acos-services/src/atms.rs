@@ -118,8 +118,7 @@ pub enum ClientTransactionItem {
     PauseActivity {
         /// `finished`.
         finished: bool,
-        /// `userLeaving` (`performUserLeavingActivity`: `onPictureInPictureRequested`
-        /// then `onUserLeaveHint`).
+        /// `mUserLeaving`: `onUserLeaveHint` runs in the paused activity.
         user_leaving: bool,
         /// `autoEnteringPip`: the framework marks the activity as in PiP before
         /// `onPause` runs.
@@ -1036,6 +1035,10 @@ pub struct AtmsState {
     /// not reported back yet. Only these (and guest-tagged tokens or recorded
     /// launches) may be adopted; an arbitrary id still fails.
     pub host_minted_activity_tokens: std::collections::BTreeSet<u64>,
+    /// Placeholder tokens of primary guest starts that auto-entered the previous
+    /// activity into PiP. The guest reads this through the mint reply and
+    /// schedules its own `PauseActivityItem(autoEnteringPip=true)`.
+    pub auto_pip_pending: std::collections::BTreeSet<u64>,
     pub uimode: Option<std::sync::Arc<std::sync::Mutex<crate::declared::UiModeState>>>,
     /// The session's window manager, when installed. PiP reads the display
     /// geometry and applies pinned task bounds/layer order through it.
@@ -1093,6 +1096,7 @@ impl AtmsState {
             primary_activity: None,
             expected_guest_activities: std::collections::VecDeque::new(),
             host_minted_activity_tokens: std::collections::BTreeSet::new(),
+            auto_pip_pending: std::collections::BTreeSet::new(),
             uimode: None,
             wms: None,
             supports_picture_in_picture: false,
@@ -1106,6 +1110,28 @@ impl AtmsState {
         if token != 0 {
             self.host_minted_activity_tokens.insert(token);
         }
+    }
+
+    /// Whether the primary guest's local launch for the start just recorded must
+    /// pause the previous activity with `autoEnteringPip=true`. The host has
+    /// already pinned it; the guest schedules the stock Pause item itself.
+    pub fn take_local_launch_auto_pip(&mut self, tag: u32) -> bool {
+        if tag != PRIMARY_PROCESS_TAG {
+            return false;
+        }
+        let token = {
+            let pending = &self.ams.pending_launches;
+            let marked = &self.auto_pip_pending;
+            pending
+                .iter()
+                .find(|launch| {
+                    launch.origin == crate::ams::LaunchOrigin::Guest
+                        && launch.caller_tag == Some(PRIMARY_PROCESS_TAG)
+                        && marked.contains(&launch.token)
+                })
+                .map(|launch| launch.token)
+        };
+        token.is_some_and(|token| self.auto_pip_pending.remove(&token))
     }
 
     pub fn expect_guest_activity(&mut self, class: &str, task_id: i32) {
@@ -1828,11 +1854,17 @@ impl AtmsState {
         let index = if let Some(index) = self.activities.iter().position(|a| a.token == token) {
             index
         } else {
-            let launch = self.ams.launch_facts_for(token);
+            let launch = self.ams.launch_facts_for(token).cloned();
             let mut record = ActivityRecord::new(token, activity);
             if let Some(facts) = launch {
+                record.task_id = facts.task_id;
                 record.launched_from_uid = facts.launched_from_uid;
                 record.share_identity = facts.share_identity;
+                if facts.result_to != 0 && facts.result_to != token {
+                    record.result_to = facts.result_to;
+                    record.request_code = facts.request_code;
+                    record.result_who = facts.result_who.clone();
+                }
             }
             self.activities.push(record);
             self.activities.len() - 1
@@ -2047,9 +2079,17 @@ impl AtmsState {
         if let Some(task_id) = adopted_task {
             adopted.task_id = task_id;
         }
-        if let Some(facts) = self.ams.launch_facts_for(token) {
+        if let Some(facts) = self.ams.launch_facts_for(token).cloned() {
+            if adopted_task.is_none() {
+                adopted.task_id = facts.task_id;
+            }
             adopted.launched_from_uid = facts.launched_from_uid;
             adopted.share_identity = facts.share_identity;
+            if facts.result_to != 0 && facts.result_to != token {
+                adopted.result_to = facts.result_to;
+                adopted.request_code = facts.request_code;
+                adopted.result_who = facts.result_who.clone();
+            }
         }
         self.activities.push(adopted);
         self.seed_activity_orientation(token);
@@ -2065,6 +2105,16 @@ impl AtmsState {
             "adopted token={token:#x} activity={name} placeholder={placeholder:?} guest_tagged={guest_binder} host_minted={host_minted}"
         ));
         true
+    }
+
+    /// Clear result links that `FLAG_ACTIVITY_FORWARD_RESULT` moved off a
+    /// source activity (`ActivityStarter` sets `sourceRecord.resultTo = null`).
+    fn apply_result_clears(&mut self) {
+        for token in self.ams.take_result_clears() {
+            if let Some(record) = self.activities.iter_mut().find(|a| a.token == token) {
+                record.result_to = 0;
+            }
+        }
     }
 
     /// Record the caller of a start that depends on it before it runs: a
@@ -2628,7 +2678,16 @@ impl AtmsState {
     /// before the record moves, and the app's callbacks are the evidence.
     fn top_of_task(&mut self, token: u64) {
         let tag = self.activity_tag(token);
+        let launch_user_leaving = self
+            .ams
+            .launch_facts_for(token)
+            .map_or(true, |facts| facts.intent.flags & crate::ams::NO_USER_ACTION == 0);
+        let user_leaving = self
+            .ams
+            .take_resume_user_leaving(token)
+            .unwrap_or(launch_user_leaving);
         let shade_overlay = self.is_shade_overlay(token);
+        let resuming_task = self.token_task_id(token);
         let losers: Vec<(u32, u64)> = self
             .tops
             .iter()
@@ -2645,7 +2704,16 @@ impl AtmsState {
                 self.tops.remove(&other_tag);
                 continue;
             };
-            if record.finished {
+            if record.finished
+                || self
+                    .ams
+                    .activities
+                    .iter()
+                    .any(|activity| activity.token == other_token && activity.finished)
+            {
+                // A host-forced finish (task clear or no-history) already
+                // queued this activity's Pause(finished)+Destroy; it must not
+                // also receive the ordinary Pause+Stop of a live top.
                 self.tops.remove(&other_tag);
                 continue;
             }
@@ -2672,13 +2740,43 @@ impl AtmsState {
             // reported the resume, and stock ATMS pauses exactly the activity
             // that is resumed on screen.
             let resumed = record.resumed || matches!(record.lifecycle, ActivityLifecycle::Resumed);
+            // AOSP `Task.startActivityLocked` enables auto-PiP on a task switch
+            // (a new task or another task brought to front), not on an ordinary
+            // start of another activity in the same task.
+            let task_switch = resuming_task.is_some()
+                && self
+                    .token_task_id(other_token)
+                    .is_some_and(|task| Some(task) != resuming_task);
+            let loser_index = self
+                .activities
+                .iter()
+                .position(|a| a.token == other_token);
+            let auto_enter = resumed
+                && user_leaving
+                && task_switch
+                && loser_index.is_some_and(|index| self.can_auto_enter_pip(index, other_token));
+            if auto_enter {
+                let index = loser_index.expect("checked above");
+                let params = self
+                    .pip
+                    .params
+                    .get(&other_token)
+                    .cloned()
+                    .unwrap_or_else(PipParams::empty);
+                if let Ok(true) =
+                    self.pin_activity_in_picture_in_picture(index, other_token, &params, true, true)
+                {
+                    self.tops.remove(&other_tag);
+                    continue;
+                }
+            }
             if resumed {
                 self.queue_lifecycle(
                     other_tag,
                     other_token,
                     ClientTransactionItem::PauseActivity {
                         finished: false,
-                        user_leaving: home_leaving,
+                        user_leaving,
                         auto_entering_pip: false,
                     },
                 );
@@ -2718,6 +2816,98 @@ impl AtmsState {
             .find(|a| a.token == token)
             .map(|_| process_tag_of(token))
             .unwrap_or_else(|| process_tag_of(token))
+    }
+
+    /// The task an activity token belongs to, from the task table or launch facts.
+    fn token_task_id(&self, token: u64) -> Option<i32> {
+        self.ams
+            .activities
+            .iter()
+            .find(|a| a.token == token)
+            .map(|a| a.task_id)
+            .or_else(|| self.ams.launch_facts_for(token).map(|facts| facts.task_id))
+            .or_else(|| {
+                self.activities
+                    .iter()
+                    .find(|a| a.token == token)
+                    .map(|a| a.task_id)
+            })
+    }
+
+    /// Whether the activity at `index` may auto-enter PiP when its task loses
+    /// focus (`TaskFragment.startPausing` / `checkEnterPictureInPictureState`).
+    fn can_auto_enter_pip(&self, index: usize, token: u64) -> bool {
+        self.pip.pinned.is_none()
+            && self.supports_picture_in_picture
+            && self.activity_supports_picture_in_picture(index)
+            && self.pip_task_is_fullscreen(self.activities[index].task_id)
+            && self
+                .pip
+                .params
+                .get(&token)
+                .is_some_and(PipParams::is_auto_enter_enabled)
+    }
+
+    /// AOSP `Task.startActivityLocked` + `TaskFragment.startPausing`: a start
+    /// into a **different task** marks the resumed foreground activity as a PiP
+    /// candidate, and pausing it enters PiP when `autoEnterEnabled` is set and
+    /// the launch does not carry `FLAG_ACTIVITY_NO_USER_ACTION`. Same-task
+    /// starts keep the ordinary user-leaving pause instead.
+    ///
+    /// Returns true when the start belongs to the primary guest's own local
+    /// launch: the host pins the old task now but the guest schedules the stock
+    /// `PauseActivityItem(autoEnteringPip=true)` itself.
+    fn auto_enter_pip_on_start(
+        &mut self,
+        old_token: u64,
+        launch: &crate::ams::PendingLaunch,
+    ) -> bool {
+        if launch.intent.flags & crate::ams::NO_USER_ACTION != 0 {
+            return false;
+        }
+        let Some(old_index) = self.activities.iter().position(|a| a.token == old_token) else {
+            return false;
+        };
+        let record = &self.activities[old_index];
+        let resumed = record.resumed || matches!(record.lifecycle, ActivityLifecycle::Resumed);
+        if !resumed
+            || record.finished
+            || self
+                .ams
+                .activities
+                .iter()
+                .any(|a| a.token == old_token && a.finished)
+        {
+            return false;
+        }
+        if self.token_task_id(old_token) == Some(launch.task_id) {
+            return false;
+        }
+        if !self.can_auto_enter_pip(old_index, old_token) {
+            return false;
+        }
+        let local_primary = launch.origin == crate::ams::LaunchOrigin::Guest
+            && launch.caller_tag == Some(PRIMARY_PROCESS_TAG)
+            && self.primary_package.as_deref() == Some(launch.package.as_str());
+        let params = self
+            .pip
+            .params
+            .get(&old_token)
+            .cloned()
+            .unwrap_or_else(PipParams::empty);
+        let pinned = self
+            .pin_activity_in_picture_in_picture(
+                old_index,
+                old_token,
+                &params,
+                true,
+                !local_primary,
+            )
+            .unwrap_or(false);
+        if pinned && local_primary {
+            self.auto_pip_pending.insert(launch.token);
+        }
+        local_primary && pinned
     }
 
     /// Whether `token` is the notification shade overlay rather than a
@@ -2830,10 +3020,10 @@ impl AtmsState {
     /// activity below the finished one belongs to **another** process, the host
     /// is the only one that can reach it, so it queues one
     /// `ResumeActivityItem` for that process — the item stock ATMS sends.
-    fn resume_below_after_finish(&mut self, finished: u64) {
+    /// The activity that becomes top after `finished` leaves its task.
+    fn next_below_finished(&self, finished: u64) -> Option<u64> {
         let finished_tag = self.activity_tag(finished);
-        let next = self
-            .ams
+        self.ams
             .tasks
             .iter()
             .rev()
@@ -2847,18 +3037,46 @@ impl AtmsState {
                 self.previous_top
                     .filter(|(tag, _)| *tag != finished_tag)
                     .map(|(_, token)| token)
-            });
+            })
+    }
+
+    fn resume_below_after_finish(&mut self, finished: u64) {
+        let finished_tag = self.activity_tag(finished);
+        let next = self.next_below_finished(finished);
         let Some(next) = next else { return };
         let next_tag = self.activity_tag(next);
-        if next_tag == finished_tag {
-            return;
-        }
         let alive = self
             .activities
             .iter()
             .any(|a| a.token == next && !a.finished);
+        if alive {
+            // A result kept for `next` (a forwarded result whose original caller
+            // was not below the finished activity) travels with this resume,
+            // matching `TaskFragment.resumeTopActivity` sending stored results.
+            let pending: Vec<u64> = self
+                .activities
+                .iter()
+                .filter(|a| {
+                    a.finished
+                        && !a.result_delivered
+                        && a.request_code >= 0
+                        && a.result_to == next
+                        && a.result_to != a.token
+                })
+                .map(|a| a.token)
+                .collect();
+            if !pending.is_empty() {
+                for token in pending {
+                    self.deliver_result(token);
+                }
+                return;
+            }
+        }
         if !alive {
             self.relaunch_dead_activity(next);
+            return;
+        }
+        if next_tag == finished_tag {
             return;
         }
         let already_resumed = self.is_shade_overlay(finished)
@@ -2962,6 +3180,20 @@ impl AtmsState {
     /// Report `activityPaused`.
     pub fn activity_paused(&mut self, token: u64) -> Result<()> {
         let index = self.ensure_known(token)?;
+        // AOSP `ActivityRecord.activityPaused` ignores a report from an
+        // activity that is no longer the pausing one (an app that starts and
+        // immediately finishes, or a late callback after pause). The state is
+        // already Paused or later, so there is nothing to transition.
+        if let Some(record) = self.activities.iter().find(|a| a.token == token) {
+            if matches!(
+                record.lifecycle,
+                ActivityLifecycle::Paused
+                    | ActivityLifecycle::Stopped
+                    | ActivityLifecycle::Destroyed
+            ) {
+                return Ok(());
+            }
+        }
         self.transition(token, Transition::Pause)?;
         if self.home_leave_paused == Some(token) {
             self.home_leave_paused = None;
@@ -3285,10 +3517,46 @@ impl AtmsState {
         self.mark_process_active(self.activity_tag(token));
         // MPROC7: when the caller waits for a result, its resume travels with
         // that result (`ActivityResultItem` + `ResumeActivityItem`, stock ATMS's
-        // shape), not as a second, earlier resume.
+        // shape), not as a second, earlier resume. AOSP only returns that
+        // result to the caller when the caller is the activity the finished one
+        // uncovers (`TaskFragment.resumeTopActivity`); if another activity sits
+        // between them (Markor -> Settings -> permission dialog), the result
+        // stays pending on the finished record and the activity directly below
+        // resumes first.
         let result_to = self.activities[index].result_to;
-        let owes_result = result_to != 0 && result_to != token;
-        if owes_result {
+        // AOSP `ActivityStarter.executeRequest`: only `startActivityForResult`
+        // (`requestCode >= 0`) sets `resultTo`; a plain `startActivity` passes
+        // the caller token with `requestCode == -1` and never receives a result.
+        let owes_result = result_to != 0
+            && result_to != token
+            && self.activities[index].request_code >= 0;
+        // AOSP `ActivityStarter` transfers the result target with
+        // FORWARD_RESULT. When the result caller is not the activity directly
+        // below, the below activity resumes now and the result stays pending
+        // until that caller is next top (`ActivityRecord.sendResult`).
+        let next_below = self.next_below_finished(token);
+        let deferred_result = owes_result && next_below.is_some_and(|next| next != result_to);
+        // A caller whose process died is restarted when its result route
+        // returns to the top. `finishActivity` only marks the activity
+        // finished; the caller relaunch waits for `activityDestroyed`.
+        let dead_caller = result_to != 0
+            && result_to != token
+            && next_below == Some(result_to)
+            && !self
+                .activities
+                .iter()
+                .any(|a| a.token == result_to && !a.finished);
+        if dead_caller {
+            self.log_event(
+                "ActivityManagerResult",
+                acos_protocol::LogLevel::Debug,
+                format!(
+                    "token={token:#x} finished code={result_code} -> dead result_to={result_to:#x} \
+                     request={}",
+                    self.activities[index].request_code
+                ),
+            );
+        } else if owes_result && !deferred_result {
             self.log_event(
                 "ActivityManagerResult",
                 acos_protocol::LogLevel::Debug,
@@ -3334,6 +3602,18 @@ impl AtmsState {
             return;
         }
         let caller = record.result_to;
+        // Keep the result on the caller until the caller is the next top
+        // activity; the activity below resumes first (AOSP forward-result).
+        if let Some(next) = self.next_below_finished(token) {
+            if next != caller {
+                if trace {
+                    eprintln!(
+                        "ACOSATMS result deferred token={token:#x} caller={caller:#x} next={next:#x}"
+                    );
+                }
+                return;
+            }
+        }
         let request_code = record.request_code;
         let result_who = record.result_who.clone();
         let result_code = record.result_code;
@@ -3366,6 +3646,11 @@ impl AtmsState {
                     record.result_delivered = true;
                 }
             }
+            return;
+        }
+        // A plain `startActivity` passes the caller token with requestCode -1:
+        // it has no result to deliver, only the dead-caller relaunch above.
+        if request_code < 0 {
             return;
         }
         let data_intent = match data {
@@ -3649,15 +3934,40 @@ impl AtmsState {
             .map(|a| a.lifecycle)
     }
     pub fn app_task_ids(&self, package: &str) -> Vec<i32> {
+        self.app_task_ids_for(package, acos_parcel::calling_uid())
+    }
+
+    /// `RecentTasks.getAppTasksList(uid, package)`: the caller's tasks whose
+    /// base package matches `package`, front to back.
+    pub fn app_task_ids_for(&self, package: &str, calling_uid: u32) -> Vec<i32> {
         if package.is_empty() {
             return Vec::new();
         }
-        let mut ids = Vec::new();
-        for task in &self.ams.tasks {
-            let matches = task
-                .activities
+        let allowed_by_uid = calling_uid == 0
+            || calling_uid == crate::permissions::SYSTEM_UID
+            || self.ams.package_matches_uid(package, calling_uid)
+            || self
+                .processes
                 .iter()
-                .any(|token| self.activity_package(*token).as_deref() == Some(package));
+                .any(|p| p.package_name == package && p.uid as u32 == calling_uid);
+        if !allowed_by_uid {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for task_id in self.ams.ordered_recent_task_ids() {
+            let Some(task) = self.ams.task_by_id(task_id) else {
+                continue;
+            };
+            let base_package = task
+                .base_intent
+                .as_ref()
+                .and_then(|intent| intent.component.as_ref().map(|(package, _)| package.as_str()))
+                .or_else(|| task.root.as_ref().map(|root| root.package.as_str()));
+            let matches = base_package == Some(package)
+                || task
+                    .activities
+                    .iter()
+                    .any(|token| self.activity_package(*token).as_deref() == Some(package));
             if matches && !ids.contains(&task.id) {
                 ids.push(task.id);
             }
@@ -3779,6 +4089,7 @@ impl AtmsState {
     /// Removing a background task does not pause or resume anything.
     pub fn remove_task(&mut self, task_id: i32) -> bool {
         let exists = self.ams.tasks.iter().any(|t| t.id == task_id)
+            || self.ams.retained_tasks.iter().any(|t| t.id == task_id)
             || self
                 .activities
                 .iter()
@@ -3818,6 +4129,8 @@ impl AtmsState {
             .copied()
             .find(|token| removed_tokens.contains(token) && live.contains(token));
         self.ams.tasks.retain(|t| t.id != task_id);
+        self.ams.retained_tasks.retain(|t| t.id != task_id);
+        self.ams.forget_task_recency(task_id);
         self.ams.activities.retain(|a| a.task_id != task_id);
         for activity in self
             .activities
@@ -3843,6 +4156,7 @@ impl AtmsState {
                 activity.result_to = 0;
             } else if activity.task_id == task_id
                 && activity.result_to != activity.token
+                && activity.request_code >= 0
                 && live.contains(&activity.token)
             {
                 activity.result_code = 0;
@@ -3960,10 +4274,13 @@ impl AtmsState {
         true
     }
 
-    pub fn recent_task_info(&self, task_id: i32) -> Option<Parcelable> {
+    /// The 45 `TaskInfo` fields shared by `RecentTaskInfo` (after its 6 own
+    /// fields) and `RunningTaskInfo` (after its deprecated `id`).
+    fn task_info_values(&self, task_id: i32) -> Option<Vec<Value>> {
+        let task = self.ams.task_by_id(task_id);
         let tokens = self.task_tokens(task_id);
         let has_task = !tokens.is_empty()
-            || self.ams.tasks.iter().any(|t| t.id == task_id)
+            || task.is_some()
             || self
                 .activities
                 .iter()
@@ -3981,17 +4298,24 @@ impl AtmsState {
             ),
             None => Parcelable::Null,
         };
-        let root = tokens.first().and_then(|token| self.activity_component(*token));
+        let task_root = task
+            .and_then(|t| t.root.as_ref())
+            .map(|root| (root.package.clone(), root.class.clone()));
+        let root = tokens
+            .first()
+            .and_then(|token| self.activity_component(*token))
+            .or(task_root);
         let top = tokens
             .last()
             .and_then(|token| self.activity_component(*token))
-            .or_else(|| root.clone());
+            .or_else(|| (!tokens.is_empty()).then(|| root.clone()).flatten());
         let base_component = component_value(&root);
         let top_component = component_value(&top);
-        let base_intent = root
-            .as_ref()
-            .map(|(package, class)| crate::ams::IntentFacts::explicit(package, class).to_parcelable())
-            .unwrap_or_else(|| crate::ams::IntentFacts::default().to_parcelable());
+        let base_intent = task
+            .and_then(|t| t.base_intent.clone())
+            .or_else(|| root.as_ref().map(|(package, class)| crate::ams::IntentFacts::explicit(package, class)))
+            .unwrap_or_default()
+            .to_parcelable();
         let live: Vec<&ActivityRecord> = self
             .activities
             .iter()
@@ -4016,62 +4340,223 @@ impl AtmsState {
             .unwrap_or(0);
         let last_active = crate::intents::now_ms() as i64;
         let configuration = crate::client_transaction::process_configuration();
+        Some(vec![
+            Value::Int(0),
+            Value::Int(task_id),
+            Value::Int(display_id),
+            Value::Bool(is_running),
+            Value::Parcelable(base_intent),
+            Value::Parcelable(base_component.clone()),
+            Value::Parcelable(top_component),
+            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(base_component),
+            Value::Int(num_activities),
+            Value::Long(last_active),
+            Value::Parcelable(Parcelable::Null),
+            Value::Bool(true),
+            Value::Int(2),
+            Value::Parcelable(configuration),
+            Value::Binder(None),
+            Value::Int(1),
+            Value::Parcelable(Parcelable::Null),
+            Value::Bool(false),
+            Value::Int(-1),
+            Value::Int(-1),
+            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(Parcelable::Null),
+            Value::Bool(true),
+            Value::Int(-1),
+            Value::Int(-1),
+            Value::Int(0),
+            Value::List(Some(Vec::new())),
+            Value::Parcelable(Parcelable::Null),
+            Value::Int(-1),
+            Value::Bool(is_focused),
+            Value::Bool(is_focused),
+            Value::Bool(is_focused),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Parcelable(Parcelable::Null),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(0),
+        ])
+    }
+
+    pub fn recent_task_info(&self, task_id: i32) -> Option<Parcelable> {
+        let info = self.task_info_values(task_id)?;
+        let is_running = matches!(info.get(3), Some(Value::Bool(true)));
+        let id = if is_running { task_id } else { -1 };
+        let mut values = vec![
+            Value::Int(id),
+            Value::Int(task_id),
+            Value::List(Some(Vec::new())),
+            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(Parcelable::Null),
+            Value::Parcelable(Parcelable::Null),
+        ];
+        values.extend(info);
         Some(Parcelable::ordered(
             crate::parcelable::RECENT_TASK_INFO_CLASS,
-            vec![
-                Value::Int(task_id),
-                Value::Int(task_id),
-                Value::List(Some(Vec::new())),
-                Value::Parcelable(Parcelable::Null),
-                Value::Parcelable(Parcelable::Null),
-                Value::Parcelable(Parcelable::Null),
-                Value::Int(0),
-                Value::Int(task_id),
-                Value::Int(display_id),
-                Value::Bool(is_running),
-                Value::Parcelable(base_intent),
-                Value::Parcelable(base_component.clone()),
-                Value::Parcelable(top_component),
-                Value::Parcelable(Parcelable::Null),
-                Value::Parcelable(base_component),
-                Value::Int(num_activities),
-                Value::Long(last_active),
-                Value::Parcelable(Parcelable::Null),
-                Value::Bool(true),
-                Value::Int(2),
-                Value::Parcelable(configuration),
-                Value::Binder(None),
-                Value::Int(1),
-                Value::Parcelable(Parcelable::Null),
-                Value::Bool(false),
-                Value::Int(-1),
-                Value::Int(-1),
-                Value::Parcelable(Parcelable::Null),
-                Value::Parcelable(Parcelable::Null),
-                Value::Bool(true),
-                Value::Int(-1),
-                Value::Int(-1),
-                Value::Int(0),
-                Value::List(Some(Vec::new())),
-                Value::Parcelable(Parcelable::Null),
-                Value::Int(-1),
-                Value::Bool(is_focused),
-                Value::Bool(is_focused),
-                Value::Bool(is_focused),
-                Value::Bool(false),
-                Value::Bool(false),
-                Value::Bool(false),
-                Value::Parcelable(Parcelable::Null),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Bool(false),
-                Value::Bool(false),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-            ],
+            values,
         ))
+    }
+
+    /// `ActivityManager.RunningTaskInfo` for `getTasks` / `getRunningTasks`:
+    /// deprecated `id` int followed by the same `TaskInfo` fields.
+    pub fn running_task_info(&self, task_id: i32) -> Option<Parcelable> {
+        let info = self.task_info_values(task_id)?;
+        let mut values = vec![Value::Int(task_id)];
+        values.extend(info);
+        Some(Parcelable::ordered(
+            crate::parcelable::RUNNING_TASK_INFO_CLASS,
+            values,
+        ))
+    }
+
+    /// `RecentTasks.getRecentTasksImpl`: front-to-back task ids, honouring
+    /// `FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS` unless `RECENT_WITH_EXCLUDED`.
+    pub fn recent_task_ids(&self, max_num: i32, flags: i32) -> Vec<i32> {
+        const RECENT_WITH_EXCLUDED: i32 = 0x0001;
+        let with_excluded = flags & RECENT_WITH_EXCLUDED != 0;
+        let mut ordered_ids: Vec<i32> = self.ams.ordered_recent_task_ids();
+        for activity in self.activities.iter().rev() {
+            if !activity.finished
+                && !self.ams.hidden_recents.contains(&activity.task_id)
+                && !ordered_ids.contains(&activity.task_id)
+            {
+                ordered_ids.push(activity.task_id);
+            }
+        }
+        let mut ids = Vec::new();
+        for (index, task_id) in ordered_ids.into_iter().enumerate() {
+            if ids.len() as i32 >= max_num {
+                break;
+            }
+            let excluded = self
+                .ams
+                .task_by_id(task_id)
+                .and_then(|t| t.base_intent.as_ref())
+                .is_some_and(|intent| intent.flags & crate::ams::EXCLUDE_FROM_RECENTS != 0);
+            if excluded && !with_excluded && index != 0 {
+                continue;
+            }
+            if self.task_info_values(task_id).is_none() {
+                continue;
+            }
+            ids.push(task_id);
+        }
+        ids
+    }
+
+    /// `ActivityTaskManagerService.getTasks`: front-to-back running task ids.
+    pub fn running_task_ids(&self, max_num: i32) -> Vec<i32> {
+        if max_num <= 0 {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for task in self.ams.tasks.iter().rev() {
+            if ids.len() as i32 >= max_num {
+                break;
+            }
+            let has_live = task.activities.iter().any(|token| {
+                self.activities
+                    .iter()
+                    .any(|a| a.token == *token && !a.finished)
+            });
+            if has_live {
+                ids.push(task.id);
+            }
+        }
+        for activity in self.activities.iter().rev() {
+            if ids.len() as i32 >= max_num {
+                break;
+            }
+            if !activity.finished
+                && activity.token != FIXTURE_ACTIVITY_TOKEN
+                && !ids.contains(&activity.task_id)
+            {
+                ids.push(activity.task_id);
+            }
+        }
+        ids
+    }
+
+    /// `IAppTask.moveToFront` / `ActivityTaskSupervisor.startActivityFromRecents`:
+    /// bring a live task to the front and resume its top activity. An empty
+    /// retained task is restored from its base intent with
+    /// `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`.
+    pub fn move_task_to_front(&mut self, task_id: i32) -> bool {
+        let token = self
+            .ams
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .and_then(|task| {
+                task.activities.iter().rev().copied().find(|token| {
+                    self.activities.iter().any(|a| {
+                        a.token == *token
+                            && !a.finished
+                            && a.lifecycle != ActivityLifecycle::Destroyed
+                    })
+                })
+            });
+        let Some(token) = token else {
+            let restored = self
+                .ams
+                .restore_task_from_recents(task_id, Some(PRIMARY_PROCESS_TAG));
+            if restored {
+                self.enqueue_pending_resumes();
+            }
+            return restored;
+        };
+        self.ams.bring_task_to_front(task_id);
+        self.ams.finish_no_history_activities();
+        let tag = process_tag_of(token);
+        if self.tops.get(&tag) == Some(&token) && self.focused_live_token() == Some(token) {
+            self.enqueue_pending_resumes();
+            return true;
+        }
+        self.ams.pending_resumes.push(token);
+        self.enqueue_pending_resumes();
+        true
+    }
+
+    /// `IAppTask.startActivity`: add the new activity to `task_id`'s task.
+    pub fn start_activity_in_task(
+        &mut self,
+        task_id: i32,
+        intent: &crate::ams::IntentFacts,
+    ) -> Result<i32> {
+        let result = self
+            .ams
+            .start_activity_in_task(task_id, intent, Some(PRIMARY_PROCESS_TAG))?;
+        self.enqueue_pending_resumes();
+        if matches!(
+            result,
+            crate::ams::START_TASK_TO_FRONT | crate::ams::START_DELIVERED_TO_TOP
+        ) {
+            let top = self
+                .ams
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .and_then(|t| {
+                    t.activities.iter().rev().copied().find(|token| {
+                        self.activities.iter().any(|a| a.token == *token && !a.finished)
+                    })
+                });
+            if let (Some(top), Some(pid)) = (top, self.top_process.as_ref()) {
+                pid.store(process_tag_of(top), std::sync::atomic::Ordering::Release);
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -4620,6 +5105,7 @@ impl AtmsState {
         token: u64,
         params: &PipParams,
         queue_pip_command: bool,
+        schedule_pause: bool,
     ) -> Result<bool> {
         let record = self.activities[index].clone();
         let can_enter = matches!(
@@ -4678,7 +5164,7 @@ impl AtmsState {
         // A legacy entry from `onUserLeaveHint` already runs inside the HOME
         // user-leaving PauseActivityItem: keep that item and do not schedule a
         // second pause.
-        if self.home_leave_paused != Some(token) {
+        if schedule_pause && self.home_leave_paused != Some(token) {
             self.withdraw_pending_pause_stop(tag, token);
             self.queue_lifecycle(
                 tag,
@@ -4717,7 +5203,7 @@ impl AtmsState {
         let merged = self.pip.params.entry(token).or_insert_with(PipParams::empty);
         merged.copy_only_set(&incoming);
         let params = merged.clone();
-        self.pin_activity_in_picture_in_picture(index, token, &params, true)
+        self.pin_activity_in_picture_in_picture(index, token, &params, true, true)
     }
 
     fn foreground_activity_index(&self) -> Option<usize> {
@@ -4796,7 +5282,7 @@ impl AtmsState {
             .get(&token)
             .cloned()
             .unwrap_or_else(PipParams::empty);
-        if !self.pin_activity_in_picture_in_picture(index, token, &params, false)? {
+        if !self.pin_activity_in_picture_in_picture(index, token, &params, false, true)? {
             return Err(ServiceError::IllegalState {
                 component: "atms",
                 detail: "the foreground activity is not resumed; cannot enter picture-in-picture"
@@ -5590,6 +6076,15 @@ impl AtmsService {
         }
     }
 
+    /// Whether the primary guest's local launch for the start just recorded must
+    /// schedule its own `PauseActivityItem(autoEnteringPip=true)`.
+    pub fn take_local_launch_auto_pip(&mut self, tag: u32) -> bool {
+        self.state
+            .lock()
+            .map(|mut state| state.take_local_launch_auto_pip(tag))
+            .unwrap_or(false)
+    }
+
     /// MPROC7: the launch recorded for `package` that the host still owes,
     /// as `(placeholder token, activity class)`.
     #[must_use]
@@ -5736,17 +6231,9 @@ impl AtmsService {
         let mut auto_entered = false;
         if let Some(index) = top_displaced {
             let token = state.activities[index].token;
-            let auto_enter = state.pip.pinned.is_none()
-                && state.supports_picture_in_picture
-                && state.activity_supports_picture_in_picture(index)
-                && (state.activities[index].resumed
-                    || state.activities[index].lifecycle == ActivityLifecycle::Resumed)
-                && state.pip_task_is_fullscreen(state.activities[index].task_id)
-                && state
-                    .pip
-                    .params
-                    .get(&token)
-                    .is_some_and(PipParams::is_auto_enter_enabled);
+            let auto_enter = (state.activities[index].resumed
+                || state.activities[index].lifecycle == ActivityLifecycle::Resumed)
+                && state.can_auto_enter_pip(index, token);
             if auto_enter {
                 let params = state
                     .pip
@@ -5755,7 +6242,7 @@ impl AtmsService {
                     .cloned()
                     .unwrap_or_else(PipParams::empty);
                 auto_entered =
-                    state.pin_activity_in_picture_in_picture(index, token, &params, true)?;
+                    state.pin_activity_in_picture_in_picture(index, token, &params, true, true)?;
             }
             if !auto_entered
                 && !state
@@ -6192,11 +6679,59 @@ fn take_receiver_deliveries(state: &mut AtmsState) -> Vec<crate::host::PendingDe
 pub struct AppTaskService {
     state: Arc<Mutex<AtmsState>>,
     task_id: i32,
+    calling_uid: u32,
 }
 
 impl AppTaskService {
     pub fn new(state: Arc<Mutex<AtmsState>>, task_id: i32) -> Self {
-        Self { state, task_id }
+        Self::new_for_caller(state, task_id, acos_parcel::calling_uid())
+    }
+
+    pub fn new_for_caller(state: Arc<Mutex<AtmsState>>, task_id: i32, calling_uid: u32) -> Self {
+        Self {
+            state,
+            task_id,
+            calling_uid,
+        }
+    }
+
+    fn write_failure(reply: &mut acos_parcel::Parcel, code: i32, message: String) -> Result<()> {
+        crate::exception::write_exception(reply, code, &message).map_err(ServiceError::Parcel)
+    }
+
+    fn check_caller(&self, calling_uid: u32) -> std::result::Result<(), (i32, String)> {
+        if self.calling_uid == calling_uid
+            || calling_uid == crate::permissions::SYSTEM_UID
+            || calling_uid == 0
+        {
+            Ok(())
+        } else {
+            Err((
+                crate::exception::EX_SECURITY,
+                format!(
+                    "Caller {} does not match caller of getAppTasks(): {calling_uid}",
+                    self.calling_uid
+                ),
+            ))
+        }
+    }
+
+    fn check_package(
+        state: &AtmsState,
+        package: &str,
+        calling_uid: u32,
+    ) -> std::result::Result<(), (i32, String)> {
+        if calling_uid == 0
+            || calling_uid == crate::permissions::SYSTEM_UID
+            || state.ams.package_matches_uid(package, calling_uid)
+        {
+            Ok(())
+        } else {
+            Err((
+                crate::exception::EX_SECURITY,
+                format!("Permission Denial: package={package} does not belong to uid={calling_uid}"),
+            ))
+        }
     }
 }
 
@@ -6218,11 +6753,16 @@ impl ServiceObject for AppTaskService {
         &mut self,
         interface: &str,
         code: u32,
-        _data: &mut acos_parcel::Parcel,
+        data: &mut acos_parcel::Parcel,
         reply: &mut acos_parcel::Parcel,
     ) -> Result<bool> {
         if interface != "android.app.IAppTask" {
             return Ok(false);
+        }
+        let calling_uid = acos_parcel::calling_uid();
+        if let Err((exception_code, message)) = self.check_caller(calling_uid) {
+            Self::write_failure(reply, exception_code, message)?;
+            return Ok(true);
         }
         match code {
             1 => {
@@ -6230,12 +6770,11 @@ impl ServiceObject for AppTaskService {
                 if state.remove_task(self.task_id) {
                     crate::exception::write_no_exception(reply);
                 } else {
-                    crate::exception::write_exception(
+                    Self::write_failure(
                         reply,
                         crate::exception::EX_ILLEGAL_ARGUMENT,
-                        &format!("Unable to find task ID {}", self.task_id),
-                    )
-                    .map_err(ServiceError::Parcel)?;
+                        format!("Unable to find task ID {}", self.task_id),
+                    )?;
                 }
                 Ok(true)
             }
@@ -6247,24 +6786,110 @@ impl ServiceObject for AppTaskService {
                         reply.write_int32(1);
                         parcelable::write_payload(reply, &info)?;
                     }
-                    None => {
-                        crate::exception::write_exception(
-                            reply,
-                            crate::exception::EX_ILLEGAL_ARGUMENT,
-                            &format!("Unable to find task ID {}", self.task_id),
-                        )
-                        .map_err(ServiceError::Parcel)?;
-                    }
+                    None => Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Unable to find task ID {}", self.task_id),
+                    )?,
                 }
                 Ok(true)
             }
-            3 | 4 | 5 => {
-                crate::exception::write_exception(
-                    reply,
-                    crate::exception::EX_UNSUPPORTED_OPERATION,
-                    "IAppTask method is not supported by ACOS",
-                )
-                .map_err(ServiceError::Parcel)?;
+            3 => {
+                // `moveToFront(IApplicationThread appThread, String callingPackage)`.
+                let _app_thread = data.read_strong_binder()?;
+                let package = data.read_string16()?.unwrap_or_default();
+                let mut state = self.state.lock().unwrap();
+                if let Err((exception_code, message)) =
+                    Self::check_package(&state, &package, calling_uid)
+                {
+                    Self::write_failure(reply, exception_code, message)?;
+                    return Ok(true);
+                }
+                let exists = state.ams.task_by_id(self.task_id).is_some();
+                if !exists || !state.move_task_to_front(self.task_id) {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("startActivityFromRecents: Task {} not found.", self.task_id),
+                    )?;
+                } else {
+                    crate::exception::write_no_exception(reply);
+                }
+                Ok(true)
+            }
+            4 => {
+                // `startActivity(IBinder whoThread, String callingPackage,
+                // String callingFeatureId, Intent intent, String resolvedType,
+                // Bundle bOptions)`.
+                let who_thread = data.read_strong_binder()?;
+                let package = data.read_string16()?.unwrap_or_default();
+                let _feature = data.read_string16()?;
+                let has_intent = data.read_int32()? != 0;
+                let intent = if has_intent {
+                    let payload = parcelable::read_payload(parcelable::INTENT_CLASS, data)?;
+                    Some(crate::ams::IntentFacts::from_parcelable(&payload))
+                } else {
+                    None
+                };
+                let mut state = self.state.lock().unwrap();
+                if let Err((exception_code, message)) =
+                    Self::check_package(&state, &package, calling_uid)
+                {
+                    Self::write_failure(reply, exception_code, message)?;
+                    return Ok(true);
+                }
+                if !state.ams.tasks.iter().any(|t| t.id == self.task_id) {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Unable to find task ID {}", self.task_id),
+                    )?;
+                    return Ok(true);
+                }
+                if who_thread.is_none() {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        "Bad app thread null".into(),
+                    )?;
+                    return Ok(true);
+                }
+                let Some(intent) = intent else {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_NULL_POINTER,
+                        "Bad intent null".into(),
+                    )?;
+                    return Ok(true);
+                };
+                match state.start_activity_in_task(self.task_id, &intent) {
+                    Ok(result) => {
+                        crate::exception::write_no_exception(reply);
+                        reply.write_int32(result);
+                    }
+                    Err(ServiceError::Android {
+                        code,
+                        message,
+                    }) => Self::write_failure(reply, code, message)?,
+                    Err(other) => return Err(other),
+                }
+                Ok(true)
+            }
+            5 => {
+                let exclude = data.read_bool()?;
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .ams
+                    .set_task_exclude_from_recents(self.task_id, exclude)
+                {
+                    crate::exception::write_no_exception(reply);
+                } else {
+                    Self::write_failure(
+                        reply,
+                        crate::exception::EX_ILLEGAL_ARGUMENT,
+                        format!("Unable to find task ID {}", self.task_id),
+                    )?;
+                }
                 Ok(true)
             }
             _ => Ok(false),
@@ -6295,16 +6920,49 @@ impl AtmsService {
         let reply = match (self.interface, method.name.as_str()) {
             (AtmsInterface::ActivityTaskManager, "getAppTasks") => {
                 let package = args.first().and_then(Value::as_str).unwrap_or_default();
-                let task_ids = state.app_task_ids(package);
+                let calling_uid = acos_parcel::calling_uid();
+                if let Err((exception_code, message)) =
+                    AppTaskService::check_package(state, package, calling_uid)
+                {
+                    return Err(ServiceError::android(exception_code, message));
+                }
+                let task_ids = state.app_task_ids_for(package, calling_uid);
                 let mut tasks = Vec::with_capacity(task_ids.len());
                 for task_id in task_ids {
                     let binder = self.wiring.nodes.register(
                         "android.app.IAppTask",
-                        Box::new(AppTaskService::new(Arc::clone(&self.state), task_id)),
+                        Box::new(AppTaskService::new_for_caller(
+                            Arc::clone(&self.state),
+                            task_id,
+                            calling_uid,
+                        )),
                     );
                     tasks.push(Value::Binder(Some(binder)));
                 }
                 vec![Value::List(Some(tasks))]
+            }
+            (AtmsInterface::ActivityTaskManager, "getTasks")
+            | (AtmsInterface::ActivityManager, "getTasks") => {
+                let max_num = args.first().and_then(Value::as_int).unwrap_or(0);
+                let list = state
+                    .running_task_ids(max_num)
+                    .into_iter()
+                    .filter_map(|task_id| state.running_task_info(task_id))
+                    .map(Value::Parcelable)
+                    .collect();
+                vec![Value::List(Some(list))]
+            }
+            (AtmsInterface::ActivityTaskManager, "getRecentTasks")
+            | (AtmsInterface::ActivityManager, "getRecentTasks") => {
+                let max_num = args.first().and_then(Value::as_int).unwrap_or(0);
+                let flags = args.get(1).and_then(Value::as_int).unwrap_or(0);
+                let items = state
+                    .recent_task_ids(max_num, flags)
+                    .into_iter()
+                    .filter_map(|task_id| state.recent_task_info(task_id))
+                    .map(Value::TypedObject)
+                    .collect();
+                vec![Value::TypedObject(parcelable::parceled_list_of(items))]
             }
             (AtmsInterface::ActivityManager, "checkPermission") => {
                 // `IActivityManager.checkPermission(String permission, int pid,
@@ -6532,26 +7190,6 @@ impl AtmsService {
             }
             (AtmsInterface::ActivityManager, "registerStrictModeCallback")
             | (AtmsInterface::ActivityManager, "showWaitingForDebugger") => Vec::new(),
-            (AtmsInterface::ActivityTaskManager, "startActivityIntentSender") => {
-                let target = binder_u64(args.get(1));
-                let fill_in = args
-                    .get(3)
-                    .and_then(Value::as_parcelable)
-                    .filter(|p| !matches!(p, crate::value::Parcelable::Null))
-                    .map(crate::ams::IntentFacts::from_parcelable);
-                let fill_in = match fill_in.as_ref() {
-                    Some(facts) => crate::pending_intent::FillIn::Intent(facts),
-                    None => crate::pending_intent::FillIn::None,
-                };
-                let evidence = state
-                    .ams
-                    .send_pending_intent_with_fill_in(target, 0, fill_in)?;
-                let result = match evidence.outcome {
-                    Ok(code) => code,
-                    Err(_) => crate::ams::START_NOT_FOUND,
-                };
-                vec![Value::Int(result)]
-            }
             (AtmsInterface::ActivityTaskManager, "getActivityClientController") => {
                 vec![Value::Binder(Some(acos_parcel::BinderId(
                     state.controller_binder,
@@ -6763,6 +7401,19 @@ impl AtmsService {
                     .map(|b| process_tag_of(b.0))
                     .or(Some(PRIMARY_PROCESS_TAG));
                 state.adopt_start_caller(interface, method, args)?;
+                let auto_pip_start = crate::ams::start_activity_args(interface, &method.name)
+                    .map(|_| {
+                        let old_token = state
+                            .foreground_activity_index()
+                            .map(|index| state.activities[index].token);
+                        let pending: std::collections::BTreeSet<u64> = state
+                            .ams
+                            .pending_launches
+                            .iter()
+                            .map(|launch| launch.token)
+                            .collect();
+                        (old_token, pending)
+                    });
                 let Some(result) = crate::ams::dispatch_with_caller(
                     &mut state.ams,
                     interface,
@@ -6777,6 +7428,22 @@ impl AtmsService {
                         method: method.name.clone(),
                     });
                 };
+                if let Some((Some(old_token), before)) = auto_pip_start {
+                    if result.reply.first().and_then(Value::as_int)
+                        == Some(crate::ams::START_SUCCESS)
+                    {
+                        let new_launch = state
+                            .ams
+                            .pending_launches
+                            .iter()
+                            .find(|launch| !before.contains(&launch.token))
+                            .cloned();
+                        if let Some(launch) = new_launch {
+                            state.auto_enter_pip_on_start(old_token, &launch);
+                        }
+                    }
+                }
+                state.apply_result_clears();
                 state.enqueue_pending_resumes();
                 // `broadcastIntent` reaches the app's dynamic receivers: the
                 // host materialises each `IIntentReceiver.performReceive` from

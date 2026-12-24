@@ -1686,6 +1686,57 @@ and keeps the stock `IllegalStateException` messages otherwise.
 negative twins under `scenarios/negative/negative-pip-*.yaml` drive the
 `pip-probe` fixture on the ART engine.
 
+### Home screen widgets (`system.widgets`)
+
+`system.widgets` (`off` by default / `real`, `at-launch`) serves the real
+`IAppWidgetService` records, discovers installed widget providers, binds
+providers, and renders RemoteViews through the guest Launcher
+(`com.acos.launcher`) AppWidgetHost. The stock API path applies to every widget,
+including Compose and Glance widgets.
+
+| control op | arguments | effect |
+|---|---|---|
+| `state` / `list` | none | Providers, widget records, listening hosts, lifecycle events and the RemoteViews tree (texts, clicks, collections) |
+| `providers` | none | Installed app widget providers from PackageManager |
+| `open` | none | Start the guest Launcher widget host activity |
+| `add` | `{provider, width?, height?, update_period_ms?}` | Allocate and bind a widget, start the Launcher host, start the configure activity when declared, and send `onEnabled`/`onUpdate` |
+| `resize` | `{id, width, height}` | Update widget options and send `APPWIDGET_UPDATE_OPTIONS` |
+| `update` | `{id?}` | Send `APPWIDGET_UPDATE` now for one widget or every bound widget |
+| `remove` | `{id}` | Delete the widget, notify the host and send `onDeleted`/`onDisabled` |
+| `tap` | `{id, viewId?, text?}` | Fire the RemoteViews click PendingIntent that matches `viewId` or `text` |
+| `configure` | `{id}` | Run the provider configure activity when it is declared |
+| `pin` | `{provider, width?, height?, update_period_ms?}` | Pin a widget on a listening Launcher host, bind it and deliver its update |
+| `period` | `{id, update_period_ms}` | Set the agent-controlled `updatePeriodMillis` for one widget (`0` stops the timer) |
+
+`observe` (`acos_observe_tree` / `wait_for`) shows the rendered widget nodes in
+the Launcher tree. `state` shows the same RemoteViews tree per widget; the
+`collections` field reports a `RemoteViewsService` adapter intent
+(`kind: adapter_intent`) or a `RemoteCollectionItems` adapter
+(`kind: collection_items`, with `child_count`).
+
+```
+acos_service_ctl {"module": "system.widgets", "op": "providers"}
+acos_service_ctl {"module": "system.widgets", "op": "add", "args": {"provider": "dev.acos.fixtures.widgets.FixtureWidgetProvider", "width": 320, "height": 160}}
+acos_service_ctl {"module": "system.widgets", "op": "state"}
+```
+
+Honest state: when no Launcher host listens, `AppWidgetManager` answers as a
+device without widgets for that profile. `requestPinAppWidget` returns false
+and `isRequestPinAppWidgetSupported` returns false. With `system.widgets` off,
+the core `appwidget` service answers empty widget queries and refuses widget
+mutations with `UNSUPPORTED_ANDROID_API`. Controls reject unknown providers,
+unknown argument keys, invalid sizes, negative periods and missing widgets with
+`SERVICE_MODULE_REJECTED`.
+
+Guest apps call `AppWidgetManager.requestPinAppWidget` directly; the `pin`
+control covers the agent path. Provider callbacks receive the widget id,
+options bundle and configure result; `RemoteViewsService` factories and
+`RemoteCollectionItems` adapters render through the Launcher host. Scenarios
+`widgets-lifecycle`, `widgets-config`, `widgets-collections`, `widgets-items`,
+`widgets-timer`, `widgets-pin`, `widgets-request-pin`, `widgets-refusals` and
+`widgets-off-honest` cover the fixture providers; each has a negative twin under
+`scenarios/negative/`.
+
 ### React Native Metro dev loop (`dev_server`, `assert_tree`, `assert_js_error`)
 
 A scenario can drive a **run-owned** host Metro server alongside a debug React
@@ -2057,11 +2108,14 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | Flutter | **supported** (real ART via the MCP session tools, since v0.9.0) | **supported** (real ART, since v0.9.0) | Real Flutter apps render pixels on ART through the legacy gralloc0 shim and AIDL display replies. Flutter semantics text appears in the tree when the app's `AccessibilityBridge` is active (an APK bundling `lib/x86_64/libflutter.so` auto-attaches `accessibility` with `introspection: true`, making `AccessibilityManager.isEnabled()` true); widgets the app does not expose as semantics remain absent from the tree. |
 
 * **`reset` is host-side**: it stops the guest and starts the same APK again in
-  a fresh process. `scope: task` preserves app data (`data_cleared:false`);
-  `scope: app`, `data` and `all` clear it (`data_cleared:true`). The scenario
-  `reset` step honours the same scopes, and an unsupported or explicit `null`
-  scope is `INVALID_ARGUMENT` before anything is deleted. The app's own Reset
-  button is never tapped for you.
+  a fresh process. `scope: task` preserves app data, runtime-permission state
+  and app-op state (`data_cleared:false`); `scope: app`, `data` and `all` clear
+  app data/caches and reset runtime permissions like stock `pm clear`
+  (`data_cleared:true`). Special app-op modes such as `MANAGE_EXTERNAL_STORAGE`
+  stay across that clear, as `AppOpsService` is not reset by `pm clear`. The
+  scenario `reset` step honours the same scopes, and an unsupported or explicit
+  `null` scope is `INVALID_ARGUMENT` before anything is deleted. The app's own
+  Reset button is never tapped for you.
 * **App data is addressable without an emulator (`acos_files`).** `push`,
   `pull`, `ls`, `rm` and `read` are confined to the app's private data directory
   (`files/`, `shared_prefs/`, `databases/`, `cache/`, `no_backup/`) and reject
@@ -2085,9 +2139,11 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   with the switch in the Settings app (attach `system.settings`; without it an
   app gets `ActivityNotFoundException` for the all-files screen). The next path
   operation uses the new state. A descriptor that is open keeps its access.
-  Android stops the app when all-files access is revoked; ACOS keeps it alive,
-  so restart it with `acos_reset {"scope": "task"}` to test that path. That reset
-  also clears the grants.
+  Android stops the app process when all-files access or a granted runtime
+  permission is revoked; ACOS stops the primary guest process too. Granting
+  never stops it. `acos_reset {"scope": "task"}` relaunches the app and keeps
+  its data, runtime grants and app-op state; a clearing scope resets runtime
+  permissions like stock `pm clear` and keeps special app-op modes.
 * **Limits of shared storage.** ACOS does not read the tags or the EXIF data of a
   file: columns such as `duration`, `artist` and `width` are `NULL`, and location
   data in a picture is not removed for an app without `ACCESS_MEDIA_LOCATION`. A

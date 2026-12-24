@@ -98,6 +98,8 @@ fn launcher_activity(apk_path: &Path) -> Result<PmsActivityInfo, ClientTransacti
         name: component.name.clone(),
         package_name: manifest.package.clone(),
         launch_mode,
+        document_launch_mode: 0,
+        max_recents: 0,
         // ActivityInfo.FLAG_HARDWARE_ACCELERATED: the API default for an app
         // with targetSdk >= 14 (the manifest carries no `android:hardwareAccelerated`).
         flags: 0x200, // ActivityInfo.FLAG_HARDWARE_ACCELERATED

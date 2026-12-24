@@ -1,0 +1,390 @@
+# W-FLAGS: activity start flags, one screen per flag.
+#
+# Each button on MainActivity opens a dedicated flag screen. AOSP-visible
+# outcomes are asserted on the screen text and the AcosFlags lifecycle log:
+#   - plain/NO_ANIMATION/system flags stay on the delivered intent;
+#   - NO_USER_ACTION suppresses the old activity's onUserLeaveHint, while the
+#     control start without it delivers one;
+#   - NEW_DOCUMENT (and manifest documentLaunchMode=intoExisting) reuses the
+#     task and delivers onNewIntent;
+#   - REORDER_TO_FRONT moves the existing instance to the top;
+#   - NO_HISTORY (flag and manifest noHistory) drops the screen from the back
+#     stack after another activity starts;
+#   - BROUGHT_TO_FRONT is set when another task reuses a non-front task;
+#   - FORWARD_RESULT delivers the target's result to the original caller;
+#   - REQUIRE_NON_BROWSER refuses a browser-only web intent and still launches
+#     a specific deep link; REQUIRE_DEFAULT picks the priority winner and
+#     refuses a tie;
+#   - manifest excludeFromRecents adds EXCLUDE_FROM_RECENTS, and the IAppTask
+#     query screen reports the caller task.
+version: 1
+name: wcalls-start-flags
+description: >-
+  Open every start-flag probe screen and assert its AOSP-visible flags, task,
+  lifecycle and result behaviour; the negative twin asserts a wrong flag.
+app: fixtures/build/apps/start-flags-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.startflags/.MainActivity
+      clear_state: true
+  - assert_text:
+      selector: {id: status}
+      text: {exact: idle}
+      timeout_ms: 5000
+
+  # ---- NO_ANIMATION ------------------------------------------------------
+  - tap:
+      selector: {id: flag_no_animation}
+  - assert_log:
+      tag: AcosFlags
+      since_previous_step: true
+      patterns:
+        - '^ACOSFLAGS NO_ANIMATION onCreate flags=0x10000 '
+  - assert_text:
+      selector: {id: title}
+      text: {exact: NO_ANIMATION}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x10000 task=[0-9]+ mainHints=[0-9]+ newIntents=0$'}
+  - back: {}
+
+  # ---- NO_USER_ACTION and control ---------------------------------------
+  - tap:
+      selector: {id: flag_no_user_action}
+  - assert_log:
+      tag: AcosFlags
+      since_previous_step: true
+      patterns:
+        - '^ACOSFLAGS NO_USER_ACTION onCreate flags=0x40000 '
+  - assert_text:
+      selector: {id: title}
+      text: {exact: NO_USER_ACTION}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x40000 task=[0-9]+ mainHints=0 newIntents=0$'}
+      timeout_ms: 5000
+  - back: {}
+  - tap:
+      selector: {id: flag_user_action_control}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: USER_ACTION_CONTROL}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x0 task=[0-9]+ mainHints=1 newIntents=0$'}
+      timeout_ms: 5000
+  - assert_log:
+      tag: AcosStartFlags
+      since_previous_step: false
+      patterns:
+        - '^ACOSFLAGS main onUserLeaveHint count=1$'
+  - back: {}
+
+  # ---- plain Intent flags ------------------------------------------------
+  - tap:
+      selector: {id: flag_plain}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: PLAIN}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x13c task=[0-9]+ mainHints=[0-9]+ newIntents=0$'}
+  - back: {}
+
+  # ---- EXCLUDE_FROM_RECENTS and manifest excludeFromRecents --------------
+  - tap:
+      selector: {id: flag_exclude_recents}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: EXCLUDE_FROM_RECENTS}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x800000 task=[0-9]+ mainHints=[0-9]+ newIntents=0$'}
+  - back: {}
+  - tap:
+      selector: {id: flag_manifest_excluded}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: MANIFEST_EXCLUDE}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x800000 task=[0-9]+ mainHints=[0-9]+ newIntents=0$'}
+  - back: {}
+
+  # ---- PREVIOUS_IS_TOP ---------------------------------------------------
+  - tap:
+      selector: {id: flag_previous_is_top}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: PREVIOUS_IS_TOP}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x1000000 task=[0-9]+ mainHints=[0-9]+ newIntents=0$'}
+  - back: {}
+
+  # ---- NEW_DOCUMENT reuse and RETAIN_IN_RECENTS --------------------------
+  - tap:
+      selector: {id: flag_new_document}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: NEW_DOCUMENT}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x10080000 task=[0-9]+ mainHints=[0-9]+ newIntents=0 data=content://dev\.acos\.fixtures\.startflags/doc$'}
+  - tap:
+      selector: {id: step}
+  - assert_log:
+      tag: AcosFlags
+      since_previous_step: true
+      patterns:
+        - '^ACOSFLAGS NEW_DOCUMENT onNewIntent flags=0x10080000 .* newIntents=1 '
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x10080000 task=[0-9]+ mainHints=[0-9]+ newIntents=1 data=content://dev\.acos\.fixtures\.startflags/doc$'}
+  - back: {}
+  - tap:
+      selector: {id: flag_retain_recents}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: RETAIN_IN_RECENTS}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x10082000 task=[0-9]+ mainHints=[0-9]+ newIntents=0 data=content://dev\.acos\.fixtures\.startflags/retain$'}
+  - back: {}
+
+  # ---- TASK_ON_HOME and LAUNCH_ADJACENT ----------------------------------
+  - tap:
+      selector: {id: flag_task_on_home}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: TASK_ON_HOME}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x10004000 task=[0-9]+ mainHints=[0-9]+ newIntents=0$'}
+  - back: {}
+  - tap:
+      selector: {id: flag_launch_adjacent}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: LAUNCH_ADJACENT}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x10001000 task=[0-9]+ mainHints=[0-9]+ newIntents=0$'}
+  - back: {}
+
+  # ---- BROUGHT_TO_FRONT across two tasks ---------------------------------
+  - tap:
+      selector: {id: flag_brought_to_front}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: TASK_A}
+  - tap:
+      selector: {id: step}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: TASK_B}
+  - tap:
+      selector: {id: step}
+  - assert_log:
+      tag: AcosFlags
+      since_previous_step: true
+      patterns:
+        - '^ACOSFLAGS TASK_A onNewIntent flags=0x14400000 .* newIntents=1$'
+  - assert_text:
+      selector: {id: title}
+      text: {exact: TASK_A}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x14400000 task=[0-9]+ mainHints=[0-9]+ newIntents=1$'}
+  - back: {}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: TASK_B}
+  - back: {}
+
+  # ---- LAUNCHED_FROM_HISTORY and MATCH_EXTERNAL --------------------------
+  - tap:
+      selector: {id: flag_launched_from_history}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: LAUNCHED_FROM_HISTORY}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x100000 task=[0-9]+ mainHints=[0-9]+ newIntents=0$'}
+  - back: {}
+  - tap:
+      selector: {id: flag_match_external}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: MATCH_EXTERNAL}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x800 task=[0-9]+ mainHints=[0-9]+ newIntents=0$'}
+  - back: {}
+
+  # ---- REQUIRE_NON_BROWSER ----------------------------------------------
+  - tap:
+      selector: {id: flag_require_non_browser}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: REQUIRE_NON_BROWSER}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x0 task=[0-9]+ mainHints=[0-9]+ newIntents=0 result=not-found$'}
+  - back: {}
+  - tap:
+      selector: {id: flag_require_non_browser_deeplink}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: DEEPLINK}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x400 task=[0-9]+ mainHints=[0-9]+ newIntents=0 data=https://example\.com/deep$'}
+  - back: {}
+
+  # ---- REQUIRE_DEFAULT priority winner and tie refusal -------------------
+  - tap:
+      selector: {id: flag_require_default}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: PRIORITY_HIGH}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x200 task=[0-9]+ mainHints=[0-9]+ newIntents=0$'}
+  - back: {}
+  - tap:
+      selector: {id: flag_require_default_tie}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: REQUIRE_DEFAULT_TIE}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x0 task=[0-9]+ mainHints=[0-9]+ newIntents=0 result=not-found$'}
+  - back: {}
+
+  # ---- REORDER_TO_FRONT --------------------------------------------------
+  - tap:
+      selector: {id: flag_reorder}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: REORDER_A}
+  - tap:
+      selector: {id: step}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: REORDER_B}
+  - tap:
+      selector: {id: step}
+  - assert_log:
+      tag: AcosFlags
+      since_previous_step: true
+      patterns:
+        - '^ACOSFLAGS REORDER_A onNewIntent flags=0x20000 .* newIntents=1$'
+  - assert_text:
+      selector: {id: title}
+      text: {exact: REORDER_A}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x20000 task=[0-9]+ mainHints=[0-9]+ newIntents=1$'}
+  - back: {}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: REORDER_B}
+  - back: {}
+
+  # ---- NO_HISTORY flag and manifest noHistory ----------------------------
+  - tap:
+      selector: {id: flag_no_history}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: NO_HISTORY}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x40000000 task=[0-9]+ mainHints=[0-9]+ newIntents=0$'}
+  - tap:
+      selector: {id: step}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: AFTER_NO_HISTORY}
+  - back: {}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: idle}
+  - tap:
+      selector: {id: flag_manifest_no_history}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: MANIFEST_NO_HISTORY}
+  - tap:
+      selector: {id: step}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: AFTER_MANIFEST_NO_HISTORY}
+  - back: {}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: idle}
+
+  # ---- manifest documentLaunchMode=intoExisting --------------------------
+  - tap:
+      selector: {id: flag_manifest_doc}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: MANIFEST_DOC}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x10080000 task=[0-9]+ mainHints=[0-9]+ newIntents=0 data=content://dev\.acos\.fixtures\.startflags/manifest$'}
+  - tap:
+      selector: {id: step}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^flags=0x10080000 task=[0-9]+ mainHints=[0-9]+ newIntents=1 data=content://dev\.acos\.fixtures\.startflags/manifest$'}
+  - back: {}
+
+  # ---- FORWARD_RESULT ----------------------------------------------------
+  - tap:
+      selector: {id: flag_forward_result}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: FORWARD_TARGET}
+  - tap:
+      selector: {id: step}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: FORWARD_PROXY}
+  - tap:
+      selector: {id: step}
+  - assert_log:
+      tag: AcosStartFlags
+      since_previous_step: true
+      patterns:
+        - '^ACOSFLAGS forward-result request=77 result=-1 data=forwarded$'
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "ACOSFLAGS forward-result request=77 result=-1 data=forwarded"}
+
+  # ---- IAppTask compatibility screen ------------------------------------
+  - tap:
+      selector: {id: flag_app_tasks}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: APP_TASK}
+  - assert_text:
+      selector: {id: detail}
+      text: {regex: '^appTasks=[1-9][0-9]* running=[0-9]+ recent=[0-9]+ topOwn=true$'}
+  - assert_log:
+      tag: AcosFlags
+      since_previous_step: false
+      patterns:
+        - '^ACOSFLAGS APP_TASK tasks appTasks=[1-9][0-9]* running=[0-9]+ recent=[0-9]+ topOwn=true$'
+  - assert_no_crash: {}

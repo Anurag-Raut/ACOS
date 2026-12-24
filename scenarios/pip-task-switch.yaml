@@ -1,0 +1,125 @@
+# Auto-enter PiP follows AOSP task-switch rules (Task.startActivityLocked /
+# TaskFragment.startPausing):
+#   1. With autoEnterEnabled=true, starting another activity in the SAME task
+#      is not a task switch: the old activity gets the ordinary user-leaving
+#      pause (onUserLeaveHint) and stays fullscreen.
+#   2. Starting the same activity in ANOTHER task (FLAG_ACTIVITY_NEW_TASK)
+#      auto-enters the old activity into PiP while pausing it with
+#      autoEnteringPip=true and no user-leaving callback.
+version: 1
+name: pip-task-switch
+description: >-
+  Prove auto-enter PiP does not fire for a same-task activity start, but does
+  fire for a start into another task, with the stock callbacks and bounds.
+app: fixtures/build/apps/pip-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: multiwindow
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pip/.PipActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: pip_state}
+      timeout_ms: 15000
+
+  - tap:
+      selector: {id: btn_auto}
+
+  - wait_for:
+      selector: {id: pip_params, text: {exact: "ratio=16:9 auto=true seamless=true actions=0 hint=false err=none"}}
+      timeout_ms: 10000
+
+  # ---- same task: ordinary user-leaving pause, no PiP ---------------------
+  - tap:
+      selector: {id: btn_plain}
+
+  - wait_for:
+      selector: {id: plain_state}
+      timeout_ms: 15000
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "onUserLeaveHint enterOnLeave=false inPip=false"
+        - "Pip.onPause inPip=false"
+      ordered: true
+      timeout_ms: 15000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          mode: fullscreen
+          active: false
+          windowing_mode: 1
+
+  - back: {}
+
+  - wait_for:
+      selector: {id: pip_state, text: {contains: "inPip=false"}}
+      timeout_ms: 15000
+
+  # ---- another task: auto-enter PiP while pausing -------------------------
+  - tap:
+      selector: {id: btn_plain_task}
+
+  - wait_for:
+      selector: {id: plain_state}
+      timeout_ms: 15000
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "Pip.onPause inPip=true"
+        - "onPictureInPictureModeChanged inPip=true cb=1 wmode=2"
+      ordered: true
+      timeout_ms: 15000
+
+  - wait_for:
+      selector: {id: pip_state, text: {exact: "inPip=true pipCb=1 lastPip=true mw=true wmode=2 feature=true fired=0"}}
+      timeout_ms: 10000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          mode: pinned
+          active: true
+          windowing_mode: 2
+          pip:
+            mode: pinned
+            active: true
+            activity: dev.acos.fixtures.pip.PipActivity
+            windowing_mode: 2
+            in_picture_in_picture_mode: true
+            bounds: [440, 1959, 1038, 2295]
+            app_bounds: [440, 1959, 1038, 2295]
+            menu_open: false
+            params:
+              auto_enter_enabled: true
+
+  - assert_no_crash: {}

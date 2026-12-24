@@ -4260,6 +4260,11 @@ impl ArtSession {
                 }
             }
         };
+        // A `cmd: "session"` notice is terminal; do not write further commands
+        // into a launcher that is already shutting down.
+        if reply.get("cmd").and_then(|v| v.as_str()) == Some("session") {
+            self.stdin = None;
+        }
         let t_reply = m5_now_us();
         m5_trace(
             "cli.art_cmd_wait",
@@ -7489,6 +7494,32 @@ impl SessionBackend for ArtSession {
         })?;
         let data_path = data.path().to_path_buf();
         if clear_data {
+            let state_path = data_path.join(acos_services::permissions::STATE_FILE_NAME);
+            // Stock `pm clear` resets runtime permissions but leaves special
+            // app-op modes (all-files access) alone. Carry the filtered state
+            // across the data wipe so the relaunch sees that split.
+            let permission_state = match std::fs::read(&state_path) {
+                Ok(bytes) => match acos_services::permissions::reset_runtime_permissions_state(&bytes) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) => {
+                        self.session_data = Some(data);
+                        return Err(session_data_error(
+                            error,
+                            "reset runtime permissions in session app-data",
+                            Some(&state_path),
+                        ));
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    self.session_data = Some(data);
+                    return Err(session_data_error(
+                        error,
+                        "read session permission state",
+                        Some(&state_path),
+                    ));
+                }
+            };
             if let Err(error) = data.clear_contents() {
                 self.session_data = Some(data);
                 self.invalidate_frame();
@@ -7497,6 +7528,17 @@ impl SessionBackend for ArtSession {
                     "clear session app-data",
                     Some(&data_path),
                 ));
+            }
+            if let Some(bytes) = permission_state {
+                if let Err(error) = std::fs::write(&state_path, bytes) {
+                    self.session_data = Some(data);
+                    self.invalidate_frame();
+                    return Err(session_data_error(
+                        error,
+                        "write cleared permission state",
+                        Some(&state_path),
+                    ));
+                }
             }
         }
         let relaunch_started = Instant::now();

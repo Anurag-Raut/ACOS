@@ -4,7 +4,7 @@
 //! of [`super::paths`] and the `content://media` provider read and write this
 //! same table.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -582,6 +582,42 @@ impl SharedStorage {
         }
         self.db = Some(database);
         Ok(())
+    }
+
+    /// The visibility facts of the rows directly in `rel`, keyed by relative
+    /// path: `(owner, media_type, is_pending)`.
+    ///
+    /// A directory listing needs this for every file; querying the rows of the
+    /// directory once avoids one SQLite query per directory entry.
+    pub(super) fn visibility_rows(
+        &mut self,
+        rel: &str,
+    ) -> Result<HashMap<String, (Option<String>, i64, bool)>, i32> {
+        let parent = if rel.is_empty() {
+            "/".to_string()
+        } else {
+            format!("{rel}/")
+        };
+        let sql = "SELECT rel, owner_package_name, media_type, is_pending \
+            FROM files WHERE relative_path = ?1";
+        let result = self
+            .database()?
+            .query_all(sql, &[SqlValue::Text(parent)], None)
+            .map_err(|_| EIO)?;
+        Ok(result
+            .rows
+            .iter()
+            .map(|values| {
+                let rel = values.first().map_or_else(String::new, text);
+                let owner = values
+                    .get(1)
+                    .and_then(optional_text)
+                    .filter(|name| !name.is_empty());
+                let media_type = values.get(2).map_or(0, integer);
+                let pending = values.get(3).map_or(0, integer) != 0;
+                (rel, (owner, media_type, pending))
+            })
+            .collect())
     }
 
     /// Find the row of a relative path.
