@@ -1536,10 +1536,11 @@ fn stream_frames(
                 };
                 let part = format!(
                     "{prefix}Content-Type: {content_type}\r\nContent-Length: {}\r\n\
-                     X-Timestamp: {}\r\nX-Frame-Seq: {}\r\nX-Frame-Size: {}x{}\r\n\r\n",
+                     X-Timestamp: {}\r\nX-Frame-Seq: {}\r\nX-Frame-Generation: {}\r\nX-Frame-Size: {}x{}\r\n\r\n",
                     frame.bytes.len(),
                     frame.ts_ms,
                     frame.seq,
+                    frame.generation,
                     frame.w,
                     frame.h,
                 );

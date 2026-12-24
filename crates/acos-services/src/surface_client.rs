@@ -316,12 +316,18 @@ pub struct FrameCapture {
     pub producer_id: u32,
     /// C1 store counter at the time this buffer became `latest`.
     pub generation: u64,
+    /// [`SurfaceState::composite_revision`] at the time of this capture.
+    pub revision: u64,
     /// Bytes per row (`stride * 4`).
     pub row_bytes: usize,
     /// Raw pixels (`row_bytes * height`, RGBA_8888-class layout).
     pub rgba: Vec<u8>,
     /// Fast in-process pixel identity (never serialized).
     pub pixel_hash: u128,
+    /// Identity of the picture the guest controls: `pixel_hash` without the
+    /// opt-in status strip, whose clock changes by itself. Compare this one to
+    /// decide "the pixels changed". Equal to `pixel_hash` while the strip is off.
+    pub change_hash: u128,
     /// Pixels with any non-zero byte (0 means a blank buffer).
     pub non_zero_pixels: usize,
     /// How many layers this frame is composed of (1 for a single-layer pass
@@ -617,6 +623,47 @@ pub struct LayerRecord {
     pub can_be_root: bool,
 }
 
+/// Everything of a [`LayerRecord`] that the composite reads, except the chrome
+/// of the opt-in status strip.
+#[derive(PartialEq)]
+struct CompositeInputs {
+    parent: Option<BinderId>,
+    generation: u64,
+    geometry: LayerGeometry,
+    alpha: f32,
+    placement: Option<LayerPlacement>,
+    destination_frame: Option<Rect>,
+    crop: Option<Rect>,
+    task_crop: Option<Rect>,
+    buffer_crop: Option<Rect>,
+    buffer_transform: u32,
+    transform_to_display_inverse: bool,
+    matrix: [f32; 4],
+    hidden: bool,
+    can_be_root: bool,
+}
+
+impl CompositeInputs {
+    fn of(layer: &LayerRecord) -> Self {
+        Self {
+            parent: layer.parent,
+            generation: layer.latest_generation,
+            geometry: layer.geometry,
+            alpha: layer.alpha,
+            placement: layer.placement,
+            destination_frame: layer.destination_frame,
+            crop: layer.crop,
+            task_crop: layer.task_crop,
+            buffer_crop: layer.buffer_crop,
+            buffer_transform: layer.buffer_transform,
+            transform_to_display_inverse: layer.transform_to_display_inverse,
+            matrix: layer.matrix,
+            hidden: layer.hidden,
+            can_be_root: layer.can_be_root,
+        }
+    }
+}
+
 /// A `GraphicBuffer` the client sent inline, kept so a later `client_cache_t`
 /// reference to the same id can be resolved (`Transaction::cacheBuffers`).
 #[derive(Debug)]
@@ -686,6 +733,8 @@ pub struct SurfaceState {
     /// the compositor-client's own "a new frame landed" signal (the W10 live
     /// session binds its captures to it).
     buffer_generations: u64,
+    /// See [`SurfaceState::composite_revision`].
+    composite_revision: u64,
     /// `BufferCache` entries keyed by `(cachedBuffer.token, GraphicBuffer.id)`
     /// (matching AOSP `ClientCache::getBuffer` on `client_cache_t { token, id }`;
     /// see [`SurfaceState::cache_buffer`]). Each process runs in its own PID
@@ -745,6 +794,7 @@ impl SurfaceState {
                 .unwrap_or(crate::compositor_client::DEFAULT_MAX_ACQUIRED_BUFFERS),
             transactions_decoded: 0,
             buffer_generations: 0,
+            composite_revision: 0,
             buffer_cache: HashMap::new(),
             buffer_cache_order: Vec::new(),
             next_cache_gen: 1,
@@ -771,6 +821,11 @@ impl SurfaceState {
 
     /// Update the display viewport after a WMS rotation.
     pub fn set_display_geometry(&mut self, width: i32, height: i32, orientation: i32) {
+        if (self.display.width, self.display.height, self.display.orientation)
+            != (width, height, orientation)
+        {
+            self.raise_revision();
+        }
         self.display.width = width;
         self.display.height = height;
         self.display.orientation = orientation;
@@ -871,6 +926,7 @@ impl SurfaceState {
     /// the id, so a late transaction naming the dead layer is still refused.
     fn drop_layer_record(&mut self, handle: u64) -> Option<bool> {
         let layer = self.layers.remove(&handle)?;
+        self.raise_revision();
         let released = if let Some(buffer) = layer.latest.as_ref() {
             let key = (buffer.cached_token, buffer.buffer_id);
             let still_shared = self.layers.values().any(|other| {
@@ -1015,13 +1071,25 @@ impl SurfaceState {
     /// Set a layer's `eLayerHidden` state. `false` when the handle is not a
     /// live layer (destroyed or never created).
     pub fn set_layer_hidden(&mut self, handle: BinderId, hidden: bool) -> bool {
-        match self.layers.get_mut(&handle.0) {
-            Some(layer) => {
-                layer.hidden = hidden;
-                true
-            }
-            None => false,
+        self.update_layer(handle, |layer| layer.hidden = hidden)
+    }
+
+    /// Change one layer and raise the revision when the change can alter the
+    /// composite. `false` when the handle is not a live layer.
+    fn update_layer(&mut self, handle: BinderId, update: impl FnOnce(&mut LayerRecord)) -> bool {
+        let Some(layer) = self.layers.get_mut(&handle.0) else {
+            return false;
+        };
+        let before = CompositeInputs::of(layer);
+        update(layer);
+        if CompositeInputs::of(layer) != before {
+            self.raise_revision();
         }
+        true
+    }
+
+    fn raise_revision(&mut self) {
+        self.composite_revision = self.composite_revision.saturating_add(1);
     }
 
     /// Remember a buffer the client sent inline so a later `client_cache_t`
@@ -1292,6 +1360,18 @@ impl SurfaceState {
             .max_by_key(|(layer, _)| layer.latest_generation)
     }
 
+    /// Counts every change that can alter the composite: a stored buffer, and a
+    /// layer that goes away, hides, moves, or gets another parent, crop, alpha
+    /// or z, and a new display geometry. Two captures with the same revision
+    /// show the same picture (except the clock of the opt-in status strip).
+    ///
+    /// [`Self::latest_generation`] answers another question: "was a buffer
+    /// stored?". A layer that goes away does not raise it.
+    #[must_use]
+    pub fn composite_revision(&self) -> u64 {
+        self.composite_revision
+    }
+
     /// Copy the newest stored C1 buffer out of its memfd.
     ///
     /// This is the **ACOS C1 buffer capture** (`capture_source`): the pixels
@@ -1484,7 +1564,7 @@ impl SurfaceState {
                 && p.row.dim_amount <= 0.0
                 && p.snapshot.alpha >= 1.0
             {
-                let mut frame = Self::capture_layer(p.row.record, buffer)?;
+                let mut frame = Self::capture_layer(p.row.record, buffer, self.composite_revision)?;
                 if let (Some(strip), Some(chrome)) = (
                     &self.status_strip,
                     self.inherited_chrome(p.row.record).filter(|chrome| chrome.is_app),
@@ -1504,6 +1584,7 @@ impl SurfaceState {
                         chrome,
                         crate::status_strip::host_now_ms(),
                     );
+                    frame.change_hash = strip_change_hash(frame.pixel_hash, chrome);
                     let (pixel_hash, non_zero_pixels) = frame_hash(&frame.rgba);
                     frame.pixel_hash = pixel_hash;
                     frame.non_zero_pixels = non_zero_pixels;
@@ -1600,7 +1681,9 @@ impl SurfaceState {
             blend_layer(&mut canvas, row, width, height, &pixels, src_stride, &spec);
             drawn += 1;
         }
+        let mut change_hash = None;
         if let (Some(strip), Some(chrome)) = (&self.status_strip, strip_chrome) {
+            change_hash = Some(strip_change_hash(frame_hash(&canvas).0, chrome));
             let state = strip
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1631,9 +1714,11 @@ impl SurfaceState {
             buffer_id: top_buffer.buffer_id,
             producer_id: top_buffer.producer_id,
             generation: self.buffer_generations,
+            revision: self.composite_revision,
             row_bytes: row,
             rgba: canvas,
             pixel_hash,
+            change_hash: change_hash.unwrap_or(pixel_hash),
             non_zero_pixels,
             layers: drawn,
             composite: true,
@@ -1644,6 +1729,7 @@ impl SurfaceState {
     fn capture_layer(
         layer: &LayerRecord,
         buffer: &LatestBuffer,
+        revision: u64,
     ) -> Result<FrameCapture, CompositeError> {
         let (pixels, stride, format) = if is_yuv420(buffer.format) {
             let (rgba, stride) = layer_rgba(layer.layer_id, buffer)?;
@@ -1667,9 +1753,11 @@ impl SurfaceState {
             buffer_id: buffer.buffer_id,
             producer_id: buffer.producer_id,
             generation: layer.latest_generation,
+            revision,
             row_bytes: row,
             rgba: pixels,
             pixel_hash,
+            change_hash: pixel_hash,
             non_zero_pixels,
             layers: 1,
             composite: false,
@@ -1677,13 +1765,7 @@ impl SurfaceState {
     }
 
     pub fn set_layer_task_crop(&mut self, handle: BinderId, task_crop: Option<Rect>) -> bool {
-        match self.layers.get_mut(&handle.0) {
-            Some(layer) => {
-                layer.task_crop = task_crop;
-                true
-            }
-            None => false,
-        }
+        self.update_layer(handle, |layer| layer.task_crop = task_crop)
     }
 
     /// Record the window manager's placement for a layer (W35).
@@ -1692,13 +1774,7 @@ impl SurfaceState {
     /// dim amount follow the window, not the guest's own transaction. Returns
     /// `false` when the handle is not a layer of this registry.
     pub fn set_layer_placement(&mut self, handle: BinderId, placement: LayerPlacement) -> bool {
-        match self.layers.get_mut(&handle.0) {
-            Some(layer) => {
-                layer.placement = Some(placement);
-                true
-            }
-            None => false,
-        }
+        self.update_layer(handle, |layer| layer.placement = Some(placement))
     }
 
     /// Record the owning window's status bar chrome bits for a bound layer.
@@ -1707,13 +1783,14 @@ impl SurfaceState {
         handle: BinderId,
         chrome: crate::status_strip::WindowChrome,
     ) -> bool {
-        match self.layers.get_mut(&handle.0) {
-            Some(layer) => {
-                layer.chrome = Some(chrome);
-                true
-            }
-            None => false,
+        let redraws_strip = self.status_strip.is_some()
+            && self
+                .layer(handle)
+                .is_some_and(|layer| layer.chrome != Some(chrome));
+        if redraws_strip {
+            self.raise_revision();
         }
+        self.update_layer(handle, |layer| layer.chrome = Some(chrome))
     }
 
     /// Install or remove the opt-in status bar strip; `None` keeps capture
@@ -1723,6 +1800,7 @@ impl SurfaceState {
         strip: Option<std::sync::Arc<std::sync::Mutex<crate::status_strip::StatusStripState>>>,
     ) {
         self.status_strip = strip;
+        self.raise_revision();
     }
 
     /// True while the opt-in status bar strip is installed.
@@ -1782,6 +1860,7 @@ impl SurfaceState {
         record.latest_generation = generation;
         record.transactions += 1;
         record.posted_frames.push(generation);
+        self.raise_revision();
         Some(handle)
     }
 
@@ -2189,6 +2268,8 @@ pub fn apply_transaction_state(
     let latch_time = now_ns();
     let dbg = std::env::var_os("ACOS_W5_BUF").is_some();
     for composer in &transaction.composers {
+        let handle = composer.surface.map_or(0, |handle| handle.0);
+        let before = s.layers.get(&handle).map(CompositeInputs::of);
         apply_layer_state(
             &mut s,
             composer,
@@ -2196,6 +2277,9 @@ pub fn apply_transaction_state(
             latch_time,
             &transaction.listener_callbacks,
         );
+        if s.layers.get(&handle).map(CompositeInputs::of) != before {
+            s.raise_revision();
+        }
     }
     for &(token, id) in &transaction.uncached_buffers {
         if id != 0 {
@@ -3110,6 +3194,12 @@ fn layer_rgba(layer_id: i32, buffer: &LatestBuffer) -> Result<(Vec<u8>, u32), Co
         &raw,
     )?;
     Ok((rgba, buffer.width))
+}
+
+fn strip_change_hash(guest_hash: u128, chrome: crate::status_strip::WindowChrome) -> u128 {
+    guest_hash.wrapping_mul(4)
+        + u128::from(chrome.visible())
+        + 2 * u128::from(chrome.light_icons())
 }
 
 /// Darken the pixels already drawn by `amount` (`0.0..=1.0`), the window

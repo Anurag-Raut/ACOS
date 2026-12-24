@@ -211,13 +211,13 @@ impl LiveViewConfig {
 
 /// One composited frame handed over by the launcher's frame source.
 ///
-/// `seq` must advance for every new frame the compositor produced (it is the C1
-/// store counter); the tap only copies a frame whose `seq` is newer than the one
+/// `seq` must advance for every new picture the compositor can show (it is the
+/// C1 composite revision); the tap only copies a frame whose `seq` is newer than the one
 /// it already tapped, so an unchanged screen costs nothing.
 pub struct SourceFrame {
-    /// Monotonic frame id (C1 `buffer_generations`).
+    /// Monotonic frame id (C1 `composite_revision`).
     pub seq: u64,
-    /// The C1 layer generation the captured buffer belongs to.
+    /// The C1 store counter at the capture.
     pub generation: u64,
     /// Frame width in pixels.
     pub width: u32,

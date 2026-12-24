@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.Dialog;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.PixelFormat;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.Gravity;
@@ -11,6 +12,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -76,6 +78,9 @@ public class MainActivity extends Activity {
         SwipeRow row2 = new SwipeRow(this, "Row 2", 2);
         content.addView(row1);
         content.addView(row2);
+        content.addView(button("Show message window", new View.OnClickListener() {
+            @Override public void onClick(View v) { showMessageWindow(); }
+        }));
 
         setContentView(root);
         Log.i(TAG, "layout_ready");
@@ -120,6 +125,29 @@ public class MainActivity extends Activity {
                 }
             }
         }).start();
+    }
+
+    /** A window like a toast: no input, and gone after three seconds. */
+    private void showMessageWindow() {
+        final TextView message = new TextView(this);
+        message.setText("message window");
+        message.setGravity(Gravity.CENTER);
+        message.setBackgroundColor(Color.rgb(200, 60, 40));
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                dp(240), dp(64), WindowManager.LayoutParams.TYPE_APPLICATION,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.OPAQUE);
+        params.gravity = Gravity.BOTTOM;
+        params.y = dp(64);
+        getWindowManager().addView(message, params);
+        Log.i(TAG, "message_window_shown");
+        root.postDelayed(new Runnable() {
+            @Override public void run() {
+                getWindowManager().removeViewImmediate(message);
+                Log.i(TAG, "message_window_gone");
+            }
+        }, 3000);
     }
 
     private void showScrollDialog() {

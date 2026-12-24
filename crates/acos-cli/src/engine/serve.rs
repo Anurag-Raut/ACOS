@@ -1489,16 +1489,28 @@ impl ServeEngine {
                         }
                         return match session.ensure_bound_tree() {
                             Ok(tree) => {
-                                if let Some(exit) = wait_stable_for(&mut session, stable_for_ms) {
-                                    return guest_exit_envelope(
-                                        request_id,
-                                        id,
-                                        &held,
-                                        &mut session,
-                                        "acos_launch",
-                                        &exit,
-                                    );
-                                }
+                                let tree = match stable_tree(
+                                    &mut session,
+                                    tree,
+                                    stable_for_ms,
+                                    settle,
+                                    pixels,
+                                ) {
+                                    Ok(tree) => tree,
+                                    Err(StableError::Exited(exit)) => {
+                                        return guest_exit_envelope(
+                                            request_id,
+                                            id,
+                                            &held,
+                                            &mut session,
+                                            "acos_launch",
+                                            &exit,
+                                        );
+                                    }
+                                    Err(StableError::Read(error)) => {
+                                        return art_error(request_id, Some(id), held.trust, &error);
+                                    }
+                                };
                                 launch_reply(
                                     request_id,
                                     id,
@@ -1535,16 +1547,28 @@ impl ServeEngine {
                     self.publish_live(id, &held, &session);
                     return match session.ensure_launch_tree(settle, pixels) {
                         Ok(tree) => {
-                            if let Some(exit) = wait_stable_for(&mut session, stable_for_ms) {
-                                return guest_exit_envelope(
-                                    request_id,
-                                    id,
-                                    &held,
-                                    &mut session,
-                                    "acos_launch",
-                                    &exit,
-                                );
-                            }
+                            let tree = match stable_tree(
+                                &mut session,
+                                tree,
+                                stable_for_ms,
+                                settle,
+                                pixels,
+                            ) {
+                                Ok(tree) => tree,
+                                Err(StableError::Exited(exit)) => {
+                                    return guest_exit_envelope(
+                                        request_id,
+                                        id,
+                                        &held,
+                                        &mut session,
+                                        "acos_launch",
+                                        &exit,
+                                    );
+                                }
+                                Err(StableError::Read(error)) => {
+                                    return art_error(request_id, Some(id), held.trust, &error);
+                                }
+                            };
                             launch_reply(
                                 request_id,
                                 id,
@@ -1702,17 +1726,29 @@ impl ServeEngine {
                         );
                     }
                 };
-                if let Some(exit) = wait_stable_for(&mut session, stable_for_ms) {
-                    return guest_exit_envelope_at(
-                        request_id,
-                        id,
-                        trust,
-                        &artifacts,
-                        &mut session,
-                        "acos_launch",
-                        &exit,
-                    );
-                }
+                let started = match stable_tree(
+                    &mut session,
+                    started,
+                    stable_for_ms,
+                    settle,
+                    pixels,
+                ) {
+                    Ok(tree) => tree,
+                    Err(StableError::Exited(exit)) => {
+                        return guest_exit_envelope_at(
+                            request_id,
+                            id,
+                            trust,
+                            &artifacts,
+                            &mut session,
+                            "acos_launch",
+                            &exit,
+                        );
+                    }
+                    Err(StableError::Read(error)) => {
+                        return art_error(request_id, Some(id), trust, &error);
+                    }
+                };
                 let held = Arc::new(HeldArtSession {
                     apk: apk.clone(),
                     artifacts: artifacts.clone(),
@@ -6024,10 +6060,35 @@ fn stable_for_arg(args: &Value) -> Result<u64, Value> {
     }
 }
 
-fn wait_stable_for(session: &mut ArtSession, stable_for_ms: u64) -> Option<GuestExit> {
+enum StableError {
+    Exited(GuestExit),
+    Read(BackendError),
+}
+
+/// Hold a launch for `stable_for_ms` and answer the tree of the screen at the
+/// end of that time. Without a wait the launch tree stands.
+fn stable_tree(
+    session: &mut ArtSession,
+    tree: UiTree,
+    stable_for_ms: u64,
+    settle: &str,
+    pixels: bool,
+) -> Result<UiTree, StableError> {
     if stable_for_ms == 0 {
-        return None;
+        return Ok(tree);
     }
+    if let Some(exit) = wait_stable_for(session, stable_for_ms) {
+        return Err(StableError::Exited(exit));
+    }
+    session
+        .reread_launch_tree(settle, pixels)
+        .map_err(|error| match session.liveness() {
+            Some(exit) => StableError::Exited(exit),
+            None => StableError::Read(error),
+        })
+}
+
+fn wait_stable_for(session: &mut ArtSession, stable_for_ms: u64) -> Option<GuestExit> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(stable_for_ms);
     loop {
         if let Some(exit) = session.liveness() {
