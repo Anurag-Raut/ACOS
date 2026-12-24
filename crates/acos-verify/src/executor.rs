@@ -3242,13 +3242,15 @@ fn summarize_reply(reply: &serde_json::Value) -> String {
         "applied",
         "delivered",
         "connections",
-        "effects_note",
     ] {
         if let Some(value) = reply.get(key) {
             if !value.is_null() {
                 parts.push(format!("{key}={value}"));
             }
         }
+    }
+    if let Some(note) = reply["value"]["effects_note"].as_str() {
+        parts.push(note.to_string());
     }
     if parts.is_empty() {
         "ok".to_string()
