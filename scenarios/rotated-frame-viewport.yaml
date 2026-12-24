@@ -1,0 +1,44 @@
+version: 1
+name: rotated-frame-viewport
+description: >-
+  Rotate counter.apk to landscape and assert the rotated landscape UI and
+  the left 1080x1080 region of the 2400x1080 composited frame.
+app: fixtures/build/apps/counter.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - ui.screenshot
+  - input
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.counter/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: count}
+      timeout_ms: 10000
+
+  - rotate:
+      orientation: landscape
+
+  - assert_text:
+      selector: {id: inc}
+      text: {exact: Increment}
+      bounds: [170, 282, 401, 408]
+
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 1080
+      hash: "0624aff5369d3600e6b6f0124213c506799d408c81557070f58eef9f23079dee"
+
+  - assert_no_crash: {}

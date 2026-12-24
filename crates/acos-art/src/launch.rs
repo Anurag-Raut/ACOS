@@ -10619,6 +10619,21 @@ struct RotateGeometry {
     shared_rotation: u8,
 }
 
+fn sync_compositor_display(
+    live: &acos_services::registry::LiveHandles,
+    display: acos_wm::DisplaySpec,
+) {
+    let mut state = live
+        .compositor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    state.set_display_geometry(
+        display.frame.width(),
+        display.frame.height(),
+        i32::from(display.rotation),
+    );
+}
+
 fn rotate_geometry_snapshot(
     live: &acos_services::registry::LiveHandles,
     shared_rotation: &AtomicU8,
@@ -10658,6 +10673,7 @@ fn restore_rotate_geometry(
         atms.user_rotation = geometry.atms_user_rotation;
     }
     shared_rotation.store(geometry.shared_rotation, Ordering::Relaxed);
+    sync_compositor_display(live, geometry.display);
 }
 
 #[derive(Debug)]
@@ -10775,6 +10791,7 @@ fn apply_rotate_for_process(
         shared_rotation.store(rotation, Ordering::Relaxed);
         display
     };
+    sync_compositor_display(live, display);
     let expectation = RotateExpectation {
         identity: identity.clone(),
         rotation,
