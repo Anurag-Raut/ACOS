@@ -3,7 +3,10 @@ package dev.acos.fixtures.audioeffectprobe;
 import android.app.Activity;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioTimestamp;
 import android.media.AudioTrack;
+import android.media.MediaPlayer;
+import android.media.PlaybackParams;
 import android.media.audiofx.AudioEffect;
 import android.media.audiofx.BassBoost;
 import android.media.audiofx.DynamicsProcessing;
@@ -11,10 +14,15 @@ import android.media.audiofx.Equalizer;
 import android.media.audiofx.LoudnessEnhancer;
 import android.media.audiofx.Virtualizer;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -43,6 +51,9 @@ public final class MainActivity extends Activity {
         addButton(root, "Handles", this::handles);
         addButton(root, "Library", this::library);
         addButton(root, "Destroy", this::destroyEffect);
+        addButton(root, "Stream", this::streamClock);
+        addButton(root, "Static", this::staticClock);
+        addButton(root, "Clip", this::clipLength);
         setContentView(root);
     }
 
@@ -133,6 +144,8 @@ public final class MainActivity extends Activity {
         effect.setControlStatusListener((e, control) -> (control ? returned : lost).countDown());
         int session = track.getAudioSessionId();
         String low = attempt(() -> new DynamicsProcessing(-1, session, config()));
+        Runtime.getRuntime().gc();
+        System.runFinalization();
         DynamicsProcessing high = new DynamicsProcessing(5, session, config());
         String result = "HANDLES low=" + low + " high=" + high.hasControl()
                 + " lost=" + lost.await(5, TimeUnit.SECONDS)
@@ -172,5 +185,117 @@ public final class MainActivity extends Activity {
         Thread.sleep(500);
         return "DESTROY playing=" + (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING)
                 + " advanced=" + (track.getPlaybackHeadPosition() - before > RATE / 10);
+    }
+
+    private static AudioTrack newTrack(int mode, int bytes) {
+        return new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+                .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                .setBufferSizeInBytes(bytes)
+                .setTransferMode(mode)
+                .build();
+    }
+
+    private static short[] tone(int frames) {
+        short[] pcm = new short[frames];
+        for (int i = 0; i < frames; i++) {
+            pcm[i] = (short) (8000 * Math.sin(2 * Math.PI * 440 * i / RATE) + 1);
+        }
+        return pcm;
+    }
+
+    private static boolean within(long value, long low, long high) {
+        return value >= low && value <= high;
+    }
+
+    /** Checks that a stream plays in real time, and pause, speed, timestamp and underrun. */
+    private String streamClock() throws Exception {
+        int session = 4321;
+        AudioTrack stream = new AudioTrack(
+                new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build(),
+                new AudioFormat.Builder().setSampleRate(RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build(),
+                RATE / 5 * 2, AudioTrack.MODE_STREAM, session);
+        short[] pcm = tone(2 * RATE);
+        stream.play();
+        long start = SystemClock.elapsedRealtime();
+        int written = stream.write(pcm, 0, pcm.length);
+        long wroteMs = SystemClock.elapsedRealtime() - start;
+        AudioTimestamp timestamp = new AudioTimestamp();
+        boolean stamped = stream.getTimestamp(timestamp);
+        int head = stream.getPlaybackHeadPosition();
+        boolean behind = timestamp.framePosition > 0 && timestamp.framePosition <= head;
+        stream.pause();
+        Thread.sleep(100);
+        int paused = stream.getPlaybackHeadPosition();
+        Thread.sleep(200);
+        boolean held = stream.getPlaybackHeadPosition() == paused;
+        stream.flush();
+        boolean flushed = stream.getPlaybackHeadPosition() == 0;
+
+        stream.setPlaybackParams(new PlaybackParams().setSpeed(2f));
+        stream.play();
+        start = SystemClock.elapsedRealtime();
+        stream.write(pcm, 0, pcm.length);
+        long fastMs = SystemClock.elapsedRealtime() - start;
+        Thread.sleep(500);
+        boolean starved = stream.getUnderrunCount() > 0;
+        int asked = stream.getAudioSessionId();
+        stream.stop();
+        stream.release();
+        return "STREAM written=" + written + " realtime=" + within(wroteMs, 1600, 2600)
+                + " timestamp=" + stamped + " behind=" + behind + " pause=" + held + " flush=" + flushed
+                + " double=" + within(fastMs, 700, 1500) + " underrun=" + starved + " session=" + asked;
+    }
+
+    /** Checks that a static buffer plays for its length, and then with one repeat. */
+    private String staticClock() throws Exception {
+        AudioTrack once = newTrack(AudioTrack.MODE_STATIC, RATE * 2);
+        once.write(tone(RATE), 0, RATE);
+        once.play();
+        Thread.sleep(500);
+        boolean half = within(once.getPlaybackHeadPosition(), RATE / 4, RATE * 3 / 4);
+        Thread.sleep(1000);
+        int end = once.getPlaybackHeadPosition();
+        once.stop();
+        once.reloadStaticData();
+        once.setLoopPoints(0, RATE, 1);
+        once.play();
+        Thread.sleep(1500);
+        boolean repeating = within(once.getPlaybackHeadPosition(), RATE * 5 / 4, RATE * 7 / 4);
+        Thread.sleep(1000);
+        int looped = once.getPlaybackHeadPosition();
+        once.stop();
+        once.release();
+        return "STATIC half=" + half + " end=" + end + " repeating=" + repeating + " looped=" + looped;
+    }
+
+    /** Plays a WAV file of two seconds with MediaPlayer and measures the time to its end. */
+    private String clipLength() throws Exception {
+        short[] pcm = tone(2 * RATE);
+        ByteBuffer wav = ByteBuffer.allocate(44 + pcm.length * 2).order(ByteOrder.LITTLE_ENDIAN);
+        wav.put("RIFF".getBytes()).putInt(36 + pcm.length * 2).put("WAVEfmt ".getBytes()).putInt(16)
+                .putShort((short) 1).putShort((short) 1).putInt(RATE).putInt(RATE * 2)
+                .putShort((short) 2).putShort((short) 16).put("data".getBytes()).putInt(pcm.length * 2);
+        for (short sample : pcm) {
+            wav.putShort(sample);
+        }
+        File file = new File(getCacheDir(), "clip.wav");
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(wav.array());
+        }
+        MediaPlayer player = new MediaPlayer();
+        CountDownLatch done = new CountDownLatch(1);
+        player.setOnCompletionListener(p -> done.countDown());
+        player.setDataSource(file.getPath());
+        player.prepare();
+        long start = SystemClock.elapsedRealtime();
+        player.start();
+        boolean ended = done.await(10, TimeUnit.SECONDS);
+        long ms = SystemClock.elapsedRealtime() - start;
+        player.release();
+        return "CLIP duration=2000 ended=" + ended + " realtime=" + within(ms, 1800, 3000);
     }
 }
