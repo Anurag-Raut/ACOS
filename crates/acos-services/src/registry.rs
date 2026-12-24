@@ -412,26 +412,12 @@ pub fn install_with_handles_and_insets(
     host.set_capability_prompts(Arc::clone(&prompts));
     host.set_picker_registry(Arc::clone(&picker));
     host.set_shared_storage(Arc::clone(&shared));
-    // MODNOTIF4: the `IIntentSender` node pool. A `PendingIntent` is only a
-    // strong binder to one of these (`PendingIntent.writeToParcel`), so the
-    // binders exist before any app asks for one; `getIntentSender` fills a slot
-    // and answers its binder.
-    let mut sender_nodes = Vec::with_capacity(crate::pending_intent::SENDER_NODES);
-    for slot in 0..crate::pending_intent::SENDER_NODES {
-        let node = host.register_dynamic(
-            crate::pending_intent::DESCRIPTOR,
-            Box::new(crate::pending_intent::IntentSenderService::new(
-                Arc::clone(&atms),
-                slot,
-            )),
-        );
-        sender_nodes.push(node.0);
-    }
+    // MODNOTIF4: sender nodes are created on demand by `getIntentSender`.
     atms.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .ams
         .intent_senders
-        .bind_nodes(sender_nodes);
+        .configure(host.node_registrar(), Arc::downgrade(&atms));
     // A `notifications` `tap` must really fire the sender, and the delivery is
     // the AMS's (`send_pending_intent`), so the registry publishes it here.
     let fire_atms = Arc::clone(&atms);
@@ -448,7 +434,9 @@ pub fn install_with_handles_and_insets(
                     crate::pending_intent::FillIn::Intent,
                 ),
             );
+            state.ams.notify_cancelled_intent_senders();
             state.enqueue_pending_resumes();
+            state.flush_pending_activity_results();
             evidence
         },
     ));

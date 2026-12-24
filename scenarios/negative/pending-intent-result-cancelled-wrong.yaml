@@ -1,0 +1,39 @@
+# pending-intent-result negative twin: a cancelled createPendingResult sender
+# does not deliver a result.
+version: 1
+name: pending-intent-result-cancelled-wrong
+description: >-
+  Send a cancelled Activity.createPendingResult sender and assert that it
+  delivered a result.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+  - logs
+expectation: fail
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: second}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: pi_result_cancel}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: false
+      timeout_ms: 3000
+      patterns:
+        - '^Main1 onActivityResult 101 -2 result=ok$'
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "result sent"}
