@@ -892,14 +892,48 @@
         let state = app_data.join("dev.test/files/state.txt");
         std::fs::create_dir_all(state.parent().unwrap()).unwrap();
         std::fs::write(&state, b"kept").unwrap();
+        let permission_state = app_data.join(acos_services::permissions::STATE_FILE_NAME);
+        let persisted = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "package": "dev.test",
+            "entries": {
+                "android.permission.CAMERA": {
+                    "granted": true, "user_set": true, "user_fixed": false, "requested": true
+                },
+                "android.permission.MANAGE_EXTERNAL_STORAGE": {
+                    "granted": true, "user_set": true, "user_fixed": false, "requested": true
+                }
+            },
+            "all_files": ["com.acos.second"],
+        }))
+        .unwrap();
+        std::fs::write(&permission_state, &persisted).unwrap();
         session.reset(ResetScope::Task).expect("task reset");
         assert_eq!(session.app_data_dir(), Some(app_data.as_path()));
         assert_eq!(std::fs::read(&state).unwrap(), b"kept");
+        assert_eq!(
+            std::fs::read(&permission_state).unwrap(),
+            persisted,
+            "task reset keeps the permission and app-op state"
+        );
         for scope in [ResetScope::App, ResetScope::Data, ResetScope::All] {
             std::fs::create_dir_all(state.parent().unwrap()).unwrap();
             std::fs::write(&state, b"clear").unwrap();
+            std::fs::write(&permission_state, &persisted).unwrap();
             session.reset(scope).expect("clearing reset");
             assert!(!state.exists(), "{scope:?} must clear app data");
+            let kept: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&permission_state).unwrap()).unwrap();
+            let entries = kept["entries"].as_object().unwrap();
+            assert!(
+                !entries.contains_key("android.permission.CAMERA"),
+                "{scope:?} must reset runtime permissions like pm clear"
+            );
+            assert!(
+                entries.contains_key("android.permission.MANAGE_EXTERNAL_STORAGE"),
+                "{scope:?} keeps the special app-op mode like pm clear"
+            );
+            assert_eq!(kept["all_files"], serde_json::json!(["com.acos.second"]));
         }
         session.close().expect("clean close");
         assert!(!app_data.exists(), "close removes session app-data");

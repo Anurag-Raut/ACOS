@@ -3053,16 +3053,22 @@ impl AtmsState {
             // A result kept for `next` (a forwarded result whose original caller
             // was not below the finished activity) travels with this resume,
             // matching `TaskFragment.resumeTopActivity` sending stored results.
-            let pending = self.activities.iter().position(|a| {
-                a.finished
-                    && !a.result_delivered
-                    && a.request_code >= 0
-                    && a.result_to == next
-                    && a.result_to != a.token
-            });
-            if let Some(pending_index) = pending {
-                let pending_token = self.activities[pending_index].token;
-                self.deliver_result(pending_token);
+            let pending: Vec<u64> = self
+                .activities
+                .iter()
+                .filter(|a| {
+                    a.finished
+                        && !a.result_delivered
+                        && a.request_code >= 0
+                        && a.result_to == next
+                        && a.result_to != a.token
+                })
+                .map(|a| a.token)
+                .collect();
+            if !pending.is_empty() {
+                for token in pending {
+                    self.deliver_result(token);
+                }
                 return;
             }
         }
@@ -3511,7 +3517,12 @@ impl AtmsState {
         self.mark_process_active(self.activity_tag(token));
         // MPROC7: when the caller waits for a result, its resume travels with
         // that result (`ActivityResultItem` + `ResumeActivityItem`, stock ATMS's
-        // shape), not as a second, earlier resume.
+        // shape), not as a second, earlier resume. AOSP only returns that
+        // result to the caller when the caller is the activity the finished one
+        // uncovers (`TaskFragment.resumeTopActivity`); if another activity sits
+        // between them (Markor -> Settings -> permission dialog), the result
+        // stays pending on the finished record and the activity directly below
+        // resumes first.
         let result_to = self.activities[index].result_to;
         // AOSP `ActivityStarter.executeRequest`: only `startActivityForResult`
         // (`requestCode >= 0`) sets `resultTo`; a plain `startActivity` passes

@@ -77,6 +77,17 @@ steps:
       expect:
         ok: true
 
+  # Revoking all-files access stops the app process, as on stock Android.
+  # Relaunch the task with its data and shared volume kept.
+  - reset: {scope: task}
+
+  - tap:
+      selector: {id: btn_second}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "second uri=content://media/external/images/media/"}}
+      timeout_ms: 30000
+
   - tap:
       selector: {id: btn_probe_other}
 

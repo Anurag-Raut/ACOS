@@ -247,9 +247,9 @@ it.
 
 | scope | effect | honest reporting |
 |---|---|---|
-| `task` | recreate the task only | `state_reset:false` on shared tasks; data stays |
-| `app` | clear app data and relaunch | `data_cleared:true` |
-| `data` | clear app data/caches | `data_cleared:true` |
+| `task` | recreate the task only | data, runtime permissions and app-ops stay |
+| `app` | clear app data and relaunch | `data_cleared:true`; runtime permissions reset, app-ops stay |
+| `data` | clear app data/caches | `data_cleared:true`; runtime permissions reset, app-ops stay |
 | `all` | everything the session owns | destroy/recreate semantics |
 
 The CLI `acos session reset` defaults to `task`; the raw daemon `acos_reset`
@@ -2342,9 +2342,11 @@ lifecycle order is visible). An empty buffer is a valid `pass` with
 
 * `status` → `pass`, `result.{launched,package,apk,stage_reached,published_frames,live}`.
 * `reset` → `pass`, recreates the task state (`state_reset: true`).
-  `acos session reset` defaults to `--scope task` (app data preserved,
-  `data_cleared:false`); pass `--scope app|data|all` for clean state (v0.8.0
-  migration: existing clean-state automation must use `--scope all`).
+  `acos session reset` defaults to `--scope task` (app data, runtime
+  permissions and app-ops preserved, `data_cleared:false`); pass
+  `--scope app|data|all` for clean state (v0.8.0 migration: existing clean-state
+  automation must use `--scope all`). Clearing scopes reset runtime permissions
+  like stock `pm clear` and keep special app-op modes such as all-files access.
   `--keep-data` is an alias for `--scope task`. The in-process guest VFS and
   log sink are process-global, so `data_cleared` is honestly `false` until the
   per-session VFS lands.

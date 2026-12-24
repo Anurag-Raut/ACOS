@@ -1760,12 +1760,18 @@ pub fn reference_insets_state(display: &DisplaySpec, ime_visible: bool) -> Inset
             b.status_bar,
             true,
         ),
-        InsetsSource::new(
-            0xfc05_0001u32 as i32,
-            inset_type::NAVIGATION_BAR,
-            b.nav_bar,
-            true,
-        ),
+        InsetsSource {
+            // `display.txt`: the reference phone's navigation-bar source carries
+            // `flags=SUPPRESS_SCRIM`, so DecorView does not paint its white
+            // contrast scrim over an edge-to-edge app.
+            flags: InsetsSource::FLAG_SUPPRESS_SCRIM,
+            ..InsetsSource::new(
+                0xfc05_0001u32 as i32,
+                inset_type::NAVIGATION_BAR,
+                b.nav_bar,
+                true,
+            )
+        },
         InsetsSource {
             id: 3,
             type_: inset_type::IME,

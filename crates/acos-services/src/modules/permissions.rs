@@ -346,8 +346,14 @@ impl ServiceObject for PermissionsService {
             }
             // `revokeRuntimePermission(String packageName, String permissionName, int userId, String reason)`
             "revokeRuntimePermission" => {
+                let package = string(0);
                 let permission = string(1);
-                self.store().revoke(&permission);
+                let reason = args
+                    .get(3)
+                    .and_then(WireValue::as_str)
+                    .filter(|text| !text.is_empty());
+                self.store()
+                    .revoke_runtime(&package, &permission, reason);
                 Vec::new()
             }
             // `updatePermissionFlags(String packageName, String permissionName,

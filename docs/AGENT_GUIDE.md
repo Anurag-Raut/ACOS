@@ -2057,11 +2057,14 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   | Flutter | **supported** (real ART via the MCP session tools, since v0.9.0) | **supported** (real ART, since v0.9.0) | Real Flutter apps render pixels on ART through the legacy gralloc0 shim and AIDL display replies. Flutter semantics text appears in the tree when the app's `AccessibilityBridge` is active (an APK bundling `lib/x86_64/libflutter.so` auto-attaches `accessibility` with `introspection: true`, making `AccessibilityManager.isEnabled()` true); widgets the app does not expose as semantics remain absent from the tree. |
 
 * **`reset` is host-side**: it stops the guest and starts the same APK again in
-  a fresh process. `scope: task` preserves app data (`data_cleared:false`);
-  `scope: app`, `data` and `all` clear it (`data_cleared:true`). The scenario
-  `reset` step honours the same scopes, and an unsupported or explicit `null`
-  scope is `INVALID_ARGUMENT` before anything is deleted. The app's own Reset
-  button is never tapped for you.
+  a fresh process. `scope: task` preserves app data, runtime-permission state
+  and app-op state (`data_cleared:false`); `scope: app`, `data` and `all` clear
+  app data/caches and reset runtime permissions like stock `pm clear`
+  (`data_cleared:true`). Special app-op modes such as `MANAGE_EXTERNAL_STORAGE`
+  stay across that clear, as `AppOpsService` is not reset by `pm clear`. The
+  scenario `reset` step honours the same scopes, and an unsupported or explicit
+  `null` scope is `INVALID_ARGUMENT` before anything is deleted. The app's own
+  Reset button is never tapped for you.
 * **App data is addressable without an emulator (`acos_files`).** `push`,
   `pull`, `ls`, `rm` and `read` are confined to the app's private data directory
   (`files/`, `shared_prefs/`, `databases/`, `cache/`, `no_backup/`) and reject
@@ -2085,9 +2088,11 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   with the switch in the Settings app (attach `system.settings`; without it an
   app gets `ActivityNotFoundException` for the all-files screen). The next path
   operation uses the new state. A descriptor that is open keeps its access.
-  Android stops the app when all-files access is revoked; ACOS keeps it alive,
-  so restart it with `acos_reset {"scope": "task"}` to test that path. That reset
-  also clears the grants.
+  Android stops the app process when all-files access or a granted runtime
+  permission is revoked; ACOS stops the primary guest process too. Granting
+  never stops it. `acos_reset {"scope": "task"}` relaunches the app and keeps
+  its data, runtime grants and app-op state; a clearing scope resets runtime
+  permissions like stock `pm clear` and keeps special app-op modes.
 * **Limits of shared storage.** ACOS does not read the tags or the EXIF data of a
   file: columns such as `duration`, `artist` and `width` are `NULL`, and location
   data in a picture is not removed for an app without `ACCESS_MEDIA_LOCATION`. A

@@ -502,7 +502,11 @@ fn real_main() -> Result<ExitCode> {
                 instrumentation: None,
             };
             let res = acos_art::launch::launch(&root, &opts)?;
-            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            // In interactive mode stdout carries the line-JSON session protocol;
+            // a trailing pretty result would be read as a broken protocol line.
+            if std::env::var_os("ACOSLAUNCH_INTERACTIVE").is_none() {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            }
             Ok(if res.outcome == acos_art::Outcome::Ok {
                 ExitCode::SUCCESS
             } else {

@@ -115,6 +115,34 @@ fn owner_reads_and_writes_but_a_second_app_is_refused_without_permission() {
 }
 
 #[test]
+fn list_uses_direct_children_and_filters_by_caller() {
+    let scratch = Scratch::new();
+    let root = scratch.storage_root();
+    let volume = SharedStorage::for_session(&root);
+    let owner = app("com.example.a");
+    let mut other = app("com.example.b");
+    other.all_files = true;
+
+    {
+        let mut state = volume.lock().unwrap();
+        state.mkdir(&owner, "Download/list").unwrap();
+        state.mkdir(&owner, "Download/list/sub").unwrap();
+    }
+    assert_eq!(open(&volume, &owner, "Download/list/a.txt").unwrap(), 5);
+    assert_eq!(open(&volume, &owner, "Download/list/sub/deep.txt").unwrap(), 5);
+    assert_eq!(open(&volume, &other, "Download/list/b.txt").unwrap(), 5);
+
+    let listed = volume.lock().unwrap().list(&owner, "Download/list").unwrap();
+    let names: Vec<&str> = listed.iter().map(|(name, _, _)| name.as_str()).collect();
+    assert_eq!(names, ["a.txt", "sub"]);
+
+    let manager = StorageCaller::shell();
+    let listed = volume.lock().unwrap().list(&manager, "Download/list").unwrap();
+    let names: Vec<&str> = listed.iter().map(|(name, _, _)| name.as_str()).collect();
+    assert_eq!(names, ["a.txt", "b.txt", "sub"]);
+}
+
+#[test]
 fn media_store_insert_then_open_creates_the_file_and_refreshes_the_row() {
     let scratch = Scratch::new();
     let root = scratch.storage_root();
