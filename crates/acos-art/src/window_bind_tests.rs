@@ -103,6 +103,7 @@ fn empty_pool(live: &acos_services::registry::LiveHandles) -> SecondaryPool {
         Arc::clone(&live.atms),
         Arc::clone(&live.intents),
         "dev.acos.fixtures.app".to_string(),
+        None,
         none.clone(),
         none,
     )

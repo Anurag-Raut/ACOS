@@ -777,10 +777,11 @@ fn build_image(root: &ArtRoot, out: Option<PathBuf>, force: bool) -> Result<Path
     std::fs::write(
         out.join("MANIFEST.txt"),
         format!(
-            "boot image for {} built {} from {} boot classpath jars\n",
+            "boot image for {} built {} from {} boot classpath jars, format {}\n",
             "android-34 x86_64",
             chrono_like_now(),
-            report.jars
+            report.jars,
+            acos_art::boot_image::IMAGE_FORMAT_VERSION
         ),
     )?;
     Ok(out)

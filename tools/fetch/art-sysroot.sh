@@ -448,6 +448,7 @@ build_boot_image() {
 
 if [ "$BOOT_IMAGE" -eq 1 ]; then
     if [ -f "$OUT/bootimg/x86_64/boot.art" ] \
+        && grep -qs ', format 2$' "$OUT/bootimg/MANIFEST.txt" \
         && [ ! "$OUT/system/framework/framework.jar" -nt "$OUT/bootimg/x86_64/boot.art" ]; then
         log "boot image present: $OUT/bootimg/x86_64/boot.art"
     else
