@@ -816,8 +816,12 @@ def process_anon_shmem_mib(pid):
 def daemon_socket_path(kind):
     uid = os.getuid()
     if kind == "netd":
-        base = os.environ.get("ACOS_NETD_STATE") or ("/run/user/%d/acos-netd" % uid)
-        return Path(base) / "netd.sock"
+        override = os.environ.get("ACOS_NETD_STATE")
+        if override:
+            return Path(override) / "netd.sock"
+        root = Path("/run/user/%d/acos-netd" % uid)
+        return max(root.glob("*/netd.sock"), key=lambda p: p.stat().st_mtime,
+                   default=root / "netd.sock")
     if kind == "webview":
         override = os.environ.get("ACOS_WEBVIEW_BROKER_SOCKET")
         if override:

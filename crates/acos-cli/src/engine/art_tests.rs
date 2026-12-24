@@ -405,6 +405,7 @@
             traversals: 1,
             settled: true,
             bound: Some("probe-fresh".into()),
+            frame_block: None,
             nodes: ui_tree_node_count(&skeleton.nodes),
             placeholder: first_frame_is_bare_skeleton(&skeleton),
             ..FirstFrameReport::default()
@@ -4233,3 +4234,24 @@ done
         std::env::remove_var("ACOS_ART_BIN");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+/// The relay supervisor and the WebView broker serve every session, so the
+/// teardown of the session that started one must not find it.
+#[test]
+fn a_host_daemon_is_not_a_descendant_that_a_teardown_kills() {
+    let sleep = |host: bool| {
+        let mut command = std::process::Command::new("sleep");
+        if host {
+            command.env("ACOS_HOST_DAEMON", "1");
+        }
+        command.arg("60").spawn().expect("sleep")
+    };
+    let (mut own, mut daemon) = (sleep(false), sleep(true));
+    let found = descendants_of(std::process::id());
+    for child in [&mut own, &mut daemon] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(found.contains(&own.id()));
+    assert!(!found.contains(&daemon.id()));
+}

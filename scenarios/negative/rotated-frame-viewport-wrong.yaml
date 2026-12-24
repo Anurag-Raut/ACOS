@@ -1,0 +1,43 @@
+version: 1
+name: rotated-frame-viewport-wrong
+description: >-
+  NEGATIVE: rotate counter.apk to landscape and assert the full portrait
+  viewport region; the run must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/counter.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - ui.screenshot
+  - input
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.counter/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: count}
+      timeout_ms: 10000
+
+  - rotate:
+      orientation: landscape
+
+  - assert_text:
+      selector: {id: inc}
+      text: {exact: Increment}
+      bounds: [170, 282, 401, 408]
+
+  - assert_region:
+      x: 0
+      y: 0
+      w: 1080
+      h: 2400
+      min_distinct_colors: 1

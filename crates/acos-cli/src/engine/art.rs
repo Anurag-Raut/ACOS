@@ -433,6 +433,9 @@ pub struct ArtSession {
     /// can publish `result.settle` for exactly that frame (a `change-draw` launch
     /// frame says `settled:false` instead of inheriting the pre-launch block).
     first_frame_bound: Option<(bool, Option<String>)>,
+    /// The next fast tree waits until C1 stores the frame of its sample. One
+    /// request long: only the first tree of a launch or a reset needs it.
+    next_await_frame: bool,
     /// P9: the settle mode the **next** `reset` binds its fresh tree with
     /// (`strict` by default). Serve sets it per `acos_reset` call; the reset
     /// body reads it before it replaces the session.
@@ -1293,6 +1296,8 @@ pub(crate) struct FirstFrameReport {
     /// G3f1: the guest's own bind rule for the bound frame
     /// (`strict-event`, `change-draw`, `probe-fresh`), when it reported one.
     pub bound: Option<String>,
+    /// Why no stored frame shows the bound tree, when none does.
+    pub frame_block: Option<String>,
     /// Nodes in the bound tree.
     pub nodes: usize,
     /// True when the bound tree is still only the window skeleton after the
@@ -1338,6 +1343,7 @@ impl Default for FirstFrameReport {
             event_waits: 0,
             settled: true,
             bound: None,
+            frame_block: None,
             nodes: 0,
             placeholder: false,
             suspect: false,
@@ -1376,7 +1382,7 @@ impl FirstFrameReport {
 
     /// The evidence object a launch reply publishes (`result.first_frame`).
     pub(crate) fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "traversals": self.traversals,
             "waited_ms": self.waited_ms,
             "event_waits": self.event_waits,
@@ -1394,7 +1400,11 @@ impl FirstFrameReport {
             "pixels_changed": self.pixels_changed,
             "window_ms": self.window_ms,
             "window_spent": self.window_spent,
-        })
+        });
+        if let Some(reason) = &self.frame_block {
+            value["frame_block"] = serde_json::json!(reason);
+        }
+        value
     }
 }
 
@@ -2797,6 +2807,7 @@ impl ArtSession {
             last_tree_json: None,
             first_frame_report: None,
             first_frame_bound: None,
+            next_await_frame: false,
             reset_settle: "strict",
             reset_pixels: true,
             next_min_probe_seq: None,
@@ -5083,6 +5094,9 @@ impl ArtSession {
         if let Some(floor) = self.next_min_probe_seq.take() {
             request["min_probe_seq"] = serde_json::json!(floor);
         }
+        if std::mem::take(&mut self.next_await_frame) && settle == "fast" {
+            request["await_frame"] = serde_json::json!(true);
+        }
         if let Some(baseline) = baseline_tree {
             request["baseline_tree"] = baseline;
         }
@@ -5262,7 +5276,7 @@ impl ArtSession {
         if !self.session_token.is_empty() {
             let needle = format!("{}={}", SESSION_TOKEN_ENV, self.session_token);
             for pid in all_pids() {
-                if environ_has(pid, &needle) {
+                if environ_has(pid, &needle) && !environ_has(pid, HOST_DAEMON_ENV) {
                     pids.push(pid);
                 }
             }
@@ -6321,6 +6335,7 @@ impl ArtSession {
         // 1. The launch's own traversal. Its failure is the launch's failure,
         // exactly as before.
         let started = Instant::now();
+        self.next_await_frame = true;
         let first = self.request_tree_with(settle, pixels);
         traversals += 1;
         waited_ms += started.elapsed().as_millis() as u64;
@@ -6480,6 +6495,12 @@ impl ArtSession {
             event_waits,
             settled,
             bound,
+            frame_block: self
+                .last_tree_settle
+                .as_ref()
+                .and_then(|settle| settle.get("frame_block"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
             nodes: ui_tree_node_count(&tree.nodes),
             placeholder,
             suspect,
@@ -8981,7 +9002,7 @@ fn descendants_of(root: u32) -> Vec<u32> {
     let mut stack = vec![root as i32];
     while let Some(parent) = stack.pop() {
         for child in children.get(&parent).cloned().unwrap_or_default() {
-            if child == root || out.contains(&child) {
+            if child == root || out.contains(&child) || environ_has(child, HOST_DAEMON_ENV) {
                 continue;
             }
             out.push(child);
@@ -8991,6 +9012,12 @@ fn descendants_of(root: u32) -> Vec<u32> {
     out.sort_unstable();
     out
 }
+
+/// The marker of a process that serves the whole Host (the network relay, the
+/// WebView broker). The first session that needs one starts it, so it carries
+/// that session's token and descends from its launcher, but it serves every
+/// session: no teardown may kill it. `acos-netd` and `acos-webview` set it.
+const HOST_DAEMON_ENV: &str = "ACOS_HOST_DAEMON=1";
 
 /// Whether `pid`'s environment contains the exact `NAME=value` entry `needle`
 /// (F1 proof 3; `\0`-separated, so a prefix/suffix can never match).

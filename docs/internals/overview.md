@@ -77,7 +77,7 @@ Verified measurements from `DENSITY20` (`results/handoff/DENSITY20/README.md`), 
 | Component | Scope | Measured / Budgeted Cost | Notes |
 |---|---|---|---|
 | Read-only AOSP page pool (`framework.jar` 20 MiB, `boot-framework.art/.oat`, fonts 15.4 MiB, `libart`/`libhwui`/`libandroid_runtime`/`libgui`, APK DEX) | **Host-shared (once)** | **~190 MiB once** | Shared via Linux page cache (`shared-fixed` cached boot image, ADR-0026) |
-| `acos-netd` relay (`1 pasta` + relay netns) | **Host-shared (once)** | **~26 MiB once** | Flat from N=1 to N=20; started only when `network` module is used |
+| `acos-netd` relay (`1 pasta` + relay netns) | **Host-shared (once)** | **~26 MiB once** | Flat from N=1 to N=20; started only when `network` module is used, in its own systemd scope; one per installed ACOS build |
 | `acos-webview` broker (`chrome-headless-shell`) | **Host-shared (lazy once)** | **~130–140 MiB once** | 0 MiB when unused; started on first session connect in its own systemd scope |
 | Software GLES (`angle-swiftshader`) | **Host-shared RO `.so`** | **0 MiB RAM when unused** (32 MB disk) | Bind-mounted read-only; loaded into guest only if app opens GLES/EGL |
 | Guest App Process private RAM (Exec mode) | **Per-Session** | **~37.0 MiB/session** | Boot-image CoW 10.2, malloc/GC anon 9.8, Dalvik heap 7.1, shared-lib CoW 4.5, odex 3.8 |
@@ -114,7 +114,7 @@ The rule across ACOS is: **keep the hot path lock-free and parallel; serialize o
 
 ### Critical Traps on Host-Shared Daemons (WVSCOPE / WVTAIL)
 
-1. **Never spawn a Host-shared daemon inside a Session's cgroup.** `setsid` changes process session ID, **not** cgroup—so tearing down one Session's cgroup (`tools/guard/guarded.sh`) would SIGKILL the Host daemon for every other Session. `acos-webview` spawns its broker inside its own transient systemd scope (`systemd-run --user --scope --collect ...`) with idle shutdown.
+1. **Never spawn a Host-shared daemon inside a Session's cgroup.** `setsid` changes process session ID, **not** cgroup—so tearing down one Session's cgroup (`tools/guard/guarded.sh`) would SIGKILL the Host daemon for every other Session. `acos-webview` spawns its broker inside its own transient systemd scope (`systemd-run --user --scope --collect ...`) with idle shutdown. The first Session that needs a daemon also passes on its session token and is its ancestor, and a Session teardown kills by both. So each Host-shared daemon starts with `ACOS_HOST_DAEMON=1`, and a teardown skips a process with that marker and everything below it.
 2. **Version-pin the Host daemon handshake.** A long-lived Host daemon can outlive the branch that compiled it. `acos-webview`'s `attach:2` handshake checks a build fingerprint (`version + git sha + workspace source digest`); on mismatch, a daemon with live sessions is left untouched and the new build binds its own endpoint (`broker-<source8>.sock`).
 3. **Never conflate engine restart with unknown view.** If the Host Chromium process restarts, every active view dies; the broker returns `ENGINE_RESTARTED` (never `NO_VIEW`) so callers know to recreate views rather than misdiagnosing a bookkeeping bug.
 

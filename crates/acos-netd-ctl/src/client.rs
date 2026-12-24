@@ -16,6 +16,9 @@ use crate::NETD_SOCK;
 /// How long [`Client::ensure_up`] waits for a fresh supervisor to answer.
 pub const START_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long a supervisor of another build stays after its last use.
+const UNUSED_BUILD: Duration = Duration::from_secs(60);
+
 /// Environment variable that selects the transport arm:
 /// `relay` (design B2, the default once the module ships) or `base` (the
 /// proven per-session `pasta` of the spike, kept as the fallback arm for one
@@ -48,21 +51,30 @@ impl Arm {
     }
 }
 
-/// The short, private state directory (`/run/user/<uid>/acos-netd`).
+/// The parent of the default state directories, one per `acos-netd` build.
+fn default_state_root() -> PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/run/user/{uid}/acos-netd"))
+}
+
+/// The short, private state directory: `ACOS_NETD_STATE`, else
+/// `/run/user/<uid>/acos-netd/<build id>`.
 ///
 /// Short because the control socket is an `AF_UNIX` path (108 bytes), private
-/// because it is the handle to the host's only NAT process.
+/// because it is the handle to the NAT process. The build id keeps two installed
+/// builds apart: they never talk to, or stop, each other's supervisor.
 pub fn state_dir() -> PathBuf {
-    let uid = unsafe { libc::geteuid() };
-    let base = if let Ok(d) = std::env::var("ACOS_NETD_STATE") {
-        PathBuf::from(d)
-    } else {
-        PathBuf::from(format!("/run/user/{uid}/acos-netd"))
+    let dir = match std::env::var_os("ACOS_NETD_STATE") {
+        Some(dir) => PathBuf::from(dir),
+        None => match expected_identity().1 {
+            Some(build) => default_state_root().join(build),
+            None => default_state_root(),
+        },
     };
-    let _ = std::fs::create_dir_all(&base);
+    let _ = std::fs::create_dir_all(&dir);
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
-    base
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    dir
 }
 
 /// The supervisor's control socket.
@@ -96,9 +108,8 @@ pub fn netd_bin() -> PathBuf {
 /// FNV-1a 64 of a file's bytes, as 16 hex digits; `None` when it cannot be read.
 ///
 /// A content hash is the identity that matters: the same path rebuilt is a
-/// different binary, and a supervisor built from it can no longer exec its own
-/// fabric (its `/proc/self/exe` was replaced). `mtime`/size would also change,
-/// but a hash is not fooled by a restored mtime.
+/// different binary. `mtime`/size would also change, but a hash is not fooled by a
+/// restored mtime.
 #[must_use]
 pub fn file_build_id(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
@@ -129,12 +140,18 @@ pub fn own_cgroup() -> Option<String> {
 }
 
 /// The supervisor's identity as *this* client sees it: the binary it would start
-/// and that binary's content hash.
+/// and that binary's content hash. Read once, so a rebuild during a session does
+/// not move this process to another supervisor.
 #[must_use]
 pub fn expected_identity() -> (PathBuf, Option<String>) {
-    let exe = netd_bin();
-    let id = file_build_id(&exe);
-    (exe, id)
+    static IDENTITY: std::sync::OnceLock<(PathBuf, Option<String>)> = std::sync::OnceLock::new();
+    IDENTITY
+        .get_or_init(|| {
+            let exe = netd_bin();
+            let id = file_build_id(&exe);
+            (exe, id)
+        })
+        .clone()
 }
 
 /// This process's identity when it *is* a supervisor.
@@ -162,38 +179,29 @@ pub struct Client {
 impl Client {
     /// Connect to an already-running supervisor.
     ///
-    /// A supervisor left over from **another build** is replaced cleanly: its
-    /// report of its own binary path and content build id is compared with the
-    /// binary this client would start, and a mismatch (a rebuild at the same
-    /// path, or a binary that no longer exists) shuts it down and starts the
-    /// current one. Without this a rebuilt `acos-netd` leaves a supervisor whose
-    /// fabric cannot exec (`unshare: failed to execute … (deleted)`) and every
-    /// attach answers `network-unavailable` until someone kills it by hand.
+    /// A supervisor of **another build** (only possible under a fixed
+    /// `ACOS_NETD_STATE`) is replaced, but only while it has no session. With
+    /// a live session the answer is [`ErrorCode::SupervisorBusy`]: every guest
+    /// dies with its supervisor, so a replacement would kill the sessions of
+    /// somebody else.
     pub fn connect() -> Result<Self, ProtoError> {
         let mut c = Self::connect_raw()?;
-        let stale = match c.identity() {
-            Ok(running) => stale_reason(&running),
-            // A supervisor that does not know `Identity` predates this build:
-            // stale by definition.
-            Err(_) => Some("it does not answer the identity request".to_string()),
+        let Some(reason) = stale_reason(&c.identity()?) else {
+            return Ok(c);
         };
-        let Some(reason) = stale else { return Ok(c) };
-        eprintln!("acos-netd: replacing the relay supervisor: {reason}");
-        let pid = c.identity().map(|i| i.pid).unwrap_or(-1);
-        let _ = c.request(&Request::Shutdown);
-        drop(c);
-        if !gone_within(Duration::from_secs(3)) && pid > 0 {
-            // A supervisor from a build that predates "shutdown exits" stays
-            // bound to its socket. It has been identified by its own report (pid
-            // + binary + build id), so stop it: SIGTERM, then SIGKILL, and only
-            // if `/proc/<pid>/exe` is the binary it said it was.
-            eprintln!("acos-netd: stale supervisor {pid} did not exit on shutdown; signalling it");
-            terminate(pid);
+        if let Some(error) = c.request(&Request::ShutdownIdle { unused_s: 0 })?.error {
+            return Err(ProtoError {
+                code: ErrorCode::SupervisorBusy,
+                message: format!(
+                    "the relay supervisor on {} cannot be replaced ({reason}): {}",
+                    socket_path().display(),
+                    error.message
+                ),
+            });
         }
-        // A supervisor that would not go away is not something to fight over
-        // (two supervisors must never exist), but it must not look healthy
-        // either: report the exact reason.
-        if Self::connect_raw().is_ok() {
+        eprintln!("acos-netd: replacing the relay supervisor: {reason}");
+        drop(c);
+        if !gone_within(Duration::from_secs(3)) {
             return Err(ProtoError {
                 code: ErrorCode::SupervisorGone,
                 message: format!("a stale supervisor is still running: {reason}"),
@@ -217,8 +225,11 @@ impl Client {
 
     /// Connect without the identity check (the check itself needs a connection).
     pub fn connect_raw() -> Result<Self, ProtoError> {
-        let path = socket_path();
-        let stream = UnixStream::connect(&path).map_err(|e| ProtoError {
+        Self::connect_at(&socket_path())
+    }
+
+    fn connect_at(path: &std::path::Path) -> Result<Self, ProtoError> {
+        let stream = UnixStream::connect(path).map_err(|e| ProtoError {
             code: ErrorCode::SupervisorGone,
             message: format!("{}: {e}", path.display()),
         })?;
@@ -250,9 +261,11 @@ impl Client {
     /// into a netns of the same (or a descendant) user namespace.
     pub fn ensure_up() -> Result<Self, ProtoError> {
         // A live supervisor is never replaced by a second one: two supervisors
-        // would mean two relay netns and two `pasta` processes for one host.
-        if let Ok(mut c) = Self::connect() {
-            match c.status() {
+        // would mean two relay netns and two `pasta` processes for one build.
+        match Self::connect() {
+            Err(e) if e.code == ErrorCode::SupervisorBusy => return Err(e),
+            Err(_) => {}
+            Ok(mut c) => match c.status() {
                 Ok(s) if s.up => return Ok(c),
                 Ok(_) => {
                     // The supervisor is alive but its relay is down (pasta died,
@@ -271,7 +284,7 @@ impl Client {
                     ));
                 }
                 Err(_) => {}
-            }
+            },
         }
         Self::start_supervisor()?;
         let deadline = Instant::now() + START_TIMEOUT;
@@ -307,9 +320,34 @@ impl Client {
         }
     }
 
+    /// Stop the supervisors of other builds that nobody uses any more, so that a
+    /// rebuild or an upgrade leaves no relay behind.
+    fn stop_unused_builds() {
+        let Ok(entries) = std::fs::read_dir(default_state_root()) else {
+            return;
+        };
+        let own = state_dir();
+        for entry in entries.flatten() {
+            if entry.path() == own {
+                continue;
+            }
+            let Ok(client) = Self::connect_at(&entry.path().join(NETD_SOCK)) else {
+                continue;
+            };
+            let _ = client.with_io_timeout(Duration::from_secs(1)).and_then(|mut c| {
+                c.request(&Request::ShutdownIdle {
+                    unused_s: UNUSED_BUILD.as_secs(),
+                })
+            });
+        }
+    }
+
     fn start_supervisor() -> Result<(), ProtoError> {
         use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
+        if std::env::var_os("ACOS_NETD_STATE").is_none() {
+            Self::stop_unused_builds();
+        }
         let exe = netd_bin();
         let dir = state_dir();
         let log = std::fs::OpenOptions::new()
@@ -320,7 +358,7 @@ impl Client {
                 code: ErrorCode::Io,
                 message: e.to_string(),
             })?;
-        let mut cmd = Command::new("unshare");
+        let mut cmd = supervisor_command();
         cmd.arg("--user")
             .arg("--map-root-user")
             .arg("--")
@@ -330,6 +368,9 @@ impl Client {
         // derive the user's runtime directory itself: it is handed over
         // explicitly (the same directory the client bound the socket in).
         cmd.env("ACOS_NETD_STATE", &dir);
+        // The teardown of the session that starts the relay must not kill it
+        // (`HOST_DAEMON_ENV` in `acos-cli`).
+        cmd.env("ACOS_HOST_DAEMON", "1");
         cmd.stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| ProtoError {
                 code: ErrorCode::Io,
@@ -746,47 +787,41 @@ fn gone_within(window: Duration) -> bool {
     Client::connect_raw().is_err()
 }
 
-/// Stop a supervisor that did not exit on `Shutdown`: SIGTERM, wait, SIGKILL.
+/// `unshare` in a transient systemd scope of its own.
 ///
-/// Only the process that reported itself as the supervisor is signalled, and only
-/// while `/proc/<pid>/exe` still resolves to the binary it named, so a recycled
-/// pid can never be hit.
-fn terminate(pid: i32) {
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
-        .map(|p| {
-            p.to_string_lossy()
-                .trim_end_matches(" (deleted)")
-                .to_string()
-        })
-        .unwrap_or_default();
-    if exe.is_empty() || !exe.contains("acos-netd") {
-        eprintln!("acos-netd: not signalling pid {pid} (exe {exe:?})");
-        return;
+/// The first networked session starts the supervisor, from inside its own cgroup.
+/// Without a scope the supervisor stays there, and the end of that session kills
+/// it and, with it, the guest of every other session. A host without
+/// `systemd --user` has no such cgroup and gets the plain command.
+fn supervisor_command() -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let scope = ["--user", "--scope", "--quiet", "--collect", "--"];
+    let usable = Command::new("systemd-run")
+        .args(scope)
+        .arg("true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !usable {
+        eprintln!(
+            "acos-netd: warning: systemd --user is not usable, so the relay supervisor stays in \
+             the cgroup of the session that starts it"
+        );
+        return Command::new("unshare");
     }
-    for (sig, window) in [
-        (libc::SIGTERM, Duration::from_secs(3)),
-        (libc::SIGKILL, Duration::from_secs(3)),
-    ] {
-        unsafe { libc::kill(pid, sig) };
-        if gone_within(window) {
-            return;
-        }
-    }
+    let mut cmd = Command::new("systemd-run");
+    cmd.args(scope).arg("unshare");
+    cmd
 }
 
 /// Why a running supervisor must be replaced, or `None` when it is this build.
 ///
 /// The comparison is **content**, not path: a rebuild at the same path is a
-/// different identity, and a binary that has been deleted cannot be exec'd at
-/// all (`current_exe()` of the running supervisor points at a `(deleted)` file).
+/// different identity, and the same bytes at another path are not.
 #[must_use]
 pub fn stale_reason(running: &crate::proto::SupervisorInfo) -> Option<String> {
-    if !std::path::Path::new(&running.exe).exists() {
-        return Some(format!(
-            "its binary {} no longer exists (it cannot exec its fabric)",
-            running.exe
-        ));
-    }
     let (exe, build) = expected_identity();
     match (&build, &running.build_id) {
         (Some(want), Some(have)) if want != have => Some(format!(

@@ -182,9 +182,9 @@ pub mod what {
     ///
     /// `Transaction::reparent(sc, nullptr)` is what `SurfaceControl::destroy()`
     /// in the image does first: the layer is detached from its parent and the
-    /// client drops the handle. ACOS has no binder-death signal for a layer
-    /// handle, so a reparent-to-null of a **window surface** layer (one the
-    /// window manager created) is the observable half of that destroy.
+    /// client drops the handle. A **window surface** layer (one the window manager
+    /// created) is destroyed at that moment; any other layer is destroyed once
+    /// its handle is released as well.
     pub const REPARENT: u64 = 0x0000_8000;
     /// `eBufferChanged`.
     pub const BUFFER: u64 = 0x0020_0000;
@@ -612,6 +612,9 @@ pub struct LayerRecord {
     /// stopped Activity's surface stops appearing in the composite before its
     /// window is removed.
     pub hidden: bool,
+    /// `RequestedLayerState::canBeRoot`: false after the first `eReparent`. A
+    /// layer with no parent that cannot be a root is offscreen, not drawn.
+    pub can_be_root: bool,
 }
 
 /// A `GraphicBuffer` the client sent inline, kept so a later `client_cache_t`
@@ -707,6 +710,10 @@ pub struct SurfaceState {
     destroyed_layers: u64,
     /// Layer handles the guest released whose layer must stay until superseded.
     released: std::collections::HashSet<u64>,
+    /// Layer handles that one guest process passed to another. One process that
+    /// releases such a handle does not end it, so its layer is never retired by
+    /// a release.
+    shared: std::collections::HashSet<u64>,
     /// Stored buffers dropped with their layer (evidence: memfds released).
     released_buffers: u64,
     video_frames_posted: u64,
@@ -745,6 +752,7 @@ impl SurfaceState {
             destroyed: std::collections::HashSet::new(),
             destroyed_layers: 0,
             released: std::collections::HashSet::new(),
+            shared: std::collections::HashSet::new(),
             released_buffers: 0,
             video_frames_posted: 0,
             display,
@@ -754,6 +762,18 @@ impl SurfaceState {
     #[must_use]
     pub fn video_frames_posted(&self) -> u64 {
         self.video_frames_posted
+    }
+
+    #[must_use]
+    pub fn display(&self) -> DisplayDescriptor {
+        self.display
+    }
+
+    /// Update the display viewport after a WMS rotation.
+    pub fn set_display_geometry(&mut self, width: i32, height: i32, orientation: i32) {
+        self.display.width = width;
+        self.display.height = height;
+        self.display.orientation = orientation;
     }
 
     /// Layers dropped by [`SurfaceState::destroy_layer_tree`] so far.
@@ -815,51 +835,10 @@ impl SurfaceState {
         let mut dropped = 0usize;
         let mut released = 0u64;
         for handle in doomed {
-            let Some(layer) = self.layers.remove(&handle) else {
-                continue;
-            };
-            dropped += 1;
-            if let Some(buffer) = layer.latest.as_ref() {
-                released += 1;
-                // The client's `BufferCache` holds a second dup of the same
-                // `(token, GraphicBuffer.id)` (see `cache_buffer`). Only evict
-                // it when the cache still holds this exact entry generation
-                // (not a newer replacement) and no other live layer retains it.
-                let key = (buffer.cached_token, buffer.buffer_id);
-                let still_shared = self.layers.values().any(|other| {
-                    other.latest.as_ref().is_some_and(|b| {
-                        b.cached_token == buffer.cached_token
-                            && b.buffer_id == buffer.buffer_id
-                            && b.cache_gen == buffer.cache_gen
-                    })
-                });
-                let matches_current = buffer.cache_gen != 0
-                    && self
-                        .buffer_cache
-                        .get(&key)
-                        .is_some_and(|entry| entry.cache_gen == buffer.cache_gen);
-                if matches_current && !still_shared && self.buffer_cache.remove(&key).is_some() {
-                    self.buffer_cache_order.retain(|k| *k != key);
-                }
+            if let Some(buffer_released) = self.drop_layer_record(handle) {
+                dropped += 1;
+                released += u64::from(buffer_released);
             }
-            // Dropping `layer.latest` closes this process's memfd dup.
-            self.stats.remove(&handle);
-            self.destroyed.insert(handle);
-            self.released.remove(&handle);
-            // Give the handle binder back. The pool is pre-allocated (a
-            // `createSurface` has no `&mut ServiceHost` to mint a node), so a
-            // destroyed layer that kept its handle leaked one of the
-            // `LAYER_HANDLE_POOL` entries for the life of the session: every
-            // window/popup/dialog consumed two (the window surface and its
-            // BLAST child) and the Nth one failed `createSurface` with
-            // `layer-handle pool exhausted` -> `BLASTBufferQueue: mSurfaceControl
-            // must not be NULL` -> SIGABRT (a React Native dev loop hit it on
-            // the 4th reload: each reload shows and dismisses a loading popup).
-            // Reuse is FIFO (`take_handle` pops the tail, this inserts at the
-            // head) so a handle is the last one handed out again, and the
-            // `destroyed` tombstone above stays until `create_layer` reissues
-            // it, so a late transaction naming the dead layer is still refused.
-            self.handle_pool.insert(0, BinderId(handle));
         }
         self.destroyed_layers += dropped as u64;
         self.released_buffers += released;
@@ -874,6 +853,51 @@ impl SurfaceState {
             );
         }
         dropped
+    }
+
+    /// Drop one layer record, its retained buffer and frame stats, add its
+    /// handle to the tombstone set and return the handle to the pool.
+    ///
+    /// Evicts the client `BufferCache` entry only when it still holds this
+    /// exact buffer generation and no other live layer retains it: dropping
+    /// `layer.latest` closes this process's memfd dup. Returns
+    /// `Some(buffer_released)` when the record existed.
+    ///
+    /// The handle goes back to the FIFO pool because a destroyed layer that
+    /// kept it leaked a pre-allocated `LAYER_HANDLE_POOL` slot (`createSurface`
+    /// has no `&mut ServiceHost` to mint a node) until `layer-handle pool
+    /// exhausted` -> `BLASTBufferQueue: mSurfaceControl must not be NULL` ->
+    /// SIGABRT. The `destroyed` tombstone stays until `create_layer` reissues
+    /// the id, so a late transaction naming the dead layer is still refused.
+    fn drop_layer_record(&mut self, handle: u64) -> Option<bool> {
+        let layer = self.layers.remove(&handle)?;
+        let released = if let Some(buffer) = layer.latest.as_ref() {
+            let key = (buffer.cached_token, buffer.buffer_id);
+            let still_shared = self.layers.values().any(|other| {
+                other.latest.as_ref().is_some_and(|b| {
+                    b.cached_token == buffer.cached_token
+                        && b.buffer_id == buffer.buffer_id
+                        && b.cache_gen == buffer.cache_gen
+                })
+            });
+            let matches_current = buffer.cache_gen != 0
+                && self
+                    .buffer_cache
+                    .get(&key)
+                    .is_some_and(|entry| entry.cache_gen == buffer.cache_gen);
+            if matches_current && !still_shared && self.buffer_cache.remove(&key).is_some() {
+                self.buffer_cache_order.retain(|k| *k != key);
+            }
+            true
+        } else {
+            false
+        };
+        self.stats.remove(&handle);
+        self.destroyed.insert(handle);
+        self.released.remove(&handle);
+        self.shared.remove(&handle);
+        self.handle_pool.insert(0, BinderId(handle));
+        Some(released)
     }
 
     fn layer_root(&self, handle: u64) -> Option<u64> {
@@ -896,42 +920,96 @@ impl SurfaceState {
         Some(current)
     }
 
+    /// Retire the released UI layers of a window that a newer drawn one
+    /// replaced. The guest hangs the window's bounds layer, and every
+    /// `SurfaceView` below it, under the UI layer of its first `Surface`, so
+    /// the children of a retired layer move to the drawn one.
     fn reap_released(&mut self, root: BinderId) -> usize {
-        let carrier = self
-            .window_ui_layers(root)
-            .filter(|layer| layer.latest.is_some())
-            .max_by_key(|layer| layer.latest_generation)
-            .map(|layer| layer.layer_id);
-        let doomed: Vec<u64> = self
+        if self.released.is_empty() {
+            return 0;
+        }
+        let Some((carrier, carrier_id)) = self
+            .window_ui_layer(root)
+            .map(|layer| (layer.handle, layer.layer_id))
+        else {
+            return 0;
+        };
+        let doomed: Vec<BinderId> = self
             .window_ui_layers(root)
             .filter(|layer| self.released.contains(&layer.handle.0) && layer.placement.is_none())
-            .filter(|layer| match carrier {
-                Some(carrier) => layer.layer_id < carrier,
-                None => true,
-            })
-            .filter(|layer| {
-                !self
-                    .layers
-                    .values()
-                    .any(|child| child.parent == Some(layer.handle))
-            })
-            .map(|layer| layer.handle.0)
+            .filter(|layer| layer.layer_id < carrier_id)
+            .map(|layer| layer.handle)
             .collect();
+        for handle in &doomed {
+            for child in self.layers.values_mut() {
+                if child.parent == Some(*handle) {
+                    child.parent = Some(carrier);
+                }
+            }
+            self.retire_layer(*handle);
+        }
+        doomed.len()
+    }
+
+    /// Drop a layer that nobody can show again: its handle is released and it
+    /// has no parent (`RequestedLayerState::canBeDestroyed`). Its children lose
+    /// their parent, and each of them goes too when its own handle is released
+    /// (`LayerLifecycleManager::onHandlesDestroyed`). A window surface stays,
+    /// because the window manager owns it.
+    fn destroy_unreachable(&mut self, handle: BinderId) -> usize {
+        let mut queue = vec![handle];
         let mut dropped = 0;
-        for handle in doomed {
-            dropped += self.destroy_layer_tree(BinderId(handle));
+        while let Some(handle) = queue.pop() {
+            let unreachable = self.released.contains(&handle.0)
+                && self
+                    .layers
+                    .get(&handle.0)
+                    .is_some_and(|layer| layer.parent.is_none() && layer.placement.is_none());
+            if !unreachable {
+                continue;
+            }
+            for child in self.layers.values_mut() {
+                if child.parent == Some(handle) {
+                    child.parent = None;
+                    child.can_be_root = false;
+                    queue.push(child.handle);
+                }
+            }
+            self.retire_layer(handle);
+            dropped += 1;
         }
         dropped
     }
 
-    /// Retire a layer whose guest handle lost its last reference, unless its
-    /// frame is still shown or it is still needed for `window_surface_layer`.
+    fn retire_layer(&mut self, handle: BinderId) {
+        if let Some(buffer_released) = self.drop_layer_record(handle.0) {
+            self.destroyed_layers += 1;
+            self.released_buffers += u64::from(buffer_released);
+        }
+    }
+
+    /// The guest dropped its last reference to a layer handle. The layer goes
+    /// when it has no parent, or when a newer drawn UI layer of its window
+    /// replaced it. Otherwise it stays, and can still be shown.
     pub fn release_layer_handle(&mut self, handle: BinderId) -> usize {
+        if self.shared.contains(&handle.0) {
+            return 0;
+        }
         let Some(root) = self.layer_root(handle.0) else {
             return 0;
         };
         self.released.insert(handle.0);
-        self.reap_released(BinderId(root))
+        match self.destroy_unreachable(handle) {
+            0 => self.reap_released(BinderId(root)),
+            dropped => dropped,
+        }
+    }
+
+    /// Record that a guest process passed this layer handle to another one.
+    pub fn share_layer_handle(&mut self, handle: BinderId) {
+        if self.layers.contains_key(&handle.0) {
+            self.shared.insert(handle.0);
+        }
     }
 
     /// Set a layer's `eLayerHidden` state. `false` when the handle is not a
@@ -1076,7 +1154,8 @@ impl SurfaceState {
     /// * `destinationFrame`, `crop`, `bufferCrop`, `bufferTransform`,
     ///   `transformToDisplayInverse`, `matrix` — the decoded transaction;
     /// * buffer `(w, h)` — the newest stored `LatestBuffer`;
-    /// * `hidden` — `eLayerHidden` (`LayerRecord::hidden`).
+    /// * `hidden` — `eLayerHidden` (`LayerRecord::hidden`), or a detached layer
+    ///   (stock keeps it below the offscreen root, `LayerHierarchy.cpp:220-226`).
     ///
     /// `eIgnoreDestinationFrame` is always false: C1 does not decode that flag
     /// (it is not on the wire for the app windows ACOS runs), so the kernel
@@ -1132,7 +1211,9 @@ impl SurfaceState {
                     buffer_transform: record.buffer_transform,
                     transform_to_display_inverse: record.transform_to_display_inverse,
                     alpha,
-                    hidden: record.hidden || task_excluded,
+                    hidden: record.hidden
+                        || task_excluded
+                        || (record.parent.is_none() && !record.can_be_root),
                 },
             });
         }
@@ -1270,10 +1351,9 @@ impl SurfaceState {
         // canvas sort. C1 still decodes the wire, owns the buffers, and supplies
         // the window manager's placement (x/y/z/alpha/dim) as kernel *inputs*.
         //
-        // One unrotated display: ACOS drives a single internal display and no
-        // live surface sets a display rotation, so `rotation_flags` is 0
-        // (`transformToDisplayInverse` therefore has no display swap), and the
-        // display viewport is `self.display` (the app area, W58).
+        // One display: WMS rotates the display frame and the app draws in the
+        // rotated coordinate space, so `rotation_flags` is 0 and the display
+        // viewport is `self.display` (the current rotated area, W58).
         let rows = self.kernel_rows();
         let inputs: Vec<LayerIn> = rows.iter().map(|row| row.input).collect();
         let snapshots = acos_sfgeom::compute(
@@ -1824,6 +1904,7 @@ impl SurfaceState {
             transform_to_display_inverse: false,
             matrix: [1.0, 0.0, 0.0, 1.0],
             hidden: false,
+            can_be_root: true,
         };
         self.layers.insert(handle.0, record);
         self.stats.entry(handle.0).or_default();
@@ -2402,6 +2483,7 @@ fn apply_layer_state(
         transform_to_display_inverse: false,
         matrix: [1.0, 0.0, 0.0, 1.0],
         hidden: false,
+        can_be_root: true,
     });
 
     // `eFlagsChanged`: the client's own visibility bit. A stopped Activity's
@@ -2416,10 +2498,9 @@ fn apply_layer_state(
     // `eReparent`: a *window surface* layer (one the window manager created and
     // placed) reparented to null is being destroyed — that is exactly what the
     // image's `SurfaceControl::destroy()` applies (`reparent(sc, nullptr)`) when
-    // `ViewRootImpl` releases a destroyed Activity's surface. ACOS cannot see the
-    // layer-handle binder die, so this is the observable destroy signal; the
-    // layer's pixels and memfd must go with it. A client layer with no placement
-    // is just detached (stock moves it to the display's root layer).
+    // `ViewRootImpl` releases a destroyed Activity's surface; the layer's pixels
+    // and memfd must go with it. A client layer with no placement is detached:
+    // stock does not draw it, and destroys it when its handle is released too.
     if let Some(parent) = layer.reparent {
         let is_window_surface = state
             .layers
@@ -2431,6 +2512,7 @@ fn apply_layer_state(
         }
         if let Some(record) = state.layers.get_mut(&handle.0) {
             record.parent = parent;
+            record.can_be_root = false;
         }
     }
 
@@ -2633,7 +2715,6 @@ fn apply_layer_state(
     } else if let Some(record) = state.layers.get_mut(&handle.0) {
         record.transactions += 1;
     }
-
     // The completion stats carry two different frame numbers and the client
     // (`BLASTBufferQueue`) uses both:
     //
@@ -2718,6 +2799,9 @@ fn apply_layer_state(
             latch_time,
             state.max_acquired_buffers,
         ));
+    }
+    if layer.reparent == Some(None) {
+        state.destroy_unreachable(handle);
     }
     if stored {
         if let Some(root) = state.layer_root(handle.0) {

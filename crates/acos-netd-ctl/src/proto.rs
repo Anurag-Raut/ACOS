@@ -26,6 +26,8 @@ pub enum ErrorCode {
     RelayCommand,
     /// The supervisor is gone (socket closed, never started).
     SupervisorGone,
+    /// The supervisor still serves live sessions, so it did not stop.
+    SupervisorBusy,
     Unauthorized,
     /// I/O or JSON failure.
     Io,
@@ -178,6 +180,10 @@ pub enum Request {
     },
     /// Shut the supervisor down (sessions are killed, the relay netns goes away).
     Shutdown,
+    /// [`Request::Shutdown`], but only when no session is attached and nobody
+    /// used the relay for `unused_s` seconds. Otherwise the answer is
+    /// [`ErrorCode::SupervisorBusy`] and nothing changes.
+    ShutdownIdle { unused_s: u64 },
 }
 
 /// One session, as the supervisor sees it.
@@ -216,9 +222,8 @@ pub struct SessionInfo {
 /// Who the supervisor is: its binary path and a content build id.
 ///
 /// The build id is a hash of the executable's bytes, so a rebuilt binary at the
-/// same path is a *different* identity: a stale supervisor that can no longer
-/// exec its own fabric (its `/proc/self/exe` was replaced) is detectable, and
-/// `acos-netd` can be replaced without a manual `kill`.
+/// same path is a *different* identity, and `acos-netd` can be replaced without a
+/// manual `kill`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SupervisorInfo {
     pub pid: i32,

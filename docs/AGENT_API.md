@@ -722,7 +722,11 @@ for every tree verb remains `strict`, so existing callers see no change.
 
 Fast readiness is: the Activity is resumed, the first traversal was drawn, C1
 has stored a buffer for it, **and** the probe sample the reply binds is bound to
-that store generation. Nothing is inferred from a timer.
+that store generation. Nothing is inferred from a timer. The first draw is often
+still on its way to C1, so a fast launch or reset waits for it (normally one or
+two frames, at most 750 ms or `settle_timeout_ms`). If the frame does not arrive
+in that time, `settle` and `first_frame` report `settled: false` and
+`frame_block` with the reason.
 
 `pixels` selects the reply's frame evidence:
 
@@ -774,8 +778,8 @@ independent ways out, cheapest first:
    `buffer_generation`); it does **not** run a settle rule and does not wait for
    the app to stop drawing. Use it whenever you only need to see the screen.
 2. **`settle:"fast"` on a tree verb is immediate.** It binds the newest probe
-   sample (and, for launch/reset, the first differing traversal) without a
-   settle wait. The frame may be mid-animation, so it is for inspection and
+   sample without a settle wait. A launch or a reset waits only for the frame of
+   its first traversal (§8.6.3). The frame may be mid-animation, so it is for inspection and
    navigation, never for assertions.
 3. **`strict` + `settle_timeout_ms`** when you want the strongest observation
    but a bounded wait. `settle_timeout_ms` is accepted by `acos_launch`,

@@ -7187,6 +7187,7 @@ fn compact_settle(settle: &Value) -> Value {
         "settled",
         "bound",
         "reason",
+        "frame_block",
         "state_changed",
         "pixels_changed",
         "task_finished",
