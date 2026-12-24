@@ -21,6 +21,8 @@ use crate::module::{
 use crate::refs::GuestRefs;
 use crate::value::Value;
 
+mod effects;
+
 pub const MODULE_ID: &str = "media.playback";
 
 pub const AUDIO_SERVICE_NAME: &str = "audio";
@@ -104,6 +106,7 @@ const TX_AF_NEW_AUDIO_UNIQUE_ID: u32 = 35;
 const TX_AF_ACQUIRE_AUDIO_SESSION_ID: u32 = 36;
 const TX_AF_RELEASE_AUDIO_SESSION_ID: u32 = 37;
 const TX_AF_QUERY_NUMBER_EFFECTS: u32 = 38;
+const TX_AF_QUERY_EFFECT: u32 = 39;
 const TX_AF_GET_EFFECT_DESCRIPTOR: u32 = 40;
 const TX_AF_CREATE_EFFECT: u32 = 41;
 const TX_AF_CREATE_RECORD: u32 = 2;
@@ -877,6 +880,7 @@ struct MediaPlaybackState {
     session_refs: BTreeMap<(i32, i32), u32>,
     next_port_id: i32,
     focus_stack: Vec<FocusClient>,
+    effects: effects::EffectTable,
     refs: GuestRefs,
     events: VecDeque<JsonValue>,
     injected_errors: BTreeMap<String, i32>,
@@ -909,6 +913,7 @@ impl MediaPlaybackState {
             session_refs: BTreeMap::new(),
             next_port_id: 10,
             focus_stack: Vec::new(),
+            effects: effects::EffectTable::default(),
             refs: GuestRefs::new(),
             events: VecDeque::new(),
             injected_errors: BTreeMap::new(),
@@ -928,6 +933,7 @@ impl MediaPlaybackState {
         for track in &mut self.tracks {
             track.clear_stats();
         }
+        self.effects.reset();
         self.capture.clear();
         self.retired = RetiredTotals::default();
         self.events.clear();
@@ -1058,6 +1064,20 @@ impl MediaPlaybackState {
         self.tracks.iter().any(|t| t.state == TrackState::Playing)
     }
 
+    /// The profile's label. It names every effect that was enabled while the
+    /// samples were measured, because no effect changes a sample here.
+    fn fidelity(&self) -> String {
+        let base = fidelity_label(self.profile);
+        if self.effects.note().is_none() {
+            return base.to_string();
+        }
+        let mark = format!("effects-unprocessed:{}", effects::DYNAMICS_PROCESSING);
+        match base.strip_suffix(')') {
+            Some(open) => format!("{open},{mark})"),
+            None => format!("{base}({mark})"),
+        }
+    }
+
     fn audio_metrics_json(&self) -> JsonValue {
         let mut total_frames = self.retired.frames_written;
         let mut total_non_silent = self.retired.non_silent_frames;
@@ -1086,7 +1106,7 @@ impl MediaPlaybackState {
         let combined_sha256 = self.capture.sha256_hex();
         let tracks_json: Vec<JsonValue> = self.tracks.iter().map(AudioTrackRecord::to_json).collect();
         json!({
-            "fidelity": fidelity_label(self.profile),
+            "fidelity": self.fidelity(),
             "has_audio_frames": total_frames > 0,
             "has_non_silent_audio": total_non_silent > 0,
             "head_advanced": any_head_advanced,
@@ -1102,6 +1122,8 @@ impl MediaPlaybackState {
             "retired_tracks": self.retired.tracks,
             "live_fds": self.live_fds(),
             "tracks": tracks_json,
+            "effects": self.effects.to_json(),
+            "effects_note": self.effects.note(),
         })
     }
 
@@ -1118,7 +1140,7 @@ impl MediaPlaybackState {
             .map(CodecClientRecord::to_json)
             .collect();
         json!({
-            "fidelity": fidelity_label(self.profile),
+            "fidelity": self.fidelity(),
             "active_count": active.len(),
             "active": active,
             "seen_total": self.codec_clients.len(),
@@ -1144,7 +1166,7 @@ impl MediaPlaybackState {
         json!({
             "module": MODULE_ID,
             "profile": self.profile.as_str(),
-            "fidelity": fidelity_label(self.profile),
+            "fidelity": self.fidelity(),
             "mode": lock_audio(&self.shared).mode(),
             "is_music_active": self.any_playing(),
             "stream_volumes": lock_audio(&self.shared).stream_volumes(),
@@ -1164,6 +1186,8 @@ impl MediaPlaybackState {
             "has_video_frames": video_frames > 0,
             "has_at_least_3_video_frames": video_frames >= 3,
             "codecs": active_codecs,
+            "effects": audio["effects"],
+            "effects_note": audio["effects_note"],
             "audio": audio,
         })
     }
@@ -2442,21 +2466,27 @@ impl ServiceObject for AudioFlingerService {
                 write_status_ok(reply);
                 reply.write_int64(0);
             }
-            // The null sink has no effect library: the list is empty, a lookup
-            // is NAME_NOT_FOUND, and creating one is a named refusal.
+            // The effect library of the null sink is one control-only effect.
             TX_AF_QUERY_NUMBER_EFFECTS => {
                 write_status_ok(reply);
-                reply.write_int32(0);
+                reply.write_int32(1);
             }
-            TX_AF_GET_EFFECT_DESCRIPTOR => {
-                write_service_specific(reply, "no audio effect library", STATUS_NAME_NOT_FOUND)?;
+            TX_AF_QUERY_EFFECT | TX_AF_GET_EFFECT_DESCRIPTOR => {
+                let known = if code == TX_AF_QUERY_EFFECT {
+                    data.read_int32()? == 0
+                } else {
+                    let uuid = effects::read_uuid(data)?;
+                    effects::is_dynamics_processing(effects::read_uuid(data)?, uuid)
+                };
+                if known {
+                    write_status_ok(reply);
+                    effects::write_effect_descriptor(reply)?;
+                } else {
+                    write_service_specific(reply, "no such audio effect", STATUS_NAME_NOT_FOUND)?;
+                }
             }
             TX_AF_CREATE_EFFECT => {
-                return Err(unsupported(
-                    interface,
-                    code,
-                    "createEffect: the null audio sink has no audio effects",
-                ))
+                return effects::create_effect(&self.state, &self.nodes, data, reply)
             }
             TX_AF_CREATE_RECORD => {
                 return Err(unsupported(
@@ -2491,8 +2521,31 @@ impl ServiceObject for AudioFlingerService {
         if pid > 0 {
             st.session_refs.retain(|(_, owner), _| *owner != pid);
             st.release_tracks_where("track_owner_died", |t| t.owner_pid == pid);
+            st.effects.process_died(pid);
         }
-        Vec::new()
+        st.effects.refs().drain_released()
+    }
+
+    fn drain_raw_deliveries(&mut self) -> Vec<PendingDelivery> {
+        lock(&self.state).effects.drain_deliveries()
+    }
+
+    fn drain_retained(&mut self) -> Vec<BinderId> {
+        lock(&self.state).effects.refs().drain_retained()
+    }
+
+    fn drain_released(&mut self) -> Vec<BinderId> {
+        lock(&self.state).effects.refs().drain_released()
+    }
+
+    fn release_all_refs(&mut self) -> Vec<BinderId> {
+        let mut st = lock(&self.state);
+        st.effects.clear();
+        st.effects.refs().drain_released()
+    }
+
+    fn release_scope_refs(&mut self) -> Vec<BinderId> {
+        self.release_all_refs()
     }
 }
 
@@ -3292,6 +3345,7 @@ impl Module for MediaPlaybackModule {
             st.publish_music_active();
             st.focus_stack.clear();
             st.session_refs.clear();
+            st.effects.clear();
             st.capture.clear();
             st.codec_clients.clear();
         }
@@ -3538,7 +3592,7 @@ impl Module for MediaPlaybackModule {
                             .ok_or_else(|| rejected("capture_audio: `track_id` must be integer"))?,
                     ),
                 };
-                let (pcm_bytes, format, truncated) = {
+                let (pcm_bytes, format, truncated, effects, effects_note) = {
                     let mut st = lock(&shared);
                     if st.profile != Profile::Real {
                         return Err(rejected("capture_audio is only supported in real profile"));
@@ -3549,7 +3603,8 @@ impl Module for MediaPlaybackModule {
                             return Err(rejected(format!("capture_audio: unknown track_id {tid}")));
                         };
                         let bytes: Vec<u8> = track.captured_pcm.iter().copied().collect();
-                        (bytes, track.pcm_format(), track.captured_pcm_dropped > 0)
+                        let dropped = track.captured_pcm_dropped > 0;
+                        (bytes, track.pcm_format(), dropped, st.effects.to_json(), st.effects.note())
                     } else {
                         if st.capture.mixed_formats {
                             return Err(rejected(
@@ -3564,7 +3619,8 @@ impl Module for MediaPlaybackModule {
                             is_float: false,
                             frame_size: 2,
                         });
-                        (bytes, format, st.capture.dropped_bytes > 0)
+                        let dropped = st.capture.dropped_bytes > 0;
+                        (bytes, format, dropped, st.effects.to_json(), st.effects.note())
                     }
                 };
                 let wav = encode_wav_bytes(&pcm_bytes, format);
@@ -3588,6 +3644,8 @@ impl Module for MediaPlaybackModule {
                     "sample_format": if format.is_float { "float" } else { "pcm" },
                     "frames": pcm_bytes.len() / format.frame_size.max(1),
                     "truncated": truncated,
+                    "effects": effects,
+                    "effects_note": effects_note,
                 }))
             }
             "events" => {
@@ -3634,9 +3692,13 @@ impl Module for MediaPlaybackModule {
                 .state
                 .as_ref()
                 .map(|s| lock(s).status_json_with_video(host_video_frames));
+            let label = self.state.as_ref().map_or_else(
+                || fidelity_label(self.profile).to_string(),
+                |s| lock(s).fidelity(),
+            );
             report.reason = Some(match self.profile {
-                Profile::Real => "real(swcodec,null-audio-sink): in-process APEX Codec2/Extractor/MediaPlayer bridge and AudioFlinger/AudioTrack PCM sink active".to_string(),
-                Profile::Scripted => "scripted: simulated audio policy/flinger/track sink and focus".to_string(),
+                Profile::Real => format!("{label}: in-process APEX Codec2/Extractor/MediaPlayer bridge and AudioFlinger/AudioTrack PCM sink active"),
+                Profile::Scripted => format!("{label}: simulated audio policy/flinger/track sink and focus"),
                 Profile::Stub => "stub: fixed answers only; focus always granted without tracking, createTrack answers NO_INIT (no PCM sink, no live descriptors)".to_string(),
                 Profile::Off => unreachable!(),
                 Profile::Microg => unreachable!(),
@@ -3652,6 +3714,8 @@ mod tests {
     use super::*;
     use crate::core_module::CoreModule;
     use crate::module::ModuleRegistry;
+
+    mod effects;
 
     fn audio_node(state: &Arc<Mutex<MediaPlaybackState>>) -> AudioServiceNode {
         let core = crate::misc::AudioService::new(Arc::clone(&lock(state).shared));

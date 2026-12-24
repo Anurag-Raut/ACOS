@@ -3242,6 +3242,7 @@ fn summarize_reply(reply: &serde_json::Value) -> String {
         "applied",
         "delivered",
         "connections",
+        "effects_note",
     ] {
         if let Some(value) = reply.get(key) {
             if !value.is_null() {
