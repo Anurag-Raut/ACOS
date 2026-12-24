@@ -136,11 +136,12 @@ pub fn serve() -> std::io::Result<()> {
                     }
                 };
                 let req = proto::decode_request(&line);
-                let exit = matches!(req, Ok(Request::Shutdown));
+                let stop = matches!(req, Ok(Request::Shutdown | Request::ShutdownIdle { .. }));
                 let reply = match req {
                     Err(e) => Reply::fail(e.code, e.message),
                     Ok(req) => handle_with_fds(&relay, req, &fds),
                 };
+                let exit = stop && reply.ok;
                 for fd in fds {
                     unsafe { libc::close(fd) };
                 }
@@ -233,6 +234,12 @@ fn handle_with_fds(
         Err(_) => return Reply::fail(ErrorCode::SupervisorGone, "supervisor state poisoned"),
     };
     let r = &mut *guard;
+    if !matches!(
+        req,
+        Request::Identity | Request::Status | Request::ShutdownIdle { .. }
+    ) {
+        r.note_use();
+    }
     match &req {
         Request::Identity => Reply {
             identity: Some(r.identity().clone()),
@@ -352,6 +359,12 @@ fn handle_with_fds(
         Request::Shutdown => {
             r.shutdown();
             Reply::ok()
+        }
+        Request::ShutdownIdle { unused_s } => {
+            match r.shutdown_idle(Duration::from_secs(*unused_s)) {
+                Ok(()) => Reply::ok(),
+                Err(e) => Reply::fail(e.code, e.message),
+            }
         }
     }
 }

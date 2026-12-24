@@ -26,6 +26,8 @@ pub enum ErrorCode {
     RelayCommand,
     /// The supervisor is gone (socket closed, never started).
     SupervisorGone,
+    /// The supervisor still serves live sessions, so it did not stop.
+    SupervisorBusy,
     Unauthorized,
     /// I/O or JSON failure.
     Io,
@@ -178,6 +180,10 @@ pub enum Request {
     },
     /// Shut the supervisor down (sessions are killed, the relay netns goes away).
     Shutdown,
+    /// [`Request::Shutdown`], but only when no session is attached and nobody
+    /// used the relay for `unused_s` seconds. Otherwise the answer is
+    /// [`ErrorCode::SupervisorBusy`] and nothing changes.
+    ShutdownIdle { unused_s: u64 },
 }
 
 /// One session, as the supervisor sees it.

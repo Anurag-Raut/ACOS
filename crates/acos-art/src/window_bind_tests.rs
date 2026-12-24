@@ -860,3 +860,16 @@ fn a_foreground_change_during_the_lock_wait_blocks_the_capture() {
         assert_eq!(block, Some(FOREGROUND_CHANGED), "{}", mode.as_str());
     }
 }
+
+/// The windows of an ended process are gone, so C1 has no frame. That is the end
+/// of the guest, not a frame that is still to come.
+#[test]
+fn an_ended_primary_process_is_told_from_a_missing_frame() {
+    let s = Scene::new();
+    let mut atms = s.live.atms.lock().unwrap();
+    atms.attach_application_for(0, 1, 1, "dev.acos.fixtures.app");
+    drop(atms);
+    assert!(!primary_process_gone(&s.live));
+    s.live.atms.lock().unwrap().process_died(0);
+    assert!(primary_process_gone(&s.live));
+}

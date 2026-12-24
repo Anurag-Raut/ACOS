@@ -159,6 +159,7 @@ pub struct Relay {
     hold_down: bool,
     /// This supervisor's own identity (binary path + content build id).
     identity: SupervisorInfo,
+    last_use: Instant,
 }
 
 impl Relay {
@@ -178,7 +179,30 @@ impl Relay {
             attach_ms_last: None,
             hold_down: false,
             identity: crate::client::self_identity(),
+            last_use: Instant::now(),
         }
+    }
+
+    /// Record a request that uses the relay, for [`Self::shutdown_idle`].
+    pub fn note_use(&mut self) {
+        self.last_use = Instant::now();
+    }
+
+    /// Stop everything when no session is attached and the relay was not used for
+    /// `unused`; otherwise change nothing and say what still uses it.
+    pub fn shutdown_idle(&mut self, unused: Duration) -> Result<(), ProtoError> {
+        let busy = if !self.sessions.is_empty() {
+            format!("it serves {} live session(s)", self.sessions.len())
+        } else if self.last_use.elapsed() < unused {
+            format!("it was used in the last {} s", unused.as_secs())
+        } else {
+            self.shutdown();
+            return Ok(());
+        };
+        Err(ProtoError {
+            code: ErrorCode::SupervisorBusy,
+            message: busy,
+        })
     }
 
     /// This supervisor's identity (`Status` reports it; clients compare it with
@@ -2193,13 +2217,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn failed_unattached_session_removes_rules_and_veth() {
-        let dir = temp_state("unattached-cleanup");
-        let (stop, handle) = fake_fabric(&dir, String::new());
-        let mut relay = Relay::new(dir.clone());
-        let net = plan::session(1).expect("net");
-        let mut session = Session {
+    fn unattached_session(net: &SessionNet) -> Session {
+        Session {
             net: net.clone(),
             name: "test".into(),
             joined_to: None,
@@ -2213,7 +2232,7 @@ mod tests {
             down_kbps: 0,
             up_kbps: 0,
             host_ports: BTreeSet::new(),
-            rules: plan::hostport_default_rules(&net),
+            rules: plan::hostport_default_rules(net),
             owner_pid: None,
             exit: None,
             signal: None,
@@ -2221,7 +2240,33 @@ mod tests {
             forwards: Vec::new(),
             guest_forwards: Vec::new(),
             join_token: None,
-        };
+        }
+    }
+
+    #[test]
+    fn an_idle_shutdown_spares_a_session_and_a_relay_in_use() {
+        let dir = temp_state("idle-shutdown");
+        let mut relay = Relay::new(dir.clone());
+        let net = plan::session(1).expect("net");
+        relay.sessions.insert("test".into(), unattached_session(&net));
+        let error = relay.shutdown_idle(Duration::ZERO).expect_err("a session");
+        assert_eq!(error.code, ErrorCode::SupervisorBusy);
+        assert_eq!(relay.sessions.len(), 1, "the session stays attached");
+        relay.sessions.clear();
+        relay
+            .shutdown_idle(Duration::from_secs(60))
+            .expect_err("used a moment ago");
+        relay.shutdown_idle(Duration::ZERO).expect("nothing uses it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_unattached_session_removes_rules_and_veth() {
+        let dir = temp_state("unattached-cleanup");
+        let (stop, handle) = fake_fabric(&dir, String::new());
+        let mut relay = Relay::new(dir.clone());
+        let net = plan::session(1).expect("net");
+        let mut session = unattached_session(&net);
         relay.cleanup_unattached(&mut session);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let seen = handle.join().expect("fake fabric");

@@ -5594,6 +5594,23 @@ fn guest_crash_detail(guest_crash: Option<&str>) -> Option<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(json).ok()
 }
 
+/// Whether the launched app process lost its Binder connection. Its windows and
+/// their layers go with it, so C1 has no frame although it had one before.
+fn primary_process_gone(live: &acos_services::registry::LiveHandles) -> bool {
+    let atms = live.atms.lock().unwrap_or_else(|e| e.into_inner());
+    !atms.processes.iter().any(|process| process.tag == 0)
+}
+
+fn wait_for_child_exit(child: &mut std::process::Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            status => return status.ok().flatten(),
+        }
+    }
+}
+
 fn guest_exit_reply(
     cmd: &str,
     error: String,
@@ -14176,10 +14193,21 @@ fn interactive_serve(
                             }));
                         }
                         Ok(None) => {
-                            let reply = serde_json::json!({
-                                "ok": false, "cmd": "tree", "code": "NO_FRESH_FRAME",
-                                "error": "C1 has stored no buffer yet",
-                            });
+                            let reply = if captures > 0 && primary_process_gone(live) {
+                                guest_exit_reply(
+                                    "tree",
+                                    "the app process ended, so no window is left to capture"
+                                        .to_string(),
+                                    probe_state,
+                                    wait_for_child_exit(child, Duration::from_secs(1)),
+                                    serde_json::json!({}),
+                                )
+                            } else {
+                                serde_json::json!({
+                                    "ok": false, "cmd": "tree", "code": "NO_FRESH_FRAME",
+                                    "error": "C1 has stored no buffer yet",
+                                })
+                            };
                             protocol_write(&reply);
                             evidence.push(reply);
                         }
