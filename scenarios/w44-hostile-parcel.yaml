@@ -24,16 +24,15 @@ display:
 capabilities:
   - lifecycle
   - screenshot
-# SCENHYG: declared honestly. The host-observed capture after the hostile app's
-# update never reaches the probe floor, so the strict settle ends in TIMEOUT
-# (`probe-floor`); the fixture is a hostile-tree probe, not a renderer test. The
-# pinned timeout is the current truthful outcome; re-point to `pass` when the
-# probe floor is met for this fixture.
+# SCENHYG: declared honestly. The guest sample carries no usable window facts,
+# so the strict settle ends in TIMEOUT (`window-draws-unreported`). The fixture
+# is a hostile probe, not a renderer test.
 expectation: non_pass
 expectation_reason: >-
-  Host-observed capture never reaches the probe floor on this hostile fixture:
-  the strict settle is a truthful TIMEOUT (probe-floor).
-expect_error: {code: TIMEOUT, reason: probe-floor}
+  The guest sample of this hostile app carries no usable window facts, so the
+  tree cannot be bound to the pixels: the strict settle is a truthful TIMEOUT
+  (window-draws-unreported).
+expect_error: {code: TIMEOUT, reason: window-draws-unreported}
 budgets:
   memory_mib: 512
   wall_ms: 120000
