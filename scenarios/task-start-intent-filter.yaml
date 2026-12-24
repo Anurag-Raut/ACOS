@@ -1,0 +1,75 @@
+# task-start-intent-filter: a task comes back as it is only for its own Intent.
+version: 1
+name: task-start-intent-filter
+description: >-
+  Start the root activity of an existing task with the launcher Intent, which
+  only brings the task to the front, and with another data URI, which makes a
+  new instance.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: second}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: other}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "OtherAffinity1 other-task"}
+  - tap:
+      selector: {id: main_launcher}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Main1 first-task"}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "created"}
+  - tap:
+      selector: {id: other}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "OtherAffinity1 other-task"}
+  - tap:
+      selector: {id: main_data}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Main2 first-task"}
+  - tap:
+      selector: {id: close}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Main1 first-task"}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^OtherAffinity1 onPause$'
+        - '^Main1 onRestart$'
+        - '^Main1 onStart$'
+        - '^Main1 onResume$'
+        - '^OtherAffinity1 onStop$'
+        - '^OtherAffinity1 onPause$'
+        - '^Main2 onCreate$'
+        - '^Main2 onStart$'
+        - '^Main2 onResume$'
+        - '^OtherAffinity1 onStop$'
+        - '^Main2 onPause$'
+        - '^Main1 onRestart$'
+        - '^Main1 onStart$'
+        - '^Main1 onResume$'
+        - '^Main2 onStop$'
+        - '^Main2 onDestroy$'

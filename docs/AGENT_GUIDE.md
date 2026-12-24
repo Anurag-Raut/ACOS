@@ -1012,7 +1012,26 @@ delivered fixes and the geocoder script and restores the attach-time fix
 A `PendingIntent` a module fires (a notification `tap`, a location fix) is a
 real `IIntentSender.send`: a **mutable** sender's fill-in is merged and
 delivered, an `FLAG_IMMUTABLE` sender's is ignored and named on the evidence
-(`fill_in_ignored: true`).
+(`fill_in_ignored: true`). `PendingIntent.send` from the app follows the same
+rules: activity, broadcast and service senders, `OnFinished`, the required
+permission, one-shot and cancelled senders. An `OnFinished` callback on a
+broadcast that has receivers and a `createPendingResult` sender are refused
+by name with `UNSUPPORTED_ANDROID_API`.
+
+**Task and instance of an activity start.** Every start follows the Android 14
+`ActivityStarter`, whether the app, the shell, a notification, Home or a
+`PendingIntent` makes it:
+
+- `FLAG_ACTIVITY_NEW_TASK` and `launchMode` `singleTask` look for a task by its
+  root activity, then by `taskAffinity`. The new activity goes on top of a task
+  that was found by affinity.
+- A task whose root is the started activity only comes to the front, but an
+  Intent with another action, data, type, category or component makes a new
+  instance.
+- `FLAG_ACTIVITY_CLEAR_TOP` finishes the activities above the target. The target
+  gets `onNewIntent` with `FLAG_ACTIVITY_SINGLE_TOP` or a non-standard launch
+  mode. Otherwise a new instance replaces it.
+- A `singleInstance` task is never joined.
 
 ### Background jobs & battery (`system.jobs`, `system.battery`)
 

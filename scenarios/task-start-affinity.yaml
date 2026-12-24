@@ -1,0 +1,109 @@
+# task-start-affinity: NEW_TASK joins the task with the affinity of the activity.
+version: 1
+name: task-start-affinity
+description: >-
+  Start activities with NEW_TASK, with launchMode singleTask and with launchMode
+  singleTop from another task, and check the task and the instance each one gets.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: second}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: other}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "OtherAffinity1 other-task"}
+  # The default affinity: a new instance on top of the first task.
+  - tap:
+      selector: {id: second_new_task}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Second1 first-task"}
+  - tap:
+      selector: {id: single_task}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "SingleTask1 first-task"}
+  - tap:
+      selector: {id: other}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "OtherAffinity1 other-task"}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "created"}
+  # singleTask: its instance is on top of the first task, so it gets the Intent.
+  - tap:
+      selector: {id: single_task}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "SingleTask1 first-task"}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "new intent"}
+  - tap:
+      selector: {id: top_new_task}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Top1 first-task"}
+  - tap:
+      selector: {id: other}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "OtherAffinity1 other-task"}
+  # singleTop on top of the task that NEW_TASK found: no second instance.
+  - tap:
+      selector: {id: top_new_task}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Top1 first-task"}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "new intent"}
+  # singleInstance: a task of its own, which no other activity joins.
+  - tap:
+      selector: {id: single_instance}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "SingleInstance1 other-task"}
+  - tap:
+      selector: {id: second_new_task}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Second2 first-task"}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^OtherAffinity1 onPause$'
+        - '^Second1 onCreate$'
+        - '^Second1 onStart$'
+        - '^Second1 onResume$'
+        - '^OtherAffinity1 onStop$'
+        - '^OtherAffinity1 onPause$'
+        - '^SingleTask1 onRestart$'
+        - '^SingleTask1 onStart$'
+        - '^SingleTask1 onNewIntent$'
+        - '^SingleTask1 onResume$'
+        - '^OtherAffinity1 onStop$'
+        - '^OtherAffinity1 onPause$'
+        - '^Top1 onRestart$'
+        - '^Top1 onStart$'
+        - '^Top1 onNewIntent$'
+        - '^Top1 onResume$'

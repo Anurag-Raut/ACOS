@@ -1,0 +1,100 @@
+# pending-intent-send: PendingIntent.send with a finished callback.
+version: 1
+name: pending-intent-send
+description: >-
+  Send activity, service, one-shot and cancelled PendingIntents, and check the
+  callbacks, the receivers and the lifecycle order of the started activity.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: second}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: second}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Second1 first-task"}
+  - tap:
+      selector: {id: pi_second}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Second2 first-task"}
+  - tap:
+      selector: {id: close}
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Second1 first-task"}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^Second1 onPause$'
+        - '^Second2 onCreate$'
+        - '^Second2 onStart$'
+        - '^Second2 onResume$'
+        - '^Second1 onStop$'
+        - '^Second2 onPause$'
+        - '^Second1 onRestart$'
+        - '^Second1 onStart$'
+        - '^Second1 onResume$'
+        - '^Second2 onStop$'
+        - '^Second2 onDestroy$'
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^Second1 sent$'
+        - '^Second1 onSendFinished 0$'
+  - tap:
+      selector: {id: pi_service}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^Second1 onSendFinished 0$'
+        - '^service work$'
+  - tap:
+      selector: {id: pi_broadcast}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^receiver ping code=0$'
+  - tap:
+      selector: {id: pi_one_shot}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^service one-shot$'
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^Second1 sent$'
+        - '^Second1 canceled$'
+  - tap:
+      selector: {id: pi_cancelled}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "canceled"}

@@ -144,6 +144,19 @@ versionName `1.0`, minSdk `26`, targetSdk `34`, launcher `.MainActivity`,
 non-exported `.SecondActivity`, permission `android.permission.INTERNET`,
 label `Multi Activity`.
 
+## task-start-probe
+
+`dev.acos.fixtures.taskstart` — seven activities with the same screen
+(`TextView id/title`, `TextView id/status`, one `Button` per start). `title`
+shows the class, the instance number and `first-task` or `other-task`.
+`status` shows `created`, `new intent` or `canceled`. `OtherAffinityActivity`
+has its own `taskAffinity`; `TopActivity`, `SingleTaskActivity` and
+`SingleInstanceActivity` have the launch mode of their name. Every lifecycle
+callback is logged under tag **`AcosTaskStart`** as `<Class><n> <callback>`.
+The `pi_*` buttons send activity, broadcast, service, one-shot and cancelled
+`PendingIntent`s. Used by `scenarios/task-start-*.yaml` and
+`scenarios/pending-intent-send.yaml`.
+
 ## opaque-extras-probe
 
 `dev.acos.fixtures.opaqueextras` — `MainActivity` (`Button id/bind`,
