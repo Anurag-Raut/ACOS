@@ -91,8 +91,13 @@ fn the_supervisor_leaves_the_cgroup_of_its_starter() {
     let mut client = Client::connect_raw().expect("the supervisor answers");
     let pid = client.identity().expect("identity").pid;
     let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).expect("cgroup");
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).expect("environ");
     let own = client::own_cgroup().expect("own cgroup");
     client.shutdown().expect("shutdown");
+    assert!(
+        environ.split(|b| *b == 0).any(|e| e == b"ACOS_HOST_DAEMON=1"),
+        "a session teardown would kill the shared supervisor"
+    );
     assert!(
         !cgroup.lines().any(|line| line == format!("0::{own}")),
         "the end of this process's scope {own} would kill the shared supervisor"

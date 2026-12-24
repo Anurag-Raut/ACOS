@@ -5276,7 +5276,7 @@ impl ArtSession {
         if !self.session_token.is_empty() {
             let needle = format!("{}={}", SESSION_TOKEN_ENV, self.session_token);
             for pid in all_pids() {
-                if environ_has(pid, &needle) {
+                if environ_has(pid, &needle) && !environ_has(pid, HOST_DAEMON_ENV) {
                     pids.push(pid);
                 }
             }
@@ -9002,7 +9002,7 @@ fn descendants_of(root: u32) -> Vec<u32> {
     let mut stack = vec![root as i32];
     while let Some(parent) = stack.pop() {
         for child in children.get(&parent).cloned().unwrap_or_default() {
-            if child == root || out.contains(&child) {
+            if child == root || out.contains(&child) || environ_has(child, HOST_DAEMON_ENV) {
                 continue;
             }
             out.push(child);
@@ -9012,6 +9012,12 @@ fn descendants_of(root: u32) -> Vec<u32> {
     out.sort_unstable();
     out
 }
+
+/// The marker of a process that serves the whole Host (the network relay, the
+/// WebView broker). The first session that needs one starts it, so it carries
+/// that session's token and descends from its launcher, but it serves every
+/// session: no teardown may kill it. `acos-netd` and `acos-webview` set it.
+const HOST_DAEMON_ENV: &str = "ACOS_HOST_DAEMON=1";
 
 /// Whether `pid`'s environment contains the exact `NAME=value` entry `needle`
 /// (F1 proof 3; `\0`-separated, so a prefix/suffix can never match).

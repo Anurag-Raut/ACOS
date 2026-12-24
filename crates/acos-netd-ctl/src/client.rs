@@ -368,6 +368,9 @@ impl Client {
         // derive the user's runtime directory itself: it is handed over
         // explicitly (the same directory the client bound the socket in).
         cmd.env("ACOS_NETD_STATE", &dir);
+        // The teardown of the session that starts the relay must not kill it
+        // (`HOST_DAEMON_ENV` in `acos-cli`).
+        cmd.env("ACOS_HOST_DAEMON", "1");
         cmd.stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| ProtoError {
                 code: ErrorCode::Io,

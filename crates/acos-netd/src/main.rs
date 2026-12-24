@@ -446,7 +446,7 @@ fn stdio_fds() -> Vec<std::os::unix::io::RawFd> {
 }
 
 /// The guest's exit code, asked over a connection that is re-established when
-/// the control plane hiccups. `136` (128 + `SIGKILL`) when the session is gone
+/// the control plane hiccups. `137` (128 + `SIGKILL`) when the session is gone
 /// without a recorded status: a proxy that cannot answer must not invent a
 /// guest status, and it must not turn its own failure into one. A guest dies with
 /// its supervisor, so a dead `guest` behind a closed socket ends the wait at once.
@@ -458,7 +458,7 @@ fn wait_exit(name: &str, guest: Option<i32>, c: &mut Client) -> i32 {
             Ok(Some(code)) => return code,
             Ok(None) => {
                 eprintln!("acos-netd: session {name} ended without a recorded status");
-                return 136;
+                return 137;
             }
             Err(e) => {
                 last = e.message;
@@ -479,7 +479,7 @@ fn wait_exit(name: &str, guest: Option<i32>, c: &mut Client) -> i32 {
         }
     }
     eprintln!("acos-netd: session {name}: no exit status ({last})");
-    136
+    137
 }
 
 fn pretty<T: serde::Serialize>(v: &T) -> Result<String, ProtoError> {

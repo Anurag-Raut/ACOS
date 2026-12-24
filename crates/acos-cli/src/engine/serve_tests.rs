@@ -1722,6 +1722,7 @@
             event_waits: 1,
             settled: true,
             bound: Some("strict-event".to_string()),
+            frame_block: None,
             nodes,
             placeholder,
             suspect: false,
