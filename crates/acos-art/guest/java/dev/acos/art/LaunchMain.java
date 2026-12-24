@@ -2134,15 +2134,22 @@ public final class LaunchMain {
         }
     }
 
-    /** Buffers the `Surface` with native pointer `ptr` has queued so far. */
-    static long queuedFrames(long ptr) throws Exception {
-        if (ptr == 0) return 0;
+    /**
+     * Buffers the window's `Surface` has queued so far, 0 when it has none. The
+     * launch watcher calls this off the UI thread, which can release the native
+     * `Surface` at any time: `Surface.mLock` keeps it alive during the read.
+     */
+    static long queuedFrames(Object vr) throws Exception {
         if (sNextFrameNumber == null) {
-            sNextFrameNumber = Class.forName("android.view.Surface")
+            java.lang.reflect.Method method = Class.forName("android.view.Surface")
                     .getDeclaredMethod("nativeGetNextFrameNumber", long.class);
-            sNextFrameNumber.setAccessible(true);
+            method.setAccessible(true);
+            sNextFrameNumber = method;
         }
-        return Math.max(0, (Long) sNextFrameNumber.invoke(null, ptr) - 1);
+        synchronized (get(get(vr, "mSurface"), "mLock")) {
+            long ptr = surfacePointer(vr);
+            return ptr == 0 ? 0 : Math.max(0, (Long) sNextFrameNumber.invoke(null, ptr) - 1);
+        }
     }
 
     /** The newest draw of one window root, recorded before it posts its buffer. */
@@ -2180,7 +2187,7 @@ public final class LaunchMain {
         LastDraw last = sLastDraws.get(root);
         long since = last != null && last.surface == surface ? last.sinceNs : System.nanoTime();
         sLastDraws.put(root,
-                new LastDraw(surface, queuedFrames(surfacePointer(vr)) + 1, since));
+                new LastDraw(surface, queuedFrames(vr) + 1, since));
     }
 
     /** The native pointer of the window's `Surface`, or 0 when it has none. */
@@ -2227,7 +2234,7 @@ public final class LaunchMain {
         Object control = get(vr, "mSurfaceControl");
         int layer = (Integer) control.getClass().getMethod("getLayerId").invoke(control);
         long ptr = surfacePointer(vr);
-        long queued = queuedFrames(ptr);
+        long queued = queuedFrames(vr);
         boolean redraw = !((android.graphics.Rect) get(vr, "mDirty")).isEmpty()
                 || Boolean.TRUE.equals(get(vr, "mFullRedrawNeeded"))
                 || Boolean.TRUE.equals(get(vr, "mLayoutRequested"));
@@ -2310,7 +2317,7 @@ public final class LaunchMain {
             }
             try {
                 Object vr = viewRootOf(root);
-                if (vr != null && queuedFrames(surfacePointer(vr)) > 0) {
+                if (vr != null && queuedFrames(vr) > 0) {
                     sLastDrawMs = System.currentTimeMillis();
                     sDrawSeq++;
                     recordDraw(root);
