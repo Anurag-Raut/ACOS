@@ -132,22 +132,24 @@ fn first_audio_flinger_call_attaches_real_and_keeps_every_cached_binder() {
 }
 
 #[test]
-fn a_session_without_effects_or_microphone_says_so() {
+fn a_session_has_one_effect_and_no_microphone_and_says_so() {
     let (mut session, _) = session(&[], Ok(()));
     let flinger = binder(&mut session, AUDIO_FLINGER_NAME);
     let effects = call(&mut session, flinger, AUDIO_FLINGER_DESCRIPTOR, 38, |_| {})
         .expect("queryNumberEffects")
         .read_int32()
         .expect("count");
-    assert_eq!(effects, 0);
+    assert_eq!(effects, 1);
     let bytes = call(&mut session, flinger, AUDIO_FLINGER_DESCRIPTOR, 24, |_| {})
         .expect("getInputBufferSize")
         .read_int64()
         .expect("bytes");
     assert_eq!(bytes, 0);
     for (code, name) in [(2, "createRecord"), (41, "createEffect")] {
-        let error = call(&mut session, flinger, AUDIO_FLINGER_DESCRIPTOR, code, |_| {})
-            .expect_err(name);
+        let error = call(&mut session, flinger, AUDIO_FLINGER_DESCRIPTOR, code, |p| {
+            p.write_parcelable_marker(false);
+        })
+        .expect_err(name);
         assert!(
             matches!(&error, ServiceError::UnsupportedAndroidApi { method, .. } if method.starts_with(name)),
             "{error:?}"

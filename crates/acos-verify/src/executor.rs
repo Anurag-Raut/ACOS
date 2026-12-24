@@ -5700,3 +5700,17 @@ mod rn_symbolication_tests;
 #[cfg(test)]
 #[path = "record_step_tests.rs"]
 mod record_step_tests;
+
+#[cfg(test)]
+mod effects_note_tests {
+    use super::*;
+
+    #[test]
+    fn a_level_with_an_unprocessed_effect_says_so_in_the_assertion_message() {
+        let note = "DynamicsProcessing was enabled, processed: false";
+        let reply = serde_json::json!({"ok": true, "value": {"rms_db": -20.0, "effects_note": note}});
+        assert_eq!(summarize_reply(&reply), note);
+        let reply = serde_json::json!({"ok": true, "value": {"effects_note": null}});
+        assert_eq!(summarize_reply(&reply), "ok");
+    }
+}

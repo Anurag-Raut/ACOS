@@ -13,7 +13,8 @@ Branch: `v0110/media-first-use`, merged with `v0110/integration` at `aec711df2`.
 | `IAudioService.setMode` | pass live, with the module attached and with it off |
 | Volume keys with `media.session` off | pass live |
 | Cost when unused | no measurable difference (table below) |
-| Known limits | effects (so VLC has no sound), microphone, `MediaRouter2` |
+| VLC sound | pass live with the control-only `DynamicsProcessing`; about half of the samples are inserted silence (see "Audio effect") |
+| Known limits | all other effects, microphone, `MediaRouter2`, a sink without a real-time clock |
 
 ## Design
 
@@ -181,10 +182,10 @@ Changed assertions:
 
 ## What remains
 
-- **VLC sound** needs the `DynamicsProcessing` effect. See "VLC follow-up".
+- **The null sink has no real-time clock.** It takes samples as fast as the app writes them. See "Audio effect".
 - **Element Classic** no longer loops on the current integration branch. It opens `OnboardingActivity` once.
 - **`MediaRouter2`** and the volume of a global route are refused by name.
-- **Effects and the microphone** are refused by name.
+- **The microphone and all effects except `DynamicsProcessing`** are refused by name.
 - **A stopped Session could hang.** Fixed on `v0110/session-exit`. See `../W-STORAGE/REPORT.md`, "Sessions that did not exit".
 
 ## VLC follow-up (`v0110/session-exit`)
@@ -192,7 +193,7 @@ Changed assertions:
 | Item | Cause | Result |
 |---|---|---|
 | Second video while the first one plays | ACOS lost `android:launchMode` of every compiled APK | fixed, pass live |
-| No sound | ACOS refuses the `DynamicsProcessing` audio effect | cause proven, not fixed: it is a new feature |
+| No sound | ACOS refused the `DynamicsProcessing` audio effect | fixed on `v0110/audio-effect`, see "Audio effect" |
 
 **Second video.** `aapt2` compiles `launchMode` to a number, so an APK carries `2` and not `singleTask`. The parser gave the text `2`, and `launch_mode_code` knows only names. Every activity thus ran as `standard`. VLC got a second `VideoPlayerActivity` above the live one. The two instances stopped the playback of each other, and VLC started again every 0.27 s. `Manifest` now gives the name for the number. The fix covers all apps with `singleTop`, `singleTask` or `singleInstance`. Live: five more videos opened during playback gave one `VideoPlayerActivity`, five `onNewIntent` calls, six decoder starts for six videos, and a steady 25 frames per second. Before, the decoder started again without end.
 
@@ -207,9 +208,35 @@ The image has no effect library (only `audio_effects.xml`), and the local AOSP c
 | C. The stock effect library in the guest | a bionic build of `frameworks/av` effects, some days | real DSP, all standard effects | a new binary, cost in memory and CPU |
 | D. No change | none | the refusal stays | VLC has no sound |
 
-The recommendation is A, with the other effects still refused by name.
+The decision is A, with the other effects still refused by name.
 
 Not found to be a cause: the resampler (48 kHz sound had the same result), `IAudioFlingerService` 21, `IAudioPolicyService` 3 and `IAudioService.playerEvent`.
+
+## Audio effect (`v0110/audio-effect`)
+
+| Item | Result |
+|---|---|
+| VLC live, 200 s clip with a 440 Hz tone | sound: 1,498,823 non-silent frames after 30 s, -24.3 dB, 0 underruns; the video plays |
+| `DynamicsProcessing` | control-only: parameters, enable, release, priority and control as in AOSP 14 |
+| Honesty | `processed: false` in the status, the label, the level, the capture and the assertion message |
+| Other effects | refused by name; `AudioEffect.queryEffects()` gives one entry |
+| Destroying an effect | no longer stops the track (separate fix) |
+
+**Rules.** One effect exists for each audio session, and all handles share it. The handle with the highest priority has control. The other handles can only read, and they get `IEffectClient` callbacks. The parameter sizes, defaults and error codes are those of the AOSP engine. A dead process loses its handles.
+
+**Honesty.** A level that was measured while the effect was enabled names the effect until `reset`. The assertion result has the note in its value and in its message. VLC creates the effect but keeps it disabled without a volume boost, so its level has no note. The `effects` list still shows `processed: false`.
+
+**Session count.** `AudioEffect` acquires the audio session on create and releases it on destroy. ACOS ignored the acquire and ended every track of the session on release. It now counts per session and process, and a track ends with the last release.
+
+**Refused by name.** Deferred parameters (`SET_PARAM_DEFERRED`, `SET_PARAM_COMMIT`; Java does not use them) and an effect on the output mix (session 0).
+
+**Half of the VLC samples are silence.** This is not caused by the effect. The null sink takes all samples at once, so the play position runs ahead of the clock. VLC logs "playback way too early" four times each second and inserts about 14,000 zero frames each time. The sink got 103,000 frames each second for a 48,000 Hz track. A level or a duration of VLC sound is thus not exact. The fix is a sink that takes samples at the sample rate. It changes the timing of every audio track, so it needs its own task.
+
+**A second old gap.** `createTrack` ignores the session id that the app asks for and gives a new one. The effect of VLC is on session 100 and its track on session 1. Thus the `effects` list cannot be matched to a track by its session id.
+
+**Contract change.** `media_playback_first_use.rs` expected 0 effects from `queryNumberEffects`. It now expects 1. Its `createEffect` call now sends a null request and not an empty parcel, because the request is now read. The expected named refusal is the same.
+
+**Tests.** Eight new unit tests. Scenarios: `audio-effect-control-only` with the twin `negative/audio-effect-level-label-wrong`, and `audio-effect-library` with the twin `negative/audio-effect-library-wrong`. The fixture is `audio-effect-probe`. A `Visualizer` was not tried live, because it needs the microphone permission.
 
 ## Risks
 
