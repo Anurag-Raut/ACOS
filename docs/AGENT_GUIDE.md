@@ -882,7 +882,11 @@ launch (`--service media.playback:real`, or `services:` in a scenario); a live
 built once per Host with NDK `clang++` and cached by content hash.
 
 A Session has no speaker and no microphone. `AudioRecord.getMinBufferSize`
-answers `ERROR_BAD_VALUE`.
+answers `ERROR_BAD_VALUE`. The sink plays in **real time**: it takes samples at
+the sample rate and speed of the track, so a clip of 40 s needs 40 s. As on
+Android, a stream starts when its buffer is full or on `stop()`, an underrun
+holds the position, and frames that the app flushes or releases before they
+play are in no level and no capture.
 
 `DynamicsProcessing` is the only audio effect, and it is control-only. It keeps
 its parameters, its enabled state and the priority of its handles, but it
@@ -912,7 +916,7 @@ agent script focus, volume and errors (`fidelity` says which one you got).
 |---|---|---|
 | `status` | none | fidelity, audio frames and non-silence, `has_video_frames`, `video_frames_rendered`, active codecs |
 | `codecs` | none | the codec instances apps created (observed through the resource manager), never a declared catalogue |
-| `audio` | `{drain?}` | per-track PCM accounting: frames, non-silent frames, head position, RMS, SHA-256 |
+| `audio` | `{drain?}` | per-track PCM accounting of the samples played until now (`drain` first takes the samples that are due): frames, non-silent frames, head position, RMS, SHA-256 |
 | `focus` | `{action}` or `{change}` | send an audio-focus change to the current owner |
 | `set_volume` | `{stream, index}` | change a stream volume and broadcast `VOLUME_CHANGED_ACTION` |
 | `inject_error` | `{target, code?, clear?}` | make the next `create_track`, `get_output`, `focus` or `start` call fail; `codec`, `player`, `extractor` and `audio_service` are rejected because they run inside the guest |

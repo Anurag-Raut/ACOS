@@ -13,8 +13,8 @@ Branch: `v0110/media-first-use`, merged with `v0110/integration` at `aec711df2`.
 | `IAudioService.setMode` | pass live, with the module attached and with it off |
 | Volume keys with `media.session` off | pass live |
 | Cost when unused | no measurable difference (table below) |
-| VLC sound | pass live with the control-only `DynamicsProcessing`; about half of the samples are inserted silence (see "Audio effect") |
-| Known limits | all other effects, microphone, `MediaRouter2`, a sink without a real-time clock |
+| VLC sound | pass live with the control-only `DynamicsProcessing` and a sink in real time (see "Audio effect" and "Sink clock") |
+| Known limits | all other effects, microphone, `MediaRouter2` |
 
 ## Design
 
@@ -182,7 +182,6 @@ Changed assertions:
 
 ## What remains
 
-- **The null sink has no real-time clock.** It takes samples as fast as the app writes them. See "Audio effect".
 - **Element Classic** no longer loops on the current integration branch. It opens `OnboardingActivity` once.
 - **`MediaRouter2`** and the volume of a global route are refused by name.
 - **The microphone and all effects except `DynamicsProcessing`** are refused by name.
@@ -216,7 +215,7 @@ Not found to be a cause: the resampler (48 kHz sound had the same result), `IAud
 
 | Item | Result |
 |---|---|
-| VLC live, 200 s clip with a 440 Hz tone | sound: 1,498,823 non-silent frames after 30 s, -24.3 dB, 0 underruns; the video plays |
+| VLC live | sound; the video plays (levels in "Sink clock") |
 | `DynamicsProcessing` | control-only: parameters, enable, release, priority and control as in AOSP 14 |
 | Honesty | `processed: false` in the status, the label, the level, the capture and the assertion message |
 | Other effects | refused by name; `AudioEffect.queryEffects()` gives one entry |
@@ -230,13 +229,47 @@ Not found to be a cause: the resampler (48 kHz sound had the same result), `IAud
 
 **Refused by name.** Deferred parameters (`SET_PARAM_DEFERRED`, `SET_PARAM_COMMIT`; Java does not use them) and an effect on the output mix (session 0).
 
-**Half of the VLC samples are silence.** This is not caused by the effect. The null sink takes all samples at once, so the play position runs ahead of the clock. VLC logs "playback way too early" four times each second and inserts about 14,000 zero frames each time. The sink got 103,000 frames each second for a 48,000 Hz track. A level or a duration of VLC sound is thus not exact. The fix is a sink that takes samples at the sample rate. It changes the timing of every audio track, so it needs its own task.
-
-**A second old gap.** `createTrack` ignores the session id that the app asks for and gives a new one. The effect of VLC is on session 100 and its track on session 1. Thus the `effects` list cannot be matched to a track by its session id.
-
 **Contract change.** `media_playback_first_use.rs` expected 0 effects from `queryNumberEffects`. It now expects 1. Its `createEffect` call now sends a null request and not an empty parcel, because the request is now read. The expected named refusal is the same.
 
 **Tests.** Eight new unit tests. Scenarios: `audio-effect-control-only` with the twin `negative/audio-effect-level-label-wrong`, and `audio-effect-library` with the twin `negative/audio-effect-library-wrong`. The fixture is `audio-effect-probe`. A `Visualizer` was not tried live, because it needs the microphone permission.
+
+## Sink clock (`v0110/audio-effect`)
+
+| Item | Before | Now |
+|---|---|---|
+| VLC, clip of 40 s with a tone at 48 kHz | about 103,000 frames each second | 48,000 frames each second |
+| Frames of the full clip | - | 1,920,105 (1,920,000 expected) |
+| Inserted silence | about half of the frames | none (1,919,471 non-silent) |
+| "playback way too early" in the VLC log | 4 each second | 0 |
+| Level | -24.3 dB | -21.08 dB (the tone has -21.07 dB) |
+| Session id of an effect and its track | different | the same |
+| Fossify Music Player (Media3 ExoPlayer), MP3 of 20 s at 44.1 kHz | - | 882,479 frames (20.01 s), 0 underruns, stops at the end |
+
+The clock follows AOSP 14 (`AudioTrackShared.cpp`, `Tracks.cpp`, `prepareTracks_l`):
+
+| Case | Behaviour |
+|---|---|
+| Start | a stream starts when its buffer reaches the start threshold |
+| Rate | sample rate and speed of the client (`setPlaybackRate`, `PlaybackParams`) |
+| Pause, resume | the position and the buffer stay; a resumed stream needs a full buffer again |
+| Stop | a stream plays its buffer up to the stop position; a static track ends at once |
+| Flush, release | frames that did not play are discarded and are in no level |
+| Underrun | the position waits, `getUnderrunCount` rises; after about 1 s the track is disabled, and the next write starts it again |
+| Static track | position, loops, loop and end flags; the level counts each repeat |
+| Head position | frames taken by the sink |
+| `getTimestamp` | in the control block, 20 ms behind the head (`latency`); the binder call is for direct tracks only and answers `INVALID_OPERATION` |
+
+**Cost.** No thread. A playing track gives the peer loop a 10 ms deadline, as before. A paused, stopped, ended or starved track gives none.
+
+**Buffer size.** ACOS rounded each stream buffer to a power of two with 4096 frames as minimum. With a start threshold, an app that writes exactly its buffer would then never start. The buffer now has the size that the app asks for, with the AOSP minimum of two mixer buffers.
+
+**Session id.** `createTrack` uses the id that the app asks for, makes one for 0, and refuses a negative id. Tracks can now share a session, so a release ends one track and not all tracks of the session.
+
+**Not equal to a device.** The sink starts at once, and a mixer thread takes 20 ms blocks. The volume is not in the level, as before.
+
+**Not a proof.** Next Player pauses its player soon after it opens a file. It does the same with the sink from before this change, so the clock is not the cause. The cause is not known.
+
+**Proof.** 11 new unit tests with a clock that only the test moves. `audio-sink-real-time` checks a stream, a static buffer with a repeat and a clip in `MediaPlayer`; its twin is `negative/audio-sink-real-time-wrong`. No step of an older scenario was changed. Six older unit tests now set the start threshold to 1 and move the clock before they read the level, because `start` no longer takes the whole buffer at once. Their expected values are the same.
 
 ## Risks
 
