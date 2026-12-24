@@ -138,7 +138,8 @@ fn installed(package: &str, class: &str) -> (AppInfo, ActivityInfo) {
 
 fn start_target(host: &mut ServiceHost, share_identity: bool) {
     let _guard = IdentityGuard::push(UID_A, PID_A);
-    let intent = IntentFacts::explicit(PACKAGE_B, ACTIVITY_B);
+    let mut intent = IntentFacts::explicit(PACKAGE_B, ACTIVITY_B);
+    intent.flags = 0x1800_0000;
     let mut options = Bundle::default();
     if share_identity {
         options.put("android:activity.shareIdentity", Value::Bool(true));

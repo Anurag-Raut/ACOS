@@ -157,8 +157,9 @@ public class FlagActivity extends Activity {
             Intent next = new Intent(this, TaskAActivity.class);
             next.putExtra(EXTRA_LABEL, "TASK_A");
             next.putExtra(EXTRA_STEP, "start_task_b");
-            // CLEAR_TOP makes AOSP deliver a new intent to the task root
-            // while bringing the background task forward (BROUGHT_TO_FRONT).
+            // AOSP finds the task of TASK_A by its root, brings it forward
+            // (BROUGHT_TO_FRONT) and delivers a new intent: CLEAR_TOP keeps a
+            // singleTop target.
             next.addFlags(NEW_TASK | 0x0400_0000);
             startActivity(next);
         } else if ("start_reorder_b".equals(step)) {

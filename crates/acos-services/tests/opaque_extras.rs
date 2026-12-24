@@ -15,7 +15,7 @@ use acos_services::atms::AtmsState;
 use acos_services::client_transaction as ctx;
 use acos_services::host::PendingDelivery;
 use acos_services::parcelable::{self, val, INTENT_CLASS};
-use acos_services::pending_intent::{FillIn, FLAG_MUTABLE, TYPE_ACTIVITY};
+use acos_services::pending_intent::{FillIn, FLAG_MUTABLE, FLAG_UPDATE_CURRENT, TYPE_ACTIVITY};
 use acos_services::pms::{AppInfo, ServiceInfo};
 use acos_services::service_bind::HostServices;
 use acos_services::service_start::ProcessHandle;
@@ -433,33 +433,36 @@ fn on_new_intent_and_activity_results_deliver_the_extras() {
 #[test]
 fn a_pending_intent_delivers_stored_updated_and_fill_in_extras() {
     let received = received_intent("fill");
-    let extras = parcelable::read_bundle(&mut rewound(&bundle_wire(&entries())))
-        .unwrap()
-        .unwrap();
-    let plain = IntentFacts::explicit(PACKAGE, TARGET);
+    let mut plain = IntentFacts::explicit(PACKAGE, TARGET);
+    plain.action = received.action.clone();
     let cases = [
         ("the stored intent", received.clone(), None, FillIn::None),
-        ("the updated extras", plain.clone(), Some(extras), FillIn::None),
+        ("the updated extras", plain.clone(), Some(received.clone()), FillIn::None),
         ("the fill-in", plain, None, FillIn::Intent(&received)),
     ];
     for (path, stored, updated, fill_in) in cases {
         let mut atms = atms();
         atms.ams.intent_senders.bind_nodes(vec![500]);
-        let binder = atms
-            .ams
-            .intent_senders
-            .get_intent_sender(
-                TYPE_ACTIVITY,
-                PACKAGE,
-                0,
-                FLAG_MUTABLE,
-                vec![stored],
-                vec![None],
-                updated,
-                BroadcastSender::system(),
-            )
-            .expect(path)
-            .expect(path);
+        let mut get = |flags, intent| {
+            atms.ams
+                .intent_senders
+                .get_intent_sender(
+                    TYPE_ACTIVITY,
+                    PACKAGE,
+                    0,
+                    FLAG_MUTABLE | flags,
+                    vec![intent],
+                    vec![None],
+                    None,
+                    BroadcastSender::system(),
+                )
+                .expect(path)
+                .expect(path)
+        };
+        let binder = get(0, stored);
+        if let Some(updated) = updated {
+            assert_eq!(get(FLAG_UPDATE_CURRENT, updated), binder, "{path}");
+        }
         let evidence = atms
             .ams
             .send_pending_intent_with_fill_in(binder, 0, fill_in)

@@ -123,6 +123,10 @@ pub const LAUNCH_PUSH_TRANSACTION: u32 = 3;
 /// `Binder`, which `ActivityThread.scheduleRelaunchActivityIfPossible`
 /// refuses).
 pub const LAUNCH_MINT_TOKEN: u32 = 4;
+/// `acos.launch` transaction: an activity resumed that the guest did not start
+/// itself, or the foreground one finished. The reply lists the live activities of
+/// the process, top first ([`acos_services::atms::AtmsState::foreground_chain`]).
+pub const LAUNCH_FOREGROUND_CHAIN: u32 = 5;
 /// `IApplicationThread.scheduleTransaction` transaction code (API 34).
 pub const SCHEDULE_TRANSACTION_CODE: u32 = 54;
 
@@ -1479,9 +1483,7 @@ impl Peer {
         // dereference inside `ActivityThread.handleCreateService` — measured,
         // the bind-only scenario failed with exactly that NPE before this
         // order was fixed.
-        for frame in self.take_launch_delivery(tag) {
-            out.push((tag, frame));
-        }
+        out.extend(self.take_launch_delivery(tag));
         out.extend(self.take_delivery_frames());
         out.extend(self.take_ref_frames());
         out.extend(self.take_host_transactions());
@@ -2506,6 +2508,31 @@ impl Peer {
             let exported = self.export_for_process(tag, &reply);
             return frame_from_parcel(F_RSP, frame, &exported);
         }
+        if frame.code == LAUNCH_FOREGROUND_CHAIN {
+            let parsed = data
+                .enforce_interface("dev.acos.art.ILaunch")
+                .and_then(|()| data.read_strong_binder());
+            let token = match parsed {
+                Ok(token) => token,
+                Err(err) => {
+                    let err: ServiceError = err.into();
+                    self.record_error(frame, &mut data, &err);
+                    return self.error_reply(frame, &err);
+                }
+            };
+            let chain = self
+                .atms_service_mut()
+                .map(|atms| atms.foreground_chain(tag, token.map_or(0, |token| token.0)))
+                .unwrap_or_default();
+            let mut reply = Parcel::new();
+            exception::write_no_exception(&mut reply);
+            reply.write_int32(i32::try_from(chain.len()).unwrap_or(0));
+            for token in chain {
+                reply.write_strong_binder(BinderId(token));
+            }
+            let exported = self.export_for_process(tag, &reply);
+            return frame_from_parcel(F_RSP, frame, &exported);
+        }
         let mut reply = Parcel::new();
         let mut bind_nodes = None;
         let parsed = (|| -> Result<(Option<(String, u32)>, Vec<u8>), ServiceError> {
@@ -2618,7 +2645,7 @@ impl Peer {
     /// ([`Self::encode_host_launch`], ADR-0029: the host builds launch
     /// transactions) when the activity manager has a launch pending for this
     /// process. The guest-pushed `txn` is only a fallback for an older guest.
-    fn take_launch_delivery(&mut self, tag: u32) -> Vec<Frame> {
+    fn take_launch_delivery(&mut self, tag: u32) -> Vec<(u32, Frame)> {
         let mut out = Vec::new();
         let Some(wire) = self.launch_state(tag).and_then(|s| s.app_thread) else {
             return out;
@@ -2657,7 +2684,7 @@ impl Peer {
                 put_node(&mut frame, watcher, seat.watcher);
                 put_node(&mut frame, ui_automation, seat.ui_automation);
             }
-            out.push(frame);
+            out.push((tag, frame));
         }
         if !self.launch_state(tag).is_some_and(|s| s.delivered)
             || self.launch_state(tag).is_some_and(|s| s.txn_delivered)
@@ -2678,6 +2705,7 @@ impl Peer {
             }
         };
         if let Some(parcel) = host {
+            out.extend(self.lifecycle_frames());
             if let Some(state) = self.launch_state_mut(tag) {
                 state.txn_delivered = true;
             }
@@ -2693,14 +2721,14 @@ impl Peer {
             );
             frame.target = u64::from(wire);
             frame.code = SCHEDULE_TRANSACTION_CODE;
-            frame.flags = 0;
+            frame.flags = crate::protocol::TF_ACOS_ORDERED;
             eprintln!(
                 "acos-binder-peer: process {tag}: delivering ClientTransaction ({} bytes, \
                  IApplicationThread.scheduleTransaction code {}) to java binder wire={wire}",
                 frame.data.len(),
                 SCHEDULE_TRANSACTION_CODE
             );
-            out.push(frame);
+            out.push((tag, frame));
             return out;
         }
         let Some(bytes) = self.launch_state(tag).and_then(|s| s.txn.clone()) else {
@@ -2715,13 +2743,16 @@ impl Peer {
              ({} bytes) to java binder wire={wire}",
             bytes.len()
         );
-        out.push(Frame::plain(
-            F_TXN,
-            seq,
-            SCHEDULE_TRANSACTION_CODE,
-            0,
-            u64::from(wire),
-            bytes,
+        out.push((
+            tag,
+            Frame::plain(
+                F_TXN,
+                seq,
+                SCHEDULE_TRANSACTION_CODE,
+                0,
+                u64::from(wire),
+                bytes,
+            ),
         ));
         out
     }
@@ -2853,15 +2884,7 @@ impl Peer {
     /// skipped; [`Self::take_launch_delivery`] sends the launch right after the
     /// bind.
     fn take_host_transactions(&mut self) -> Vec<(u32, Frame)> {
-        let mut out = Vec::new();
-        if let Some(lifecycle) = self
-            .atms_service_mut()
-            .map(|atms| atms.take_lifecycle_deliveries())
-        {
-            if !lifecycle.is_empty() {
-                out.extend(self.frames_for_deliveries(lifecycle));
-            }
-        }
+        let mut out = self.lifecycle_frames();
         let tags: Vec<u32> = self
             .conns
             .iter()
@@ -2882,6 +2905,7 @@ impl Peer {
             // must not be gated on `txn_delivered`.
             let launch = self.encode_host_launch(tag);
             if let Some(parcel) = launch {
+                out.extend(self.lifecycle_frames());
                 if let Some(state) = self.launch_state_mut(tag) {
                     state.host_txn = Some(parcel.clone());
                     state.txn_delivered = true;
@@ -2898,7 +2922,7 @@ impl Peer {
                 );
                 frame.target = u64::from(wire);
                 frame.code = SCHEDULE_TRANSACTION_CODE;
-                frame.flags = 0;
+                frame.flags = crate::protocol::TF_ACOS_ORDERED;
                 eprintln!(
                     "acos-binder-peer: process {tag}: delivering host-built ClientTransaction \
                      ({} bytes, IApplicationThread.scheduleTransaction) to java binder wire={wire}",
@@ -2919,6 +2943,7 @@ impl Peer {
                 .flatten()
             };
             if let Some(transaction) = new_intent {
+                out.extend(self.lifecycle_frames());
                 if let Ok(parcel) =
                     acos_services::client_transaction::schedule_transaction_request(&transaction)
                 {
@@ -2934,7 +2959,7 @@ impl Peer {
                     );
                     frame.target = u64::from(wire);
                     frame.code = SCHEDULE_TRANSACTION_CODE;
-                    frame.flags = 0;
+                    frame.flags = crate::protocol::TF_ACOS_ORDERED;
                     eprintln!(
                         "acos-binder-peer: process {tag}: delivering host-built NewIntentItem \
                          ({} bytes) to java binder wire={wire}",
@@ -2945,6 +2970,19 @@ impl Peer {
             }
         }
         out
+    }
+
+    /// The lifecycle items queued so far. A launch or an `onNewIntent` queues the
+    /// pause of the activity it covers, which must leave first.
+    fn lifecycle_frames(&mut self) -> Vec<(u32, Frame)> {
+        let lifecycle = self
+            .atms_service_mut()
+            .map(|atms| atms.take_lifecycle_deliveries())
+            .unwrap_or_default();
+        if lifecycle.is_empty() {
+            return Vec::new();
+        }
+        self.frames_for_deliveries(lifecycle)
     }
 
     fn next_launch_seq(&mut self) -> u32 {

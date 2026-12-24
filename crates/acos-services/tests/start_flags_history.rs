@@ -20,6 +20,7 @@ const REORDER_TO_FRONT: i32 = 0x0002_0000;
 const FORWARD_RESULT: i32 = 0x0200_0000;
 const NO_HISTORY: i32 = 0x4000_0000;
 const NEW_TASK: i32 = 0x1000_0000;
+const MULTIPLE_TASK: i32 = 0x0800_0000;
 
 const PKG: &str = "dev.acos.flags";
 const MAIN: &str = "dev.acos.flags.MainActivity";
@@ -76,11 +77,23 @@ fn component_intent(class: &str, flags: i32) -> IntentFacts {
     }
 }
 
+/// The front activity, which is the source of an app's own start (`0`: none).
+fn front_activity(ams: &AmsState) -> u64 {
+    ams.tasks
+        .iter()
+        .rev()
+        .flat_map(|task| task.activities.iter().rev())
+        .copied()
+        .find(|token| ams.activities.iter().any(|a| a.token == *token && !a.finished))
+        .unwrap_or(0)
+}
+
 fn start(ams: &mut AmsState, class: &str, flags: i32) -> i32 {
+    let source = front_activity(ams);
     ams.start_activity_origin_tagged(
         &component_intent(class, flags),
         0,
-        0,
+        source,
         -1,
         None,
         LaunchOrigin::Guest,
@@ -672,7 +685,7 @@ fn plain_start_activity_in_an_other_task_delivers_no_result_on_finish() {
     // A plain startActivity passes the caller token with requestCode -1.
     start_then_adopt(
         &mut state,
-        &component_intent(STANDARD, NEW_TASK),
+        &component_intent(STANDARD, NEW_TASK | MULTIPLE_TASK),
         caller,
         -1,
         None,

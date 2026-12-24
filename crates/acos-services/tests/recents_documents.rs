@@ -112,16 +112,28 @@ fn start(intent: &IntentFacts) -> (AmsState, i32) {
     (ams, code)
 }
 
+/// The front activity, which is the source of an app's own start (`0`: none).
+fn front_activity(ams: &AmsState) -> u64 {
+    ams.tasks
+        .iter()
+        .rev()
+        .flat_map(|task| task.activities.iter().rev())
+        .copied()
+        .find(|token| ams.activities.iter().any(|a| a.token == *token && !a.finished))
+        .unwrap_or(0)
+}
+
 fn start_on(
     ams: &mut AmsState,
     intent: &IntentFacts,
     result_to: u64,
     request_code: i32,
 ) -> i32 {
+    let source = if result_to == 0 { front_activity(ams) } else { result_to };
     ams.start_activity_origin_tagged(
         intent,
         0,
-        result_to,
+        source,
         request_code,
         None,
         LaunchOrigin::Guest,
@@ -155,7 +167,7 @@ fn exclude_from_recents_flag_and_manifest_apply_to_base_intent() {
     );
     let _ = ams.take_pending_launches();
     assert_eq!(
-        start_on(&mut ams, &component_intent(OTHER, NEW_TASK), 0, -1),
+        start_on(&mut ams, &component_intent(OTHER, NEW_TASK | MULTIPLE_TASK), 0, -1),
         START_SUCCESS
     );
     let mut atms = AtmsState::new();
@@ -570,7 +582,7 @@ fn task_on_home_moves_home_behind_the_task_and_updates_on_reuse() {
         START_SUCCESS
     );
     let main_id = ams.tasks.last().unwrap().id;
-    assert_eq!(start_on(&mut ams, &component_intent(OTHER, NEW_TASK), 0, -1), START_SUCCESS);
+    assert_eq!(start_on(&mut ams, &component_intent(OTHER, NEW_TASK | MULTIPLE_TASK), 0, -1), START_SUCCESS);
     let other_id = ams.tasks.last().unwrap().id;
     assert_eq!(
         ams.tasks.iter().map(|t| t.id).collect::<Vec<_>>(),

@@ -170,7 +170,8 @@ public class PipActivity extends Activity {
             public void onClick(View v) {
                 Log.i(TAG, "openPlainTask");
                 Intent intent = new Intent(PipActivity.this, PlainActivity.class);
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
                 startActivity(intent);
             }
         });

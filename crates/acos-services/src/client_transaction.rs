@@ -907,6 +907,8 @@ impl AtmsState {
                 launch.result_who.clone(),
             );
         }
+        let user_leaving = launch.intent.flags & crate::ams::NO_USER_ACTION == 0;
+        self.pause_process_top_for(tag, token.0, user_leaving);
         Ok(Some(transaction))
     }
 
@@ -916,7 +918,9 @@ impl AtmsState {
     /// The image's `NewIntentItem.obtain(List, boolean resume)`: one
     /// `ReferrerIntent` in the list and `resume = true`, which is what
     /// `TransactionExecutor` uses to resume the reused activity after
-    /// `onNewIntent` (no separate lifecycle request is needed).
+    /// `onNewIntent`. An activity that is not resumed also gets the
+    /// `ResumeActivityItem` of `TaskFragment.resumeTopActivity`, which reports
+    /// `activityResumed`.
     ///
     /// Returns `None` when the process has no `onNewIntent` pending.
     pub fn take_new_intent_for_tag(&mut self, tag: u32) -> Option<Parcelable> {
@@ -933,13 +937,20 @@ impl AtmsState {
                 return None;
             }
         };
-        let item = new_intent_item(vec![referrer_intent(intent, None)], true);
+        let user_leaving = facts.flags & crate::ams::NO_USER_ACTION == 0;
+        self.pause_process_top_for(tag, token, user_leaving);
+        let mut items: Vec<Parcelable> = self.take_pending_results(token).into_iter().collect();
+        items.push(new_intent_item(vec![referrer_intent(intent, None)], true));
         self.log_event(
             "ActivityManagerNewIntent",
             acos_protocol::LogLevel::Debug,
             format!("tag={tag} token={token:#x} NewIntentItem(resume=true)"),
         );
-        Some(client_transaction(Some(BinderId(token)), None, vec![item]))
+        let resumed = self.activities.iter().any(|a| {
+            a.token == token && (a.resumed || a.lifecycle == crate::atms::ActivityLifecycle::Resumed)
+        });
+        let resume = (!resumed).then(|| resume_item(2, true, false, false));
+        Some(client_transaction(Some(BinderId(token)), resume, items))
     }
 
     /// MPROC7: record that the activity `token` waits for the result of the

@@ -19,13 +19,20 @@
 //!   `base/services/core/java/com/android/server/am/ActivityManagerService.java`):
 //!   `FLAG_NO_CREATE` answers the existing record or `null`, never creating one;
 //!   `FLAG_CANCEL_CURRENT` cancels the matching record and creates a new one;
-//!   `FLAG_UPDATE_CURRENT` keeps the record but replaces its stored extras;
+//!   `FLAG_UPDATE_CURRENT` keeps the record but replaces its intent extras;
 //!   without either flag no record is created when one already matches.
 //! * `send` replays the record's intents through the paths ACOS already owns:
 //!   `start_activity` for a `getActivity` sender, the broadcast delivery queue
 //!   for `getBroadcast`, `start_service` for `getService`. `FLAG_ONE_SHOT`
 //!   cancels the record after the first send and a cancelled record refuses
 //!   further sends — both are recorded as evidence, never silently ignored.
+//! * `IActivityManager.sendIntentSender` (code 202, what `PendingIntent.send`
+//!   calls) uses the same path and answers its result. A cancelled record
+//!   answers `START_CANCELED`, which the app sees as `CanceledException`. The
+//!   `OnFinished` receiver runs after the send. Not supported, and refused by
+//!   name: `OnFinished` on a broadcast that has receivers (it needs ordered
+//!   delivery), `Activity.createPendingResult` senders, and an `IIntentSender`
+//!   the system did not create.
 //! * `cancelIntentSender` (code 64) cancels the record; the node stays
 //!   registered (its binder is a pool slot), so a later `send` is refused with
 //!   the same cancelled status AOSP reports.
@@ -44,11 +51,9 @@
 //!   stored intent is delivered and the evidence records
 //!   `fill_in_ignored: true`.
 
-use std::collections::BTreeMap;
-
 use acos_parcel::BinderId;
 
-use crate::ams::{BroadcastSender, Extra, IntentFacts};
+use crate::ams::{BroadcastSender, IntentFacts};
 use crate::error::{Result, ServiceError};
 use crate::value::Bundle;
 
@@ -127,6 +132,30 @@ impl<'a> FillIn<'a> {
     }
 }
 
+/// The arguments of `PendingIntentRecord.sendInner` beside the code and the
+/// fill-in. The default is a plain `send`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SendOptions {
+    /// The `IIntentReceiver` of `PendingIntent.OnFinished` (`0`: none).
+    pub finished_receiver: u64,
+    /// The permission a broadcast receiver must hold.
+    pub required_permission: Option<String>,
+    /// `BroadcastOptions.setShareIdentityEnabled`.
+    pub share_identity: bool,
+    /// The activity that gets the result of an activity sender (`0`: none).
+    pub result_to: u64,
+    /// The AIDL `resultWho` string.
+    pub result_who: Option<String>,
+    /// The request code of the result.
+    pub request_code: i32,
+    /// Intent flags `flags_values` may change (a mutable sender only).
+    pub flags_mask: i32,
+    /// The new values of the flags in `flags_mask`.
+    pub flags_values: i32,
+    /// `ActivityOptions.getPendingIntentLaunchFlags`, added to every sender.
+    pub launch_flags: i32,
+}
+
 /// One `send` (or one refused `send`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SendEvidence {
@@ -179,8 +208,8 @@ pub struct PendingIntentRecord {
     pub resolved_types: Vec<Option<String>>,
     /// The authenticated creator identity preserved through every replay.
     pub sender: BroadcastSender,
-    /// The extras argument (`FLAG_UPDATE_CURRENT` replaces them).
-    pub extras: Option<Bundle>,
+    /// The creator's `ActivityOptions` bundle. It is never an intent extra.
+    pub options: Option<Bundle>,
     /// `PendingIntentRecord.canceled`.
     pub cancelled: bool,
     /// Every send the system performed (evidence).
@@ -224,7 +253,7 @@ impl PendingIntentRecord {
             "flags": self.flags,
             "cancelled": self.cancelled,
             "intents": self.intents.iter().map(intent_json).collect::<Vec<_>>(),
-            "extras": self.extras.as_ref().map(|b| {
+            "options": self.options.as_ref().map(|b| {
                 b.entries.iter().map(|(k, v)| serde_json::json!([k, format!("{v:?}")])).collect::<Vec<_>>()
             }),
             "sends": self.sends.iter().map(|s| serde_json::json!({
@@ -332,7 +361,7 @@ impl SenderTable {
         flags: i32,
         intents: Vec<IntentFacts>,
         resolved_types: Vec<Option<String>>,
-        extras: Option<Bundle>,
+        options: Option<Bundle>,
         sender: BroadcastSender,
     ) -> Result<Option<u64>> {
         if !matches!(
@@ -373,7 +402,15 @@ impl SenderTable {
             if flags & FLAG_CANCEL_CURRENT == 0 {
                 if flags & FLAG_UPDATE_CURRENT != 0 {
                     if let Some(record) = self.records[slot].as_mut() {
-                        record.extras = extras;
+                        let mut intents = intents;
+                        if let (Some(new), Some(old)) = (intents.last_mut(), record.intents.last())
+                        {
+                            let extras = std::mem::take(&mut new.extras);
+                            *new = old.clone();
+                            new.extras = extras;
+                        }
+                        record.intents = intents;
+                        record.resolved_types = resolved_types;
                     }
                 }
                 return Ok(Some(self.nodes[slot]));
@@ -417,7 +454,7 @@ impl SenderTable {
             intents,
             resolved_types,
             sender,
-            extras,
+            options,
             cancelled: false,
             sends: Vec::new(),
         });
@@ -463,12 +500,6 @@ impl SenderTable {
     pub fn drain_cancelled(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.cancelled_senders)
     }
-}
-
-/// The bundle `FLAG_UPDATE_CURRENT` stored, as intent extras.
-#[must_use]
-pub fn bundle_extras(bundle: &Bundle) -> BTreeMap<String, Extra> {
-    crate::ams::reduce_extras(bundle)
 }
 
 /// The binder id of a sender node.
@@ -598,8 +629,10 @@ impl crate::host::ServiceObject for IntentSenderService {
             .ams
             .send_pending_intent_with_fill_in(binder, code_arg, fill_in);
         state.enqueue_pending_resumes();
-        let _ = evidence;
-        Ok(true)
+        match evidence {
+            Err(error @ ServiceError::UnsupportedAndroidApi { .. }) => Err(error),
+            _ => Ok(true),
+        }
     }
 }
 
@@ -705,51 +738,44 @@ mod tests {
     fn update_current_replaces_the_extras_and_cancel_current_replaces_the_record() {
         let mut table = table();
         let intent = activity("dev.acos.fixtures.notif", "MainActivity");
-        let mut extras = Bundle::new();
-        extras.put(
-            "android.title",
-            crate::value::Value::Str(Some("first".into())),
-        );
         let binder = table
             .get_intent_sender(
                 TYPE_ACTIVITY,
                 "dev.acos.fixtures.notif",
                 3,
                 FLAG_UPDATE_CURRENT,
-                vec![intent.clone()],
+                vec![intent.clone().with_string_extra("title", "first")],
                 vec![None],
-                Some(extras.clone()),
+                None,
                 BroadcastSender::system(),
             )
             .expect("allocate")
             .expect("a binder");
-        // A second UPDATE_CURRENT with different extras keeps the record and the
-        // binder, and replaces the stored extras (`PendingIntentRecord.
-        // replaceExtras`).
-        let mut other = Bundle::new();
-        other.put(
-            "android.title",
-            crate::value::Value::Str(Some("second".into())),
-        );
-        let same = table
-            .get_intent_sender(
-                TYPE_ACTIVITY,
-                "dev.acos.fixtures.notif",
-                3,
-                FLAG_UPDATE_CURRENT,
-                vec![intent.clone()],
-                vec![None],
-                Some(other.clone()),
-                BroadcastSender::system(),
-            )
-            .expect("update")
-            .expect("a binder");
-        assert_eq!(same, binder);
-        assert_eq!(
-            table.record(binder).and_then(|r| r.extras.clone()),
-            Some(other),
-            "FLAG_UPDATE_CURRENT replaces the extras"
-        );
+        let update = |table: &mut SenderTable, flags| {
+            table
+                .get_intent_sender(
+                    TYPE_ACTIVITY,
+                    "dev.acos.fixtures.notif",
+                    3,
+                    flags,
+                    vec![intent.clone().with_string_extra("title", "second")],
+                    vec![None],
+                    None,
+                    BroadcastSender::system(),
+                )
+                .expect("update")
+                .expect("a binder")
+        };
+        let title = |table: &SenderTable| {
+            table.record(binder).expect("record").intents[0]
+                .extras
+                .get("title")
+                .cloned()
+        };
+        assert_eq!(update(&mut table, 0), binder);
+        assert_eq!(title(&table), Some(crate::ams::Extra::String("first".into())));
+        assert_eq!(update(&mut table, FLAG_UPDATE_CURRENT), binder);
+        assert_eq!(title(&table), Some(crate::ams::Extra::String("second".into())));
 
         // CANCEL_CURRENT cancels the record and allocates a new slot.
         let cancelled = table

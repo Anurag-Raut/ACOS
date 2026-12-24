@@ -3,7 +3,7 @@
 #   1. With autoEnterEnabled=true, starting another activity in the SAME task
 #      is not a task switch: the old activity gets the ordinary user-leaving
 #      pause (onUserLeaveHint) and stays fullscreen.
-#   2. Starting the same activity in ANOTHER task (FLAG_ACTIVITY_NEW_TASK)
+#   2. Starting the same activity in ANOTHER task (NEW_TASK | MULTIPLE_TASK)
 #      auto-enters the old activity into PiP while pausing it with
 #      autoEnteringPip=true and no user-leaving callback.
 version: 1

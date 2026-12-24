@@ -255,7 +255,7 @@
     }
 
     #[test]
-    fn single_task_reuse_queues_a_resume_for_a_background_task_only() {
+    fn single_task_reuse_brings_its_task_to_front_and_delivers_on_new_intent() {
         let mut state = AmsState::new();
         let mut db = db_with_fixture();
         db.packages[0].activities.push(DeclaredComponent {
@@ -281,14 +281,15 @@
             "dev.acos.fixtures.svcprovider",
             "dev.acos.fixtures.svcprovider.MainActivity",
         );
-        main.flags = 0x1000_0000;
+        main.flags = NEW_TASK | MULTIPLE_TASK;
         state.start_activity(&main, 0, 0, 0).unwrap();
         assert_eq!(state.tasks.len(), 2);
         let detail_task = state.tasks[0].id;
         assert_eq!(state.start_activity(&detail, 0, 0, 0).unwrap(), START_TASK_TO_FRONT);
-        assert_eq!(state.take_pending_resumes(), vec![detail_token]);
+        assert!(state.take_pending_resumes().is_empty(), "the NewIntentItem resumes it");
         assert_eq!(state.tasks.last().map(|t| t.id), Some(detail_task));
         assert_eq!(state.new_intents.len(), 1);
+        assert_eq!(state.new_intents[0].0, detail_token);
     }
 
     #[test]
@@ -2752,6 +2753,196 @@
         );
     }
 
+    /// A state with one activity and one service of `app.one`, whose sender
+    /// binder for `kind` was created by uid 10120.
+    fn send_state(kind: i32, flags: i32, intents: Vec<IntentFacts>) -> (AmsState, u64) {
+        let mut state = AmsState::new();
+        let component = |class: &str| DeclaredComponent {
+            package: "app.one".into(),
+            class: class.into(),
+            exported: true,
+            launch_mode: 0,
+            filters: Vec::new(),
+            permission: None,
+        };
+        state.manifests.packages.push(PackageRecord {
+            package: "app.one".into(),
+            uid: 10_120,
+            activities: vec![component("app.one.Main"), component("app.one.Detail")],
+            services: vec![component("app.one.Work")],
+            receivers: vec![],
+            providers: vec![],
+            target_sdk: None,
+            disabled: Default::default(),
+        });
+        state.intent_senders.bind_nodes(vec![730]);
+        acos_parcel::registry::push_calling_identity(10_120, 81);
+        let binder = state
+            .intent_senders
+            .get_intent_sender(
+                kind,
+                "app.one",
+                0,
+                flags,
+                intents,
+                Vec::new(),
+                None,
+                BroadcastSender {
+                    uid: 10_120,
+                    package: "app.one".into(),
+                },
+            )
+            .expect("getIntentSender")
+            .expect("a binder");
+        acos_parcel::registry::pop_calling_identity();
+        (state, binder)
+    }
+
+    /// `sendIntentSender` arguments, as `PendingIntent.sendAndReturnResult`
+    /// writes them.
+    fn send_args(
+        binder: u64,
+        code: i32,
+        fill_in: Option<&IntentFacts>,
+        finished: u64,
+        permission: Option<&str>,
+    ) -> Vec<Value> {
+        vec![
+            Value::Binder(None),
+            Value::Binder(Some(acos_parcel::BinderId(binder))),
+            Value::Binder(None),
+            Value::Int(code),
+            fill_in.map_or(Value::TypedObject(Parcelable::Null), |intent| {
+                Value::TypedObject(intent.to_parcelable())
+            }),
+            Value::Str(None),
+            Value::Binder((finished != 0).then_some(acos_parcel::BinderId(finished))),
+            Value::Str(permission.map(str::to_string)),
+            Value::Bundle(None),
+        ]
+    }
+
+    #[test]
+    fn send_intent_sender_starts_as_the_creator_and_runs_on_finished() {
+        use crate::pending_intent::{FLAG_IMMUTABLE, FLAG_ONE_SHOT, TYPE_ACTIVITY};
+        let target = IntentFacts::explicit("app.one", "app.one.Detail");
+        let fill_in = IntentFacts::default().with_string_extra("key", "filled");
+        for (flags, expected) in [
+            (FLAG_ONE_SHOT, Some(Extra::String("filled".into()))),
+            (FLAG_ONE_SHOT | FLAG_IMMUTABLE, None),
+        ] {
+            let (mut state, binder) = send_state(TYPE_ACTIVITY, flags, vec![target.clone()]);
+            let args = send_args(binder, 5, Some(&fill_in), 0x99, None);
+            acos_parcel::registry::push_calling_identity(10_121, 82);
+            let reply = dispatch_ok(&mut state, "sendIntentSender", &args);
+            acos_parcel::registry::pop_calling_identity();
+            assert_eq!(reply, vec![Value::Int(START_SUCCESS)]);
+            assert_eq!(state.pending_launches.len(), 1);
+            assert_eq!(state.pending_launches[0].launched_from_uid, 10_120);
+            assert_eq!(state.pending_launches[0].origin, LaunchOrigin::Host);
+            assert_eq!(
+                state.pending_launches[0].intent.extras.get("key").cloned(),
+                expected
+            );
+            let finished = state.take_pending_receivers();
+            assert_eq!(finished.len(), 1);
+            assert_eq!((finished[0].receiver, finished[0].result_code), (0x99, 0));
+
+            let reply = dispatch_ok(&mut state, "sendIntentSender", &args);
+            assert_eq!(reply, vec![Value::Int(START_CANCELED)], "one shot");
+            assert_eq!(state.pending_launches.len(), 1);
+            assert!(state.take_pending_receivers().is_empty());
+        }
+    }
+
+    #[test]
+    fn send_intent_sender_starts_every_activity_and_fills_in_the_last() {
+        let (mut state, binder) = send_state(
+            crate::pending_intent::TYPE_ACTIVITY,
+            0,
+            vec![
+                IntentFacts::explicit("app.one", "app.one.Main"),
+                IntentFacts::explicit("app.one", "app.one.Detail"),
+            ],
+        );
+        let fill_in = IntentFacts::default().with_string_extra("key", "filled");
+        let reply = dispatch_ok(
+            &mut state,
+            "sendIntentSender",
+            &send_args(binder, 0, Some(&fill_in), 0, None),
+        );
+        assert_eq!(reply, vec![Value::Int(START_SUCCESS)]);
+        let launches = &state.pending_launches;
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0].class, "app.one.Main");
+        assert!(launches[0].intent.extras.is_empty());
+        assert_eq!(launches[1].class, "app.one.Detail");
+        assert!(launches[1].intent.extras.contains_key("key"));
+        assert_eq!(launches[1].result_to, launches[0].token);
+    }
+
+    #[test]
+    fn send_intent_sender_delivers_broadcasts_and_services() {
+        use crate::pending_intent::{TYPE_BROADCAST, TYPE_SERVICE};
+        let action = IntentFacts::action("pi.ACTION");
+        let (mut state, binder) = send_state(TYPE_BROADCAST, 0, vec![action.clone()]);
+        let reply = dispatch_ok(&mut state, "sendIntentSender", &send_args(binder, 7, None, 0x99, None));
+        assert_eq!(reply, vec![Value::Int(START_SUCCESS)]);
+        let finished = state.take_pending_receivers();
+        assert_eq!(finished.len(), 1, "no receiver: only OnFinished runs");
+        assert_eq!((finished[0].receiver, finished[0].result_code), (0x99, 7));
+
+        state.register_receiver_with_filter(0x88, "dest.pkg", actions_filter(&["pi.ACTION"]), 2);
+        state.receivers[0].uid = 10_130;
+        dispatch_ok(&mut state, "sendIntentSender", &send_args(binder, 7, None, 0, None));
+        let delivered = state.take_pending_receivers();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!((delivered[0].receiver, delivered[0].result_code), (0x88, 7));
+        assert_eq!(delivered[0].sender.uid, 10_120);
+
+        dispatch_ok(
+            &mut state,
+            "sendIntentSender",
+            &send_args(binder, 7, None, 0, Some("app.permission.NOT_HELD")),
+        );
+        assert!(state.take_pending_receivers().is_empty(), "the receiver lacks the permission");
+
+        let refused = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("sendIntentSender"),
+            &send_args(binder, 7, None, 0x99, None),
+        );
+        assert!(matches!(refused, Err(ServiceError::UnsupportedAndroidApi { .. })));
+        assert!(state.take_pending_receivers().is_empty(), "a refusal delivers nothing");
+
+        let work = IntentFacts::explicit("app.one", "app.one.Work");
+        let (mut state, binder) = send_state(TYPE_SERVICE, 0, vec![work]);
+        let reply = dispatch_ok(&mut state, "sendIntentSender", &send_args(binder, 0, None, 0, None));
+        assert_eq!(reply, vec![Value::Int(START_SUCCESS)]);
+        assert!(state.services["app.one/app.one.Work"].started);
+    }
+
+    #[test]
+    fn send_intent_sender_refuses_by_name_what_it_does_not_serve() {
+        let result = crate::pending_intent::TYPE_ACTIVITY_RESULT;
+        let (mut state, binder) = send_state(result, 0, vec![IntentFacts::default()]);
+        for (target, name) in [(binder, "createPendingResult"), (0x1234, "did not create")] {
+            let refused = dispatch(
+                &mut state,
+                "android.app.IActivityManager",
+                &ams_method("sendIntentSender"),
+                &send_args(target, 0, None, 0, None),
+            );
+            match refused {
+                Err(ServiceError::UnsupportedAndroidApi { method, .. }) => {
+                    assert!(method.contains(name), "{method}");
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn protected_broadcast_uses_explicit_sender_for_state_and_host_wrappers() {
         let intent = IntentFacts::action("android.intent.action.BATTERY_CHANGED");
@@ -4079,7 +4270,7 @@
         let first = shell_start(&mut state, "MainActivity", None).expect("start");
         assert_eq!(first.start_result, START_SUCCESS);
         let again = shell_start(&mut state, "MainActivity", None).expect("again");
-        assert_eq!(again.start_result, START_TASK_TO_FRONT);
+        assert_eq!(again.start_result, START_DELIVERED_TO_TOP);
         assert!(state.pending_resumes.is_empty(), "the front task is already resumed");
         let detail = shell_start(&mut state, "Detail", None).expect("detail");
         assert_eq!(detail.start_result, START_SUCCESS);
