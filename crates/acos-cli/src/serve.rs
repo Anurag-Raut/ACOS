@@ -301,6 +301,7 @@ pub fn run(args: ServeArgs) -> ExitCode {
                 });
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                engine.reap_ended();
                 // Block until a connection arrives. A connection wakes poll
                 // immediately, so the timeout only bounds the idle-exit check
                 // (seconds granularity). H4: 1 s, not 50 ms, removes a 20/s

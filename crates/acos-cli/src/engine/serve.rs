@@ -351,6 +351,18 @@ impl ServeEngine {
         art + self.legacy.session_count()
     }
 
+    /// Reap the Session Controllers that ended on their own, so none stays a
+    /// zombie until the next request. The session keeps the exit status and
+    /// still reports the loss. A session that answers a request is skipped.
+    pub fn reap_ended(&self) {
+        let map = self.art.lock().unwrap_or_else(|e| e.into_inner());
+        for held in map.values() {
+            if let Ok(mut session) = held.session.try_lock() {
+                session.child_exit_status();
+            }
+        }
+    }
+
     /// Close every held ART guest (daemon shutdown). Returns how many were
     /// closed. The legacy backend's sessions die with the process as before.
     pub fn shutdown(&self) -> usize {

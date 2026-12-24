@@ -3710,7 +3710,7 @@ impl ArtSession {
     }
 
     /// The art child's exit status, if it has already exited (never blocks).
-    fn child_exit_status(&mut self) -> Option<std::process::ExitStatus> {
+    pub fn child_exit_status(&mut self) -> Option<std::process::ExitStatus> {
         self.child.as_mut().and_then(|c| match c.try_wait() {
             Ok(Some(status)) => Some(status),
             _ => None,
