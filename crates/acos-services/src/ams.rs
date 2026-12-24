@@ -33,7 +33,7 @@
 //!   `UNSUPPORTED_ANDROID_API`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use acos_aidl::MethodInfo;
 
@@ -1821,6 +1821,18 @@ impl ManifestDb {
         out
     }
 
+    /// The highest priority of a manifest receiver's matching filters.
+    #[must_use]
+    pub fn receiver_priority(&self, component: &DeclaredComponent, intent: &IntentFacts) -> i32 {
+        component
+            .filters
+            .iter()
+            .filter(|filter| filter.matches_receiver(intent))
+            .map(|filter| filter.priority)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// All manifest receivers matching `intent`.
     #[must_use]
     pub fn resolve_receivers(&self, intent: &IntentFacts) -> Vec<DeclaredComponent> {
@@ -2723,6 +2735,8 @@ pub struct PendingReceiver {
     pub result_code: i32,
     /// Ordered-broadcast result data.
     pub result_data: Option<String>,
+    /// Ordered-broadcast result extras.
+    pub result_extras: Option<Bundle>,
     /// `true` when this receiver's delivery is ordered.
     pub ordered: bool,
     /// `true` for the cached sticky intent replayed at registration time.
@@ -2751,7 +2765,15 @@ impl PendingReceiver {
         data.write_int32(self.result_code);
         data.write_string16_opt(self.result_data.as_deref())
             .map_err(ServiceError::Parcel)?;
-        data.write_int32(0); // extras: writeTypedObject(null)
+        match &self.result_extras {
+            Some(extras) => {
+                data.write_int32(1);
+                crate::parcelable::write_bundle(&mut data, Some(extras))?;
+            }
+            None => {
+                data.write_int32(0);
+            }
+        }
         data.write_int32(i32::from(self.ordered));
         data.write_int32(i32::from(self.initial_sticky));
         data.write_int32(0); // sendingUser is user id 0; performReceive carries no sender fields
@@ -2768,6 +2790,9 @@ impl PendingReceiver {
 /// `Intent.FLAG_RECEIVER_REGISTERED_ONLY`: only dynamically registered
 /// receivers hear the broadcast; no manifest `<receiver>` is instantiated.
 pub const FLAG_RECEIVER_REGISTERED_ONLY: i32 = 0x4000_0000;
+
+/// `Intent.FLAG_RECEIVER_NO_ABORT`: an ordered receiver's abort is ignored.
+pub const FLAG_RECEIVER_NO_ABORT: i32 = 0x0800_0000;
 
 /// A manifest `<receiver>` a broadcast matched, which the **owning app
 /// process** has to instantiate (`ActivityThread.handleReceiver`).
@@ -2792,6 +2817,65 @@ pub struct PendingManifestReceiver {
     pub sender: BroadcastSender,
     /// Whether manifest delivery may disclose the sender identity.
     pub share_identity: bool,
+    /// Ordered-broadcast result code.
+    pub result_code: i32,
+    /// Ordered-broadcast result data.
+    pub result_data: Option<String>,
+    /// Ordered-broadcast result extras.
+    pub result_extras: Option<Bundle>,
+    /// `true` when this receiver's delivery is ordered.
+    pub ordered: bool,
+}
+
+/// One receiver waiting its turn in an ordered broadcast.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OrderedReceiverTarget {
+    /// A registered `IIntentReceiver`.
+    Dynamic(PendingReceiver),
+    /// A manifest `<receiver>`.
+    Manifest(PendingManifestReceiver),
+}
+
+/// One ordered broadcast in flight.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderedBroadcastRecord {
+    /// Receivers still to be delivered, in priority order.
+    pub targets: std::collections::VecDeque<OrderedReceiverTarget>,
+    /// The binder of the currently delivered dynamic receiver (`0` for manifest).
+    pub current_receiver: u64,
+    /// Owning uid of the current receiver.
+    pub current_uid: u32,
+    /// Broadcast intent.
+    pub intent: IntentFacts,
+    /// Current result code.
+    pub result_code: i32,
+    /// Current result data.
+    pub result_data: Option<String>,
+    /// Current result extras.
+    pub result_extras: Option<Bundle>,
+    /// Receiver that gets the final result (`0`: none).
+    pub finished_receiver: u64,
+    /// Authenticated sender.
+    pub sender: BroadcastSender,
+    /// Whether the final receiver may see the sender identity.
+    pub share_identity: bool,
+    /// `Intent.FLAG_RECEIVER_NO_ABORT`.
+    pub no_abort: bool,
+}
+
+/// One activity result queued by an `Activity.createPendingResult` sender.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingActivityResult {
+    /// Target activity token.
+    pub target: u64,
+    /// `resultWho`.
+    pub who: Option<String>,
+    /// Request code.
+    pub request_code: i32,
+    /// Result code.
+    pub result_code: i32,
+    /// Result data intent.
+    pub data: Option<IntentFacts>,
 }
 
 /// The AMS state machine.
@@ -2838,6 +2922,10 @@ pub struct AmsState {
     pub pending_manifest_receivers: Vec<PendingManifestReceiver>,
     /// Internal skip diagnostics for policy-filtered broadcast candidates.
     pub broadcast_skips: Vec<BroadcastSkipDiagnostic>,
+    /// Ordered broadcasts waiting for receivers to call `finishReceiver`.
+    pub ordered_broadcasts: Vec<OrderedBroadcastRecord>,
+    /// Activity results queued by `Activity.createPendingResult` senders.
+    pub pending_activity_results: Vec<PendingActivityResult>,
     /// The image's protected-broadcast list, or why it cannot be read, resolved
     /// on the Session's first check that needs it.
     protected_broadcasts:
@@ -3340,6 +3428,7 @@ impl AmsState {
                 sender: sticky.sender,
                 result_code: 0,
                 result_data: None,
+                result_extras: None,
                 ordered: false,
                 initial_sticky: true,
             });
@@ -5412,31 +5501,32 @@ impl AmsState {
         } else {
             let result = match record.kind {
                 pi::TYPE_ACTIVITY => self.start_pending_activities(&intents, &record, options),
+                pi::TYPE_ACTIVITY_RESULT => {
+                    self.pending_activity_results.push(PendingActivityResult {
+                        target: record.activity,
+                        who: record.who.clone(),
+                        request_code: record.request_code,
+                        result_code: code,
+                        data: Some(intent.clone()),
+                    });
+                    Ok(START_SUCCESS)
+                }
                 pi::TYPE_BROADCAST => {
-                    let manifest = self.pending_manifest_receivers.len();
-                    let dynamic = self.pending_receivers.len();
                     let required: Vec<String> =
                         options.required_permission.iter().cloned().collect();
-                    let matched = self.broadcast_with_options(
+                    finished_code = None;
+                    self.broadcast_with_options(
                         &intent,
-                        0,
+                        options.finished_receiver,
                         code,
                         None,
                         &record.sender,
                         BroadcastOptions {
                             share_identity: options.share_identity,
                             required_permissions: &required,
+                            result_extras: None,
                         },
-                    );
-                    if options.finished_receiver != 0 {
-                        if matched.as_ref().is_ok_and(|count| *count > 0) {
-                            self.pending_manifest_receivers.truncate(manifest);
-                            self.pending_receivers.truncate(dynamic);
-                            return Err(ordered_broadcast_unsupported());
-                        }
-                        finished_code = Some(if matched.is_ok() { code } else { 0 });
-                    }
-                    matched
+                    )
                 }
                 pi::TYPE_SERVICE | pi::TYPE_FOREGROUND_SERVICE => self
                     .start_service_as(&intent, record.kind == pi::TYPE_FOREGROUND_SERVICE, None)
@@ -5444,11 +5534,7 @@ impl AmsState {
                 other => Err(ServiceError::UnsupportedAndroidApi {
                     interface: pi::DESCRIPTOR.into(),
                     code: pi::TRANSACTION_SEND,
-                    method: if other == pi::TYPE_ACTIVITY_RESULT {
-                        "send of an Activity.createPendingResult sender".into()
-                    } else {
-                        format!("send of sender type {other}")
-                    },
+                    method: format!("send of sender type {other}"),
                 }),
             };
             if let Err(error @ ServiceError::UnsupportedAndroidApi { .. }) = result {
@@ -5475,6 +5561,7 @@ impl AmsState {
                 sender: BroadcastSender::system(),
                 result_code,
                 result_data: None,
+                result_extras: None,
                 ordered: false,
                 initial_sticky: false,
             });
@@ -5993,18 +6080,12 @@ impl AmsState {
         options: BroadcastOptions<'_>,
     ) -> Result<i32> {
         self.enforce_protected_broadcast(intent, sender)?;
-        if result_to != 0 {
-            return Err(ordered_broadcast_unsupported());
-        }
-        // A sticky broadcast is `broadcastIntent(..., sticky = true)`, which
-        // arrives with `FLAG_RECEIVER_STICKY`-style semantics only through the
-        // sticky store; nothing distinguishes it on this wire, so an app that
-        // calls `sendStickyBroadcast` gets the honest "no sticky store" answer
-        // from `registerReceiver` (a null Intent) rather than a fabricated one.
         let registered_only = intent.flags & FLAG_RECEIVER_REGISTERED_ONLY != 0;
         let target = intent.package.as_deref().filter(|p| !p.is_empty());
         let action = intent.action.as_deref();
-        let mut matched = 0;
+        let ordered = result_to != 0;
+        let result_extras = options.result_extras.cloned();
+        let mut targets: Vec<(i32, OrderedReceiverTarget)> = Vec::new();
 
         if !registered_only {
             for component in self.manifests.resolve_receivers(intent) {
@@ -6016,20 +6097,27 @@ impl AmsState {
                 if self.skip_manifest_receiver(&component, sender, action, options.required_permissions) {
                     continue;
                 }
+                let priority = self.manifests.receiver_priority(&component, intent);
                 let owner_uid = self
                     .manifests
                     .package(&component.package)
                     .and_then(|record| u32::try_from(record.uid).ok())
                     .unwrap_or(0);
-                self.pending_manifest_receivers.push(PendingManifestReceiver {
-                    package: component.package.clone(),
-                    owner_uid,
-                    class: component.class.clone(),
-                    intent: intent.clone(),
-                    sender: sender.clone(),
-                    share_identity: options.share_identity,
-                });
-                matched += 1;
+                targets.push((
+                    priority,
+                    OrderedReceiverTarget::Manifest(PendingManifestReceiver {
+                        package: component.package.clone(),
+                        owner_uid,
+                        class: component.class.clone(),
+                        intent: intent.clone(),
+                        sender: sender.clone(),
+                        share_identity: options.share_identity,
+                        result_code,
+                        result_data: result_data.clone(),
+                        result_extras: result_extras.clone(),
+                        ordered,
+                    }),
+                ));
             }
         }
 
@@ -6050,25 +6138,134 @@ impl AmsState {
             if self.skip_dynamic_receiver(&receiver, sender, action, options.required_permissions) {
                 continue;
             }
-            self.pending_receivers.push(PendingReceiver {
-                receiver: receiver.receiver,
-                owner_package: receiver.package.clone(),
-                owner_uid: receiver.uid,
-                intent: intent.clone(),
-                sender: sender.clone(),
-                result_code,
-                result_data: result_data.clone(),
-                ordered: false,
-                initial_sticky: false,
-            });
-            matched += 1;
+            targets.push((
+                receiver.filter.priority,
+                OrderedReceiverTarget::Dynamic(PendingReceiver {
+                    receiver: receiver.receiver,
+                    owner_package: receiver.package.clone(),
+                    owner_uid: receiver.uid,
+                    intent: intent.clone(),
+                    sender: sender.clone(),
+                    result_code,
+                    result_data: result_data.clone(),
+                    result_extras: result_extras.clone(),
+                    ordered,
+                    initial_sticky: false,
+                }),
+            ));
         }
 
-        // A broadcast nobody listens to is not an error on Android.
-        Ok(matched)
+        let matched = targets.len();
+        if !ordered {
+            for (_, target) in targets {
+                match target {
+                    OrderedReceiverTarget::Manifest(receiver) => {
+                        self.pending_manifest_receivers.push(receiver);
+                    }
+                    OrderedReceiverTarget::Dynamic(receiver) => {
+                        self.pending_receivers.push(receiver);
+                    }
+                }
+            }
+            return Ok(i32::try_from(matched).unwrap_or(i32::MAX));
+        }
+
+        targets.sort_by(|a, b| b.0.cmp(&a.0));
+        let record = OrderedBroadcastRecord {
+            targets: targets.into_iter().map(|(_, target)| target).collect(),
+            current_receiver: 0,
+            current_uid: 0,
+            intent: intent.clone(),
+            result_code,
+            result_data,
+            result_extras,
+            finished_receiver: result_to,
+            sender: sender.clone(),
+            share_identity: options.share_identity,
+            no_abort: intent.flags & FLAG_RECEIVER_NO_ABORT != 0,
+        };
+        self.push_ordered_record(record);
+        Ok(i32::try_from(matched).unwrap_or(i32::MAX))
     }
 
-    fn notify_cancelled_intent_senders(&mut self) {
+    fn push_ordered_record(&mut self, mut record: OrderedBroadcastRecord) {
+        match record.targets.pop_front() {
+            Some(OrderedReceiverTarget::Dynamic(mut receiver)) => {
+                receiver.ordered = true;
+                receiver.result_code = record.result_code;
+                receiver.result_data = record.result_data.clone();
+                receiver.result_extras = record.result_extras.clone();
+                record.current_receiver = receiver.receiver;
+                record.current_uid = receiver.owner_uid;
+                self.ordered_broadcasts.push(record);
+                self.pending_receivers.push(receiver);
+            }
+            Some(OrderedReceiverTarget::Manifest(mut receiver)) => {
+                receiver.ordered = true;
+                receiver.result_code = record.result_code;
+                receiver.result_data = record.result_data.clone();
+                receiver.result_extras = record.result_extras.clone();
+                record.current_receiver = 0;
+                record.current_uid = receiver.owner_uid;
+                self.ordered_broadcasts.push(record);
+                self.pending_manifest_receivers.push(receiver);
+            }
+            None => self.queue_ordered_finish(record),
+        }
+    }
+
+    fn queue_ordered_finish(&mut self, record: OrderedBroadcastRecord) {
+        if record.finished_receiver == 0 {
+            return;
+        }
+        self.pending_receivers.push(PendingReceiver {
+            receiver: record.finished_receiver,
+            owner_package: String::new(),
+            owner_uid: acos_parcel::calling_uid(),
+            intent: record.intent,
+            sender: BroadcastSender::system(),
+            result_code: record.result_code,
+            result_data: record.result_data,
+            result_extras: record.result_extras,
+            ordered: false,
+            initial_sticky: false,
+        });
+    }
+
+    /// `IActivityManager.finishReceiver`: one ordered receiver finished.
+    pub fn finish_receiver(
+        &mut self,
+        receiver: u64,
+        result_code: i32,
+        result_data: Option<String>,
+        result_extras: Option<Bundle>,
+        abort: bool,
+    ) -> bool {
+        let caller_uid = acos_parcel::calling_uid();
+        let index = self
+            .ordered_broadcasts
+            .iter()
+            .position(|record| {
+                (receiver != 0 && record.current_receiver == receiver)
+                    || (caller_uid != 0 && record.current_uid == caller_uid)
+            })
+            .or_else(|| (self.ordered_broadcasts.len() == 1).then_some(0));
+        let Some(index) = index else {
+            return false;
+        };
+        let mut record = self.ordered_broadcasts.remove(index);
+        record.result_code = result_code;
+        record.result_data = result_data;
+        record.result_extras = result_extras;
+        if abort && !record.no_abort {
+            self.queue_ordered_finish(record);
+        } else {
+            self.push_ordered_record(record);
+        }
+        true
+    }
+
+    pub(crate) fn notify_cancelled_intent_senders(&mut self) {
         let cancelled = self.intent_senders.drain_cancelled();
         if cancelled.is_empty() {
             return;
@@ -6614,6 +6811,8 @@ pub struct BroadcastOptions<'a> {
     /// `requiredPermissions` (`sendBroadcast(intent, receiverPermission)`): the
     /// receiving app must hold every one of them.
     pub required_permissions: &'a [String],
+    /// `resultExtras` (`broadcastIntent`'s initial result extras).
+    pub result_extras: Option<&'a Bundle>,
 }
 
 /// Protected actions ACOS itself sends, refused for a guest sender even when
@@ -6850,6 +7049,7 @@ pub fn dispatch_with_caller(
                 &BTreeMap::new(),
                 &options,
             )?;
+            state.notify_cancelled_intent_senders();
             vec![Value::Int(result)]
         }
         "startService" => {
@@ -7013,6 +7213,7 @@ pub fn dispatch_with_caller(
             let result_data = value(data_index)
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let result_extras = typed_bundle_at(args, result_index + 3);
             let sticky = matches!(value(sticky_index), Some(Value::Bool(true)));
             let share_identity = broadcast_shares_identity(
                 value(sticky_index - 2).and_then(Value::as_bundle),
@@ -7045,6 +7246,7 @@ pub fn dispatch_with_caller(
                 BroadcastOptions {
                     share_identity,
                     required_permissions: &required_permissions,
+                    result_extras: result_extras.as_ref(),
                 },
             )?;
             vec![Value::Int(count)]
@@ -7172,9 +7374,14 @@ pub fn dispatch_with_caller(
                 Some(Value::Bundle(Some(bundle))) if !bundle.is_empty() => Some(bundle.clone()),
                 _ => None,
             };
+            let activity = value(2 + base)
+                .and_then(Value::as_binder)
+                .map(|b| b.0)
+                .unwrap_or(0);
+            let who = value(3 + base).and_then(Value::as_str).map(str::to_string);
             let sender = state
                 .sender_for_pending_intent_creator(acos_parcel::calling_uid(), package)?;
-            let binder = state.intent_senders.get_intent_sender(
+            let binder = state.intent_senders.get_intent_sender_with_key(
                 kind,
                 package,
                 request_code,
@@ -7183,6 +7390,8 @@ pub fn dispatch_with_caller(
                 resolved_types,
                 extras,
                 sender,
+                activity,
+                who,
             )?;
             state.notify_cancelled_intent_senders();
             vec![Value::Binder(binder.map(acos_parcel::BinderId))]
@@ -7247,7 +7456,18 @@ pub fn dispatch_with_caller(
                 ],
             ))]
         }
-        "finishReceiver" => Vec::new(),
+        "finishReceiver" => {
+            let receiver = value(0)
+                .and_then(Value::as_binder)
+                .map(|b| b.0)
+                .unwrap_or(0);
+            let code = value(1).and_then(Value::as_int).unwrap_or(0);
+            let data = value(2).and_then(Value::as_str).map(str::to_string);
+            let extras = typed_bundle_at(args, 3);
+            let abort = matches!(value(4), Some(Value::Bool(true)));
+            state.finish_receiver(receiver, code, data, extras, abort);
+            Vec::new()
+        }
         "setProcessStateSummary" => {
             let state_data = match value(0) {
                 Some(Value::ByteArray(bytes)) => bytes.clone(),

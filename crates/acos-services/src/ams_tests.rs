@@ -574,11 +574,11 @@
     }
 
     #[test]
-    fn an_ordered_broadcast_is_a_structured_unsupported() {
+    fn an_ordered_broadcast_delivers_first_then_finishes_after_receiver() {
         let mut state = AmsState::new();
         state.manifests = db_with_fixture();
         let intent = IntentFacts::action("dev.acos.fixtures.svcprovider.ECHO");
-        let err = state
+        let matched = state
             .broadcast(
                 &intent,
                 0x99,
@@ -586,13 +586,25 @@
                 Some("done".into()),
                 &BroadcastSender::system(),
             )
-            .expect_err("ordered delivery is not modelled");
-        assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }));
+            .expect("ordered delivery is modelled");
+        assert_eq!(matched, 1);
+        let manifest = state.take_pending_manifest_receivers();
+        assert_eq!(manifest.len(), 1);
+        assert!(manifest[0].ordered);
+        assert_eq!(manifest[0].result_code, 7);
+        assert_eq!(manifest[0].result_data.as_deref(), Some("done"));
         assert!(
-            state.take_pending_receivers().is_empty()
-                && state.take_pending_manifest_receivers().is_empty(),
-            "a refused broadcast delivers nothing at all"
+            state.take_pending_receivers().is_empty(),
+            "the final result waits for the receiver to finish"
         );
+        assert!(state.finish_receiver(0, 8, Some("updated".into()), None, false));
+        let finished = state.take_pending_receivers();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(
+            (finished[0].receiver, finished[0].result_code, finished[0].result_data.as_deref()),
+            (0x99, 8, Some("updated"))
+        );
+        assert!(!finished[0].ordered);
     }
 
     #[test]
@@ -1315,6 +1327,7 @@
             sender: BroadcastSender::system(),
             result_code: 0,
             result_data: None,
+            result_extras: None,
             ordered: false,
             initial_sticky: true,
         };
@@ -2513,6 +2526,10 @@
             intent: intent.clone(),
             sender: sender.clone(),
             share_identity: true,
+            result_code: 0,
+            result_data: None,
+            result_extras: None,
+            ordered: false,
         };
         let args = crate::host::manifest_schedule_receiver_args(
             &receiver,
@@ -2900,21 +2917,15 @@
         assert_eq!((delivered[0].receiver, delivered[0].result_code), (0x88, 7));
         assert_eq!(delivered[0].sender.uid, 10_120);
 
-        dispatch_ok(
+        let reply = dispatch_ok(
             &mut state,
             "sendIntentSender",
-            &send_args(binder, 7, None, 0, Some("app.permission.NOT_HELD")),
+            &send_args(binder, 7, None, 0x99, Some("app.permission.NOT_HELD")),
         );
-        assert!(state.take_pending_receivers().is_empty(), "the receiver lacks the permission");
-
-        let refused = dispatch(
-            &mut state,
-            "android.app.IActivityManager",
-            &ams_method("sendIntentSender"),
-            &send_args(binder, 7, None, 0x99, None),
-        );
-        assert!(matches!(refused, Err(ServiceError::UnsupportedAndroidApi { .. })));
-        assert!(state.take_pending_receivers().is_empty(), "a refusal delivers nothing");
+        assert_eq!(reply, vec![Value::Int(START_SUCCESS)]);
+        let finished = state.take_pending_receivers();
+        assert_eq!(finished.len(), 1, "only OnFinished runs when the receiver lacks permission");
+        assert_eq!((finished[0].receiver, finished[0].result_code), (0x99, 7));
 
         let work = IntentFacts::explicit("app.one", "app.one.Work");
         let (mut state, binder) = send_state(TYPE_SERVICE, 0, vec![work]);
@@ -2924,22 +2935,27 @@
     }
 
     #[test]
-    fn send_intent_sender_refuses_by_name_what_it_does_not_serve() {
+    fn send_intent_sender_serves_create_pending_result_and_refuses_unknown_sender() {
         let result = crate::pending_intent::TYPE_ACTIVITY_RESULT;
         let (mut state, binder) = send_state(result, 0, vec![IntentFacts::default()]);
-        for (target, name) in [(binder, "createPendingResult"), (0x1234, "did not create")] {
-            let refused = dispatch(
-                &mut state,
-                "android.app.IActivityManager",
-                &ams_method("sendIntentSender"),
-                &send_args(target, 0, None, 0, None),
-            );
-            match refused {
-                Err(ServiceError::UnsupportedAndroidApi { method, .. }) => {
-                    assert!(method.contains(name), "{method}");
-                }
-                other => panic!("expected a refusal, got {other:?}"),
+        let reply = dispatch_ok(
+            &mut state,
+            "sendIntentSender",
+            &send_args(binder, 0, None, 0, None),
+        );
+        assert_eq!(reply, vec![Value::Int(START_SUCCESS)]);
+        assert_eq!(state.pending_activity_results.len(), 1);
+        let refused = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("sendIntentSender"),
+            &send_args(0x1234, 0, None, 0, None),
+        );
+        match refused {
+            Err(ServiceError::UnsupportedAndroidApi { method, .. }) => {
+                assert!(method.contains("did not create"), "{method}");
             }
+            other => panic!("expected a refusal, got {other:?}"),
         }
     }
 
