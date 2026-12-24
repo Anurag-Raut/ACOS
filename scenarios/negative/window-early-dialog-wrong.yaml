@@ -1,0 +1,27 @@
+version: 1
+name: window-early-dialog-wrong
+description: >-
+  The order in which the windows were added is not the reported window order.
+app: fixtures/build/apps/overlay-stack.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [lifecycle, ui.text]
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 512, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.overlaystack/.MainActivity
+      clear_state: true
+      extras:
+        mode: early-dialog
+  - wait_for:
+      selector: {id: show_dialog}
+      timeout_ms: 5000
+  - assert_windows:
+      order: [application, application, application_overlay, application_overlay]
+      types: [TYPE_APPLICATION, TYPE_BASE_APPLICATION, TYPE_APPLICATION_OVERLAY, TYPE_APPLICATION_OVERLAY]
+  - assert_no_crash: {}

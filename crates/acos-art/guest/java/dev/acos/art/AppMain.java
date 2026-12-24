@@ -1236,6 +1236,10 @@ public final class AppMain {
             token = fieldOf(attrs, "token");
         }
         if (type >= 0) sb.append(",\"type\":").append(type);
+        if (token != null) {
+            sb.append(",\"token\":\"").append(Integer.toHexString(System.identityHashCode(token)))
+              .append('"');
+        }
         // FLAG_NOT_TOUCHABLE (0x10): the same bit the WMS reads.
         sb.append(",\"touch\":").append((flags & 0x10) == 0);
         boolean focus = false;
