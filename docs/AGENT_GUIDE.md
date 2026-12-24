@@ -2243,6 +2243,12 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 
 * **Service modules are opt-in and honest.** A session attaches `core` (the
   service table every app needs) plus whatever `services:`/`--service` names.
+  `system.permissions` accepts only the config keys `grant`, `deny`,
+  `deny_never_ask_again` (arrays of permission names), `system_ui`
+  (`"dialogs"` or `"off"`) and `apk`; an unknown key is refused with
+  `INVALID_ARGUMENT` naming the accepted keys. Its control ops are `grant
+  {permission}`, `deny {permission, never_ask_again?}`, `revoke {permission}`
+  and `state`.
   Launch auto-attaches `system.permissions` (`real`) when the APK manifest
   declares a dangerous permission, `webview` (`real`) when the manifest
   declares `android.software.webview` or its DEX references WebView, and
