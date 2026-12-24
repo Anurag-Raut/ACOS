@@ -1,0 +1,41 @@
+# A window that goes away (a toast, a snackbar window) stores no buffer: the
+# compositor only loses a layer. The picture taken while it showed must not be
+# the baseline of the next action, or an action that changes nothing would
+# "change" the screen.
+#
+# Here the tap after it opens a dialog, so `expect_change` is honest. The
+# negative twin negative-window-vanish-noop taps the plain label instead.
+version: 1
+name: window-vanish
+description: >-
+  Capture a window like a toast, let it vanish, then open a dialog with expect_change.
+app: fixtures/build/apps/feedback-lab.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: off
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: pass
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.feedbacklab/.MainActivity
+      clear_state: true
+  - tap: {selector: {text: {exact: "Show message window"}}, expect_change: true}
+  - capture: {name: message}
+  - wait: {ms: 4000}
+  - assert_log: {tag: FbLab, patterns: ["message_window_gone"], timeout_ms: 5000}
+  - tap: {selector: {text: {exact: "Show scroll dialog"}}, expect_change: true}
+  - assert_no_crash: {}

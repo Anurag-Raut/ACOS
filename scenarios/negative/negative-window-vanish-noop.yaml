@@ -1,0 +1,38 @@
+# NEGATIVE twin of window-vanish: the tap after the window has vanished lands on a
+# plain label. The app does nothing with it, so `expect_change` must fail with
+# ASSERTION_FAILED. It must never pass because the window was in the last picture.
+version: 1
+name: negative-window-vanish-noop
+description: >-
+  Capture a window like a toast, let it vanish, then tap a plain label with expect_change;
+  must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/feedback-lab.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: off
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 512
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.feedbacklab/.MainActivity
+      clear_state: true
+  - tap: {selector: {text: {exact: "Show message window"}}, expect_change: true}
+  - capture: {name: message}
+  - wait: {ms: 4000}
+  - assert_log: {tag: FbLab, patterns: ["message_window_gone"], timeout_ms: 5000}
+  - tap: {selector: {text: {exact: "feedback-lab ready"}}, expect_change: true}

@@ -13,6 +13,8 @@ import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.graphics.drawable.Icon;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.util.Rational;
 import android.view.View;
@@ -27,6 +29,9 @@ import java.util.List;
  * Buttons set stock PictureInPictureParams or enter PiP directly; the state
  * views show isInPictureInPictureMode(), the callback count and the requested
  * params. All observables are logged under tag "AcosPip".
+ *
+ * The long extra "reaction_delay_ms" delays the reaction to a remote action; a
+ * negative value means that the app never reacts.
  */
 public class PipActivity extends Activity {
     private static final String TAG = "AcosPip";
@@ -49,13 +54,27 @@ public class PipActivity extends Activity {
 
     private final BroadcastReceiver actionReceiver = new BroadcastReceiver() {
         @Override
-        public void onReceive(Context context, Intent intent) {
-            actionsFired++;
-            Log.i(TAG, "actionFired action=" + intent.getAction()
-                    + " count=" + actionsFired);
-            updateState();
+        public void onReceive(Context context, final Intent intent) {
+            final String action = intent.getAction();
+            long delayMs = getIntent().getLongExtra("reaction_delay_ms", 0);
+            if (delayMs == 0) {
+                react(action);
+            } else if (delayMs > 0) {
+                new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        react(action);
+                    }
+                }, delayMs);
+            }
         }
     };
+
+    private void react(String action) {
+        actionsFired++;
+        Log.i(TAG, "actionFired action=" + action + " count=" + actionsFired);
+        updateState();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
