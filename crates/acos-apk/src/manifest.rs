@@ -992,7 +992,7 @@ fn parse_component(
         name: fq_name(package, &raw_name),
         authorities,
         exported: bool_attr_resolved(node, "exported", res),
-        launch_mode: attr_string_resolved(node, "launchMode", res),
+        launch_mode: launch_mode_attr(node, res),
         process: attr_string_resolved(node, "process", res),
         permission,
         foreground_service_type: (kind == ComponentKind::Service)
@@ -1177,6 +1177,22 @@ fn init_order_of(node: &XmlNode, res: Option<&ResourceTable>) -> Option<i32> {
             _ => None,
         },
         _ => attr_i32(node, "initOrder"),
+    }
+}
+
+/// `android:launchMode` by name. `aapt2` compiles the enum to its number
+/// (`ActivityInfo.LAUNCH_*`), so an APK carries `2` for `singleTask`.
+fn launch_mode_attr(node: &XmlNode, res: Option<&ResourceTable>) -> Option<String> {
+    const NAMES: [&str; 5] = [
+        "standard",
+        "singleTop",
+        "singleTask",
+        "singleInstance",
+        "singleInstancePerTask",
+    ];
+    match int_attr_resolved(node, "launchMode", res) {
+        Some(mode) => NAMES.get(usize::try_from(mode).ok()?).map(|name| (*name).to_string()),
+        None => attr_string_resolved(node, "launchMode", res),
     }
 }
 
@@ -1932,6 +1948,30 @@ mod tests {
             .expect("alias");
         assert_eq!(alias.kind, ComponentKind::ActivityAlias);
         assert_eq!(alias.target_activity.as_deref(), Some("pkg.First"));
+    }
+
+    #[test]
+    fn a_compiled_launch_mode_number_becomes_its_name() {
+        let mode = |value: TypedValue| {
+            let dom = document(vec![node(
+                "activity",
+                vec![attr("name", TypedValue::String(".A".into())), attr("launchMode", value)],
+                Vec::new(),
+            )]);
+            Manifest::parse(&dom).expect("manifest").activities[0].launch_mode.clone()
+        };
+        for (number, name) in [
+            (0, "standard"),
+            (1, "singleTop"),
+            (2, "singleTask"),
+            (3, "singleInstance"),
+            (4, "singleInstancePerTask"),
+        ] {
+            assert_eq!(mode(TypedValue::IntDec(number)).as_deref(), Some(name));
+            assert_eq!(mode(TypedValue::IntHex(number as u32)).as_deref(), Some(name));
+        }
+        assert_eq!(mode(TypedValue::String("singleTask".into())).as_deref(), Some("singleTask"));
+        assert_eq!(mode(TypedValue::IntDec(9)), None);
     }
 
     #[test]
