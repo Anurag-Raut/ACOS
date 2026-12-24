@@ -417,6 +417,8 @@ pub struct ArtSession {
     /// The pinned PiP snapshot from the most recent tree or screenshot reply.
     /// `None` when that reply carried no `pip` key (nothing pinned).
     last_pip: Option<serde_json::Value>,
+    /// MD5 of the most recent screenshot written for this session.
+    last_screenshot_md5: Option<String>,
     /// G3f1: the raw probe tree of the most recent tree reply, byte-for-byte as
     /// the guest produced it. The launch's content wait hands this back to the
     /// guest as `baseline_tree`, so "the next tree state" is an exact guest-side
@@ -2788,6 +2790,7 @@ impl ArtSession {
             observation_settle: "strict",
             last_tree_settle: None,
             last_pip: None,
+            last_screenshot_md5: None,
             last_tree_json: None,
             first_frame_report: None,
             first_frame_bound: None,
@@ -3238,6 +3241,15 @@ impl ArtSession {
     /// The pinned PiP snapshot from the most recent tree or screenshot reply.
     pub fn last_pip(&self) -> Option<&serde_json::Value> {
         self.last_pip.as_ref()
+    }
+
+    /// MD5 of the most recent screenshot written for this session.
+    pub fn last_screenshot_md5(&self) -> Option<&str> {
+        self.last_screenshot_md5.as_deref()
+    }
+
+    pub fn set_last_screenshot_md5(&mut self, md5: String) {
+        self.last_screenshot_md5 = Some(md5);
     }
 
     /// P1: set the settle mode for the next input command (`fast` navigation or

@@ -580,6 +580,7 @@ acos session text --clear --json                       # clear the focused field
 acos session text --text "Ada" --clear --json          # replace the focused field
 acos session text --from-file secret.txt --json        # never echoed; reports chars + masked
 acos session swipe --direction up --distance 900 --settle content --json
+acos session swipe 540 1800 540 600 --settle content --json  # positional X1 Y1 X2 Y2
 acos session scroll --direction up --distance 900 --settle content --json
 acos session long-press --id longclick --duration-ms 700 --json
 acos session key back --settle content --json          # names or numeric codes (67 = DEL)

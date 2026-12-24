@@ -434,6 +434,10 @@ build_apk covered-screens
 # fixtures/apps/touch-probe/res/layout/main.xml.
 build_apk touch-probe
 
+# feedback-lab is the feedback-check fixture: stdout/stderr, a fading overlay,
+# swipe rows, a scrolling dialog, a screen change and a second Activity.
+build_apk feedback-lab
+
 # keystore-probe is the K5b AndroidKeyStore fixture: fidelity assertions plus
 # the cross-session reach probe. One launcher activity; the mode comes from
 # ACOS_ART_KEYPROBE_MODE (see results/compat/K5.md).

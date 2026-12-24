@@ -859,6 +859,9 @@ artifacts. `{"all": true}` returns the whole in-memory view (subject to the
   `display_size` + `display_origin`: PNG pixels are display pixels shifted by
   `display_origin` (`png_x = display_x - origin.x`), the same offset the input
   channel applies, so a tap by eye is not off by the status bar.
+* `result.same_as_previous` (and `result.screenshot.same_as_previous`) is `true`
+  when this screenshot's frame hash equals the previous screenshot this session
+  wrote. It is `false` on the first screenshot or after any pixel change.
 * The bytes are the launcher's own lossless artifact (60-140 KB for a 1080x2400
   frame), copied — never re-encoded.
 * A placeholder frame (window exists, app content never mounted) has no app
