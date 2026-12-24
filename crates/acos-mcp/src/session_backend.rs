@@ -2907,6 +2907,36 @@ impl SessionBackend {
             .find(|session| session.get("session_id").and_then(Value::as_str) == Some(id.as_str()))
             .cloned();
         if let Some(mut session) = mine {
+            let local = session.clone();
+            if let Some(envelope) =
+                self.forward_session_tool_opts("acos_status", args, Restart::Never)
+            {
+                if let Some(mut result) = envelope.result().cloned() {
+                    if let Some(object) = result.as_object_mut() {
+                        for key in [
+                            "label",
+                            "age_s",
+                            "idle_s",
+                            "idle_ttl_s",
+                            "guest_pid",
+                            "guest_rss_kb",
+                        ] {
+                            if let Some(value) = local.get(key).filter(|value| !value.is_null()) {
+                                object.insert(key.to_string(), value.clone());
+                            }
+                        }
+                        object.insert("sessions".to_string(), Value::Array(sessions));
+                    }
+                    return Envelope::pass(
+                        request_id,
+                        ProtocolBackend::AcosNative,
+                        Fidelity::NativeRuntime,
+                        Metrics::wall_ms(0),
+                    )
+                    .with_session_id(id)
+                    .with_value_result(result);
+                }
+            }
             session["sessions"] = Value::Array(sessions);
             return Envelope::pass(
                 request_id,

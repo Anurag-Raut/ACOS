@@ -370,6 +370,7 @@ pub struct ArtSession {
     /// v0.6.1: capability prompts emitted during the most recent input command
     /// (empty on normal steps; copied verbatim from the launcher reply).
     last_capability_prompts: Vec<serde_json::Value>,
+    unsupported_markers: Vec<serde_json::Value>,
     /// HUMANVIEW1: highest `event_time` already processed by `panel_touch` on
     /// this session. Because `acos serve` handles each Unix socket connection
     /// on its own thread behind `HeldArtSession::session`, a compensating
@@ -2214,6 +2215,7 @@ impl ArtSession {
         for stale in [
             crate::failure::session_exit_path(artifacts),
             out.join("logd-final.jsonl"),
+            out.join("unsupported.jsonl"),
             artifacts.join("logs").join("logcat.txt"),
         ] {
             match std::fs::remove_file(&stale) {
@@ -2778,6 +2780,7 @@ impl ArtSession {
             last_phase: None,
             last_input_settle: None,
             last_capability_prompts: Vec::new(),
+            unsupported_markers: Vec::new(),
             last_panel_touch_event_time: None,
             last_panel_key_event_time: None,
             next_req_id: 1,
@@ -3748,9 +3751,42 @@ impl ArtSession {
     }
 
     /// The display density (dpi).
-    #[allow(dead_code)]
     pub const fn density(&self) -> u32 {
         self.density
+    }
+
+    pub fn artifacts_dir(&self) -> &Path {
+        &self.artifacts
+    }
+
+    pub fn unsupported_calls(&self) -> Vec<serde_json::Value> {
+        let mut calls = Vec::new();
+        if let Ok(text) =
+            std::fs::read_to_string(self.artifacts.join("art-frames").join("unsupported.jsonl"))
+        {
+            for line in text.lines() {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                if value.get("method").is_some() || value.get("call").is_some() {
+                    calls.push(value);
+                }
+            }
+        }
+        if calls.is_empty() {
+            if let Some(doc) = crate::failure::read_session_exit(&self.artifacts) {
+                if let Some(items) = doc.get("unsupported_apis").and_then(serde_json::Value::as_array)
+                {
+                    calls.extend(items.iter().cloned());
+                }
+            }
+        }
+        for marker in &self.unsupported_markers {
+            if !calls.iter().any(|call| call == marker) {
+                calls.push(marker.clone());
+            }
+        }
+        calls
     }
 
     /// Human-readable app label from the APK manifest/resources, if any.
@@ -4306,6 +4342,13 @@ impl ArtSession {
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("acos-art session command failed");
+            if code == "UNSUPPORTED_ANDROID_API" {
+                if let Some(marker) = reply.get("unsupported").filter(|v| v.is_object()) {
+                    if !self.unsupported_markers.iter().any(|seen| seen == marker) {
+                        self.unsupported_markers.push(marker.clone());
+                    }
+                }
+            }
             let mut error =
                 crate::failure::art_error_with_reply(code, message, &artifacts, Some(&reply));
             if let Some(object) = error.details.as_mut().and_then(|d| d.as_object_mut()) {

@@ -4191,6 +4191,80 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn status_reports_display_artifacts_and_unsupported_calls() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fb2_scratch("serve-status-unsupported");
+        let script = dir.join("fake-status-art.sh");
+        let body = r#"#!/bin/sh
+echo '{"ok":true,"cmd":"ready","package":"dev.test","activity":"dev.test/.Main","width":1125,"height":2436,"density":480}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"cmd":"key"'*)
+      echo '{"ok":false,"cmd":"key","code":"UNSUPPORTED_ANDROID_API","error":"refused","unsupported":{"code":"UNSUPPORTED_ANDROID_API","call":"android.view.Fake#refuse","detail":"not implemented"}}'
+      ;;
+    *'"cmd":"close"'*)
+      echo '{"ok":true,"cmd":"close"}'
+      exit 0
+      ;;
+    *)
+      echo '{"ok":false,"code":"BAD_REQUEST","error":"unexpected"}'
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+
+        let mut fresh = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let initial = status_value(&fresh);
+        assert_eq!(initial["unsupported"], json!([]), "{initial}");
+        assert_eq!(
+            initial["display"],
+            json!({"width": 1125, "height": 2436, "density": 480}),
+            "{initial}"
+        );
+        assert_eq!(
+            initial["artifacts_dir"],
+            json!(std::fs::canonicalize(&dir).unwrap().display().to_string()),
+            "{initial}"
+        );
+        fresh.close().expect("close");
+
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let error = session.key("back").expect_err("unsupported key must fail");
+        assert_eq!(error.code(), ErrorCode::UnsupportedAndroidApi);
+        let status = status_value(&session);
+        let calls = status["unsupported"].as_array().expect("unsupported array");
+        assert_eq!(calls.len(), 1, "{status}");
+        assert_eq!(calls[0]["call"], json!("android.view.Fake#refuse"));
+        session.close().expect("close");
+
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut with_log = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let log = dir.join("art-frames").join("unsupported.jsonl");
+        std::fs::write(
+            &log,
+            "{\"kind\":\"UNSUPPORTED_ANDROID_API\",\"descriptor\":\"android.os.IFake\",\"code\":7,\"method\":\"refuse\",\"error\":\"UNSUPPORTED_ANDROID_API\",\"message\":\"not implemented\"}\n",
+        )
+        .unwrap();
+        let status = status_value(&with_log);
+        assert_eq!(status["unsupported"][0]["method"], json!("refuse"), "{status}");
+        assert!(with_log.key("back").is_err());
+        let status = status_value(&with_log);
+        assert_eq!(status["unsupported"].as_array().unwrap().len(), 2, "{status}");
+        with_log.close().expect("close");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
 fn repo_root_for_test() -> std::path::PathBuf {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

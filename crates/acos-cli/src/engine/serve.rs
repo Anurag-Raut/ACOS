@@ -2847,6 +2847,24 @@ fn guest_exit_envelope_at(
     if let Some(crash) = crate::failure::crash_record(&details["session_exit"]) {
         details["crash"] = crash;
     }
+    let unsupported_calls = session.unsupported_calls();
+    if !unsupported_calls.is_empty() {
+        let unsupported = Value::Array(unsupported_calls);
+        let existing = details
+            .get("session_exit")
+            .and_then(|facts| facts.get("unsupported_apis"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if existing.is_empty() {
+            if details["session_exit"].is_null() {
+                details["session_exit"] = json!({"unsupported_apis": unsupported.clone()});
+            } else if let Some(object) = details["session_exit"].as_object_mut() {
+                object.insert("unsupported_apis".to_string(), unsupported.clone());
+            }
+            details["unsupported_apis"] = unsupported;
+        }
+    }
     if let Some(doc) = exit_doc.as_ref() {
         if let Some(error_logs) = doc
             .get("error_logs")
@@ -6055,12 +6073,20 @@ fn keep_log_record(
 
 fn status_value(session: &ArtSession) -> Value {
     let finished = session.task_finished();
+    let artifacts_dir = std::fs::canonicalize(session.artifacts_dir())
+        .unwrap_or_else(|_| session.artifacts_dir().to_path_buf());
     let mut status = json!({
         "launched": !finished,
         "package": session.package(),
         "activity": session.activity(),
         "guest_pid": session.guest_pid(),
         "apk": session.apk_path().display().to_string(),
+        "artifacts_dir": artifacts_dir.display().to_string(),
+        "display": {
+            "width": session.width(),
+            "height": session.height(),
+            "density": session.density(),
+        },
         "stage_reached": "first_frame",
         "published_frames": session.frame_info().map(|f| f.0).unwrap_or(0),
         "live": true,
@@ -6074,7 +6100,7 @@ fn status_value(session: &ArtSession) -> Value {
             "type_text": true, "key": true, "reset": true, "logs": true,
             "assert": true, "swipe": true, "environment": true,
         },
-        "unsupported": [],
+        "unsupported": session.unsupported_calls(),
     });
     if finished {
         status["reason"] = json!("task_finished");

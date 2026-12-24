@@ -832,6 +832,39 @@ pub fn art_error_with_reply(
             }
         }
     }
+    let reply_unsupported = reply.and_then(|reply| {
+        let mut items = Vec::new();
+        if let Some(marker) = reply.get("unsupported").filter(|value| value.is_object()) {
+            items.push(marker.clone());
+        }
+        if let Some(list) = reply.get("unsupported_apis").and_then(Value::as_array) {
+            for item in list {
+                if !items.contains(item) {
+                    items.push(item.clone());
+                }
+            }
+        }
+        (!items.is_empty()).then_some(Value::Array(items))
+    });
+    if let Some(unsupported) = reply_unsupported {
+        if details["session_exit"].is_null() {
+            details["session_exit"] = json!({"unsupported_apis": unsupported});
+        } else if let Some(object) = details["session_exit"].as_object_mut() {
+            let mut existing = object
+                .get("unsupported_apis")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(items) = unsupported.as_array() {
+                for item in items {
+                    if !existing.contains(item) {
+                        existing.push(item.clone());
+                    }
+                }
+            }
+            object.insert("unsupported_apis".to_string(), Value::Array(existing));
+        }
+    }
     if let Some(crash) = crash {
         details["crash"] = crash;
     }
@@ -1041,6 +1074,37 @@ mod tests {
             &dir,
         );
         assert!(!generic.hint.contains("no other apps"), "{}", generic.hint);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsupported_api_crash_fills_session_exit_unsupported_apis() {
+        let dir = std::env::temp_dir().join(format!("acos-failure-unsupported-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reply = json!({
+            "ok": false,
+            "cmd": "key",
+            "code": "UNSUPPORTED_ANDROID_API",
+            "error": "the app called an unimplemented API",
+            "unsupported": {
+                "code": "UNSUPPORTED_ANDROID_API",
+                "call": "android.view.Fake#refuse",
+                "detail": "not implemented"
+            }
+        });
+        let error = art_error_with_reply(
+            "UNSUPPORTED_ANDROID_API",
+            "the app called an unimplemented API",
+            &dir,
+            Some(&reply),
+        );
+        assert_eq!(error.code, ErrorCode::UnsupportedAndroidApi);
+        let details = error.details.as_ref().expect("details");
+        assert_eq!(
+            details["session_exit"]["unsupported_apis"][0]["call"],
+            json!("android.view.Fake#refuse"),
+            "{details}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
