@@ -1123,6 +1123,18 @@ pub struct SessionSwipeArgs {
     /// Finger-up Y coordinate.
     #[arg(long)]
     pub to_y: Option<i32>,
+    /// Finger-down X coordinate (positional form).
+    #[arg(value_name = "X1")]
+    pub pos_from_x: Option<i32>,
+    /// Finger-down Y coordinate (positional form).
+    #[arg(value_name = "Y1")]
+    pub pos_from_y: Option<i32>,
+    /// Finger-up X coordinate (positional form).
+    #[arg(value_name = "X2")]
+    pub pos_to_x: Option<i32>,
+    /// Finger-up Y coordinate (positional form).
+    #[arg(value_name = "Y2")]
+    pub pos_to_y: Option<i32>,
     /// Gesture direction (`up`, `down`, `left`, `right`).
     #[arg(long)]
     pub direction: Option<String>,
@@ -1540,15 +1552,50 @@ fn session_long_press(args: SessionLongPressArgs) -> ExitCode {
 }
 
 fn build_session_swipe_args(args: &SessionSwipeArgs) -> Result<Value, (&'static str, String)> {
-    let from_any = args.from_x.is_some() || args.from_y.is_some();
-    let to_any = args.to_x.is_some() || args.to_y.is_some();
-    if from_any && (args.from_x.is_none() || args.from_y.is_none()) {
+    let positional = [
+        args.pos_from_x,
+        args.pos_from_y,
+        args.pos_to_x,
+        args.pos_to_y,
+    ];
+    let positional_any = positional.iter().any(Option::is_some);
+    let positional_all = positional.iter().all(Option::is_some);
+    let flagged_any = args.from_x.is_some()
+        || args.from_y.is_some()
+        || args.to_x.is_some()
+        || args.to_y.is_some();
+    if positional_any && !positional_all {
+        return Err((
+            "coordinates",
+            "`session swipe` needs all four positional coordinates X1 Y1 X2 Y2".to_string(),
+        ));
+    }
+    if positional_any && flagged_any {
+        return Err((
+            "coordinates",
+            "`session swipe` takes either positional X1 Y1 X2 Y2 or --from-x/--from-y/--to-x/--to-y, not both"
+                .to_string(),
+        ));
+    }
+    let (from_x, from_y, to_x, to_y) = if positional_all {
+        (
+            args.pos_from_x,
+            args.pos_from_y,
+            args.pos_to_x,
+            args.pos_to_y,
+        )
+    } else {
+        (args.from_x, args.from_y, args.to_x, args.to_y)
+    };
+    let from_any = from_x.is_some() || from_y.is_some();
+    let to_any = to_x.is_some() || to_y.is_some();
+    if from_any && (from_x.is_none() || from_y.is_none()) {
         return Err((
             "from",
             "`session swipe` needs both `--from-x` and `--from-y`".to_string(),
         ));
     }
-    if to_any && (args.to_x.is_none() || args.to_y.is_none()) {
+    if to_any && (to_x.is_none() || to_y.is_none()) {
         return Err((
             "to",
             "`session swipe` needs both `--to-x` and `--to-y`".to_string(),
@@ -1564,10 +1611,10 @@ fn build_session_swipe_args(args: &SessionSwipeArgs) -> Result<Value, (&'static 
     if let Some(duration_ms) = args.duration_ms {
         daemon_args["duration_ms"] = json!(duration_ms);
     }
-    if let (Some(x), Some(y)) = (args.from_x, args.from_y) {
+    if let (Some(x), Some(y)) = (from_x, from_y) {
         daemon_args["from"] = json!({"x": x, "y": y});
     }
-    if let (Some(x), Some(y)) = (args.to_x, args.to_y) {
+    if let (Some(x), Some(y)) = (to_x, to_y) {
         daemon_args["to"] = json!({"x": x, "y": y});
     }
     if let Some(direction) = &args.direction {
@@ -2808,6 +2855,10 @@ mod tests {
             from_y: from.1,
             to_x: to.0,
             to_y: to.1,
+            pos_from_x: None,
+            pos_from_y: None,
+            pos_to_x: None,
+            pos_to_y: None,
             direction: Some("up".to_string()),
             distance: None,
             duration_ms,
@@ -2835,6 +2886,32 @@ mod tests {
         assert_eq!(build_session_swipe_args(&from_without_to).unwrap_err().0, "to");
         let to_without_from = make((None, None), (Some(10), Some(20)), Some(200), false);
         assert_eq!(build_session_swipe_args(&to_without_from).unwrap_err().0, "from");
+
+        let mut positional = make((None, None), (None, None), None, false);
+        positional.direction = None;
+        positional.pos_from_x = Some(10);
+        positional.pos_from_y = Some(20);
+        positional.pos_to_x = Some(30);
+        positional.pos_to_y = Some(40);
+        let payload = build_session_swipe_args(&positional).expect("positional points");
+        assert_eq!(payload["from"], json!({"x": 10, "y": 20}));
+        assert_eq!(payload["to"], json!({"x": 30, "y": 40}));
+
+        let mut partial_positional = make((None, None), (None, None), None, false);
+        partial_positional.pos_from_x = Some(10);
+        partial_positional.pos_from_y = Some(20);
+        let error = build_session_swipe_args(&partial_positional).unwrap_err();
+        assert_eq!(error.0, "coordinates");
+        assert!(error.1.contains("X1 Y1 X2 Y2"), "{}", error.1);
+
+        let mut mixed = make((Some(1), Some(2)), (Some(3), Some(4)), None, false);
+        mixed.pos_from_x = Some(10);
+        mixed.pos_from_y = Some(20);
+        mixed.pos_to_x = Some(30);
+        mixed.pos_to_y = Some(40);
+        let error = build_session_swipe_args(&mixed).unwrap_err();
+        assert_eq!(error.0, "coordinates");
+        assert!(error.1.contains("not both"), "{}", error.1);
     }
 
     #[test]
