@@ -884,7 +884,8 @@ built once per Host with NDK `clang++` and cached by content hash.
 A Session has no speaker, no microphone and no audio effect library.
 `AudioRecord.getMinBufferSize` answers `ERROR_BAD_VALUE`; `Equalizer` and the
 other `AudioEffect` classes are refused and listed as
-`IAudioFlingerService.createEffect`.
+`IAudioFlingerService.createEffect`. An app can treat this refusal as a failed
+output: VLC creates a `DynamicsProcessing` effect and then plays video without sound.
 
 `real` runs the stock API-34 software codecs and extractors **inside the Guest
 App Process**: a small bridge library (`libacos_media.so`) answers the codec

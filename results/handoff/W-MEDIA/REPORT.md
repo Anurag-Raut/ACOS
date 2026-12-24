@@ -13,7 +13,7 @@ Branch: `v0110/media-first-use`, merged with `v0110/integration` at `aec711df2`.
 | `IAudioService.setMode` | pass live, with the module attached and with it off |
 | Volume keys with `media.session` off | pass live |
 | Cost when unused | no measurable difference (table below) |
-| Known limits | effects, microphone, `MediaRouter2`, VLC sound |
+| Known limits | effects (so VLC has no sound), microphone, `MediaRouter2` |
 
 ## Design
 
@@ -181,12 +181,35 @@ Changed assertions:
 
 ## What remains
 
-- **VLC sound.** The picture plays, but VLC gives no samples to its `AudioTrack`. Its writer thread waits on an empty queue inside `libvlc`. The cause is not found.
-- **VLC, second video while the first one plays.** VLC then starts its decoder again and again. The cause is not found.
-- **Element Classic** starts `MainActivity` and `OnboardingActivity` in an endless loop, and stops before the first live frame. This belongs to the `v0110/start-flags` branch.
+- **VLC sound** needs the `DynamicsProcessing` effect. See "VLC follow-up".
+- **Element Classic** no longer loops on the current integration branch. It opens `OnboardingActivity` once.
 - **`MediaRouter2`** and the volume of a global route are refused by name.
 - **Effects and the microphone** are refused by name.
-- **A stopped Session can hang.** Six Session Controllers of VLC Sessions did not exit fully after a stop signal or a destroy. A last thread (`acos-live-view`, `shared-storage` or the main program) waited in the kernel for an answer of the shared storage mount, which the same process serves. An abort of the FUSE connection (`/sys/fs/fuse/connections/<n>/abort`) ended all six. The cause is not found. It belongs to the shared storage work.
+- **A stopped Session could hang.** Fixed on `v0110/session-exit`. See `../W-STORAGE/REPORT.md`, "Sessions that did not exit".
+
+## VLC follow-up (`v0110/session-exit`)
+
+| Item | Cause | Result |
+|---|---|---|
+| Second video while the first one plays | ACOS lost `android:launchMode` of every compiled APK | fixed, pass live |
+| No sound | ACOS refuses the `DynamicsProcessing` audio effect | cause proven, not fixed: it is a new feature |
+
+**Second video.** `aapt2` compiles `launchMode` to a number, so an APK carries `2` and not `singleTask`. The parser gave the text `2`, and `launch_mode_code` knows only names. Every activity thus ran as `standard`. VLC got a second `VideoPlayerActivity` above the live one. The two instances stopped the playback of each other, and VLC started again every 0.27 s. `Manifest` now gives the name for the number. The fix covers all apps with `singleTop`, `singleTask` or `singleInstance`. Live: five more videos opened during playback gave one `VideoPlayerActivity`, five `onNewIntent` calls, six decoder starts for six videos, and a steady 25 frames per second. Before, the decoder started again without end.
+
+**No sound.** The chain is: VLC creates `DynamicsProcessing` for its volume. `IAudioFlingerService.createEffect` refuses it, because the Session has no effect library. The constructor throws. VLC treats an exception in its audio output as fatal and sets its error flag. Each later sound block is then dropped without a log line. Proof: a debugger cleared only this flag in the live process. VLC then wrote 518,382 frames at -25.1 dB with 0 underruns.
+
+The image has no effect library (only `audio_effects.xml`), and the local AOSP checkout has no `frameworks/av`. The options are:
+
+| Option | Work | Good | Bad |
+|---|---|---|---|
+| A. `DynamicsProcessing` as a control-only effect: descriptor, `IEffect` binder, parameters are kept and given back, and the module status says `processed: false` | about 300 to 400 lines, one fixture, two scenarios | VLC has sound; small; no DSP | the measured level is the level before the effect; needs a decision that this is honest |
+| B. A, and the null sink applies the input gain to the measured level | A and about 100 lines | the level follows the volume boost of VLC | the compressor and limiter bands are still not processed |
+| C. The stock effect library in the guest | a bionic build of `frameworks/av` effects, some days | real DSP, all standard effects | a new binary, cost in memory and CPU |
+| D. No change | none | the refusal stays | VLC has no sound |
+
+The recommendation is A, with the other effects still refused by name.
+
+Not found to be a cause: the resampler (48 kHz sound had the same result), `IAudioFlingerService` 21, `IAudioPolicyService` 3 and `IAudioService.playerEvent`.
 
 ## Risks
 
