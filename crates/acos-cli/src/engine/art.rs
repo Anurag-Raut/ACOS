@@ -1005,6 +1005,7 @@ pub(crate) struct CapturedFrame {
     pub previous_seq: u64,
     pub captured_at: String,
     pub md5: String,
+    pub app_pixels: String,
     pub path: PathBuf,
     /// Size of the artifact on disk, in bytes.
     pub bytes: u64,
@@ -1021,17 +1022,27 @@ struct DiffBaseline {
 
 #[derive(Clone)]
 struct InputBaseline {
-    md5: String,
+    app_pixels: String,
     tree_signature: u64,
     content_signature: u64,
 }
 
 fn input_baseline_from_frame(frame: &CachedFrame) -> InputBaseline {
     InputBaseline {
-        md5: frame.md5.clone(),
+        app_pixels: frame.app_pixels.clone(),
         tree_signature: frame.signature,
         content_signature: frame.content_signature,
     }
+}
+
+/// What "the pixels changed" compares: the launcher's `app_pixels` while the
+/// opt-in status strip is on (its clock alone changes `md5`), else `md5`.
+fn app_pixels(reply: &serde_json::Value, md5: &str) -> String {
+    reply
+        .get("app_pixels")
+        .and_then(|value| value.as_str())
+        .unwrap_or(md5)
+        .to_string()
 }
 
 #[derive(Clone)]
@@ -1042,6 +1053,8 @@ struct CachedFrame {
     /// Producer frame number the reply carried.
     frame_number: Option<u64>,
     md5: String,
+    /// Identity of the pixels without the status strip (see [`app_pixels`]).
+    app_pixels: String,
     /// The PNG of this traversal as an artifact reference (never its bytes).
     png: Option<FrameArtifact>,
     tree: UiTree,
@@ -1416,7 +1429,7 @@ impl FirstFrameReport {
 struct FrameIdentity {
     seq: Option<u64>,
     frame_number: Option<u64>,
-    md5: Option<String>,
+    app_pixels: Option<String>,
 }
 
 /// FB2c: what the frame did while the launch's content wait ran.
@@ -1443,7 +1456,7 @@ fn frame_identity(frame: Option<&CachedFrame>) -> FrameIdentity {
         Some(frame) => FrameIdentity {
             seq: Some(frame.seq),
             frame_number: frame.frame_number,
-            md5: (!frame.md5.is_empty()).then(|| frame.md5.clone()),
+            app_pixels: (!frame.app_pixels.is_empty()).then(|| frame.app_pixels.clone()),
         },
         None => FrameIdentity::default(),
     }
@@ -1463,8 +1476,8 @@ fn frame_evidence(
         (Some(before), Some(after)) => after > before,
         _ => false,
     };
-    let pixels_compared = baseline.md5.is_some() && current.md5.is_some();
-    let pixels_changed = match (&baseline.md5, &current.md5) {
+    let pixels_compared = baseline.app_pixels.is_some() && current.app_pixels.is_some();
+    let pixels_changed = match (&baseline.app_pixels, &current.app_pixels) {
         (Some(before), Some(after)) => before != after,
         _ => false,
     };
@@ -1708,7 +1721,7 @@ fn state_changed(mode: &str, baseline: Option<&InputBaseline>, current: Option<&
     };
     match mode {
         "content" => frame.content_signature != baseline.content_signature,
-        _ => frame.md5 != baseline.md5 && frame.signature != baseline.tree_signature,
+        _ => frame.app_pixels != baseline.app_pixels && frame.signature != baseline.tree_signature,
     }
 }
 
@@ -4722,7 +4735,7 @@ impl ArtSession {
         let mut polls = 0u64;
         let mut last_hash = baseline
             .as_ref()
-            .map(|b| (b.md5.clone(), b.tree_signature, b.content_signature));
+            .map(|b| (b.app_pixels.clone(), b.tree_signature, b.content_signature));
         let mut visual_change = false;
         let mut budget_hit = false;
         loop {
@@ -4733,7 +4746,7 @@ impl ArtSession {
                 (
                     cached.seq,
                     (
-                        cached.md5.clone(),
+                        cached.app_pixels.clone(),
                         cached.signature,
                         cached.content_signature,
                     ),
@@ -4892,6 +4905,7 @@ impl ArtSession {
                     if let Some(artifact) = png {
                         cached.png = Some(artifact);
                         if !md5.is_empty() {
+                            cached.app_pixels = app_pixels(reply, &md5);
                             cached.md5 = md5;
                         }
                         cached.captured_at_ms = now_unix_ms();
@@ -4929,6 +4943,7 @@ impl ArtSession {
             seq,
             buffer_generation,
             frame_number,
+            app_pixels: app_pixels(reply, &md5),
             md5,
             png,
             tree,
@@ -5026,6 +5041,7 @@ impl ArtSession {
             frame_seq: seq,
             previous_seq: previous,
             captured_at: rfc3339(captured_at_ms),
+            app_pixels: app_pixels(&reply, &md5),
             md5,
             path,
             bytes,
@@ -6256,6 +6272,26 @@ impl ArtSession {
         Ok(tree)
     }
 
+    /// Read the tree (and the pixels) of a launch again with the launch's own
+    /// settle rule, so the reply describes the screen as it is now.
+    pub(crate) fn reread_launch_tree(
+        &mut self,
+        settle: &str,
+        pixels: bool,
+    ) -> Result<UiTree, BackendError> {
+        if settle == "content" {
+            self.content_settle()?;
+        } else {
+            self.request_tree_with(settle, pixels)?;
+        }
+        let tree = self.require_cached_tree()?;
+        self.first_frame_report = self
+            .first_frame_report
+            .take()
+            .map(|report| report.describes_tree(&tree));
+        Ok(tree)
+    }
+
     /// FB2c: the frame identity the placeholder verdict compares.
     ///
     /// The tree's own identity (`frame_number`/`frame_seq`) is always available;
@@ -6266,10 +6302,10 @@ impl ArtSession {
     /// path where the verdict is genuinely in doubt.
     fn verdict_identity(&mut self, tree: &UiTree) -> FrameIdentity {
         let mut identity = frame_identity(self.cached.as_ref());
-        if first_frame_is_bare_skeleton(tree) && identity.md5.is_none() {
+        if first_frame_is_bare_skeleton(tree) && identity.app_pixels.is_none() {
             if let Ok(captured) = self.capture_frame() {
-                if !captured.md5.is_empty() {
-                    identity.md5 = Some(captured.md5.clone());
+                if !captured.app_pixels.is_empty() {
+                    identity.app_pixels = Some(captured.app_pixels.clone());
                 }
             }
         }

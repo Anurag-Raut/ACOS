@@ -3102,6 +3102,75 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The app shows "Second" while the launch waits. The reply is about the
+    /// screen at the end of the wait, on a fresh, a reused and a replaced guest.
+    #[test]
+    fn a_stable_for_launch_answers_with_the_screen_at_its_end() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fb2_scratch("serve-stable-for");
+        let script = dir.join("fake-acos-art-stable.sh");
+        let node = |text: &str| {
+            format!(
+                r#"{{"class":"android.widget.TextView","text":"{text}","bounds":"[0,0][100,100]","visible":true,"window":"main"}}"#
+            )
+        };
+        let reply = |seq: u32, text: &str| {
+            format!(
+                r#"{{"ok":true,"cmd":"tree","frame_seq":{seq},"probe_seq":{seq},"pixels":false,"settle":{{"mode":"strict","settled":true,"bound":"strict-event"}},"tree":{{"nodes":[{}]}}}}"#,
+                node(text)
+            )
+        };
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 echo '{}'\n\
+                 start=$(date +%s%N)\n\
+                 while IFS= read -r line; do\n\
+                   case \"$line\" in\n\
+                     *'\"cmd\":\"tree\"'*)\n\
+                       if [ $(( $(date +%s%N) - start )) -lt 200000000 ]; then echo '{}'; else echo '{}'; fi ;;\n\
+                     *'\"cmd\":\"close\"'*) echo '{}'; exit 0 ;;\n\
+                     *) echo '{}' ;;\n\
+                   esac\n\
+                 done\n",
+                r#"{"ok":true,"cmd":"ready","package":"dev.test","activity":"dev.test/.Main","width":1080,"height":2400,"density":420}"#,
+                reply(1, "First"),
+                reply(2, "Second"),
+                r#"{"ok":true,"cmd":"close"}"#,
+                r#"{"ok":false,"code":"UNSUPPORTED_ANDROID_API","error":"unsupported"}"#,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let engine = test_serve_engine(dir.join("art-sessions"));
+        let ctx = test_call_ctx(&dir);
+        let launch = |id: &str, extra: Value| {
+            let mut args = json!({
+                "base": {"request_id": "r1", "session_id": id}, "apk": apk, "pixels": false,
+            });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let reply = engine.call("acos_launch", &args, &ctx);
+            assert!(reply.ok(), "{reply:?}");
+            reply.result().unwrap()["tree"].to_string()
+        };
+        assert!(launch("s_plain", json!({})).contains("First"));
+        assert!(launch("s_stable", json!({"stable_for_ms": 400})).contains("Second"));
+        assert!(launch("s_plain", json!({"stable_for_ms": 400})).contains("Second"));
+        assert!(launch("s_plain", json!({"replace": true, "stable_for_ms": 400}))
+            .contains("Second"));
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn status_reports_task_finished_after_the_last_window_is_gone() {
         use std::os::unix::fs::PermissionsExt;

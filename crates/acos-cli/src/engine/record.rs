@@ -226,8 +226,10 @@ fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
-fn dropped_between(previous_seq: u64, next_seq: u64) -> u64 {
-    next_seq.saturating_sub(previous_seq.saturating_add(1))
+/// Stored buffers between two recorded frames that no recorded frame shows. The
+/// stream `seq` also counts pictures that changed with no new buffer.
+fn dropped_between(previous_generation: u64, next_generation: u64) -> u64 {
+    next_generation.saturating_sub(previous_generation.saturating_add(1))
 }
 
 fn limit_reason(
@@ -864,6 +866,7 @@ impl RecordingJob {
         let mut dropped: u64 = 0;
         let mut bytes_written: u64 = 0;
         let mut last_seq: Option<u64> = None;
+        let mut last_generation: Option<u64> = None;
         let mut width: u32 = 0;
         let mut height: u32 = 0;
         let mut stop_reason = "stream_closed";
@@ -1011,9 +1014,14 @@ impl RecordingJob {
                 height: frame_h,
                 secure,
             });
-            if let Some(previous) = last_seq {
-                dropped += dropped_between(previous, seq);
+            let generation = header
+                .get("generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(seq);
+            if let Some(previous) = last_generation {
+                dropped += dropped_between(previous, generation);
             }
+            last_generation = Some(generation);
             last_seq = Some(seq);
             width = frame_w;
             height = frame_h;
@@ -1139,7 +1147,7 @@ impl RecordingJob {
             "frames": frames.iter().map(FrameEntry::to_json).collect::<Vec<_>>(),
             "frame_count": frame_count,
             "dropped": dropped,
-            "dropped_note": "observed C1 frame_seq gaps between recorded frames; drops after the last received frame are not observable from the stream",
+            "dropped_note": "observed C1 buffer generation gaps between recorded frames; drops after the last received frame are not observable from the stream",
             "fps": fps,
             "actual_fps": fps,
             "variable_frame_rate": true,

@@ -345,7 +345,171 @@ fn a_cached_baseline_is_captured_again_when_c1_moved_on() {
         .capture_latest()
         .map(|frame| frame.pixel_hash);
     assert_eq!(second, expected);
-    assert_eq!(cache.map(|(generation, _)| generation), Some(second_gen));
+    assert_eq!(
+        cache.map(|(revision, _)| revision),
+        Some(composite_revision(&s.live))
+    );
+}
+
+/// A toast that vanishes stores no buffer. The picture from before must not be
+/// the baseline of the next action, or a no-op tap would "change" the screen.
+#[test]
+fn a_window_that_vanished_is_not_in_the_next_baseline() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    s.first_screen(app);
+    let mut cache = None;
+    let (plain, _, _, _) = action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    let mut toast = s.open_type(app, "Toast", 2005);
+    s.draw_with_color(&mut toast, [200, 10, 10, 255]);
+    let (shown, _, _, stores) =
+        action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    assert_ne!(shown, plain);
+
+    s.close(&toast);
+    let (fast, _, _, _) = action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Fast);
+    assert_eq!(fast, None, "fast takes no capture, so it knows no hash");
+    let (after, _, _, stores_after) =
+        action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    assert_eq!(stores_after, stores, "no buffer was stored");
+    assert_eq!(after, plain);
+    assert_eq!(pixels_changed_since(&s.live, after), Some(false));
+}
+
+#[test]
+fn the_live_view_shows_a_window_that_vanished_and_skips_an_unmoved_screen() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    s.first_screen(app);
+    let mut toast = s.open_type(app, "Toast", 2005);
+    s.draw_with_color(&mut toast, [200, 10, 10, 255]);
+    let source = live_view_source(
+        Arc::clone(&s.live.compositor),
+        Arc::new(std::sync::OnceLock::new()),
+    );
+    let shown = source().expect("the first picture");
+    assert!(source().is_none(), "nothing moved");
+    s.close(&toast);
+    let gone = source().expect("the picture without the toast");
+    assert!(gone.seq > shown.seq);
+    assert_eq!(gone.generation, shown.generation, "no buffer was stored");
+    assert_ne!(gone.rgba, shown.rgba);
+}
+
+#[test]
+fn an_unmoved_screen_keeps_the_captured_baseline() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    s.first_screen(app);
+    let mut cache = Some((composite_revision(&s.live), 42));
+    for mode in BOTH {
+        let (hash, _, _, _) = action_baseline(&s.live, &s.probes, &mut cache, mode);
+        assert_eq!(hash, Some(42), "no new capture: {}", mode.as_str());
+    }
+}
+
+fn pip_rule(goal: PipGoal, pinned: &Window) -> PipRule {
+    PipRule {
+        pinned: 0,
+        windows: vec![pinned.id],
+        goal,
+        mode: SettleMode::Strict,
+        walk_floor_ns: acos_services::display_events::now_ns(),
+        publish_ms: host_ms(),
+        min_seq: 0,
+        removed: false,
+    }
+}
+
+impl Scene {
+    fn settle_pip(&mut self, rule: PipRule) -> PipSettle {
+        settle_host_pip(
+            &self.live,
+            &self.probes,
+            &mut self.child,
+            &mut SettleContext {
+                guest_stdin: &mut None,
+                secondary: &mut self.pool,
+                pending_spawns: None,
+            },
+            rule,
+            Instant::now() + Duration::from_millis(120),
+        )
+        .unwrap_or_else(|status| panic!("the guest did not run: {status}"))
+    }
+}
+
+#[test]
+fn a_pip_action_is_not_settled_before_the_app_reacts() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let mut cache = None;
+    let (before, _, _, _) = action_baseline(&s.live, &s.probes, &mut cache, SettleMode::Strict);
+    std::thread::sleep(Duration::from_millis(3));
+    let rule = pip_rule(PipGoal::Reaction, &a);
+    s.sample(0, "a", &[&a]);
+    let early = s.settle_pip(rule);
+    assert_eq!(early.reason.as_deref(), Some("no-draw-after-action"));
+
+    let rule = pip_rule(PipGoal::Reaction, &a);
+    std::thread::sleep(Duration::from_millis(3));
+    s.draw_with_color(&mut a, [200, 10, 10, 255]);
+    s.sample(0, "late", &[&a]);
+    let late = s.settle_pip(rule);
+    assert_eq!(late.reason, None);
+    assert_eq!(late.sample.expect("a tree").tree["nodes"][0]["id"], "late");
+    assert_ne!(late.frame.map(|frame| frame.change_hash), before);
+}
+
+#[test]
+fn a_host_only_pip_gesture_binds_a_real_frame_with_no_draw() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let mut a = s.first_screen(app);
+    let rule = pip_rule(PipGoal::Frame, &a);
+    let stale = s.settle_pip(rule);
+    assert_eq!(
+        stale.reason.as_deref(),
+        Some("probe-floor"),
+        "a tree from before the gesture"
+    );
+
+    let rule = pip_rule(PipGoal::Frame, &a);
+    a.pending = true;
+    s.sample(0, "a", &[&a]);
+    let behind = s.settle_pip(rule);
+    assert_eq!(behind.reason.as_deref(), Some(WINDOW_FRAME_BEHIND));
+
+    let rule = pip_rule(PipGoal::Frame, &a);
+    a.pending = false;
+    s.sample(0, "a", &[&a]);
+    let bound = s.settle_pip(rule);
+    assert_eq!(bound.reason, None);
+    assert!(bound.frame.is_some() && bound.sample.is_some());
+}
+
+#[test]
+fn a_pip_close_settles_on_the_screen_below_the_removed_window() {
+    let mut s = Scene::new();
+    let app = s.session(0);
+    let below = s.first_screen(app);
+    let mut pinned = s.open(app, "P");
+    s.draw(&mut pinned);
+    s.sample(0, "both", &[&below, &pinned]);
+
+    let rule = pip_rule(PipGoal::Removed, &pinned);
+    s.sample(0, "both", &[&below, &pinned]);
+    let early = s.settle_pip(rule);
+    assert_eq!(early.reason.as_deref(), Some("window-not-removed"));
+
+    s.close(&pinned);
+    let mut rule = pip_rule(PipGoal::Removed, &pinned);
+    rule.removed = true;
+    s.sample(0, "below", &[&below]);
+    let closed = s.settle_pip(rule);
+    assert_eq!(closed.reason, None);
+    assert_eq!(closed.sample.expect("a tree").tree["nodes"][0]["id"], "below");
 }
 
 #[test]

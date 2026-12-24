@@ -6531,11 +6531,24 @@ fn read_bound<T>(
     sample: &ProbeSample,
     read: impl FnOnce(&acos_services::surface_client::SurfaceState) -> T,
 ) -> (Option<&'static str>, T) {
+    let foreground = || {
+        live.top_process
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    read_bound_of(live, sample, foreground, read)
+}
+
+/// [`read_bound`] for a sample of the process that `foreground` names, which is
+/// read under the locks.
+fn read_bound_of<T>(
+    live: &acos_services::registry::LiveHandles,
+    sample: &ProbeSample,
+    foreground: impl FnOnce() -> u32,
+    read: impl FnOnce(&acos_services::surface_client::SurfaceState) -> T,
+) -> (Option<&'static str>, T) {
     let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
     let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-    let foreground = live
-        .top_process
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let foreground = foreground();
     let block = match &sample.windows {
         Some(windows) => {
             acos_services::window_bind::tree_bind_block(windows, foreground, &wms, &state)
@@ -7162,7 +7175,9 @@ struct Capture {
     height: u32,
     md5: String,
     pixels_fnv1a: u64,
-    pixel_hash: u128,
+    baseline: CaptureBaseline,
+    /// The status strip is in the picture, so `md5` changes with its clock.
+    strip: bool,
     non_zero_pixels: usize,
     path: PathBuf,
     bytes: usize,
@@ -7170,7 +7185,7 @@ struct Capture {
 
 impl Capture {
     fn fields(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut fields = serde_json::json!({
             "frame_seq": self.seq,
             "md5": self.md5,
             "png": self.path.display().to_string(),
@@ -7187,7 +7202,11 @@ impl Capture {
             "png_bytes": self.bytes,
             "pixels_fnv1a": format!("{:016x}", self.pixels_fnv1a),
             "non_zero_pixels": self.non_zero_pixels,
-        })
+        });
+        if self.strip {
+            fields["app_pixels"] = serde_json::json!(format!("{:032x}", self.baseline.1));
+        }
+        fields
     }
 }
 
@@ -7297,7 +7316,8 @@ fn write_capture(
         height: frame.height,
         md5,
         pixels_fnv1a,
-        pixel_hash: frame.pixel_hash,
+        baseline: (frame.revision, frame.change_hash),
+        strip: frame.change_hash != frame.pixel_hash,
         non_zero_pixels: frame.non_zero_pixels,
         path,
         bytes,
@@ -7388,14 +7408,50 @@ fn latest_generation(live: &acos_services::registry::LiveHandles) -> u64 {
         .latest_generation()
 }
 
+/// The revision and the change hash of one capture: while the revision stands,
+/// the hash still describes the screen.
 type CaptureBaseline = (u64, u128);
+
+fn composite_revision(live: &acos_services::registry::LiveHandles) -> u64 {
+    live.compositor
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .composite_revision()
+}
 
 fn capture_baseline(live: &acos_services::registry::LiveHandles) -> (u64, Option<u128>) {
     let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-    let generation = state.latest_generation();
-    (generation, state.capture_latest().map(|frame| frame.pixel_hash))
+    (
+        state.composite_revision(),
+        state.capture_latest().map(|frame| frame.change_hash),
+    )
 }
 
+/// The last capture, while it still shows what the screen shows now.
+fn standing_capture(
+    live: &acos_services::registry::LiveHandles,
+    last_capture: &Option<CaptureBaseline>,
+) -> Option<CaptureBaseline> {
+    last_capture.filter(|(revision, _)| *revision == composite_revision(live))
+}
+
+/// Whether the screen differs from the picture `previous` describes. `None`
+/// when that is not measured: no earlier picture, or no picture now.
+fn pixels_changed_since(
+    live: &acos_services::registry::LiveHandles,
+    previous: Option<u128>,
+) -> Option<bool> {
+    let previous = previous?;
+    let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .capture_latest()
+        .map(|frame| frame.change_hash != previous)
+}
+
+/// The state an action starts from: the hash of the screen (strict only takes a
+/// new capture when the screen moved since the last one), the newest probe, the
+/// publish time and the store counter. The composite must stand still between
+/// the capture and the publish, or the hash would describe an older screen.
 fn action_baseline(
     live: &acos_services::registry::LiveHandles,
     probe_state: &Arc<std::sync::Mutex<ProbeState>>,
@@ -7404,25 +7460,24 @@ fn action_baseline(
 ) -> (Option<u128>, Option<ProbeSample>, u64, u64) {
     let mut captures_left = 3;
     loop {
-        let first = if mode == SettleMode::Strict {
-            match *last_capture {
-                Some((generation, hash)) if generation == latest_generation(live) => {
-                    Some((generation, Some(hash)))
-                }
-                _ => Some(capture_baseline(live)),
-            }
-        } else {
-            None
+        let standing = standing_capture(live, last_capture);
+        let captured = match (standing, mode) {
+            (Some((revision, hash)), _) => Some((revision, Some(hash))),
+            (None, SettleMode::Strict) => Some(capture_baseline(live)),
+            (None, _) => None,
         };
         captures_left -= 1;
         let baseline_probe = latest_probe(probe_state);
         let publish_epoch_ms = host_ms();
-        let g0 = latest_generation(live);
-        let baseline_hash = match first {
-            None => last_capture.map(|(_, hash)| hash),
-            Some((generation, hash)) if generation == g0 => {
+        let (g0, r0) = {
+            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
+            (state.latest_generation(), state.composite_revision())
+        };
+        let baseline_hash = match captured {
+            None => None,
+            Some((revision, hash)) if revision == r0 => {
                 if let Some(hash) = hash {
-                    *last_capture = Some((generation, hash));
+                    *last_capture = Some((revision, hash));
                 }
                 hash
             }
@@ -9302,7 +9357,7 @@ fn wait_for_event_settled(
                         bound: "window-gone",
                         rule: Some("event"),
                         reason: None,
-                        pixels_changed: Some(false),
+                        pixels_changed: pixels_changed_since(live, previous_hash),
                         task_finished: true,
                         window_reshown: None,
                     };
@@ -9414,13 +9469,7 @@ fn wait_for_event_settled(
                     // pre-action capture exactly like the shipped rule measures
                     // it, so `expect_change: true` still has to earn its pass on
                     // this bind (`false` fails it).
-                    let pixels_changed = previous_hash.map(|previous| {
-                        let current = {
-                            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                            state.capture_latest().map(|c| c.pixel_hash)
-                        };
-                        current != Some(previous) && current.is_some()
-                    });
+                    let pixels_changed = pixels_changed_since(live, previous_hash);
                     if Instant::now() >= deadline {
                         return strict_event_timeout(
                             generation,
@@ -9494,16 +9543,7 @@ fn wait_for_event_settled(
                         // `expect_change: true` judges, so an unhandled tap must
                         // fail that claim on a measured `false` rather than a
                         // hard-coded one. No pre-action capture reports `null`.
-                        let pixels_changed = previous_hash.map(|previous| {
-                            let current = {
-                                let state = live
-                                    .compositor
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                state.capture_latest().map(|c| c.pixel_hash)
-                            };
-                            current != Some(previous) && current.is_some()
-                        });
+                        let pixels_changed = pixels_changed_since(live, previous_hash);
                         if Instant::now() >= deadline {
                             return strict_event_timeout(
                                 generation,
@@ -9554,18 +9594,9 @@ fn wait_for_event_settled(
         }
         if let Some(sample) = valid {
             let guarded_change = if pixel_guard {
-                let pixels_changed = match previous_hash {
-                    None => true,
-                    Some(previous) => {
-                        let current = {
-                            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                            state.capture_latest().map(|c| c.pixel_hash)
-                        };
-                        current != Some(previous) && current.is_some()
-                    }
-                };
-                last_pixels_changed = Some(pixels_changed);
-                Some(pixels_changed)
+                let measured = pixels_changed_since(live, previous_hash);
+                last_pixels_changed = measured;
+                Some(previous_hash.is_none() || measured == Some(true))
             } else {
                 None
             };
@@ -9728,15 +9759,8 @@ fn wait_for_event_settled(
         if Instant::now() >= deadline {
             // A timeout states the measured pixel fact when a baseline exists;
             // without a pre-action capture it reports `null`, never `true`.
-            let pixels_changed = last_pixels_changed.or_else(|| {
-                previous_hash.map(|previous| {
-                    let current = {
-                        let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                        state.capture_latest().map(|c| c.pixel_hash)
-                    };
-                    current != Some(previous) && current.is_some()
-                })
-            });
+            let pixels_changed = last_pixels_changed
+                .or_else(|| pixels_changed_since(live, previous_hash));
             trace_host(
                 probe_state,
                 &format!("settle event timeout reason={last_reason} gen={generation}"),
@@ -9986,17 +10010,8 @@ fn wait_for_settled_observation(
                 && last_change.elapsed() >= quiet
                 && probe_after
             {
-                let pixels_changed = match previous_hash {
-                    None => true,
-                    Some(previous) => {
-                        let current = {
-                            let state = live.compositor.lock().unwrap_or_else(|e| e.into_inner());
-                            state.capture_latest().map(|c| c.pixel_hash)
-                        };
-                        current != Some(previous) && current.is_some()
-                    }
-                };
-                if pixels_changed {
+                let measured = pixels_changed_since(live, previous_hash);
+                if previous_hash.is_none() || measured == Some(true) {
                     let timing = SettleTiming {
                         mode: SettleMode::Fast,
                         first_change_ms,
@@ -11415,21 +11430,30 @@ impl SettleContext<'_> {
         probe_state: &Arc<std::sync::Mutex<ProbeState>>,
         reset: bool,
     ) -> bool {
+        let foreground = live
+            .top_process
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.request_probe_of(foreground, probe_state, reset)
+    }
+
+    fn request_probe_of(
+        &mut self,
+        process: u32,
+        probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+        reset: bool,
+    ) -> bool {
         let line: &[u8] = if reset {
             b"PROBE RESET\n"
         } else {
             b"PROBE\n"
         };
-        let foreground = live
-            .top_process
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if foreground == 0 {
+        if process == 0 {
             return write_guest_probe(self.guest_stdin, probe_state, line);
         }
         let Some(writer) = self
             .secondary
             .guests
-            .get_mut(&foreground)
+            .get_mut(&process)
             .and_then(|guest| guest.control.as_mut())
         else {
             let mut state = probe_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -12052,9 +12076,9 @@ enum ServeEvent {
 
 /// VIEW1a: the live-view frame source.
 ///
-/// One composite of the C1 state per call, and only when the compositor's store
-/// counter advanced since the last capture: an unchanged screen costs one lock
-/// and one integer compare. The capture is a **copy**, never a present —
+/// One composite of the C1 state per call, and only when the compositor's
+/// `composite_revision` advanced since the last capture: an unchanged screen
+/// costs one lock and one integer compare. The capture is a **copy**, never a present —
 /// `frame_seq`, `generation`, damage and the settle state are untouched
 /// (ADR-0027). `LiveView` calls this only while a subscriber is attached.
 /// The live-view frame source: the newest composited C1 frame, or a blank
@@ -12074,14 +12098,15 @@ fn live_view_source(
     let last_epoch = std::sync::atomic::AtomicU64::new(0);
     Arc::new(move || {
         let state = compositor.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = state.latest_generation();
+        let seq = state.composite_revision();
+        let generation = state.latest_generation();
         let previous = last_seq.load(std::sync::atomic::Ordering::Relaxed);
         let cur_epoch = attach_epoch
             .get()
             .map(|a| a.load(std::sync::atomic::Ordering::Acquire))
             .unwrap_or(0);
         let prev_epoch = last_epoch.load(std::sync::atomic::Ordering::Relaxed);
-        if seq == 0 || (seq <= previous && cur_epoch == prev_epoch) {
+        if generation == 0 || (seq <= previous && cur_epoch == prev_epoch) {
             return None;
         }
         if state.has_secure_window() {
@@ -12096,7 +12121,7 @@ fn live_view_source(
             last_epoch.store(cur_epoch, std::sync::atomic::Ordering::Relaxed);
             return Some(crate::live_view::SourceFrame {
                 seq,
-                generation: seq,
+                generation,
                 width,
                 height,
                 stride: width,
@@ -12109,7 +12134,7 @@ fn live_view_source(
         last_epoch.store(cur_epoch, std::sync::atomic::Ordering::Relaxed);
         Some(crate::live_view::SourceFrame {
             seq,
-            generation: capture.generation,
+            generation,
             width: capture.width,
             height: capture.height,
             stride: capture.stride,
@@ -12623,33 +12648,222 @@ fn submit_host_pip_control(
     ))
 }
 
-/// Wait briefly for the pinned process to publish a probe sample newer than
-/// `after_seq`. Used after a host-side action that has no guest command ack.
-fn wait_for_host_pip_probe(
-    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
-    process_tag: u32,
-    after_seq: u64,
-    timeout: Duration,
-) -> Option<ProbeSample> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(sample) = command_ack_probe(probe_state, process_tag) {
-            if sample.seq > after_seq {
-                return Some(sample);
+/// The guest applies `PIPWINDOW` without an acknowledgement, so a tree of a moved
+/// window counts only when its walk began this long after the command.
+const PIP_MOVE_APPLY: Duration = Duration::from_millis(24);
+
+/// What must be on screen before a host-handled PiP gesture is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipGoal {
+    /// The app does not take part (menu, move): its windows as they are now.
+    Frame,
+    /// The app got a new size: a draw after the gesture.
+    Draw,
+    /// The app got an action: a draw after it, or the end of the pinned task.
+    Reaction,
+    /// The windows of the pinned task are gone, and the app below shows.
+    Removed,
+}
+
+/// How a PiP settle ended. `reason` is `None` only when it settled.
+struct PipSettle {
+    sample: Option<ProbeSample>,
+    frame: Option<acos_services::surface_client::FrameCapture>,
+    reason: Option<String>,
+    task_finished: bool,
+}
+
+/// One observation of a PiP settle: the sample it may bind, or why not.
+enum PipObservation {
+    Ready(ProbeSample),
+    TaskFinished(ProbeSample),
+    Wait(String),
+}
+
+/// The rule of a PiP settle, apart from the wait. `walk_floor_ns` and
+/// `publish_ms` are the time of the gesture: a tree from before it, or a draw
+/// from before it, does not show its result.
+struct PipRule {
+    pinned: u32,
+    /// The windows of the pinned task before the gesture.
+    windows: Vec<u64>,
+    goal: PipGoal,
+    mode: SettleMode,
+    walk_floor_ns: i64,
+    publish_ms: u64,
+    min_seq: u64,
+    removed: bool,
+}
+
+impl PipRule {
+    fn process(&self, live: &acos_services::registry::LiveHandles) -> u32 {
+        match self.goal {
+            PipGoal::Removed => live
+                .top_process
+                .load(std::sync::atomic::Ordering::Relaxed),
+            _ => self.pinned,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        live: &acos_services::registry::LiveHandles,
+        probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    ) -> PipObservation {
+        let wait = |reason: &str| PipObservation::Wait(reason.to_string());
+        if matches!(self.goal, PipGoal::Reaction | PipGoal::Removed) && !self.removed {
+            let left = live
+                .wms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .process_windows(self.pinned);
+            let gone = !left.iter().any(|window| self.windows.contains(window));
+            if gone {
+                self.goal = PipGoal::Removed;
+                self.removed = true;
+                self.walk_floor_ns = acos_services::display_events::now_ns();
+            } else if self.goal == PipGoal::Removed {
+                return wait("window-not-removed");
             }
         }
-        if Instant::now() >= deadline {
-            return None;
+        let Some(sample) = command_ack_probe(probe_state, self.process(live)) else {
+            return wait("no-probe");
+        };
+        let walked = sample
+            .windows
+            .as_ref()
+            .is_some_and(|windows| windows.walk_ns > self.walk_floor_ns);
+        if !walked || sample.seq < self.min_seq {
+            return wait("probe-floor");
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let strict = self.mode == SettleMode::Strict;
+        if self.removed && window_gone_shape(&sample) {
+            return if host_confirms_task_finished(live) {
+                PipObservation::TaskFinished(sample)
+            } else {
+                wait("window-gone-unconfirmed")
+            };
+        }
+        if strict && !sample.settled {
+            let pending = sample.pending.first().cloned();
+            return PipObservation::Wait(pending.unwrap_or_else(|| "unsettled".to_string()));
+        }
+        if matches!(self.goal, PipGoal::Draw | PipGoal::Reaction)
+            && sample.draw_ms < self.publish_ms {
+            return wait("no-draw-after-action");
+        }
+        PipObservation::Ready(sample)
+    }
+}
+
+/// Wait until the screen shows the result of a host-handled PiP gesture, and
+/// read the picture under the same locks as the bind check. Strict also asks
+/// for settled framework work that stays on one draw for the confirmation
+/// window. `fast` may answer mid-animation, so it does not wait long for a draw.
+/// `Err` is the exit status of a guest that ended.
+fn settle_host_pip(
+    live: &acos_services::registry::LiveHandles,
+    probe_state: &Arc<std::sync::Mutex<ProbeState>>,
+    child: &mut std::process::Child,
+    ctx: &mut SettleContext<'_>,
+    mut rule: PipRule,
+    deadline: Instant,
+) -> std::result::Result<PipSettle, std::process::ExitStatus> {
+    let confirm = match rule.mode {
+        SettleMode::Strict => Duration::from_millis(env_u64("ACOS_STRICT_SETTLE_CONFIRM_MS", 24)),
+        _ => Duration::ZERO,
+    };
+    let fast_draw_until = Instant::now() + Duration::from_millis(750);
+    let mut asked: Option<(u32, u64, Instant)> = None;
+    let mut candidate: Option<(u32, u64, Instant)> = None;
+    loop {
+        ctx.drain_spawns(probe_state, &live.compositor);
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(status);
+        }
+        if rule.mode != SettleMode::Strict
+            && matches!(rule.goal, PipGoal::Draw | PipGoal::Reaction)
+            && Instant::now() >= fast_draw_until
+        {
+            rule.goal = PipGoal::Frame;
+        }
+        let reason = match rule.observe(live, probe_state) {
+            PipObservation::TaskFinished(sample) => {
+                return Ok(PipSettle {
+                    sample: Some(sample),
+                    frame: None,
+                    reason: None,
+                    task_finished: true,
+                });
+            }
+            PipObservation::Ready(sample) => {
+                let process = rule.process(live);
+                let (_, _, since) = candidate
+                    .filter(|(tag, draw, _)| (*tag, *draw) == (process, sample.draw_seq))
+                    .unwrap_or((process, sample.draw_seq, Instant::now()));
+                candidate = Some((process, sample.draw_seq, since));
+                if since.elapsed() < confirm {
+                    "confirm".to_string()
+                } else {
+                    let (block, frame) = read_bound_of(
+                        live,
+                        &sample,
+                        || rule.process(live),
+                        |state| state.capture_latest(),
+                    );
+                    match (block, frame) {
+                        (None, Some(frame)) => {
+                            return Ok(PipSettle {
+                                sample: Some(sample),
+                                frame: Some(frame),
+                                reason: None,
+                                task_finished: false,
+                            });
+                        }
+                        (None, None) => "no-frame".to_string(),
+                        (Some(block), _) => block.to_string(),
+                    }
+                }
+            }
+            PipObservation::Wait(reason) => {
+                candidate = None;
+                reason
+            }
+        };
+        let process = rule.process(live);
+        let newest = command_ack_probe(probe_state, process);
+        if Instant::now() >= deadline {
+            return Ok(PipSettle {
+                sample: newest.or_else(|| latest_probe(probe_state)),
+                frame: live
+                    .compositor
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .capture_latest(),
+                reason: Some(reason),
+                task_finished: false,
+            });
+        }
+        let seq = newest.map_or(0, |sample| sample.seq);
+        match asked {
+            Some((tag, asked_seq, _)) if tag == process && seq != asked_seq => {
+                asked = Some((process, seq, Instant::now()));
+            }
+            Some((tag, _, at)) if tag == process && at.elapsed() < Duration::from_millis(50) => {}
+            _ => {
+                ctx.request_probe_of(process, probe_state, false);
+                asked = Some((process, seq, Instant::now()));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
 /// Host-handled input on a pinned PiP window and its menu. Returns `None` when
 /// the touch is outside the pinned window (with the menu closed) and must take
 /// the normal input path. A handled touch consumes the gesture on the host:
-/// no guest `InputEvent` is published, and the reply carries the host's own
-/// fresh C1 capture plus the updated probe tree/snapshot.
+/// no guest `InputEvent` is published, and the reply carries the picture and the
+/// tree that [`settle_host_pip`] bound, or `settled: false` with the reason.
 #[allow(clippy::too_many_arguments)]
 fn handle_host_pip_gesture(
     live: &acos_services::registry::LiveHandles,
@@ -12663,7 +12877,11 @@ fn handle_host_pip_gesture(
     frames_dir: &Path,
     captures: &mut u64,
     last_capture: &mut Option<CaptureBaseline>,
+    pending_spawns: &Arc<
+        std::sync::Mutex<std::collections::VecDeque<acos_services::ams::ProcessSpawnRequest>>,
+    >,
     frame_wait: Duration,
+    settle_timeout: Duration,
     cmd: &str,
     x: i32,
     y: i32,
@@ -12675,22 +12893,22 @@ fn handle_host_pip_gesture(
         guard.pip.pinned.clone()?
     };
     let started = Instant::now();
-    let baseline_hash = match *last_capture {
-        Some((generation, hash)) if generation == latest_generation(live) => Some(hash),
-        _ => {
-            let (generation, hash) = capture_baseline(live);
-            if let Some(hash) = hash {
-                *last_capture = Some((generation, hash));
-            }
-            hash
-        }
+    let windows = {
+        let wms = live.wms.lock().unwrap_or_else(|e| e.into_inner());
+        let mut windows = wms.process_windows(pinned.process_tag);
+        windows.retain(|window| {
+            wms.wm
+                .task_for_window(*window)
+                .is_some_and(|task| task.task_id == pinned.task_id)
+        });
+        windows
     };
-    let p0 = command_ack_probe(probe_state, pinned.process_tag)
-        .or_else(|| latest_probe(probe_state))
-        .map(|sample| sample.seq)
-        .unwrap_or(0);
+    let (baseline_hash, _, publish_ms, _) =
+        action_baseline(live, probe_state, last_capture, mode);
+    let mut walk_floor_ns = acos_services::display_events::now_ns();
+    let mut goal = PipGoal::Frame;
+    let mut min_seq = 0;
     let gesture_kind;
-    let mut fresh_sample: Option<ProbeSample> = None;
     if cmd == "swipe" {
         let (from, to) = swipe?;
         let outcome = {
@@ -12702,39 +12920,12 @@ fn handle_host_pip_gesture(
             acos_services::atms::PipSwipeOutcome::DismissedMenu => {
                 gesture_kind = "menu_dismissed";
             }
-            acos_services::atms::PipSwipeOutcome::Moved { transition, changed } => {
+            acos_services::atms::PipSwipeOutcome::Moved { changed, .. } => {
                 gesture_kind = if changed { "drag" } else { "drag_snap" };
                 if changed {
                     drain_pip_commands(live, guest_stdin, secondary);
-                    let deadline = Instant::now() + frame_wait.min(Duration::from_secs(5));
-                    while Instant::now() < deadline {
-                        if let Some(sample) = command_ack_probe(probe_state, transition.process) {
-                            if sample.seq > p0 {
-                                fresh_sample = Some(sample);
-                                break;
-                            }
-                        }
-                        if let Ok(Some(status)) = child.try_wait() {
-                            return Some(guest_exit_reply(
-                                cmd,
-                                format!(
-                                    "the guest exited before it published a probe after the PiP drag: {status}"
-                                ),
-                                probe_state,
-                                Some(status),
-                                serde_json::json!({}),
-                            ));
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    if fresh_sample.is_none() {
-                        return Some(host_pip_error_reply(
-                            cmd,
-                            "NO_FRESH_TREE",
-                            "the guest published no probe sample after it applied PIPWINDOW"
-                                .to_string(),
-                        ));
-                    }
+                    walk_floor_ns = acos_services::display_events::now_ns()
+                        + PIP_MOVE_APPLY.as_nanos() as i64;
                 }
             }
         }
@@ -12765,14 +12956,17 @@ fn handle_host_pip_gesture(
             }
             acos_services::atms::PipMenuTap::Action { index, enabled: true } => {
                 gesture_kind = "action";
+                goal = PipGoal::Reaction;
                 Some(("pip_action", serde_json::json!({"index": index})))
             }
             acos_services::atms::PipMenuTap::Close => {
                 gesture_kind = "close";
+                goal = PipGoal::Removed;
                 Some(("close_pip", serde_json::Value::Null))
             }
             acos_services::atms::PipMenuTap::Expand => {
                 gesture_kind = "expand";
+                goal = PipGoal::Draw;
                 Some(("expand_pip", serde_json::Value::Null))
             }
         };
@@ -12789,36 +12983,43 @@ fn handle_host_pip_gesture(
                 frame_wait,
                 cmd,
             ) {
-                Ok(sample) => fresh_sample = sample,
+                Ok(sample) => min_seq = sample.map_or(0, |sample| sample.seq),
                 Err(reply) => return Some(reply),
             }
         }
     } else {
         return None;
     }
-    if fresh_sample.is_none() {
-        fresh_sample = wait_for_host_pip_probe(
-            probe_state,
-            pinned.process_tag,
-            p0,
-            if gesture_kind == "action" {
-                frame_wait.min(Duration::from_millis(750))
-            } else {
-                Duration::ZERO
-            },
-        )
-        .or_else(|| command_ack_probe(probe_state, pinned.process_tag))
-        .or_else(|| latest_probe(probe_state));
-    }
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    let frame = {
-        let state = live
-            .compositor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        state.capture_latest()
+    let mut ctx = SettleContext {
+        guest_stdin,
+        secondary,
+        pending_spawns: Some(pending_spawns),
     };
-    let capture = match write_capture(frame, frames_dir, captures) {
+    let rule = PipRule {
+        pinned: pinned.process_tag,
+        windows,
+        goal,
+        mode,
+        walk_floor_ns,
+        publish_ms,
+        min_seq,
+        removed: false,
+    };
+    let deadline = Instant::now() + settle_timeout;
+    let settle = match settle_host_pip(live, probe_state, child, &mut ctx, rule, deadline) {
+        Ok(settle) => settle,
+        Err(status) => {
+            return Some(guest_exit_reply(
+                cmd,
+                format!("the guest ended after the PiP gesture ({status})"),
+                probe_state,
+                Some(status),
+                serde_json::json!({}),
+            ));
+        }
+    };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let capture = match write_capture(settle.frame, frames_dir, captures) {
         Ok(capture) => capture,
         Err(error) => {
             let code = if is_disk_full(&error) {
@@ -12840,24 +13041,19 @@ fn handle_host_pip_gesture(
         }
     };
     let window_removed = gesture_kind == "close"
-        && live
-            .atms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .picture_in_picture_snapshot()
-            .is_none();
+        && settle.reason.as_deref() != Some("window-not-removed");
     let pixels_changed = capture
         .as_ref()
-        .and_then(|capture| baseline_hash.map(|before| before != capture.pixel_hash));
+        .and_then(|capture| baseline_hash.map(|before| before != capture.baseline.1));
     let mut reply = match &capture {
         Some(capture) => {
-            *last_capture = Some((capture.generation, capture.pixel_hash));
+            *last_capture = Some(capture.baseline);
             capture.fields()
         }
         // ROT8: closing the pinned window finishes its task and removes the
         // last visible layer, so C1 holds no buffer to bind. The host removal
         // is the evidence; advance the logical frame id without inventing one.
-        None if window_removed => {
+        None if settle.task_finished => {
             *captures += 1;
             serde_json::json!({
                 "frame_seq": *captures,
@@ -12877,7 +13073,7 @@ fn handle_host_pip_gesture(
     let map = reply.as_object_mut().expect("host-pip reply is an object");
     map.insert("ok".into(), serde_json::json!(true));
     map.insert("cmd".into(), serde_json::json!(cmd));
-    if let Some(sample) = &fresh_sample {
+    if let Some(sample) = &settle.sample {
         map.insert("tree".into(), sample.tree.clone());
         map.insert("probe_seq".into(), serde_json::json!(sample.seq));
         map.insert("probe_at_ms".into(), serde_json::json!(sample.at_ms));
@@ -12901,21 +13097,38 @@ fn handle_host_pip_gesture(
         gesture["to"] = serde_json::json!([to.0, to.1]);
     }
     map.insert("gesture".into(), gesture);
-    map.insert(
-        "settle".into(),
-        serde_json::json!({
-            "mode": mode.as_str(),
-            "settled": true,
-            "ack_ms": elapsed_ms,
-            "first_change_ms": pixels_changed.filter(|changed| *changed).map(|_| 0u64),
-            "frame_ms": elapsed_ms,
-            "state_changed": state_changed,
-            "pixels_changed": pixels_changed,
-            "bound": "host-pip",
-            "handled_by": "pip",
-            "meaning": "the host consumed this gesture on the pinned picture-in-picture window; no guest InputEvent was published",
-        }),
-    );
+    let settled = settle.reason.is_none();
+    let bound = if settled { "host-pip" } else { "timeout" };
+    let mut settle_json = serde_json::json!({
+        "mode": mode.as_str(),
+        "settled": settled,
+        "ack_ms": elapsed_ms,
+        "first_change_ms": pixels_changed.filter(|changed| *changed).map(|_| 0u64),
+        "frame_ms": elapsed_ms,
+        "state_changed": state_changed,
+        "pixels_changed": pixels_changed,
+        "bound": bound,
+        "handled_by": "pip",
+        "meaning": "the host consumed this gesture on the pinned picture-in-picture window; no guest InputEvent was published",
+    });
+    if let Some(reason) = &settle.reason {
+        settle_json["reason"] = serde_json::json!(reason);
+        map.insert("settled".into(), serde_json::json!(false));
+        map.insert("bound".into(), serde_json::json!("timeout"));
+        map.insert(
+            "warning".into(),
+            serde_json::json!(format!(
+                "the picture-in-picture gesture `{gesture_kind}` did not settle within {} ms \
+                 (reason: {reason}); the tree and frame are the latest observed state, and this \
+                 is not assertion evidence",
+                settle_timeout.as_millis(),
+            )),
+        );
+        if let Some(sample) = &settle.sample {
+            insert_settle_diagnostics(&mut settle_json, sample);
+        }
+    }
+    map.insert("settle".into(), settle_json);
     attach_pip_snapshot(live, &mut reply);
     Some(reply)
 }
@@ -14207,7 +14420,7 @@ fn interactive_serve(
                 } else {
                     match write_capture(bound_frame, frames_dir, &mut captures) {
                         Ok(Some(capture)) => {
-                            last_capture = Some((capture.generation, capture.pixel_hash));
+                            last_capture = Some(capture.baseline);
                             let mut reply = capture.fields();
                             let map = reply.as_object_mut().expect("capture fields are an object");
                             map.insert("ok".into(), serde_json::json!(true));
@@ -14283,7 +14496,7 @@ fn interactive_serve(
             }
             "screenshot" => match capture_c1(live, frames_dir, &mut captures) {
                 Ok(Some(capture)) => {
-                    last_capture = Some((capture.generation, capture.pixel_hash));
+                    last_capture = Some(capture.baseline);
                     let mut reply = capture.fields();
                     let map = reply.as_object_mut().expect("capture fields are an object");
                     map.insert("ok".into(), serde_json::json!(true));
@@ -15794,7 +16007,9 @@ fn interactive_serve(
                         frames_dir,
                         &mut captures,
                         &mut last_capture,
+                        &pending_spawns,
                         frame_wait,
+                        request_settle_timeout(&request, frame_wait),
                         cmd,
                         x.round() as i32,
                         y.round() as i32,
@@ -16267,7 +16482,7 @@ fn interactive_serve(
                     if mode == SettleMode::Strict {
                         bound.timing.pixels_changed = baseline_hash
                             .zip(frame.as_ref())
-                            .map(|(before, frame)| frame.pixel_hash != before);
+                            .map(|(before, frame)| frame.change_hash != before);
                     }
                     if Instant::now() >= settle_deadline {
                         let end = SettleEnd::Timeout {
@@ -16445,7 +16660,7 @@ fn interactive_serve(
                     };
                     let mut reply = match &capture {
                         Some(capture) => {
-                            last_capture = Some((capture.generation, capture.pixel_hash));
+                            last_capture = Some(capture.baseline);
                             capture.fields()
                         }
                         None => serde_json::json!({
@@ -16605,7 +16820,7 @@ fn interactive_serve(
                         continue;
                     }
                 };
-                last_capture = Some((capture.generation, capture.pixel_hash));
+                last_capture = Some(capture.baseline);
                 let probe = settled_probe.expect("settled probe checked above");
                 let mut reply = capture.fields();
                 let map = reply.as_object_mut().expect("capture fields are an object");

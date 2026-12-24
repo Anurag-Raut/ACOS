@@ -526,6 +526,7 @@ let source = null;       // EventSource
 let display = { w: 0, h: 0 };
 let frameSize = { w: 0, h: 0 };
 let lastFrameSeq = 0;
+let lastFrameGeneration = 0;
 let pendingRotate = null;
 let currentRotation = 0;
 let pollTimer = null;
@@ -1171,14 +1172,14 @@ function ensureWs() {
         invalidateMirrorTree(true);
       }
       const targetSeq = Math.max(
-        pendingRotate ? pendingRotate.minSeq : lastFrameSeq + 1,
+        pendingRotate ? pendingRotate.minSeq : lastFrameGeneration + 1,
         typeof msg.frame_seq === "number" ? msg.frame_seq : 0
       );
       const orientOk = !(msg.width > 0 && msg.height > 0) || (
         frameSize.w > 0 && frameSize.h > 0 &&
         ((msg.width < msg.height) === (frameSize.w < frameSize.h))
       );
-      if (lastFrameSeq >= targetSeq && orientOk) {
+      if (lastFrameGeneration >= targetSeq && orientOk) {
         pendingRotate = null;
       } else {
         pendingRotate = {
@@ -1326,6 +1327,7 @@ function stopFrameStream() {
 function clearFrameCanvas() {
   frameSize = { w: 0, h: 0 };
   lastFrameSeq = 0;
+  lastFrameGeneration = 0;
   if (frameCtx && frame.width && frame.height) {
     frameCtx.clearRect(0, 0, frame.width, frame.height);
   }
@@ -1366,6 +1368,7 @@ async function drawDecodedFrame(part, sid, gen, ctrl) {
   if (typeof part.frameSeq === "number" && part.frameSeq > lastFrameSeq) {
     lastFrameSeq = part.frameSeq;
   }
+  lastFrameGeneration = Math.max(lastFrameGeneration, part.frameGeneration || 0);
   if (frameCtx) {
     frameCtx.drawImage(bmp, 0, 0);
   }
@@ -1378,7 +1381,7 @@ async function drawDecodedFrame(part, sid, gen, ctrl) {
     const orientOk =
       !(pendingRotate.expectedW > 0 && pendingRotate.expectedH > 0) ||
       ((pendingRotate.expectedW < pendingRotate.expectedH) === (frameSize.w < frameSize.h));
-    if (lastFrameSeq >= pendingRotate.minSeq && orientOk) {
+    if (lastFrameGeneration >= pendingRotate.minSeq && orientOk) {
       pendingRotate = null;
     }
   }
@@ -1449,6 +1452,7 @@ async function startFrameStream(sid) {
           let contentType = "image/png";
           let contentLength = -1;
           let frameSeq = 0;
+          let frameGeneration = 0;
           for (const line of hdrText.split(/\r?\n/)) {
             const colon = line.indexOf(":");
             if (colon <= 0) continue;
@@ -1457,6 +1461,7 @@ async function startFrameStream(sid) {
             if (k === "content-type") contentType = v;
             else if (k === "content-length") contentLength = Number.parseInt(v, 10);
             else if (k === "x-frame-seq") frameSeq = Number.parseInt(v, 10) || 0;
+            else if (k === "x-frame-generation") frameGeneration = Number.parseInt(v, 10) || 0;
           }
           const bodyStart = hdrEnd + 4;
           if (!(contentLength > 0)) {
@@ -1470,7 +1475,7 @@ async function startFrameStream(sid) {
             nextStart += 2;
           }
           buf = buf.slice(nextStart);
-          latest = { contentType, payload, frameSeq, guestGen: streamGuestGen };
+          latest = { contentType, payload, frameSeq, frameGeneration, guestGen: streamGuestGen };
         }
         if (latest) {
           retryDelay = 400;
@@ -2195,7 +2200,7 @@ function onEvent(event, kind) {
     cancelActivePointers();
     if (
       typeof event.frame_seq === "number" &&
-      event.frame_seq > lastFrameSeq &&
+      event.frame_seq > lastFrameGeneration &&
       (!pendingRotate || (!pendingRotate.awaitingReply && event.frame_seq > pendingRotate.minSeq))
     ) {
       pendingRotate = {
@@ -4415,7 +4420,7 @@ btnRotate.addEventListener("click", () => {
   if (!current || current.watch_only || sessionEnded || isRotationPending()) return;
   cancelActivePointers();
   const next = (currentRotation + 1) % 4;
-  const preSeq = lastFrameSeq;
+  const preSeq = lastFrameGeneration;
   if (sendInput({ t: "rotate", rotation: next })) {
     pendingRotate = {
       minSeq: preSeq + 1,
