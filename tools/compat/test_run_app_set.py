@@ -20,7 +20,65 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 
+def settled(result, width=200, height=300):
+    result.setdefault("settle", {"mode": "strict", "settled": True, "bound": "strict-event"})
+    result.setdefault("frame", {"frame_seq": 1, "md5": "test-frame"})
+    result.setdefault("screenshot", {"frame_seq": 1, "width": width, "height": height,
+                                     "bytes": 1, "md5": "test-frame"})
+    return result
+
+
 class CompatClassificationTest(unittest.TestCase):
+    def test_last_observation_requires_a_settled_bound_frame(self):
+        frame = {"frame_seq": 1, "md5": "h"}
+        shot = {"frame_seq": 1, "width": 10, "height": 10, "bytes": 20, "md5": "h"}
+        good = {"result": {"settle": {"settled": True, "bound": "strict-event"},
+                           "frame": frame, "screenshot": shot}}
+        self.assertIsNone(mod.last_observation_problem(good))
+        self.assertIsNotNone(mod.last_observation_problem(
+            {"result": {"frame": frame, "screenshot": shot}}))
+        self.assertIsNotNone(mod.last_observation_problem(
+            {"result": {"settle": {"settled": True}, "frame": frame}}))
+        self.assertIsNotNone(mod.last_observation_problem(
+            {"result": {"settle": {"settled": True}, "frame": None, "screenshot": shot}}))
+        self.assertIsNotNone(mod.last_observation_problem(
+            {"result": {"settle": {"settled": True}, "frame": frame, "screenshot": None}}))
+        self.assertIsNotNone(mod.last_observation_problem(
+            {"result": {"settle": {"settled": True}, "frame": frame,
+                        "screenshot": dict(shot, width=0)}}))
+        self.assertIsNotNone(mod.last_observation_problem(
+            {"result": {"settle": {"settled": True},
+                        "frame": dict(frame, md5=""), "screenshot": shot}}))
+        self.assertIsNotNone(mod.last_observation_problem(
+            {"result": {"settle": {"settled": True, "frame_bound": False},
+                        "frame": frame, "screenshot": shot}}))
+        self.assertIsNotNone(mod.last_observation_problem(
+            {"result": {"settle": {"settled": False, "reason": "animating"},
+                        "frame": frame, "screenshot": shot}}))
+        animating = {"settled": False, "reason": "animating", "animating": True}
+        self.assertIsNone(mod.last_observation_problem(
+            {"result": {"settle": animating, "frame": frame, "screenshot": shot}}))
+        self.assertIsNotNone(mod.last_observation_problem(
+            {"result": {"settle": dict(animating, frame_bound=False),
+                        "frame": frame, "screenshot": shot}}))
+        self.assertIsNone(mod.last_observation_problem(
+            {"result": {"settle": {"settled": False,
+                                   "infinite_animators": ["ShimmerView"]},
+                        "frame": frame, "screenshot": shot}}))
+        self.assertIsNone(mod.last_observation_problem(
+            {"result": {"settle": {"settled": False,
+                                   "active_view_animations": ["Blink"]},
+                        "frame": frame, "screenshot": shot}}))
+
+    def test_uniform_screen_is_degraded_not_works(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "uniform.png"
+            write_pixels_png(path, 20, 20, lambda x, y: (255, 255, 255, 255))
+            self.assertEqual(mod.uniform_regions([], path)[0], "UNIFORM_SCREEN")
+            striped = Path(tmp) / "striped.png"
+            write_three_band_png(striped, 20, 20, (0, 0, 20, 20))
+            self.assertIsNone(mod.uniform_regions([], striped))
+
     def test_empty_tree_is_degraded_not_works(self):
         result = mod.final_outcome(0, False, 0)
         self.assertEqual(result[0], "degraded")
@@ -153,7 +211,7 @@ class CompatClassificationTest(unittest.TestCase):
             if args[0] == "launch":
                 return 0, {"ok": True, "status": "pass", "result": {}}, "", False
             if args[0] == "session" and args[1] == "observe":
-                return 0, {"ok": True, "status": "pass", "result": {"tree": []}}, "", False
+                return 0, {"ok": True, "status": "pass", "result": settled({"tree": []})}, "", False
             return 0, {"ok": True, "status": "pass", "result": {}}, "", False
 
         entry = {"name": "x", "framework": "androidx"}
@@ -393,7 +451,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "blank.png"
-            write_png(path, 20, 20)
+            write_three_band_png(path, 20, 20, rect=(0, 0, 20, 20))
             self.assertIsNone(mod.blank_webview_outcome(nodes, path))
 
     def test_chromium_error_page_is_degraded(self):
@@ -1900,9 +1958,10 @@ class WebViewPixelHonestyTest(unittest.TestCase):
                 return 0, {"ok": True, "status": "pass", "result": {}}, "", False
             if args[:2] == ["session", "observe"]:
                 if "--screenshot" in args:
-                    return 0, {"ok": True, "status": "pass", "result": final_result}, "", False
+                    return 0, {"ok": True, "status": "pass",
+                               "result": settled(dict(final_result))}, "", False
                 return 0, {"ok": True, "status": "pass",
-                           "result": {"tree": {"nodes": [node]}}}, "", False
+                           "result": settled({"tree": {"nodes": [node]}})}, "", False
             if args[:2] == ["session", "tap"]:
                 return 0, {"ok": True, "status": "pass", "result": {}}, "", False
             return 0, {"ok": True, "status": "pass", "result": {}}, "", False
@@ -1961,10 +2020,10 @@ class WebViewPixelHonestyTest(unittest.TestCase):
                             path = Path(args[args.index("--screenshot") + 1])
                             stale_seen.append(path.exists())
                             write_three_band_png(path, 20, 20, rect=(0, 0, 20, 20))
-                            return 0, {"ok": True, "status": "pass", "result": {
-                                "tree": {"nodes": [node]}}}, "", False
+                            return 0, {"ok": True, "status": "pass", "result": settled({
+                                "tree": {"nodes": [node]}}, 20, 20)}, "", False
                         return 0, {"ok": True, "status": "pass",
-                                   "result": {"tree": {"nodes": [node]}}}, "", False
+                                   "result": settled({"tree": {"nodes": [node]}}, 20, 20)}, "", False
                     if args[:2] == ["session", "tap"]:
                         return 0, {"ok": True, "status": "pass", "result": {}}, "", False
                     return 0, {"ok": True, "status": "pass", "result": {}}, "", False
@@ -2091,7 +2150,8 @@ class CoveredTextStripTest(unittest.TestCase):
             if "--screenshot" in args:
                 write_png(Path(args[args.index("--screenshot") + 1]), 300, 400,
                           rect=(30, 210, 60, 240))
-            result = {"tree": {"nodes": tree}} if "observe" in args else {}
+            result = (settled({"tree": {"nodes": tree}}, 300, 400)
+                      if "observe" in args else {})
             return 0, {"ok": True, "status": "pass", "result": result}, "", False
 
         evidence = {}
@@ -2180,9 +2240,9 @@ class TargetPollTest(unittest.TestCase):
         return outcome, evidence, clock, taps
 
     def _tree(self, visible):
-        return {"ok": True, "status": "pass", "result": {"tree": {"nodes": [
+        return {"ok": True, "status": "pass", "result": settled({"tree": {"nodes": [
             {"class": "android.widget.FrameLayout", "bounds": "[0,0][40,40]",
-             "visible": visible, "clickable": True}]}}}
+             "visible": visible, "clickable": True}]}}, 40, 40)}
 
     def test_visible_target_adds_no_wait(self):
         outcome, evidence, clock, taps = self._run(lambda n: self._tree(True))
@@ -2471,7 +2531,9 @@ class FakeDaemon:
         if "--screenshot" in args:
             write_three_band_png(Path(args[args.index("--screenshot") + 1]), 40, 40,
                                  rect=(0, 0, 40, 40))
-        return reply(tree={"nodes": [self.NODE]}) if "observe" in args else reply()
+        if "observe" in args:
+            return reply(**settled({"tree": {"nodes": [self.NODE]}}, 40, 40))
+        return reply()
 
 
 class PendingLaunchTest(unittest.TestCase):
@@ -2566,7 +2628,7 @@ class MainFlowTest(unittest.TestCase):
     # `launch(n)` returns the n-th launch reply: a result dict, or "timeout". `error` in the
     # dict makes the launch fail with that code.
     def _main(self, reply=None, inked=(), launch=None, names=("A",), environ=None, flags=(),
-              png=None):
+              png=None, calls=None):
         envs, launches = [], []
 
         def pixel(x, y):
@@ -2576,6 +2638,8 @@ class MainFlowTest(unittest.TestCase):
             return (255, 255, 255, 255)
 
         def cli(acos, args, env, timeout):
+            if calls is not None:
+                calls.append(list(args))
             envs.append(dict(env))
             result = {}
             if args[0] == "launch":
@@ -2596,7 +2660,7 @@ class MainFlowTest(unittest.TestCase):
                         "code": result["error"], "details": {
                             "session_exit_path": str(frames / "session-exit.json")}}}, "", False
             elif "observe" in args:
-                result = reply or {"tree": {"nodes": [self.BUTTON]}}
+                result = settled(dict(reply or {"tree": {"nodes": [self.BUTTON]}}))
                 if "--screenshot" in args:
                     shot = Path(args[args.index("--screenshot") + 1])
                     if png is None:
@@ -2650,6 +2714,65 @@ class MainFlowTest(unittest.TestCase):
                          ("degraded", "TEXT_UNVERIFIED"))
         self.assertEqual(self._judge([], truncated=True)[0], ("degraded", "TEXT_UNVERIFIED"))
         self.assertEqual(self._judge([])[0], ("works", "-"))
+
+    def test_uniform_screenshot_is_degraded_not_works(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "uniform.png"
+            write_pixels_png(path, 40, 40, lambda x, y: (255, 255, 255, 255))
+            node = {"class": "Button", "content_desc": "Go", "bounds": "[0,0][40,40]",
+                    "visible": True, "clickable": True, "window_id": "w0"}
+            doc, *_ = self._main({"tree": {"nodes": [node]}},
+                                 png=path.read_bytes())
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]), ("degraded", "UNIFORM_SCREEN"))
+
+    def test_placeholder_launch_is_reobserved_and_can_work(self):
+        calls = []
+        doc, *_ = self._main(launch=lambda n: {"placeholder_suspect": True},
+                             calls=calls)
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]), ("works", "-"))
+        self.assertIs(app.get("second_observation_needed"), True)
+        observes = [call for call in calls if call[:2] == ["session", "observe"]]
+        self.assertIn("--settle-timeout-ms", observes[0])
+        self.assertEqual(observes[0][-2:],
+                         ["--settle-timeout-ms", str(mod.PLACEHOLDER_SETTLE_TIMEOUT_MS)])
+
+    def test_placeholder_launch_that_stays_placeholder_is_degraded(self):
+        doc, *_ = self._main(
+            reply={"placeholder": True, "tree": {"nodes": [self.BUTTON]}},
+            launch=lambda n: {"placeholder": True})
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]), ("degraded", "PLACEHOLDER_CONTENT"))
+        self.assertIs(app.get("second_observation_needed"), True)
+
+    def test_placeholder_launch_with_blank_or_unsettled_second_observation_is_degraded(self):
+        for reply in (
+                {"tree": {"nodes": []}},
+                {"tree": {"nodes": [self.BUTTON]},
+                 "settle": {"settled": False, "reason": "timeout"}}):
+            with self.subTest(reply=reply):
+                doc, *_ = self._main(reply=reply,
+                                     launch=lambda n: {"placeholder_suspect": True})
+                app = doc["apps"][0]
+                self.assertEqual((app["result"], app["code"]),
+                                 ("degraded", "PLACEHOLDER_CONTENT"))
+                self.assertIs(app.get("second_observation_needed"), True)
+
+    def test_unsettled_last_observation_is_degraded(self):
+        doc, *_ = self._main({"tree": {"nodes": [self.BUTTON]},
+                              "settle": {"settled": False, "reason": "animating",
+                                         "bound": "timeout"}})
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]),
+                         ("degraded", "OBSERVATION_UNSETTLED"))
+
+    def test_endless_animation_with_bound_frame_still_works(self):
+        doc, *_ = self._main({"tree": {"nodes": [self.BUTTON]},
+                              "settle": {"settled": False, "reason": "animating",
+                                         "animating": True, "bound": "timeout"}})
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]), ("works", "-"))
 
     LOW = "[100,200][160,230]"
 
