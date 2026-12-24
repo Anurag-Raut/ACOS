@@ -1,0 +1,38 @@
+version: 1
+name: ordered-broadcast-same-process
+description: >-
+  Send two ordered broadcasts to one process while a goAsync receiver in the
+  first stays active, and check that each sender gets its own result.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+  - logs
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: pi_ordered_twice}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: pi_ordered_twice}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      timeout_ms: 5000
+      patterns:
+        - '^slow-receive one code=1$'
+        - '^slow-finish one$'
+        - '^slow-result one code=111 data=slow$'
+        - '^slow-receive two code=2$'
+        - '^slow-result two code=222 data=fast$'

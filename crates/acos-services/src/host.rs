@@ -216,6 +216,10 @@ pub trait ServiceObject: Send {
         None
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     /// Handle a transaction whose wire format the decoded `WireOp` vocabulary
     /// cannot express. `data` is positioned just after the interface token and
     /// the implementation writes the **whole** reply (exception header first).
@@ -5393,6 +5397,25 @@ impl ServiceHost {
     /// delivery path for host-originated broadcasts, module broadcasts and a
     /// fired `PendingIntent`.
     fn take_ams_receiver_deliveries(&mut self) -> Vec<PendingDelivery> {
+        let missing = self
+            .entries
+            .get("android.app.IActivityManager")
+            .map_or(true, |entry| entry.object.is_none());
+        if missing {
+            if let Some(state) = self.atms.as_ref() {
+                let expired = state
+                    .lock()
+                    .map(|mut state| {
+                        state
+                            .ams
+                            .expire_ordered_broadcasts(std::time::Instant::now())
+                    })
+                    .unwrap_or(false);
+                if expired {
+                    let _ = self.ensure("android.app.IActivityManager");
+                }
+            }
+        }
         let mut out = self
             .entries
             .get_mut("android.app.IActivityManager")
@@ -5799,10 +5822,28 @@ impl ServiceHost {
     /// Read-only, and saturating: an object that is due *now* answers `now`.
     #[must_use]
     pub fn next_timed_deadline(&self) -> Option<std::time::Instant> {
-        self.dynamic
+        let modules = self
+            .dynamic
             .values()
             .filter_map(|object| object.next_delivery_deadline())
-            .min()
+            .min();
+        let ordered = self
+            .entries
+            .get("android.app.IActivityManager")
+            .and_then(|entry| entry.object.as_ref())
+            .and_then(|object| object.as_any())
+            .and_then(|any| any.downcast_ref::<crate::atms::AtmsService>())
+            .and_then(crate::atms::AtmsService::next_receiver_deadline)
+            .or_else(|| {
+                self.atms.as_ref().and_then(|state| {
+                    let state = state.lock().ok()?;
+                    state.ams.next_ordered_broadcast_deadline()
+                })
+            });
+        match (modules, ordered) {
+            (Some(modules), Some(ordered)) => Some(modules.min(ordered)),
+            (modules, ordered) => modules.or(ordered),
+        }
     }
 
     /// Drain lifecycle/log events from every constructed service.

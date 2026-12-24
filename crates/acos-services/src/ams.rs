@@ -2836,6 +2836,29 @@ pub enum OrderedReceiverTarget {
     Manifest(PendingManifestReceiver),
 }
 
+/// The process that owns one receiver: its `IApplicationThread` when known,
+/// else its uid (manifest receivers always use the uid).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OrderedProcess {
+    app_thread: u64,
+    uid: u32,
+}
+
+impl OrderedProcess {
+    fn same_process(self, other: Self) -> bool {
+        if self.app_thread != 0 && other.app_thread != 0 {
+            self.app_thread == other.app_thread
+        } else {
+            self.uid != 0 && self.uid == other.uid
+        }
+    }
+}
+
+/// `BroadcastConstants.DEFAULT_TIMEOUT` (AOSP treats a receiver that does not
+/// call `finishReceiver` within this time as timed out).
+pub const ORDERED_BROADCAST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
 /// One ordered broadcast in flight.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderedBroadcastRecord {
@@ -2848,6 +2871,8 @@ pub struct OrderedBroadcastRecord {
     pub current_app_thread: u64,
     /// Owning uid of the current receiver.
     pub current_uid: u32,
+    /// Deadline of the current receiver's delivery (`None` while queued).
+    pub delivery_deadline: Option<std::time::Instant>,
     /// Broadcast intent.
     pub intent: IntentFacts,
     /// Current result code.
@@ -2930,6 +2955,9 @@ pub struct AmsState {
     pub broadcast_skips: Vec<BroadcastSkipDiagnostic>,
     /// Ordered broadcasts waiting for receivers to call `finishReceiver`.
     pub ordered_broadcasts: Vec<OrderedBroadcastRecord>,
+    /// Ordered broadcasts waiting for their next receiver's process to finish
+    /// its active ordered receiver.
+    pending_ordered_broadcasts: Vec<OrderedBroadcastRecord>,
     /// Activity results queued by `Activity.createPendingResult` senders.
     pub pending_activity_results: Vec<PendingActivityResult>,
     /// The image's protected-broadcast list, or why it cannot be read, resolved
@@ -6018,9 +6046,33 @@ impl AmsState {
 
     /// `unregisterReceiver`: drop a dynamic receiver.
     pub fn unregister_receiver(&mut self, receiver: u64) -> bool {
+        let now = std::time::Instant::now();
+        self.expire_ordered_broadcasts(now);
         let before = self.receivers.len();
         self.receivers.retain(|r| r.receiver != receiver);
         self.receiver_callers.remove(&receiver);
+        self.pending_receivers
+            .retain(|pending| pending.receiver != receiver);
+        for record in &mut self.ordered_broadcasts {
+            record.targets.retain(|target| {
+                !matches!(target, OrderedReceiverTarget::Dynamic(r) if r.receiver == receiver)
+            });
+        }
+        for record in &mut self.pending_ordered_broadcasts {
+            record.targets.retain(|target| {
+                !matches!(target, OrderedReceiverTarget::Dynamic(r) if r.receiver == receiver)
+            });
+        }
+        if let Some(index) = self
+            .ordered_broadcasts
+            .iter()
+            .position(|record| record.current_receiver == receiver)
+        {
+            let mut record = self.ordered_broadcasts.remove(index);
+            record.delivery_deadline = None;
+            self.deliver_or_queue_ordered_record(record, now);
+        }
+        self.start_waiting_ordered_broadcasts(now);
         self.receivers.len() != before
     }
 
@@ -6085,6 +6137,8 @@ impl AmsState {
         sender: &BroadcastSender,
         options: BroadcastOptions<'_>,
     ) -> Result<i32> {
+        let now = std::time::Instant::now();
+        self.expire_ordered_broadcasts(now);
         self.enforce_protected_broadcast(intent, sender)?;
         let registered_only = intent.flags & FLAG_RECEIVER_REGISTERED_ONLY != 0;
         let target = intent.package.as_deref().filter(|p| !p.is_empty());
@@ -6182,6 +6236,7 @@ impl AmsState {
             current_receiver: 0,
             current_app_thread: 0,
             current_uid: 0,
+            delivery_deadline: None,
             intent: intent.clone(),
             result_code,
             result_data,
@@ -6191,28 +6246,76 @@ impl AmsState {
             share_identity: options.share_identity,
             no_abort: intent.flags & FLAG_RECEIVER_NO_ABORT != 0,
         };
-        self.push_ordered_record(record);
+        self.deliver_or_queue_ordered_record(record, now);
         Ok(i32::try_from(matched).unwrap_or(i32::MAX))
     }
 
-    fn push_ordered_record(&mut self, mut record: OrderedBroadcastRecord) {
-        match record.targets.pop_front() {
-            Some(OrderedReceiverTarget::Dynamic(mut receiver)) => {
+    fn ordered_target_process_with(
+        callers: &BTreeMap<u64, u64>,
+        target: &OrderedReceiverTarget,
+    ) -> OrderedProcess {
+        match target {
+            OrderedReceiverTarget::Dynamic(receiver) => OrderedProcess {
+                app_thread: callers.get(&receiver.receiver).copied().unwrap_or(0),
+                uid: receiver.owner_uid,
+            },
+            OrderedReceiverTarget::Manifest(receiver) => OrderedProcess {
+                app_thread: 0,
+                uid: receiver.owner_uid,
+            },
+        }
+    }
+
+    fn ordered_target_process(&self, target: &OrderedReceiverTarget) -> OrderedProcess {
+        Self::ordered_target_process_with(&self.receiver_callers, target)
+    }
+
+    fn active_ordered_process(record: &OrderedBroadcastRecord) -> OrderedProcess {
+        OrderedProcess {
+            app_thread: record.current_app_thread,
+            uid: record.current_uid,
+        }
+    }
+
+    fn ordered_process_busy(&self, process: OrderedProcess) -> bool {
+        self.ordered_broadcasts
+            .iter()
+            .any(|record| Self::active_ordered_process(record).same_process(process))
+    }
+
+    fn deliver_or_queue_ordered_record(
+        &mut self,
+        mut record: OrderedBroadcastRecord,
+        now: std::time::Instant,
+    ) {
+        let Some(target) = record.targets.front() else {
+            record.delivery_deadline = None;
+            self.queue_ordered_finish(record);
+            return;
+        };
+        let process = self.ordered_target_process(target);
+        if self.ordered_process_busy(process) {
+            record.delivery_deadline = None;
+            self.pending_ordered_broadcasts.push(record);
+            return;
+        }
+        let Some(target) = record.targets.pop_front() else {
+            return;
+        };
+        match target {
+            OrderedReceiverTarget::Dynamic(mut receiver) => {
                 receiver.ordered = true;
                 receiver.result_code = record.result_code;
                 receiver.result_data = record.result_data.clone();
                 receiver.result_extras = record.result_extras.clone();
                 record.current_receiver = receiver.receiver;
-                record.current_app_thread = self
-                    .receiver_callers
-                    .get(&receiver.receiver)
-                    .copied()
-                    .unwrap_or(0);
+                record.current_app_thread = process.app_thread;
                 record.current_uid = receiver.owner_uid;
+                record.delivery_deadline = Some(now + ORDERED_BROADCAST_TIMEOUT);
                 self.ordered_broadcasts.push(record);
                 self.pending_receivers.push(receiver);
             }
-            Some(OrderedReceiverTarget::Manifest(mut receiver)) => {
+            OrderedReceiverTarget::Manifest(mut receiver) => {
                 receiver.ordered = true;
                 receiver.result_code = record.result_code;
                 receiver.result_data = record.result_data.clone();
@@ -6220,11 +6323,154 @@ impl AmsState {
                 record.current_receiver = 0;
                 record.current_app_thread = 0;
                 record.current_uid = receiver.owner_uid;
+                record.delivery_deadline = Some(now + ORDERED_BROADCAST_TIMEOUT);
                 self.ordered_broadcasts.push(record);
                 self.pending_manifest_receivers.push(receiver);
             }
-            None => self.queue_ordered_finish(record),
         }
+    }
+
+    fn start_waiting_ordered_broadcasts(&mut self, now: std::time::Instant) {
+        let mut index = 0;
+        while index < self.pending_ordered_broadcasts.len() {
+            let runnable = {
+                let record = &self.pending_ordered_broadcasts[index];
+                match record.targets.front() {
+                    None => true,
+                    Some(target) => {
+                        let process =
+                            Self::ordered_target_process_with(&self.receiver_callers, target);
+                        !self.ordered_process_busy(process)
+                    }
+                }
+            };
+            if runnable {
+                let record = self.pending_ordered_broadcasts.remove(index);
+                self.deliver_or_queue_ordered_record(record, now);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// Fail ordered receivers whose delivery exceeded
+    /// [`ORDERED_BROADCAST_TIMEOUT`] and release their processes. Current
+    /// result fields stay as they were, like AOSP `DELIVERY_TIMEOUT`.
+    pub fn expire_ordered_broadcasts(&mut self, now: std::time::Instant) -> bool {
+        let mut expired = Vec::new();
+        let mut index = 0;
+        while index < self.ordered_broadcasts.len() {
+            let timed_out = self.ordered_broadcasts[index]
+                .delivery_deadline
+                .is_some_and(|deadline| now >= deadline);
+            if timed_out {
+                expired.push(self.ordered_broadcasts.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        if expired.is_empty() {
+            return false;
+        }
+        for mut record in expired {
+            record.delivery_deadline = None;
+            if record.current_receiver != 0 {
+                let receiver = record.current_receiver;
+                self.pending_receivers
+                    .retain(|pending| pending.receiver != receiver);
+            } else {
+                let uid = record.current_uid;
+                self.pending_manifest_receivers
+                    .retain(|receiver| !(receiver.ordered && receiver.owner_uid == uid));
+            }
+            self.deliver_or_queue_ordered_record(record, now);
+        }
+        self.start_waiting_ordered_broadcasts(now);
+        true
+    }
+
+    /// Earliest delivery deadline of an active ordered receiver.
+    #[must_use]
+    pub fn next_ordered_broadcast_deadline(&self) -> Option<std::time::Instant> {
+        self.ordered_broadcasts
+            .iter()
+            .filter_map(|record| record.delivery_deadline)
+            .min()
+    }
+
+    /// Drop one dead process from `receiver_callers`, fail its active ordered
+    /// receiver, skip its queued ordered targets and return the receiver
+    /// binders it owned.
+    pub fn process_died(&mut self, app_thread: Option<u64>, uid: Option<u32>) -> Vec<u64> {
+        let now = std::time::Instant::now();
+        let dead_thread = app_thread.filter(|thread| *thread != 0);
+        let dead_uid = uid.filter(|uid| *uid != 0);
+        if dead_thread.is_none() && dead_uid.is_none() {
+            return Vec::new();
+        }
+        let mut dead_receivers = BTreeSet::new();
+        for receiver in &self.receivers {
+            let caller = self
+                .receiver_callers
+                .get(&receiver.receiver)
+                .copied()
+                .unwrap_or(0);
+            let by_thread = dead_thread.is_some_and(|thread| caller == thread);
+            let by_uid = caller == 0 && dead_uid.is_some_and(|uid| receiver.uid == uid);
+            if by_thread || by_uid {
+                dead_receivers.insert(receiver.receiver);
+            }
+        }
+        for (&receiver, &caller) in &self.receiver_callers {
+            if dead_thread.is_some_and(|thread| caller == thread) {
+                dead_receivers.insert(receiver);
+            }
+        }
+        let is_dead_process = |process: OrderedProcess| -> bool {
+            match dead_thread {
+                Some(thread) if process.app_thread != 0 => process.app_thread == thread,
+                _ => dead_uid.is_some_and(|uid| process.uid == uid),
+            }
+        };
+        {
+            let callers = &self.receiver_callers;
+            let target_dead = |target: &OrderedReceiverTarget| -> bool {
+                is_dead_process(Self::ordered_target_process_with(callers, target))
+            };
+            for record in &mut self.ordered_broadcasts {
+                record.targets.retain(|target| !target_dead(target));
+            }
+            for record in &mut self.pending_ordered_broadcasts {
+                record.targets.retain(|target| !target_dead(target));
+            }
+        }
+        let mut dead_active = Vec::new();
+        let mut index = self.ordered_broadcasts.len();
+        while index > 0 {
+            index -= 1;
+            if is_dead_process(Self::active_ordered_process(&self.ordered_broadcasts[index])) {
+                dead_active.push(self.ordered_broadcasts.remove(index));
+            }
+        }
+        dead_active.reverse();
+        if !dead_receivers.is_empty() {
+            self.pending_receivers
+                .retain(|pending| !dead_receivers.contains(&pending.receiver));
+        }
+        if let Some(uid) = dead_uid {
+            self.pending_manifest_receivers
+                .retain(|receiver| !(receiver.ordered && receiver.owner_uid == uid));
+        }
+        self.receivers
+            .retain(|receiver| !dead_receivers.contains(&receiver.receiver));
+        self.receiver_callers
+            .retain(|receiver, _| !dead_receivers.contains(receiver));
+        for mut record in dead_active {
+            record.delivery_deadline = None;
+            self.deliver_or_queue_ordered_record(record, now);
+        }
+        self.start_waiting_ordered_broadcasts(now);
+        dead_receivers.into_iter().collect()
     }
 
     fn queue_ordered_finish(&mut self, record: OrderedBroadcastRecord) {
@@ -6254,6 +6500,7 @@ impl AmsState {
         result_extras: Option<Bundle>,
         abort: bool,
     ) -> bool {
+        let now = std::time::Instant::now();
         let caller_uid = acos_parcel::calling_uid();
         let index = self.ordered_broadcasts.iter().position(|record| {
             if record.current_receiver != 0 {
@@ -6270,11 +6517,13 @@ impl AmsState {
         record.result_code = result_code;
         record.result_data = result_data;
         record.result_extras = result_extras;
+        record.delivery_deadline = None;
         if abort && !record.no_abort {
             self.queue_ordered_finish(record);
         } else {
-            self.push_ordered_record(record);
+            self.deliver_or_queue_ordered_record(record, now);
         }
+        self.start_waiting_ordered_broadcasts(now);
         true
     }
 
