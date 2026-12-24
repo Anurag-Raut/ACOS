@@ -1185,6 +1185,20 @@ impl ServeEngine {
             }
         };
         let idle_kill_requested = idle_kill_seconds.is_some();
+        let stable_for_ms = match stable_for_arg(args) {
+            Ok(ms) => ms,
+            Err(value) => {
+                return art_failure(
+                    request_id,
+                    Some(id),
+                    trust,
+                    ErrorCode::InvalidArgument,
+                    "stable_for_ms must be an integer in 0..=600000 (0 or absent adds no                          wait)"
+                        .to_string(),
+                    json!({"field": "stable_for_ms", "value": value}),
+                )
+            }
+        };
         // LAUNCHEXTRAS: `intent_action`, `data` and typed `extras` are
         // launch-time like `animations`/`extra_apks`. A `parcelable` extra is
         // refused by name here, before a guest exists (the encoder cannot send
@@ -1451,20 +1465,32 @@ impl ServeEngine {
                             return art_error(request_id, Some(id), held.trust, &error);
                         }
                         return match session.ensure_bound_tree() {
-                            Ok(tree) => launch_reply(
-                                request_id,
-                                id,
-                                &held,
-                                &mut session,
-                                &tree,
-                                true,
-                                false,
-                                true,
-                                task_finished,
-                                None,
-                                verb_started,
-                                args,
-                            ),
+                            Ok(tree) => {
+                                if let Some(exit) = wait_stable_for(&mut session, stable_for_ms) {
+                                    return guest_exit_envelope(
+                                        request_id,
+                                        id,
+                                        &held,
+                                        &mut session,
+                                        "acos_launch",
+                                        &exit,
+                                    );
+                                }
+                                launch_reply(
+                                    request_id,
+                                    id,
+                                    &held,
+                                    &mut session,
+                                    &tree,
+                                    true,
+                                    false,
+                                    true,
+                                    task_finished,
+                                    None,
+                                    verb_started,
+                                    args,
+                                )
+                            }
                             Err(error) => art_error(request_id, Some(id), held.trust, &error),
                         };
                     }
@@ -1485,20 +1511,32 @@ impl ServeEngine {
                     }
                     self.publish_live(id, &held, &session);
                     return match session.ensure_launch_tree(settle, pixels) {
-                        Ok(tree) => launch_reply(
-                            request_id,
-                            id,
-                            &held,
-                            &mut session,
-                            &tree,
-                            false,
-                            true,
-                            false,
-                            false,
-                            None,
-                            verb_started,
-                            args,
-                        ),
+                        Ok(tree) => {
+                            if let Some(exit) = wait_stable_for(&mut session, stable_for_ms) {
+                                return guest_exit_envelope(
+                                    request_id,
+                                    id,
+                                    &held,
+                                    &mut session,
+                                    "acos_launch",
+                                    &exit,
+                                );
+                            }
+                            launch_reply(
+                                request_id,
+                                id,
+                                &held,
+                                &mut session,
+                                &tree,
+                                false,
+                                true,
+                                false,
+                                false,
+                                None,
+                                verb_started,
+                                args,
+                            )
+                        }
                         Err(error) => art_error(request_id, Some(id), held.trust, &error),
                     };
                 }
@@ -1637,6 +1675,17 @@ impl ServeEngine {
                         );
                     }
                 };
+                if let Some(exit) = wait_stable_for(&mut session, stable_for_ms) {
+                    return guest_exit_envelope_at(
+                        request_id,
+                        id,
+                        trust,
+                        &artifacts,
+                        &mut session,
+                        "acos_launch",
+                        &exit,
+                    );
+                }
                 let held = Arc::new(HeldArtSession {
                     apk: apk.clone(),
                     artifacts: artifacts.clone(),
@@ -2498,6 +2547,21 @@ impl ServeEngine {
         args: &Value,
         ctx: &CallContext,
     ) -> Envelope {
+        if tool == "acos_launch"
+            && args
+                .get("stable_for_ms")
+                .and_then(Value::as_u64)
+                .is_some_and(|ms| ms > 0)
+        {
+            return art_failure(
+                request_id,
+                Some(id),
+                trust_arg(args),
+                ErrorCode::InvalidArgument,
+                "stable_for_ms requires the ART engine",
+                json!({"field": "stable_for_ms", "value": args.get("stable_for_ms")}),
+            );
+        }
         let native_requested = ["native", "flutter", "rn"]
             .iter()
             .any(|key| args.get(*key).and_then(Value::as_bool).unwrap_or(false));
@@ -2708,17 +2772,37 @@ fn guest_exit_envelope(
     verb: &str,
     exit: &GuestExit,
 ) -> Envelope {
+    guest_exit_envelope_at(
+        request_id,
+        id,
+        held.trust,
+        &held.artifacts,
+        session,
+        verb,
+        exit,
+    )
+}
+
+fn guest_exit_envelope_at(
+    request_id: &str,
+    id: &str,
+    trust: Trust,
+    artifacts: &Path,
+    session: &mut ArtSession,
+    verb: &str,
+    exit: &GuestExit,
+) -> Envelope {
     let discarded = session.invalidate_frame();
-    if held.trust == Trust::Trusted {
-        if let Err(error) = flush_logcat_from_final(&held.artifacts) {
+    if trust == Trust::Trusted {
+        if let Err(error) = flush_logcat_from_final(artifacts) {
             eprintln!(
                 "acos serve: persisted log merge failed ({}): {}",
                 error.reason, error.detail
             );
         }
     }
-    let exit_doc = crate::failure::read_session_exit(&held.artifacts);
-    let classified = crate::failure::classify_session_exit(&held.artifacts).or_else(|| {
+    let exit_doc = crate::failure::read_session_exit(artifacts);
+    let classified = crate::failure::classify_session_exit(artifacts).or_else(|| {
         exit.exit_code
             .or(exit.signal)
             .and_then(|_| crate::failure::classify_child_exit(exit_status(exit)))
@@ -2749,7 +2833,7 @@ fn guest_exit_envelope(
         "verb": verb,
         "guest_exit": exit.to_json(),
         "session_exit": facts,
-        "session_exit_path": crate::failure::session_exit_path(&held.artifacts)
+        "session_exit_path": crate::failure::session_exit_path(artifacts)
             .display()
             .to_string(),
         "discarded_frame": discarded.map(|(seq, md5, at)| json!({
@@ -2804,7 +2888,7 @@ fn guest_exit_envelope(
          logcat before retrying the same app."
     };
     with_hint(
-        art_failure(request_id, Some(id), held.trust, code, detail, details),
+        art_failure(request_id, Some(id), trust, code, detail, details),
         hint,
     )
 }
@@ -5800,6 +5884,38 @@ fn idle_kill_seconds_arg(args: &Value) -> Result<Option<u64>, Value> {
             Some(seconds) if seconds <= 86_400 => Ok(Some(seconds)),
             _ => Err(value.clone()),
         },
+    }
+}
+
+fn stable_for_arg(args: &Value) -> Result<u64, Value> {
+    match args.get("stable_for_ms") {
+        None => Ok(0),
+        Some(value) if value.is_null() => Ok(0),
+        Some(value) => match value.as_u64() {
+            Some(ms) if ms <= 600_000 => Ok(ms),
+            _ => Err(value.clone()),
+        },
+    }
+}
+
+fn wait_stable_for(session: &mut ArtSession, stable_for_ms: u64) -> Option<GuestExit> {
+    if stable_for_ms == 0 {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(stable_for_ms);
+    loop {
+        if let Some(exit) = session.liveness() {
+            return Some(exit);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(std::time::Duration::from_millis(50)),
+        );
     }
 }
 

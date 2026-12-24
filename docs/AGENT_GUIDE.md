@@ -634,6 +634,7 @@ Notes that save a run:
   default route is the frozen Rust VM, which verifies far less. The **MCP**
   session tools are not like that: they run real ART by default (see Limits).
   Use `--engine art` on the CLI for anything you intend to trust.
+* `--stable-for <seconds>` / `acos_launch {stable_for_ms}` waits after the first frame and fails `APP_CRASHED` if the app dies in that window (off by default); check `acos session status` again before you report a pass.
 * `--service id[:profile][,config]` attaches a service module to the session
   (repeatable; `core` is always attached first at `real`). It needs a session
   host, so use `--engine art` (or `--keep`); the bare in-process Rust VM has no
