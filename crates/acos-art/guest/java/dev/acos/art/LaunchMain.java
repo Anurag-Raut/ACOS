@@ -9511,7 +9511,7 @@ public final class LaunchMain {
         if (token == null || previous == token || sHostLaunchAwaitingObservation) return;
         try {
             java.util.List<IBinder> chain = hostForegroundChain(token);
-            if (chain.isEmpty()) return;
+            if (chain.isEmpty() || chain.get(0) != token) return;
             synchronized (sForegroundLock) {
                 if (sCurrentToken != previous) return;
                 recordOrderLocked(chain);
