@@ -39,7 +39,12 @@ fn rel32(code: &[u8], at: usize) -> i64 {
     ]))
 }
 
-/// Repair every defective slow path in one oat file and return their number.
+pub struct RepairReport {
+    pub repaired: usize,
+    pub unrepaired: usize,
+}
+
+/// Repair every defective slow path in one oat file.
 ///
 /// A jump is defective when its target is outside the oat file, because compiled
 /// code never jumps directly into another file. The correct target is the
@@ -47,10 +52,12 @@ fn rel32(code: &[u8], at: usize) -> i64 {
 /// compare with the unloaded register becomes an unconditional jump to the
 /// runtime path, which handles every `VarHandle` type. A defective slow path
 /// without a single entry branch is an error, and the caller must not use the
-/// image. Method metadata can follow a call that does not return, so the type
-/// check after the jump is a part of the match.
-fn repair(code: &mut [u8]) -> Result<usize> {
+/// image. A call-shaped sequence with an outside jump and a different pattern
+/// increments `unrepaired`. Method metadata can follow a call that does not
+/// return, so the type check after the jump is a part of the match.
+fn repair(code: &mut [u8]) -> Result<RepairReport> {
     let mut repaired = 0;
+    let mut unrepaired = 0;
     let mut call = 0;
     while call + CALL_LEN + 5 + 9 <= code.len() {
         let is_call = code[call..].starts_with(&[0x65, 0xff, 0x14, 0x25])
@@ -64,10 +71,14 @@ fn repair(code: &mut [u8]) -> Result<usize> {
         let compare = next + usize::from(code[next] & 0xf0 == 0x40);
         let branch = compare + 2;
         let target = next as i64 + rel32(code, disp);
+        let jumps_outside = !(0..code.len() as i64).contains(&target);
         if code[compare] != 0x3b
             || code[branch..branch + 2] != [0x0f, 0x85]
-            || (0..code.len() as i64).contains(&target)
+            || !jumps_outside
         {
+            if jumps_outside {
+                unrepaired += 1;
+            }
             call += 1;
             continue;
         }
@@ -92,22 +103,28 @@ fn repair(code: &mut [u8]) -> Result<usize> {
         repaired += 1;
         call = branch;
     }
-    Ok(repaired)
+    Ok(RepairReport {
+        repaired,
+        unrepaired,
+    })
 }
 
-/// [`repair`] for every `.oat` file of a boot image directory. Returns the
-/// number of repaired slow paths.
-pub fn repair_dir(dir: &Path) -> Result<usize> {
-    let mut total = 0;
+/// [`repair`] for every `.oat` file of a boot image directory.
+pub fn repair_dir(dir: &Path) -> Result<RepairReport> {
+    let mut total = RepairReport {
+        repaired: 0,
+        unrepaired: 0,
+    };
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "oat") {
             let mut code = fs::read(&path)?;
-            let repaired = repair(&mut code)?;
-            if repaired > 0 {
+            let report = repair(&mut code)?;
+            if report.repaired > 0 {
                 fs::write(&path, &code)?;
-                total += repaired;
+                total.repaired += report.repaired;
             }
+            total.unrepaired += report.unrepaired;
         }
     }
     Ok(total)
@@ -131,18 +148,21 @@ mod tests {
     #[test]
     fn a_jump_out_of_the_file_returns_after_the_entry_branch() {
         let mut code = method(-0x0334_5096);
-        assert_eq!(repair(&mut code).unwrap(), 1);
+        let report = repair(&mut code).unwrap();
+        assert_eq!((report.repaired, report.unrepaired), (1, 0));
         let next = 16 + 7 + CALL_LEN + 5;
         assert_eq!(next as i64 + rel32(&code, next - 4), 16 + JCC_LEN as i64);
         assert_eq!(code[next + 3..next + 9], [0x90, 0xe9, 0x3e, 0, 0, 0]);
-        assert_eq!(repair(&mut code).unwrap(), 0);
+        let report = repair(&mut code).unwrap();
+        assert_eq!((report.repaired, report.unrepaired), (0, 0));
     }
 
     #[test]
     fn correct_code_does_not_change() {
         let good = method(-14);
         let mut code = good.clone();
-        assert_eq!(repair(&mut code).unwrap(), 0);
+        let report = repair(&mut code).unwrap();
+        assert_eq!((report.repaired, report.unrepaired), (0, 0));
         assert_eq!(code, good);
     }
 
@@ -158,7 +178,18 @@ mod tests {
         let mut code = method(-0x0334_5096);
         code[16 + 7 + CALL_LEN + 5 + 1] = 0x89;
         let data = code.clone();
-        assert_eq!(repair(&mut code).unwrap(), 0);
+        let report = repair(&mut code).unwrap();
+        assert_eq!((report.repaired, report.unrepaired), (0, 1));
+        assert_eq!(code, data);
+    }
+
+    #[test]
+    fn an_in_file_jump_with_another_pattern_is_not_reported() {
+        let mut code = method(-14);
+        code[16 + 7 + CALL_LEN + 5 + 1] = 0x89;
+        let data = code.clone();
+        let report = repair(&mut code).unwrap();
+        assert_eq!((report.repaired, report.unrepaired), (0, 0));
         assert_eq!(code, data);
     }
 }
