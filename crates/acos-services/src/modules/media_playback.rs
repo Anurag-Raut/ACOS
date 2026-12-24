@@ -317,6 +317,8 @@ struct AudioTrackRecord {
     id: u32,
     port_id: i32,
     session_id: i32,
+    /// Its client called `acquireAudioSessionId`.
+    holds_session: bool,
     owner_pid: i32,
     stream_type: i32,
     sample_rate: i32,
@@ -762,7 +764,6 @@ struct MediaPlaybackState {
     tracks: Vec<AudioTrackRecord>,
     next_track_id: u32,
     next_unique_id: i32,
-    next_session_id: i32,
     /// `acquireAudioSessionId` counts per session and process.
     session_refs: BTreeMap<(i32, i32), u32>,
     next_port_id: i32,
@@ -796,7 +797,6 @@ impl MediaPlaybackState {
             tracks: Vec::new(),
             next_track_id: 1,
             next_unique_id: 100,
-            next_session_id: 1,
             session_refs: BTreeMap::new(),
             next_port_id: 10,
             focus_stack: Vec::new(),
@@ -864,19 +864,45 @@ impl MediaPlaybackState {
         ids.len()
     }
 
-    /// Drop one `acquireAudioSessionId` of the calling process. The tracks of
-    /// the session end only when no process holds the session any more: an
-    /// `AudioEffect` acquires and releases the session of a playing track.
-    fn release_audio_session(&mut self, session: i32) {
-        let key = (session, acos_parcel::calling_pid());
-        if let Some(count) = self.session_refs.get_mut(&key) {
-            *count -= 1;
-            if *count == 0 {
-                self.session_refs.remove(&key);
-            }
+    /// Count one `acquireAudioSessionId` of the calling process. An
+    /// `AudioTrack` makes this call right after its creation.
+    fn acquire_audio_session(&mut self, session: i32) {
+        let pid = acos_parcel::calling_pid();
+        *self.session_refs.entry((session, pid)).or_insert(0) += 1;
+        let new = |t: &&mut AudioTrackRecord| {
+            t.session_id == session && t.owner_pid == pid && !t.holds_session
+        };
+        if let Some(track) = self.tracks.iter_mut().find(new) {
+            track.holds_session = true;
         }
-        if !self.session_refs.keys().any(|(held, _)| *held == session) {
+    }
+
+    /// Drop one `acquireAudioSessionId` of the calling process. The destructor
+    /// of an `AudioTrack` stops the track and then makes this call; an
+    /// `AudioEffect` makes it too. A track is gone when the process holds the
+    /// session fewer times than it has tracks in it: this is the oldest track
+    /// that does not play.
+    fn release_audio_session(&mut self, session: i32) {
+        let pid = acos_parcel::calling_pid();
+        let Some(count) = self.session_refs.get_mut(&(session, pid)) else {
             self.release_tracks_where("track_release", |t| t.session_id == session);
+            return;
+        };
+        *count -= 1;
+        let count = *count as usize;
+        if count == 0 {
+            self.session_refs.remove(&(session, pid));
+        }
+        let mut holders: Vec<&AudioTrackRecord> = self
+            .tracks
+            .iter()
+            .filter(|t| t.session_id == session && t.owner_pid == pid && t.holds_session)
+            .filter(|t| t.state != TrackState::Released)
+            .collect();
+        if holders.len() > count {
+            holders.sort_by_key(|t| t.state == TrackState::Playing);
+            let gone = holders[0].id;
+            self.release_track(gone);
         }
     }
 
@@ -2038,6 +2064,7 @@ impl AudioFlingerService {
         }
         let mut attr = OutputAttrSummary::default();
         let mut req_frame_count = 0i64;
+        let mut session_id = 0;
         let mut shared_buf = None;
         let parsed = if data.read_parcelable_marker()? {
             read_parcelable_bounded(data, |p, end| {
@@ -2058,6 +2085,8 @@ impl AudioFlingerService {
                     if let Ok(req_fc) = p.read_int64() {
                         req_frame_count = req_frame_count.max(req_fc);
                     }
+                    p.set_data_position(end - 4);
+                    session_id = p.read_int32()?;
                 }
                 Ok(())
             })
@@ -2080,6 +2109,13 @@ impl AudioFlingerService {
         } else {
             DEFAULT_SAMPLE_RATE
         };
+        if session_id < 0 {
+            return self.reject_track(
+                reply,
+                STATUS_BAD_VALUE,
+                &format!("createTrack: session {session_id} is not an audio session"),
+            );
+        }
         let requested_frames = usize::try_from(req_frame_count.max(0)).unwrap_or(usize::MAX);
         if requested_frames
             .checked_mul(frame_size)
@@ -2157,14 +2193,17 @@ impl AudioFlingerService {
         st.next_track_id = st.next_track_id.saturating_add(1);
         let port_id = st.next_port_id;
         st.next_port_id = st.next_port_id.saturating_add(1);
-        let session_id = st.next_session_id;
-        st.next_session_id = st.next_session_id.saturating_add(1);
+        if session_id == 0 {
+            session_id = st.next_unique_id;
+            st.next_unique_id = st.next_unique_id.saturating_add(1);
+        }
         let stream_type = stream_type_from_usage(attr.usage);
 
         let track_record = AudioTrackRecord {
             id: track_id,
             port_id,
             session_id,
+            holds_session: false,
             owner_pid: acos_parcel::calling_pid(),
             stream_type,
             sample_rate,
@@ -2328,8 +2367,7 @@ impl ServiceObject for AudioFlingerService {
             }
             TX_AF_ACQUIRE_AUDIO_SESSION_ID => {
                 let session = data.read_int32()?;
-                let key = (session, acos_parcel::calling_pid());
-                *lock(&self.state).session_refs.entry(key).or_insert(0) += 1;
+                lock(&self.state).acquire_audio_session(session);
                 write_status_ok(reply);
             }
             TX_AF_REGISTER_CLIENT
@@ -3941,6 +3979,25 @@ mod tests {
         req.set_data_position(0);
         let mut rep = Parcel::new();
         host.transact(af, code, &mut req, &mut rep, 0).unwrap();
+    }
+
+    #[test]
+    fn tracks_that_share_a_session_end_one_by_one() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let session = 700;
+        let tracks: Vec<BinderId> = (0..2)
+            .map(|_| {
+                let mut rep = create_track_in_session(&mut host, 0, session);
+                acquire_session(&mut host, session);
+                read_created_track(&mut rep).binder
+            })
+            .collect();
+        track_tx(&mut host, tracks[0], TX_TRACK_START);
+        create_track_in_session(&mut host, 0, session);
+        release_session(&mut host, session);
+        let audio = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        let states: Vec<_> = audio["tracks"].as_array().unwrap().iter().map(|t| &t["state"]).collect();
+        assert_eq!(states, ["playing", "released", "stopped"], "the track that stopped is gone");
     }
 
     #[test]

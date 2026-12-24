@@ -163,7 +163,7 @@ fn static_track(loops: Option<(u32, u32, i32)>) -> (AudioTrackRecord, PcmCapture
     file.write_all_at(&pcm, 0).unwrap();
     put(&cblk, CBLK_OFF_FLAGS, 0);
     let record = AudioTrackRecord {
-        id: 1, port_id: 1, session_id: 1, owner_pid: 1, stream_type: 3, sample_rate: 48_000,
+        id: 1, port_id: 1, session_id: 1, holds_session: false, owner_pid: 1, stream_type: 3, sample_rate: 48_000,
         channels: 2, bits_per_sample: 16, is_float_pcm: false, frame_size: 4, frame_count: 960,
         mode: TrackMode::Static, state: TrackState::Stopped,
         cblk_file: Some(cblk.try_clone().unwrap()),
@@ -227,4 +227,23 @@ fn a_static_loop_repeats_its_frames_and_stop_ends_it_at_once() {
     track.start(at(0));
     track.pump(&mut capture, at(100));
     assert_eq!(track.frames_written, 0, "an invalid loop ends the track");
+}
+
+#[test]
+fn a_track_uses_the_session_that_the_app_asks_for() {
+    let (_reg, mut host) = attached(Profile::Real);
+    let mut session_of = |asked: i32| {
+        let mut rep = create_track_in_session(&mut host, 0, asked);
+        let exception = rep.read_int32().unwrap();
+        if exception != 0 {
+            return Err(exception);
+        }
+        rep.set_data_position(rep.data_position() + 32);
+        Ok(rep.read_int32().unwrap())
+    };
+    assert_eq!(session_of(4321), Ok(4321));
+    let allocated = session_of(0).unwrap();
+    assert!(allocated > 0);
+    assert_ne!(session_of(0), Ok(allocated));
+    assert_eq!(session_of(-1), Err(EX_SERVICE_SPECIFIC));
 }
