@@ -90,7 +90,7 @@ pub const PAGE: u32 = 4096;
 
 /// The ACOS image-format version. Bump when the recipe, the flags or the
 /// on-disk layout changes: every cached entry then misses once and is rebuilt.
-pub const IMAGE_FORMAT_VERSION: u32 = 1;
+pub const IMAGE_FORMAT_VERSION: u32 = 2;
 /// Cache manifest identity (independent of [`IMAGE_FORMAT_VERSION`]).
 pub const CACHE_FORMAT: &str = "acos-art-boot-image/1";
 /// Entry directories kept in the cache (current + one previous input set).
@@ -1229,6 +1229,8 @@ pub fn build_to(root: &ArtRoot, out: &Path, image_format: &str, base: u32) -> Re
             named.join("boot.art").display()
         )));
     }
+    let repaired = crate::oat_repair::repair_dir(&named)?;
+    eprintln!("acos-art: dex2oat64: repaired {repaired} VarHandle slow paths");
     Ok(BuildReport {
         elapsed_ms,
         jars: jars.len(),

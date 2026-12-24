@@ -60,6 +60,7 @@ pub mod launch;
 pub mod launcher;
 pub mod live_view;
 pub mod logd;
+mod oat_repair;
 pub mod props;
 pub mod rn_prefs;
 pub mod seccomp;
