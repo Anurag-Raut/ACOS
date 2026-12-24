@@ -7335,6 +7335,11 @@ impl AtmsService {
                 } else {
                     (2, 3, 6, "")
                 };
+                let caller = args
+                    .first()
+                    .and_then(Value::as_binder)
+                    .map(|b| b.0)
+                    .unwrap_or(0);
                 let receiver = args
                     .get(receiver_index)
                     .and_then(Value::as_binder)
@@ -7357,6 +7362,7 @@ impl AtmsService {
                 registration.uid = acos_parcel::calling_uid();
                 registration.required_permission = required_permission;
                 let sticky = state.register_receiver(registration)?;
+                state.ams.note_receiver_caller(receiver, caller);
                 let reply_intent = sticky
                     .map(|intent| intent.to_parcelable())
                     .unwrap_or(Parcelable::Null);

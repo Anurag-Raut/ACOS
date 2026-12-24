@@ -2843,6 +2843,9 @@ pub struct OrderedBroadcastRecord {
     pub targets: std::collections::VecDeque<OrderedReceiverTarget>,
     /// The binder of the currently delivered dynamic receiver (`0` for manifest).
     pub current_receiver: u64,
+    /// The `IApplicationThread` binder of the currently delivered receiver's
+    /// process, as passed to `registerReceiver` (`0` when unknown).
+    pub current_app_thread: u64,
     /// Owning uid of the current receiver.
     pub current_uid: u32,
     /// Broadcast intent.
@@ -2899,6 +2902,9 @@ pub struct AmsState {
     pub services: BTreeMap<String, ServiceRecord>,
     /// Dynamically registered receivers.
     pub receivers: Vec<ReceiverRecord>,
+    /// `IApplicationThread` binder each dynamic `IIntentReceiver` was
+    /// registered from, keyed by its receiver binder.
+    receiver_callers: BTreeMap<u64, u64>,
     pub sticky_broadcasts: BTreeMap<Option<String>, Vec<StickyBroadcast>>,
     /// Published providers, keyed by authority.
     pub providers: BTreeMap<String, ProviderRecord>,
@@ -6017,7 +6023,14 @@ impl AmsState {
     pub fn unregister_receiver(&mut self, receiver: u64) -> bool {
         let before = self.receivers.len();
         self.receivers.retain(|r| r.receiver != receiver);
+        self.receiver_callers.remove(&receiver);
         self.receivers.len() != before
+    }
+
+    pub(crate) fn note_receiver_caller(&mut self, receiver: u64, caller: u64) {
+        if receiver != 0 && caller != 0 {
+            self.receiver_callers.insert(receiver, caller);
+        }
     }
 
     /// `broadcastIntent`: queue deliveries to every matching dynamic and
@@ -6170,6 +6183,7 @@ impl AmsState {
         let record = OrderedBroadcastRecord {
             targets: targets.into_iter().map(|(_, target)| target).collect(),
             current_receiver: 0,
+            current_app_thread: 0,
             current_uid: 0,
             intent: intent.clone(),
             result_code,
@@ -6192,6 +6206,11 @@ impl AmsState {
                 receiver.result_data = record.result_data.clone();
                 receiver.result_extras = record.result_extras.clone();
                 record.current_receiver = receiver.receiver;
+                record.current_app_thread = self
+                    .receiver_callers
+                    .get(&receiver.receiver)
+                    .copied()
+                    .unwrap_or(0);
                 record.current_uid = receiver.owner_uid;
                 self.ordered_broadcasts.push(record);
                 self.pending_receivers.push(receiver);
@@ -6202,6 +6221,7 @@ impl AmsState {
                 receiver.result_data = record.result_data.clone();
                 receiver.result_extras = record.result_extras.clone();
                 record.current_receiver = 0;
+                record.current_app_thread = 0;
                 record.current_uid = receiver.owner_uid;
                 self.ordered_broadcasts.push(record);
                 self.pending_manifest_receivers.push(receiver);
@@ -6239,9 +6259,12 @@ impl AmsState {
     ) -> bool {
         let caller_uid = acos_parcel::calling_uid();
         let index = self.ordered_broadcasts.iter().position(|record| {
-            (receiver != 0 && record.current_receiver == receiver)
-                || (receiver == 0 && record.current_receiver == 0)
-                || (caller_uid != 0 && record.current_uid == caller_uid)
+            if record.current_receiver != 0 {
+                (record.current_app_thread != 0 && record.current_app_thread == receiver)
+                    || record.current_receiver == receiver
+            } else {
+                caller_uid == 0 || record.current_uid == caller_uid
+            }
         });
         let Some(index) = index else {
             return false;
@@ -7152,6 +7175,10 @@ pub fn dispatch_with_caller(
                 4
             };
             let filter_index = receiver_index + 1;
+            let caller = value(0)
+                .and_then(Value::as_binder)
+                .map(|b| b.0)
+                .unwrap_or(0);
             let package = value(1)
                 .and_then(Value::as_str)
                 .unwrap_or_default()
@@ -7175,6 +7202,7 @@ pub fn dispatch_with_caller(
                 filter,
                 flags,
             )?;
+            state.note_receiver_caller(receiver, caller);
             let reply_intent = sticky
                 .map(|intent| intent.to_parcelable())
                 .unwrap_or(Parcelable::Null);

@@ -4465,6 +4465,210 @@
     }
 
     #[test]
+    fn finish_receiver_matches_only_its_binder_not_another_receiver_of_the_same_uid() {
+        let mut state = AmsState::new();
+        state.install_accepted_receiver(
+            0x101,
+            "same.one",
+            10_200,
+            None,
+            ReceiverFilter {
+                actions: vec!["ord.ONE".into()],
+                priority: 9,
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        state.install_accepted_receiver(
+            0x102,
+            "same.two",
+            10_200,
+            None,
+            ReceiverFilter {
+                actions: vec!["ord.TWO".into()],
+                priority: 5,
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        for (action, expected) in [("ord.ONE", 1), ("ord.TWO", 1)] {
+            assert_eq!(
+                state
+                    .broadcast_with_options(
+                        &IntentFacts::action(action),
+                        0x99,
+                        1,
+                        None,
+                        &BroadcastSender::system(),
+                        BroadcastOptions::default(),
+                    )
+                    .expect("ordered"),
+                expected
+            );
+        }
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            pending.iter().map(|p| p.receiver).collect::<Vec<_>>(),
+            vec![0x101, 0x102],
+            "each broadcast starts at its own receiver"
+        );
+        assert_eq!(state.ordered_broadcasts.len(), 2);
+        assert_eq!(state.ordered_broadcasts[0].current_receiver, 0x101);
+        assert_eq!(state.ordered_broadcasts[1].current_receiver, 0x102);
+        acos_parcel::registry::push_calling_identity(10_200, 4200);
+        assert!(
+            !state.finish_receiver(0xDEAD, 9, None, None, false),
+            "an unknown binder does not finish a record of the caller uid"
+        );
+        assert!(
+            !state.finish_receiver(0, 9, None, None, false),
+            "a manifest finish does not match a dynamic receiver of the caller uid"
+        );
+        assert_eq!(state.ordered_broadcasts.len(), 2);
+        assert!(state.finish_receiver(0x102, 7, Some("second".into()), None, false));
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            (
+                pending[0].receiver,
+                pending[0].result_code,
+                pending[0].result_data.as_deref()
+            ),
+            (0x99, 7, Some("second")),
+            "the second broadcast finishes, not the first broadcast of the same uid"
+        );
+        assert_eq!(state.ordered_broadcasts.len(), 1);
+        assert_eq!(
+            state.ordered_broadcasts[0].current_receiver, 0x101,
+            "the first broadcast still waits for its own receiver"
+        );
+        assert!(state.finish_receiver(0x101, 6, Some("first".into()), None, false));
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            (
+                pending[0].receiver,
+                pending[0].result_code,
+                pending[0].result_data.as_deref()
+            ),
+            (0x99, 6, Some("first"))
+        );
+        acos_parcel::registry::pop_calling_identity();
+        assert!(state.ordered_broadcasts.is_empty());
+    }
+
+    #[test]
+    fn finish_receiver_for_a_manifest_receiver_requires_the_owners_uid() {
+        let mut state = ordered_receivers_state();
+        let intent = IntentFacts::action("ord.ACTION");
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &intent,
+                    0x99,
+                    1,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("ordered"),
+            3
+        );
+        assert_eq!(state.take_pending_receivers()[0].receiver, 0x88);
+        assert!(state.finish_receiver(0x88, 1, None, None, false));
+        assert_eq!(state.take_pending_manifest_receivers().len(), 1);
+        acos_parcel::registry::push_calling_identity(10_151, 4200);
+        assert!(
+            !state.finish_receiver(0, 2, None, None, false),
+            "a different uid cannot finish a manifest receiver"
+        );
+        assert_eq!(state.ordered_broadcasts.len(), 1);
+        acos_parcel::registry::pop_calling_identity();
+        acos_parcel::registry::push_calling_identity(10_150, 4200);
+        assert!(state.finish_receiver(0, 2, None, None, false));
+        assert_eq!(state.take_pending_receivers()[0].receiver, 0x77);
+        acos_parcel::registry::pop_calling_identity();
+    }
+
+    #[test]
+    fn finish_receiver_matches_the_registered_application_thread_binder() {
+        let mut state = AmsState::new();
+        state.install_accepted_receiver(
+            0x101,
+            "same.one",
+            10_200,
+            None,
+            ReceiverFilter {
+                actions: vec!["ord.ONE".into()],
+                priority: 9,
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        state.install_accepted_receiver(
+            0x102,
+            "same.two",
+            10_200,
+            None,
+            ReceiverFilter {
+                actions: vec!["ord.TWO".into()],
+                priority: 5,
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        state.note_receiver_caller(0x101, 0x501);
+        state.note_receiver_caller(0x102, 0x502);
+        for action in ["ord.ONE", "ord.TWO"] {
+            assert_eq!(
+                state
+                    .broadcast_with_options(
+                        &IntentFacts::action(action),
+                        0x99,
+                        1,
+                        None,
+                        &BroadcastSender::system(),
+                        BroadcastOptions::default(),
+                    )
+                    .expect("ordered"),
+                1
+            );
+        }
+        assert_eq!(state.take_pending_receivers().len(), 2);
+        acos_parcel::registry::push_calling_identity(10_200, 4200);
+        assert!(
+            !state.finish_receiver(0x503, 9, None, None, false),
+            "an application thread that did not register a receiver cannot finish it"
+        );
+        assert!(
+            !state.finish_receiver(0, 9, None, None, false),
+            "no binder does not finish a dynamic receiver"
+        );
+        assert_eq!(state.ordered_broadcasts.len(), 2);
+        assert!(state.finish_receiver(0x502, 7, Some("second".into()), None, false));
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            (
+                pending[0].receiver,
+                pending[0].result_code,
+                pending[0].result_data.as_deref()
+            ),
+            (0x99, 7, Some("second")),
+            "the second broadcast finishes through its application thread"
+        );
+        assert!(state.finish_receiver(0x501, 6, Some("first".into()), None, false));
+        let pending = state.take_pending_receivers();
+        assert_eq!(
+            (
+                pending[0].receiver,
+                pending[0].result_code,
+                pending[0].result_data.as_deref()
+            ),
+            (0x99, 6, Some("first"))
+        );
+        acos_parcel::registry::pop_calling_identity();
+        assert!(state.ordered_broadcasts.is_empty());
+    }
+
+    #[test]
     fn ordered_broadcast_abort_stops_delivery_unless_no_abort_is_set() {
         let mut state = ordered_receivers_state();
         let intent = IntentFacts::action("ord.ACTION");
