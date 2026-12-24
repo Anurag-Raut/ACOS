@@ -166,6 +166,10 @@ pub struct WmsState {
     /// per-window frame writers; this state owns hit-testing, sequencing and
     /// ack accounting.
     pub input: crate::input::InputDispatcher,
+    /// The live session's `FOCUS` publisher, when one is installed. A pinned
+    /// task change can move WMS focus outside an `add`/`relayout`/`remove`
+    /// transaction, so [`Self::refresh_focus`] publishes it here too.
+    live_input: Option<Arc<Mutex<crate::window_session::input_dispatch::InputDispatch>>>,
     /// The real compositor layer behind each `acos-wm` window surface handle
     /// (W5). Populated on the first `relayout` of a window.
     pub surface_layers: std::collections::HashMap<u64, SurfaceLayerBinding>,
@@ -231,6 +235,7 @@ impl WmsState {
             finish_drawing_count: 0,
             frames_published: 0,
             input: crate::input::InputDispatcher::new(),
+            live_input: None,
             surface_layers: std::collections::HashMap::new(),
             added_ns: std::collections::HashMap::new(),
             wake: None,
@@ -241,6 +246,15 @@ impl WmsState {
     /// windows' layers (the `registry` install path does this).
     pub fn set_compositor(&mut self, compositor: Arc<Mutex<crate::surface_client::SurfaceState>>) {
         self.compositor = Some(compositor);
+    }
+
+    /// Attach the live input dispatcher so focus changes outside a window
+    /// transaction still publish `FOCUS(true/false)` to the guest channels.
+    pub fn attach_live_input(
+        &mut self,
+        input: Arc<Mutex<crate::window_session::input_dispatch::InputDispatch>>,
+    ) {
+        self.live_input = Some(input);
     }
 
     /// The VM transport's current session (see [`WmsState::current`]).
@@ -523,6 +537,27 @@ impl WmsState {
         changed
     }
 
+    /// Raise an app task's windows without changing focus.
+    pub fn raise_task(&mut self, task_id: i32) -> bool {
+        self.wm.raise_task(task_id)
+    }
+
+    /// Republish focus after a pinned-task change (see [`WindowManager::refresh_focus`]).
+    pub fn refresh_focus(&mut self) {
+        let before = self.wm.callbacks.len();
+        self.wm.refresh_focus();
+        if let Some(input) = &self.live_input {
+            let focus = self.wm.focus.map(BinderId);
+            let mut dispatch = input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(error) = dispatch.set_focus(focus) {
+                eprintln!("ACOSWMS refresh_focus: publish focus failed: {error}");
+            }
+        }
+        self.wake_queued_deliveries(before);
+    }
+
     pub fn split_focus_change_at(&mut self, x: i32, y: i32) -> Option<(String, String)> {
         let before = self.wm.callbacks.len();
         let (from, to) = self
@@ -660,11 +695,38 @@ impl WmsState {
                 right: task.bounds.right,
                 bottom: task.bounds.bottom,
             });
+        let chrome = Self::window_chrome(record);
         let mut state = compositor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.set_layer_task_crop(binding.handle, task_crop);
-        state.set_layer_placement(binding.handle, placement)
+        let placed = state.set_layer_placement(binding.handle, placement);
+        state.set_layer_chrome(binding.handle, chrome);
+        placed
+    }
+
+    fn window_chrome(
+        record: &acos_wm::WindowRecord,
+    ) -> crate::status_strip::WindowChrome {
+        crate::status_strip::WindowChrome {
+            requested_visible_types: record.requested_visible_types,
+            system_ui_visibility: record.params.system_ui_visibility,
+            insets_appearance: record.params.insets_appearance,
+            is_app: record.kind == acos_wm::WindowKind::Application
+                && record.params.package_name.as_deref()
+                    != Some(crate::modules::notifications::SHADE_PACKAGE),
+        }
+    }
+
+    /// The status bar chrome bits of the topmost visible application window.
+    #[must_use]
+    pub fn status_bar_chrome(&self) -> Option<crate::status_strip::WindowChrome> {
+        self.wm
+            .windows
+            .values()
+            .filter(|record| record.visible && Self::window_chrome(record).is_app)
+            .max_by_key(|record| (record.z, record.seq))
+            .map(Self::window_chrome)
     }
 
     /// `IWindowSession.addToDisplayAsUser` on `session`.
@@ -991,7 +1053,18 @@ impl WmsState {
         if self.wm.window_session(window) != Some(session) {
             return Ok(());
         }
-        self.wm.update_requested_visible_types(window, types)
+        self.wm.update_requested_visible_types(window, types)?;
+        let Some(compositor) = self.compositor.clone() else {
+            return Ok(());
+        };
+        let enabled = compositor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status_strip_enabled();
+        if enabled {
+            self.refresh_bound_layer_placements(&compositor);
+        }
+        Ok(())
     }
 
     /// The in-process IME showed/hid the soft input on the focused window.

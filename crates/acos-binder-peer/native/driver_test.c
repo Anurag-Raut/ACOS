@@ -57,6 +57,12 @@
 //      Two deferred releases run in FIFO turn order: A releases while B's
 //      delivery remains queued, then B releases once after its delivery.
 //
+//  13. a process can hold more than 512 host binders, each with its own handle,
+//      and a handle is free again after its last reference. The full table used
+//      to hand out handle 0, the service manager.
+//  14. a reply buffer is reclaimed, and a parcel that names an unknown local node
+//      fails instead of handing its raw number to the guest.
+//
 // Every check prints `ok N - name` or `not ok N - name: detail`; the last line
 // is `RESULT failures=<n>`.
 #define _GNU_SOURCE
@@ -201,8 +207,15 @@ static void* peer_main(void* arg) {
                 struct flat_binder_object obj;
                 memset(&obj, 0, sizeof(obj));
                 obj.hdr.type = BINDER_TYPE_BINDER;
-                obj.binder = (binder_uintptr_t)TEST_HOST_NODE;
-                obj.cookie = (binder_uintptr_t)TEST_HOST_NODE;
+                uint32_t index = 0;
+                memcpy(&index, buf + sizeof(h), sizeof(index));
+                obj.binder = (binder_uintptr_t)(TEST_HOST_NODE + index);
+                obj.cookie = obj.binder;
+                if (index == UINT32_MAX) {
+                    memset(&obj, 0, sizeof(obj));
+                    obj.hdr.type = BINDER_TYPE_HANDLE;
+                    obj.handle = 999999;
+                }
                 memcpy(body + 4, &obj, sizeof(obj));
                 uint64_t off = 4;
                 peer_write_frame_from(F_RSP, h.seq, 0, 0, h.target, body, sizeof(body), &off,
@@ -599,8 +612,9 @@ static void guest_ref_cmd(int fd, uint32_t cmd, uint32_t handle) {
     ioctl(fd, BINDER_WRITE_READ, &bwr);
 }
 
-static void guest_request_handle_reply(int fd) {
+static void guest_request_handle_reply_for(int fd, uint32_t index) {
     uint8_t data[8] = {0};
+    memcpy(data, &index, sizeof(index));
     struct binder_transaction_data tr;
     memset(&tr, 0, sizeof(tr));
     tr.target.handle = 0;
@@ -618,6 +632,23 @@ static void guest_request_handle_reply(int fd) {
     ioctl(fd, BINDER_WRITE_READ, &bwr);
     guest_read(fd);
     guest_wait_reply(fd);
+}
+
+static void guest_request_handle_reply(int fd) { guest_request_handle_reply_for(fd, 0); }
+
+/// The handle in the newest reply, or UINT32_MAX when there is no reply.
+static uint32_t last_reply_handle(void) {
+    uint32_t handle = UINT32_MAX;
+    pthread_mutex_lock(&g_seen_mu);
+    for (int i = g_nseen - 1; i >= 0; i--)
+        if (g_seen[i].cmd == BR_REPLY && g_seen[i].buffer != NULL) {
+            struct flat_binder_object obj;
+            memcpy(&obj, g_seen[i].buffer + 4, sizeof(obj));
+            handle = obj.handle;
+            break;
+        }
+    pthread_mutex_unlock(&g_seen_mu);
+    return handle;
 }
 
 static void msleep(int ms) {
@@ -1240,7 +1271,7 @@ int main(void) {
         uint32_t h = 0;
         pthread_mutex_lock(&g_obj_mu);
         for (int i = 0; i < g.n_handles; i++)
-            if (g.handles[i].peer_node == TEST_HOST_NODE) h = g.handles[i].h;
+            if (g.handles[i].peer_node == TEST_HOST_NODE) h = (uint32_t)i + 1;
         pthread_mutex_unlock(&g_obj_mu);
         char detail[256];
         snprintf(detail, sizeof(detail), "handle=%u", h);
@@ -1248,6 +1279,7 @@ int main(void) {
         uint32_t before = g_peer.unrefs;
         guest_ref_cmd(fd, BC_INCREFS, h);
         guest_ref_cmd(fd, BC_ACQUIRE, h);
+        free_all_txn_buffers();
         msleep(30);
         check(g_peer.unrefs == before,
               "a handle with guest references does not release its host node", "");
@@ -1268,6 +1300,55 @@ int main(void) {
                  (unsigned long long)g_peer.last_unref_target);
         check(unref && g_peer.unrefs == before + 1,
               "the last guest reference release tells the peer to drop the host node", detail);
+        free_all_txn_buffers();
+        seen_flush(0);
+    }
+
+    {
+        enum { HELD = 1500 };
+        static uint32_t handles[HELD];
+        char detail[256];
+        size_t in_use = txn_heap_in_use();
+        uint32_t before = g_peer.unrefs;
+        int zero = 0, wrong = 0, reused = 0;
+        for (int i = 0; i < HELD; i++) {
+            seen_flush(0);
+            guest_request_handle_reply_for(fd, (uint32_t)i + 1);
+            handles[i] = last_reply_handle();
+            guest_ref_cmd(fd, BC_INCREFS, handles[i]);
+            guest_ref_cmd(fd, BC_ACQUIRE, handles[i]);
+            free_all_txn_buffers();
+            if (handles[i] == 0) zero++;
+        }
+        for (int i = 0; i < HELD; i++)
+            if (peer_node_for_handle(handles[i]) != TEST_HOST_NODE + (uint64_t)i + 1) wrong++;
+        snprintf(detail, sizeof(detail), "service manager handles=%d, wrong nodes=%d", zero, wrong);
+        check(zero == 0 && wrong == 0, "1500 held host binders each keep their own handle", detail);
+        check(txn_heap_in_use() == in_use, "every freed reply buffer is reclaimed", "");
+        for (int i = 0; i < HELD; i++) {
+            guest_ref_cmd(fd, BC_RELEASE, handles[i]);
+            guest_ref_cmd(fd, BC_DECREFS, handles[i]);
+        }
+        for (int waited = 0; waited < 2000 && g_peer.unrefs < before + HELD; waited += 10) msleep(10);
+        for (int i = 0; i < HELD; i++) {
+            seen_flush(0);
+            guest_request_handle_reply_for(fd, HELD + (uint32_t)i + 1);
+            if (last_reply_handle() == handles[0]) reused++;
+            free_all_txn_buffers();
+        }
+        for (int waited = 0; waited < 2000 && g_peer.unrefs < before + 2 * HELD; waited += 10)
+            msleep(10);
+        snprintf(detail, sizeof(detail), "unrefs=%u reused=%d of %d", g_peer.unrefs - before, reused,
+                 HELD);
+        check(g_peer.unrefs == before + 2 * HELD && reused == HELD,
+              "the last reference frees the handle number and tells the peer", detail);
+
+        seen_flush(0);
+        guest_request_handle_reply_for(fd, UINT32_MAX);
+        snprintf(detail, sizeof(detail), "failed=%d replies=%d", seen_count(BR_FAILED_REPLY),
+                 seen_count(BR_REPLY));
+        check(seen_count(BR_FAILED_REPLY) == 1 && seen_count(BR_REPLY) == 0,
+              "a parcel that names an unknown local node fails", detail);
         free_all_txn_buffers();
         seen_flush(0);
     }

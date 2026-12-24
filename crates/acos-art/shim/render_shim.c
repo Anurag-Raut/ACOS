@@ -271,6 +271,7 @@ JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_setTimeOffset(
 // the real stock libgui BufferQueue, libnativewindow AHardwareBuffer_lockPlanes,
 // gralloc_shim.c YUV_420_888/BLOB, and ImageReader.OnImageAvailableListener.
 
+#include <poll.h>
 #include <pthread.h>
 
 typedef struct ANativeWindow ANativeWindow;
@@ -333,7 +334,9 @@ typedef int (*fn_ANW_perform)(ANativeWindow*, int, ...);
  * 38 are GET_LAST_DEQUEUE_START / _DURATION). */
 #define ACOS_NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT 37
 #define ACOS_AHB_USAGE_CPU_WRITE_OFTEN 0x30ULL
+#define ACOS_AHB_USAGE_CPU_READ_OFTEN 0x3ULL
 #define ACOS_FMT_RGBA_8888 0x1u
+#define ACOS_FMT_RGBX_8888 0x2u
 #define ACOS_FMT_BLOB 0x21u
 #define ACOS_FMT_YUV_420_888 0x23u
 #define ACOS_CAMERA3_JPEG_BLOB_ID 0x000000FFu
@@ -1001,33 +1004,347 @@ JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_cameraSinkRelease(
     return released;
 }
 
-extern int __system_property_get(const char* name, char* value) __attribute__((weak));
+/// Native half of android.view.TextureViewOverlay (tools/build/framework-overlay).
+/// It takes buffers from a SurfaceTexture with the same libnativedisplay functions
+/// as hwui's DeferredLayerUpdater and copies them with the CPU. It uses no EGL
+/// context and no render thread.
+typedef struct ASurfaceTexture ASurfaceTexture;
+typedef int (*fn_create_fence)(int use_fence_sync, void** egl_fence, void** display,
+                               int* release_fence, void* handle);
+typedef int (*fn_fence_wait)(int fence, void* handle);
 
-typedef void* (*acos_op_new_fn)(size_t);
-typedef void (*acos_mcl_ctor_fn)(void*, const void*);
-typedef void (*acos_inc_strong_fn)(const void*, const void*);
-typedef void* (*acos_get_local_mcl_fn)(void*);
+static struct {
+    ASurfaceTexture* (*from_java)(JNIEnv*, jobject);
+    void (*release)(ASurfaceTexture*);
+    void (*take)(ASurfaceTexture*);
+    void (*give_back)(ASurfaceTexture*);
+    AHardwareBuffer* (*dequeue)(ASurfaceTexture*, int* slot, int32_t* dataspace, int* hdr_type,
+                                void* cta861_3, void* smpte2086, float matrix[16],
+                                uint32_t* transform, _Bool* new_content, fn_create_fence,
+                                fn_fence_wait, void* handle, acos_arect_t* crop);
+    void (*buffer_release)(AHardwareBuffer*);
+    int (*lock_pixels)(JNIEnv*, jobject, void**);
+    int (*unlock_pixels)(JNIEnv*, jobject);
+    int (*bitmap_info)(JNIEnv*, jobject, void*);
+} g_texture_api;
 
-static pthread_mutex_t g_mcl_lock = PTHREAD_MUTEX_INITIALIZER;
-static void* g_empty_mcl = NULL;
+static int texture_no_release_fence(int use_fence_sync, void** egl_fence, void** display,
+                                    int* release_fence, void* handle) {
+    (void)use_fence_sync;
+    (void)display;
+    (void)handle;
+    *egl_fence = NULL;
+    *release_fence = -1;
+    return 0;
+}
 
-static int acos_media_codecs_enabled(void) {
-    const char* env = getenv("ACOS_MEDIA_CODECS");
-    if (env && strcmp(env, "1") == 0) return 1;
-    char val[92];
-    val[0] = '\0';
-    if (__system_property_get && __system_property_get("acos.media.codecs", val) > 0) {
-        if (strcmp(val, "1") == 0) return 1;
+static int texture_fence_wait(int fence, void* handle) {
+    (void)handle;
+    if (fence >= 0) {
+        struct pollfd wait = {.fd = fence, .events = POLLIN};
+        poll(&wait, 1, 3000);
     }
     return 0;
 }
 
-void* _ZN7android14MediaCodecList16getLocalInstanceEv(void** out_sp) {
-    if (acos_media_codecs_enabled()) {
-        acos_get_local_mcl_fn real_fn = (acos_get_local_mcl_fn)dlsym(
-            RTLD_NEXT, "_ZN7android14MediaCodecList16getLocalInstanceEv");
-        if (real_fn) return real_fn(out_sp);
+static ASurfaceTexture* texture_of(JNIEnv* env, jobject texture) {
+    return g_texture_api.from_java(env, texture);
+}
+
+static void JNICALL texture_attach(JNIEnv* env, jclass klass, jobject texture) {
+    (void)klass;
+    ASurfaceTexture* st = texture_of(env, texture);
+    if (!st) return;
+    g_texture_api.take(st);
+    g_texture_api.release(st);
+}
+
+static void JNICALL texture_detach(JNIEnv* env, jclass klass, jobject texture) {
+    (void)klass;
+    ASurfaceTexture* st = texture_of(env, texture);
+    if (!st) return;
+    g_texture_api.give_back(st);
+    g_texture_api.release(st);
+}
+
+static jlong JNICALL texture_acquire(JNIEnv* env, jclass klass, jobject texture, jintArray info) {
+    (void)klass;
+    ASurfaceTexture* st = texture_of(env, texture);
+    if (!st) return 0;
+    int slot = -1;
+    int32_t dataspace = 0;
+    int hdr_type = 0;
+    float hdr_cta861_3[2];
+    float hdr_smpte2086[10];
+    float matrix[16];
+    uint32_t transform = 0;
+    _Bool new_content = 0;
+    acos_arect_t crop = {0, 0, 0, 0};
+    AHardwareBuffer* buffer = g_texture_api.dequeue(
+            st, &slot, &dataspace, &hdr_type, hdr_cta861_3, hdr_smpte2086, matrix, &transform,
+            &new_content, texture_no_release_fence, texture_fence_wait, NULL, &crop);
+    g_texture_api.release(st);
+    if (!buffer) return 0;
+    acos_ahb_desc_t desc;
+    g_cam_api.describe(buffer, &desc);
+    jint values[7] = {(jint)desc.width, (jint)desc.height, crop.left, crop.top,
+                      crop.right,       crop.bottom,       (jint)transform};
+    (*env)->SetIntArrayRegion(env, info, 0, 7, values);
+    return (jlong)(intptr_t)buffer;
+}
+
+static uint8_t texture_channel(int value) {
+    return (uint8_t)(value < 0 ? 0 : value > 255 ? 255 : value);
+}
+
+/// The BT.601 integer conversion that the Session Controller uses for the YUV
+/// buffer of a SurfaceView (surface_client.rs, yuv_to_rgba), so that both views
+/// give equal pixels.
+static void texture_copy_yuv(const acos_ahb_planes_t* p, uint32_t w, uint32_t h, uint8_t* out,
+                             uint32_t out_stride) {
+    for (uint32_t row = 0; row < h; row++) {
+        const uint8_t* y = (const uint8_t*)p->planes[0].data + (size_t)row * p->planes[0].rowStride;
+        size_t chroma = (size_t)(row / 2);
+        const uint8_t* cb = (const uint8_t*)p->planes[1].data + chroma * p->planes[1].rowStride;
+        const uint8_t* cr = (const uint8_t*)p->planes[2].data + chroma * p->planes[2].rowStride;
+        uint8_t* dst = out + (size_t)row * out_stride;
+        for (uint32_t col = 0; col < w; col++, dst += 4) {
+            int c = 298 * ((int)y[col * p->planes[0].pixelStride] - 16);
+            int d = (int)cb[(col / 2) * p->planes[1].pixelStride] - 128;
+            int e = (int)cr[(col / 2) * p->planes[2].pixelStride] - 128;
+            dst[0] = texture_channel((c + 409 * e + 128) >> 8);
+            dst[1] = texture_channel((c - 100 * d - 208 * e + 128) >> 8);
+            dst[2] = texture_channel((c + 516 * d + 128) >> 8);
+            dst[3] = 255;
+        }
     }
+}
+
+static int texture_copy_locked(const acos_ahb_desc_t* desc, const acos_ahb_planes_t* p,
+                               uint8_t* out, uint32_t out_stride) {
+    if (p->planeCount == 3) {
+        texture_copy_yuv(p, desc->width, desc->height, out, out_stride);
+        return 1;
+    }
+    int opaque = desc->format == ACOS_FMT_RGBX_8888;
+    if (p->planeCount != 1 || (desc->format != ACOS_FMT_RGBA_8888 && !opaque)) return 0;
+    for (uint32_t row = 0; row < desc->height; row++) {
+        uint8_t* dst = out + (size_t)row * out_stride;
+        memcpy(dst, (const uint8_t*)p->planes[0].data + (size_t)row * p->planes[0].rowStride,
+               (size_t)desc->width * 4);
+        for (uint32_t col = 0; opaque && col < desc->width; col++) dst[col * 4 + 3] = 255;
+    }
+    return 1;
+}
+
+static jboolean JNICALL texture_copy(JNIEnv* env, jclass klass, jlong handle, jobject bitmap) {
+    (void)klass;
+    AHardwareBuffer* buffer = (AHardwareBuffer*)(intptr_t)handle;
+    acos_ahb_desc_t desc;
+    g_cam_api.describe(buffer, &desc);
+    struct {
+        uint32_t width, height, stride;
+        int32_t format;
+        uint32_t flags;
+    } info = {0, 0, 0, 0, 0};
+    void* pixels = NULL;
+    int copied = 0;
+    if (g_texture_api.bitmap_info(env, bitmap, &info) == 0 && info.width == desc.width &&
+        info.height == desc.height && g_texture_api.lock_pixels(env, bitmap, &pixels) == 0) {
+        acos_ahb_planes_t planes;
+        memset(&planes, 0, sizeof(planes));
+        if (g_cam_api.lockPlanes(buffer, ACOS_AHB_USAGE_CPU_READ_OFTEN, -1, NULL, &planes) == 0) {
+            copied = texture_copy_locked(&desc, &planes, pixels, info.stride);
+            g_cam_api.unlock(buffer, NULL);
+        }
+        g_texture_api.unlock_pixels(env, bitmap);
+    }
+    if (!copied) {
+        LOG("texture-view: cannot copy a %ux%u buffer of format 0x%x", desc.width, desc.height,
+            desc.format);
+    }
+    g_texture_api.buffer_release(buffer);
+    return copied ? JNI_TRUE : JNI_FALSE;
+}
+
+/// Bind the natives of the overlay class. Returns 1 on success, 0 when the sysroot
+/// has no TextureView overlay, -1 when a symbol is missing.
+JNIEXPORT jint JNICALL Java_dev_acos_art_RenderNat_registerTextureView(JNIEnv* env, jclass klass) {
+    (void)klass;
+    jclass overlay = (*env)->FindClass(env, "android/view/TextureViewOverlay");
+    if (!overlay) {
+        (*env)->ExceptionClear(env);
+        return 0;
+    }
+    void* display = dlopen("libnativedisplay.so", RTLD_LAZY | RTLD_LOCAL);
+    void* graphics = dlopen("libjnigraphics.so", RTLD_LAZY | RTLD_LOCAL);
+    void* window = dlopen("libnativewindow.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!display || !graphics || !window || cam_load_api() != 0) return -1;
+    g_texture_api.from_java = dlsym(display, "ASurfaceTexture_fromSurfaceTexture");
+    g_texture_api.release = dlsym(display, "ASurfaceTexture_release");
+    g_texture_api.take =
+            dlsym(display, "_ZN7android37ASurfaceTexture_takeConsumerOwnershipEP15ASurfaceTexture");
+    g_texture_api.give_back = dlsym(
+            display, "_ZN7android40ASurfaceTexture_releaseConsumerOwnershipEP15ASurfaceTexture");
+    g_texture_api.dequeue =
+            dlsym(display,
+                  "_ZN7android29ASurfaceTexture_dequeueBufferEP15ASurfaceTexturePiP19android_"
+                  "dataspace_tP16AHdrMetadataTypeP25android_cta861_3_metadataP26android_smpte2086_"
+                  "metadataPfPjPbPFibPPvSF_S2_SE_EPFiiSE_ESE_P5ARect");
+    g_texture_api.buffer_release = dlsym(window, "AHardwareBuffer_release");
+    g_texture_api.lock_pixels = dlsym(graphics, "AndroidBitmap_lockPixels");
+    g_texture_api.unlock_pixels = dlsym(graphics, "AndroidBitmap_unlockPixels");
+    g_texture_api.bitmap_info = dlsym(graphics, "AndroidBitmap_getInfo");
+    if (!g_texture_api.from_java || !g_texture_api.release || !g_texture_api.take ||
+        !g_texture_api.give_back || !g_texture_api.dequeue || !g_texture_api.buffer_release ||
+        !g_texture_api.lock_pixels || !g_texture_api.unlock_pixels || !g_texture_api.bitmap_info) {
+        LOG("texture-view: missing SurfaceTexture/Bitmap symbol(s)");
+        return -1;
+    }
+    const JNINativeMethod methods[] = {
+            {"attach", "(Landroid/graphics/SurfaceTexture;)V", (void*)texture_attach},
+            {"detach", "(Landroid/graphics/SurfaceTexture;)V", (void*)texture_detach},
+            {"acquire", "(Landroid/graphics/SurfaceTexture;[I)J", (void*)texture_acquire},
+            {"copy", "(JLandroid/graphics/Bitmap;)Z", (void*)texture_copy},
+    };
+    return (*env)->RegisterNatives(env, overlay, methods, 4) == JNI_OK ? 1 : -1;
+}
+
+/*
+ * media.playback codec bridge.
+ *
+ * The stock media libraries are linked before the app runs, so the functions
+ * the bridge replaces need an owner in the preload set. Each stub below owns
+ * one of them and jumps, with the arguments untouched, to the bridge or to the
+ * stock function:
+ *
+ *   stub -> acos_media_target -> bridge staged?  yes: libacos_media.so
+ *                                                no:  stock library
+ *
+ * The Session Controller stages the bridge file only when `media.playback`
+ * attaches as real, so the file is also the attached flag. A stub marked
+ * `use` first makes one IAudioFlingerService call, which is the call that lets
+ * the controller attach the module; without the module nothing is loaded. The
+ * call is synchronous on every thread: `AudioSystem` hands a second thread its
+ * service before the first thread's registration has been answered.
+ */
+#define ACOS_MEDIA_BRIDGE "/data/media-bridge/libacos_media.so"
+#define ACOS_SWCODEC_LIBS "/apex/com.android.media.swcodec/lib64"
+
+extern int __system_property_set(const char* name, const char* value);
+void* acos_empty_codec_list(void** out_sp);
+
+#define ACOS_CODEC2(rest) "_ZN7android12Codec2Client" rest
+#define ACOS_STR "RKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE"
+
+enum { ACOS_MEDIA_QUIET = 0, ACOS_MEDIA_USE = 1 };
+
+#define ACOS_LOCAL_CODEC_LIST 1
+#define AUDIO_UNIQUE_ID_USE_SESSION 1
+
+#define ACOS_MEDIA_STUBS(X) \
+    X(0, ACOS_MEDIA_USE, "libstagefright.so", "_ZN7android14MediaCodecList11getInstanceEv") \
+    X(1, ACOS_MEDIA_USE, "libstagefright.so", "_ZN7android14MediaCodecList16getLocalInstanceEv") \
+    X(2, ACOS_MEDIA_USE, "libstagefright.so", "_ZN7android21MediaExtractorFactory6CreateERKNS_2spINS_10DataSourceEEEPKc") \
+    X(3, ACOS_MEDIA_USE, "libstagefright.so", "_ZN7android21MediaExtractorFactory17CreateFromServiceERKNS_2spINS_10DataSourceEEEPKc") \
+    X(4, ACOS_MEDIA_USE, "libmedia.so", "_ZN7android19IMediaDeathNotifier21getMediaPlayerServiceEv") \
+    X(5, ACOS_MEDIA_USE, "libmedia.so", "_ZN7android22MediaMetadataRetriever10getServiceEv") \
+    X(6, ACOS_MEDIA_QUIET, "libhidlbase.so", "_ZN7android8hardware7details21getRawServiceInternalERKNSt3__112basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEESA_bb") \
+    X(7, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("15GetServiceNamesEv")) \
+    X(8, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("16_CreateFromIndexEm")) \
+    X(9, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("17CreateFromServiceEPKcb")) \
+    X(10, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("21CreateFromAllServicesEv")) \
+    X(11, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("14ForAllServicesE" ACOS_STR "mNS1_8functionIF11c2_status_tRKNS1_10shared_ptrIS0_EEEEE")) \
+    X(12, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("14ListComponentsEv")) \
+    X(13, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("21CreateComponentByNameEPKcRKNSt3__110shared_ptrINS0_8ListenerEEEPNS4_INS0_9ComponentEEEPNS4_IS0_EEm")) \
+    X(14, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("21CreateInterfaceByNameEPKcPNSt3__110shared_ptrIS0_EEm")) \
+    X(15, ACOS_MEDIA_USE, "libcodec2_client.so", ACOS_CODEC2("18CreateInputSurfaceEPKc")) \
+    X(16, ACOS_MEDIA_QUIET, "libcodec2_client.so", "_ZNK7android12Codec2Client14getServiceNameEv")
+
+struct acos_media_stub {
+    const char* symbol;
+    const char* library;
+    int use;
+    void* bridged;
+};
+
+#define ACOS_MEDIA_ROW(id, use, lib, sym) [id] = {sym, lib, use, NULL},
+static struct acos_media_stub g_media_stubs[] = {ACOS_MEDIA_STUBS(ACOS_MEDIA_ROW)};
+
+static pthread_mutex_t g_media_lock = PTHREAD_MUTEX_INITIALIZER;
+static void* g_media_bridge = NULL;
+
+/* The bridge handle, loaded once after the module attached, or NULL. */
+static void* acos_media_bridge(int use) {
+    void* bridge = __atomic_load_n(&g_media_bridge, __ATOMIC_ACQUIRE);
+    if (bridge) return bridge;
+    if (access(ACOS_MEDIA_BRIDGE, R_OK) != 0) {
+        if (!use) return NULL;
+        int (*new_unique_id)(int) = (int (*)(int))dlsym(
+            RTLD_DEFAULT, "_ZN7android11AudioSystem16newAudioUniqueIdE21audio_unique_id_use_t");
+        if (new_unique_id) new_unique_id(AUDIO_UNIQUE_ID_USE_SESSION);
+        if (access(ACOS_MEDIA_BRIDGE, R_OK) != 0) return NULL;
+    }
+    pthread_mutex_lock(&g_media_lock);
+    bridge = g_media_bridge;
+    if (!bridge) {
+        void* dl = dlopen("libdl_android.so", RTLD_NOW);
+        void (*set_paths)(const char*) =
+            dl ? (void (*)(const char*))dlsym(dl, "android_update_LD_LIBRARY_PATH") : NULL;
+        if (set_paths) {
+            const char* env = getenv("LD_LIBRARY_PATH");
+            char paths[1024];
+            snprintf(paths, sizeof(paths), "%s%s%s", env ? env : "", env && *env ? ":" : "",
+                     ACOS_SWCODEC_LIBS);
+            set_paths(paths);
+        }
+        __system_property_set("debug.stagefright.c2-poolmask", "655360");
+        __system_property_set("media.stagefright.extractremote", "false");
+        bridge = dlopen(ACOS_MEDIA_BRIDGE, RTLD_NOW | RTLD_GLOBAL);
+        if (!bridge) LOG("media bridge: %s", dlerror());
+        __atomic_store_n(&g_media_bridge, bridge, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_media_lock);
+    return bridge;
+}
+
+/* The function stub `id` jumps to; the stock one is found past this library. */
+__attribute__((used, visibility("hidden"))) void* acos_media_target(int id) {
+    struct acos_media_stub* stub = &g_media_stubs[id];
+    void* target = __atomic_load_n(&stub->bridged, __ATOMIC_ACQUIRE);
+    if (target) return target;
+    void* bridge = acos_media_bridge(stub->use);
+    if (bridge && (target = dlsym(bridge, stub->symbol)) != NULL) {
+        __atomic_store_n(&stub->bridged, target, __ATOMIC_RELEASE);
+        return target;
+    }
+    if (id == ACOS_LOCAL_CODEC_LIST) return (void*)acos_empty_codec_list;
+    void* library = dlopen(stub->library, RTLD_NOW);
+    target = library ? dlsym(library, stub->symbol) : NULL;
+    if (!target) {
+        LOG("media stub: %s has no %s", stub->library, stub->symbol);
+        abort();
+    }
+    return target;
+}
+
+#define ACOS_MEDIA_ASM(id, use, lib, sym) \
+    __asm__(".text\n.globl " sym "\n.type " sym ",@function\n" sym ":\n" \
+            "push %rdi\npush %rsi\npush %rdx\npush %rcx\npush %r8\npush %r9\nsub $8,%rsp\n" \
+            "mov $" #id ",%edi\ncall acos_media_target\nmov %rax,%r11\n" \
+            "add $8,%rsp\npop %r9\npop %r8\npop %rcx\npop %rdx\npop %rsi\npop %rdi\n" \
+            "jmp *%r11\n.size " sym ",.-" sym "\n");
+ACOS_MEDIA_STUBS(ACOS_MEDIA_ASM)
+
+typedef void* (*acos_op_new_fn)(size_t);
+typedef void (*acos_mcl_ctor_fn)(void*, const void*);
+typedef void (*acos_inc_strong_fn)(const void*, const void*);
+
+static pthread_mutex_t g_mcl_lock = PTHREAD_MUTEX_INITIALIZER;
+static void* g_empty_mcl = NULL;
+
+/* `MediaCodecList::getLocalInstance` without the module: a list of 0 codecs. */
+void* acos_empty_codec_list(void** out_sp) {
     acos_inc_strong_fn inc = (acos_inc_strong_fn)dlsym(
         RTLD_DEFAULT, "_ZNK7android7RefBase9incStrongEPKv");
     if (!inc) {

@@ -2702,6 +2702,11 @@ impl SessionBackend {
             }
         }
         let request_id = request_id(args);
+        if matches!(name, "acos_tap" | "acos_key" | "acos_swipe") {
+            if let Some(envelope) = self.forward_native(&session_id(args), name, args) {
+                return Some(envelope);
+            }
+        }
         match name {
             "acos_launch" => Some(self.call_run(&request_id, args, ctx)),
             "acos_observe_tree" => Some(self.call_observe_tree(&request_id, args, ctx)),

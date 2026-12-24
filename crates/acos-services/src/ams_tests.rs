@@ -47,6 +47,7 @@
             enabled: None,
             meta_data: Vec::new(),
             resizeable_activity: None,
+            supports_picture_in_picture: None,
         };
         let declared = DeclaredComponent::from_apk("pkg", &component);
         let suffix = &declared.filters[0].paths;
@@ -79,6 +80,7 @@
             enabled: None,
             meta_data: Vec::new(),
             resizeable_activity: None,
+            supports_picture_in_picture: None,
         };
         let exported =
             |e, n| DeclaredComponent::from_apk("pkg", &component(e, n)).exported;

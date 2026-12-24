@@ -62,6 +62,7 @@ pub const NAMES: &[(&str, &str)] = &[
         "com.android.internal.textservice.ITextServicesManager",
     ),
     ("audio", "android.media.IAudioService"),
+    ("media_router", "android.media.IMediaRouterService"),
     ("graphicsstats", "android.view.IGraphicsStats"),
     ("network_management", "android.os.INetworkManagementService"),
     ("game", "android.app.IGameManagerService"),
@@ -356,10 +357,13 @@ pub fn install_with_handles_and_insets(
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sessions);
     // A session death destroys its windows' layers; give the state the
     // compositor registry it needs for that (W42).
-    wms_state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .set_compositor(Arc::clone(&compositor));
+    {
+        let mut wms = wms_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        wms.set_compositor(Arc::clone(&compositor));
+        wms.attach_live_input(Arc::clone(input_host.state()));
+    }
 
     // Shared state. The PMS parses the APK lazily inside its factory so
     // installing the host touches no package data.
@@ -371,6 +375,7 @@ pub fn install_with_handles_and_insets(
     let uimode = Arc::new(Mutex::new(crate::declared::UiModeState::new()));
     let mut atms_state = crate::atms::AtmsState::new();
     atms_state.uimode = Some(Arc::clone(&uimode));
+    atms_state.wms = Some(Arc::clone(&wms_state));
     atms_state.runtime_permissions = Some(Arc::clone(&permissions));
     atms_state.ams.runtime_permissions = Some(Arc::clone(&permissions));
     // MPROC5: ATMS publishes the foreground process tag here (`top_process`).
@@ -498,6 +503,7 @@ pub fn install_with_handles_and_insets(
     let textservices = Arc::new(Mutex::new(crate::misc::TextServicesState::new()));
     let autofill = Arc::new(Mutex::new(crate::misc::AutofillState::new()));
     let audio = Arc::new(Mutex::new(crate::misc::AudioState::new()));
+    host.set_audio_state(Arc::clone(&audio));
     let gfx = Arc::new(Mutex::new(crate::misc::GraphicsStatsState::new()));
     let net = Arc::new(Mutex::new(crate::misc::NetState::new()));
     let game = Arc::new(Mutex::new(crate::misc::GameState::new()));
@@ -656,8 +662,24 @@ pub fn install_with_handles_and_insets(
             ))) as Box<dyn ServiceObject>
         },
     );
-    host.register("audio", "android.media.IAudioService", move |_w| {
-        Box::new(crate::misc::AudioService::new(Arc::clone(&audio))) as Box<dyn ServiceObject>
+    host.register("media_router", "android.media.IMediaRouterService", {
+        let packages = Arc::clone(&pms_shared);
+        let router_audio = Arc::clone(&audio);
+        move |_w| {
+            Box::new(crate::misc::MediaRouterService::new(
+                Arc::clone(&packages),
+                Arc::clone(&router_audio),
+            )) as Box<dyn ServiceObject>
+        }
+    });
+    host.register("audio", "android.media.IAudioService", {
+        let audio_permissions = Arc::clone(&permissions);
+        move |_w| {
+            Box::new(crate::misc::AudioService::with_permissions(
+                Arc::clone(&audio),
+                Some(Arc::clone(&audio_permissions)),
+            )) as Box<dyn ServiceObject>
+        }
     });
     host.register("graphicsstats", "android.view.IGraphicsStats", move |_w| {
         Box::new(crate::misc::GraphicsStatsService::new(Arc::clone(&gfx))) as Box<dyn ServiceObject>
@@ -839,6 +861,7 @@ pub fn install_with_handles_and_insets(
     });
     // The runtime plays the system-UI role for toasts, so it needs the state.
     host.set_notification_state(Arc::clone(&notification));
+    host.set_statusbar_state(Arc::clone(&statusbar));
     host.register(
         "notification",
         "android.app.INotificationManager",

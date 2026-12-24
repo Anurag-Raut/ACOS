@@ -410,7 +410,7 @@ fn sample_for(class: &str) -> Option<Parcelable> {
                 Value::Int(411), // screenWidthDp
                 Value::Int(914), // screenHeightDp
                 Value::Int(411), // smallestScreenWidthDp
-                Value::Int(420), // densityDpi
+                Value::Int(420),
                 Value::Int(0),   // compatScreenWidthDp
                 Value::Int(0),   // compatScreenHeightDp
                 Value::Int(0),   // compatSmallestScreenWidthDp
@@ -774,6 +774,114 @@ fn sample_for(class: &str) -> Option<Parcelable> {
                 Value::Int(5), // BlendMode.SRC_IN
             ],
         ),
+        "android.app.RemoteAction" => Parcelable::ordered(
+            class,
+            vec![
+                Value::Parcelable(Parcelable::ordered(
+                    "android.graphics.drawable.Icon",
+                    vec![
+                        Value::Int(2),
+                        Value::Str(Some("dev.acos.fixtures.pip".into())),
+                        Value::Int(0x7f_01_0002),
+                        Value::Cond {
+                            present: false,
+                            values: vec![],
+                        },
+                        Value::Int(5),
+                    ],
+                )),
+                Value::Str(Some("Pause".into())),
+                Value::Str(Some("Pause playback".into())),
+                Value::Parcelable(Parcelable::ordered(
+                    "android.app.PendingIntent",
+                    vec![Value::Binder(Some(acos_parcel::binder::BinderId(9)))],
+                )),
+                Value::Bool(true),
+                Value::Bool(true),
+            ],
+        ),
+        "android.app.PictureInPictureParams" => Parcelable::ordered(
+            class,
+            vec![
+                Value::Cond {
+                    present: true,
+                    values: vec![Value::Int(16), Value::Int(9)],
+                },
+                Value::Cond {
+                    present: false,
+                    values: vec![],
+                },
+                Value::Cond {
+                    present: true,
+                    values: vec![Value::List(Some(vec![Value::Parcelable(
+                        Parcelable::ordered(
+                            "android.app.RemoteAction",
+                            vec![
+                                Value::Parcelable(Parcelable::ordered(
+                                    "android.graphics.drawable.Icon",
+                                    vec![
+                                        Value::Int(2),
+                                        Value::Str(Some("dev.acos.fixtures.pip".into())),
+                                        Value::Int(0x7f_01_0002),
+                                        Value::Cond {
+                                            present: false,
+                                            values: vec![],
+                                        },
+                                        Value::Int(5),
+                                    ],
+                                )),
+                                Value::Str(Some("Pause".into())),
+                                Value::Str(Some("Pause playback".into())),
+                                Value::Parcelable(Parcelable::ordered(
+                                    "android.app.PendingIntent",
+                                    vec![Value::Binder(Some(
+                                        acos_parcel::binder::BinderId(9),
+                                    ))],
+                                )),
+                                Value::Bool(true),
+                                Value::Bool(true),
+                            ],
+                        ),
+                    )]))],
+                },
+                Value::TypedObject(Parcelable::Null),
+                Value::Cond {
+                    present: true,
+                    values: vec![Value::Parcelable(Parcelable::ordered(
+                        "android.graphics.Rect",
+                        vec![
+                            Value::Int(10),
+                            Value::Int(20),
+                            Value::Int(500),
+                            Value::Int(300),
+                        ],
+                    ))],
+                },
+                Value::Cond {
+                    present: true,
+                    values: vec![Value::Bool(false)],
+                },
+                Value::Cond {
+                    present: true,
+                    values: vec![Value::Bool(true)],
+                },
+                Value::Cond {
+                    present: true,
+                    values: vec![Value::Str(Some("Video".into()))],
+                },
+                Value::Cond {
+                    present: false,
+                    values: vec![],
+                },
+                Value::Cond {
+                    present: false,
+                    values: vec![],
+                },
+            ],
+        ),
+        "android.app.PictureInPictureUiState" => {
+            Parcelable::ordered(class, vec![Value::Bool(false)])
+        }
         "android.view.RoundedCorners" => Parcelable::ordered(
             class,
             vec![Value::Cond {
@@ -1755,6 +1863,202 @@ fn work_source_wire_layout_matches_aosp() {
     check.enforce_no_data_avail().expect("no trailing bytes");
 }
 
+
+fn bitmap_payload() -> Parcelable {
+    Parcelable::ordered(
+        "android.graphics.Bitmap",
+        vec![
+            Value::Int(1),
+            Value::Int(4),
+            Value::Int(1),
+            Value::ByteArray(None),
+            Value::Int(2),
+            Value::Int(2),
+            Value::Int(8),
+            Value::Int(160),
+            Value::Int(0),
+            Value::ByteArray(Some(vec![1; 16])),
+            Value::Int(0),
+        ],
+    )
+}
+
+fn round_trip(class: &str, value: &Parcelable) -> Parcelable {
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_payload(&mut parcel, value).expect("write payload");
+    let bytes = parcel.marshall();
+    let mut parcel = acos_parcel::Parcel::new();
+    parcel.unmarshall(&bytes);
+    let decoded = parcelable::read_payload(class, &mut parcel).expect("read payload");
+    parcel
+        .enforce_no_data_avail()
+        .expect("no trailing bytes");
+    decoded
+}
+
+#[test]
+fn bitmap_payload_round_trips_in_place_and_in_shared_memory() {
+    let bitmap = bitmap_payload();
+    assert_eq!(round_trip("android.graphics.Bitmap", &bitmap), bitmap);
+
+    let fields = bitmap.fields().expect("ordered").to_vec();
+    let mut ashmem = fields;
+    ashmem[8] = Value::Int(1);
+    let ashmem = Parcelable::ordered("android.graphics.Bitmap", ashmem);
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_payload(&mut parcel, &ashmem).expect("write ashmem bitmap");
+    assert_eq!(parcel.owned_file_descriptors().len(), 1);
+    parcel.set_data_position(0);
+    let decoded = parcelable::read_payload("android.graphics.Bitmap", &mut parcel)
+        .expect("read ashmem bitmap");
+    assert_eq!(decoded, ashmem);
+
+    let mut raw = acos_parcel::Parcel::new();
+    raw.write_int32(1);
+    raw.write_int32(4);
+    raw.write_int32(1);
+    raw.write_byte_array(None).unwrap();
+    raw.write_int32(2);
+    raw.write_int32(2);
+    raw.write_int32(8);
+    raw.write_int32(160);
+    raw.write_int32(1);
+    raw.write_byte_array(Some(&[0; 16])).unwrap();
+    raw.write_int32(0);
+    raw.set_data_position(0);
+    assert!(parcelable::read_payload("android.graphics.Bitmap", &mut raw).is_err());
+}
+
+#[test]
+fn icon_bitmap_payload_round_trips() {
+    let icon = Parcelable::ordered(
+        "android.graphics.drawable.Icon",
+        vec![
+            Value::Int(1),
+            Value::Parcelable(bitmap_payload()),
+            Value::Cond {
+                present: false,
+                values: vec![],
+            },
+            Value::Int(5),
+        ],
+    );
+    assert_eq!(round_trip("android.graphics.drawable.Icon", &icon), icon);
+}
+
+#[test]
+fn remote_input_payload_round_trips() {
+    let input = Parcelable::ordered(
+        "android.app.RemoteInput",
+        vec![
+            Value::Str(Some("reply_key".into())),
+            Value::Str(Some("Reply".into())),
+            Value::List(Some(vec![Value::Str(Some("Yes".into()))])),
+            Value::Int(1),
+            Value::Int(1),
+            Value::Bundle(None),
+            Value::List(None),
+        ],
+    );
+    assert_eq!(round_trip("android.app.RemoteInput", &input), input);
+}
+
+#[test]
+fn remote_views_payload_round_trips_and_refuses_unknown_action_tag() {
+    let app_info = acos_services::pms::AppInfo::hello_views_fallback(std::path::Path::new(
+        "probe.apk",
+    ))
+    .to_parcelable();
+    let set_text = Parcelable::ordered(
+        "android.widget.RemoteViews$Action",
+        vec![
+            Value::Int(2),
+            Value::Int(0x7f_08_0001),
+            Value::Str8(Some("setTextViewText".into())),
+            Value::Int(10),
+            Value::Str(Some("Custom text".into())),
+        ],
+    );
+    let click_response = Parcelable::ordered(
+        "android.widget.RemoteViews$RemoteResponse",
+        vec![
+            Value::Binder(Some(acos_parcel::binder::BinderId(9))),
+            Value::Parcelable(Parcelable::Null),
+            Value::Int(0),
+            Value::IntArray(None),
+            Value::StringList(None),
+        ],
+    );
+    let set_click = Parcelable::ordered(
+        "android.widget.RemoteViews$Action",
+        vec![
+            Value::Int(1),
+            Value::Int(0x7f_08_0002),
+            Value::Parcelable(click_response),
+        ],
+    );
+    let rv = Parcelable::ordered(
+        "android.widget.RemoteViews",
+        vec![
+            Value::List(Some(vec![Value::Parcelable(bitmap_payload())])),
+            Value::Parcelable(app_info.clone()),
+            Value::Cond {
+                present: false,
+                values: vec![],
+            },
+            Value::Int(0x7f_0a_0001),
+            Value::Int(0x7f_08_0003),
+            Value::Int(0),
+            Value::List(Some(vec![
+                Value::Parcelable(set_text),
+                Value::Parcelable(set_click),
+            ])),
+            Value::Int(0),
+            Value::Long(0),
+        ],
+    );
+    assert_eq!(round_trip("android.widget.RemoteViews", &rv), rv);
+
+    let mut bad_rev = rv.fields().expect("ordered").to_vec();
+    bad_rev[6] = Value::List(Some(vec![Value::Parcelable(Parcelable::ordered(
+        "android.widget.RemoteViews$Action",
+        vec![Value::Int(99)],
+    ))]));
+    let mut parcel = acos_parcel::Parcel::new();
+    assert!(parcelable::write_payload(
+        &mut parcel,
+        &Parcelable::ordered("android.widget.RemoteViews", bad_rev)
+    )
+    .is_err());
+}
+
+#[test]
+fn clip_data_intent_round_trips_and_remote_input_results_clip_merges() {
+    let clip = parcelable::remote_input_results_clip("reply_key", "hello back");
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_payload(&mut parcel, &clip).expect("write clip");
+    let bytes = parcel.marshall();
+    let mut parcel = acos_parcel::Parcel::new();
+    parcel.unmarshall(&bytes);
+    let decoded = parcelable::read_payload("android.content.ClipData", &mut parcel)
+        .expect("read clip");
+    parcel.enforce_no_data_avail().expect("no trailing bytes");
+    assert_eq!(decoded, clip);
+
+    let mut facts = acos_services::ams::IntentFacts::default();
+    facts.clip_data = Some(clip);
+    let intent = facts.to_parcelable();
+    let decoded_intent = round_trip("android.content.Intent", &intent);
+    assert_eq!(decoded_intent, intent);
+
+    let rebuilt = acos_services::ams::IntentFacts::from_parcelable(&decoded_intent);
+    assert_eq!(rebuilt.clip_data, facts.clip_data);
+
+    let mut target = acos_services::ams::IntentFacts::default();
+    target.fill_in(&rebuilt, 0);
+    assert_eq!(target.clip_data, facts.clip_data);
+}
+
 #[test]
 fn zero_span_char_sequence_and_partial_size_configuration_buckets_decode() {
     // `TextUtils.writeToParcel` for a `Spanned` with no spans: kind 0,
@@ -1902,5 +2206,30 @@ fn size_configuration_buckets_flags_guard_the_arrays() {
     assert!(
         parcelable::write_payload(&mut parcel, &inconsistent).is_err(),
         "a clear array flag with an array must fail"
+    );
+}
+
+/// `Notification.MediaStyle` puts the session token in the extras of the
+/// notification that `Service.startForeground` sends.
+#[test]
+fn a_media_session_token_in_a_bundle_round_trips() {
+    let mut extras = Bundle::new();
+    extras.put(
+        "android.mediaSession",
+        Value::Parcelable(Parcelable::ordered(
+            "android.media.session.MediaSession$Token",
+            vec![
+                Value::Int(10_401),
+                Value::Binder(Some(acos_parcel::BinderId(31))),
+            ],
+        )),
+    );
+    let mut parcel = acos_parcel::Parcel::new();
+    parcelable::write_bundle(&mut parcel, Some(&extras)).expect("write extras");
+    parcel.set_data_position(0);
+    let decoded = parcelable::read_bundle(&mut parcel).expect("read extras");
+    assert_eq!(
+        decoded.expect("a bundle").get("android.mediaSession"),
+        extras.get("android.mediaSession")
     );
 }

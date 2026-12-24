@@ -1929,13 +1929,15 @@ impl Module for WifiModule {
                 nodes,
             }),
         );
+        host.set_wifi_state(Some(Arc::clone(&state)));
         self.state = Some(state);
         self.nsd = Some(nsd);
         self.profile = profile;
         Ok(())
     }
 
-    fn detach(&mut self, _host: &mut ServiceHost) -> Result<()> {
+    fn detach(&mut self, host: &mut ServiceHost) -> Result<()> {
+        host.set_wifi_state(None);
         self.state = None;
         self.nsd = None;
         self.profile = Profile::Off;
@@ -1981,13 +1983,15 @@ impl Module for WifiModule {
             )));
         }
         let permissions = host.permission_store();
-        match op {
+        let result = match op {
             "enable" => control_enable(host, &shared, &permissions, args),
             "connect" => control_connect(host, &shared, &permissions, args),
             "disconnect" => control_disconnect(host, &shared, &permissions),
             "rssi" => control_rssi(host, &shared, args),
             _ => control_scan(host, &shared, args),
-        }
+        };
+        host.refresh_status_strip();
+        result
     }
 
     fn report(&self) -> ModuleReport {

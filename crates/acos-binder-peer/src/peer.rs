@@ -2398,6 +2398,14 @@ impl Peer {
         let descriptor = descriptor.map_or_else(|| "<unknown>".to_string(), str::to_string);
         let method = acos_aidl::lookup(&descriptor, code)
             .map(|m| m.name.clone())
+            .or_else(|| match err {
+                ServiceError::UnsupportedAndroidApi { method, .. }
+                    if !method.starts_with("tx_") =>
+                {
+                    Some(method.clone())
+                }
+                _ => None,
+            })
             .unwrap_or_else(|| format!("code {code}"));
         let record = UnsupportedRecord {
             descriptor,

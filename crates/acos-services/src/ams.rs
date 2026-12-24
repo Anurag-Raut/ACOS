@@ -1105,6 +1105,8 @@ pub struct ManifestDb {
     /// Installed packages.
     pub packages: Vec<PackageRecord>,
     pub non_resizeable_activities: std::collections::BTreeSet<(String, String)>,
+    /// Activities whose manifest sets `android:supportsPictureInPicture="true"`.
+    pub picture_in_picture_activities: std::collections::BTreeSet<(String, String)>,
     pub activity_aliases: std::collections::BTreeMap<(String, String), String>,
     /// Declared `android:screenOrientation` per `(package, activity class)`.
     pub activity_orientations: std::collections::BTreeMap<(String, String), i32>,
@@ -1194,6 +1196,8 @@ impl ManifestDb {
         }
         self.non_resizeable_activities
             .retain(|(package, _)| *package != manifest.package);
+        self.picture_in_picture_activities
+            .retain(|(package, _)| *package != manifest.package);
         self.activity_aliases
             .retain(|(package, _), _| *package != manifest.package);
         self.activity_orientations
@@ -1202,20 +1206,22 @@ impl ManifestDb {
             .retain(|(package, _), _| *package != manifest.package);
         let app_default = manifest.application.resizeable_activity;
         for activity in &manifest.activities {
+            let class = acos_apk::manifest::fq_name(&manifest.package, &activity.name);
             if let Some(target) = activity.target_activity.as_deref() {
                 self.activity_aliases.insert(
-                    (
-                        manifest.package.clone(),
-                        acos_apk::manifest::fq_name(&manifest.package, &activity.name),
-                    ),
+                    (manifest.package.clone(), class.clone()),
                     acos_apk::manifest::fq_name(&manifest.package, target),
                 );
             }
             if activity.resizeable_activity.or(app_default) == Some(false) {
-                self.non_resizeable_activities.insert((
-                    manifest.package.clone(),
-                    acos_apk::manifest::fq_name(&manifest.package, &activity.name),
-                ));
+                self.non_resizeable_activities
+                    .insert((manifest.package.clone(), class.clone()));
+            }
+            if activity.kind == acos_apk::manifest::ComponentKind::Activity
+                && activity.supports_picture_in_picture == Some(true)
+            {
+                self.picture_in_picture_activities
+                    .insert((manifest.package.clone(), class));
             }
         }
         if let Some(existing) = self
@@ -1235,6 +1241,15 @@ impl ManifestDb {
         let target = self.resolve_activity_alias(package, class);
         !self
             .non_resizeable_activities
+            .contains(&(package.to_string(), target))
+    }
+
+    /// Whether the manifest sets `android:supportsPictureInPicture="true"` on
+    /// the activity (or on the target of an activity alias).
+    #[must_use]
+    pub fn supports_picture_in_picture_activity(&self, package: &str, class: &str) -> bool {
+        let target = self.resolve_activity_alias(package, class);
+        self.picture_in_picture_activities
             .contains(&(package.to_string(), target))
     }
 
@@ -1335,6 +1350,8 @@ impl ManifestDb {
         self.check_synthetic_manifest(manifest, uid)?;
         self.non_resizeable_activities
             .retain(|(package, _)| *package != manifest.package);
+        self.picture_in_picture_activities
+            .retain(|(package, _)| *package != manifest.package);
         self.activity_aliases
             .retain(|(package, _), _| *package != manifest.package);
         self.activity_orientations
@@ -1363,6 +1380,8 @@ impl ManifestDb {
         self.synthetic_packages.remove(package);
         self.non_resizeable_activities
             .retain(|(name, _)| name != package);
+        self.picture_in_picture_activities
+            .retain(|(name, _)| name != package);
         self.activity_aliases
             .retain(|(name, _), _| name != package);
         self.activity_orientations
@@ -1376,6 +1395,8 @@ impl ManifestDb {
     pub fn remove_package(&mut self, name: &str) -> bool {
         self.synthetic_packages.remove(name);
         self.non_resizeable_activities
+            .retain(|(package, _)| package != name);
+        self.picture_in_picture_activities
             .retain(|(package, _)| package != name);
         self.activity_aliases
             .retain(|(package, _), _| package != name);
@@ -3820,6 +3841,16 @@ impl AmsState {
                     self.new_intents.push((root, intent.clone()));
                     self.pending_new_intents.push((root, intent.clone()));
                     self.pending_resumes.push(root);
+                } else if flags & SINGLE_TOP != 0
+                    && self.activities.iter().any(|a| {
+                        a.token == top_live
+                            && !a.finished
+                            && a.package == component.package
+                            && a.class == component.class
+                    })
+                {
+                    self.new_intents.push((top_live, intent.clone()));
+                    self.pending_new_intents.push((top_live, intent.clone()));
                 } else {
                     self.pending_resumes.push(top_live);
                 }

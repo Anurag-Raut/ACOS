@@ -1210,6 +1210,24 @@ public final class LaunchMain {
         }
     }
 
+    /**
+     * Complete a window update. App-initiated PiP updates (``PIPWINDOW``) still
+     * wake the probe and mark the tree dirty, but do not consume the host's
+     * multi-window WINDOW command acknowledgement counter.
+     */
+    static void windowCommandFinished(boolean failed, boolean countCommand) {
+        if (countCommand) {
+            windowCmdFinished(failed);
+            return;
+        }
+        sDirtyAtMs = 0;
+        sTreeDirty.set(true);
+        synchronized (sProbeWake) {
+            sProbeRequested = true;
+            sProbeWake.notifyAll();
+        }
+    }
+
     static final java.util.concurrent.atomic.AtomicLong sTimeCmdDone =
             new java.util.concurrent.atomic.AtomicLong();
     static final java.util.concurrent.atomic.AtomicLong sTimeCmdFailed =
@@ -1962,6 +1980,8 @@ public final class LaunchMain {
         s.horizonMs = settleHorizonMs();
         if (roots == null || roots.isEmpty()) addPending(s, "no-window");
         boolean anyFocus = false;
+        boolean anyLive = false;
+        boolean anyFocusable = false;
         if (roots != null) {
             for (int i = 0; i < roots.size(); i++) {
                 View root = roots.get(i);
@@ -1980,6 +2000,13 @@ public final class LaunchMain {
                 // still checked below, and `no-focus` covers "no live window".
                 if (Boolean.FALSE.equals(get(vr, "mAdded"))) continue;
                 if (Boolean.TRUE.equals(get(vr, "mStopped"))) continue;
+                anyLive = true;
+                Object attrs = get(vr, "mWindowAttributes");
+                Object attrsFlags = attrs == null ? null : get(attrs, "flags");
+                if (!(attrsFlags instanceof Integer)
+                        || (((Integer) attrsFlags).intValue() & 0x8) == 0) {
+                    anyFocusable = true;
+                }
                 if (Boolean.TRUE.equals(get(vr, "mPausedForTransition"))) {
                     addPending(s, "window-paused");
                 }
@@ -2013,7 +2040,7 @@ public final class LaunchMain {
                 checkViewAnimations(root, s);
             }
         }
-        if (!anyFocus) addPending(s, "no-focus");
+        if (!anyFocus && (!anyLive || anyFocusable)) addPending(s, "no-focus");
 
         // Choreographer: pending INPUT/ANIMATION/TRAVERSAL/INSETS callbacks.
         try {
@@ -2280,6 +2307,17 @@ public final class LaunchMain {
                     });
             synchronized (sWatchedRoots) {
                 sWatchedRoots.put(root, Boolean.TRUE);
+            }
+            try {
+                Object vr = viewRootOf(root);
+                if (vr != null && queuedFrames(surfacePointer(vr)) > 0) {
+                    sLastDrawMs = System.currentTimeMillis();
+                    sDrawSeq++;
+                    recordDraw(root);
+                    markTreeDirty();
+                }
+            } catch (Throwable error) {
+                probeError("watch-drawn", sDrawSeq, "", error);
             }
         } catch (Throwable ignored) {
             // A listener we cannot register is covered by the fallback poll.
@@ -3587,7 +3625,7 @@ public final class LaunchMain {
     static void finishWindow(final int windowingMode, final boolean relaunch,
             final String rung, final int handled,
             final int l, final int t, final int r, final int b,
-            final IBinder targetToken, final long deadlineMs) {
+            final IBinder targetToken, final long deadlineMs, final boolean countCommand) {
         // CR1FIX2 #1: the command is acknowledged as done only after the target
         // window's own traversal ran (its decor is attached to a ViewRootImpl and
         // no longer has a pending layout request). An absent root is waited for
@@ -3638,11 +3676,11 @@ public final class LaunchMain {
                 } catch (Throwable err) {
                     System.out.println("ACOSLAUNCH MARK window-relayout-failed " + unwrap(err));
                     System.out.flush();
-                    windowCmdFinished(true);
+                    windowCommandFinished(true, countCommand);
                     return;
                 }
                 if (traversed) {
-                    windowCmdFinished(false);
+                    windowCommandFinished(false, countCommand);
                     System.out.println("ACOSLAUNCH MARK window mode=" + windowingMode
                             + " bounds=[" + l + "," + t + "," + r + "," + b + "]"
                             + " relaunch=" + relaunch + " via=" + rung
@@ -3655,7 +3693,7 @@ public final class LaunchMain {
                     System.out.println("ACOSLAUNCH MARK window-relayout-failed " + failure
                             + " before the deadline");
                     System.out.flush();
-                    windowCmdFinished(true);
+                    windowCommandFinished(true, countCommand);
                     return;
                 }
                 // Check again after the next frame's traversal.
@@ -3683,7 +3721,8 @@ public final class LaunchMain {
      */
     static void applyWindow(final int windowingMode,
             final int l, final int t, final int r, final int b,
-            final int al, final int atPx, final int ar, final int ab, final String target) {
+            final int al, final int atPx, final int ar, final int ab, final String target,
+            final boolean countCommand) {
         int mwBits = android.content.pm.ActivityInfo.CONFIG_SCREEN_SIZE;
         try {
             Object thread = sThread;
@@ -3747,9 +3786,9 @@ public final class LaunchMain {
             } catch (Throwable ignored) {
             }
             if (displayCfg == null) displayCfg = displayConfiguration();
-            int nextSmallest = windowingMode == 5
+            int nextSmallest = (windowingMode == 5 || windowingMode == 2)
                     ? Math.min(widthDp, heightDp) : displayCfg.smallestScreenWidthDp;
-            int nextOrientation = windowingMode == 5
+            int nextOrientation = (windowingMode == 5 || windowingMode == 2)
                     ? (widthDp <= heightDp ? Configuration.ORIENTATION_PORTRAIT
                             : Configuration.ORIENTATION_LANDSCAPE)
                     : displayCfg.orientation;
@@ -3771,7 +3810,7 @@ public final class LaunchMain {
             }
             overrideConfig.screenWidthDp = widthDp;
             overrideConfig.screenHeightDp = heightDp;
-            if (windowingMode == 5) {
+            if (windowingMode == 5 || windowingMode == 2) {
                 overrideConfig.smallestScreenWidthDp = nextSmallest;
                 overrideConfig.orientation = nextOrientation;
             }
@@ -3875,7 +3914,7 @@ public final class LaunchMain {
                 @Override
                 public void run() {
                     finishWindow(windowingMode, fRelaunch, fRung, fHandled, l, t, r, b,
-                            fToken, 3000L);
+                            fToken, 3000L, countCommand);
                 }
             });
         } catch (Throwable err) {
@@ -3883,7 +3922,7 @@ public final class LaunchMain {
                     + " " + unwrap(err));
             err.printStackTrace(System.out);
             System.out.flush();
-            windowCmdFinished(true);
+            windowCommandFinished(true, countCommand);
         }
     }
 
@@ -3939,7 +3978,7 @@ public final class LaunchMain {
         }
         overrideConfig.screenWidthDp = Math.max(1, (int) ((ar - al) / density + 0.5f));
         overrideConfig.screenHeightDp = Math.max(1, (int) ((ab - atPx) / density + 0.5f));
-        if (windowingMode == 5) {
+        if (windowingMode == 5 || windowingMode == 2) {
             overrideConfig.smallestScreenWidthDp =
                     Math.min(overrideConfig.screenWidthDp, overrideConfig.screenHeightDp);
             overrideConfig.orientation =
@@ -3987,7 +4026,7 @@ public final class LaunchMain {
                 @Override
                 public void run() {
                     finishWindow(windowingMode, false, "LaunchActivityItem(adjacent)", 0,
-                            l, t, r, b, token, 10000L);
+                            l, t, r, b, token, 10000L, true);
                 }
             });
         } catch (Throwable err) {
@@ -4459,15 +4498,25 @@ public final class LaunchMain {
                                     applyDensity(dpi);
                                 }
                             });
-                        } else if (word.toUpperCase().startsWith("WINDOW ")) {
+                        } else if (word.toUpperCase().startsWith("WINDOW ")
+                                || word.toUpperCase().startsWith("PIPWINDOW ")) {
                             // MULTIWIN3: host-owned task bounds + windowing mode
-                            // (`WINDOW mode l t r b al at ar ab`). Must run on the
-                            // main looper.
-                            String[] parts = word.split("\\s+");
+                            // (`WINDOW mode l t r b al at ar ab`). PIPWINDOW is the
+                            // same update pinned to mode 2 without the WINDOW ack
+                            // counter. Must run on the main looper.
+                            final boolean pipWindow =
+                                    word.toUpperCase().startsWith("PIPWINDOW ");
+                            String[] parts;
+                            if (pipWindow) {
+                                String rest = word.length() > 10 ? word.substring(10).trim() : "";
+                                parts = ("PIPWINDOW 2 " + rest).split("\\s+");
+                            } else {
+                                parts = word.split("\\s+");
+                            }
                             if (parts.length != 10 && parts.length != 11) {
                                 System.out.println("ACOSLAUNCH MARK window-bad-arg line=" + word);
                                 System.out.flush();
-                                windowCmdFinished(true);
+                                windowCommandFinished(true, !pipWindow);
                                 continue;
                             }
                             final int mode, l, t, r, b, al, atPx, ar, ab;
@@ -4484,14 +4533,15 @@ public final class LaunchMain {
                             } catch (Throwable bad) {
                                 System.out.println("ACOSLAUNCH MARK window-bad-arg line=" + word);
                                 System.out.flush();
-                                windowCmdFinished(true);
+                                windowCommandFinished(true, !pipWindow);
                                 continue;
                             }
                             final String target = parts.length == 11 ? parts[10] : null;
                             main.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    applyWindow(mode, l, t, r, b, al, atPx, ar, ab, target);
+                                    applyWindow(mode, l, t, r, b, al, atPx, ar, ab, target,
+                                            !pipWindow);
                                 }
                             });
                         } else if (word.toUpperCase().startsWith("SPLITLAUNCH ")) {
@@ -8205,7 +8255,10 @@ public final class LaunchMain {
                 "register_android_media_ToneGenerator",
                 "register_android_media_audio_common_AidlConversion",
         };
-        String[] graphics = {"register_android_graphics_classes"};
+        String[] graphics = {
+                "register_android_graphics_classes",
+                "register_android_graphics_SurfaceTexture",
+                "register_android_view_TextureView"};
         StringBuilder missing = new StringBuilder();
         for (String n : names) {
             int rc;
@@ -8225,6 +8278,13 @@ public final class LaunchMain {
             }
             if (rc != 1) missing.append(' ').append(n).append('=').append(rc);
         }
+        int textureView;
+        try {
+            textureView = RenderNat.registerTextureView();
+        } catch (Throwable t) {
+            textureView = -1;
+        }
+        if (textureView < 0) missing.append(" TextureViewOverlay=").append(textureView);
         // GLSPIKE4: android.opengl.EGL14/GLES20 natives, ONLY when a guest GLES
         // provider was selected (`ACOS_GUEST_GLES`, property `acos.guest.gles`
         // from crates/acos-art/src/gles.rs). Default OFF is inert by
@@ -8238,9 +8298,7 @@ public final class LaunchMain {
             for (String n : new String[] {
                     "register_android_opengl_jni_EGL14",
                     "register_android_opengl_jni_EGL15",
-                    "register_android_opengl_jni_GLES20",
-                    "register_android_graphics_SurfaceTexture",
-                    "register_android_view_TextureView"}) {
+                    "register_android_opengl_jni_GLES20"}) {
                 int rc;
                 try {
                     rc = RenderNat.register(n);

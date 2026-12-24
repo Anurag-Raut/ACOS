@@ -493,7 +493,8 @@ optional `settle` argument (`strict` default, `fast` navigation,
   `strict_rule:"event"`. Every strict input reply also states
   `settle.pixels_changed:true|false` against the pre-action capture (a
   no-visual-change tap is reported, not failed; `acos verify` records it in the
-  step's `settle` evidence). Since the owner decision of 2026-11-12 the
+  step's `settle` evidence). A strict timeout without a pre-action capture
+  reports `settle.pixels_changed: null`, never `true`. Since the owner decision of 2026-11-12 the
   pixel-unchanged guard is **off by default**: the four conditions above already
   prove the draw is after the action, and requiring different pixels only
   produced false timeouts. `ACOS_STRICT_SETTLE_PIXEL_GUARD=on` restores the P11
@@ -661,9 +662,10 @@ Both tree verbs accept P1's `settle` argument:
   wait for the frame rule of §8.6.1.
 
 When the frame rule is not met for the returned tree (a fast tree, or a strict
-timeout), `settle` also has `frame_bound: false` and `frame_block` with one of
-the reasons of §8.6.1. A tree-only reply then has no `buffer_generation` or
-`frame_number`: no stored frame shows that tree.
+timeout), `settle` reports `settled: false`, `bound: "timeout"`, `reason`,
+`frame_bound: false` and `frame_block` with one of the reasons of §8.6.1. A
+tree-only reply then has no `buffer_generation` or `frame_number`: no stored
+frame shows that tree.
 
 A strict tree request uses the event rule from §8.6.1: it waits for a fresh
 settled sample after request entry (`bound:"strict-event"`,

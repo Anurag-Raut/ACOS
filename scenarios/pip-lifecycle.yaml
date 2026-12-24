@@ -1,0 +1,423 @@
+# PiP slice 6: real API-34 picture-in-picture lifecycle on the ART engine.
+#
+# Drives `pip-probe.apk` (PipActivity declares supportsPictureInPicture=true
+# and configChanges, PlainActivity does not):
+#   1. Starts fullscreen with the PiP system feature true (multiwindow module).
+#   2. A bad aspect ratio (20:1) throws IllegalArgumentException in
+#      setPictureInPictureParams; the fixture catches it and the stored params
+#      stay unchanged.
+#   3. Full params (16:9, two actions, close action, source hint, auto-enter,
+#      seamless resize) reach the framework.
+#   4. `enterPictureInPictureMode` from the app pins the task at the stock
+#      bounds [440, 1959, 1038, 2295], pauses it, sends the mode-2 config and
+#      delivers onPictureInPictureModeChanged(true), onMultiWindowModeChanged.
+#   5. A host tap toggles the 48dp menu strip; the disabled action is consumed
+#      and leaves the menu open; the enabled action fires its PendingIntent
+#      broadcast once; pip_action refuses disabled and out-of-range indexes.
+#   6. expand_pip restores fullscreen with onPictureInPictureModeChanged(false).
+#   7. enter_pip pins again, a host swipe drags and snaps the window to the
+#      left edge [42, 1959, 640, 2295], and the close menu item fires the
+#      custom close action then finishes the activity.
+version: 1
+name: pip-lifecycle
+description: >-
+  Drive the PiP lifecycle on pip-probe: bad ratio refusal, full params,
+  app-initiated enter, callbacks and bounds, menu tap with disabled and
+  enabled actions, pip_action refusals, expand, host enter, drag/snap, and
+  menu close.
+app: fixtures/build/apps/pip-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: multiwindow
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pip/.PipActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: pip_state}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: pip_state}
+      text: {exact: "inPip=false pipCb=0 lastPip=false mw=false wmode=0 feature=true fired=0"}
+
+  - assert_text:
+      selector: {id: pip_params}
+      text: {exact: "ratio=none auto=false seamless=true actions=0 hint=false err=none"}
+
+  # ---- wrong aspect ratio: IllegalArgumentException, params unchanged -----
+  - tap:
+      selector: {id: btn_bad_ratio}
+
+  - wait_for:
+      selector: {id: pip_params, text: {contains: "err=IllegalArgumentException"}}
+      timeout_ms: 10000
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "badRatio=IllegalArgumentException"
+      timeout_ms: 10000
+
+  # ---- full params (actions, close action, source hint, auto, seamless) ---
+  - tap:
+      selector: {id: btn_params}
+
+  - wait_for:
+      selector: {id: pip_params, text: {exact: "ratio=16:9 auto=true seamless=false actions=2 hint=true err=none"}}
+      timeout_ms: 10000
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "params full=true ratio=16:9 auto=true seamless=false actions=2 hint=true"
+      timeout_ms: 10000
+
+  # ---- app-initiated enterPictureInPictureMode ----------------------------
+  - tap:
+      selector: {id: btn_enter}
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "enter result=true"
+        - "onPictureInPictureModeChanged inPip=true cb=1 wmode=2"
+        - "onMultiWindowModeChanged mw=true"
+        - "onConfigurationChanged wmode=2"
+      ordered: true
+      timeout_ms: 15000
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "Pip.onPause inPip=true"
+      timeout_ms: 15000
+
+  - wait_for:
+      selector: {id: pip_state, text: {exact: "inPip=true pipCb=1 lastPip=true mw=true wmode=2 feature=true fired=0"}}
+      timeout_ms: 10000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          mode: pinned
+          active: true
+          windowing_mode: 2
+          bounds: [440, 1959, 1038, 2295]
+          app_bounds: [440, 1959, 1038, 2295]
+          pip:
+            mode: pinned
+            active: true
+            activity: dev.acos.fixtures.pip.PipActivity
+            process: 0
+            windowing_mode: 2
+            in_picture_in_picture_mode: true
+            bounds: [440, 1959, 1038, 2295]
+            app_bounds: [440, 1959, 1038, 2295]
+            menu_open: false
+            source_rect_hint: [0, 0, 800, 1200]
+            params:
+              has_set_aspect_ratio: true
+              aspect_ratio: [16, 9]
+              has_set_actions: true
+              actions:
+                - title: Pause
+                  description: Pause action
+                  enabled: true
+                  should_show_icon: true
+                - title: Disabled
+                  description: Disabled action
+                  enabled: false
+                  should_show_icon: true
+              has_set_close_action: true
+              close_action:
+                title: Close
+                description: Close action
+                enabled: true
+              has_source_bounds_hint: true
+              source_rect_hint: [0, 0, 800, 1200]
+              auto_enter_enabled: true
+              seamless_resize_enabled: false
+              is_launch_into_pip: false
+
+  # ---- tap inside the pinned window opens the 48dp menu strip -------------
+  - tap:
+      x: 600
+      y: 2000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          mode: pinned
+          pip:
+            menu_open: true
+            bounds: [440, 1959, 1038, 2295]
+            menu:
+              open: true
+              bounds: [440, 2169, 1038, 2295]
+              items:
+                - kind: close
+                  title: Close
+                  enabled: true
+                  bounds: [440, 2169, 589, 2295]
+                - kind: action
+                  index: 0
+                  title: Pause
+                  enabled: true
+                  bounds: [589, 2169, 739, 2295]
+                - kind: action
+                  index: 1
+                  title: Disabled
+                  enabled: false
+                  bounds: [739, 2169, 888, 2295]
+                - kind: expand
+                  title: Expand
+                  enabled: true
+                  bounds: [888, 2169, 1038, 2295]
+
+  # Disabled action is consumed and leaves the menu open.
+  - tap:
+      x: 813
+      y: 2232
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          pip:
+            menu_open: true
+
+  # Enabled action fires its broadcast once and closes the menu.
+  - tap:
+      x: 664
+      y: 2232
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "actionFired action=dev.acos.fixtures.pip.ACTION_PAUSE count=1"
+      timeout_ms: 15000
+
+  - wait_for:
+      selector: {id: pip_state, text: {contains: "fired=1"}}
+      timeout_ms: 10000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          pip:
+            menu_open: false
+
+  # ---- pip_action refusals ------------------------------------------------
+  - service_ctl:
+      module: multiwindow
+      op: pip_action
+      args: {index: 1}
+      expect:
+        ok: false
+        code: "SERVICE_ILLEGAL_STATE"
+
+  - service_ctl:
+      module: multiwindow
+      op: pip_action
+      args: {index: 9}
+      expect:
+        ok: false
+        code: "SERVICE_BAD_REQUEST"
+
+  # ---- expand_pip back to fullscreen --------------------------------------
+  - tap:
+      x: 600
+      y: 2000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          pip:
+            menu_open: true
+
+  - service_ctl:
+      module: multiwindow
+      op: expand_pip
+      args: {}
+      expect:
+        ok: true
+        value:
+          mode: fullscreen
+          expanded: true
+          activity: dev.acos.fixtures.pip.PipActivity
+          windowing_mode: 1
+          in_picture_in_picture_mode: false
+          in_multi_window_mode: false
+          bounds: [0, 0, 1080, 2400]
+          app_bounds: [0, 0, 1080, 2400]
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "onPictureInPictureModeChanged inPip=false cb=2 wmode=1"
+        - "onMultiWindowModeChanged mw=false"
+        - "onConfigurationChanged wmode=1"
+      ordered: true
+      timeout_ms: 15000
+
+  - wait_for:
+      selector: {id: pip_state, text: {exact: "inPip=false pipCb=2 lastPip=false mw=false wmode=1 feature=true fired=1"}}
+      timeout_ms: 10000
+
+  # ---- host enter_pip, drag/snap, then close from the menu ----------------
+  - service_ctl:
+      module: multiwindow
+      op: enter_pip
+      args: {}
+      expect:
+        ok: true
+        value:
+          mode: pinned
+          active: true
+          entered: true
+          activity: dev.acos.fixtures.pip.PipActivity
+          windowing_mode: 2
+          in_picture_in_picture_mode: true
+          bounds: [440, 1959, 1038, 2295]
+          app_bounds: [440, 1959, 1038, 2295]
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "onPictureInPictureModeChanged inPip=true cb=3 wmode=2"
+        - "onMultiWindowModeChanged mw=true"
+        - "onConfigurationChanged wmode=2"
+      ordered: true
+      timeout_ms: 15000
+
+  - wait_for:
+      selector: {id: pip_state, text: {exact: "inPip=true pipCb=3 lastPip=true mw=true wmode=2 feature=true fired=1"}}
+      timeout_ms: 10000
+
+  # Open the menu, then drag the pinned window to the left edge.
+  - tap:
+      x: 600
+      y: 2000
+
+  - swipe:
+      from: {x: 700, y: 2100}
+      to: {x: 200, y: 2100}
+      duration_ms: 200
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          mode: pinned
+          bounds: [42, 1959, 640, 2295]
+          app_bounds: [42, 1959, 640, 2295]
+          pip:
+            bounds: [42, 1959, 640, 2295]
+            app_bounds: [42, 1959, 640, 2295]
+            menu_open: false
+
+  - wait_for:
+      selector: {id: pip_state, text: {exact: "inPip=true pipCb=3 lastPip=true mw=true wmode=2 feature=true fired=1"}}
+      timeout_ms: 10000
+
+  # Open the menu at the snapped position and tap Close.
+  - tap:
+      x: 300
+      y: 2100
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          mode: pinned
+          pip:
+            menu_open: true
+            bounds: [42, 1959, 640, 2295]
+            menu:
+              open: true
+              bounds: [42, 2169, 640, 2295]
+              items:
+                - kind: close
+                  title: Close
+                  enabled: true
+                  bounds: [42, 2169, 191, 2295]
+                - kind: action
+                  index: 0
+                  title: Pause
+                  enabled: true
+                  bounds: [191, 2169, 341, 2295]
+                - kind: action
+                  index: 1
+                  title: Disabled
+                  enabled: false
+                  bounds: [341, 2169, 490, 2295]
+                - kind: expand
+                  title: Expand
+                  enabled: true
+                  bounds: [490, 2169, 640, 2295]
+
+  - tap:
+      x: 116
+      y: 2232
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "actionFired action=dev.acos.fixtures.pip.ACTION_CLOSE count=2"
+      timeout_ms: 15000
+
+  - assert_log:
+      tag: AcosPip
+      patterns:
+        - "Pip.onDestroy"
+      timeout_ms: 15000
+
+  - service_ctl:
+      module: multiwindow
+      op: status
+      expect:
+        ok: true
+        value:
+          mode: fullscreen
+          active: false
+          windowing_mode: 1
+
+  - assert_no_crash: {}

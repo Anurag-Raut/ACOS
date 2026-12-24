@@ -837,6 +837,16 @@ impl ServiceObject for DisplayService {
         let mut state = self.state.lock().unwrap();
         let reply = match method.name.as_str() {
             "getPreferredWideGamutColorSpaceId" => vec![Value::Int(1)], // ColorSpace SRGB
+            // `new WifiDisplayStatus()`: DisplayManagerService's answer without a
+            // Wi-Fi display adapter (FEATURE_STATE_UNAVAILABLE).
+            "getWifiDisplayStatus" => vec![Value::TypedObject(Parcelable::ordered(
+                "android.hardware.display.WifiDisplayStatus",
+                [0, 0, 0, 0, 0, 1, 0]
+                    .into_iter()
+                    .map(Value::Int)
+                    .chain((0..3).map(|_| Value::Str(Some(String::new()))))
+                    .collect(),
+            ))],
             "getOverlaySupport" => vec![Value::TypedObject(Parcelable::ordered(
                 "android.hardware.OverlayProperties",
                 vec![Value::Bool(false), Value::Bool(false)],

@@ -512,7 +512,7 @@ fn cleared_activities_are_paused_and_destroyed_and_the_new_root_becomes_top() {
         items,
         vec![
             (ROOT, ClientTransactionItem::DestroyActivity { finished: true }),
-            (SECOND, ClientTransactionItem::PauseActivity { finished: true }),
+            (SECOND, ClientTransactionItem::PauseActivity { finished: true, user_leaving: false, auto_entering_pip: false }),
             (SECOND, ClientTransactionItem::DestroyActivity { finished: true }),
         ]
     );

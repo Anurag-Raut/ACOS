@@ -414,6 +414,9 @@ pub struct ArtSession {
     /// (`mode`, `settled`, `probe_seq`, `tree_age_ms`, `bound`). Copied into
     /// the `acos_observe_tree` result; never synthesised.
     last_tree_settle: Option<serde_json::Value>,
+    /// The pinned PiP snapshot from the most recent tree or screenshot reply.
+    /// `None` when that reply carried no `pip` key (nothing pinned).
+    last_pip: Option<serde_json::Value>,
     /// G3f1: the raw probe tree of the most recent tree reply, byte-for-byte as
     /// the guest produced it. The launch's content wait hands this back to the
     /// guest as `baseline_tree`, so "the next tree state" is an exact guest-side
@@ -2784,6 +2787,7 @@ impl ArtSession {
             default_verb_settle: "strict",
             observation_settle: "strict",
             last_tree_settle: None,
+            last_pip: None,
             last_tree_json: None,
             first_frame_report: None,
             first_frame_bound: None,
@@ -3229,6 +3233,11 @@ impl ArtSession {
     /// P3b: the guest's settle block for the most recent tree request.
     pub fn last_tree_settle(&self) -> Option<&serde_json::Value> {
         self.last_tree_settle.as_ref()
+    }
+
+    /// The pinned PiP snapshot from the most recent tree or screenshot reply.
+    pub fn last_pip(&self) -> Option<&serde_json::Value> {
+        self.last_pip.as_ref()
     }
 
     /// P1: set the settle mode for the next input command (`fast` navigation or
@@ -3695,6 +3704,7 @@ impl ArtSession {
     /// tuple is the discarded frame's identity, kept for the error details.
     pub fn invalidate_frame(&mut self) -> Option<(u64, String, String)> {
         self.last_pixel = None;
+        self.last_pip = None;
         let cached = self.cached.take()?;
         Some((cached.seq, cached.md5, cached.captured_at))
     }
@@ -4931,6 +4941,7 @@ impl ArtSession {
         phase.absorb_ms = started.elapsed().as_millis() as u64;
         self.last_phase = Some(phase);
         self.seen_seq = seq;
+        self.last_pip = reply.get("pip").filter(|value| !value.is_null()).cloned();
         let captured_at_ms = now_unix_ms();
         Ok(CapturedFrame {
             frame_seq: seq,
@@ -5015,6 +5026,7 @@ impl ArtSession {
             self.last_probe_seq = Some(self.last_probe_seq.map_or(seq, |seen| seen.max(seq)));
         }
         self.last_tree_settle = reply.get("settle").cloned();
+        self.last_pip = reply.get("pip").filter(|value| !value.is_null()).cloned();
         self.last_tree_json = reply.get("tree").cloned();
         let t1 = m5_now_us();
         let mut timing = PhaseTiming {
@@ -7259,9 +7271,9 @@ impl SessionBackend for ArtSession {
     /// channel, delivered exactly like a tap (same channel, same ack
     /// collection, same settle rule).
     ///
-    /// `from`/`to` are display coordinates; the input channel's transform is
-    /// window-local, so both ends are shifted by the first window's measured
-    /// origin (the single-window rule `tap` uses).
+    /// `from`/`to` are display coordinates, like `tap`: the host routes the
+    /// gesture by the window under its start point (including the host-owned
+    /// PiP window) and converts both ends into that window's space.
     fn swipe(
         &mut self,
         from: (f32, f32),
@@ -7269,14 +7281,13 @@ impl SessionBackend for ArtSession {
         duration_ms: u64,
         _fling: bool,
     ) -> Result<(), BackendError> {
-        let (dx, dy) = self.input_offset;
         self.input_command(
             serde_json::json!({
                 "cmd": "swipe",
-                "x1": from.0.round() as i64 - dx as i64,
-                "y1": from.1.round() as i64 - dy as i64,
-                "x2": to.0.round() as i64 - dx as i64,
-                "y2": to.1.round() as i64 - dy as i64,
+                "x1": from.0.round() as i64,
+                "y1": from.1.round() as i64,
+                "x2": to.0.round() as i64,
+                "y2": to.1.round() as i64,
                 "duration_ms": duration_ms.max(1),
             }),
             "input.swipe",

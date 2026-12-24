@@ -29,7 +29,7 @@ fi
 [ -n "$OUT_JAR" ] || OUT_JAR="$IN_JAR"
 [ -f "$IN_JAR" ] || { echo "build-framework-overlay: missing jar: $IN_JAR" >&2; exit 1; }
 
-OVERLAY_VERSION="acos-framework-overlay/v2"
+OVERLAY_VERSION="acos-framework-overlay/v3"
 jar_dex_has() {
     local name
     for name in $(unzip -Z1 "$IN_JAR" | grep -E '^classes[0-9]*\.dex$'); do
@@ -86,9 +86,11 @@ rm -rf "$HELPER_CLASSES" "$HELPER_DEX" "$PATCHER_CLASSES" "$EXTRACT"
 mkdir -p "$HELPER_CLASSES" "$HELPER_DEX" "$PATCHER_CLASSES" "$EXTRACT"
 
 javac --release 11 -encoding UTF-8 -cp "$ANDROID_JAR" -d "$HELPER_CLASSES" \
-    "$ROOT/tools/build/framework-overlay/src/android/graphics/HardwareBitmapOverlay.java"
+    "$ROOT/tools/build/framework-overlay/src/android/graphics/HardwareBitmapOverlay.java" \
+    "$ROOT/tools/build/framework-overlay/src/android/view/TextureViewOverlay.java"
 "$D8" --lib "$ANDROID_JAR" --min-api 26 --output "$HELPER_DEX" \
-    "$HELPER_CLASSES/android/graphics/HardwareBitmapOverlay.class"
+    "$HELPER_CLASSES/android/graphics/HardwareBitmapOverlay.class" \
+    "$HELPER_CLASSES/android/view/TextureViewOverlay.class"
 
 javac --release 11 -encoding UTF-8 -cp "$PATCP" -d "$PATCHER_CLASSES" \
     "$ROOT/tools/build/framework-overlay/PatchFramework.java"
@@ -110,7 +112,7 @@ for dex_name in $(unzip -Z1 "$IN_JAR" | grep -E '^classes[0-9]*\.dex$'); do
     KINDS="$KINDS $(java -cp "$PATCHER_CLASSES:$PATCP" \
         PatchFramework "$EXTRACT/$dex_name" "$HELPER_DEX/classes.dex" "$PATCHED_DIR/$dex_name" | tr '\n' ' ')"
 done
-for kind in patched:bitmap patched:viewroot; do
+for kind in patched:bitmap patched:viewroot patched:textureview; do
     case " $KINDS " in
         *" $kind "*) ;;
         *) echo "build-framework-overlay: $kind was not applied to any dex in $IN_JAR" >&2; exit 1 ;;
