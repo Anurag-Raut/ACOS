@@ -20,6 +20,8 @@ import android.widget.TextView;
  *   <li>on create it adds overlay A (touchable, flat red at display
  *       {@code [40,648][520,908]}) and overlay B
  *       ({@code FLAG_NOT_TOUCHABLE}, flat blue at {@code [560,1328][1040,1628]});
+ *   <li>with the extra {@code mode=early-dialog} it shows the dialog in
+ *       {@code onCreate}, before its own base window is added;
  *   <li>the "Show dialog" button raises an {@link AlertDialog} between the
  *       activity and the overlays;
  *   <li>a tap on overlay A logs {@code overlay_tapped}; a tap that the
@@ -71,6 +73,9 @@ public class MainActivity extends Activity {
             }
         });
 
+        if ("early-dialog".equals(getIntent().getStringExtra("mode"))) {
+            showDialog();
+        }
         overlayA = addOverlay(0xFFE02020, 40, 520, 480, 260, true);
         overlayB = addOverlay(0xFF2040E0, 560, 1200, 480, 300, false);
         Log.i(TAG, "overlays_added a_touchable=true b_touchable=false");

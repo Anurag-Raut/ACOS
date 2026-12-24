@@ -5240,6 +5240,10 @@ public final class LaunchMain {
             token = get(attrs, "token");
         }
         if (type >= 0) sb.append(",\"type\":").append(type);
+        if (token != null) {
+            sb.append(",\"token\":\"").append(Integer.toHexString(System.identityHashCode(token)))
+              .append('"');
+        }
         // FLAG_NOT_TOUCHABLE (0x10): the same bit the WMS reads.
         sb.append(",\"touch\":").append((flags & 0x10) == 0);
         // HWFALLBACK: the window asked for FLAG_HARDWARE_ACCELERATED (0x01000000)
