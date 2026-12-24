@@ -364,11 +364,14 @@ impl GestureStep {
 
 /// Convert a gesture's events into the channel events the session publishes.
 ///
-/// Coordinates ride in the window transform, not the pointer axes, for the
-/// measured reason `InputDispatch::inject_tap` does
-/// (`docs/IMAGE_ABI_NOTEBOOK.md`, I2): this image's `InputMessage` consumer
-/// reads the pointer position from `MotionEvent.transform`. `down_time_ns` is
-/// the gesture's start on the host clock and every event keeps the guest's own
+/// `events` carries display-space points and `origin` is the target window's
+/// display origin. Each channel event carries the first pointer's window-local
+/// point in `MotionEvent.transform` and its display point in `raw_transform`,
+/// with pointer axes relative to that first pointer (`(0, 0)` for it). This
+/// image's `MotionEvent.getX/getY` applies the transform to the pointer axis
+/// (`docs/IMAGE_ABI_NOTEBOOK.md`, I2), so absolute pointer axes plus an
+/// absolute transform would apply the position twice. `down_time_ns` is the
+/// gesture's start on the host clock and every event keeps the guest's own
 /// offset from it, so a stroke's timing is the guest's sampling, not a
 /// host-side sleep.
 #[must_use]
@@ -376,6 +379,7 @@ pub fn channel_events(
     events: &[GestureEvent],
     down_time_ns: i64,
     display_id: i32,
+    origin: (i32, i32),
 ) -> Vec<crate::input_channel::MotionEvent> {
     use crate::input_channel::{MotionEvent, Pointer, PointerCoords, Transform};
     let mut out = Vec::with_capacity(events.len());
@@ -394,20 +398,27 @@ pub fn channel_events(
         motion.device_id = crate::window_session::input_dispatch::VIRTUAL_KEYBOARD_DEVICE_ID;
         motion.display_id = display_id;
         let mut transform = Transform::identity();
-        transform.tx = x;
-        transform.ty = y;
+        transform.tx = x - origin.0 as f32;
+        transform.ty = y - origin.1 as f32;
         motion.transform = transform;
-        motion.raw_transform = transform;
+        let mut raw_transform = Transform::identity();
+        raw_transform.tx = x;
+        raw_transform.ty = y;
+        motion.raw_transform = raw_transform;
         motion.pointers = event
             .points
             .iter()
             .enumerate()
-            .map(|(index, (x, y))| Pointer {
+            .map(|(index, (px, py))| Pointer {
                 properties: crate::input_channel::PointerProperties {
                     id: index as i32,
                     tool_type: 1, // MotionEvent.TOOL_TYPE_FINGER
                 },
-                coords: PointerCoords::touch(*x, *y),
+                coords: if index == 0 {
+                    PointerCoords::touch(0.0, 0.0)
+                } else {
+                    PointerCoords::touch(*px - x, *py - y)
+                },
             })
             .collect();
         out.push(motion);

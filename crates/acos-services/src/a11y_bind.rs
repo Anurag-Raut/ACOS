@@ -911,8 +911,11 @@ impl A11yConnectionNode {
     /// The reply is `true` now (the request was accepted); the answer is
     /// `IAccessibilityServiceClient.onPerformGestureResult(sequence, delivered)`
     /// (`code 11`) **after the last event was published** — a `true` there
-    /// means the dispatcher accepted every event, never that the app handled
-    /// it.
+    /// means every event went into a live window channel, never that the app
+    /// handled it. A gesture with no touchable live window under its first
+    /// point, or with no touch events at all, has no target: it answers
+    /// `onPerformGestureResult(sequence, false)` (cancelled) and publishes
+    /// nothing.
     fn dispatch_gesture(
         &mut self,
         sequence: i32,
@@ -954,21 +957,30 @@ impl A11yConnectionNode {
                 "dispatchGesture({sequence}): no motion event injector for display {display_id}"
             ));
         }
-        let token = match state.gesture_token() {
-            Ok(token) => token,
+        let events = crate::a11y_native::GestureStep::gesture_events(steps);
+        let Some(first) = events.first() else {
+            let delivery = gesture_result_delivery(&bound, sequence, false);
+            self.deliveries.push(delivery);
+            return denied(format!(
+                "dispatchGesture({sequence}): the gesture has no touch events"
+            ));
+        };
+        let (start_x, start_y) = first.points.first().copied().unwrap_or((0.0, 0.0));
+        let (token, origin) = match state.gesture_target(start_x, start_y) {
+            Ok(target) => target,
             Err(error) => {
                 let delivery = gesture_result_delivery(&bound, sequence, false);
                 self.deliveries.push(delivery);
                 return denied(format!("dispatchGesture({sequence}): {error}"));
             }
         };
-        let events = crate::a11y_native::GestureStep::gesture_events(steps);
         // The stroke's clock starts now (the same `CLOCK_MONOTONIC` base a real
         // `InputDispatcher` stamps events with) and every event keeps the
         // guest's own offset from it, so a 200 ms swipe is a 200 ms event-time
         // span *and* a 200 ms arrival span.
         let down_time_ns = crate::input_channel::monotonic_nanos();
-        let channel_events = crate::a11y_native::channel_events(&events, down_time_ns, display_id);
+        let channel_events =
+            crate::a11y_native::channel_events(&events, down_time_ns, display_id, origin);
         for event in &events {
             let point = event.points.first().copied().unwrap_or((0.0, 0.0));
             crate::trace::line(format!(
