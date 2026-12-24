@@ -1,0 +1,56 @@
+version: 1
+name: audio-effect-level-label-wrong
+description: >-
+  Negative control: with an enabled DynamicsProcessing, a check that takes the
+  audio level for a normal one must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/audio-effect-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: media.playback
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 640
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.audioeffectprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY audioeffectprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Play"}}
+  - wait_for:
+      selector: {text: {contains: "PLAY "}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "PLAY enable=0 enabled=true control=true head=[1-9][0-9]*"}
+  - service_ctl:
+      module: media.playback
+      op: audio
+      args: {}
+      expect:
+        ok: true
+        value:
+          has_non_silent_audio: true
+          fidelity: "real(swcodec,null-audio-sink)"
+          effects_note: "DynamicsProcessing was enabled, processed: false: the samples are measured before the effect"
+          effects:
+            - name: DynamicsProcessing
+              enabled: true
+              processed: false
