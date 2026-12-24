@@ -6862,7 +6862,7 @@ public final class LaunchMain {
         }
     }
     /** The host keeps this many captures per session (`intents.rs`). */
-    static final int MAX_CAPTURES = 32;
+    static final int MAX_CAPTURES = 256;
     /**
      * Capture sequence number to the activity of this process that sent the
      * captured request (and the `resultWho` it sent): where that capture's
