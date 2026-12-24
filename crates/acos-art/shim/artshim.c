@@ -29,17 +29,18 @@
  *
  * 3. Priority adapter (W21).  Stock `init.rc` sets `RLIMIT_NICE=40`, which is
  *    what lets an app thread ask for a negative nice (e.g.
- *    `Process.setThreadPriority(THREAD_PRIORITY_DISPLAY)` = -4).  An
- *    unprivileged ACOS host session has a hard limit of 0, and a user-namespace
- *    CAP_SYS_RESOURCE cannot raise it (the kernel checks the initial user
- *    namespace).  `setpriority` is therefore interposed so a negative nice is
- *    clamped to 0 and reported as success, inside this guest only: the app sees
- *    its priority-setting call succeed, exactly as on device, while nothing on
- *    the host is re-prioritised (the effective difference is that the thread
- *    runs at nice 0 instead of -4).  Non-negative priorities take the same
- *    syscall path as bionic's wrapper.  No capability is added and the seccomp
- *    filter is unaffected; this is not a general errno-forgery switch (see
- *    docs/IMAGE_ABI_NOTEBOOK.md, W21).
+ *    `Process.setThreadPriority(THREAD_PRIORITY_DISPLAY)` = -4) or raise a
+ *    thread back to nice 0 from nice 10.  An unprivileged ACOS host session has
+ *    a hard limit of 0, and a user-namespace CAP_SYS_RESOURCE cannot raise it
+ *    (the kernel checks the initial user namespace).  `setpriority` is
+ *    therefore interposed for guest threads only: a negative nice is clamped
+ *    to 0, and EACCES/EPERM from the kernel for a thread of this process or
+ *    the guest is reported as success.  The app sees its priority-setting call
+ *    succeed, exactly as on device, while nothing on the host is re-prioritised
+ *    (the effective difference is that the priority is not lowered).  ESRCH
+ *    and EINVAL remain errors, and a target outside the guest is refused.  No
+ *    capability is added and the seccomp filter is unaffected; this is not a
+ *    general errno-forgery switch (see docs/IMAGE_ABI_NOTEBOOK.md, W21).
  */
 typedef unsigned long usize;
 typedef __builtin_va_list va_list;
@@ -702,10 +703,53 @@ int __system_property_foreach(
  * host-side test behaviour, never a guest path. */
 extern int *__errno(void) __attribute__((weak));
 
+static int self_in_guest_pidns(void) {
+  long fd = sys3(SYS_open, (long)"/proc/self/status", 0, 0);
+  if (fd < 0) return 0;
+  char buf[1024];
+  long n = sys3(SYS_read, fd, (long)buf, (long)sizeof(buf) - 1);
+  sys1(SYS_close, fd);
+  if (n <= 0) return 0;
+  buf[n] = 0;
+  for (long i = 0; i + 6 < n; i++) {
+    if (i != 0 && buf[i] != '\n') continue;
+    long j = i == 0 ? 0 : i + 1;
+    if (buf[j] != 'N' || buf[j + 1] != 'S' || buf[j + 2] != 'p' ||
+        buf[j + 3] != 'i' || buf[j + 4] != 'd' || buf[j + 5] != ':')
+      continue;
+    j += 6;
+    int fields = 0, in_token = 0;
+    while (j < n && buf[j] != '\n') {
+      char c = buf[j++];
+      if (c == ' ' || c == '\t') {
+        in_token = 0;
+      } else if (!in_token) {
+        in_token = 1;
+        fields++;
+      }
+    }
+    return fields > 1;
+  }
+  return 0;
+}
+
+static int guest_thread_target(int which, int who) {
+  if (which != 0) return 0;
+  if (who == 0) return 1;
+  if (who < 0) return 0;
+  long tid = sys0(SYS_gettid);
+  if (who == (int)tid) return 1;
+  long pid = sys0(SYS_getpid);
+  if (sys3(SYS_tgkill, pid, (long)who, 0) == 0) return 1;
+  return self_in_guest_pidns();
+}
+
 int setpriority(int which, int who, int prio) {
   static int clamped_once = 0;
+  static int refused_once = 0;
   int requested = prio;
-  if (prio < 0) {
+  int guest_target = guest_thread_target(which, who);
+  if (prio < 0 && guest_target) {
     prio = 0;
     if (!clamped_once) {
       clamped_once = 1;
@@ -717,10 +761,18 @@ int setpriority(int which, int who, int prio) {
   }
   long r = sys3(SYS_setpriority, which, who, prio);
   if (r == 0) return 0;
-  /* A clamped request is already a no-op: keep the app's call successful even
-   * if the kernel refuses the nice-0 write for another reason. */
-  if (requested < 0) return 0;
-  if (__errno) *__errno() = (int) -r;
+  long err = -r;
+  if ((err == 1 || err == 13) && guest_target) {
+    if (requested >= 0 && !refused_once) {
+      refused_once = 1;
+      __android_log_print(5, "AcosPriority",
+                          "setpriority(%d) refused with %s; reported success for a "
+                          "guest thread (host RLIMIT_NICE limit)",
+                          requested, err == 13 ? "EACCES" : "EPERM");
+    }
+    return 0;
+  }
+  if (__errno) *__errno() = (int) err;
   return -1;
 }
 

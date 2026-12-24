@@ -304,9 +304,9 @@ pub fn relax_child_limits() {
 /// `android.os.Process.setThreadPriority(THREAD_PRIORITY_DISPLAY)` (-4):
 /// `androidSetThreadPriority` does `setpriority(PRIO_PROCESS, tid, -4)` and
 /// libandroid_runtime turns EACCES into `SecurityException`. With the Linux
-/// (systemd) default hard limit of 0 the call is refused, and e.g. RN 0.81's
-/// `ReactInstanceManager.create_react_context` thread dies before the JS
-/// runtime exists (measured in W20).
+/// (systemd) default hard limit of 0 the kernel refuses the call; the guest
+/// `setpriority` adapter in `libartshim.so` reports success for guest threads
+/// and keeps the thread at its current priority (measured in W20/W21).
 pub const INIT_RLIMIT_NICE: libc::rlim_t = 40;
 
 /// Mirror `init.rc`'s `RLIMIT_NICE` in a forked child (`pre_exec`).
@@ -327,8 +327,8 @@ pub fn apply_init_rlimit_nice() {
 
 /// The stock-priority gate: a nice value of -4 (display priority) needs
 /// `RLIMIT_NICE >= 24`. Read the host's hard limit so a route can say, once,
-/// that `Process.setThreadPriority(-4)` will fail on this host instead of
-/// letting the guest fail with a bare `SecurityException`.
+/// that `Process.setThreadPriority(-4)` is served by the clamped guest adapter
+/// instead of native kernel priorities.
 #[must_use]
 pub fn guest_priority_supported() -> bool {
     let mut cur = libc::rlimit {
@@ -358,7 +358,8 @@ pub fn note_guest_priority_gap(route: &str) {
     }
     eprintln!(
         "acos-art: {route}: guest RLIMIT_NICE {} < init.rc {INIT_RLIMIT_NICE}: \
-         Process.setThreadPriority(THREAD_PRIORITY_DISPLAY) will throw SecurityException \
+         Process.setThreadPriority(THREAD_PRIORITY_DISPLAY) succeeds through the guest \
+         setpriority adapter at the thread's current priority \
          (start the runner with a stock nice limit >= 24 / CAP_SYS_RESOURCE in the initial userns)",
         cur.rlim_max
     );

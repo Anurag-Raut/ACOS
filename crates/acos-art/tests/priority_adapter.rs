@@ -34,15 +34,24 @@ fn probe(dir: &Path) -> PathBuf {
     let exe = dir.join("prio_probe");
     std::fs::write(
         &src,
-        "#include <sys/resource.h>\n\
-         int main(int argc, char **argv) {\n\
-           if (argc < 2) return 2;\n\
-           const char *a = argv[1];\n\
+        "#include <string.h>\n\
+         #include <sys/resource.h>\n\
+         static int num(const char *a) {\n\
            int neg = 0, p = 0;\n\
            if (*a == '-') { neg = 1; a++; }\n\
            while (*a) { p = p * 10 + (*a - '0'); a++; }\n\
-           if (neg) p = -p;\n\
-           return setpriority(PRIO_PROCESS, 0, p) == 0 ? 0 : 3;\n\
+           return neg ? -p : p;\n\
+         }\n\
+         int main(int argc, char **argv) {\n\
+           if (argc < 2) return 2;\n\
+           if (strcmp(argv[1], \"10to0\") == 0)\n\
+             return setpriority(PRIO_PROCESS, 0, 10) == 0 &&\n\
+                    setpriority(PRIO_PROCESS, 0, 0) == 0 ? 0 : 3;\n\
+           if (strcmp(argv[1], \"target\") == 0 && argc >= 4)\n\
+             return setpriority(PRIO_PROCESS, num(argv[2]), num(argv[3])) == 0 ? 0 : 3;\n\
+           if (strcmp(argv[1], \"which\") == 0 && argc >= 3)\n\
+             return setpriority(num(argv[2]), 0, 0) == 0 ? 0 : 3;\n\
+           return setpriority(PRIO_PROCESS, 0, num(argv[1])) == 0 ? 0 : 3;\n\
          }\n",
     )
     .expect("write probe");
@@ -118,4 +127,53 @@ fn the_preloaded_shim_clamps_a_negative_nice_only_inside_the_process() {
         !String::from_utf8_lossy(&out5.stderr).contains("clamped"),
         "a non-negative priority must not be clamped"
     );
+
+    let base10 = Command::new(&probe)
+        .arg("10to0")
+        .output()
+        .expect("baseline 10-to-0 probe");
+    assert_eq!(base10.status.code(), Some(3), "baseline must be refused");
+    let out10 = Command::new(&probe)
+        .arg("10to0")
+        .env("LD_PRELOAD", &shim)
+        .output()
+        .expect("preloaded 10-to-0 probe");
+    assert!(
+        out10.status.success(),
+        "setpriority(10 -> 0) must succeed with the adapter preloaded (exit {:?}); stderr: {}",
+        out10.status.code(),
+        String::from_utf8_lossy(&out10.stderr)
+    );
+
+    for args in [
+        &["target", "2147483000", "0"][..],
+        &["which", "99"][..],
+    ] {
+        let out = Command::new(&probe)
+            .args(args)
+            .env("LD_PRELOAD", &shim)
+            .output()
+            .expect("preloaded error probe");
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "setpriority {args:?} must stay an error; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let parent = std::os::unix::process::parent_id();
+    if parent > 1 {
+        let out = Command::new(&probe)
+            .args(["target", &parent.to_string(), "-4"])
+            .env("LD_PRELOAD", &shim)
+            .output()
+            .expect("preloaded outside-target probe");
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "a target outside the guest must be refused; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
