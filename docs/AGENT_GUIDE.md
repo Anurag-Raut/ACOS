@@ -2282,9 +2282,10 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   `{"block": ["telemetry", "host.example.com", "*.example.com"]}` makes the
   Session's `dnsproxyd` answer "no such host" (`UnknownHostException`) for those
   names; `telemetry` expands to the Crashlytics, Firebase logging,
-  app-measurement and Mixpanel hosts, and `acos_net status` reports the active
-  names and their count. It is **by name only**: direct IP connections, cached
-  answers and other DNS paths are not blocked, and unknown config keys are
+  Google Analytics and Mixpanel hosts, and `acos_net status` reports the active
+  names, their count and `lookups_refused`. It is **by name only**: direct IP
+  connections, cached answers, other DNS paths and pages in a `WebView` (the
+  Host browser resolves their names) are not blocked, and unknown config keys are
   refused. `network: real` sends real telemetry from release builds; use this
   preset (or add your own names) when the app must not reach those hosts.
   With the `network` module off the session is

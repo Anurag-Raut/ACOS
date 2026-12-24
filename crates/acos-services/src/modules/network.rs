@@ -177,7 +177,7 @@ const CONTROL_OPS: [ControlOp; 6] = [
         name: "status",
         args: "none — the relay state, this session's own row (`networked`, `offline`, \
                `delay_ms`, `delay_jitter_ms`, `loss_pct`, `down_kbps`, `up_kbps`, `host_ports`) \
-               and the active resolver block (`blocked` names and count)",
+               and the active resolver block (`blocked` names, count and `lookups_refused`)",
     },
     ControlOp {
         name: "offline",
@@ -386,6 +386,7 @@ fn run_action(action: &NetAction, relay_session: &str) -> Result<Value> {
                 "blocked": {
                     "names": blocked,
                     "count": blocked.len(),
+                    "lookups_refused": crate::network::blocked_lookups(),
                 },
             })
         }

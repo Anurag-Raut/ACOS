@@ -111,7 +111,7 @@ At launch the session also auto-attaches `system.permissions` (`real`) when the 
 | `hw.biometric` | `set` | {can_authenticate?, enrolled?} — can_authenticate is success|no_hardware|none_enrolled|hw_unavailable|security_update |
 | `hw.biometric` | `auth` | {result: success|failed|error|cancel|lockout, modality?, error?, vendor_code?} — answer the pending authenticate call; `error` needs modality/error (constants or names) |
 | `hw.biometric` | `reset` | none — clear pending/answered records (not the scripted answers) |
-| `network` | `status` | none — the relay state, this session's own row (`networked`, `offline`, `delay_ms`, `delay_jitter_ms`, `loss_pct`, `down_kbps`, `up_kbps`, `host_ports`) and the active resolver block (`blocked` names and count) |
+| `network` | `status` | none — the relay state, this session's own row (`networked`, `offline`, `delay_ms`, `delay_jitter_ms`, `loss_pct`, `down_kbps`, `up_kbps`, `host_ports`) and the active resolver block (`blocked` names, count and `lookups_refused`) |
 | `network` | `offline` | none — drop this session's traffic (its own veth only) |
 | `network` | `online` | none — restore it |
 | `network` | `delay` | {ms, jitter_ms, loss_pct} — shape this session's veth; `0/0/0` clears it |

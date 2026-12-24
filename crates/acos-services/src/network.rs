@@ -27,7 +27,7 @@
 //! session in one process would have to move this into the host, and that is
 //! noted in `docs/handoff/NET5` rather than pretended away.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use crate::module::Profile;
@@ -51,20 +51,25 @@ static OFFLINE: AtomicBool = AtomicBool::new(false);
 /// Preset name expanded by the `network` config `block` list.
 pub const TELEMETRY_PRESET: &str = "telemetry";
 
-/// Hosts blocked by the `telemetry` preset (Crashlytics, Firebase logging,
-/// app-measurement and Mixpanel).
+/// Hosts blocked by the `telemetry` preset: Crashlytics reports and settings,
+/// Firebase logging, Google Analytics (app-measurement) and Mixpanel.
 pub const TELEMETRY_HOSTS: &[&str] = &[
-    "firebase-settings.crashlytics.com",
-    "e.crashlytics.com",
-    "apps.crashlytics.com",
-    "reports.crashlytics.com",
+    "*.crashlytics.com",
+    "crashlyticsreports-pa.googleapis.com",
+    "firebasecrashlyticssymbols.googleapis.com",
     "firebaselogging.googleapis.com",
     "firebaselogging-pa.googleapis.com",
     "app-measurement.com",
-    "api.mixpanel.com",
-    "decide.mixpanel.com",
-    "api-js.mixpanel.com",
+    "*.app-measurement.com",
+    "app-analytics-services.com",
+    "*.app-analytics-services.com",
+    "google-analytics.com",
+    "*.google-analytics.com",
+    "mixpanel.com",
+    "*.mixpanel.com",
 ];
+
+static BLOCKED_LOOKUPS: AtomicU64 = AtomicU64::new(0);
 
 static BLOCKED: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
 
@@ -100,6 +105,7 @@ pub fn set_profile(profile: Profile) {
 pub fn clear() {
     PROFILE.store(0, Ordering::SeqCst);
     OFFLINE.store(false, Ordering::SeqCst);
+    BLOCKED_LOOKUPS.store(0, Ordering::Relaxed);
     if let Ok(mut rules) = blocked_slot().write() {
         rules.clear();
     }
@@ -183,6 +189,17 @@ pub fn blocked_names() -> Vec<String> {
         .read()
         .map(|rules| rules.clone())
         .unwrap_or_default()
+}
+
+/// Count one lookup that the block list refused.
+pub fn note_blocked_lookup() {
+    BLOCKED_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The lookups refused by the block list since the module was attached.
+#[must_use]
+pub fn blocked_lookups() -> u64 {
+    BLOCKED_LOOKUPS.load(Ordering::Relaxed)
 }
 
 /// True when `host` matches a blocked name or `*.suffix` wildcard.

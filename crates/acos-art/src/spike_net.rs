@@ -566,6 +566,7 @@ fn handle(mut s: UnixStream) -> std::io::Result<()> {
     let socktype = num(it.next());
     let protocol = num(it.next());
     if acos_services::network::host_blocked(host) {
+        acos_services::network::note_blocked_lookup();
         log_request(&text, "500 blocked-name");
         s.write_all(b"500\0")?;
         s.write_all(b"000\0")?;

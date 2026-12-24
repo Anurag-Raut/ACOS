@@ -303,7 +303,17 @@ fn child_framework_view() {
     assert_eq!(network::blocked_names().len(), network::TELEMETRY_HOSTS.len() + 2);
     assert!(network::host_blocked("blocked.test"));
     assert!(network::host_blocked("a.wild.test"));
-    assert!(network::host_blocked("app-measurement.com"));
+    for host in [
+        "app-measurement.com",
+        "region1.app-measurement.com",
+        "crashlyticsreports-pa.googleapis.com",
+        "firebase-settings.crashlytics.com",
+        "api-eu.mixpanel.com",
+    ] {
+        assert!(network::host_blocked(host), "{host}");
+    }
+    assert!(!network::host_blocked("fcm.googleapis.com"));
+    assert!(!network::host_blocked("firebaseinstallations.googleapis.com"));
     assert!(!network::host_blocked("allowed.test"));
     let report = module.report();
     assert_eq!(report.profile, Some(Profile::Real));
