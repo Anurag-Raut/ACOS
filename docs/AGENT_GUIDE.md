@@ -1015,9 +1015,12 @@ real `IIntentSender.send`: a **mutable** sender's fill-in is merged and
 delivered, an `FLAG_IMMUTABLE` sender's is ignored and named on the evidence
 (`fill_in_ignored: true`). `PendingIntent.send` from the app follows the same
 rules: activity, broadcast and service senders, `OnFinished`, the required
-permission, one-shot and cancelled senders. An `OnFinished` callback on a
-broadcast that has receivers and a `createPendingResult` sender are refused
-by name with `UNSUPPORTED_ANDROID_API`.
+permission, one-shot and cancelled senders. Live senders are created on demand
+with no fixed pool size. `Activity.createPendingResult` senders deliver an
+activity result to the target activity; `OnFinished` on a broadcast with
+receivers runs after the last receiver finishes, with the final result code,
+data and extras. An unknown sender is refused by name with
+`UNSUPPORTED_ANDROID_API`.
 
 **Task and instance of an activity start.** Every start follows the Android 14
 `ActivityStarter`, whether the app, the shell, a notification, Home or a

@@ -1,0 +1,40 @@
+# pending-intent-result: Activity.createPendingResult sender delivers its
+# result to onActivityResult with the stored data intent.
+version: 1
+name: pending-intent-result
+description: >-
+  Send an Activity.createPendingResult sender and check the result code and
+  data delivered to onActivityResult.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 3600, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+  - logs
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: second}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: pi_result}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "result sent"}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: false
+      timeout_ms: 5000
+      patterns:
+        - '^Main1 result sent$'
+        - '^Main1 onActivityResult 100 -1 result=ok$'

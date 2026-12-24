@@ -146,4 +146,33 @@
         android:layout_height="40dp"
         android:padding="0dp"
         android:text="close" />
+
+    <Button
+        android:id="@+id/pi_many"
+        android:layout_width="match_parent"
+        android:layout_height="40dp"
+        android:padding="0dp"
+        android:text="pi_many" />
+
+    <Button
+        android:id="@+id/pi_result"
+        android:layout_width="match_parent"
+        android:layout_height="40dp"
+        android:padding="0dp"
+        android:text="pi_result" />
+
+    <Button
+        android:id="@+id/pi_result_cancel"
+        android:layout_width="match_parent"
+        android:layout_height="40dp"
+        android:padding="0dp"
+        android:text="pi_result_cancel" />
+
+    <Button
+        android:id="@+id/pi_ordered"
+        android:layout_width="match_parent"
+        android:layout_height="40dp"
+        android:padding="0dp"
+        android:text="pi_ordered" />
+
 </LinearLayout>

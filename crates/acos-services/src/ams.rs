@@ -3003,9 +3003,6 @@ pub struct AmsState {
 /// `ActivityManagerService.MAX_STATE_DATA_SIZE`.
 const MAX_STATE_DATA_SIZE: usize = 128;
 
-/// Ceiling on queued spawn requests (a bounded queue, never unbounded growth).
-pub const MAX_SPAWN_REQUESTS: usize = 64;
-
 impl AmsState {
     /// New empty state.
     #[must_use]
@@ -5821,9 +5818,6 @@ impl AmsState {
         {
             return;
         }
-        if self.spawn_requests.len() >= MAX_SPAWN_REQUESTS {
-            return;
-        }
         self.spawn_requests.push(ProcessSpawnRequest {
             package: package.to_string(),
             component,
@@ -6029,7 +6023,7 @@ impl AmsState {
     /// `broadcastIntent`: queue deliveries to every matching dynamic and
     /// manifest receiver. Returns the number of receivers the intent reached.
     ///
-    /// The rules are `BroadcastQueue`'s for an **unordered** broadcast:
+    /// The rules are `BroadcastQueue`'s:
     ///
     /// * a package-targeted intent (`Intent.setPackage`) reaches only that
     ///   package's receivers — `BroadcastQueue` skips every other package's
@@ -6038,18 +6032,20 @@ impl AmsState {
     ///   receivers (no manifest `<receiver>` is instantiated);
     /// * every matching receiver is reached, in the same process or not, and
     ///   `IntentFilter.match` decides what "matching" means
-    ///   ([`ReceiverFilter::matches`]); priority is recorded, never used,
-    ///   because unordered delivery has no order;
+    ///   ([`ReceiverFilter::matches`]);
     /// * a manifest match is queued as a [`PendingManifestReceiver`]: the
     ///   receiver class has to be instantiated **in its own app process**
     ///   (`IApplicationThread.scheduleReceiver` → `ActivityThread
     ///   .handleReceiver`), which the host does when it converts the queue;
-    /// * ordered and sticky broadcasts are **not** modelled: an ordered
-    ///   broadcast (`resultTo != null`) needs sequential delivery with
-    ///   `getResultCode`/`getResultData`/`abortBroadcast`, and a sticky
-    ///   broadcast needs a sticky store (this host keeps none, which is why
-    ///   `registerReceiver` answers a null intent). Both are structured
-    ///   refusals rather than a silent, wrong delivery.
+    /// * an ordered broadcast (`resultTo != null`) delivers one receiver at a
+    ///   time in descending filter priority. `finishReceiver` carries the
+    ///   receiver's result code, data, extras and abort state to the next
+    ///   receiver, and the final receiver (or the abort) delivers the result to
+    ///   `resultTo`; `FLAG_RECEIVER_NO_ABORT` ignores abort. An unordered
+    ///   broadcast queues every receiver in parallel;
+    /// * a sticky broadcast needs a sticky store, and an ordered sticky
+    ///   broadcast is refused with a structured `UNSUPPORTED_ANDROID_API`
+    ///   rather than delivered as a non-sticky broadcast.
     pub fn broadcast(
         &mut self,
         intent: &IntentFacts,
@@ -6242,14 +6238,11 @@ impl AmsState {
         abort: bool,
     ) -> bool {
         let caller_uid = acos_parcel::calling_uid();
-        let index = self
-            .ordered_broadcasts
-            .iter()
-            .position(|record| {
-                (receiver != 0 && record.current_receiver == receiver)
-                    || (caller_uid != 0 && record.current_uid == caller_uid)
-            })
-            .or_else(|| (self.ordered_broadcasts.len() == 1).then_some(0));
+        let index = self.ordered_broadcasts.iter().position(|record| {
+            (receiver != 0 && record.current_receiver == receiver)
+                || (receiver == 0 && record.current_receiver == 0)
+                || (caller_uid != 0 && record.current_uid == caller_uid)
+        });
         let Some(index) = index else {
             return false;
         };
@@ -6879,7 +6872,7 @@ fn ordered_broadcast_unsupported() -> ServiceError {
     ServiceError::UnsupportedAndroidApi {
         interface: "android.app.IActivityManager".into(),
         code: 14,
-        method: "sendOrderedBroadcast (ordered delivery needs sequential receivers,                          getResultCode/getResultData and abortBroadcast; this host delivers                          broadcast receivers in parallel)"
+        method: "sticky ordered broadcast (a sticky broadcast cannot be delivered sequentially)"
             .into(),
     }
 }

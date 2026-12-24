@@ -12,9 +12,11 @@
 //! * [`SenderTable`] is the `mIntentSenderRecords` map of
 //!   `ActivityManagerService`: one [`PendingIntentRecord`] per live sender, keyed
 //!   the way `PendingIntentRecord.Key.equals` keys it — `(type, package,
-//!   requestCode, filter-equal intents, resolvedTypes, flags-without-the-three-
-//!   ephemeral-bits)` (`PendingIntentRecord.java:140-190`; `Intent.filterEquals`
-//!   ignores extras, so the key comparison does too).
+//!   activity, who, requestCode, filter-equal intents, resolvedTypes,
+//!   flags-without-the-three-ephemeral-bits, uid)`
+//!   (`PendingIntentRecord.java:140-190`; `Intent.filterEquals` ignores extras,
+//!   so the key comparison does too). Sender binder nodes are created on demand;
+//!   there is no fixed pool size.
 //! * `getIntentSender` semantics (`ActivityManagerService.getIntentSender`,
 //!   `base/services/core/java/com/android/server/am/ActivityManagerService.java`):
 //!   `FLAG_NO_CREATE` answers the existing record or `null`, never creating one;
@@ -23,19 +25,20 @@
 //!   without either flag no record is created when one already matches.
 //! * `send` replays the record's intents through the paths ACOS already owns:
 //!   `start_activity` for a `getActivity` sender, the broadcast delivery queue
-//!   for `getBroadcast`, `start_service` for `getService`. `FLAG_ONE_SHOT`
-//!   cancels the record after the first send and a cancelled record refuses
-//!   further sends — both are recorded as evidence, never silently ignored.
+//!   for `getBroadcast`, `start_service` for `getService`, and an
+//!   `ActivityResultItem` for an `Activity.createPendingResult` sender.
+//!   `FLAG_ONE_SHOT` cancels the record after the first send and a cancelled
+//!   record refuses further sends — both are recorded as evidence, never
+//!   silently ignored.
 //! * `IActivityManager.sendIntentSender` (code 202, what `PendingIntent.send`
 //!   calls) uses the same path and answers its result. A cancelled record
 //!   answers `START_CANCELED`, which the app sees as `CanceledException`. The
-//!   `OnFinished` receiver runs after the send. Not supported, and refused by
-//!   name: `OnFinished` on a broadcast that has receivers (it needs ordered
-//!   delivery), `Activity.createPendingResult` senders, and an `IIntentSender`
-//!   the system did not create.
-//! * `cancelIntentSender` (code 64) cancels the record; the node stays
-//!   registered (its binder is a pool slot), so a later `send` is refused with
-//!   the same cancelled status AOSP reports.
+//!   `OnFinished` receiver runs after the send; on a broadcast it runs after
+//!   the last ordered receiver finishes, with the final result code, data and
+//!   extras. An `IIntentSender` the system did not create is refused by name.
+//! * `cancelIntentSender` (code 64) cancels the record. The node is freed when
+//!   the guest released its last binder reference; a later `send` on a held
+//!   binder is refused with the same cancelled status AOSP reports.
 //!
 //! ## The fill-in intent (PIFILLIN)
 //!

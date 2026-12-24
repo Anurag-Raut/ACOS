@@ -281,6 +281,36 @@ fn create_display_event_connection_answers_a_routable_connection_binder() {
 }
 
 #[test]
+fn display_event_connections_are_created_on_demand_beyond_four() {
+    let mut host = ServiceHost::standard();
+    let sf = composer(&mut host);
+    let mut connections = std::collections::BTreeSet::new();
+    for _ in 0..8 {
+        let mut data = create_connection_request(
+            acos_services::compositor_client::VSYNC_SOURCE_APP,
+            0,
+            false,
+        );
+        let mut reply = transact(&mut host, sf, CREATE_DISPLAY_EVENT_CONNECTION, 0, &mut data)
+            .expect("transact");
+        no_exception(&mut reply);
+        let connection = reply
+            .read_strong_binder()
+            .expect("IDisplayEventConnection")
+            .expect("non-null connection");
+        assert_eq!(
+            host.descriptor_of(connection),
+            Some(IDISPLAY_EVENT_CONNECTION)
+        );
+        assert!(
+            connections.insert(connection.0),
+            "every connection gets its own node"
+        );
+    }
+    assert_eq!(connections.len(), 8);
+}
+
+#[test]
 fn steal_receive_channel_carries_two_descriptors_and_nothing_else() {
     let mut host = ServiceHost::standard();
     let sf = composer(&mut host);

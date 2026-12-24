@@ -121,7 +121,7 @@ pub fn capture_component() -> String {
 }
 
 /// How many captures one session keeps (oldest dropped first).
-pub const MAX_CAPTURES: usize = 32;
+pub const MAX_CAPTURES: usize = 256;
 
 /// One captured intent: what the app asked for, verbatim.
 #[derive(Debug, Clone, PartialEq)]

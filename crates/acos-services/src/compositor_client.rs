@@ -440,7 +440,7 @@ pub fn install_full(
     display: DisplayDescriptor,
 ) -> (Arc<Mutex<ConnectionPool>>, Arc<Mutex<SurfaceState>>) {
     let surface = surface_client::install(host, display);
-    let pool = display_events::install(host, CONNECTION_POOL_SIZE);
+    let pool = display_events::install(host);
     let token = host.register_aux(DISPLAY_TOKEN_DESCRIPTOR);
     // `raw_transact`-served (no `acos-aidl` table for `android.gui`), but named,
     // because `ComposerServiceAIDL` reaches it through `getService("SurfaceFlinger")`.
@@ -459,14 +459,6 @@ pub fn install_full(
     host.alias_service_name(AIDL_SERVICE_NAME, DESCRIPTOR);
     (pool, surface)
 }
-
-/// How many `IDisplayEventConnection` nodes are pre-allocated.
-///
-/// One `Choreographer` per process means one live connection; the pool exists so
-/// a second `DisplayEventReceiver` (a second thread, or a second launch in the
-/// same host) gets a routable binder without the host having to allocate ids at
-/// call time.
-pub const CONNECTION_POOL_SIZE: usize = 4;
 
 #[cfg(test)]
 mod tests {

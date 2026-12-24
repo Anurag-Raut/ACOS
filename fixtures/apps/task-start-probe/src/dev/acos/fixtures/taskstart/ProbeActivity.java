@@ -1,14 +1,20 @@
 package dev.acos.fixtures.taskstart;
 
 import android.app.Activity;
+import android.app.Notification;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.net.Uri;
 import android.os.Bundle;
 import android.util.Log;
 import android.widget.TextView;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -20,8 +26,13 @@ public abstract class ProbeActivity extends Activity {
 
     private static final Map<String, Integer> INSTANCES = new HashMap<>();
     private static int firstTask = -1;
+    private static final List<PendingIntent> LIVE_SENDERS = new ArrayList<>();
+    private static final List<Notification> LIVE_NOTIFICATIONS = new ArrayList<>();
+    private static final String ORDERED_ACTION = "dev.acos.fixtures.taskstart.ORDERED";
 
     private String name;
+    private BroadcastReceiver orderedHigh;
+    private BroadcastReceiver orderedLow;
 
     private void report(String callback) {
         Log.i(TAG, name + " " + callback);
@@ -41,6 +52,7 @@ public abstract class ProbeActivity extends Activity {
         }
         report("onCreate");
         setContentView(R.layout.probe);
+        registerOrderedReceivers();
         ((TextView) findViewById(R.id.title)).setText(
                 name + (getTaskId() == firstTask ? " first-task" : " other-task"));
         show("created");
@@ -92,7 +104,145 @@ public abstract class ProbeActivity extends Activity {
         findViewById(R.id.pi_service).setOnClickListener(view -> send(
                 PendingIntent.getService(this, 4, service("work"), PendingIntent.FLAG_IMMUTABLE),
                 9));
+        findViewById(R.id.pi_many).setOnClickListener(view -> createManySenders());
+        findViewById(R.id.pi_result).setOnClickListener(view -> sendPendingResult(100, false));
+        findViewById(R.id.pi_result_cancel).setOnClickListener(view -> sendPendingResult(101, true));
+        findViewById(R.id.pi_ordered).setOnClickListener(view -> sendOrderedBroadcast());
         findViewById(R.id.close).setOnClickListener(view -> finish());
+    }
+
+    private void registerOrderedReceivers() {
+        orderedHigh = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                Log.i(TAG, "ordered-high code=" + getResultCode());
+                setResultCode(42);
+                setResultData("from-high");
+                Bundle extras = new Bundle();
+                extras.putString("stage", "high");
+                setResultExtras(extras);
+            }
+        };
+        IntentFilter highFilter = new IntentFilter(ORDERED_ACTION);
+        highFilter.setPriority(10);
+        registerReceiver(orderedHigh, highFilter, Context.RECEIVER_EXPORTED);
+        orderedLow = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                Bundle extras = getResultExtras(false);
+                String stage = extras == null ? "null" : extras.getString("stage");
+                Log.i(TAG, "ordered-low code=" + getResultCode() + " data=" + getResultData()
+                        + " stage=" + stage);
+                setResultCode(43);
+                setResultData("from-low");
+                Bundle next = new Bundle();
+                next.putString("stage", "done");
+                setResultExtras(next);
+            }
+        };
+        IntentFilter lowFilter = new IntentFilter(ORDERED_ACTION);
+        lowFilter.setPriority(0);
+        registerReceiver(orderedLow, lowFilter, Context.RECEIVER_EXPORTED);
+    }
+
+    private PendingIntent manyActivity(int requestCode) {
+        return PendingIntent.getActivity(this, requestCode,
+                new Intent(this, SecondActivity.class),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    private PendingIntent manyBroadcast(int requestCode) {
+        return PendingIntent.getBroadcast(this, requestCode,
+                new Intent("dev.acos.fixtures.taskstart.MANY").setPackage(getPackageName()),
+                PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private PendingIntent manyService(int requestCode) {
+        return PendingIntent.getService(this, requestCode,
+                service("many-" + requestCode), PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private void createManySenders() {
+        LIVE_SENDERS.clear();
+        LIVE_NOTIFICATIONS.clear();
+        int count = 0;
+        for (int i = 0; i < 200; i++) {
+            PendingIntent sender;
+            if (i < 50) {
+                sender = manyActivity(1000 + i);
+            } else if (i < 100) {
+                sender = manyBroadcast(1000 + i);
+            } else if (i < 150) {
+                sender = manyService(1000 + i);
+            } else {
+                int pair = i - 150;
+                if (pair % 2 == 0) {
+                    PendingIntent content = manyActivity(5000 + pair);
+                    LIVE_SENDERS.add(content);
+                    count++;
+                    if (pair + 1 < 50) {
+                        int actionRequest = 5000 + pair + 1;
+                        PendingIntent action = manyService(actionRequest);
+                        LIVE_SENDERS.add(action);
+                        count++;
+                        Notification notification = new Notification.Builder(this, "probe")
+                                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                                .setContentTitle("many-" + pair)
+                                .setContentIntent(content)
+                                .addAction(new Notification.Action.Builder(
+                                        android.R.drawable.ic_dialog_info, "go", action).build())
+                                .build();
+                        LIVE_NOTIFICATIONS.add(notification);
+                    }
+                }
+                continue;
+            }
+            if (sender != null) {
+                LIVE_SENDERS.add(sender);
+                count++;
+            }
+        }
+        show("many=" + count);
+    }
+
+    private void sendPendingResult(int requestCode, boolean cancel) {
+        PendingIntent sender = createPendingResult(requestCode,
+                new Intent().putExtra("result", "ok"), PendingIntent.FLAG_IMMUTABLE);
+        if (sender == null) {
+            report("result null");
+            show("result null");
+            return;
+        }
+        if (cancel) {
+            sender.cancel();
+        }
+        try {
+            sender.send(cancel ? Activity.RESULT_CANCELED : Activity.RESULT_OK);
+            report("result sent");
+            if (!cancel) {
+                show("result sent");
+            }
+        } catch (PendingIntent.CanceledException e) {
+            report("result canceled");
+            show("result canceled");
+        }
+    }
+
+    private void sendOrderedBroadcast() {
+        PendingIntent sender = PendingIntent.getBroadcast(this, 77,
+                new Intent(ORDERED_ACTION).setPackage(getPackageName()),
+                PendingIntent.FLAG_IMMUTABLE);
+        try {
+            sender.send(this, 5, null, (pending, intent, resultCode, resultData, resultExtras) -> {
+                String stage = resultExtras == null ? "null" : resultExtras.getString("stage");
+                Log.i(TAG, "ordered-finished code=" + resultCode + " data=" + resultData
+                        + " stage=" + stage);
+            }, null);
+            Log.i(TAG, "ordered-sent");
+        } catch (PendingIntent.CanceledException e) {
+            report("ordered canceled");
+            show("ordered canceled");
+        }
     }
 
     private void start(int button, Class<?> target, int flags) {
@@ -130,7 +280,9 @@ public abstract class ProbeActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        report("onActivityResult " + requestCode + " " + resultCode);
+        String extra = data != null && data.hasExtra("result")
+                ? " result=" + data.getStringExtra("result") : "";
+        report("onActivityResult " + requestCode + " " + resultCode + extra);
     }
 
     @Override
@@ -167,5 +319,13 @@ public abstract class ProbeActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         report("onDestroy");
+        if (orderedHigh != null) {
+            unregisterReceiver(orderedHigh);
+            orderedHigh = null;
+        }
+        if (orderedLow != null) {
+            unregisterReceiver(orderedLow);
+            orderedLow = null;
+        }
     }
 }
