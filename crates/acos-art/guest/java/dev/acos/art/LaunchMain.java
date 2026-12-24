@@ -7016,6 +7016,7 @@ public final class LaunchMain {
     /**
      * W27 item 3: replace the cached `IActivityTaskManager` service with a
      * dynamic proxy whose `startActivity*` methods are answered locally.
+     * `startActivityIntentSender` goes to the host, which delivers the launch.
      *
      * <p>The proxy delegates every other method to the real binder, so the
      * launch path is untouched. `startActivity` returns
@@ -7045,7 +7046,9 @@ public final class LaunchMain {
                         @Override
                         public Object invoke(Object p, java.lang.reflect.Method m, Object[] a) throws Throwable {
                             String n = m.getName();
-                            if (n.startsWith("startActivity") || n.startsWith("startActivities")) {
+                            if (!n.equals("startActivityIntentSender")
+                                    && (n.startsWith("startActivity")
+                                            || n.startsWith("startActivities"))) {
                                 String call = "android.app.IActivityTaskManager." + n;
                                 android.content.Intent intent = n.startsWith("startActivities")
                                         ? null : findIntent(a);

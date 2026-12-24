@@ -1979,7 +1979,7 @@ pub const START_DELIVERED_TO_TOP: i32 = 3;
 /// `ActivityManager.START_RETURN_INTENT_TO_CALLER`.
 pub const START_RETURN_INTENT_TO_CALLER: i32 = 1;
 /// `ActivityManager.START_CANCELED`.
-pub const START_CANCELED: i32 = 2;
+pub const START_CANCELED: i32 = -96;
 /// `ActivityManager.START_FORWARD_AND_REQUEST_CONFLICT` (`FIRST_START_FATAL_ERROR_CODE + 7`):
 /// both `FLAG_ACTIVITY_FORWARD_RESULT` and a `startActivityForResult` request.
 pub const START_FORWARD_AND_REQUEST_CONFLICT: i32 = -93;
@@ -5505,84 +5505,177 @@ impl AmsState {
         fill_in: crate::pending_intent::FillIn<'_>,
         system_extras: &BTreeMap<String, Extra>,
     ) -> Result<crate::pending_intent::SendEvidence> {
+        self.send_pending_intent_with_options(
+            binder,
+            code,
+            fill_in,
+            system_extras,
+            &crate::pending_intent::SendOptions::default(),
+        )
+        .map(|(evidence, _)| evidence)
+    }
+
+    /// `PendingIntentRecord.sendInner`: replay the record behind `binder`.
+    ///
+    /// The last stored intent is the record's `requestIntent`; only it takes the
+    /// fill-in. A `getActivities` record starts its intents bottom to top, each
+    /// one from the activity before it. Every delivery carries the identity of
+    /// the record's creator, not of the process that sends.
+    ///
+    /// Returns the evidence stored on the record and the result code of `send`:
+    /// the start code of an activity, `START_CANCELED` for a cancelled record,
+    /// `START_SUCCESS` otherwise. As on stock, a failed broadcast or service
+    /// start is evidence only. A feature ACOS does not have is an error.
+    pub fn send_pending_intent_with_options(
+        &mut self,
+        binder: u64,
+        code: i32,
+        fill_in: crate::pending_intent::FillIn<'_>,
+        system_extras: &BTreeMap<String, Extra>,
+        options: &crate::pending_intent::SendOptions,
+    ) -> Result<(crate::pending_intent::SendEvidence, i32)> {
+        use crate::pending_intent as pi;
         let Some(record) = self.intent_senders.record_cloned(binder) else {
             return Err(ServiceError::BadRequest {
-                interface: "android.content.IIntentSender".into(),
+                interface: pi::DESCRIPTOR.into(),
                 method: "send".into(),
                 detail: format!("binder {binder} is not a live pending-intent sender"),
             });
         };
-        let cancelled = record.cancelled;
-        let immutable = record.flags & crate::pending_intent::FLAG_IMMUTABLE != 0;
-        // `FLAG_UPDATE_CURRENT` stored extras are applied to every intent the
-        // record replays (`PendingIntentRecord.sendInner` sets them on the
-        // intent before the start); the fill-in merges *after* them, so a
-        // fill-in key the stored intent also has still loses to the stored
-        // value (AOSP's `newb.putAll(mExtras)`).
-        let mut merged: Vec<(IntentFacts, i32)> = Vec::with_capacity(record.intents.len());
-        for stored in &record.intents {
-            let mut intent = stored.clone();
-            for (key, value) in record
-                .extras
-                .as_ref()
-                .map(crate::pending_intent::bundle_extras)
-                .unwrap_or_default()
-            {
-                intent.extras.insert(key, value);
-            }
-            let mut changes = 0;
+        let immutable = record.flags & pi::FLAG_IMMUTABLE != 0;
+        let mut intents = record.intents.clone();
+        let mut fill_in_changes = 0;
+        if let Some(last) = intents.last_mut() {
             if !immutable {
                 if let Some(fill_in) = fill_in.intent() {
-                    changes = intent.fill_in(fill_in, record.flags);
+                    fill_in_changes = last.fill_in(fill_in, record.flags);
                 }
+                last.flags = (last.flags & !options.flags_mask)
+                    | (options.flags_values & options.flags_mask);
             }
+            last.flags |= options.launch_flags;
+        }
+        for intent in &mut intents {
             for (key, value) in system_extras {
                 intent.extras.insert(key.clone(), value.clone());
             }
-            merged.push((intent, changes));
         }
-        let (intent, fill_in_changes) = merged
-            .first()
-            .cloned()
-            .unwrap_or_else(|| (IntentFacts::default(), 0));
-        let outcome = if cancelled {
+        let intent = intents.last().cloned().unwrap_or_default();
+        let mut finished_code = Some(0);
+        let outcome = if record.cancelled {
+            finished_code = None;
             Err("the pending intent was cancelled".to_string())
         } else {
-            match record.kind {
-                // `INTENT_SENDER_ACTIVITY` and `INTENT_SENDER_ACTIVITY_RESULT`
-                // both start the stored activity; the result half (its
-                // `resultTo`/`resultWho`) is not modelled by `start_activity`,
-                // which is what a tap/notification sender uses.
-                crate::pending_intent::TYPE_ACTIVITY
-                | crate::pending_intent::TYPE_ACTIVITY_RESULT => self
-                    .start_activity_from_host(&intent, 0, 0, record.request_code)
-                    .map_err(|e| e.to_string()),
-                crate::pending_intent::TYPE_BROADCAST => self
-                    .broadcast(&intent, 0, code, None, &record.sender)
-                    .map_err(|e| e.to_string()),
-                crate::pending_intent::TYPE_SERVICE
-                | crate::pending_intent::TYPE_FOREGROUND_SERVICE => self
-                    .start_service_as(
+            let result = match record.kind {
+                pi::TYPE_ACTIVITY => self.start_pending_activities(&intents, &record, options),
+                pi::TYPE_BROADCAST => {
+                    let manifest = self.pending_manifest_receivers.len();
+                    let dynamic = self.pending_receivers.len();
+                    let required: Vec<String> =
+                        options.required_permission.iter().cloned().collect();
+                    let matched = self.broadcast_with_options(
                         &intent,
-                        record.kind == crate::pending_intent::TYPE_FOREGROUND_SERVICE,
+                        0,
+                        code,
                         None,
-                    )
-                    .map(|_| 0)
-                    .map_err(|e| e.to_string()),
-                other => Err(format!("unmodelled sender type {other}")),
+                        &record.sender,
+                        BroadcastOptions {
+                            share_identity: options.share_identity,
+                            required_permissions: &required,
+                        },
+                    );
+                    if options.finished_receiver != 0 {
+                        if matched.as_ref().is_ok_and(|count| *count > 0) {
+                            self.pending_manifest_receivers.truncate(manifest);
+                            self.pending_receivers.truncate(dynamic);
+                            return Err(ordered_broadcast_unsupported());
+                        }
+                        finished_code = Some(if matched.is_ok() { code } else { 0 });
+                    }
+                    matched
+                }
+                pi::TYPE_SERVICE | pi::TYPE_FOREGROUND_SERVICE => self
+                    .start_service_as(&intent, record.kind == pi::TYPE_FOREGROUND_SERVICE, None)
+                    .map(|_| START_SUCCESS),
+                other => Err(ServiceError::UnsupportedAndroidApi {
+                    interface: pi::DESCRIPTOR.into(),
+                    code: pi::TRANSACTION_SEND,
+                    method: if other == pi::TYPE_ACTIVITY_RESULT {
+                        "send of an Activity.createPendingResult sender".into()
+                    } else {
+                        format!("send of sender type {other}")
+                    },
+                }),
+            };
+            if let Err(error @ ServiceError::UnsupportedAndroidApi { .. }) = result {
+                return Err(error);
             }
+            result.map_err(|error| error.to_string())
         };
-        let evidence = crate::pending_intent::SendEvidence {
+        let evidence = pi::SendEvidence {
             code,
-            outcome: outcome.clone(),
+            outcome,
             intent,
-            refused_cancelled: cancelled,
+            refused_cancelled: record.cancelled,
             fill_in_ignored: fill_in.is_some() && immutable,
             fill_in: fill_in.intent().cloned(),
             fill_in_changes,
         };
         self.intent_senders.record_send(binder, evidence.clone());
-        Ok(evidence)
+        if let (Some(result_code), true) = (finished_code, options.finished_receiver != 0) {
+            self.pending_receivers.push(PendingReceiver {
+                receiver: options.finished_receiver,
+                owner_package: String::new(),
+                owner_uid: acos_parcel::calling_uid(),
+                intent: evidence.intent.clone(),
+                sender: BroadcastSender::system(),
+                result_code,
+                result_data: None,
+                ordered: false,
+                initial_sticky: false,
+            });
+        }
+        let result = match &evidence.outcome {
+            _ if record.cancelled => START_CANCELED,
+            Ok(start) if record.kind == pi::TYPE_ACTIVITY => *start,
+            Err(_) if record.kind == pi::TYPE_ACTIVITY => START_NOT_FOUND,
+            _ => START_SUCCESS,
+        };
+        Ok((evidence, result))
+    }
+
+    /// Start the intents of an activity sender, bottom to top, with the uid of
+    /// the record's creator. Stops at the first start that fails and returns the
+    /// code of the last start.
+    fn start_pending_activities(
+        &mut self,
+        intents: &[IntentFacts],
+        record: &crate::pending_intent::PendingIntentRecord,
+        options: &crate::pending_intent::SendOptions,
+    ) -> Result<i32> {
+        let mut result = START_SUCCESS;
+        let mut result_to = options.result_to;
+        for (index, intent) in intents.iter().enumerate() {
+            let last = index + 1 == intents.len();
+            let launches = self.pending_launches.len();
+            result = self.start_activity_origin_tagged(
+                intent,
+                0,
+                result_to,
+                if last { options.request_code } else { -1 },
+                if last { options.result_who.clone() } else { None },
+                LaunchOrigin::Host,
+                None,
+            )?;
+            for launch in self.pending_launches.iter_mut().skip(launches) {
+                launch.launched_from_uid = record.uid;
+                result_to = launch.token;
+            }
+            if result < START_SUCCESS {
+                break;
+            }
+        }
+        Ok(result)
     }
 
     /// `startService`. `Ok(None)` is AOSP's `null` `ComponentName` (the
@@ -6878,99 +6971,71 @@ pub fn dispatch_with_caller(
             };
             vec![Value::Int(code)]
         }
-        "startActivityIntentSender" => {
-            let sender = value(1).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
-            let fill_in = value(3).and_then(intent_from_value);
-            let result_to = value(5).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
-            let result_who = value(6).and_then(Value::as_str).map(str::to_string);
-            let request_code = value(7).and_then(Value::as_int).unwrap_or(0);
-            let flags_mask = value(8).and_then(Value::as_int).unwrap_or(0);
-            let flags_values = value(9).and_then(Value::as_int).unwrap_or(0);
-            match state.intent_senders.record_cloned(sender) {
-                None => vec![Value::Int(START_CANCELED)],
-                Some(record) if record.cancelled => {
-                    let immutable =
-                        record.flags & crate::pending_intent::FLAG_IMMUTABLE != 0;
-                    let evidence = crate::pending_intent::SendEvidence {
-                        code: 0,
-                        outcome: Err("the pending intent was cancelled".to_string()),
-                        intent: record.intents.first().cloned().unwrap_or_default(),
-                        refused_cancelled: true,
-                        fill_in_ignored: fill_in.is_some() && immutable,
-                        fill_in,
-                        fill_in_changes: 0,
-                    };
-                    state.intent_senders.record_send(sender, evidence);
-                    vec![Value::Int(START_CANCELED)]
+        "startActivityIntentSender" | "sendIntentSender" => {
+            use crate::pending_intent::{FillIn, SendOptions, FLAG_IMMUTABLE};
+            let starts_activity = method.name == "startActivityIntentSender";
+            let binder = |i: usize| value(i).and_then(Value::as_binder).map_or(0, |b| b.0);
+            let int = |i: usize| value(i).and_then(Value::as_int).unwrap_or(0);
+            let string = |i: usize| value(i).and_then(Value::as_str).map(str::to_string);
+            let sender = binder(1);
+            let Some(immutable) = state
+                .intent_senders
+                .record(sender)
+                .map(|record| record.flags & FLAG_IMMUTABLE != 0)
+            else {
+                if starts_activity {
+                    return Ok(Some(CallResult {
+                        reply: vec![Value::Int(START_CANCELED)],
+                        deliveries: Vec::new(),
+                    }));
                 }
-                Some(record)
-                    if matches!(
-                        record.kind,
-                        crate::pending_intent::TYPE_ACTIVITY
-                            | crate::pending_intent::TYPE_ACTIVITY_RESULT
-                    ) =>
-                {
-                    let immutable =
-                        record.flags & crate::pending_intent::FLAG_IMMUTABLE != 0;
-                    let mut intent = record.intents.first().cloned().unwrap_or_default();
-                    for (key, extra) in record
-                        .extras
-                        .as_ref()
-                        .map(crate::pending_intent::bundle_extras)
-                        .unwrap_or_default()
-                    {
-                        intent.extras.insert(key, extra);
-                    }
-                    let mut fill_in_changes = 0;
-                    if !immutable {
-                        if let Some(fill_in) = fill_in.as_ref() {
-                            fill_in_changes = intent.fill_in(fill_in, record.flags);
-                        }
-                    }
-                    intent.flags = (intent.flags & !flags_mask) | flags_values;
-                    let code = match state.start_activity_with_caller_options(
-                        &intent,
-                        0,
-                        result_to,
-                        request_code,
-                        result_who,
-                        caller_tag,
-                        false,
-                    ) {
-                        Ok(code) => code,
-                        Err(ServiceError::IllegalState { .. }) => START_NOT_FOUND,
-                        Err(other) => return Err(other),
-                    };
-                    let evidence = crate::pending_intent::SendEvidence {
-                        code: 0,
-                        outcome: Ok(code),
-                        intent,
-                        refused_cancelled: false,
-                        fill_in_ignored: fill_in.is_some() && immutable,
-                        fill_in,
-                        fill_in_changes,
-                    };
-                    state.intent_senders.record_send(sender, evidence);
-                    vec![Value::Int(code)]
+                return Err(ServiceError::UnsupportedAndroidApi {
+                    interface: interface.to_string(),
+                    code: method.code,
+                    method: "sendIntentSender to an IIntentSender the system did not create".into(),
+                });
+            };
+            let bundle = typed_bundle_at(args, if starts_activity { 10 } else { 8 });
+            let launch_flags = bundle
+                .as_ref()
+                .and_then(|bundle| bundle.get("android.activity.pendingIntentLaunchFlags"))
+                .and_then(Value::as_int)
+                .unwrap_or(0)
+                & (NEW_TASK | MULTIPLE_TASK);
+            let options = if starts_activity {
+                SendOptions {
+                    result_to: binder(5),
+                    result_who: string(6),
+                    request_code: int(7),
+                    flags_mask: int(8) & !INTENT_URI_GRANT_FLAGS,
+                    flags_values: int(9),
+                    launch_flags,
+                    ..SendOptions::default()
                 }
-                Some(record) => {
-                    let immutable =
-                        record.flags & crate::pending_intent::FLAG_IMMUTABLE != 0;
-                    let fill = match fill_in.as_ref() {
-                        Some(fill_in) if !immutable => {
-                            crate::pending_intent::FillIn::Intent(fill_in)
-                        }
-                        Some(_) => crate::pending_intent::FillIn::Ignored,
-                        None => crate::pending_intent::FillIn::None,
-                    };
-                    let evidence =
-                        state.send_pending_intent_with_fill_in(sender, 0, fill)?;
-                    match evidence.outcome {
-                        Ok(code) => vec![Value::Int(code)],
-                        Err(_) => vec![Value::Int(START_CANCELED)],
-                    }
+            } else {
+                SendOptions {
+                    finished_receiver: binder(6),
+                    required_permission: string(7).filter(|name| !name.is_empty()),
+                    share_identity: broadcast_shares_identity(bundle.as_ref()),
+                    launch_flags,
+                    ..SendOptions::default()
                 }
-            }
+            };
+            let code = if starts_activity { 0 } else { int(3) };
+            let fill_in = value(if starts_activity { 3 } else { 4 }).and_then(intent_from_value);
+            let fill_in = match fill_in.as_ref() {
+                Some(_) if immutable => FillIn::Ignored,
+                Some(intent) => FillIn::Intent(intent),
+                None => FillIn::None,
+            };
+            let (_, result) = state.send_pending_intent_with_options(
+                sender,
+                code,
+                fill_in,
+                &BTreeMap::new(),
+                &options,
+            )?;
+            vec![Value::Int(result)]
         }
         "startService" => {
             let mut intent = intent(1)?;
