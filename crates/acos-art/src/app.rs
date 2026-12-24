@@ -1531,7 +1531,7 @@ pub fn build_media_shim(root: &ArtRoot, dir: &Path) -> Result<PathBuf> {
         MEDIA_SHIM_SOURCE.as_bytes(),
         patched_site.as_bytes(),
         crate::build_cache::file_id(&clangxx).as_bytes(),
-        crate::build_cache::file_id(&sysroot_libcpp).as_bytes(),
+        crate::build_cache::content_id(&sysroot_libcpp).as_bytes(),
     ]);
     let built = crate::build_cache::ensure(&key, &["libacos_media.so"], |stage| {
         let src = stage.join("acos_media_shim.cpp");
@@ -1571,6 +1571,15 @@ pub fn build_media_shim(root: &ArtRoot, dir: &Path) -> Result<PathBuf> {
     })?;
     let installed = crate::build_cache::install(&built, &["libacos_media.so"], dir)?;
     Ok(installed[0].clone())
+}
+
+pub fn prebuild_media_shim(root: &ArtRoot) -> Result<()> {
+    let dir = crate::build_cache::cache_root()
+        .join(".tmp")
+        .join(format!("media-shim-prebuild-{}", std::process::id()));
+    build_media_shim(root, &dir)?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 // --------------------------------------------------------------- apk metadata
