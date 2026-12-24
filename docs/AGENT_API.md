@@ -494,7 +494,9 @@ optional `settle` argument (`strict` default, `fast` navigation,
   `settle.pixels_changed:true|false` against the pre-action capture (a
   no-visual-change tap is reported, not failed; `acos verify` records it in the
   step's `settle` evidence). A strict timeout without a pre-action capture
-  reports `settle.pixels_changed: null`, never `true`. Since the owner decision of 2026-11-12 the
+  reports `settle.pixels_changed: null`, never `true`; so does a step that leaves
+  no window to compare (`bound:"window-gone"`). The clock of the opt-in status
+  bar strip is in the picture but never counts as a change. Since the owner decision of 2026-11-12 the
   pixel-unchanged guard is **off by default**: the four conditions above already
   prove the draw is after the action, and requiring different pixels only
   produced false timeouts. `ACOS_STRICT_SETTLE_PIXEL_GUARD=on` restores the P11
@@ -2370,7 +2372,7 @@ ffmpeg is a structured `UNSUPPORTED_BACKEND` naming ffmpeg). Replies report
 and `stop_reason`, plus paths. Resource limits `max_duration_ms` (default and
 hard cap 120000), `max_frames` (default and hard cap 3600) and `max_bytes`
 (default and hard cap 256 MiB) stop a recording automatically; larger values
-are `INVALID_ARGUMENT`. `dropped` counts observed C1 `frame_seq` gaps between
+are `INVALID_ARGUMENT`. `dropped` counts observed C1 buffer gaps between
 recorded frames (drops after the last received frame are not observable from
 the stream). `start` waits for the initial frame; `stop` drains pending frames.
 A scenario `record: stop` fails on zero frames and supports

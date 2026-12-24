@@ -349,7 +349,8 @@ item runs close (firing the enabled custom close action first), `pip_action`,
 or expand. A swipe starting on the pinned window drags it within the display
 insets and snaps to the nearest horizontal edge; an outside swipe dismisses
 an open menu. The launcher consumes those gestures before guest input and
-reports `gesture.handled_by: "pip"`, `settle.bound: "host-pip"`.
+reports `gesture.handled_by: "pip"`, `settle.bound: "host-pip"`. A gesture that
+does not settle in time reports `settled: false` with `settle.reason`.
 
 On the Home key, ATMS starts Home and auto-enters PiP for a resumed fullscreen
 top activity with `setAutoEnterEnabled(true)` and manifest PiP support. The
