@@ -4074,7 +4074,13 @@ impl ArtSession {
     fn stderr_tail(&self) -> String {
         let tail = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
         let bytes: Vec<u8> = tail.iter().copied().collect();
-        String::from_utf8_lossy(&bytes).trim().to_string()
+        let text = String::from_utf8_lossy(&bytes);
+        text.lines()
+            .map(crate::failure::redact_crash_stack_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string()
     }
 
     fn read_line(&mut self, timeout: Duration, context: &str) -> Result<String, BackendError> {
@@ -4116,10 +4122,11 @@ impl ArtSession {
     /// evidence (W53): a SIGKILLed launcher is `GUEST_EXITED` with
     /// `details.session_exit.guest_signal`, never `INTERNAL`.
     fn session_lost_mut(&mut self, context: &str, detail: &str) -> BackendError {
-        if let Some((code, facts)) = crate::failure::classify_session_exit(&self.artifacts) {
+        if let Some((code, mut facts)) = crate::failure::classify_session_exit(&self.artifacts) {
             let summary = (code == ErrorCode::AppCrashed)
-                .then(|| crate::failure::crash_summary(&facts))
+                .then(|| crate::failure::crash_headline(&facts))
                 .flatten();
+            let crash = crate::failure::crash_record_for_details(&facts);
             let text = match summary {
                 Some(summary) => format!(
                     "{context}: {detail} ({}: {summary}; classified from {}); stderr tail: {}",
@@ -4133,8 +4140,9 @@ impl ArtSession {
                     self.stderr_tail()
                 ),
             };
+            crate::failure::strip_duplicate_crash_stacks(&mut facts);
             let mut details = serde_json::json!({"session_exit": facts});
-            if let Some(crash) = crate::failure::crash_record(&details["session_exit"]) {
+            if let Some(crash) = crash {
                 details["crash"] = crash;
             }
             return BackendError::Protocol {

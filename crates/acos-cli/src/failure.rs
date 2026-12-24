@@ -577,8 +577,7 @@ pub fn crash_record(facts: &Value) -> Option<Value> {
     None
 }
 
-pub fn crash_summary(facts: &Value) -> Option<String> {
-    let record = crash_record(facts)?;
+fn crash_headline_of(record: &Value) -> Option<String> {
     let exception = record
         .get("exception")
         .and_then(Value::as_str)
@@ -589,23 +588,140 @@ pub fn crash_summary(facts: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    let headline = if !exception.is_empty()
-        && !message.is_empty()
-        && !message.starts_with(exception)
-    {
-        format!("{exception}: {message}")
+    if !exception.is_empty() && !message.is_empty() && !message.starts_with(exception) {
+        Some(format!("{exception}: {message}"))
     } else if !message.is_empty() {
-        message.to_string()
+        Some(message.to_string())
     } else if !exception.is_empty() {
-        exception.to_string()
+        Some(exception.to_string())
     } else {
-        return None;
-    };
+        None
+    }
+}
+
+pub fn crash_headline(facts: &Value) -> Option<String> {
+    crash_headline_of(&crash_record(facts)?)
+}
+
+pub fn crash_summary(facts: &Value) -> Option<String> {
+    let record = crash_record(facts)?;
+    let headline = crash_headline_of(&record)?;
     let stack: Vec<String> = string_list(record.get("stack")).into_iter().take(3).collect();
     if stack.is_empty() {
         Some(headline)
     } else {
         Some(format!("{headline}; at {}", stack.join("; at ")))
+    }
+}
+
+fn strip_nested_stack_fields(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for key in ["stack", "frames", "backtrace"] {
+                map.remove(key);
+            }
+            for child in map.values_mut() {
+                strip_nested_stack_fields(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_nested_stack_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn redact_crash_stack_text(text: &str) -> String {
+    const MARKER: &str = "ACOSLAUNCH {";
+    let Some(start) = text.find(MARKER) else {
+        return text.to_string();
+    };
+    let payload = &text[start + "ACOSLAUNCH ".len()..];
+    match serde_json::from_str::<Value>(payload.trim()) {
+        Ok(mut value) => {
+            strip_nested_stack_fields(&mut value);
+            format!(
+                "{}ACOSLAUNCH {}",
+                &text[..start],
+                serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+            )
+        }
+        Err(_) => format!(
+            "{}ACOSLAUNCH [crash record kept in session-exit.json]",
+            &text[..start]
+        ),
+    }
+}
+
+fn sanitize_crash_text_value(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if text.contains("ACOSLAUNCH {") {
+                let trailing = if text.ends_with('\n') { "\n" } else { "" };
+                let redacted = text
+                    .lines()
+                    .map(redact_crash_stack_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                *text = format!("{redacted}{trailing}");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_crash_text_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn crash_record_for_details(facts: &Value) -> Option<Value> {
+    let mut record = crash_record(facts)?;
+    if let Some(object) = record.as_object_mut() {
+        let mut root_stack: Option<Value> = None;
+        if let Some(causes) = object.get_mut("causes").and_then(Value::as_array_mut) {
+            for cause in causes {
+                let Some(cause) = cause.as_object_mut() else {
+                    continue;
+                };
+                if let Some(stack) = cause.remove("stack") {
+                    if stack.as_array().is_some_and(|frames| !frames.is_empty()) {
+                        root_stack = Some(stack);
+                    }
+                }
+            }
+        }
+        if let Some(stack) = root_stack {
+            object.insert("stack".to_string(), stack);
+        }
+        if let Some(root) = object.get_mut("root_cause").and_then(Value::as_object_mut) {
+            root.remove("stack");
+        }
+        if let Some(native) = object.get_mut("native_crash").and_then(Value::as_object_mut) {
+            native.remove("frames");
+            native.remove("backtrace");
+        }
+    }
+    Some(record)
+}
+
+pub fn strip_duplicate_crash_stacks(facts: &mut Value) {
+    let Some(object) = facts.as_object_mut() else {
+        return;
+    };
+    if let Some(value) = object.get_mut("guest_crash") {
+        sanitize_crash_text_value(value);
+    }
+    if let Some(detail) = object.get_mut("guest_crash_detail") {
+        strip_nested_stack_fields(detail);
+    }
+    if let Some(native) = object.get_mut("native_crash") {
+        strip_nested_stack_fields(native);
+    }
+    if let Some(value) = object.get_mut("stderr_tail") {
+        sanitize_crash_text_value(value);
     }
 }
 
@@ -761,7 +877,7 @@ pub fn art_error_with_reply(
         .map(|doc| session_exit_facts(doc, artifacts));
     let crash = session_exit_facts_value
         .as_ref()
-        .and_then(crash_record);
+        .and_then(crash_record_for_details);
     let mapped = if matches!(base_mapped, ErrorCode::GuestExited | ErrorCode::Internal) {
         session_exit_doc
             .as_ref()
@@ -778,9 +894,9 @@ pub fn art_error_with_reply(
         format!("acos-art: {}: {message}", mapped.as_str())
     };
     if mapped == ErrorCode::AppCrashed {
-        if let Some(summary) = session_exit_facts_value.as_ref().and_then(crash_summary) {
-            if !text.contains(&summary) {
-                text = format!("{text}: {summary}");
+        if let Some(headline) = session_exit_facts_value.as_ref().and_then(crash_headline) {
+            if !text.contains(&headline) {
+                text = format!("{text}: {headline}");
             }
         }
     }
@@ -814,8 +930,9 @@ pub fn art_error_with_reply(
     }
     let mut details = json!({"art_code": code});
     if let Some(doc) = session_exit_doc.as_ref() {
-        details["session_exit"] =
-            session_exit_facts_value.clone().unwrap_or(Value::Null);
+        let mut facts = session_exit_facts_value.clone().unwrap_or(Value::Null);
+        strip_duplicate_crash_stacks(&mut facts);
+        details["session_exit"] = facts;
         attach_abi_facts(&mut details, doc);
         attach_system_apk_facts(&mut details, doc);
     } else {
@@ -972,21 +1089,22 @@ pub fn attach_session_exit(error: &mut ProtocolError, artifacts: &Path) {
         error.details = Some(details);
         return;
     };
-    let facts = session_exit_facts(&doc, artifacts);
-    let crash = crash_record(&facts);
+    let mut facts = session_exit_facts(&doc, artifacts);
+    let crash = crash_record_for_details(&facts);
     if error.code == ErrorCode::Internal {
         if let Some((code, _)) = classify_session_exit(artifacts) {
             let mut message = error.message.clone();
             if code == ErrorCode::AppCrashed {
-                if let Some(summary) = crash_summary(&facts) {
-                    if !message.contains(&summary) {
-                        message = format!("{}: {summary}", message.trim_end_matches([':', ' ']));
+                if let Some(headline) = crash_headline(&facts) {
+                    if !message.contains(&headline) {
+                        message = format!("{}: {headline}", message.trim_end_matches([':', ' ']));
                     }
                 }
             }
             *error = ProtocolError::new(code, message);
         }
     }
+    strip_duplicate_crash_stacks(&mut facts);
     let mut details = error.details.clone().unwrap_or_else(|| json!({}));
     if let Some(object) = details.as_object_mut() {
         if let Some(crash) = crash {
@@ -1074,6 +1192,70 @@ mod tests {
             &dir,
         );
         assert!(!generic.hint.contains("no other apps"), "{}", generic.hint);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_failure_keeps_one_stack_copy_and_the_session_exit_path() {
+        let dir = std::env::temp_dir().join(format!("acos-crash-stack-{}", std::process::id()));
+        let frames = dir.join("art-frames");
+        std::fs::create_dir_all(&frames).unwrap();
+        let frame = "dev.acos.fixture.MainActivity.crash(MainActivity.java:42)";
+        let guest_crash = format!(
+            "ACOSLAUNCH {{\"outcome\":\"crash\",\"code\":\"LOOPER_THREW\",\
+             \"exception\":\"java.lang.IllegalStateException\",\"message\":\"boom\",\
+             \"stack\":[\"{frame}\",\"android.os.Looper.loop(Looper.java:294)\"],\
+             \"causes\":[{{\"class\":\"java.lang.IllegalStateException\",\"stack\":[\"{frame}\"]}}]}}"
+        );
+        let doc = json!({
+            "outcome": "crash",
+            "code": "GUEST_EXIT_AFTER_RESUME",
+            "stage": "teardown-evidence",
+            "guest_exit": 1,
+            "guest_signal": null,
+            "guest_crash": guest_crash,
+            "guest_crash_detail": {
+                "outcome": "crash",
+                "code": "LOOPER_THREW",
+                "exception": "java.lang.IllegalStateException",
+                "message": "boom",
+                "stack": [frame, "android.os.Looper.loop(Looper.java:294)"],
+                "causes": [
+                    {"class": "java.lang.IllegalStateException", "message": "boom", "stack": [frame]},
+                    {"class": "java.lang.IllegalStateException", "message": "boom", "stack": [frame]}
+                ]
+            },
+            "stderr_tail": [
+                "acos-art: guest: ACOSLAUNCH MARK ready",
+                format!("acos-art: guest: {guest_crash}")
+            ]
+        });
+        std::fs::write(
+            frames.join(SESSION_EXIT_FILE),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+        let error = art_error("GUEST_EXIT_AFTER_RESUME", "exited", &dir);
+        let details = error.details.as_ref().expect("details");
+        let text = serde_json::to_string(details).unwrap();
+        assert_eq!(text.matches(frame).count(), 1, "{text}");
+        assert_eq!(
+            details["session_exit_path"],
+            json!(session_exit_path(&dir).display().to_string())
+        );
+        assert_eq!(details["crash"]["stack"][0], json!(frame));
+        assert!(details["session_exit"]["guest_crash_detail"]
+            .get("stack")
+            .is_none(), "{details}");
+        assert!(details["crash"]["causes"][0].get("stack").is_none(), "{details}");
+        assert!(details["crash"]["root_cause"].get("stack").is_none(), "{details}");
+        assert!(details["session_exit"]["guest_crash_detail"]["causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|cause| cause.get("stack").is_none()), "{details}");
+        let raw = std::fs::read_to_string(session_exit_path(&dir)).unwrap();
+        assert!(raw.contains("MainActivity.java:42"), "{raw}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

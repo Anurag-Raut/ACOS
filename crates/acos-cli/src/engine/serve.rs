@@ -2812,7 +2812,7 @@ fn guest_exit_envelope_at(
         None => (ErrorCode::GuestExited, Value::Null),
     };
     let crash_summary = (code == ErrorCode::AppCrashed)
-        .then(|| crate::failure::crash_summary(&facts))
+        .then(|| crate::failure::crash_headline(&facts))
         .flatten();
     let detail = match crash_summary {
         Some(summary) => format!(
@@ -2829,6 +2829,9 @@ fn guest_exit_envelope_at(
             describe_exit(exit)
         ),
     };
+    let crash = crate::failure::crash_record_for_details(&facts);
+    let mut facts = facts;
+    crate::failure::strip_duplicate_crash_stacks(&mut facts);
     let mut details = json!({
         "verb": verb,
         "guest_exit": exit.to_json(),
@@ -2844,7 +2847,7 @@ fn guest_exit_envelope_at(
         })),
         "launch_hint": "call acos_launch with this session id to start a fresh guest",
     });
-    if let Some(crash) = crate::failure::crash_record(&details["session_exit"]) {
+    if let Some(crash) = crash {
         details["crash"] = crash;
     }
     let unsupported_calls = session.unsupported_calls();
@@ -2891,7 +2894,16 @@ fn guest_exit_envelope_at(
             .and_then(Value::as_array)
             .filter(|a| !a.is_empty())
         {
-            details["stderr_tail"] = Value::Array(stderr_tail.clone());
+            let sanitized: Vec<Value> = stderr_tail
+                .iter()
+                .map(|line| match line.as_str() {
+                    Some(text) => {
+                        json!(crate::failure::redact_crash_stack_text(text))
+                    }
+                    None => line.clone(),
+                })
+                .collect();
+            details["stderr_tail"] = Value::Array(sanitized);
         }
     }
     let hint = if code == ErrorCode::AppCrashed {
@@ -3342,6 +3354,7 @@ fn launch_reply(
     if args.get("full").and_then(Value::as_bool).unwrap_or(false) {
         result["full_tree"] = json!(true);
     }
+    lean_launch_result(&mut result, verbose_requested(args).unwrap_or(false));
     // FB2: a window whose content never mounted is **not** a launch pass. The
     // placeholder label above was the evidence `acos_launch` used to publish as
     // `pass` / `first_frame` (feedback: launch `pass`, `first_frame`, 9 nodes,
@@ -3413,7 +3426,6 @@ fn launch_reply(
         .with_value_result(result)
         .with_capabilities(["apk.inspect", "lifecycle", "ui.frame", "ui.tree"]);
     }
-    lean_launch_result(&mut result, verbose_requested(args).unwrap_or(false));
     Envelope::pass(
         request_id,
         ProtocolBackend::AcosNative,
@@ -5793,7 +5805,9 @@ fn dead_logs(
     let facts = doc
         .as_ref()
         .map(|doc| crate::failure::session_exit_facts_for(doc, artifacts));
-    let crash = facts.as_ref().and_then(crate::failure::crash_record);
+    let crash = facts
+        .as_ref()
+        .and_then(crate::failure::crash_record_for_details);
     let crash_json = crash.clone().unwrap_or(Value::Null);
     if let Err(error) = flush_logcat_from_final(artifacts) {
         return Err(dead_logs_read_error(
@@ -7292,9 +7306,10 @@ fn launch_reply_can_compact(result: &Value) -> bool {
 }
 
 fn lean_launch_result(result: &mut Value, verbose: bool) {
-    if verbose || !launch_reply_can_compact(result) {
+    if verbose {
         return;
     }
+    let compact = launch_reply_can_compact(result);
     let Some(object) = result.as_object_mut() else {
         return;
     };
@@ -7305,6 +7320,9 @@ fn lean_launch_result(result: &mut Value, verbose: bool) {
     object.insert("modules_off".into(), json!(off));
     object.insert("modules_total".into(), json!(rows.len()));
     object.insert("modules_note".into(), json!("full catalog: acos_services"));
+    if !compact {
+        return;
+    }
     if let Some(settle) = object
         .get("settle")
         .cloned()

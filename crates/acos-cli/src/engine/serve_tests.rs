@@ -1242,8 +1242,9 @@
         });
         unsettled["first_frame"]["settled"] = json!(false);
         lean_launch_result(&mut unsettled, false);
-        assert_eq!(unsettled["modules"].as_array().unwrap().len(), 32);
-        assert!(unsettled.get("modules_off").is_none());
+        assert_eq!(unsettled["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(unsettled["modules_off"], json!(31));
+        assert_eq!(unsettled["modules_total"], json!(32));
         assert!(unsettled.get("boot_image").is_some());
         assert!(unsettled.get("evidence").is_some());
         assert!(unsettled["settle"]["meaning"].is_string());
@@ -1257,8 +1258,9 @@
         placeholder["first_frame"]["placeholder"] = json!(true);
         placeholder["settle"]["settled"] = json!(true);
         lean_launch_result(&mut placeholder, false);
-        assert_eq!(placeholder["modules"].as_array().unwrap().len(), 32);
-        assert!(placeholder.get("modules_off").is_none());
+        assert_eq!(placeholder["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(placeholder["modules_off"], json!(31));
+        assert_eq!(placeholder["modules_total"], json!(32));
         assert!(placeholder.get("boot_image").is_some());
         assert!(placeholder["first_frame"]["placeholder"].is_boolean());
         assert!(placeholder["settle"]["meaning"].is_string());
