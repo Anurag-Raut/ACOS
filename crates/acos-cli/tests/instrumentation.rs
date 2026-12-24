@@ -115,7 +115,7 @@ fn the_fixture_failing_and_crashing_twins_are_never_a_pass() {
     assert!(
         json["result"]["tests"][0]["stack"]
             .as_str()
-            .is_some_and(|stack| stack.contains("AssertionError")),
+            .is_some_and(|stack| stack.contains("org.junit.ComparisonFailure")),
         "{json}"
     );
     let raw = json["result"]["raw"].as_str().expect("raw text");

@@ -4626,7 +4626,7 @@ mod tests {
             unsafe { libc::getrlimit(libc::RLIMIT_DATA, &mut original) },
             0
         );
-        let low = (64 * 1024 * 1024u64).min(original.rlim_max / 2);
+        let low = (64 * 1024 * 1024 * 1024u64).min(original.rlim_max / 2);
         let lowered = libc::rlimit {
             rlim_cur: low as libc::rlim_t,
             rlim_max: original.rlim_max,

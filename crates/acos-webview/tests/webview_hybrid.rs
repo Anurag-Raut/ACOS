@@ -37,7 +37,7 @@ impl Host {
         let base = std::env::var_os("ACOS_VIEW_TEST_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let root = base.join(format!("acos-hybrid-{}-{tag}", std::process::id()));
+        let root = base.join(format!("hy-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("scratch");
         let mut cfg = BrokerConfig::new(EngineCache::default_cache());
