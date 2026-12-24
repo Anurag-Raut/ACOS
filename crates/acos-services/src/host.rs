@@ -2977,6 +2977,22 @@ impl ServiceHost {
         self.compositor.clone()
     }
 
+    /// Tell the compositor about the layer handles in a parcel that goes from
+    /// one guest process to another.
+    pub fn share_layer_handles(&mut self, binders: &[BinderId]) {
+        for binder in binders {
+            if self.descriptor_of(*binder) != Some(crate::surface_client::LAYER_HANDLE_DESCRIPTOR) {
+                continue;
+            }
+            if let Some(compositor) = self.compositor.get() {
+                compositor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .share_layer_handle(*binder);
+            }
+        }
+    }
+
     /// Retire a guest-released compositor layer handle unless its frame is
     /// still shown.
     pub fn guest_released_node(&mut self, binder: BinderId) -> usize {

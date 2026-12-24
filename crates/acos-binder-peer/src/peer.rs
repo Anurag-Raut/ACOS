@@ -1697,6 +1697,7 @@ impl Peer {
             return (tag, reply);
         }
         let data = import_parcel_for(tag, frame);
+        self.host.share_layer_handles(&data.binder_ids());
         let exported = self.export_for_process(owner, &data);
         let one_way = frame.flags & TF_ONE_WAY != 0;
         let seq = self.next_txn_seq;
@@ -1741,6 +1742,7 @@ impl Peer {
             return Some((caller, reply));
         }
         let data = import_parcel_for(owner, frame);
+        self.host.share_layer_handles(&data.binder_ids());
         let exported = self.export_for_process(caller, &data);
         let base = Frame::plain(F_RSP, caller_seq, 0, 0, 0, Vec::new());
         Some((caller, frame_from_parcel(F_RSP, &base, &exported)))
