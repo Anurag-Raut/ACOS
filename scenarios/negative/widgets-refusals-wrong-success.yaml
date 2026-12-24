@@ -1,0 +1,24 @@
+version: 1
+name: widgets-refusals-wrong-success
+description: "NEGATIVE: unknown widget provider refusal is not success; wrong text fails."
+app: fixtures/build/apps/widget-probe.apk
+engine: art
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text]
+services:
+  - id: system.widgets
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 240000}
+steps:
+  - launch: {activity: dev.acos.fixtures.widgets/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: widget_status}, timeout_ms: 20000}
+  - service_ctl:
+      module: system.widgets
+      op: add
+      args: {provider: dev.acos.fixtures.widgets.NoSuchProvider}
+      expect: {ok: false, code: SERVICE_MODULE_REJECTED}
+  - assert_text: {selector: {id: widget_status}, text: {exact: "Unknown provider accepted"}}

@@ -1364,7 +1364,12 @@ fn appwidget_provider_info(
     let initial_layout = widget_resource(root, "initialLayout", 0);
     let initial_keyguard_layout = widget_resource(root, "initialKeyguardLayout", 0);
     let configure = widget_string(root, "configure", resources)
-        .map(|class| {
+        .map(|raw| {
+            let class = if raw.starts_with('.') {
+                format!("{package}{raw}")
+            } else {
+                raw
+            };
             Value::TypedObject(Parcelable::ordered(
                 "android.content.ComponentName",
                 vec![

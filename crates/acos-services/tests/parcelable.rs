@@ -1979,11 +1979,9 @@ fn remote_views_payload_round_trips_and_refuses_unknown_action_tag() {
             Value::Str(Some("Custom text".into())),
         ],
     );
-    let set_click = Parcelable::ordered(
-        "android.widget.RemoteViews$Action",
+    let click_response = Parcelable::ordered(
+        "android.widget.RemoteViews$RemoteResponse",
         vec![
-            Value::Int(1),
-            Value::Int(0x7f_08_0002),
             Value::Binder(Some(acos_parcel::binder::BinderId(9))),
             Value::Parcelable(Parcelable::Null),
             Value::Int(0),
@@ -1991,10 +1989,17 @@ fn remote_views_payload_round_trips_and_refuses_unknown_action_tag() {
             Value::StringList(None),
         ],
     );
+    let set_click = Parcelable::ordered(
+        "android.widget.RemoteViews$Action",
+        vec![
+            Value::Int(1),
+            Value::Int(0x7f_08_0002),
+            Value::Parcelable(click_response),
+        ],
+    );
     let rv = Parcelable::ordered(
         "android.widget.RemoteViews",
         vec![
-            Value::Int(0),
             Value::List(Some(vec![Value::Parcelable(bitmap_payload())])),
             Value::Parcelable(app_info.clone()),
             Value::Cond {
@@ -2015,7 +2020,7 @@ fn remote_views_payload_round_trips_and_refuses_unknown_action_tag() {
     assert_eq!(round_trip("android.widget.RemoteViews", &rv), rv);
 
     let mut bad_rev = rv.fields().expect("ordered").to_vec();
-    bad_rev[7] = Value::List(Some(vec![Value::Parcelable(Parcelable::ordered(
+    bad_rev[6] = Value::List(Some(vec![Value::Parcelable(Parcelable::ordered(
         "android.widget.RemoteViews$Action",
         vec![Value::Int(99)],
     ))]));

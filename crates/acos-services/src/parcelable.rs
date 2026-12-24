@@ -14,6 +14,7 @@
 //! order and the remainder is documented as a gap. `CURATED` means the type is
 //! a small ACOS-owned value whose Java reader is not on the V1 path.
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use acos_parcel::{Parcel, ParcelError};
@@ -3228,7 +3229,16 @@ fn read_known_payload(class: &str, parcel: &mut Parcel) -> Result<Option<Parcela
         return read_remote_input(parcel).map(Some);
     }
     if class == REMOTE_VIEWS_CLASS {
-        return read_remote_views(parcel).map(Some);
+        return read_remote_views(parcel, true).map(Some);
+    }
+    if class == PENDING_HOST_UPDATE_CLASS {
+        return read_pending_host_update(parcel).map(Some);
+    }
+    if class == INTENT_SENDER_CLASS {
+        return Ok(Some(Parcelable::ordered(
+            INTENT_SENDER_CLASS,
+            vec![Value::Binder(parcel.read_strong_binder()?)],
+        )));
     }
     if class == CLIP_DATA_PARCEL_CLASS {
         return read_clip_parcelable(parcel).map(Some);
@@ -3339,7 +3349,24 @@ pub fn write_payload(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
         return write_remote_input(parcel, value);
     }
     if class == REMOTE_VIEWS_CLASS {
-        return write_remote_views(parcel, value);
+        return write_remote_views(parcel, value, true);
+    }
+    if class == PENDING_HOST_UPDATE_CLASS {
+        return write_pending_host_update(parcel, value);
+    }
+    if class == INTENT_SENDER_CLASS {
+        let binder = match values.first() {
+            Some(Value::Binder(binder)) => *binder,
+            _ => {
+                return Err(ServiceError::BadReply {
+                    interface: "parcelable".into(),
+                    method: class.clone(),
+                    detail: "expected an IntentSender binder".into(),
+                })
+            }
+        };
+        parcel.write_strong_binder_opt(binder);
+        return Ok(());
     }
     if class == CLIP_DATA_PARCEL_CLASS {
         return write_clip_parcelable(parcel, value);
@@ -6179,6 +6206,12 @@ const REMOTE_VIEWS_ACTION_CLASS: &str = "android.widget.RemoteViews$Action";
 const CLIP_DATA_PARCEL_CLASS: &str = "android.content.ClipData";
 const CLIP_ITEM_CLASS: &str = "android.content.ClipData$Item";
 const URI_CLASS: &str = "android.net.Uri";
+/// The codec key for `android.appwidget.PendingHostUpdate`.
+pub const PENDING_HOST_UPDATE_CLASS: &str = "android.appwidget.PendingHostUpdate";
+const APPWIDGET_PROVIDER_INFO_CLASS: &str = "android.appwidget.AppWidgetProviderInfo";
+/// The codec key for `android.content.IntentSender`.
+pub const INTENT_SENDER_CLASS: &str = "android.content.IntentSender";
+const REMOTE_RESPONSE_CLASS: &str = "android.widget.RemoteViews$RemoteResponse";
 
 const BITMAP_BLOB_IN_PLACE: i32 = 0;
 const BITMAP_BLOB_ASHMEM: i32 = 1;
@@ -6422,9 +6455,12 @@ fn write_typed_parcel_value(
             parcel.write_int32(0);
             Ok(())
         }
-        p => {
+        p @ Parcelable::Ordered { .. } => {
             parcel.write_int32(1);
             write(parcel, p)
+        }
+        Parcelable::Fd(_) | Parcelable::Opaque { .. } => {
+            Err(bad("typed parcelable is an fd or opaque"))
         }
     }
 }
@@ -6459,31 +6495,67 @@ fn write_typed_uri(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
     }
 }
 
-fn read_remote_views_action(parcel: &mut Parcel) -> Result<Parcelable> {
+fn read_remote_response(parcel: &mut Parcel) -> Result<Parcelable> {
+    let binder = parcel.read_strong_binder()?;
+    let fill_intent = if binder.is_some() {
+        Value::Parcelable(Parcelable::Null)
+    } else {
+        read_typed_parcel_value(parcel, read_intent)?
+    };
+    let interaction_type = parcel.read_int32()?;
+    let view_ids = parcel.read_int32_array()?;
+    let element_names = read_wire_string_list(parcel)?;
+    Ok(Parcelable::ordered(
+        REMOTE_RESPONSE_CLASS,
+        vec![
+            Value::Binder(binder),
+            fill_intent,
+            Value::Int(interaction_type),
+            Value::IntArray(view_ids),
+            element_names,
+        ],
+    ))
+}
+
+fn write_remote_response(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let fields = value
+        .fields()
+        .ok_or_else(|| bad("RemoteResponse is not ordered"))?;
+    if value.class() != Some(REMOTE_RESPONSE_CLASS) || fields.len() != 5 {
+        return Err(bad(format!("expected {REMOTE_RESPONSE_CLASS} with 5 fields")));
+    }
+    let binder = match &fields[0] {
+        Value::Binder(b) => *b,
+        _ => return Err(bad("RemoteResponse pending intent is not a binder")),
+    };
+    parcel.write_strong_binder_opt(binder);
+    if binder.is_none() {
+        write_typed_parcel_value(parcel, &fields[1], write_intent)?;
+    }
+    parcel.write_int32(expect_int(&fields[2])?);
+    parcel.write_int32_array(expect_int_array(&fields[3])?)?;
+    write_wire_string_list(parcel, &fields[4])?;
+    Ok(())
+}
+
+fn read_remote_views_action(
+    parcel: &mut Parcel,
+    squash: &mut BTreeMap<usize, Parcelable>,
+) -> Result<Parcelable> {
     let tag = parcel.read_int32()?;
     let mut values = vec![Value::Int(tag)];
     match tag {
-        1 => {
+        1 | 29 => {
             values.push(Value::Int(parcel.read_int32()?));
-            let binder = parcel.read_strong_binder()?;
-            let pending = binder.is_some();
-            values.push(Value::Binder(binder));
-            if pending {
-                values.push(Value::Parcelable(Parcelable::Null));
-            } else {
-                values.push(read_typed_parcel_value(parcel, read_intent)?);
-            }
-            values.push(Value::Int(parcel.read_int32()?));
-            values.push(Value::IntArray(parcel.read_int32_array()?));
-            values.push(read_wire_string_list(parcel)?);
+            values.push(Value::Parcelable(read_remote_response(parcel)?));
         }
-        2 | 24 | 25 => {
+        2 | 24 | 25 | 32 => {
             values.push(Value::Int(parcel.read_int32()?));
             values.push(Value::Str8(parcel.read_string8()?));
             let typ = parcel.read_int32()?;
             values.push(Value::Int(typ));
             if tag == 2 {
-                let v = match typ {
+                let value = match typ {
                     1 => Value::Bool(parcel.read_bool()?),
                     2 => Value::Byte(parcel.read_byte()?),
                     3 | 4 | 8 | 17 => Value::Int(parcel.read_int32()?),
@@ -6503,10 +6575,14 @@ fn read_remote_views_action(parcel: &mut Parcel) -> Result<Parcelable> {
                         Value::Parcelable(Parcelable::Null)
                     }
                     16 => read_typed_parcel_value(parcel, read_icon)?,
-                    other => return Err(bad(format!("unmodelled RemoteViews value type {other}"))),
+                    other => {
+                        return Err(ServiceError::UnsupportedParcelable {
+                            class: format!("android.widget.RemoteViews (value type {other})"),
+                        })
+                    }
                 };
-                values.push(v);
-            } else if tag == 24 {
+                values.push(value);
+            } else if tag == 24 || tag == 32 {
                 values.push(Value::Int(parcel.read_int32()?));
                 values.push(Value::Int(parcel.read_int32()?));
             } else {
@@ -6514,10 +6590,146 @@ fn read_remote_views_action(parcel: &mut Parcel) -> Result<Parcelable> {
                 values.push(Value::Int(parcel.read_int32()?));
             }
         }
+        3 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Int(i32::from(parcel.read_bool()?)));
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Int(parcel.read_int32()?));
+        }
+        4 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Parcelable(read_remote_views_inner(parcel, false, squash)?));
+        }
+        5 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Bool(parcel.read_bool()?));
+        }
+        6 | 7 | 27 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Int(parcel.read_int32()?));
+        }
+        8 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Binder(parcel.read_strong_binder()?));
+        }
+        10 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(read_typed_parcel_value(parcel, read_intent)?);
+        }
+        11 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Int(i32::from(parcel.read_bool()?)));
+            values.push(Value::Int(i32::from(parcel.read_bool()?)));
+            let use_icons = matches!(values[3], Value::Int(1));
+            if use_icons {
+                for _ in 0..4 {
+                    values.push(read_typed_parcel_value(parcel, read_icon)?);
+                }
+            } else {
+                for _ in 0..4 {
+                    values.push(Value::Int(parcel.read_int32()?));
+                }
+            }
+        }
         12 => {
             values.push(Value::Int(parcel.read_int32()?));
             values.push(Value::Str8(parcel.read_string8()?));
             values.push(Value::Int(parcel.read_int32()?));
+        }
+        13 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Float(parcel.read_float()?));
+        }
+        14 => {
+            for _ in 0..5 {
+                values.push(Value::Int(parcel.read_int32()?));
+            }
+        }
+        15 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Int(parcel.read_int32()?));
+            let n = parcel.read_int32()?;
+            let mut items = Vec::new();
+            for _ in 0..n.max(0) {
+                if parcel.read_int32()? == 0 {
+                    items.push(Value::Parcelable(Parcelable::Null));
+                } else {
+                    items.push(Value::Parcelable(read_remote_views_inner(parcel, false, squash)?));
+                }
+            }
+            values.push(Value::List(Some(items)));
+        }
+        18 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            let n = parcel.read_int32()?;
+            let mut items = Vec::new();
+            for _ in 0..n.max(0) {
+                if parcel.read_int32()? == 0 {
+                    items.push(Value::Parcelable(Parcelable::Null));
+                } else {
+                    items.push(Value::Parcelable(read_remote_input(parcel)?));
+                }
+            }
+            values.push(Value::List(Some(items)));
+        }
+        19 => {
+            for _ in 0..4 {
+                values.push(Value::Int(parcel.read_int32()?));
+            }
+        }
+        28 => {
+            for _ in 0..3 {
+                values.push(Value::Int(parcel.read_int32()?));
+            }
+        }
+        20 => {
+            values.push(Value::Int(parcel.read_int32()?));
+        }
+        21 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            match parcel.read_string16()? {
+                None => values.push(Value::Parcelable(Parcelable::Null)),
+                Some(class) => {
+                    return Err(ServiceError::UnsupportedParcelable {
+                        class: format!("android.widget.RemoteViews (ColorStateList {class})"),
+                    })
+                }
+            }
+        }
+        22 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Int(parcel.read_int32()?));
+        }
+        23 => {
+            values.push(Value::Int(parcel.read_int32()?));
+        }
+        26 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            values.push(Value::Bool(parcel.read_bool()?));
+        }
+        31 => {
+            values.push(Value::Int(parcel.read_int32()?));
+            let has_stable_ids = parcel.read_bool()?;
+            let view_type_count = parcel.read_int32()?;
+            let length = parcel.read_int32()?;
+            let ids = parcel.read_int64_array()?;
+            let attached = parcel.read_bool()?;
+            let mut views = Vec::new();
+            for i in 0..length.max(0) {
+                let is_root = !attached && i == 0;
+                views.push(Value::Parcelable(read_remote_views_inner(
+                    parcel, is_root, squash,
+                )?));
+            }
+            values.push(Value::Bool(has_stable_ids));
+            values.push(Value::Int(view_type_count));
+            values.push(Value::LongArray(ids));
+            values.push(Value::Bool(attached));
+            values.push(Value::List(Some(views)));
         }
         other => {
             return Err(ServiceError::UnsupportedParcelable {
@@ -6535,24 +6747,14 @@ fn write_remote_views_action(parcel: &mut Parcel, value: &Parcelable) -> Result<
     if value.class() != Some(REMOTE_VIEWS_ACTION_CLASS) {
         return Err(bad("expected a RemoteViews action"));
     }
-    let tag = expect_int(&fields[0])?;
+    let tag = expect_int(fields.first().ok_or_else(|| bad("action without tag"))?)?;
     parcel.write_int32(tag);
     match tag {
-        1 => {
+        1 | 29 => {
             parcel.write_int32(expect_int(&fields[1])?);
-            let binder = match &fields[2] {
-                Value::Binder(b) => *b,
-                _ => return Err(bad("RemoteViews click action has no binder")),
-            };
-            parcel.write_strong_binder_opt(binder);
-            if binder.is_none() {
-                write_typed_parcel_value(parcel, &fields[3], write_intent)?;
-            }
-            parcel.write_int32(expect_int(&fields[4])?);
-            parcel.write_int32_array(expect_int_array(&fields[5])?)?;
-            write_wire_string_list(parcel, &fields[6])?;
+            write_remote_response(parcel, expect_parcelable(&fields[2])?)?;
         }
-        2 | 24 | 25 => {
+        2 | 24 | 25 | 32 => {
             parcel.write_int32(expect_int(&fields[1])?);
             parcel.write_string8_opt(expect_str(&fields[2])?)?;
             let typ = expect_int(&fields[3])?;
@@ -6578,9 +6780,13 @@ fn write_remote_views_action(parcel: &mut Parcel, value: &Parcelable) -> Result<
                         parcel.write_int32(0);
                     }
                     16 => write_typed_parcel_value(parcel, &fields[4], write_icon)?,
-                    other => return Err(bad(format!("unmodelled RemoteViews value type {other}"))),
+                    other => {
+                        return Err(ServiceError::UnsupportedParcelable {
+                            class: format!("android.widget.RemoteViews (value type {other})"),
+                        })
+                    }
                 }
-            } else if tag == 24 {
+            } else if tag == 24 || tag == 32 {
                 parcel.write_int32(expect_int(&fields[4])?);
                 parcel.write_int32(expect_int(&fields[5])?);
             } else {
@@ -6588,10 +6794,149 @@ fn write_remote_views_action(parcel: &mut Parcel, value: &Parcelable) -> Result<
                 parcel.write_int32(expect_int(&fields[5])?);
             }
         }
+        3 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            parcel.write_bool(expect_int(&fields[2])? != 0);
+            parcel.write_int32(expect_int(&fields[3])?);
+            parcel.write_int32(expect_int(&fields[4])?);
+        }
+        4 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            parcel.write_int32(expect_int(&fields[2])?);
+            parcel.write_int32(expect_int(&fields[3])?);
+            write_remote_views(parcel, expect_parcelable(&fields[4])?, false)?;
+        }
+        5 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            parcel.write_bool(expect_bool(&fields[2])?);
+        }
+        6 | 7 | 27 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            parcel.write_int32(expect_int(&fields[2])?);
+        }
+        8 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            let binder = match &fields[2] {
+                Value::Binder(b) => *b,
+                _ => return Err(bad("RemoteViews template has no binder")),
+            };
+            parcel.write_strong_binder_opt(binder);
+        }
+        10 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            write_typed_parcel_value(parcel, &fields[2], write_intent)?;
+        }
+        11 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            let is_relative = expect_int(&fields[2])? != 0;
+            let use_icons = expect_int(&fields[3])? != 0;
+            parcel.write_bool(is_relative);
+            parcel.write_bool(use_icons);
+            if use_icons {
+                for item in &fields[4..8] {
+                    write_typed_parcel_value(parcel, item, write_icon)?;
+                }
+            } else {
+                for item in &fields[4..8] {
+                    parcel.write_int32(expect_int(item)?);
+                }
+            }
+        }
         12 => {
             parcel.write_int32(expect_int(&fields[1])?);
             parcel.write_string8_opt(expect_str(&fields[2])?)?;
             parcel.write_int32(expect_int(&fields[3])?);
+        }
+        13 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            parcel.write_int32(expect_int(&fields[2])?);
+            parcel.write_float(expect_float(&fields[3])?);
+        }
+        14 => {
+            for field in &fields[1..6] {
+                parcel.write_int32(expect_int(field)?);
+            }
+        }
+        15 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            parcel.write_int32(expect_int(&fields[2])?);
+            match &fields[3] {
+                Value::List(None) => parcel.write_int32(-1),
+                Value::List(Some(items)) => {
+                    parcel.write_int32(
+                        i32::try_from(items.len()).map_err(|_| bad("RemoteViews list too large"))?,
+                    );
+                    for item in items {
+                        write_typed_parcel_value(parcel, item, |p, v| {
+                            write_remote_views(p, v, false)
+                        })?;
+                    }
+                }
+                other => return Err(bad(format!("expected RemoteViews list, got {other:?}"))),
+            }
+        }
+        18 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            match &fields[2] {
+                Value::List(None) => parcel.write_int32(-1),
+                Value::List(Some(items)) => {
+                    parcel.write_int32(
+                        i32::try_from(items.len())
+                            .map_err(|_| bad("RemoteViews inputs too large"))?,
+                    );
+                    for item in items {
+                        write_typed_parcel_value(parcel, item, write_remote_input)?;
+                    }
+                }
+                other => return Err(bad(format!("expected RemoteInput list, got {other:?}"))),
+            }
+        }
+        19 => {
+            for field in &fields[1..5] {
+                parcel.write_int32(expect_int(field)?);
+            }
+        }
+        28 => {
+            for field in &fields[1..4] {
+                parcel.write_int32(expect_int(field)?);
+            }
+        }
+        20 => parcel.write_int32(expect_int(&fields[1])?),
+        21 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            if !matches!(expect_parcelable(&fields[2])?, Parcelable::Null) {
+                return Err(unsupported("android.content.res.ColorStateList"));
+            }
+            parcel.write_string16_opt(None)?;
+        }
+        22 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            parcel.write_int32(expect_int(&fields[2])?);
+            parcel.write_int32(expect_int(&fields[3])?);
+        }
+        23 => parcel.write_int32(expect_int(&fields[1])?),
+        26 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            parcel.write_bool(expect_bool(&fields[2])?);
+        }
+        31 => {
+            parcel.write_int32(expect_int(&fields[1])?);
+            parcel.write_bool(expect_bool(&fields[2])?);
+            parcel.write_int32(expect_int(&fields[3])?);
+            let ids = expect_long_array(&fields[4])?.unwrap_or(&[]);
+            parcel.write_int32(i32::try_from(ids.len()).map_err(|_| bad("collection too large"))?);
+            parcel.write_int64_array(Some(ids))?;
+            let attached = expect_bool(&fields[5])?;
+            parcel.write_bool(attached);
+            match &fields[6] {
+                Value::List(Some(views)) => {
+                    for (i, view) in views.iter().enumerate() {
+                        let is_root = !attached && i == 0;
+                        write_remote_views(parcel, expect_parcelable(view)?, is_root)?;
+                    }
+                }
+                other => return Err(bad(format!("expected collection views, got {other:?}"))),
+            }
         }
         other => {
             return Err(ServiceError::UnsupportedParcelable {
@@ -6602,24 +6947,125 @@ fn write_remote_views_action(parcel: &mut Parcel, value: &Parcelable) -> Result<
     Ok(())
 }
 
-fn read_remote_views(parcel: &mut Parcel) -> Result<Parcelable> {
+fn read_pending_host_update(parcel: &mut Parcel) -> Result<Parcelable> {
+    let app_widget_id = parcel.read_int32()?;
+    let update_type = parcel.read_int32()?;
+    let mut values = vec![Value::Int(app_widget_id), Value::Int(update_type)];
+    match update_type {
+        0 | 1 => {
+            let present = parcel.read_int32()?;
+            if present != 0 {
+                let class = if update_type == 0 {
+                    REMOTE_VIEWS_CLASS
+                } else {
+                    APPWIDGET_PROVIDER_INFO_CLASS
+                };
+                values.push(Value::Parcelable(read_payload(class, parcel)?));
+            } else {
+                values.push(Value::Parcelable(Parcelable::Null));
+            }
+        }
+        2 => values.push(Value::Int(parcel.read_int32()?)),
+        3 => {}
+        other => return Err(bad(format!("unknown PendingHostUpdate type {other}"))),
+    }
+    Ok(Parcelable::ordered(PENDING_HOST_UPDATE_CLASS, values))
+}
+
+fn write_pending_host_update(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+    let Parcelable::Ordered { class, values } = value else {
+        return Err(bad("PendingHostUpdate payload is not an ordered parcelable"));
+    };
+    if class != PENDING_HOST_UPDATE_CLASS || values.len() < 2 {
+        return Err(bad("expected an android.appwidget.PendingHostUpdate payload"));
+    }
+    parcel.write_int32(expect_int(&values[0])?);
+    let update_type = expect_int(&values[1])?;
+    parcel.write_int32(update_type);
+    match update_type {
+        0 | 1 => {
+            let payload = expect_parcelable(
+                values
+                    .get(2)
+                    .ok_or_else(|| bad("PendingHostUpdate is missing its payload"))?,
+            )?;
+            let expected = if update_type == 0 {
+                REMOTE_VIEWS_CLASS
+            } else {
+                APPWIDGET_PROVIDER_INFO_CLASS
+            };
+            match payload {
+                Parcelable::Null => parcel.write_int32(0),
+                Parcelable::Ordered { class, .. } if class == expected => {
+                    parcel.write_int32(1);
+                    write_payload(parcel, payload)?;
+                }
+                _ => return Err(bad("PendingHostUpdate payload has the wrong class")),
+            }
+        }
+        2 => {
+            let view_id = values
+                .get(2)
+                .ok_or_else(|| bad("PendingHostUpdate viewDataChanged needs a viewId"))?;
+            parcel.write_int32(expect_int(view_id)?);
+        }
+        3 => {}
+        other => return Err(bad(format!("unknown PendingHostUpdate type {other}"))),
+    }
+    Ok(())
+}
+
+fn read_remote_views_app_info(
+    parcel: &mut Parcel,
+    squash: &mut BTreeMap<usize, Parcelable>,
+) -> Result<Parcelable> {
+    let start = parcel.data_position();
+    let marker = parcel.read_int32()?;
+    if marker == 0 {
+        parcel.set_data_position(start);
+        let info = read_payload("android.content.pm.ApplicationInfo", parcel)?;
+        squash.insert(start + 4, info.clone());
+        return Ok(info);
+    }
+    let target = (parcel.data_position() as i64) - i64::from(marker);
+    let target = usize::try_from(target).map_err(|_| bad("squashed ApplicationInfo offset"))?;
+    squash
+        .get(&target)
+        .cloned()
+        .ok_or_else(|| bad("squashed ApplicationInfo has no first record"))
+}
+
+fn read_remote_views(parcel: &mut Parcel, is_root: bool) -> Result<Parcelable> {
+    let mut squash = BTreeMap::new();
+    read_remote_views_inner(parcel, is_root, &mut squash)
+}
+
+fn read_remote_views_inner(
+    parcel: &mut Parcel,
+    is_root: bool,
+    squash: &mut BTreeMap<usize, Parcelable>,
+) -> Result<Parcelable> {
     let mode = parcel.read_int32()?;
     if mode != 0 {
         return Err(ServiceError::UnsupportedParcelable {
             class: format!("android.widget.RemoteViews (mode {mode})"),
         });
     }
-    let bitmap_count = parcel.read_int32()?;
-    let mut bitmaps = Vec::new();
-    for _ in 0..bitmap_count.max(0) {
-        let present = parcel.read_int32()? != 0;
-        if present {
-            bitmaps.push(Value::Parcelable(read_bitmap(parcel)?));
+    let bitmaps = if is_root {
+        let count = parcel.read_int32()?;
+        if count < 0 {
+            Value::List(None)
         } else {
-            bitmaps.push(Value::Parcelable(Parcelable::Null));
+            let mut items = Vec::with_capacity((count as usize).min(parcel.remaining()));
+            for _ in 0..count {
+                items.push(read_typed_parcel_value(parcel, read_bitmap)?);
+            }
+            Value::List(Some(items))
         }
-    }
-    let app_info = read_payload("android.content.pm.ApplicationInfo", parcel)?;
+    } else {
+        Value::List(Some(Vec::new()))
+    };
+    let app_info = Value::Parcelable(read_remote_views_app_info(parcel, squash)?);
     let ideal_present = parcel.read_int32()? != 0;
     let ideal = if ideal_present {
         Value::Cond {
@@ -6641,20 +7087,15 @@ fn read_remote_views(parcel: &mut Parcel) -> Result<Parcelable> {
     let action_count = parcel.read_int32()?;
     let mut actions = Vec::new();
     for _ in 0..action_count.max(0) {
-        actions.push(Value::Parcelable(read_remote_views_action(parcel)?));
+        actions.push(Value::Parcelable(read_remote_views_action(parcel, squash)?));
     }
     let apply_flags = parcel.read_int32()?;
     let provider_instance_id = parcel.read_int64()?;
     Ok(Parcelable::ordered(
         REMOTE_VIEWS_CLASS,
         vec![
-            Value::Int(mode),
-            if bitmap_count < 0 {
-                Value::List(None)
-            } else {
-                Value::List(Some(bitmaps))
-            },
-            Value::Parcelable(app_info),
+            bitmaps,
+            app_info,
             ideal,
             Value::Int(layout_id),
             Value::Int(view_id),
@@ -6666,31 +7107,30 @@ fn read_remote_views(parcel: &mut Parcel) -> Result<Parcelable> {
     ))
 }
 
-fn write_remote_views(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
+fn write_remote_views(parcel: &mut Parcel, value: &Parcelable, is_root: bool) -> Result<()> {
     let Parcelable::Ordered { class, values } = value else {
         return Err(bad("RemoteViews payload is not an ordered parcelable"));
     };
-    if class != REMOTE_VIEWS_CLASS || values.len() != 10 {
-        return Err(bad(format!("expected {REMOTE_VIEWS_CLASS} with 10 fields")));
-    }
-    if expect_int(&values[0])? != 0 {
-        return Err(unsupported("android.widget.RemoteViews mode"));
+    if class != REMOTE_VIEWS_CLASS || values.len() != 9 {
+        return Err(bad(format!("expected {REMOTE_VIEWS_CLASS} with 9 fields")));
     }
     parcel.write_int32(0);
-    match &values[1] {
-        Value::List(None) => parcel.write_int32(-1),
-        Value::List(Some(items)) => {
-            parcel.write_int32(
-                i32::try_from(items.len()).map_err(|_| bad("RemoteViews bitmap cache too large"))?,
-            );
-            for item in items {
-                write_typed_parcel_value(parcel, item, write_bitmap)?;
+    if is_root {
+        match &values[0] {
+            Value::List(None) => parcel.write_int32(-1),
+            Value::List(Some(items)) => {
+                parcel.write_int32(
+                    i32::try_from(items.len()).map_err(|_| bad("bitmap cache too large"))?,
+                );
+                for item in items {
+                    write_typed_parcel_value(parcel, item, write_bitmap)?;
+                }
             }
+            other => return Err(bad(format!("expected bitmap cache, got {other:?}"))),
         }
-        other => return Err(bad(format!("expected RemoteViews bitmap cache, got {other:?}"))),
     }
-    write_payload(parcel, expect_parcelable(&values[2])?)?;
-    match &values[3] {
+    write_payload(parcel, expect_parcelable(&values[1])?)?;
+    match &values[2] {
         Value::Cond { present: false, .. } => parcel.write_int32(0),
         Value::Cond {
             present: true,
@@ -6702,10 +7142,10 @@ fn write_remote_views(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
         }
         other => return Err(bad(format!("expected RemoteViews ideal size, got {other:?}"))),
     }
+    parcel.write_int32(expect_int(&values[3])?);
     parcel.write_int32(expect_int(&values[4])?);
     parcel.write_int32(expect_int(&values[5])?);
-    parcel.write_int32(expect_int(&values[6])?);
-    match &values[7] {
+    match &values[6] {
         Value::List(None) => parcel.write_int32(0),
         Value::List(Some(actions)) => {
             parcel.write_int32(
@@ -6717,8 +7157,8 @@ fn write_remote_views(parcel: &mut Parcel, value: &Parcelable) -> Result<()> {
         }
         other => return Err(bad(format!("expected RemoteViews actions, got {other:?}"))),
     }
-    parcel.write_int32(expect_int(&values[8])?);
-    parcel.write_int64(expect_long(&values[9])?);
+    parcel.write_int32(expect_int(&values[7])?);
+    parcel.write_int64(expect_long(&values[8])?);
     Ok(())
 }
 

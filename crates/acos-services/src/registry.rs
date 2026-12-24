@@ -437,18 +437,19 @@ pub fn install_with_handles_and_insets(
     let fire_atms = Arc::clone(&atms);
     host.set_pending_intent_fire(Arc::new(
         move |binder: u64, code: i32, fill_in: Option<crate::ams::IntentFacts>| {
-            fire_atms
+            let mut state = fire_atms
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .ams
-                .send_pending_intent_with_fill_in(
-                    binder,
-                    code,
-                    fill_in.as_ref().map_or(
-                        crate::pending_intent::FillIn::None,
-                        crate::pending_intent::FillIn::Intent,
-                    ),
-                )
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let evidence = state.ams.send_pending_intent_with_fill_in(
+                binder,
+                code,
+                fill_in.as_ref().map_or(
+                    crate::pending_intent::FillIn::None,
+                    crate::pending_intent::FillIn::Intent,
+                ),
+            );
+            state.enqueue_pending_resumes();
+            evidence
         },
     ));
     host.set_permission_store(Arc::clone(&permissions));

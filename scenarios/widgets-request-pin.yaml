@@ -1,0 +1,46 @@
+version: 1
+name: widgets-request-pin
+description: >-
+  The guest calls requestPinAppWidget; once the launcher host listens it pins
+  the widget, renders it and fires the result sender callback with the new id.
+app: fixtures/build/apps/widget-probe.apk
+engine: art
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text]
+services:
+  - id: system.widgets
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 240000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.widgets/.MainActivity
+      extras: {auto_pin_when_host_ready: true}
+      clear_state: true
+  - wait_for: {selector: {id: widget_status}, timeout_ms: 20000}
+  - service_ctl:
+      module: system.widgets
+      op: add
+      args: {provider: dev.acos.fixtures.widgets.FixtureWidgetProvider, width: 320, height: 160}
+  - wait_for: {selector: {text: {exact: "Fixture Widget 1"}}, timeout_ms: 30000}
+  - wait_for: {selector: {text: {exact: "Fixture Widget 2"}}, timeout_ms: 30000}
+  - assert_log:
+      tag: AcosWidgetFixture
+      patterns:
+        - "pin requested=true"
+        - "pin callback id=2 action=dev.acos.fixtures.widgets.PIN_CALLBACK"
+      timeout_ms: 10000
+  - service_ctl:
+      module: system.widgets
+      op: state
+      expect:
+        value:
+          widgets:
+            - id: 1
+              bound: true
+            - id: 2
+              bound: true
+              provider: dev.acos.fixtures.widgets/dev.acos.fixtures.widgets.FixtureWidgetProvider
+              host_package: com.acos.launcher

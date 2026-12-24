@@ -7190,26 +7190,6 @@ impl AtmsService {
             }
             (AtmsInterface::ActivityManager, "registerStrictModeCallback")
             | (AtmsInterface::ActivityManager, "showWaitingForDebugger") => Vec::new(),
-            (AtmsInterface::ActivityTaskManager, "startActivityIntentSender") => {
-                let target = binder_u64(args.get(1));
-                let fill_in = args
-                    .get(3)
-                    .and_then(Value::as_parcelable)
-                    .filter(|p| !matches!(p, crate::value::Parcelable::Null))
-                    .map(crate::ams::IntentFacts::from_parcelable);
-                let fill_in = match fill_in.as_ref() {
-                    Some(facts) => crate::pending_intent::FillIn::Intent(facts),
-                    None => crate::pending_intent::FillIn::None,
-                };
-                let evidence = state
-                    .ams
-                    .send_pending_intent_with_fill_in(target, 0, fill_in)?;
-                let result = match evidence.outcome {
-                    Ok(code) => code,
-                    Err(_) => crate::ams::START_NOT_FOUND,
-                };
-                vec![Value::Int(result)]
-            }
             (AtmsInterface::ActivityTaskManager, "getActivityClientController") => {
                 vec![Value::Binder(Some(acos_parcel::BinderId(
                     state.controller_binder,

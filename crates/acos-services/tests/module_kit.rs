@@ -221,6 +221,11 @@ fn the_launcher_module_passes_the_conformance_kit() {
 }
 
 #[test]
+fn the_widgets_module_passes_the_conformance_kit() {
+    run_in_quiet_process("system.widgets");
+}
+
+#[test]
 fn the_settings_module_passes_the_conformance_kit() {
     run_in_quiet_process("system.settings");
 }
@@ -552,8 +557,8 @@ fn every_registered_module_passes_the_conformance_kit() {
     let ids = registry.ids();
     assert_eq!(
         ids.len(),
-        35,
-        "the standard registry must keep all 35 modules: {ids:?}"
+        36,
+        "the standard registry must keep all 36 modules: {ids:?}"
     );
     for id in ids {
         run_in_quiet_process(id);

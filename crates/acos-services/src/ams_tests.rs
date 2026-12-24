@@ -255,6 +255,43 @@
     }
 
     #[test]
+    fn single_task_reuse_queues_a_resume_for_a_background_task_only() {
+        let mut state = AmsState::new();
+        let mut db = db_with_fixture();
+        db.packages[0].activities.push(DeclaredComponent {
+            package: "dev.acos.fixtures.svcprovider".into(),
+            class: "dev.acos.fixtures.svcprovider.DetailActivity".into(),
+            exported: false,
+            launch_mode: 2,
+            filters: vec![],
+            permission: None,
+        });
+        state.manifests = db;
+        let detail = IntentFacts::explicit(
+            "dev.acos.fixtures.svcprovider",
+            "dev.acos.fixtures.svcprovider.DetailActivity",
+        );
+        state.start_activity(&detail, 0, 0, 0).unwrap();
+        let detail_token = state.activities[0].token;
+        assert!(
+            state.take_pending_resumes().is_empty(),
+            "a fresh singleTask launch needs no resume"
+        );
+        let mut main = IntentFacts::explicit(
+            "dev.acos.fixtures.svcprovider",
+            "dev.acos.fixtures.svcprovider.MainActivity",
+        );
+        main.flags = 0x1000_0000;
+        state.start_activity(&main, 0, 0, 0).unwrap();
+        assert_eq!(state.tasks.len(), 2);
+        let detail_task = state.tasks[0].id;
+        assert_eq!(state.start_activity(&detail, 0, 0, 0).unwrap(), START_TASK_TO_FRONT);
+        assert_eq!(state.take_pending_resumes(), vec![detail_token]);
+        assert_eq!(state.tasks.last().map(|t| t.id), Some(detail_task));
+        assert_eq!(state.new_intents.len(), 1);
+    }
+
+    #[test]
     fn service_start_stop_and_bind_round_trip() {
         let mut state = AmsState::new();
         state.manifests = db_with_fixture();

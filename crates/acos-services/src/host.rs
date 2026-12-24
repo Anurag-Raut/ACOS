@@ -2239,6 +2239,89 @@ impl ServiceHost {
         }
     }
 
+    fn handle_widget_remote_views_bind(
+        &mut self,
+        request: crate::modules::widgets::RemoteBindRequest,
+    ) -> bool {
+        let connection = request.connection;
+        if connection == 0 {
+            return false;
+        }
+        let Some(state) = self.ams_state() else {
+            return false;
+        };
+        let (resolved, target) = {
+            let state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(resolved) = state.ams.manifests.find_service(&request.intent) else {
+                return false;
+            };
+            let target = state
+                .processes
+                .iter()
+                .find(|p| p.package_name == resolved.package && p.app_thread.is_some())
+                .and_then(|p| p.app_thread.map(|thread| (p.tag, thread)));
+            (resolved, target)
+        };
+        let Some((service_info, app_info)) =
+            self.service_record(&resolved.package, &resolved.class)
+        else {
+            return false;
+        };
+        let token = self.register_dynamic(
+            "android.app.ServiceToken",
+            Box::new(crate::service_bind::ServiceToken),
+        );
+        let auto_create = request.flags & crate::service_bind::BIND_AUTO_CREATE != 0;
+        let (already_held, bound, now_held, token_used) = {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let already_held =
+                state.ams.host_services.holds_connection(connection);
+            let result = state.ams.host_services.bind(
+                &resolved,
+                token,
+                connection,
+                &request.intent,
+                &service_info,
+                &app_info,
+                target,
+                auto_create,
+            );
+            if auto_create && target.is_none() && result.is_ok() {
+                state.ams.request_process(
+                    &resolved.package,
+                    &resolved.class,
+                    "bindRemoteViewsService",
+                );
+            }
+            let now_held = state.ams.host_services.holds_connection(connection);
+            let token_used = state.ams.host_services.by_token(token.0).is_some();
+            (already_held, result, now_held, token_used)
+        };
+        if !token_used {
+            self.drop_dynamic_node(token);
+        }
+        match bound {
+            Ok(deliveries) => {
+                if !already_held && now_held {
+                    self.retain_binder(BinderId(connection));
+                }
+                self.deliveries.extend(deliveries);
+                true
+            }
+            Err(error) => {
+                eprintln!(
+                    "acos-services: bindRemoteViewsService({}/{}) could not be recorded: {error}",
+                    resolved.package, resolved.class
+                );
+                false
+            }
+        }
+    }
+
     fn host_service_hook(&mut self, method: &str, args: &[crate::value::Value]) {
         match method {
             "bindService" | "bindServiceInstance" => {
@@ -5035,6 +5118,31 @@ impl ServiceHost {
         if descriptor == "android.app.IActivityManager" && self.host_side_services {
             self.host_service_hook(&method.name, &args);
         }
+        if descriptor == crate::modules::widgets::DESCRIPTOR
+            && method.name == "bindRemoteViewsService"
+        {
+            let requests = self
+                .ensure(crate::modules::widgets::DESCRIPTOR)
+                .ok()
+                .and_then(|object| object.as_any_mut())
+                .and_then(|any| any.downcast_mut::<crate::modules::widgets::WidgetService>())
+                .map(crate::modules::widgets::WidgetService::take_remote_bind_requests)
+                .unwrap_or_default();
+            let handled = if self.host_side_services {
+                let mut handled = false;
+                for request in requests {
+                    handled |= self.handle_widget_remote_views_bind(request);
+                }
+                handled
+            } else {
+                false
+            };
+            if let Some(first) = call.reply.first_mut() {
+                *first = crate::value::Value::Bool(handled);
+            } else {
+                call.reply.push(crate::value::Value::Bool(handled));
+            }
+        }
 
         if oneway {
             return Ok(CallInfo {
@@ -5623,6 +5731,13 @@ impl ServiceHost {
         let now = std::time::Instant::now();
         for object in self.dynamic.values_mut() {
             object.advance_timed(now);
+        }
+        let mut broadcasts = Vec::new();
+        for object in self.dynamic.values_mut() {
+            broadcasts.append(&mut object.drain_broadcasts());
+        }
+        for intent in broadcasts {
+            let _ = self.broadcast_intent(&intent);
         }
         let mut out = std::mem::take(&mut self.deliveries);
         for object in self.dynamic.values_mut() {

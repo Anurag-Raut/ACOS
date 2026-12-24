@@ -1,0 +1,52 @@
+version: 1
+name: widgets-markor
+description: >-
+  Real Markor To-Do widget: provider discovery, binding on the launcher host,
+  initial RemoteViews with its RemoteViewsService collection, and provider
+  update running in the Markor process.
+app: .cache/compat-apks/net.gsantner.markor_164.apk
+engine: art
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text]
+services:
+  - id: system.widgets
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+steps:
+  - launch:
+      activity: net.gsantner.markor.activity.MainActivity
+      clear_state: true
+  - service_ctl:
+      module: system.widgets
+      op: providers
+  - service_ctl:
+      module: system.widgets
+      op: add
+      args: {provider: net.gsantner.markor.widget.TodoWidgetProvider, width: 320, height: 240}
+      expect:
+        value:
+          id: 1
+          widget:
+            bound: true
+            configured: true
+            provider: "net.gsantner.markor/net.gsantner.markor.widget.TodoWidgetProvider"
+  - wait_for: {selector: {id: widget_host_title}, timeout_ms: 30000}
+  - assert_text: {selector: {id: widget_host_title}, text: {exact: "ACOS Widgets"}}
+  - service_ctl:
+      module: system.widgets
+      op: state
+      expect:
+        value:
+          widgets:
+            - id: 1
+              bound: true
+              host_package: com.acos.launcher
+              provider: "net.gsantner.markor/net.gsantner.markor.widget.TodoWidgetProvider"
+              views:
+                action_count: 5
+                collections:
+                  - kind: adapter_intent
+                    intent_component: "net.gsantner.markor/net.gsantner.markor.widget.TodoWidgetService"

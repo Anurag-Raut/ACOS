@@ -1,0 +1,65 @@
+version: 1
+name: widgets-config
+description: >-
+  A provider declaring a configure activity launches it on add, the activity
+  publishes configured RemoteViews, and the configure control runs it again.
+app: fixtures/build/apps/widget-probe.apk
+engine: art
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text]
+services:
+  - id: system.widgets
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 240000}
+steps:
+  - launch: {activity: dev.acos.fixtures.widgets/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: widget_status}, timeout_ms: 20000}
+  - service_ctl:
+      module: system.widgets
+      op: add
+      args: {provider: dev.acos.fixtures.widgets.FixtureConfigWidgetProvider, width: 320, height: 160}
+      expect:
+        value:
+          id: 1
+          widget:
+            bound: true
+            configured: true
+            update_period_ms: 0
+          configure:
+            component: "dev.acos.fixtures.widgets/dev.acos.fixtures.widgets.FixtureConfigActivity"
+  - wait_for: {selector: {text: {exact: "Configured 1 #1"}}, timeout_ms: 30000}
+  - assert_log:
+      tag: AcosWidgetFixture
+      patterns:
+        - "config provider update id=1"
+        - "configure count=1 id=1"
+      timeout_ms: 10000
+  - service_ctl:
+      module: system.widgets
+      op: configure
+      args: {id: 1}
+      expect:
+        value:
+          configure:
+            component: "dev.acos.fixtures.widgets/dev.acos.fixtures.widgets.FixtureConfigActivity"
+  - wait_for: {selector: {text: {exact: "Configured 1 #2"}}, timeout_ms: 30000}
+  - assert_log:
+      tag: AcosWidgetFixture
+      patterns:
+        - "configure count=2 id=1"
+      timeout_ms: 10000
+  - service_ctl:
+      module: system.widgets
+      op: state
+      expect:
+        value:
+          widgets:
+            - id: 1
+              bound: true
+              configured: true
+              views:
+                texts:
+                  - text: "Configured 1 #2"

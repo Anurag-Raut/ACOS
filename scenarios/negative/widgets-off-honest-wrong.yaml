@@ -1,0 +1,21 @@
+version: 1
+name: widgets-off-honest-wrong
+description: "NEGATIVE: off-state requestPinAppWidget must not report success."
+app: fixtures/build/apps/widget-probe.apk
+engine: art
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text]
+services:
+  - id: system.widgets
+    profile: off
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 240000}
+steps:
+  - launch: {activity: dev.acos.fixtures.widgets/.MainActivity, clear_state: true}
+  - wait_for: {selector: {id: widget_status}, timeout_ms: 20000}
+  - tap: {selector: {id: pin_button}}
+  - wait_for: {selector: {text: {exact: "Pin requested: false"}}, timeout_ms: 20000}
+  - assert_text: {selector: {id: widget_status}, text: {exact: "Pin requested: true"}}

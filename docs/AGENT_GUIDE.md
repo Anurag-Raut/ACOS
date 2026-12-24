@@ -1686,6 +1686,57 @@ and keeps the stock `IllegalStateException` messages otherwise.
 negative twins under `scenarios/negative/negative-pip-*.yaml` drive the
 `pip-probe` fixture on the ART engine.
 
+### Home screen widgets (`system.widgets`)
+
+`system.widgets` (`off` by default / `real`, `at-launch`) serves the real
+`IAppWidgetService` records, discovers installed widget providers, binds
+providers, and renders RemoteViews through the guest Launcher
+(`com.acos.launcher`) AppWidgetHost. The stock API path applies to every widget,
+including Compose and Glance widgets.
+
+| control op | arguments | effect |
+|---|---|---|
+| `state` / `list` | none | Providers, widget records, listening hosts, lifecycle events and the RemoteViews tree (texts, clicks, collections) |
+| `providers` | none | Installed app widget providers from PackageManager |
+| `open` | none | Start the guest Launcher widget host activity |
+| `add` | `{provider, width?, height?, update_period_ms?}` | Allocate and bind a widget, start the Launcher host, start the configure activity when declared, and send `onEnabled`/`onUpdate` |
+| `resize` | `{id, width, height}` | Update widget options and send `APPWIDGET_UPDATE_OPTIONS` |
+| `update` | `{id?}` | Send `APPWIDGET_UPDATE` now for one widget or every bound widget |
+| `remove` | `{id}` | Delete the widget, notify the host and send `onDeleted`/`onDisabled` |
+| `tap` | `{id, viewId?, text?}` | Fire the RemoteViews click PendingIntent that matches `viewId` or `text` |
+| `configure` | `{id}` | Run the provider configure activity when it is declared |
+| `pin` | `{provider, width?, height?, update_period_ms?}` | Pin a widget on a listening Launcher host, bind it and deliver its update |
+| `period` | `{id, update_period_ms}` | Set the agent-controlled `updatePeriodMillis` for one widget (`0` stops the timer) |
+
+`observe` (`acos_observe_tree` / `wait_for`) shows the rendered widget nodes in
+the Launcher tree. `state` shows the same RemoteViews tree per widget; the
+`collections` field reports a `RemoteViewsService` adapter intent
+(`kind: adapter_intent`) or a `RemoteCollectionItems` adapter
+(`kind: collection_items`, with `child_count`).
+
+```
+acos_service_ctl {"module": "system.widgets", "op": "providers"}
+acos_service_ctl {"module": "system.widgets", "op": "add", "args": {"provider": "dev.acos.fixtures.widgets.FixtureWidgetProvider", "width": 320, "height": 160}}
+acos_service_ctl {"module": "system.widgets", "op": "state"}
+```
+
+Honest state: when no Launcher host listens, `AppWidgetManager` answers as a
+device without widgets for that profile. `requestPinAppWidget` returns false
+and `isRequestPinAppWidgetSupported` returns false. With `system.widgets` off,
+the core `appwidget` service answers empty widget queries and refuses widget
+mutations with `UNSUPPORTED_ANDROID_API`. Controls reject unknown providers,
+unknown argument keys, invalid sizes, negative periods and missing widgets with
+`SERVICE_MODULE_REJECTED`.
+
+Guest apps call `AppWidgetManager.requestPinAppWidget` directly; the `pin`
+control covers the agent path. Provider callbacks receive the widget id,
+options bundle and configure result; `RemoteViewsService` factories and
+`RemoteCollectionItems` adapters render through the Launcher host. Scenarios
+`widgets-lifecycle`, `widgets-config`, `widgets-collections`, `widgets-items`,
+`widgets-timer`, `widgets-pin`, `widgets-request-pin`, `widgets-refusals` and
+`widgets-off-honest` cover the fixture providers; each has a negative twin under
+`scenarios/negative/`.
+
 ### React Native Metro dev loop (`dev_server`, `assert_tree`, `assert_js_error`)
 
 A scenario can drive a **run-owned** host Metro server alongside a debug React

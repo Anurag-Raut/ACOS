@@ -597,6 +597,7 @@ impl crate::host::ServiceObject for IntentSenderService {
         let evidence = state
             .ams
             .send_pending_intent_with_fill_in(binder, code_arg, fill_in);
+        state.enqueue_pending_resumes();
         let _ = evidence;
         Ok(true)
     }

@@ -4198,6 +4198,11 @@ impl AmsState {
                 }
                 self.new_intents.push((token, delivered.clone()));
                 self.pending_new_intents.push((token, delivered));
+                if moved_to_front {
+                    self.pending_resumes.push(token);
+                    self.pending_resume_user_leaving
+                        .insert(token, flags & NO_USER_ACTION == 0);
+                }
                 self.finish_no_history_activities();
                 return Ok(if moved_to_front {
                     START_TASK_TO_FRONT
@@ -4297,6 +4302,11 @@ impl AmsState {
                     }
                     self.new_intents.push((root, delivered.clone()));
                     self.pending_new_intents.push((root, delivered));
+                    if moved_to_front {
+                        self.pending_resumes.push(root);
+                        self.pending_resume_user_leaving
+                            .insert(root, flags & NO_USER_ACTION == 0);
+                    }
                 } else if flags & SINGLE_TOP != 0
                     && self.activities.iter().any(|a| {
                         a.token == top_live
@@ -6867,6 +6877,100 @@ pub fn dispatch_with_caller(
                 Err(other) => return Err(other),
             };
             vec![Value::Int(code)]
+        }
+        "startActivityIntentSender" => {
+            let sender = value(1).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
+            let fill_in = value(3).and_then(intent_from_value);
+            let result_to = value(5).and_then(Value::as_binder).map(|b| b.0).unwrap_or(0);
+            let result_who = value(6).and_then(Value::as_str).map(str::to_string);
+            let request_code = value(7).and_then(Value::as_int).unwrap_or(0);
+            let flags_mask = value(8).and_then(Value::as_int).unwrap_or(0);
+            let flags_values = value(9).and_then(Value::as_int).unwrap_or(0);
+            match state.intent_senders.record_cloned(sender) {
+                None => vec![Value::Int(START_CANCELED)],
+                Some(record) if record.cancelled => {
+                    let immutable =
+                        record.flags & crate::pending_intent::FLAG_IMMUTABLE != 0;
+                    let evidence = crate::pending_intent::SendEvidence {
+                        code: 0,
+                        outcome: Err("the pending intent was cancelled".to_string()),
+                        intent: record.intents.first().cloned().unwrap_or_default(),
+                        refused_cancelled: true,
+                        fill_in_ignored: fill_in.is_some() && immutable,
+                        fill_in,
+                        fill_in_changes: 0,
+                    };
+                    state.intent_senders.record_send(sender, evidence);
+                    vec![Value::Int(START_CANCELED)]
+                }
+                Some(record)
+                    if matches!(
+                        record.kind,
+                        crate::pending_intent::TYPE_ACTIVITY
+                            | crate::pending_intent::TYPE_ACTIVITY_RESULT
+                    ) =>
+                {
+                    let immutable =
+                        record.flags & crate::pending_intent::FLAG_IMMUTABLE != 0;
+                    let mut intent = record.intents.first().cloned().unwrap_or_default();
+                    for (key, extra) in record
+                        .extras
+                        .as_ref()
+                        .map(crate::pending_intent::bundle_extras)
+                        .unwrap_or_default()
+                    {
+                        intent.extras.insert(key, extra);
+                    }
+                    let mut fill_in_changes = 0;
+                    if !immutable {
+                        if let Some(fill_in) = fill_in.as_ref() {
+                            fill_in_changes = intent.fill_in(fill_in, record.flags);
+                        }
+                    }
+                    intent.flags = (intent.flags & !flags_mask) | flags_values;
+                    let code = match state.start_activity_with_caller_options(
+                        &intent,
+                        0,
+                        result_to,
+                        request_code,
+                        result_who,
+                        caller_tag,
+                        false,
+                    ) {
+                        Ok(code) => code,
+                        Err(ServiceError::IllegalState { .. }) => START_NOT_FOUND,
+                        Err(other) => return Err(other),
+                    };
+                    let evidence = crate::pending_intent::SendEvidence {
+                        code: 0,
+                        outcome: Ok(code),
+                        intent,
+                        refused_cancelled: false,
+                        fill_in_ignored: fill_in.is_some() && immutable,
+                        fill_in,
+                        fill_in_changes,
+                    };
+                    state.intent_senders.record_send(sender, evidence);
+                    vec![Value::Int(code)]
+                }
+                Some(record) => {
+                    let immutable =
+                        record.flags & crate::pending_intent::FLAG_IMMUTABLE != 0;
+                    let fill = match fill_in.as_ref() {
+                        Some(fill_in) if !immutable => {
+                            crate::pending_intent::FillIn::Intent(fill_in)
+                        }
+                        Some(_) => crate::pending_intent::FillIn::Ignored,
+                        None => crate::pending_intent::FillIn::None,
+                    };
+                    let evidence =
+                        state.send_pending_intent_with_fill_in(sender, 0, fill)?;
+                    match evidence.outcome {
+                        Ok(code) => vec![Value::Int(code)],
+                        Err(_) => vec![Value::Int(START_CANCELED)],
+                    }
+                }
+            }
         }
         "startService" => {
             let mut intent = intent(1)?;
