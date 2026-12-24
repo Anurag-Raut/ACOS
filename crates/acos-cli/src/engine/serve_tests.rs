@@ -2964,6 +2964,74 @@
     }
 
     #[test]
+    fn dead_guest_allows_a_different_apk_in_the_same_session_id() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+
+        let dir = fb2_scratch("serve-launch-dead-different-apk");
+        let script = fake_art_binary(&dir);
+        let apk_a = dir.join("first.apk");
+        let apk_b = dir.join("second.apk");
+        std::fs::write(&apk_a, b"not-a-real-apk-a").unwrap();
+        std::fs::write(&apk_b, b"not-a-real-apk-b").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let engine = test_serve_engine(dir.join("art-sessions"));
+        let ctx = test_call_ctx(&dir);
+        let base = json!({"request_id": "r1", "session_id": "s_switch"});
+
+        let first = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk_a, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert!(first.ok(), "{first:?}");
+
+        let live_refusal = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk_b, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert_eq!(
+            live_refusal.error().unwrap().code,
+            ErrorCode::InvalidArgument,
+            "{live_refusal:?}"
+        );
+        let message = &live_refusal.error().unwrap().message;
+        assert!(message.contains("acos session destroy"), "{message}");
+        assert_eq!(
+            live_refusal.error().unwrap().hint.as_str().contains("acos session destroy"),
+            true
+        );
+        assert_eq!(
+            engine.held("s_switch").expect("held").apk,
+            std::fs::canonicalize(&apk_a).unwrap()
+        );
+
+        let held = engine.held("s_switch").expect("held");
+        held.session.lock().unwrap().close().expect("close old guest");
+
+        let replaced = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk_b, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert!(replaced.ok(), "{replaced:?}");
+        let result = replaced.result().unwrap();
+        assert_eq!(
+            result["replaced_guest"]["previous_apk"],
+            json!(std::fs::canonicalize(&apk_a).unwrap().display().to_string()),
+            "{result}"
+        );
+        assert_eq!(
+            engine.held("s_switch").expect("held").apk,
+            std::fs::canonicalize(&apk_b).unwrap()
+        );
+        engine.held("s_switch").unwrap().session.lock().unwrap().close().expect("close");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn live_relaunch_is_honest_and_replace_restarts_the_task() {
         use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
 

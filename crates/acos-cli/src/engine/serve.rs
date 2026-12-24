@@ -1234,29 +1234,60 @@ impl ServeEngine {
         // is discarded and a fresh guest replaces it below; the reply says so.
         let mut replaced_guest: Option<Value> = None;
         if let Some(held) = self.held(id) {
-            if held.apk != apk {
-                return with_hint(
-                    art_failure(
-                        request_id,
-                        Some(id),
-                        held.trust,
-                        ErrorCode::InvalidArgument,
-                        format!(
-                            "session `{id}` already runs {}; it cannot switch to {}",
-                            held.apk.display(),
-                            apk.display()
-                        ),
-                        json!({
-                            "held_apk": held.apk.display().to_string(),
-                            "requested_apk": apk.display().to_string(),
-                        }),
-                    ),
-                    "One serve session is one ART guest. Call acos_destroy for this session id, \
-                     then acos_launch the other APK.",
-                );
-            }
             let dead = {
                 let mut session = held.session.lock().unwrap_or_else(|e| e.into_inner());
+                let exit = session.liveness();
+                if let Some(exit) = exit {
+                    let discarded = session.invalidate_frame();
+                    let classified = crate::failure::classify_session_exit(&held.artifacts)
+                        .or_else(|| {
+                            exit.exit_code.or(exit.signal).and_then(|_| {
+                                crate::failure::classify_child_exit(exit_status(&exit))
+                            })
+                        });
+                    let mut details = json!({
+                        "guest_exit": exit.to_json(),
+                        "session_exit": classified.map(|(code, facts)| json!({
+                            "code": code.as_str(),
+                            "facts": facts,
+                        })),
+                        "discarded_frame": discarded.map(|(seq, md5, at)| json!({
+                            "frame_seq": seq,
+                            "md5": md5,
+                            "captured_at": at,
+                            "served": false,
+                        })),
+                    });
+                    if held.apk != apk {
+                        details["previous_apk"] = json!(held.apk.display().to_string());
+                        details["replaced_by_apk"] = json!(apk.display().to_string());
+                    }
+                    Some(details)
+                } else {
+                if held.apk != apk {
+                    return with_hint(
+                        art_failure(
+                            request_id,
+                            Some(id),
+                            held.trust,
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "session `{id}` already runs {} and a live guest cannot switch to {}; \
+                                 run `acos session destroy {id}` before launching another APK",
+                                held.apk.display(),
+                                apk.display()
+                            ),
+                            json!({
+                                "held_apk": held.apk.display().to_string(),
+                                "requested_apk": apk.display().to_string(),
+                            }),
+                        ),
+                        &format!(
+                            "One live serve session is one ART guest. Run `acos session destroy {id}` \
+                             (MCP `acos_destroy`), then launch the other APK."
+                        ),
+                    );
+                }
                 // P12: animations are launch-time. A relaunch of a live session
                 // cannot silently change them.
                 if args.get("animations").is_some() && session.animations() != animations {
@@ -1406,28 +1437,8 @@ impl ServeEngine {
                     );
                 }
                 session.set_settle_timeout(settle_timeout_ms);
-                session.liveness().map(|exit| {
-                    let discarded = session.invalidate_frame();
-                    let classified = crate::failure::classify_session_exit(&held.artifacts)
-                        .or_else(|| {
-                            exit.exit_code.or(exit.signal).and_then(|_| {
-                                crate::failure::classify_child_exit(exit_status(&exit))
-                            })
-                        });
-                    json!({
-                        "guest_exit": exit.to_json(),
-                        "session_exit": classified.map(|(code, facts)| json!({
-                            "code": code.as_str(),
-                            "facts": facts,
-                        })),
-                        "discarded_frame": discarded.map(|(seq, md5, at)| json!({
-                            "frame_seq": seq,
-                            "md5": md5,
-                            "captured_at": at,
-                            "served": false,
-                        })),
-                    })
-                })
+                None
+                }
             };
             match dead {
                 None => {
@@ -1542,13 +1553,17 @@ impl ServeEngine {
                 }
                 Some(details) => {
                     // Dead: drop the held session (dropping closes and reaps the
-                    // process group) and start a fresh guest for the same APK.
+                    // process group) and start a fresh guest for the APK.
+                    let different_apk = held.apk != apk;
                     self.art
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(id);
                     let mut session = held.session.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = session.teardown();
+                    if different_apk {
+                        self.parked_guests().remove(id);
+                    }
                     replaced_guest = Some(details);
                 }
             }
