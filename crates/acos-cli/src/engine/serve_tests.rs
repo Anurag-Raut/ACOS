@@ -4191,6 +4191,111 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn observe_screenshot_reports_same_as_previous_from_frame_hash() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fb2_scratch("serve-observe-same");
+        let png = dir.join("tiny.png");
+        std::fs::write(&png, crate::engine::fake::TINY_PNG).unwrap();
+        let md5_path = dir.join("md5.txt");
+        std::fs::write(&md5_path, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let script = dir.join("fake-acos-art-same.sh");
+        let body = r#"#!/bin/sh
+echo '{"ok":true,"cmd":"ready","package":"dev.test","activity":"dev.test/.Main","width":1080,"height":2400,"density":420}'
+seq=0
+md5f='__MD5__'
+png='__PNG__'
+while IFS= read -r line; do
+  case "$line" in
+    *'"cmd":"tree"'*)
+      seq=$((seq+1))
+      md5=$(cat "$md5f")
+      printf '{"ok":true,"cmd":"tree","frame_seq":%d,"probe_seq":%d,"md5":"%s","png":"%s","settle":{"mode":"strict","settled":true,"bound":"strict-event"},"tree":{"nodes":[{"class":"android.widget.TextView","text":"Same","bounds":"[0,0][100,100]","visible":true,"window":"main"}]}}\n' "$seq" "$seq" "$md5" "$png"
+      ;;
+    *'"cmd":"screenshot"'*)
+      seq=$((seq+1))
+      md5=$(cat "$md5f")
+      printf '{"ok":true,"cmd":"screenshot","frame_seq":%d,"md5":"%s","png":"%s","width":1080,"height":2400}\n' "$seq" "$md5" "$png"
+      ;;
+    *'"cmd":"close"'*)
+      echo '{"ok":true,"cmd":"close"}'
+      exit 0
+      ;;
+    *)
+      echo '{"ok":false,"code":"BAD_REQUEST","error":"no"}'
+      ;;
+  esac
+done
+"#
+        .replace("__MD5__", &md5_path.display().to_string())
+        .replace("__PNG__", &png.display().to_string());
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let artifacts = dir.join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let allowed = [dir.clone()];
+
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+
+        let first = observe_tree(
+            &mut session,
+            &artifacts,
+            &allowed,
+            &json!({"screenshot": true}),
+        )
+        .expect("first screenshot");
+        assert_eq!(first["same_as_previous"], json!(false), "{first}");
+        assert_eq!(first["screenshot"]["same_as_previous"], json!(false), "{first}");
+        let second = observe_tree(
+            &mut session,
+            &artifacts,
+            &allowed,
+            &json!({"screenshot": true}),
+        )
+        .expect("same screenshot");
+        assert_eq!(second["same_as_previous"], json!(true), "{second}");
+        assert_eq!(second["screenshot"]["same_as_previous"], json!(true), "{second}");
+
+        std::fs::write(&md5_path, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+        let changed = observe_tree(
+            &mut session,
+            &artifacts,
+            &allowed,
+            &json!({"screenshot": true}),
+        )
+        .expect("changed screenshot");
+        assert_eq!(changed["same_as_previous"], json!(false), "{changed}");
+
+        std::fs::write(&md5_path, "cccccccccccccccccccccccccccccccc").unwrap();
+        let frame_first = observe(
+            &mut session,
+            &artifacts,
+            &allowed,
+            &json!({"screenshot": true}),
+        )
+        .expect("first frame screenshot");
+        assert_eq!(frame_first["same_as_previous"], json!(false), "{frame_first}");
+        let frame_same = observe(
+            &mut session,
+            &artifacts,
+            &allowed,
+            &json!({"screenshot": true}),
+        )
+        .expect("same frame screenshot");
+        assert_eq!(frame_same["same_as_previous"], json!(true), "{frame_same}");
+
+        let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
 fn repo_root_for_test() -> std::path::PathBuf {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

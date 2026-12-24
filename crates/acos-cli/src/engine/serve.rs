@@ -3542,6 +3542,29 @@ fn png_header_size(header: &[u8; 24]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
+fn note_same_as_previous(session: &mut ArtSession, result: &mut Value) {
+    let Some(md5) = result
+        .get("screenshot")
+        .and_then(|screenshot| screenshot.get("md5"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let same = session.last_screenshot_md5() == Some(md5.as_str());
+    let same_value = json!(same);
+    if let Some(screenshot) = result
+        .get_mut("screenshot")
+        .and_then(Value::as_object_mut)
+    {
+        screenshot.insert("same_as_previous".into(), same_value.clone());
+    }
+    if let Some(object) = result.as_object_mut() {
+        object.insert("same_as_previous".into(), same_value);
+    }
+    session.set_last_screenshot_md5(md5);
+}
+
 /// FB2: write the session's current frame as a PNG and describe it.
 ///
 /// The bytes are the launcher's own artifact — already a compressed lossless
@@ -4017,6 +4040,7 @@ fn observe_tree(
         "acos_observe_tree",
         &mut result,
     )?;
+    note_same_as_previous(session, &mut result);
     // LAYER1: the screenshot names the same window stack as the tree it is
     // bound to, so a frame and a tree from one reply cannot disagree.
     if let (Some(shot), false) = (result.get_mut("screenshot"), tree.windows.is_empty()) {
@@ -4144,6 +4168,7 @@ fn observe(
             "acos_observe",
             &mut result,
         )?;
+        note_same_as_previous(session, &mut result);
         if let (Some(shot), false) = (result.get_mut("screenshot"), tree.windows.is_empty()) {
             shot["windows"] = json!(tree.windows.len());
         }
@@ -4188,6 +4213,7 @@ fn observe(
         session.display_origin(),
         &mut result,
     )?;
+    note_same_as_previous(session, &mut result);
     m5_trace(
         "cli.serve_shot_write",
         t_write,
