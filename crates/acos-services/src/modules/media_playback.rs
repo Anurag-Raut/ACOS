@@ -873,6 +873,8 @@ struct MediaPlaybackState {
     next_track_id: u32,
     next_unique_id: i32,
     next_session_id: i32,
+    /// `acquireAudioSessionId` counts per session and process.
+    session_refs: BTreeMap<(i32, i32), u32>,
     next_port_id: i32,
     focus_stack: Vec<FocusClient>,
     refs: GuestRefs,
@@ -904,6 +906,7 @@ impl MediaPlaybackState {
             next_track_id: 1,
             next_unique_id: 100,
             next_session_id: 1,
+            session_refs: BTreeMap::new(),
             next_port_id: 10,
             focus_stack: Vec::new(),
             refs: GuestRefs::new(),
@@ -964,6 +967,22 @@ impl MediaPlaybackState {
         self.prune_released();
         self.publish_music_active();
         ids.len()
+    }
+
+    /// Drop one `acquireAudioSessionId` of the calling process. The tracks of
+    /// the session end only when no process holds the session any more: an
+    /// `AudioEffect` acquires and releases the session of a playing track.
+    fn release_audio_session(&mut self, session: i32) {
+        let key = (session, acos_parcel::calling_pid());
+        if let Some(count) = self.session_refs.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                self.session_refs.remove(&key);
+            }
+        }
+        if !self.session_refs.keys().any(|(held, _)| *held == session) {
+            self.release_tracks_where("track_release", |t| t.session_id == session);
+        }
     }
 
     fn prune_released(&mut self) {
@@ -2388,15 +2407,19 @@ impl ServiceObject for AudioFlingerService {
                 write_status_ok(reply);
                 reply.write_string16("")?;
             }
+            TX_AF_ACQUIRE_AUDIO_SESSION_ID => {
+                let session = data.read_int32()?;
+                let key = (session, acos_parcel::calling_pid());
+                *lock(&self.state).session_refs.entry(key).or_insert(0) += 1;
+                write_status_ok(reply);
+            }
             TX_AF_REGISTER_CLIENT
-            | TX_AF_ACQUIRE_AUDIO_SESSION_ID
             | TX_AF_GET_AUDIO_POLICY_CONFIG => {
                 write_status_ok(reply);
             }
             TX_AF_RELEASE_AUDIO_SESSION_ID => {
                 let session = data.read_int32()?;
-                lock(&self.state)
-                    .release_tracks_where("track_release", |t| t.session_id == session);
+                lock(&self.state).release_audio_session(session);
                 write_status_ok(reply);
             }
             TX_AF_NEW_AUDIO_UNIQUE_ID => {
@@ -2466,6 +2489,7 @@ impl ServiceObject for AudioFlingerService {
     fn process_died(&mut self, pid: i32) -> Vec<BinderId> {
         let mut st = lock(&self.state);
         if pid > 0 {
+            st.session_refs.retain(|(_, owner), _| *owner != pid);
             st.release_tracks_where("track_owner_died", |t| t.owner_pid == pid);
         }
         Vec::new()
@@ -3267,6 +3291,7 @@ impl Module for MediaPlaybackModule {
             st.tracks.clear();
             st.publish_music_active();
             st.focus_stack.clear();
+            st.session_refs.clear();
             st.capture.clear();
             st.codec_clients.clear();
         }
@@ -3979,7 +4004,15 @@ mod tests {
         host.transact(track, code, &mut req, &mut rep, 0).unwrap();
     }
 
+    fn acquire_session(host: &mut ServiceHost, session_id: i32) {
+        session_tx(host, TX_AF_ACQUIRE_AUDIO_SESSION_ID, session_id);
+    }
+
     fn release_session(host: &mut ServiceHost, session_id: i32) {
+        session_tx(host, TX_AF_RELEASE_AUDIO_SESSION_ID, session_id);
+    }
+
+    fn session_tx(host: &mut ServiceHost, code: u32, session_id: i32) {
         let af = host.check_service(AUDIO_FLINGER_NAME).unwrap().unwrap();
         let mut req = Parcel::new();
         let _ = req.write_interface_token(AUDIO_FLINGER_DESCRIPTOR);
@@ -3987,8 +4020,22 @@ mod tests {
         req.write_int32(1);
         req.set_data_position(0);
         let mut rep = Parcel::new();
-        host.transact(af, TX_AF_RELEASE_AUDIO_SESSION_ID, &mut req, &mut rep, 0)
-            .unwrap();
+        host.transact(af, code, &mut req, &mut rep, 0).unwrap();
+    }
+
+    #[test]
+    fn a_second_owner_of_the_audio_session_does_not_stop_its_track() {
+        let (mut reg, mut host) = attached(Profile::Real);
+        let track = create_track(&mut host, 4096);
+        acquire_session(&mut host, track.session_id);
+        track_tx(&mut host, track.binder, TX_TRACK_START);
+        acquire_session(&mut host, track.session_id);
+        release_session(&mut host, track.session_id);
+        let audio = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(audio["active_tracks"], 1, "the effect left, the track plays");
+        release_session(&mut host, track.session_id);
+        let audio = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
+        assert_eq!(audio["active_tracks"], 0, "the last owner ends the track");
     }
 
     fn pattern_pcm(frames: usize) -> Vec<u8> {
