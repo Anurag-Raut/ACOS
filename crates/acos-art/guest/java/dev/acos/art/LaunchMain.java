@@ -7198,7 +7198,7 @@ public final class LaunchMain {
                                     return m.getReturnType() == int.class ? START_CANCELED : null;
                                 }
                                 try {
-                                    if (launchLocalActivity(intent)) return result;
+                                    if (launchLocalActivity(intent, requester, requestCode)) return result;
                                 } catch (Throwable t) {
                                     System.out.println("ACOSUNSUPPORTED {\"code\":\"UNSUPPORTED_ANDROID_API\","
                                             + "\"call\":\"" + esc(call) + "\","
@@ -9511,7 +9511,7 @@ public final class LaunchMain {
         if (token == null || previous == token || sHostLaunchAwaitingObservation) return;
         try {
             java.util.List<IBinder> chain = hostForegroundChain(token);
-            if (chain.isEmpty() || chain.get(0) != token) return;
+            if (!hostChainStartsAt(token, chain)) return;
             synchronized (sForegroundLock) {
                 if (sCurrentToken != previous) return;
                 recordOrderLocked(chain);
@@ -9525,6 +9525,10 @@ public final class LaunchMain {
             System.out.println("ACOSLAUNCH MARK host-foreground-error " + x);
         }
         System.out.flush();
+    }
+
+    static boolean hostChainStartsAt(IBinder token, java.util.List<IBinder> chain) {
+        return token != null && chain != null && !chain.isEmpty() && chain.get(0) == token;
     }
 
     /** Make `chain`, top first, the recorded order. Caller holds {@link #sForegroundLock}. */
@@ -9599,6 +9603,11 @@ public final class LaunchMain {
      * structured unsupported path.
      */
     static boolean launchLocalActivity(android.content.Intent intent) throws Throwable {
+        return launchLocalActivity(intent, null, -1);
+    }
+
+    static boolean launchLocalActivity(android.content.Intent intent, IBinder requester,
+            int requestCode) throws Throwable {
         android.content.ComponentName cn = intent.getComponent();
         if (cn == null) return false;
         String activity = cn.getClassName();
@@ -9607,6 +9616,11 @@ public final class LaunchMain {
 
         MintedToken minted = mintHostActivityTokenInfo();
         IBinder token = minted.token;
+        if (requester != null && requestCode >= 0) {
+            synchronized (sForegroundLock) {
+                sFinishResultCaller.put(token, requester);
+            }
+        }
         ApplicationInfo appInfo = buildAppInfo();
         Object activityInfo = buildActivityInfoNamed(appInfo, activity);
         Configuration[] cfg = currentAndOverrideConfig(null);
@@ -9838,6 +9852,9 @@ public final class LaunchMain {
                                     || stage.isResumed(below)) {
                                 break;
                             }
+                            if (stage.isFinishing(below) || sAffinityHandled.contains(below)) {
+                                continue;
+                            }
                             Object covered = activityForToken(below);
                             if (covered == null
                                     || Boolean.TRUE.equals(get(covered, "mStopped"))) {
@@ -9884,6 +9901,15 @@ public final class LaunchMain {
      * trigger is the framework's own `mFinished` flag.
      */
     private static final java.util.Set<IBinder> sLocallyWatchedFinishes =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<IBinder>());
+    /**
+     * Tokens whose launch was for a result, mapped to the caller token that
+     * waits for that result. Guarded by {@link #sForegroundLock}.
+     */
+    static final java.util.Map<IBinder, IBinder> sFinishResultCaller =
+            new java.util.HashMap<IBinder, IBinder>();
+    /** Tokens finished by a host `finishActivityAffinity` and torn down as one group. */
+    private static final java.util.Set<IBinder> sAffinityHandled =
             java.util.Collections.synchronizedSet(new java.util.HashSet<IBinder>());
     /**
      * The Activity below each in-guest started Activity. An entry stays after the
@@ -10025,13 +10051,19 @@ public final class LaunchMain {
                         if ("activityResumed".equals(n)) {
                             adoptHostForeground((IBinder) a[0]);
                         }
-                        if (Boolean.TRUE.equals(result)
-                                && ("finishActivity".equals(n)
-                                        || "finishActivityAffinity".equals(n))) {
+                        if (Boolean.TRUE.equals(result) && "finishActivityAffinity".equals(n)) {
                             final IBinder token = (a != null && a.length > 0 && a[0] instanceof IBinder)
                                     ? (IBinder) a[0] : null;
-                            final boolean scanAll = "finishActivityAffinity".equals(n);
-                            scheduleTopFinishCheck(token, scanAll, 0);
+                            java.util.List<IBinder> marked = collectHostFinishedActivities();
+                            if (!marked.isEmpty()) {
+                                handleAffinityFinished(marked, token);
+                            } else {
+                                scheduleTopFinishCheck(token, true, 0);
+                            }
+                        } else if (Boolean.TRUE.equals(result) && "finishActivity".equals(n)) {
+                            final IBinder token = (a != null && a.length > 0 && a[0] instanceof IBinder)
+                                    ? (IBinder) a[0] : null;
+                            scheduleTopFinishCheck(token, false, 0);
                         }
                         return result;
                     }
@@ -10039,6 +10071,93 @@ public final class LaunchMain {
         sWrappedControllerDelegate = delegate;
         sWrappedControllerProxy = proxy;
         return proxy;
+    }
+
+    static boolean hostActivityFinished(IBinder token) throws Throwable {
+        if (token == null) return false;
+        Class<?> sm = Class.forName("android.os.ServiceManager");
+        Method get = sm.getDeclaredMethod("getService", String.class);
+        get.setAccessible(true);
+        IBinder launch = (IBinder) get.invoke(null, "acos.launch");
+        if (launch == null) return false;
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken("dev.acos.art.ILaunch");
+            data.writeStrongBinder(token);
+            if (!launch.transact(6, data, reply, 0)) return false;
+            reply.readException();
+            return reply.readInt() != 0;
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    static java.util.List<IBinder> collectHostFinishedActivities() {
+        java.util.List<IBinder> found = new java.util.ArrayList<IBinder>();
+        Object activities = sThread == null ? null : get(sThread, "mActivities");
+        if (!(activities instanceof java.util.Map)) return found;
+        try {
+            for (java.util.Map.Entry<?, ?> entry :
+                    ((java.util.Map<?, ?>) activities).entrySet()) {
+                Object key = entry.getKey();
+                if (!(key instanceof IBinder)) continue;
+                IBinder tkn = (IBinder) key;
+                if (sAffinityHandled.contains(tkn) || isRetired(tkn)) continue;
+                Object rec = entry.getValue();
+                Object activity = rec == null ? null : get(rec, "activity");
+                if (activity == null) continue;
+                if (Boolean.TRUE.equals(
+                        activity.getClass().getMethod("isDestroyed").invoke(activity))) {
+                    continue;
+                }
+                if (Boolean.TRUE.equals(get(activity, "mFinished"))
+                        || hostActivityFinished(tkn)) {
+                    found.add(tkn);
+                }
+            }
+        } catch (Throwable x) {
+            System.out.println("ACOSLAUNCH MARK affinity-scan-error " + x);
+        }
+        return found;
+    }
+
+    static void handleAffinityFinished(java.util.List<IBinder> tokens, IBinder trigger) {
+        final java.util.List<IBinder> ordered = new java.util.ArrayList<IBinder>(tokens);
+        java.util.Collections.sort(ordered, new java.util.Comparator<IBinder>() {
+            @Override
+            public int compare(IBinder left, IBinder right) {
+                return Integer.compare(activityLaunchRank(right), activityLaunchRank(left));
+            }
+        });
+        if (trigger != null && !ordered.contains(trigger)) ordered.add(0, trigger);
+        synchronized (sAffinityHandled) {
+            sAffinityHandled.addAll(ordered);
+        }
+        synchronized (sForegroundLock) {
+            for (IBinder tkn : ordered) {
+                Object activity = activityForToken(tkn);
+                if (activity != null && !Boolean.TRUE.equals(get(activity, "mFinished"))) {
+                    set(activity, "mFinished", Boolean.TRUE);
+                }
+            }
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    for (IBinder tkn : ordered) {
+                        runFinishSequence(tkn);
+                    }
+                } catch (Throwable x) {
+                    System.out.println("ACOSLAUNCH MARK affinity-finish-error " + x);
+                    x.printStackTrace(System.out);
+                }
+            }
+        }, "acos-affinity-finish");
+        t.setDaemon(true);
+        t.start();
     }
 
     static void scheduleTopFinishCheck(final IBinder token, final boolean scanAll, final int attempt) {
@@ -10063,7 +10182,8 @@ public final class LaunchMain {
     static void dispatchTopFinishes(final IBinder token, final boolean scanAll, final int attempt) {
         try {
             if (!scanAll && token != null) {
-                if (sLocallyWatchedFinishes.contains(token) || sTopFinishHandled.contains(token)) {
+                if (sLocallyWatchedFinishes.contains(token) || sTopFinishHandled.contains(token)
+                        || sAffinityHandled.contains(token)) {
                     return;
                 }
                 Object activity = activityForToken(token);
@@ -10095,7 +10215,8 @@ public final class LaunchMain {
                     if (!(key instanceof IBinder)) continue;
                     IBinder tkn = (IBinder) key;
                     if (sLocallyWatchedFinishes.contains(tkn)
-                            || sTopFinishHandled.contains(tkn)) {
+                            || sTopFinishHandled.contains(tkn)
+                            || sAffinityHandled.contains(tkn)) {
                         continue;
                     }
                     Object rec = entry.getValue();
@@ -10126,6 +10247,7 @@ public final class LaunchMain {
     }
 
     static void deliverTopFinishTransactions(final IBinder tkn) throws Throwable {
+        if (sAffinityHandled.contains(tkn)) return;
         if (!sTopFinishHandled.add(tkn)) return;
         if (sFinishPrevious.containsKey(tkn)) {
             // The local watcher timed out before this finish: run the same
@@ -10249,6 +10371,7 @@ public final class LaunchMain {
                         sLocallyWatchedFinishes.remove(token);
                         return;
                     }
+                    if (sAffinityHandled.contains(token)) return;
                     followHostOrder(token);
                     runFinishSequence(token);
                 } catch (Throwable x) {
@@ -10368,6 +10491,7 @@ public final class LaunchMain {
         }
         boolean owner;
         IBinder initialBelow = null;
+        IBinder resultCaller = null;
         synchronized (sForegroundLock) {
             if (!sRetiredTokens.add(token)) return;
             owner = sCurrentToken == token;
@@ -10377,11 +10501,16 @@ public final class LaunchMain {
             } else {
                 stage.schedule(token, "pause-finished");
                 initialBelow = firstLiveCandidateLocked(candidates, stage);
+                IBinder caller = sFinishResultCaller.get(token);
+                if (initialBelow != null && caller == initialBelow
+                        && !sAffinityHandled.contains(token)) {
+                    resultCaller = caller;
+                }
                 if (initialBelow == null) {
                     sCurrentToken = null;
                     stage.schedule(token, "stop");
                     stage.schedule(token, "destroy");
-                } else {
+                } else if (resultCaller == null) {
                     sPendingResumeTokens.add(initialBelow);
                 }
             }
@@ -10404,25 +10533,40 @@ public final class LaunchMain {
             while (System.currentTimeMillis() < pdl && stage.isResumed(token)) {
                 Thread.sleep(5);
             }
-            synchronized (sForegroundLock) {
-                owner = sCurrentToken == token;
-                if (owner) {
-                    resumedBelow = firstLiveCandidateLocked(candidates, stage);
-                    if (resumedBelow != null) {
-                        stage.schedule(resumedBelow, "resume");
-                        sCurrentToken = resumedBelow;
-                    } else {
-                        sCurrentToken = null;
+            if (resultCaller != null) {
+                long rdl = System.currentTimeMillis() + 5000;
+                while (System.currentTimeMillis() < rdl && currentToken() == token
+                        && !isRetired(resultCaller) && !stage.isResumed(resultCaller)) {
+                    Thread.sleep(5);
+                }
+                synchronized (sForegroundLock) {
+                    if (sCurrentToken == token) sCurrentToken = resultCaller;
+                }
+            } else {
+                synchronized (sForegroundLock) {
+                    owner = sCurrentToken == token;
+                    if (owner) {
+                        resumedBelow = firstLiveCandidateLocked(candidates, stage);
+                        if (resumedBelow != null) {
+                            stage.schedule(resumedBelow, "resume");
+                            sCurrentToken = resumedBelow;
+                        } else {
+                            sCurrentToken = null;
+                        }
                     }
                 }
             }
         } finally {
             synchronized (sForegroundLock) {
-                sPendingResumeTokens.remove(initialBelow);
+                if (initialBelow != null) sPendingResumeTokens.remove(initialBelow);
             }
         }
         String order = "Pause(finished)->";
-        if (owner && resumedBelow != null) {
+        if (resultCaller != null) {
+            order += "Result(caller)->";
+            System.out.println("ACOSLAUNCH MARK activity-result-handoff token="
+                    + tokenName(token) + " caller=" + tokenName(resultCaller));
+        } else if (owner && resumedBelow != null) {
             order += "Resume(previous)->";
             System.out.println("ACOSLAUNCH MARK activity-resumed-after-finish token="
                     + tokenName(resumedBelow));
@@ -10438,7 +10582,8 @@ public final class LaunchMain {
             stage.schedule(token, "destroy");
         }
         System.out.println("ACOSLAUNCH MARK activity-destroyed-after-finish token="
-                + tokenName(token) + " below=" + tokenName(resumedBelow)
+                + tokenName(token) + " below="
+                + tokenName(resultCaller != null ? resultCaller : resumedBelow)
                 + " order=" + order + "Stop->Destroy" + (owner ? "" : " (superseded)"));
         System.out.flush();
     }

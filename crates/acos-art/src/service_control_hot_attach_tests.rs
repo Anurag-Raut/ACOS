@@ -1253,6 +1253,71 @@ public final class ConcurrentRecordDriver {
     /// The real launch and finish handoff of `LaunchMain`, with a fake
     /// `ActivityThread` behind `LifecycleStage`.
     #[test]
+    fn launch_main_adopts_host_foreground_only_when_chain_starts_at_token() {
+        let Some((run, stdout, stderr)) = run_launch_main_driver(
+            "HostChainAdoptDriver",
+            r#"package dev.acos.art;
+import android.os.IBinder;
+import java.io.FileOutputStream;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+public final class HostChainAdoptDriver {
+    static IBinder binder(final String name) {
+        return (IBinder) Proxy.newProxyInstance(IBinder.class.getClassLoader(),
+                new Class<?>[]{IBinder.class}, new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method m, Object[] args) {
+                        switch (m.getName()) {
+                            case "toString": return name;
+                            case "equals": return proxy == args[0];
+                            case "hashCode": return System.identityHashCode(proxy);
+                            default: return null;
+                        }
+                    }
+                });
+    }
+
+    public static void main(String[] args) throws Throwable {
+        IBinder main = binder("Main");
+        IBinder tutorial = binder("Tutorial");
+        List<IBinder> chain = new ArrayList<IBinder>(Arrays.asList(tutorial));
+        if (LaunchMain.hostChainStartsAt(main, chain)) {
+            throw new AssertionError("finished Main accepted chain of Tutorial");
+        }
+        if (!LaunchMain.hostChainStartsAt(tutorial, chain)) {
+            throw new AssertionError("live Tutorial rejected its own chain");
+        }
+        if (!LaunchMain.hostChainStartsAt(tutorial,
+                Arrays.asList(tutorial, main))) {
+            throw new AssertionError("live Tutorial rejected its chain with below");
+        }
+        if (LaunchMain.hostChainStartsAt(main, new ArrayList<IBinder>())) {
+            throw new AssertionError("empty chain accepted");
+        }
+        try (FileOutputStream fo = new FileOutputStream(args[0]);
+             FileOutputStream fe = new FileOutputStream(args[1])) {
+            fo.write("ok\n".getBytes("UTF-8"));
+        }
+    }
+}
+"#,
+        ) else {
+            return;
+        };
+        assert!(
+            run.status.success(),
+            "HostChainAdoptDriver failed:\nstdout={stdout}\nstderr={stderr}\nproc_err={}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(stdout, "ok\n");
+    }
+
+    #[test]
     fn launch_main_finish_handoff_never_overwrites_a_newer_foreground() {
         let Some((run, stdout, stderr)) = run_launch_main_driver(
             "FinishHandoffDriver",

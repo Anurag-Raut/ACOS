@@ -24,5 +24,19 @@
         <activity
             android:name=".HomeActivity"
             android:exported="false" />
+        <activity
+            android:name=".CoveredActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ResultActivity"
+            android:exported="false" />
+        <activity
+            android:name=".AffinityActivity"
+            android:exported="false"
+            android:taskAffinity="dev.acos.fixtures.finishstart.affinity" />
+        <activity
+            android:name=".AffinityChildActivity"
+            android:exported="false"
+            android:taskAffinity="dev.acos.fixtures.finishstart.affinity" />
     </application>
 </manifest>

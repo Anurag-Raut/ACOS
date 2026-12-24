@@ -1,0 +1,29 @@
+version: 1
+name: finish-covered-state-wrong
+description: >-
+  NEGATIVE: the stopped Splash Activity is covered and not visible, so expecting
+  its title while Covered is on top must fail with ELEMENT_OFFSCREEN.
+app: fixtures/build/apps/finish-start.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ELEMENT_OFFSCREEN}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.finishstart/.SplashActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: cover}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: cover}
+  - wait_for:
+      selector: {id: covered_title}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: title}
+      text: {exact: Splash}

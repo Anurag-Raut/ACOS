@@ -9,4 +9,13 @@
     <string name="home">Home</string>
     <string name="stack">Stack</string>
     <string name="next">Next</string>
+    <string name="cover">Cover</string>
+    <string name="covered">Covered</string>
+    <string name="result">Result</string>
+    <string name="result_done">Result Done</string>
+    <string name="affinity">Affinity</string>
+    <string name="affinity_child">Affinity Child</string>
+    <string name="affinity_next">Affinity Next</string>
+    <string name="finish_affinity">Finish Affinity</string>
+    <string name="counter">counter=0</string>
 </resources>

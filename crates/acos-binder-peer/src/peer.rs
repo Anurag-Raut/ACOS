@@ -127,6 +127,9 @@ pub const LAUNCH_MINT_TOKEN: u32 = 4;
 /// itself, or the foreground one finished. The reply lists the live activities of
 /// the process, top first ([`acos_services::atms::AtmsState::foreground_chain`]).
 pub const LAUNCH_FOREGROUND_CHAIN: u32 = 5;
+/// `acos.launch` transaction: whether the host recorded the activity token as
+/// finished.
+pub const LAUNCH_ACTIVITY_FINISHED: u32 = 6;
 /// `IApplicationThread.scheduleTransaction` transaction code (API 34).
 pub const SCHEDULE_TRANSACTION_CODE: u32 = 54;
 
@@ -2532,6 +2535,28 @@ impl Peer {
             for token in chain {
                 reply.write_strong_binder(BinderId(token));
             }
+            let exported = self.export_for_process(tag, &reply);
+            return frame_from_parcel(F_RSP, frame, &exported);
+        }
+        if frame.code == LAUNCH_ACTIVITY_FINISHED {
+            let parsed = data
+                .enforce_interface("dev.acos.art.ILaunch")
+                .and_then(|()| data.read_strong_binder());
+            let token = match parsed {
+                Ok(token) => token,
+                Err(err) => {
+                    let err: ServiceError = err.into();
+                    self.record_error(frame, &mut data, &err);
+                    return self.error_reply(frame, &err);
+                }
+            };
+            let finished = self
+                .atms_service_mut()
+                .map(|atms| atms.is_activity_finished(token.map_or(0, |token| token.0)))
+                .unwrap_or(false);
+            let mut reply = Parcel::new();
+            exception::write_no_exception(&mut reply);
+            reply.write_bool(finished);
             let exported = self.export_for_process(tag, &reply);
             return frame_from_parcel(F_RSP, frame, &exported);
         }
