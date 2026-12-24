@@ -168,6 +168,56 @@ check "a failed strip leaves no staging directory" \
     test -z "$(find "$WORK/slim" -maxdepth 1 -name '.acos-strip.*')"
 check "originals are still untouched" originals_unchanged
 
+# A failure after strip cleans the strip directory and the staged install.
+mv "$APPS/com.android.systemui.apk" "$WORK/systemui.saved"
+refuses "post-strip failure" "missing system-app APKs" \
+    run_install "$WORK/slim" --strip --force
+mv "$WORK/systemui.saved" "$APPS/com.android.systemui.apk"
+check "a post-strip failure keeps the old install" test "$(sha "$DEST/bin/acos")" = "$installed_before"
+check "a post-strip failure leaves no strip directory" \
+    test -z "$(find "$WORK/slim" -maxdepth 1 -name '.acos-strip.*')"
+check "a post-strip failure leaves no staging tree" \
+    test -z "$(find "$DEST/.." -maxdepth 1 -name '.0.0.1.staging.*')"
+
+# SIGINT during the fallback swap (mv without --exchange) restores the old install.
+mkdir "$WORK/cutbin"
+REAL_MV=$(command -v mv)
+cat >"$WORK/cutbin/mv" <<MV
+#!/bin/sh
+for arg in "\$@"; do
+    [ "\$arg" = "--exchange" ] && exit 1
+done
+case " \$* " in
+    *".0.0.1.staging."*)
+        if [ -n "\${FAKE_MV_INT:-}" ]; then
+            kill -INT "\$PPID" 2>/dev/null || true
+            exit 1
+        fi
+        ;;
+esac
+exec "$REAL_MV" "\$@"
+MV
+chmod +x "$WORK/cutbin/mv"
+printf 'old install marker\n' >"$DEST/marker"
+set +e
+env PATH="$WORK/cutbin:$PATH" FAKE_MV_INT=1 ACOS_NET_PASTA=/nonexistent \
+    "$REPO/tools/release/install.sh" --prefix "$WORK/slim" --from-target "$TARGET" \
+    --strip --force >"$WORK/out" 2>&1
+cut_rc=$?
+set -e
+check "SIGINT during the fallback swap exits non-zero" test "$cut_rc" -ne 0
+check "SIGINT during the fallback swap keeps the old install" \
+    test "$(cat "$DEST/marker")" = "old install marker"
+check "SIGINT during the fallback swap keeps the old binary" \
+    test "$(sha "$DEST/bin/acos")" = "$installed_before"
+check "SIGINT during the fallback swap leaves no previous directory" \
+    test -z "$(find "$DEST/.." -maxdepth 1 -name '.0.0.1.previous.*')"
+check "SIGINT during the fallback swap leaves no staging tree" \
+    test -z "$(find "$DEST/.." -maxdepth 1 -name '.0.0.1.staging.*')"
+check "SIGINT during the fallback swap leaves no strip directory" \
+    test -z "$(find "$WORK/slim" -maxdepth 1 -name '.acos-strip.*')"
+rm -f "$DEST/marker"
+
 # A build that replaces a binary after the first hash: hash, archive and
 # installed copy still describe one binary.
 cp -r "$TARGET" "$WORK/racing"
