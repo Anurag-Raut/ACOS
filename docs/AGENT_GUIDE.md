@@ -635,6 +635,7 @@ Notes that save a run:
   default route is the frozen Rust VM, which verifies far less. The **MCP**
   session tools are not like that: they run real ART by default (see Limits).
   Use `--engine art` on the CLI for anything you intend to trust.
+* `--stable-for <seconds>` / `acos_launch {stable_for_ms}` waits after the first frame and fails `APP_CRASHED` if the app dies in that window (off by default); check `acos session status` again before you report a pass.
 * `--service id[:profile][,config]` attaches a service module to the session
   (repeatable; `core` is always attached first at `real`). It needs a session
   host, so use `--engine art` (or `--keep`); the bare in-process Rust VM has no
@@ -1907,7 +1908,7 @@ Rules and lifecycle guarantees:
 | `PLACEHOLDER_CONTENT` | the window exists but the app's own content never mounted (a bare skeleton tree **and** no frame movement: `frame.placeholder: true`, unchanged `frame_number`/`frame_seq`, identical pixels, after the whole `ACOS_ART_FIRST_FRAME_MS` budget) | read `error.details.log_hint` (one quoted log line) and `error.details` (`nodes`, `traversals`, `waited_ms`, `budget_ms`, `frames_advanced`, `pixels_changed`); then run `acos_inspect` and look at `native_lib_check.warnings` (`NATIVE_LIB_MISSING`) — a missing `lib/<abi>/*.so` is a common **hint**, not a proven cause. A longer timeout cannot help (the budget was already spent). Not a pass, and not an app verdict until the library or the JS bundle is fixed |
 | `JS_ERROR` | the React Native app threw (redbox / LogBox) | read `details.js_error` (name, message, frames, component_stack); frames are source positions when `symbolicated` is true, otherwise `symbolication_reason` says why. Fix the JS, reload, then `assert_js_error: {none: true, since_previous_step: true}` |
 | `BUNDLE_UNREACHABLE` | the debug app never got its JS bundle (Metro down, port not opted in, app pointed at `10.0.2.2`) — no app code ran | not a JS bug: start Metro, open its port (`acos_net {action: "hostport", port: 8081}`, the `adb reverse` equivalent), point the app at `localhost:PORT` (`debug_http_host`). `details.bundle_unreachable` has `url` and the low-level `error` |
-| `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class, message and top stack lines inline), `details.crash` (`exception`, `message`, `stack`, `root_cause`) and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
+| `APP_CRASHED`, `APP_NOT_RESPONDING`, `JAVA_EXCEPTION` | the app crashed or hung | read `error.message` (exception class and message), one copy of the stack in `details.crash` (`exception`, `message`, `stack`, `root_cause`), `details.session_exit_path` for the full exit record, and `acos_logs` (`live: false` with the persisted logcat and `crash` after death); fix the app. A crash during `wait_for` fails fast as `APP_CRASHED`, never as a timeout |
 | `APK_*`, `AXML_MALFORMED`, `ARSC_MALFORMED`, `DEX_*`, `ELF_MALFORMED`, `NATIVE_*` | the build artifact is broken | rebuild/re-sign/repackage, then `acos inspect` again. Not an app verdict |
 | `UNSUPPORTED_ABI` | the APK ships native code but no `lib/x86_64/` | rebuild with the x86_64 ABI, or run the pure-Java path |
 | `SYSTEM_APK_MISSING` | a `real` service module's declared system app APK (`com.android.permissioncontroller`, `com.android.webview`) is not staged | read `details.module`/`package`/`missing_apk`/`staging`, stage that APK or point the module config/env at a built APK, then relaunch. Refused before any guest starts, never a fake success |
@@ -2259,6 +2260,12 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
 
 * **Service modules are opt-in and honest.** A session attaches `core` (the
   service table every app needs) plus whatever `services:`/`--service` names.
+  `system.permissions` accepts only the config keys `grant`, `deny`,
+  `deny_never_ask_again` (arrays of permission names), `system_ui`
+  (`"dialogs"` or `"off"`) and `apk`; an unknown key is refused with
+  `INVALID_ARGUMENT` naming the accepted keys. Its control ops are `grant
+  {permission}`, `deny {permission, never_ask_again?}`, `revoke {permission}`
+  and `state`.
   Launch auto-attaches `system.permissions` (`real`) when the APK manifest
   declares a dangerous permission, `webview` (`real`) when the manifest
   declares `android.software.webview` or its DEX references WebView, and

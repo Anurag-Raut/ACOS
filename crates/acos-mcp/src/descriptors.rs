@@ -595,6 +595,10 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
                     "description": "Compact-screen page cursor from a previous reply's `tree_next_cursor`."
                 },
                 "timeout_ms": {"type": "integer", "minimum": 1, "description": "Wall-clock ceiling for the launch (defaults to the server call budget)."},
+                "stable_for_ms": {
+                    "type": "integer", "minimum": 0, "maximum": 600000,
+                    "description": "Wait this many milliseconds after the first frame before returning the launch pass; if the app process dies in the window the reply is the normal APP_CRASHED failure. 0 or omitted adds no wait. ART engine only."
+                },
                 "replace": {
                     "type": "boolean",
                     "description": "E3: on a live session with the same APK, restart the guest \

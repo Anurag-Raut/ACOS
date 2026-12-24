@@ -2515,6 +2515,7 @@ pub(crate) fn launch_session(
         crate::session_data::create_dir_nofollow(&app_data, &extra.package)?;
     }
     fs::create_dir_all(&out)?;
+    let _ = fs::remove_file(out.join("unsupported.jsonl"));
     let out_dir = open_out_dir_nofollow(&out)?;
     // W43: a full scratch disk is a host condition and a structured, retryable
     // refusal *before* any guest starts (the 2026-11-12 03:23Z ENOSPC window
@@ -2682,7 +2683,7 @@ pub(crate) fn launch_session(
     // a second. One pipe, no idle timer.
     let delivery_wake = Arc::new(acos_services::DeliveryWake::new().map_err(Error::Io)?);
     let peer_wake_fd = delivery_wake.read_fd();
-    let unsupported_log = staging.join("unsupported.jsonl");
+    let unsupported_log = out.join("unsupported.jsonl");
     let (tx, rx) = mpsc::channel::<PeerSummary>();
     // The peer sleeps in `poll(2)` until a guest frame or the earliest module
     // deadline; this pipe is how the launcher's stop reaches that sleep.

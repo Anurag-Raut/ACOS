@@ -370,6 +370,7 @@ pub struct ArtSession {
     /// v0.6.1: capability prompts emitted during the most recent input command
     /// (empty on normal steps; copied verbatim from the launcher reply).
     last_capability_prompts: Vec<serde_json::Value>,
+    unsupported_markers: Vec<serde_json::Value>,
     /// HUMANVIEW1: highest `event_time` already processed by `panel_touch` on
     /// this session. Because `acos serve` handles each Unix socket connection
     /// on its own thread behind `HeldArtSession::session`, a compensating
@@ -2216,6 +2217,7 @@ impl ArtSession {
         for stale in [
             crate::failure::session_exit_path(artifacts),
             out.join("logd-final.jsonl"),
+            out.join("unsupported.jsonl"),
             artifacts.join("logs").join("logcat.txt"),
         ] {
             match std::fs::remove_file(&stale) {
@@ -2780,6 +2782,7 @@ impl ArtSession {
             last_phase: None,
             last_input_settle: None,
             last_capability_prompts: Vec::new(),
+            unsupported_markers: Vec::new(),
             last_panel_touch_event_time: None,
             last_panel_key_event_time: None,
             next_req_id: 1,
@@ -3760,9 +3763,42 @@ impl ArtSession {
     }
 
     /// The display density (dpi).
-    #[allow(dead_code)]
     pub const fn density(&self) -> u32 {
         self.density
+    }
+
+    pub fn artifacts_dir(&self) -> &Path {
+        &self.artifacts
+    }
+
+    pub fn unsupported_calls(&self) -> Vec<serde_json::Value> {
+        let mut calls = Vec::new();
+        if let Ok(text) =
+            std::fs::read_to_string(self.artifacts.join("art-frames").join("unsupported.jsonl"))
+        {
+            for line in text.lines() {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                if value.get("method").is_some() || value.get("call").is_some() {
+                    calls.push(value);
+                }
+            }
+        }
+        if calls.is_empty() {
+            if let Some(doc) = crate::failure::read_session_exit(&self.artifacts) {
+                if let Some(items) = doc.get("unsupported_apis").and_then(serde_json::Value::as_array)
+                {
+                    calls.extend(items.iter().cloned());
+                }
+            }
+        }
+        for marker in &self.unsupported_markers {
+            if !calls.iter().any(|call| call == marker) {
+                calls.push(marker.clone());
+            }
+        }
+        calls
     }
 
     /// Human-readable app label from the APK manifest/resources, if any.
@@ -4050,7 +4086,13 @@ impl ArtSession {
     fn stderr_tail(&self) -> String {
         let tail = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
         let bytes: Vec<u8> = tail.iter().copied().collect();
-        String::from_utf8_lossy(&bytes).trim().to_string()
+        let text = String::from_utf8_lossy(&bytes);
+        text.lines()
+            .map(crate::failure::redact_crash_stack_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string()
     }
 
     fn read_line(&mut self, timeout: Duration, context: &str) -> Result<String, BackendError> {
@@ -4092,10 +4134,11 @@ impl ArtSession {
     /// evidence (W53): a SIGKILLed launcher is `GUEST_EXITED` with
     /// `details.session_exit.guest_signal`, never `INTERNAL`.
     fn session_lost_mut(&mut self, context: &str, detail: &str) -> BackendError {
-        if let Some((code, facts)) = crate::failure::classify_session_exit(&self.artifacts) {
+        if let Some((code, mut facts)) = crate::failure::classify_session_exit(&self.artifacts) {
             let summary = (code == ErrorCode::AppCrashed)
-                .then(|| crate::failure::crash_summary(&facts))
+                .then(|| crate::failure::crash_headline(&facts))
                 .flatten();
+            let crash = crate::failure::crash_record_for_details(&facts);
             let text = match summary {
                 Some(summary) => format!(
                     "{context}: {detail} ({}: {summary}; classified from {}); stderr tail: {}",
@@ -4109,8 +4152,9 @@ impl ArtSession {
                     self.stderr_tail()
                 ),
             };
+            crate::failure::strip_duplicate_crash_stacks(&mut facts);
             let mut details = serde_json::json!({"session_exit": facts});
-            if let Some(crash) = crate::failure::crash_record(&details["session_exit"]) {
+            if let Some(crash) = crash {
                 details["crash"] = crash;
             }
             return BackendError::Protocol {
@@ -4318,6 +4362,13 @@ impl ArtSession {
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("acos-art session command failed");
+            if code == "UNSUPPORTED_ANDROID_API" {
+                if let Some(marker) = reply.get("unsupported").filter(|v| v.is_object()) {
+                    if !self.unsupported_markers.iter().any(|seen| seen == marker) {
+                        self.unsupported_markers.push(marker.clone());
+                    }
+                }
+            }
             let mut error =
                 crate::failure::art_error_with_reply(code, message, &artifacts, Some(&reply));
             if let Some(object) = error.details.as_mut().and_then(|d| d.as_object_mut()) {

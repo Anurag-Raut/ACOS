@@ -1242,8 +1242,9 @@
         });
         unsettled["first_frame"]["settled"] = json!(false);
         lean_launch_result(&mut unsettled, false);
-        assert_eq!(unsettled["modules"].as_array().unwrap().len(), 32);
-        assert!(unsettled.get("modules_off").is_none());
+        assert_eq!(unsettled["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(unsettled["modules_off"], json!(31));
+        assert_eq!(unsettled["modules_total"], json!(32));
         assert!(unsettled.get("boot_image").is_some());
         assert!(unsettled.get("evidence").is_some());
         assert!(unsettled["settle"]["meaning"].is_string());
@@ -1257,8 +1258,9 @@
         placeholder["first_frame"]["placeholder"] = json!(true);
         placeholder["settle"]["settled"] = json!(true);
         lean_launch_result(&mut placeholder, false);
-        assert_eq!(placeholder["modules"].as_array().unwrap().len(), 32);
-        assert!(placeholder.get("modules_off").is_none());
+        assert_eq!(placeholder["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(placeholder["modules_off"], json!(31));
+        assert_eq!(placeholder["modules_total"], json!(32));
         assert!(placeholder.get("boot_image").is_some());
         assert!(placeholder["first_frame"]["placeholder"].is_boolean());
         assert!(placeholder["settle"]["meaning"].is_string());
@@ -2962,6 +2964,74 @@
     }
 
     #[test]
+    fn dead_guest_allows_a_different_apk_in_the_same_session_id() {
+        use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
+
+        let dir = fb2_scratch("serve-launch-dead-different-apk");
+        let script = fake_art_binary(&dir);
+        let apk_a = dir.join("first.apk");
+        let apk_b = dir.join("second.apk");
+        std::fs::write(&apk_a, b"not-a-real-apk-a").unwrap();
+        std::fs::write(&apk_b, b"not-a-real-apk-b").unwrap();
+        let _art_bin = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let engine = test_serve_engine(dir.join("art-sessions"));
+        let ctx = test_call_ctx(&dir);
+        let base = json!({"request_id": "r1", "session_id": "s_switch"});
+
+        let first = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk_a, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert!(first.ok(), "{first:?}");
+
+        let live_refusal = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk_b, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert_eq!(
+            live_refusal.error().unwrap().code,
+            ErrorCode::InvalidArgument,
+            "{live_refusal:?}"
+        );
+        let message = &live_refusal.error().unwrap().message;
+        assert!(message.contains("acos session destroy"), "{message}");
+        assert_eq!(
+            live_refusal.error().unwrap().hint.as_str().contains("acos session destroy"),
+            true
+        );
+        assert_eq!(
+            engine.held("s_switch").expect("held").apk,
+            std::fs::canonicalize(&apk_a).unwrap()
+        );
+
+        let held = engine.held("s_switch").expect("held");
+        held.session.lock().unwrap().close().expect("close old guest");
+
+        let replaced = engine.call(
+            "acos_launch",
+            &json!({"base": base, "apk": apk_b, "settle": "fast", "pixels": false}),
+            &ctx,
+        );
+        assert!(replaced.ok(), "{replaced:?}");
+        let result = replaced.result().unwrap();
+        assert_eq!(
+            result["replaced_guest"]["previous_apk"],
+            json!(std::fs::canonicalize(&apk_a).unwrap().display().to_string()),
+            "{result}"
+        );
+        assert_eq!(
+            engine.held("s_switch").expect("held").apk,
+            std::fs::canonicalize(&apk_b).unwrap()
+        );
+        engine.held("s_switch").unwrap().session.lock().unwrap().close().expect("close");
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn live_relaunch_is_honest_and_replace_restarts_the_task() {
         use crate::engine::art::tests::{art_bin_env_lock, fake_art_binary};
 
@@ -4292,6 +4362,80 @@ done
         assert_eq!(frame_same["same_as_previous"], json!(true), "{frame_same}");
 
         let _ = session.close();
+        std::env::remove_var("ACOS_ART_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_reports_display_artifacts_and_unsupported_calls() {
+        use crate::engine::art::tests::art_bin_env_lock;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fb2_scratch("serve-status-unsupported");
+        let script = dir.join("fake-status-art.sh");
+        let body = r#"#!/bin/sh
+echo '{"ok":true,"cmd":"ready","package":"dev.test","activity":"dev.test/.Main","width":1125,"height":2436,"density":480}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"cmd":"key"'*)
+      echo '{"ok":false,"cmd":"key","code":"UNSUPPORTED_ANDROID_API","error":"refused","unsupported":{"code":"UNSUPPORTED_ANDROID_API","call":"android.view.Fake#refuse","detail":"not implemented"}}'
+      ;;
+    *'"cmd":"close"'*)
+      echo '{"ok":true,"cmd":"close"}'
+      exit 0
+      ;;
+    *)
+      echo '{"ok":false,"code":"BAD_REQUEST","error":"unexpected"}'
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let apk = dir.join("fake.apk");
+        std::fs::write(&apk, b"not-a-real-apk").unwrap();
+        let _guard = art_bin_env_lock();
+        std::env::set_var("ACOS_ART_BIN", &script);
+
+        let mut fresh = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let initial = status_value(&fresh);
+        assert_eq!(initial["unsupported"], json!([]), "{initial}");
+        assert_eq!(
+            initial["display"],
+            json!({"width": 1125, "height": 2436, "density": 480}),
+            "{initial}"
+        );
+        assert_eq!(
+            initial["artifacts_dir"],
+            json!(std::fs::canonicalize(&dir).unwrap().display().to_string()),
+            "{initial}"
+        );
+        fresh.close().expect("close");
+
+        let mut session = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let error = session.key("back").expect_err("unsupported key must fail");
+        assert_eq!(error.code(), ErrorCode::UnsupportedAndroidApi);
+        let status = status_value(&session);
+        let calls = status["unsupported"].as_array().expect("unsupported array");
+        assert_eq!(calls.len(), 1, "{status}");
+        assert_eq!(calls[0]["call"], json!("android.view.Fake#refuse"));
+        session.close().expect("close");
+
+        std::env::set_var("ACOS_ART_BIN", &script);
+        let mut with_log = ArtSession::start(&apk, &dir).expect("fake session starts");
+        let log = dir.join("art-frames").join("unsupported.jsonl");
+        std::fs::write(
+            &log,
+            "{\"kind\":\"UNSUPPORTED_ANDROID_API\",\"descriptor\":\"android.os.IFake\",\"code\":7,\"method\":\"refuse\",\"error\":\"UNSUPPORTED_ANDROID_API\",\"message\":\"not implemented\"}\n",
+        )
+        .unwrap();
+        let status = status_value(&with_log);
+        assert_eq!(status["unsupported"][0]["method"], json!("refuse"), "{status}");
+        assert!(with_log.key("back").is_err());
+        let status = status_value(&with_log);
+        assert_eq!(status["unsupported"].as_array().unwrap().len(), 2, "{status}");
+        with_log.close().expect("close");
         std::env::remove_var("ACOS_ART_BIN");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3433,7 +3433,13 @@ mod engine_tests {
         // A Rust VM backend exists in this test on purpose: the ART path must
         // never touch it, not even when a step is unsupported.
         let _native_route = EngineBackend::native(Box::new(probe));
-        let req = request("scenarios/v2-art-type-unsupported.yaml", &dir);
+        let pinned = std::fs::read_to_string(repo().join("scenarios/v2-art-type-unsupported.yaml"))
+            .expect("scenario");
+        let head = pinned.split("expectation:").next().expect("head");
+        let tail = &pinned[pinned.find("budgets:").expect("budgets")..];
+        let scenario = dir.with_extension("yaml");
+        std::fs::write(&scenario, format!("{head}expectation: pass\n{tail}")).expect("copy");
+        let req = request(&scenario.display().to_string(), &dir);
         let envelope = acos_verify::verify(&req, &mut backend);
         assert_eq!(
             probe_calls.load(Ordering::SeqCst),

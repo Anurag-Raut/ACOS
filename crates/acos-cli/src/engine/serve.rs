@@ -1197,6 +1197,20 @@ impl ServeEngine {
             }
         };
         let idle_kill_requested = idle_kill_seconds.is_some();
+        let stable_for_ms = match stable_for_arg(args) {
+            Ok(ms) => ms,
+            Err(value) => {
+                return art_failure(
+                    request_id,
+                    Some(id),
+                    trust,
+                    ErrorCode::InvalidArgument,
+                    "stable_for_ms must be an integer in 0..=600000 (0 or absent adds no                          wait)"
+                        .to_string(),
+                    json!({"field": "stable_for_ms", "value": value}),
+                )
+            }
+        };
         // LAUNCHEXTRAS: `intent_action`, `data` and typed `extras` are
         // launch-time like `animations`/`extra_apks`. A `parcelable` extra is
         // refused by name here, before a guest exists (the encoder cannot send
@@ -1232,29 +1246,60 @@ impl ServeEngine {
         // is discarded and a fresh guest replaces it below; the reply says so.
         let mut replaced_guest: Option<Value> = None;
         if let Some(held) = self.held(id) {
-            if held.apk != apk {
-                return with_hint(
-                    art_failure(
-                        request_id,
-                        Some(id),
-                        held.trust,
-                        ErrorCode::InvalidArgument,
-                        format!(
-                            "session `{id}` already runs {}; it cannot switch to {}",
-                            held.apk.display(),
-                            apk.display()
-                        ),
-                        json!({
-                            "held_apk": held.apk.display().to_string(),
-                            "requested_apk": apk.display().to_string(),
-                        }),
-                    ),
-                    "One serve session is one ART guest. Call acos_destroy for this session id, \
-                     then acos_launch the other APK.",
-                );
-            }
             let dead = {
                 let mut session = held.session.lock().unwrap_or_else(|e| e.into_inner());
+                let exit = session.liveness();
+                if let Some(exit) = exit {
+                    let discarded = session.invalidate_frame();
+                    let classified = crate::failure::classify_session_exit(&held.artifacts)
+                        .or_else(|| {
+                            exit.exit_code.or(exit.signal).and_then(|_| {
+                                crate::failure::classify_child_exit(exit_status(&exit))
+                            })
+                        });
+                    let mut details = json!({
+                        "guest_exit": exit.to_json(),
+                        "session_exit": classified.map(|(code, facts)| json!({
+                            "code": code.as_str(),
+                            "facts": facts,
+                        })),
+                        "discarded_frame": discarded.map(|(seq, md5, at)| json!({
+                            "frame_seq": seq,
+                            "md5": md5,
+                            "captured_at": at,
+                            "served": false,
+                        })),
+                    });
+                    if held.apk != apk {
+                        details["previous_apk"] = json!(held.apk.display().to_string());
+                        details["replaced_by_apk"] = json!(apk.display().to_string());
+                    }
+                    Some(details)
+                } else {
+                if held.apk != apk {
+                    return with_hint(
+                        art_failure(
+                            request_id,
+                            Some(id),
+                            held.trust,
+                            ErrorCode::InvalidArgument,
+                            format!(
+                                "session `{id}` already runs {} and a live guest cannot switch to {}; \
+                                 run `acos session destroy {id}` before launching another APK",
+                                held.apk.display(),
+                                apk.display()
+                            ),
+                            json!({
+                                "held_apk": held.apk.display().to_string(),
+                                "requested_apk": apk.display().to_string(),
+                            }),
+                        ),
+                        &format!(
+                            "One live serve session is one ART guest. Run `acos session destroy {id}` \
+                             (MCP `acos_destroy`), then launch the other APK."
+                        ),
+                    );
+                }
                 // P12: animations are launch-time. A relaunch of a live session
                 // cannot silently change them.
                 if args.get("animations").is_some() && session.animations() != animations {
@@ -1404,28 +1449,8 @@ impl ServeEngine {
                     );
                 }
                 session.set_settle_timeout(settle_timeout_ms);
-                session.liveness().map(|exit| {
-                    let discarded = session.invalidate_frame();
-                    let classified = crate::failure::classify_session_exit(&held.artifacts)
-                        .or_else(|| {
-                            exit.exit_code.or(exit.signal).and_then(|_| {
-                                crate::failure::classify_child_exit(exit_status(&exit))
-                            })
-                        });
-                    json!({
-                        "guest_exit": exit.to_json(),
-                        "session_exit": classified.map(|(code, facts)| json!({
-                            "code": code.as_str(),
-                            "facts": facts,
-                        })),
-                        "discarded_frame": discarded.map(|(seq, md5, at)| json!({
-                            "frame_seq": seq,
-                            "md5": md5,
-                            "captured_at": at,
-                            "served": false,
-                        })),
-                    })
-                })
+                None
+                }
             };
             match dead {
                 None => {
@@ -1463,20 +1488,32 @@ impl ServeEngine {
                             return art_error(request_id, Some(id), held.trust, &error);
                         }
                         return match session.ensure_bound_tree() {
-                            Ok(tree) => launch_reply(
-                                request_id,
-                                id,
-                                &held,
-                                &mut session,
-                                &tree,
-                                true,
-                                false,
-                                true,
-                                task_finished,
-                                None,
-                                verb_started,
-                                args,
-                            ),
+                            Ok(tree) => {
+                                if let Some(exit) = wait_stable_for(&mut session, stable_for_ms) {
+                                    return guest_exit_envelope(
+                                        request_id,
+                                        id,
+                                        &held,
+                                        &mut session,
+                                        "acos_launch",
+                                        &exit,
+                                    );
+                                }
+                                launch_reply(
+                                    request_id,
+                                    id,
+                                    &held,
+                                    &mut session,
+                                    &tree,
+                                    true,
+                                    false,
+                                    true,
+                                    task_finished,
+                                    None,
+                                    verb_started,
+                                    args,
+                                )
+                            }
                             Err(error) => art_error(request_id, Some(id), held.trust, &error),
                         };
                     }
@@ -1497,32 +1534,48 @@ impl ServeEngine {
                     }
                     self.publish_live(id, &held, &session);
                     return match session.ensure_launch_tree(settle, pixels) {
-                        Ok(tree) => launch_reply(
-                            request_id,
-                            id,
-                            &held,
-                            &mut session,
-                            &tree,
-                            false,
-                            true,
-                            false,
-                            false,
-                            None,
-                            verb_started,
-                            args,
-                        ),
+                        Ok(tree) => {
+                            if let Some(exit) = wait_stable_for(&mut session, stable_for_ms) {
+                                return guest_exit_envelope(
+                                    request_id,
+                                    id,
+                                    &held,
+                                    &mut session,
+                                    "acos_launch",
+                                    &exit,
+                                );
+                            }
+                            launch_reply(
+                                request_id,
+                                id,
+                                &held,
+                                &mut session,
+                                &tree,
+                                false,
+                                true,
+                                false,
+                                false,
+                                None,
+                                verb_started,
+                                args,
+                            )
+                        }
                         Err(error) => art_error(request_id, Some(id), held.trust, &error),
                     };
                 }
                 Some(details) => {
                     // Dead: drop the held session (dropping closes and reaps the
-                    // process group) and start a fresh guest for the same APK.
+                    // process group) and start a fresh guest for the APK.
+                    let different_apk = held.apk != apk;
                     self.art
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(id);
                     let mut session = held.session.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = session.teardown();
+                    if different_apk {
+                        self.parked_guests().remove(id);
+                    }
                     replaced_guest = Some(details);
                 }
             }
@@ -1649,6 +1702,17 @@ impl ServeEngine {
                         );
                     }
                 };
+                if let Some(exit) = wait_stable_for(&mut session, stable_for_ms) {
+                    return guest_exit_envelope_at(
+                        request_id,
+                        id,
+                        trust,
+                        &artifacts,
+                        &mut session,
+                        "acos_launch",
+                        &exit,
+                    );
+                }
                 let held = Arc::new(HeldArtSession {
                     apk: apk.clone(),
                     artifacts: artifacts.clone(),
@@ -2510,6 +2574,21 @@ impl ServeEngine {
         args: &Value,
         ctx: &CallContext,
     ) -> Envelope {
+        if tool == "acos_launch"
+            && args
+                .get("stable_for_ms")
+                .and_then(Value::as_u64)
+                .is_some_and(|ms| ms > 0)
+        {
+            return art_failure(
+                request_id,
+                Some(id),
+                trust_arg(args),
+                ErrorCode::InvalidArgument,
+                "stable_for_ms requires the ART engine",
+                json!({"field": "stable_for_ms", "value": args.get("stable_for_ms")}),
+            );
+        }
         let native_requested = ["native", "flutter", "rn"]
             .iter()
             .any(|key| args.get(*key).and_then(Value::as_bool).unwrap_or(false));
@@ -2720,17 +2799,37 @@ fn guest_exit_envelope(
     verb: &str,
     exit: &GuestExit,
 ) -> Envelope {
+    guest_exit_envelope_at(
+        request_id,
+        id,
+        held.trust,
+        &held.artifacts,
+        session,
+        verb,
+        exit,
+    )
+}
+
+fn guest_exit_envelope_at(
+    request_id: &str,
+    id: &str,
+    trust: Trust,
+    artifacts: &Path,
+    session: &mut ArtSession,
+    verb: &str,
+    exit: &GuestExit,
+) -> Envelope {
     let discarded = session.invalidate_frame();
-    if held.trust == Trust::Trusted {
-        if let Err(error) = flush_logcat_from_final(&held.artifacts) {
+    if trust == Trust::Trusted {
+        if let Err(error) = flush_logcat_from_final(artifacts) {
             eprintln!(
                 "acos serve: persisted log merge failed ({}): {}",
                 error.reason, error.detail
             );
         }
     }
-    let exit_doc = crate::failure::read_session_exit(&held.artifacts);
-    let classified = crate::failure::classify_session_exit(&held.artifacts).or_else(|| {
+    let exit_doc = crate::failure::read_session_exit(artifacts);
+    let classified = crate::failure::classify_session_exit(artifacts).or_else(|| {
         exit.exit_code
             .or(exit.signal)
             .and_then(|_| crate::failure::classify_child_exit(exit_status(exit)))
@@ -2740,7 +2839,7 @@ fn guest_exit_envelope(
         None => (ErrorCode::GuestExited, Value::Null),
     };
     let crash_summary = (code == ErrorCode::AppCrashed)
-        .then(|| crate::failure::crash_summary(&facts))
+        .then(|| crate::failure::crash_headline(&facts))
         .flatten();
     let detail = match crash_summary {
         Some(summary) => format!(
@@ -2757,11 +2856,14 @@ fn guest_exit_envelope(
             describe_exit(exit)
         ),
     };
+    let crash = crate::failure::crash_record_for_details(&facts);
+    let mut facts = facts;
+    crate::failure::strip_duplicate_crash_stacks(&mut facts);
     let mut details = json!({
         "verb": verb,
         "guest_exit": exit.to_json(),
         "session_exit": facts,
-        "session_exit_path": crate::failure::session_exit_path(&held.artifacts)
+        "session_exit_path": crate::failure::session_exit_path(artifacts)
             .display()
             .to_string(),
         "discarded_frame": discarded.map(|(seq, md5, at)| json!({
@@ -2772,8 +2874,26 @@ fn guest_exit_envelope(
         })),
         "launch_hint": "call acos_launch with this session id to start a fresh guest",
     });
-    if let Some(crash) = crate::failure::crash_record(&details["session_exit"]) {
+    if let Some(crash) = crash {
         details["crash"] = crash;
+    }
+    let unsupported_calls = session.unsupported_calls();
+    if !unsupported_calls.is_empty() {
+        let unsupported = Value::Array(unsupported_calls);
+        let existing = details
+            .get("session_exit")
+            .and_then(|facts| facts.get("unsupported_apis"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if existing.is_empty() {
+            if details["session_exit"].is_null() {
+                details["session_exit"] = json!({"unsupported_apis": unsupported.clone()});
+            } else if let Some(object) = details["session_exit"].as_object_mut() {
+                object.insert("unsupported_apis".to_string(), unsupported.clone());
+            }
+            details["unsupported_apis"] = unsupported;
+        }
     }
     if let Some(doc) = exit_doc.as_ref() {
         if let Some(error_logs) = doc
@@ -2801,7 +2921,16 @@ fn guest_exit_envelope(
             .and_then(Value::as_array)
             .filter(|a| !a.is_empty())
         {
-            details["stderr_tail"] = Value::Array(stderr_tail.clone());
+            let sanitized: Vec<Value> = stderr_tail
+                .iter()
+                .map(|line| match line.as_str() {
+                    Some(text) => {
+                        json!(crate::failure::redact_crash_stack_text(text))
+                    }
+                    None => line.clone(),
+                })
+                .collect();
+            details["stderr_tail"] = Value::Array(sanitized);
         }
     }
     let hint = if code == ErrorCode::AppCrashed {
@@ -2816,7 +2945,7 @@ fn guest_exit_envelope(
          logcat before retrying the same app."
     };
     with_hint(
-        art_failure(request_id, Some(id), held.trust, code, detail, details),
+        art_failure(request_id, Some(id), trust, code, detail, details),
         hint,
     )
 }
@@ -3207,10 +3336,52 @@ fn launch_reply(
             }
         }
     }
+    let requested_display = display_override_arg(args).ok().flatten();
+    let effective_display = json!({
+        "width": session.width(),
+        "height": session.height(),
+        "density": session.density(),
+    });
+    result["display"] = json!({
+        "requested": requested_display.map(|display| json!({
+            "width": display.width,
+            "height": display.height,
+            "density": display.density_dpi,
+            "status_bar_top": display.status_bar_top,
+            "nav_bar_bottom": display.nav_bar_bottom,
+        })),
+        "effective": effective_display.clone(),
+    });
+    if let Some(requested) = requested_display {
+        if requested.width != session.width() as i32
+            || requested.height != session.height() as i32
+            || requested.density_dpi != session.density() as i32
+        {
+            let warning = json!({
+                "code": "DISPLAY_MISMATCH",
+                "message": format!(
+                    "requested display {}x{}@{} but the guest reports effective {}x{}@{}",
+                    requested.width,
+                    requested.height,
+                    requested.density_dpi,
+                    session.width(),
+                    session.height(),
+                    session.density()
+                ),
+                "requested": result["display"]["requested"].clone(),
+                "effective": effective_display,
+            });
+            match result.get_mut("warnings").and_then(Value::as_array_mut) {
+                Some(warnings) => warnings.push(warning),
+                None => result["warnings"] = json!([warning]),
+            }
+        }
+    }
     label_timing(&mut result, session, "acos_launch", started);
     if args.get("full").and_then(Value::as_bool).unwrap_or(false) {
         result["full_tree"] = json!(true);
     }
+    lean_launch_result(&mut result, verbose_requested(args).unwrap_or(false));
     // FB2: a window whose content never mounted is **not** a launch pass. The
     // placeholder label above was the evidence `acos_launch` used to publish as
     // `pass` / `first_frame` (feedback: launch `pass`, `first_frame`, 9 nodes,
@@ -3282,7 +3453,6 @@ fn launch_reply(
         .with_value_result(result)
         .with_capabilities(["apk.inspect", "lifecycle", "ui.frame", "ui.tree"]);
     }
-    lean_launch_result(&mut result, verbose_requested(args).unwrap_or(false));
     Envelope::pass(
         request_id,
         ProtocolBackend::AcosNative,
@@ -5688,7 +5858,9 @@ fn dead_logs(
     let facts = doc
         .as_ref()
         .map(|doc| crate::failure::session_exit_facts_for(doc, artifacts));
-    let crash = facts.as_ref().and_then(crate::failure::crash_record);
+    let crash = facts
+        .as_ref()
+        .and_then(crate::failure::crash_record_for_details);
     let crash_json = crash.clone().unwrap_or(Value::Null);
     if let Err(error) = flush_logcat_from_final(artifacts) {
         return Err(dead_logs_read_error(
@@ -5841,6 +6013,38 @@ fn idle_kill_seconds_arg(args: &Value) -> Result<Option<u64>, Value> {
     }
 }
 
+fn stable_for_arg(args: &Value) -> Result<u64, Value> {
+    match args.get("stable_for_ms") {
+        None => Ok(0),
+        Some(value) if value.is_null() => Ok(0),
+        Some(value) => match value.as_u64() {
+            Some(ms) if ms <= 600_000 => Ok(ms),
+            _ => Err(value.clone()),
+        },
+    }
+}
+
+fn wait_stable_for(session: &mut ArtSession, stable_for_ms: u64) -> Option<GuestExit> {
+    if stable_for_ms == 0 {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(stable_for_ms);
+    loop {
+        if let Some(exit) = session.liveness() {
+            return Some(exit);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(std::time::Duration::from_millis(50)),
+        );
+    }
+}
+
 /// Parse one `--extra KEY=VALUE` (the CLI spelling).
 ///
 /// Delegates to [`acos_protocol::ExtraValue::parse_key_value`], the one parser
@@ -5977,12 +6181,20 @@ fn keep_log_record(
 
 fn status_value(session: &ArtSession) -> Value {
     let finished = session.task_finished();
+    let artifacts_dir = std::fs::canonicalize(session.artifacts_dir())
+        .unwrap_or_else(|_| session.artifacts_dir().to_path_buf());
     let mut status = json!({
         "launched": !finished,
         "package": session.package(),
         "activity": session.activity(),
         "guest_pid": session.guest_pid(),
         "apk": session.apk_path().display().to_string(),
+        "artifacts_dir": artifacts_dir.display().to_string(),
+        "display": {
+            "width": session.width(),
+            "height": session.height(),
+            "density": session.density(),
+        },
         "stage_reached": "first_frame",
         "published_frames": session.frame_info().map(|f| f.0).unwrap_or(0),
         "live": true,
@@ -5996,7 +6208,7 @@ fn status_value(session: &ArtSession) -> Value {
             "type_text": true, "key": true, "reset": true, "logs": true,
             "assert": true, "swipe": true, "environment": true,
         },
-        "unsupported": [],
+        "unsupported": session.unsupported_calls(),
     });
     if finished {
         status["reason"] = json!("task_finished");
@@ -7147,9 +7359,10 @@ fn launch_reply_can_compact(result: &Value) -> bool {
 }
 
 fn lean_launch_result(result: &mut Value, verbose: bool) {
-    if verbose || !launch_reply_can_compact(result) {
+    if verbose {
         return;
     }
+    let compact = launch_reply_can_compact(result);
     let Some(object) = result.as_object_mut() else {
         return;
     };
@@ -7160,6 +7373,9 @@ fn lean_launch_result(result: &mut Value, verbose: bool) {
     object.insert("modules_off".into(), json!(off));
     object.insert("modules_total".into(), json!(rows.len()));
     object.insert("modules_note".into(), json!("full catalog: acos_services"));
+    if !compact {
+        return;
+    }
     if let Some(settle) = object
         .get("settle")
         .cloned()
