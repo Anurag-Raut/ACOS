@@ -3297,6 +3297,47 @@ fn launch_reply(
             }
         }
     }
+    let requested_display = display_override_arg(args).ok().flatten();
+    let effective_display = json!({
+        "width": session.width(),
+        "height": session.height(),
+        "density": session.density(),
+    });
+    result["display"] = json!({
+        "requested": requested_display.map(|display| json!({
+            "width": display.width,
+            "height": display.height,
+            "density": display.density_dpi,
+            "status_bar_top": display.status_bar_top,
+            "nav_bar_bottom": display.nav_bar_bottom,
+        })),
+        "effective": effective_display.clone(),
+    });
+    if let Some(requested) = requested_display {
+        if requested.width != session.width() as i32
+            || requested.height != session.height() as i32
+            || requested.density_dpi != session.density() as i32
+        {
+            let warning = json!({
+                "code": "DISPLAY_MISMATCH",
+                "message": format!(
+                    "requested display {}x{}@{} but the guest reports effective {}x{}@{}",
+                    requested.width,
+                    requested.height,
+                    requested.density_dpi,
+                    session.width(),
+                    session.height(),
+                    session.density()
+                ),
+                "requested": result["display"]["requested"].clone(),
+                "effective": effective_display,
+            });
+            match result.get_mut("warnings").and_then(Value::as_array_mut) {
+                Some(warnings) => warnings.push(warning),
+                None => result["warnings"] = json!([warning]),
+            }
+        }
+    }
     label_timing(&mut result, session, "acos_launch", started);
     if args.get("full").and_then(Value::as_bool).unwrap_or(false) {
         result["full_tree"] = json!(true);
