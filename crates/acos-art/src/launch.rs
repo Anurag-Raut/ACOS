@@ -4884,6 +4884,9 @@ fn write_native_crash(out: &Path, crash: &crate::crash::NativeCrash) -> Result<P
     if let Some(shim) = &crash.shim {
         body.push_str(&format!("{}{}\n", crate::crash::CRASH_MARKER, shim));
     }
+    if let Some(message) = &crash.abort_message {
+        body.push_str(&format!("{}{}\n", crate::crash::ABORT_MARKER, message));
+    }
     if !crash.raw.is_empty() {
         body.push_str(&crash.raw);
         if !body.ends_with('\n') {
