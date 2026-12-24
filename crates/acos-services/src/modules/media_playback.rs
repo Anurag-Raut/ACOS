@@ -3,7 +3,7 @@ use std::fs::File;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use acos_aidl::MethodInfo;
 use acos_parcel::{BinderId, Parcel, ParcelFd};
@@ -22,6 +22,7 @@ use crate::refs::GuestRefs;
 use crate::value::Value;
 
 mod effects;
+mod sink;
 
 pub const MODULE_ID: &str = "media.playback";
 
@@ -47,6 +48,7 @@ pub const AUDIO_FOCUS_DISPATCHER_DESCRIPTOR: &str = "android.media.IAudioFocusDi
 const CBLK_HEADER_BYTES: usize = 0xe8;
 const CBLK_OFF_SERVER: u64 = 0x00;
 const CBLK_OFF_FUTEX: u64 = 0x08;
+const CBLK_OFF_START_THRESHOLD: u64 = 0xac;
 const CBLK_OFF_FLAGS: u64 = 0xb0;
 const CBLK_OFF_FRONT: u64 = 0xb8;
 const CBLK_OFF_REAR: u64 = 0xbc;
@@ -54,7 +56,6 @@ const CBLK_OFF_STATIC_SEQ: u64 = 0xdc;
 const CBLK_OFF_STATIC_POS: u64 = 0xe0;
 const CBLK_OFF_STATIC_LOOP: u64 = 0xe4;
 const CBLK_FLAG_INVALID: u32 = 0x04;
-const CBLK_FLAG_FUTEX_WAKE: u32 = 0x100;
 
 const MAX_EVENTS: usize = 128;
 const MAX_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
@@ -65,8 +66,10 @@ const EX_SERVICE_SPECIFIC: i32 = -8;
 const STATUS_NO_INIT: i32 = -19;
 const STATUS_NAME_NOT_FOUND: i32 = -2;
 const STATUS_BAD_VALUE: i32 = -22;
+const STATUS_INVALID_OPERATION: i32 = -38;
 const DEFAULT_SAMPLE_RATE: i32 = 48_000;
-const DEFAULT_STREAM_FRAMES: usize = 4096;
+const OUTPUT_FRAMES: usize = 960;
+const OUTPUT_LATENCY_MS: i32 = 20;
 const PRIMARY_OUTPUT_HANDLE: i32 = 2;
 const SPEAKER_DEVICE_ID: i32 = 1;
 const STREAM_COUNT: usize = 12;
@@ -276,6 +279,8 @@ fn manifest_ref() -> &'static ModuleManifest {
 enum TrackState {
     Stopped,
     Playing,
+    /// Stopped by the client: the rest of the buffer still plays.
+    Stopping,
     Paused,
     Released,
 }
@@ -285,6 +290,7 @@ impl TrackState {
         match self {
             Self::Stopped => "stopped",
             Self::Playing => "playing",
+            Self::Stopping => "stopping",
             Self::Paused => "paused",
             Self::Released => "released",
         }
@@ -323,11 +329,8 @@ struct AudioTrackRecord {
     state: TrackState,
     cblk_file: Option<File>,
     static_file: Option<(File, u64, usize)>,
-    static_captured: bool,
-    static_state_seq: u32,
     frames_written: u64,
     non_silent_frames: u64,
-    server_head: u32,
     head_advanced: bool,
     underruns: u64,
     read_errors: u64,
@@ -337,7 +340,7 @@ struct AudioTrackRecord {
     pcm_hasher: Sha256,
     captured_pcm: VecDeque<u8>,
     captured_pcm_dropped: u64,
-    last_tick_at: Option<Instant>,
+    clock: sink::SinkClock,
 }
 
 const MAX_TRACK_CAPTURED_PCM_BYTES: usize = 512 * 1024;
@@ -477,28 +480,7 @@ impl AudioTrackRecord {
         self.static_file = None;
         self.captured_pcm.clear();
         self.state = TrackState::Released;
-    }
-
-    fn static_capture_job(&self) -> Option<(File, u64, usize)> {
-        if self.mode != TrackMode::Static || self.static_captured {
-            return None;
-        }
-        let (file, offset, len) = self.static_file.as_ref()?;
-        let expected = self.frame_count.saturating_mul(self.frame_size).min(*len);
-        let cloned = file.try_clone().ok()?;
-        Some((cloned, *offset, expected))
-    }
-
-    fn finish_static_capture(&mut self, capture: &mut PcmCapture, result: std::io::Result<Vec<u8>>) {
-        match result {
-            Ok(bytes) => {
-                self.ingest_pcm_bytes(capture, &bytes);
-                self.static_captured = true;
-            }
-            Err(_) => {
-                self.read_errors = self.read_errors.saturating_add(1);
-            }
-        }
+        self.clock.active = false;
     }
 
     fn pcm_format(&self) -> PcmFormat {
@@ -605,101 +587,6 @@ impl AudioTrackRecord {
         }
     }
 
-    fn pump(&mut self, capture: &mut PcmCapture) {
-        if self.state != TrackState::Playing || self.cblk_file.is_none() {
-            return;
-        }
-        match self.mode {
-            TrackMode::Static => self.advance_static_head(),
-            TrackMode::Stream => self.pump_stream(capture),
-        }
-        self.last_tick_at = Some(Instant::now());
-    }
-
-    fn advance_static_head(&mut self) {
-        if !self.static_captured {
-            return;
-        }
-        let target = u32::try_from(self.frame_count).unwrap_or(u32::MAX);
-        if self.server_head < target {
-            self.server_head = target;
-            self.static_state_seq = self.static_state_seq.wrapping_add(2);
-            self.write_cblk_u32(CBLK_OFF_SERVER, self.server_head);
-            self.write_cblk_u32(CBLK_OFF_STATIC_POS, self.server_head);
-            self.write_cblk_u32(CBLK_OFF_STATIC_LOOP, 0);
-            self.write_cblk_u32(CBLK_OFF_STATIC_SEQ, self.static_state_seq);
-            self.write_cblk_u32(CBLK_OFF_FRONT, 1);
-            self.head_advanced = true;
-        }
-    }
-
-    fn read_fifo(&self, front: u32, to_read: usize) -> (Vec<u8>, usize) {
-        let Some(file) = self.cblk_file.as_ref() else {
-            return (Vec::new(), 0);
-        };
-        let fs = self.frame_size;
-        let mask = self.frame_count - 1;
-        let idx = (front as usize) & mask;
-        let first = to_read.min(self.frame_count - idx);
-        let mut linear = vec![0u8; to_read * fs];
-        let first_off = (CBLK_HEADER_BYTES + idx * fs) as u64;
-        if file.read_exact_at(&mut linear[..first * fs], first_off).is_err() {
-            return (Vec::new(), 0);
-        }
-        let mut frames_read = first;
-        if to_read > first
-            && file
-                .read_exact_at(&mut linear[first * fs..to_read * fs], CBLK_HEADER_BYTES as u64)
-                .is_ok()
-        {
-            frames_read = to_read;
-        }
-        linear.truncate(frames_read * fs);
-        (linear, frames_read)
-    }
-
-    fn pump_stream(&mut self, capture: &mut PcmCapture) {
-        if self.frame_count == 0 || !self.frame_count.is_power_of_two() {
-            return;
-        }
-        let rear = self.read_cblk_u32(CBLK_OFF_REAR);
-        let front = self.read_cblk_u32(CBLK_OFF_FRONT);
-        let avail = rear.wrapping_sub(front) as usize;
-        let to_read = avail.min(self.frame_count);
-        if to_read == 0 {
-            let now = Instant::now();
-            if let Some(prev) = self.last_tick_at {
-                let dt_ms = now.saturating_duration_since(prev).as_millis() as u64;
-                if dt_ms >= 25 && self.frames_written > u64::from(self.server_head) {
-                    self.server_head = self.frames_written.min(u64::from(u32::MAX)) as u32;
-                    self.write_cblk_u32(CBLK_OFF_SERVER, self.server_head);
-                    self.head_advanced = true;
-                }
-            }
-            return;
-        }
-        let (bytes, frames_read) = self.read_fifo(front, to_read);
-        if frames_read < to_read {
-            self.read_errors = self.read_errors.saturating_add(1);
-        }
-        if frames_read == 0 {
-            return;
-        }
-        self.ingest_pcm_bytes(capture, &bytes);
-        let advanced = frames_read as u32;
-        self.write_cblk_u32(CBLK_OFF_FRONT, front.wrapping_add(advanced));
-        self.server_head = self.server_head.wrapping_add(advanced);
-        self.write_cblk_u32(CBLK_OFF_SERVER, self.server_head);
-        self.head_advanced = true;
-        if let Some(file) = self.cblk_file.as_ref() {
-            let _ = acos_shm::set_bit_and_wake(file, CBLK_OFF_FUTEX, 1, 1);
-        }
-        let flags = self.read_cblk_u32(CBLK_OFF_FLAGS);
-        if flags & CBLK_FLAG_FUTEX_WAKE != 0 {
-            self.write_cblk_u32(CBLK_OFF_FLAGS, flags & !CBLK_FLAG_FUTEX_WAKE);
-        }
-    }
-
     fn rms_db(&self) -> f64 {
         rms_db_of(self.sum_sq, self.sample_count)
     }
@@ -724,7 +611,7 @@ impl AudioTrackRecord {
             "state": self.state.as_str(),
             "frames_written": self.frames_written,
             "non_silent_frames": self.non_silent_frames,
-            "server_head": self.server_head,
+            "server_head": self.clock.released,
             "head_advanced": self.head_advanced,
             "peak_pcm": self.peak_pcm,
             "rms_db": self.rms_db(),
@@ -943,6 +830,7 @@ impl MediaPlaybackState {
     }
 
     fn release_track(&mut self, track_id: u32) -> bool {
+        self.pump_playing();
         let Some(track) = self
             .tracks
             .iter_mut()
@@ -958,6 +846,7 @@ impl MediaPlaybackState {
     }
 
     fn release_tracks_where(&mut self, kind: &str, pred: impl Fn(&AudioTrackRecord) -> bool) -> usize {
+        self.pump_playing();
         let ids: Vec<u32> = self
             .tracks
             .iter()
@@ -1011,6 +900,12 @@ impl MediaPlaybackState {
         }
     }
 
+    fn live_track(&mut self, track_id: u32) -> Option<&mut AudioTrackRecord> {
+        self.tracks
+            .iter_mut()
+            .find(|t| t.id == track_id && t.state != TrackState::Released)
+    }
+
     fn focus_binder_in_use(&self, id: BinderId) -> bool {
         self.focus_stack
             .iter()
@@ -1055,13 +950,18 @@ impl MediaPlaybackState {
             capture,
             ..
         } = self;
+        let now = sink::sink_now();
+        let was_active = tracks.iter().any(AudioTrackRecord::is_active);
         for track in tracks.iter_mut() {
-            track.pump(capture);
+            track.pump(capture, now);
+        }
+        if was_active && !self.any_playing() {
+            self.publish_music_active();
         }
     }
 
     fn any_playing(&self) -> bool {
-        self.tracks.iter().any(|t| t.state == TrackState::Playing)
+        self.tracks.iter().any(AudioTrackRecord::is_active)
     }
 
     /// The profile's label. It names every effect that was enabled while the
@@ -1099,7 +999,7 @@ impl MediaPlaybackState {
             total_underruns = total_underruns.saturating_add(track.underruns);
             total_read_errors = total_read_errors.saturating_add(track.read_errors);
             any_head_advanced |= track.head_advanced;
-            if track.state == TrackState::Playing {
+            if track.is_active() {
                 active_tracks += 1;
             }
         }
@@ -1670,6 +1570,14 @@ fn channel_count_from_layout(tag: i32, mask: i32) -> usize {
     bits.clamp(1, 8)
 }
 
+/// `AudioSystem::calculateMinFrameCount` for this output: two mixer buffers.
+fn min_stream_frames(sample_rate: i32) -> usize {
+    let rate = usize::try_from(sample_rate).unwrap_or(1);
+    let output_rate = DEFAULT_SAMPLE_RATE as usize;
+    let source = OUTPUT_FRAMES.saturating_mul(rate) / output_rate;
+    2 * if rate == output_rate { source } else { source.saturating_add(2) }
+}
+
 fn sample_format_info(pcm_type: i8) -> (usize, bool) {
     match pcm_type {
         0 => (8, false),
@@ -2206,24 +2114,13 @@ impl AudioFlingerService {
                     region_frames.max(1)
                 }
             }
-            _ => match requested_frames
-                .max(DEFAULT_STREAM_FRAMES)
-                .checked_next_power_of_two()
-            {
-                Some(fc) => fc,
-                None => {
-                    return self.reject_track(
-                        reply,
-                        STATUS_BAD_VALUE,
-                        "createTrack: stream ring frame count overflows",
-                    )
-                }
-            },
+            _ => requested_frames.max(min_stream_frames(sample_rate)),
         };
         let cblk_bytes = match mode {
             TrackMode::Static => Some(CBLK_HEADER_BYTES),
             TrackMode::Stream => frame_count
-                .checked_mul(frame_size)
+                .checked_next_power_of_two()
+                .and_then(|frames| frames.checked_mul(frame_size))
                 .filter(|bytes| *bytes <= MAX_TRANSFER_BYTES)
                 .and_then(|bytes| bytes.checked_add(CBLK_HEADER_BYTES)),
         };
@@ -2280,11 +2177,8 @@ impl AudioFlingerService {
             state: TrackState::Stopped,
             cblk_file: Some(cblk_file),
             static_file,
-            static_captured: false,
-            static_state_seq: 0,
             frames_written: 0,
             non_silent_frames: 0,
-            server_head: 0,
             head_advanced: false,
             underruns: 0,
             read_errors: 0,
@@ -2294,8 +2188,9 @@ impl AudioFlingerService {
             pcm_hasher: Sha256::new(),
             captured_pcm: VecDeque::new(),
             captured_pcm_dropped: 0,
-            last_tick_at: None,
+            clock: sink::SinkClock::default(),
         };
+        track_record.init_cblk();
         st.tracks.push(track_record);
         st.push_event(
             "track_create",
@@ -2328,7 +2223,7 @@ impl AudioFlingerService {
             p.write_int32(session_id);
             p.write_int32(sample_rate);
             p.write_int32(stream_type);
-            p.write_int64(960);
+            p.write_int64(OUTPUT_FRAMES as i64);
             p.write_int32(sample_rate);
             write_audio_channel_layout(p, attr.channel_tag, attr.channel_mask);
             write_audio_format_description(
@@ -2337,7 +2232,7 @@ impl AudioFlingerService {
                 attr.pcm_type,
                 &attr.format_encoding,
             )?;
-            p.write_int32(20);
+            p.write_int32(OUTPUT_LATENCY_MS);
             p.write_int32(PRIMARY_OUTPUT_HANDLE);
             p.write_int32(port_id);
             p.write_strong_binder(track_binder);
@@ -2383,11 +2278,11 @@ impl ServiceObject for AudioFlingerService {
             | TX_AF_GET_PRIMARY_OUTPUT_FRAME_COUNT
             | TX_AF_FRAME_COUNT_HAL => {
                 write_status_ok(reply);
-                reply.write_int64(960);
+                reply.write_int64(OUTPUT_FRAMES as i64);
             }
             TX_AF_LATENCY => {
                 write_status_ok(reply);
-                reply.write_int32(20);
+                reply.write_int32(OUTPUT_LATENCY_MS);
             }
             TX_AF_SET_MASTER_VOLUME => {
                 let vol = data.read_float()?;
@@ -2502,11 +2397,7 @@ impl ServiceObject for AudioFlingerService {
 
     fn next_delivery_deadline(&self) -> Option<Instant> {
         let st = lock(&self.state);
-        if !st.detached && st.any_playing() {
-            Some(Instant::now() + std::time::Duration::from_millis(10))
-        } else {
-            None
-        }
+        st.tracks.iter().filter_map(AudioTrackRecord::next_tick).min()
     }
 
     fn advance_timed(&mut self, _now: Instant) {
@@ -2587,7 +2478,8 @@ impl ServiceObject for AudioTrackNode {
                         let size = if t.mode == TrackMode::Static {
                             CBLK_HEADER_BYTES
                         } else {
-                            CBLK_HEADER_BYTES + t.frame_count.saturating_mul(t.frame_size)
+                            CBLK_HEADER_BYTES
+                                + t.frame_count.next_power_of_two().saturating_mul(t.frame_size)
                         };
                         let file = t.cblk_file.as_ref()?;
                         ParcelFd::dup(file.as_fd()).ok().map(|fd| (fd, size))
@@ -2608,31 +2500,9 @@ impl ServiceObject for AudioTrackNode {
                     st.push_event("error", json!({ "target": "start", "code": err_code }));
                     return Ok(true);
                 }
-                let job = st
-                    .tracks
-                    .iter()
-                    .find(|t| t.id == self.track_id && t.state != TrackState::Released)
-                    .and_then(AudioTrackRecord::static_capture_job);
-                drop(st);
-                let captured = job.map(|(file, offset, len)| {
-                    let mut buf = vec![0u8; len];
-                    file.read_exact_at(&mut buf, offset).map(|()| buf)
-                });
-                let mut st = lock(&self.state);
-                let MediaPlaybackState {
-                    tracks,
-                    capture,
-                    ..
-                } = &mut *st;
-                if let Some(track) = tracks
-                    .iter_mut()
-                    .find(|t| t.id == self.track_id && t.state != TrackState::Released)
-                {
-                    if let Some(result) = captured {
-                        track.finish_static_capture(capture, result);
-                    }
-                    track.state = TrackState::Playing;
-                    track.pump(capture);
+                st.pump_playing();
+                if let Some(track) = st.live_track(self.track_id) {
+                    track.start(sink::sink_now());
                 }
                 st.publish_music_active();
                 st.push_event("track_start", json!({ "track_id": self.track_id }));
@@ -2640,11 +2510,7 @@ impl ServiceObject for AudioTrackNode {
                 reply.write_int32(0);
             }
             TX_TRACK_STOP | TX_TRACK_PAUSE => {
-                let (next, kind) = if code == TX_TRACK_STOP {
-                    (TrackState::Stopped, "track_stop")
-                } else {
-                    (TrackState::Paused, "track_pause")
-                };
+                let now = sink::sink_now();
                 let MediaPlaybackState {
                     tracks,
                     capture,
@@ -2654,62 +2520,41 @@ impl ServiceObject for AudioTrackNode {
                     .iter_mut()
                     .find(|t| t.id == self.track_id && t.state != TrackState::Released)
                 {
-                    track.pump(capture);
-                    track.state = next;
+                    if code == TX_TRACK_STOP {
+                        track.stop(capture, now);
+                    } else {
+                        track.pause(capture, now);
+                    }
                 }
                 st.publish_music_active();
+                let kind = if code == TX_TRACK_STOP { "track_stop" } else { "track_pause" };
                 st.push_event(kind, json!({ "track_id": self.track_id }));
                 write_status_ok(reply);
             }
             TX_TRACK_FLUSH => {
-                if let Some(track) = st
-                    .tracks
-                    .iter_mut()
-                    .find(|t| t.id == self.track_id && t.state != TrackState::Released)
-                {
-                    if track.mode == TrackMode::Stream && track.state != TrackState::Playing {
-                        let rear = track.read_cblk_u32(CBLK_OFF_REAR);
-                        track.write_cblk_u32(CBLK_OFF_FRONT, rear);
-                    }
+                if let Some(track) = st.live_track(self.track_id) {
+                    track.flush(sink::sink_now());
                 }
+                st.publish_music_active();
                 st.push_event("track_flush", json!({ "track_id": self.track_id }));
                 write_status_ok(reply);
             }
             TX_TRACK_SIGNAL => {
-                let MediaPlaybackState {
-                    tracks,
-                    capture,
-                    ..
-                } = &mut *st;
-                if let Some(track) = tracks.iter_mut().find(|t| t.id == self.track_id) {
-                    track.pump(capture);
-                }
+                st.pump_playing();
                 write_status_ok(reply);
             }
+            // AudioFlinger answers this only for a direct or offloaded track.
+            // A mixed track has its timestamp in the control block.
             TX_TRACK_GET_TIMESTAMP => {
-                let mut pos = 0i32;
-                let MediaPlaybackState {
-                    tracks,
-                    capture,
-                    ..
-                } = &mut *st;
-                if let Some(track) = tracks.iter_mut().find(|t| t.id == self.track_id) {
-                    track.pump(capture);
-                    pos = track.server_head as i32;
-                }
-                let now_ns = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos());
-                let sec = (now_ns / 1_000_000_000) as i64;
-                let nsec = (now_ns % 1_000_000_000) as i32;
                 write_status_ok(reply);
+                reply.write_int32(STATUS_INVALID_OPERATION);
+                reply.write_parcelable_marker(true);
                 write_parcelable_sized(reply, |p| {
-                    p.write_int32(pos);
-                    p.write_int64(sec);
-                    p.write_int32(nsec);
+                    p.write_int32(0);
+                    p.write_int64(0);
+                    p.write_int32(0);
                     Ok(())
                 })?;
-                reply.write_int32(0);
             }
             TX_TRACK_ATTACH_AUX_EFFECT => {
                 let _ = data.read_int32();
@@ -2917,7 +2762,7 @@ impl ServiceObject for AudioPolicyService {
                     let st = lock(&self.state);
                     st.tracks
                         .iter()
-                        .any(|t| t.state == TrackState::Playing && t.stream_type == stream)
+                        .any(|t| t.is_active() && t.stream_type == stream)
                 };
                 write_status_ok(reply);
                 reply.write_bool(active);
@@ -3716,6 +3561,7 @@ mod tests {
     use crate::module::ModuleRegistry;
 
     mod effects;
+    mod sink;
 
     fn audio_node(state: &Arc<Mutex<MediaPlaybackState>>) -> AudioServiceNode {
         let core = crate::misc::AudioService::new(Arc::clone(&lock(state).shared));
@@ -3923,8 +3769,10 @@ mod tests {
         start_req.write_interface_token(AUDIO_TRACK_DESCRIPTOR).unwrap();
         start_req.set_data_position(0);
         let mut start_rep = Parcel::new();
+        cblk_file.write_all_at(&1u32.to_le_bytes(), CBLK_OFF_START_THRESHOLD).unwrap();
         host.transact(track_id, TX_TRACK_START, &mut start_req, &mut start_rep, 0)
             .unwrap();
+        play_for(&mut host, 20);
 
         let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
         assert_eq!(metrics["has_audio_frames"], true);
@@ -3985,7 +3833,7 @@ mod tests {
         (reg, host)
     }
 
-    fn create_track_request(frame_count: i64) -> Parcel {
+    fn create_track_request(frame_count: i64, session: i32) -> Parcel {
         let mut req = Parcel::new();
         let _ = req.write_interface_token(AUDIO_FLINGER_DESCRIPTOR);
         req.write_parcelable_marker(true);
@@ -3996,7 +3844,8 @@ mod tests {
             p.write_int32(0);
             p.write_int64(frame_count);
             p.write_int64(0);
-            p.write_int64(0);
+            p.write_int32(0);
+            p.write_int32(session);
             Ok(())
         })
         .unwrap();
@@ -4010,8 +3859,12 @@ mod tests {
     }
 
     fn create_track_raw(host: &mut ServiceHost, frame_count: i64) -> Parcel {
+        create_track_in_session(host, frame_count, 0)
+    }
+
+    fn create_track_in_session(host: &mut ServiceHost, frame_count: i64, session: i32) -> Parcel {
         let af = host.check_service(AUDIO_FLINGER_NAME).unwrap().unwrap();
-        let mut req = create_track_request(frame_count);
+        let mut req = create_track_request(frame_count, session);
         let mut rep = Parcel::new();
         host.transact(af, TX_AF_CREATE_TRACK, &mut req, &mut rep, 0)
             .unwrap();
@@ -4020,7 +3873,10 @@ mod tests {
     }
 
     fn create_track(host: &mut ServiceHost, frame_count: i64) -> CreatedTrack {
-        let mut rep = create_track_raw(host, frame_count);
+        read_created_track(&mut create_track_raw(host, frame_count))
+    }
+
+    fn read_created_track(rep: &mut Parcel) -> CreatedTrack {
         assert_eq!(rep.read_int32().unwrap(), 0);
         assert!(rep.read_parcelable_marker().unwrap());
         let _len = rep.read_int32().unwrap();
@@ -4033,8 +3889,8 @@ mod tests {
         let _st = rep.read_int32().unwrap();
         let _affc = rep.read_int64().unwrap();
         let _afsr = rep.read_int32().unwrap();
-        let _ = read_audio_channel_layout(&mut rep).unwrap();
-        let _ = read_audio_format_description(&mut rep).unwrap();
+        let _ = read_audio_channel_layout(rep).unwrap();
+        let _ = read_audio_format_description(rep).unwrap();
         let _lat = rep.read_int32().unwrap();
         let _out = rep.read_int32().unwrap();
         let _port = rep.read_int32().unwrap();
@@ -4115,6 +3971,15 @@ mod tests {
     fn write_fifo(cblk: &File, pcm: &[u8], frames: u32) {
         cblk.write_all_at(pcm, CBLK_HEADER_BYTES as u64).unwrap();
         cblk.write_all_at(&frames.to_le_bytes(), CBLK_OFF_REAR).unwrap();
+        cblk.write_all_at(&1u32.to_le_bytes(), CBLK_OFF_START_THRESHOLD).unwrap();
+    }
+
+    /// Move the clock of the sink and run the timed turns of the peer loop.
+    fn play_for(host: &mut ServiceHost, ms: u64) {
+        for _ in 0..ms / 10 {
+            super::sink::TEST_CLOCK.with(|c| c.set(c.get() + Duration::from_millis(10)));
+            host.take_timed_deliveries();
+        }
     }
 
     fn read_u32(cblk: &File, offset: u64) -> u32 {
@@ -4146,6 +4011,7 @@ mod tests {
         assert!(pcm.len() > 2 * 1024 * 1024);
         write_fifo(&cblk, &pcm, frames as u32);
         track_tx(&mut host, track.binder, TX_TRACK_START);
+        play_for(&mut host, 16_600);
 
         let expected = format_hex(&Sha256::digest(&pcm));
         let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
@@ -4174,6 +4040,7 @@ mod tests {
         assert_eq!(read_u32(&cblk, CBLK_OFF_SERVER), 0);
 
         track_tx(&mut host, track.binder, TX_TRACK_START);
+        play_for(&mut host, 20);
         let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
         assert_eq!(metrics["frames_written"], 256);
         assert_eq!(read_u32(&cblk, CBLK_OFF_FRONT), 256);
@@ -4253,6 +4120,7 @@ mod tests {
         let cblk = track_cblk(&mut host, track.binder);
         write_fifo(&cblk, &pattern_pcm(128), 128);
         track_tx(&mut host, track.binder, TX_TRACK_START);
+        play_for(&mut host, 20);
         track_tx(&mut host, track.binder, TX_TRACK_STOP);
         release_session(&mut host, track.session_id);
 
@@ -4303,6 +4171,7 @@ mod tests {
         let cblk = track_cblk(&mut host, track.binder);
         write_fifo(&cblk, &pattern_pcm(64), 64);
         track_tx(&mut host, track.binder, TX_TRACK_START);
+        play_for(&mut host, 20);
         track_tx(&mut host, track.binder, TX_TRACK_PAUSE);
 
         let audio_binder = host.check_service(AUDIO_SERVICE_NAME).unwrap().unwrap();
@@ -4334,6 +4203,7 @@ mod tests {
 
         write_fifo(&cblk, &pattern_pcm(96), 64 + 32);
         track_tx(&mut host, track.binder, TX_TRACK_START);
+        play_for(&mut host, 20);
         let metrics = reg.control(&mut host, MODULE_ID, "audio", &json!({})).unwrap();
         assert_eq!(metrics["frames_written"], 32);
         assert_eq!(metrics["tracks"][0]["server_head"], 96);
@@ -4556,6 +4426,7 @@ mod tests {
         assert!(cblk.set_len(8).is_err());
         write_fifo(&cblk, &pattern_pcm(64), 64);
         track_tx(&mut host, track.binder, TX_TRACK_START);
+        play_for(&mut host, 20);
         let metrics = reg
             .control(&mut host, MODULE_ID, "audio", &json!({ "drain": true }))
             .unwrap();

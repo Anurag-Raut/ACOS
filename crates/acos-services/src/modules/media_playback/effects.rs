@@ -44,7 +44,6 @@ const CHANNELS: u32 = 2;
 const PARAM_HEADER_BYTES: usize = 12;
 const MAX_PARAM_BYTES: usize = 65_536;
 const EFFECT_CBLK_BYTES: u64 = 4096;
-const STATUS_INVALID_OPERATION: i32 = -38;
 const STATUS_PERMISSION_DENIED: i32 = -1;
 const EFFECT_API_VERSION: i32 = 0x20000;
 /// Insert effect, placed last in the chain, with volume control.
