@@ -28,6 +28,7 @@ USAGE:
   acos-art warm-boot-image              # build or validate the shared boot image
                                         # a launch uses; prints cache=built|hit
   acos-art build-shim
+  acos-art build-media-shim
   acos-art props [print|write|get KEY]
   acos-art doctor
   acos-art render-app --apk FILE [--out DIR] [--package PKG] [--layout NAME]
@@ -398,6 +399,11 @@ fn real_main() -> Result<ExitCode> {
         "build-shim" => {
             let p = acos_art::build_shim(&root.data.join("shim"))?;
             println!("{}", p.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        "build-media-shim" => {
+            acos_art::app::prebuild_media_shim(&root)?;
+            println!("media shim ready");
             Ok(ExitCode::SUCCESS)
         }
         "build-app" => {

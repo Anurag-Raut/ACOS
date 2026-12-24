@@ -72,9 +72,21 @@ static int build_image(int argc, char **argv) {
     fclose(f);
     return 0;
 }
+static void dump_env(const char *log) {
+    if (!log) return;
+    FILE *f = fopen(log, "w");
+    if (!f) return;
+    for (char **e = environ; *e; e++) fprintf(f, "%s\n", *e);
+    fclose(f);
+}
 int main(int argc, char **argv) {
     const char *cache = getenv("FAKE_BOOT_CACHE"), *log = getenv("FAKE_BOOT_LOG");
     if (argc >= 2 && !strcmp(argv[1], "build-image")) return build_image(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "build-media-shim")) {
+        if (getenv("FAKE_MEDIA_FAIL")) { fputs("fake media build failed\n", stderr); return 1; }
+        dump_env(getenv("FAKE_MEDIA_LOG"));
+        return puts("media shim ready") < 0;
+    }
     if (argc < 2 || strcmp(argv[1], "warm-boot-image")) return puts("acos-art") < 0;
     if (log) {
         FILE *f = fopen(log, "w");
@@ -197,7 +209,7 @@ for cache in "" fallback; do
     if [ -n "$cache" ]; then export FAKE_BOOT_CACHE=$cache; fi
     run_install "$boot" >"$WORK/out" 2>&1
     check "result '$cache' warns" grep -q 'warning: the shared boot image was not built' "$WORK/out"
-    check "result '$cache' claims no image" test "$(grep -cE 'built in|hit in' "$WORK/out")" = 0
+    check "result '$cache' claims no image" test "$(grep -cE '^boot image: (built|hit) in' "$WORK/out")" = 0
     check "result '$cache' still installs" test "$(readlink "$boot/share/acos/current")" = 0.0.1
 done
 unset FAKE_BOOT_CACHE
@@ -206,6 +218,26 @@ rm -f "$WORK/boot.env"
 FAKE_BOOT_LOG="$WORK/boot.env" run_install "$boot" --no-boot-image >"$WORK/out" 2>&1
 check "--no-boot-image skips the step" test ! -e "$WORK/boot.env"
 check "--no-boot-image is reported" grep -q '^boot image: not built (--no-boot-image)' "$WORK/out"
+
+# The media bridge is prebuilt with the install root's own cache and env.
+ACOS_CACHE_DIR=/a ACOS_BOOT_IMAGE_CACHE=/b ACOS_ART_BOOT_IMAGE=lz4 ACOS_SHARED_BOOT_IMAGE=/c \
+    ACOS_ART_SYSROOT=/d ACOS_ART_DATA=/e ACOS_ART_BUILD_CACHE=/f ACOS_HOME=/g \
+    FAKE_MEDIA_LOG="$WORK/media.env" run_install "$WORK/media" >"$WORK/out" 2>&1
+check "a built media bridge is reported" grep -qE '^media bridge: built in [0-9]+ ms$' "$WORK/out"
+check "the media step uses the staged version directory" \
+    grep -qE "^ACOS_HOME=$WORK/media/share/acos/[.]0[.]0[.]1[.]staging[.][0-9]+$" "$WORK/media.env"
+check "the media sysroot points into the staged version" \
+    grep -qE "^ACOS_ART_SYSROOT=$WORK/media/share/acos/[.]0[.]0[.]1[.]staging[.][0-9]+/[.]cache/art/sysroot$" "$WORK/media.env"
+check "the media cache and data overrides are cleared" \
+    test "$(grep -cE '^ACOS_(CACHE_DIR|BOOT_IMAGE_CACHE|ART_BOOT_IMAGE|SHARED_BOOT_IMAGE|ART_DATA|ART_BUILD_CACHE)=' \
+        "$WORK/media.env")" = 0
+FAKE_MEDIA_FAIL=1 run_install "$WORK/media-fail" >"$WORK/out" 2>&1
+check "a failed media prebuild warns" \
+    grep -q 'warning: the media bridge was not prebuilt; the first media use builds it' "$WORK/out"
+check "a failed media prebuild still installs" \
+    test "$(readlink "$WORK/media-fail/share/acos/current")" = 0.0.1
+check "a failed media prebuild reports no build" \
+    test "$(grep -cE 'media bridge: built in' "$WORK/out")" = 0
 
 # Old LZ4 boot image: rebuild it at install time, and refuse when the rebuild fails.
 LZ4_MANIFEST="$REPO/.cache/art/sysroot/bootimg/MANIFEST.txt"
@@ -260,6 +292,12 @@ if [ "$1" = "build-image" ]; then
     echo 'boot image for android-34 x86_64 built unix:1 from 35 boot classpath jars, format 2' >"$out/MANIFEST.txt"
     exit 0
 fi
+if [ "$1" = "build-media-shim" ]; then
+    mkdir -p "$ACOS_HOME/.cache/art/build-cache/newkey"
+    echo cached >"$ACOS_HOME/.cache/art/build-cache/newkey/libacos_media.so"
+    echo 'media shim ready'
+    exit 0
+fi
 if [ "$1" = "warm-boot-image" ]; then
     if [ -n "${FAKE_WARM_SLEEP:-}" ]; then
         touch "$FAKE_WARM_SLEEP"
@@ -278,6 +316,13 @@ switch_install --version 0.0.1
 check "wrapper starts 0.0.1" test "$("$WORK/switch/bin/acos")" = "acos:$WORK/switch/share/acos/0.0.1"
 switch_install --version 0.0.2
 check "wrapper starts 0.0.2 after upgrade" test "$("$WORK/switch/bin/acos")" = "acos:$WORK/switch/share/acos/0.0.2"
+mkdir -p "$WORK/switch/share/acos/0.0.2/.cache/art/build-cache/oldkey"
+echo old >"$WORK/switch/share/acos/0.0.2/.cache/art/build-cache/oldkey/marker"
+switch_install --version 0.0.2
+check "an in-place update keeps the old version build cache" \
+    test "$(cat "$WORK/switch/share/acos/0.0.2/.cache/art/build-cache/oldkey/marker")" = old
+check "an in-place update keeps the new version build cache" \
+    test -f "$WORK/switch/share/acos/0.0.2/.cache/art/build-cache/newkey/libacos_media.so"
 check "the old version directory remains" test -x "$WORK/switch/share/acos/0.0.1/bin/acos"
 ln -s 0.0.1 "$WORK/switch/share/acos/.current.test"
 mv -Tf "$WORK/switch/share/acos/.current.test" "$WORK/switch/share/acos/current"

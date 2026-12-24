@@ -581,6 +581,29 @@ ensure_lz4_boot_image() {
 ensure_lz4_boot_image
 printf 'lz4 boot image: %s\n' "$LZ4_LINE"
 
+# ------------------------------------------------------ media bridge shim
+# The first audio/media call compiles `libacos_media.so` with the NDK clang.
+# Build it here so the first media use does not pay that compile; a missing
+# NDK or a failed compile only warns and leaves the first use to build it.
+MEDIA_LINE="not built (see the warning above); the first media use builds it"
+prebuild_media_bridge() {
+    local started log="$DEST/.media-shim-build.log"
+    started=$(date +%s%3N)
+    if env -u ACOS_CACHE_DIR -u ACOS_BOOT_IMAGE_CACHE -u ACOS_ART_BOOT_IMAGE \
+        -u ACOS_SHARED_BOOT_IMAGE -u ACOS_ART_DATA -u ACOS_ART_BUILD_CACHE \
+        ACOS_HOME="$DEST" ACOS_ART_SYSROOT="$DEST/.cache/art/sysroot" \
+        "$DEST/bin/acos-art" build-media-shim >"$log" 2>&1; then
+        rm -f -- "$log"
+        MEDIA_LINE="built in $(($(date +%s%3N) - started)) ms"
+        return 0
+    fi
+    tail -20 "$log" >&2 || true
+    rm -f -- "$log"
+    printf 'install.sh: warning: the media bridge was not prebuilt; the first media use builds it\n' >&2
+}
+prebuild_media_bridge
+printf 'media bridge: %s\n' "$MEDIA_LINE"
+
 # --------------------------------------------------- software GL (GLSHIP)
 # The guest's software GL provider (ANGLE on SwiftShader) is part of the sysroot
 # the copy above already carried (`<root>/.cache/art/sysroot/gles/<provider>/`),
@@ -632,7 +655,7 @@ done
 # Everything above stayed in a hidden staging tree; a kill before this point
 # leaves the old version untouched. The swap is atomic when mv supports it.
 preserve_mutable_cache() {
-    local old="$1" new="$2" entry name sub sname
+    local old="$1" new="$2" entry name sub sname cached cname
     [ -d "$old/.cache" ] || return 0
     mkdir -p "$new/.cache/art"
     for entry in "$old/.cache"/* "$old/.cache"/.[!.]*; do
@@ -647,6 +670,15 @@ preserve_mutable_cache() {
                     [ "$sname" = sysroot ] && continue
                     if [ ! -e "$new/.cache/art/$sname" ]; then
                         mv -- "$sub" "$new/.cache/art/$sname"
+                    elif [ "$sname" = build-cache ] && [ -d "$sub" ]; then
+                        mkdir -p "$new/.cache/art/$sname"
+                        for cached in "$sub"/*; do
+                            [ -e "$cached" ] || continue
+                            cname=$(basename -- "$cached")
+                            if [ ! -e "$new/.cache/art/$sname/$cname" ]; then
+                                mv -- "$cached" "$new/.cache/art/$sname/$cname"
+                            fi
+                        done
                     fi
                 done
                 ;;
@@ -761,6 +793,7 @@ installed ACOS $VERSION
   wrapper $PREFIX/bin/acos, $PREFIX/bin/acos-mcp
   gles    $GLES_LINE
   lz4     $LZ4_LINE
+  media   $MEDIA_LINE
   boot    $BOOT_LINE
 
 Next steps
