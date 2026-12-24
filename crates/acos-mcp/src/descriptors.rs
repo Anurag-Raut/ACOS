@@ -555,9 +555,10 @@ fn session_tool_spec(name: &str) -> (&'static str, Value) {
              CLI's `acos_net` verb: same name, same arguments, closed schema. Needs the \
              session to have the network module on; a session without a relay netns \
              answers `networked:false` (status) and a dead relay is `NETWORK_UNAVAILABLE`, \
-             never a silent offline. Common errors: SESSION_NOT_FOUND, NETWORK_UNAVAILABLE, \
-             INVALID_ARGUMENT (unknown argument, unknown action, unknown preset, port out \
-             of range).",
+             never a silent offline. `status` also reports `blocked` (`names`, `count`) \
+             from the module's opt-in name block list. Common errors: SESSION_NOT_FOUND, \
+             NETWORK_UNAVAILABLE, INVALID_ARGUMENT (unknown argument, unknown action, unknown \
+             preset, port out of range).",
             acos_netd::net_ctl::net_ctl_schema(),
         ),
         "acos_launch" => (

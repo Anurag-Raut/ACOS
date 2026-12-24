@@ -2263,7 +2263,16 @@ Default replies are smaller; the pre-v0.8.0 shape is one argument away.
   {down_kbps, up_kbps}` or `{preset: gsm|edge|umts|hsdpa|lte|full}`, `hostport`,
   and `status`; `speed` caps both directions with `tc tbf` on the session veth
   (downlink on the relay veth, uplink on the session peer), and `0/0` or `full`
-  clears the caps. With the `network` module off the session is
+  clears the caps. The opt-in `network` config
+  `{"block": ["telemetry", "host.example.com", "*.example.com"]}` makes the
+  Session's `dnsproxyd` answer "no such host" (`UnknownHostException`) for those
+  names; `telemetry` expands to the Crashlytics, Firebase logging,
+  app-measurement and Mixpanel hosts, and `acos_net status` reports the active
+  names and their count. It is **by name only**: direct IP connections, cached
+  answers and other DNS paths are not blocked, and unknown config keys are
+  refused. `network: real` sends real telemetry from release builds; use this
+  preset (or add your own names) when the app must not reach those hosts.
+  With the `network` module off the session is
   an airplane-mode device: apps holding `INTERNET` get a private netns with only
   `lo` up (127.0.0.1/::1, `localhost` and `InetAddress.getLocalHost` work;
   non-loopback connects fail with `ENETUNREACH` and DNS with

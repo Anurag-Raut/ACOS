@@ -713,6 +713,9 @@ pub fn validate_specs(specs: &[ModuleSpec]) -> Result<()> {
         if spec.id == crate::modules::gms::MODULE_ID {
             crate::modules::gms::validate_config(spec.profile, &spec.config)?;
         }
+        if spec.id == crate::modules::network::MODULE_ID {
+            crate::modules::network::validate_config(&spec.config)?;
+        }
     }
     let gms_specs: Vec<&ModuleSpec> = specs
         .iter()

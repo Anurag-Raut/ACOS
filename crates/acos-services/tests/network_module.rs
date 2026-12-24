@@ -24,8 +24,8 @@
 
 use serde_json::json;
 
-use acos_services::module::{AttachMode, Module, ModuleConfig, ModuleManifest, Profile};
-use acos_services::modules::network::{NetworkModule, SESSION_ID_ENV};
+use acos_services::module::{AttachMode, Module, ModuleConfig, ModuleManifest, ModuleSpec, Profile};
+use acos_services::modules::network::{parse_config, NetworkModule, SESSION_ID_ENV};
 use acos_services::network;
 
 /// The child process's switch.
@@ -116,6 +116,51 @@ fn a_detached_module_refuses_its_controls() {
     }
     assert_eq!(module.report().profile, None);
     assert!(module.report().reason.expect("a reason").contains("off"));
+}
+
+#[test]
+fn the_block_config_parses_names_wildcards_and_the_telemetry_preset() {
+    let config = ModuleConfig::from_json(
+        "network",
+        &json!({
+            "session": "s",
+            "block": ["telemetry", "Blocked.TEST.", "*.Wild.Test", "blocked.test"]
+        }),
+    )
+    .expect("config");
+    let rules = parse_config(&config).expect("block config");
+    assert_eq!(rules.len(), network::TELEMETRY_HOSTS.len() + 2);
+    assert!(rules.contains(&"blocked.test".to_string()));
+    assert!(rules.contains(&"*.wild.test".to_string()));
+    for host in network::TELEMETRY_HOSTS {
+        assert!(rules.contains(&(*host).to_string()), "missing preset host {host}");
+    }
+    assert!(rules.contains(&"app-measurement.com".to_string()));
+    assert!(rules.iter().any(|r| r.contains("crashlytics")));
+    assert!(rules.iter().any(|r| r.contains("mixpanel")));
+    assert!(rules.contains(&"firebaselogging.googleapis.com".to_string()));
+
+    let empty = ModuleConfig::from_json("network", &json!({"session": "s"})).expect("config");
+    assert!(parse_config(&empty).expect("no block is off").is_empty());
+
+    for (config, want) in [
+        (json!({"session": "s", "extra": 1}), "accepted keys: session, block"),
+        (json!({"block": "telemetry"}), "must be an array"),
+        (json!({"block": [1]}), "must be strings"),
+        (json!({"block": [""]}), "not a host name"),
+        (json!({"block": ["*"]}), "not a host name"),
+        (json!({"block": ["*.example..com"]}), "not a host name"),
+        (json!({"block": ["http://example.com"]}), "not a host name"),
+    ] {
+        let cfg = ModuleConfig::from_json("network", &config).expect("object config");
+        let err = parse_config(&cfg).expect_err("refused").to_string();
+        assert!(err.contains(want), "{config}: {err}");
+    }
+    let err = ModuleSpec::parse_list(&json!([
+        {"id": "network", "profile": "real", "config": {"unknown": true}}
+    ]))
+    .expect_err("launch validation refuses unknown config keys");
+    assert!(err.to_string().contains("accepted keys: session, block"), "{err}");
 }
 
 /// The child: everything that needs the process-wide gate.
@@ -219,16 +264,47 @@ fn child_framework_view() {
     );
     assert!(!network::session_has_network());
 
+    // -- an unknown config key is refused before any state changes ---------
+    let error = module
+        .attach(
+            &mut host,
+            Profile::Real,
+            &ModuleConfig::from_json(
+                "network",
+                &json!({"session": "net5-child", "unknown": true}),
+            )
+            .unwrap(),
+        )
+        .expect_err("unknown config key");
+    assert!(
+        error.to_string().contains("accepted keys: session, block"),
+        "{error}"
+    );
+    assert!(!network::session_has_network());
+    assert!(network::blocked_names().is_empty());
+
     // -- `real` with one: the gate, the report, the framework view --------
     module
         .attach(
             &mut host,
             Profile::Real,
-            &ModuleConfig::from_json("network", &json!({"session": "net5-child"})).unwrap(),
+            &ModuleConfig::from_json(
+                "network",
+                &json!({
+                    "session": "net5-child",
+                    "block": ["telemetry", "blocked.test", "*.wild.test"]
+                }),
+            )
+            .unwrap(),
         )
         .expect("attach");
     assert!(network::session_has_network(), "the module is the gate");
     assert_eq!(module.relay_session(), Some("acos-net5-child"));
+    assert_eq!(network::blocked_names().len(), network::TELEMETRY_HOSTS.len() + 2);
+    assert!(network::host_blocked("blocked.test"));
+    assert!(network::host_blocked("a.wild.test"));
+    assert!(network::host_blocked("app-measurement.com"));
+    assert!(!network::host_blocked("allowed.test"));
     let report = module.report();
     assert_eq!(report.profile, Some(Profile::Real));
     assert!(report.attached);
@@ -284,6 +360,7 @@ fn child_framework_view() {
     // -- detach puts the framework back where it started -------------------
     module.detach(&mut host).expect("detach");
     assert!(!network::session_has_network());
+    assert!(network::blocked_names().is_empty());
     assert_eq!(
         default_capabilities_bits() & (1i64 << CAP_VALIDATED),
         0,

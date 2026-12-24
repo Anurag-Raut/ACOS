@@ -91,7 +91,8 @@ pub fn net_ctl_schema() -> Value {
                 "type": "string",
                 "enum": ["status", "offline", "online", "delay", "speed", "hostport"],
                 "default": "status",
-                "description": "`status` (default) reports the relay and this session's row; \
+                "description": "`status` (default) reports the relay, this session's row and the \
+                                resolver block list (`blocked.names`, `blocked.count`); \
                                 `offline`/`online` drop/restore this session's traffic (its own \
                                 veth only); `delay` shapes it (`ms`, `jitter_ms`, `loss_pct`, \
                                 `0/0/0` clears); `speed` caps throughput (`down_kbps`, `up_kbps`, \
