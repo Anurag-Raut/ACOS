@@ -89,7 +89,7 @@ fn seed_data(tag: &str) -> PathBuf {
 }
 
 /// Launch the shipped binary with the deliberate-crash seam and a hard bound.
-fn run_crash_launch(data: &Path, out: &Path) -> (String, String, bool) {
+fn run_crash_launch(data: &Path, out: &Path, mode: &str) -> (String, String, bool) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_acos-art"));
     cmd.arg("launch")
         .arg("--data")
@@ -103,7 +103,7 @@ fn run_crash_launch(data: &Path, out: &Path) -> (String, String, bool) {
         .arg("--timeout")
         .arg("60")
         .env("ACOS_ART_QUIET_GUARD", "1")
-        .env("ACOSLAUNCH_CRASH_TEST", "segv")
+        .env("ACOSLAUNCH_CRASH_TEST", mode)
         .env_remove("ACOS_ART_KEEP_RUN")
         .env_remove("ACOSART_CRASH_DUMP")
         .env_remove("ACOS_ART_SECCOMP_AUDIT")
@@ -161,7 +161,7 @@ fn a_guest_killed_by_a_signal_leaves_fault_addr_code_thread_and_a_native_frame()
     let out = data.parent().unwrap().join("out");
     let _ = std::fs::remove_dir_all(&out);
     let t0 = Instant::now();
-    let (stdout, stderr, timed_out) = run_crash_launch(&data, &out);
+    let (stdout, stderr, timed_out) = run_crash_launch(&data, &out, "segv");
     eprintln!(
         "R3: launch wall={:?} out={} timed_out={timed_out}",
         t0.elapsed(),
@@ -248,6 +248,57 @@ fn a_guest_killed_by_a_signal_leaves_fault_addr_code_thread_and_a_native_frame()
         runs,
         vec![kept.clone()],
         "exactly the kept crash tree remains under <data>/runs"
+    );
+}
+
+#[test]
+fn an_abort_records_the_bionic_abort_message_and_a_full_backtrace() {
+    let _guard = art_guard();
+    if require_art().is_none() {
+        return;
+    }
+    let data = seed_data("r3");
+    let out = data.parent().unwrap().join("out");
+    let _ = std::fs::remove_dir_all(&out);
+    let (stdout, stderr, timed_out) = run_crash_launch(&data, &out, "abort");
+    assert!(
+        !timed_out,
+        "the abort launch never returned.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let record = std::fs::read_to_string(out.join("session-exit.json")).unwrap_or_else(|e| {
+        panic!(
+            "no session-exit.json in {}: {e}\nstderr:\n{stderr}",
+            out.display()
+        )
+    });
+    let doc: serde_json::Value = serde_json::from_str(&record).expect("session-exit.json is JSON");
+    assert_eq!(doc["guest_signal"], serde_json::json!(6), "{record}");
+    let crash = &doc["native_crash"];
+    assert_eq!(crash["signal_name"], "SIGABRT", "{record}");
+    assert_eq!(crash["abort_message"], "ACOS crash test abort", "{record}");
+    let frames = crash["frames"].as_array().cloned().unwrap_or_default();
+    assert!(
+        frames.len() >= 5,
+        "the abort backtrace must go beyond the faulting frame:\n{record}"
+    );
+    assert!(
+        frames.iter().any(|f| {
+            f["map"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with(".dex")
+        }),
+        "the abort backtrace must include the Java frames:\n{record}"
+    );
+    let raw_path = doc["native_crash_path"]
+        .as_str()
+        .map(PathBuf::from)
+        .expect("native_crash_path");
+    let raw = std::fs::read_to_string(&raw_path)
+        .unwrap_or_else(|e| panic!("no raw dump at {}: {e}", raw_path.display()));
+    assert!(
+        raw.contains("ACOSABORT ACOS crash test abort"),
+        "the raw dump must keep the abort message:\n{raw}"
     );
 }
 

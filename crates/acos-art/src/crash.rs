@@ -36,6 +36,9 @@ use crate::LogEntry;
 /// Marker the guest's handler prints (and mirrors into the logd sink).
 pub const CRASH_MARKER: &str = "ACOSCRASH ";
 
+/// Marker the guest's handler prints when bionic recorded an abort message.
+pub const ABORT_MARKER: &str = "ACOSABORT ";
+
 /// The first line of ART's own unexpected-signal dump.
 const ART_HEADER: &str = "*** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***";
 
@@ -52,6 +55,8 @@ const MAX_FRAMES: usize = 48;
 pub struct NativeCrash {
     /// Raw `ACOSCRASH` JSON as the guest printed it.
     pub shim: Option<Value>,
+    /// bionic's abort message (`android_set_abort_message`), when one was set.
+    pub abort_message: Option<String>,
     /// The ART dump text (header through the end of the backtrace).
     pub raw: String,
     pub signal: Option<i64>,
@@ -132,6 +137,7 @@ impl NativeCrash {
                 "symbol": f.symbol,
             })).collect::<Vec<_>>(),
             "unmapped_frames": self.unmapped_frames,
+            "abort_message": self.abort_message,
             "shim": self.shim,
         })
     }
@@ -329,6 +335,22 @@ pub fn analyze(stdout: &str, stderr: &str, logs: &[LogEntry]) -> Option<NativeCr
             }
         }
     }
+    'abort: for text in [stderr, stdout] {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix(ABORT_MARKER) {
+                crash.abort_message = Some(rest.trim_end().to_string());
+                break 'abort;
+            }
+        }
+    }
+    if crash.abort_message.is_none() {
+        for e in logs.iter().rev() {
+            if let Some(rest) = e.message.strip_prefix(ABORT_MARKER) {
+                crash.abort_message = Some(rest.trim_end().to_string());
+                break;
+            }
+        }
+    }
     // ART's dump: stderr first (dump_on_stderr=1 writes to fd 2), then logd for
     // a guest whose handler was reached through a log-only path.
     crash.raw = art_block(stderr)
@@ -454,6 +476,7 @@ Backtrace:
         assert_eq!(c.thread_tid, Some(4412));
         assert_eq!(c.thread_name.as_deref(), Some("mqt_v_native"));
         assert_eq!(c.fault_pc.as_deref(), Some("00000000007c1f34"));
+        assert!(c.abort_message.is_none());
         assert_eq!(c.frames.len(), 3);
         assert_eq!(
             c.frames[0].map.as_deref(),
@@ -479,6 +502,31 @@ Backtrace:
     #[test]
     fn nothing_is_not_a_crash_record() {
         assert!(analyze("all good\n", "no fault here\n", &[]).is_none());
+    }
+
+    #[test]
+    fn abort_message_is_parsed_and_kept_in_json() {
+        let text = "\
+ACOSCRASH {\"source\":\"acos-shim\",\"signal\":6,\"code\":-1,\"fault_addr\":\"0x0\",\"pid\":2,\"tid\":16,\"thread\":\"acos-launch-wat\"}
+ACOSABORT FORTIFY: pthread_mutex_lock called on a destroyed mutex
+*** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+Fatal signal 6 (SIGABRT), code -1 (SI_QUEUE)
+Thread: 16 \"acos-launch-wat\"
+Backtrace:
+      #00 pc 0000000000000001  /apex/com.android.runtime/lib64/bionic/libc.so (abort+192)
+      #01 pc 0000000000000002  /system/lib64/libutils.so (android::Mutex::lock+16)
+";
+        let c = analyze("", text, &[]).expect("abort dump is a crash record");
+        assert_eq!(
+            c.abort_message.as_deref(),
+            Some("FORTIFY: pthread_mutex_lock called on a destroyed mutex")
+        );
+        assert_eq!(c.frames.len(), 2);
+        let json = c.to_json();
+        assert_eq!(
+            json["abort_message"],
+            serde_json::json!("FORTIFY: pthread_mutex_lock called on a destroyed mutex")
+        );
     }
 
     #[test]

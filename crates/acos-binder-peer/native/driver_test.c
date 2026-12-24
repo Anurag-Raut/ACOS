@@ -117,6 +117,7 @@ struct peer {
 };
 
 #define CODE_HANDLE_REPLY 770
+#define CODE_FD_REPLY 771
 #define TEST_HOST_NODE 0x12345678ull
 
 static struct peer g_peer;
@@ -182,6 +183,53 @@ static int peer_write_frame(uint32_t type, uint32_t seq, uint32_t code, uint32_t
     return peer_write_frame_from(type, seq, code, flags, target, data, dsize, offs, osize, 0, 0);
 }
 
+static int peer_write_frame_fd(uint32_t type, uint32_t seq, uint32_t code, uint32_t flags,
+                               uint64_t target, const void* data, size_t dsize,
+                               const void* offs, size_t osize, int fd) {
+    struct fhdr h = {0};
+    h.type = type;
+    h.seq = seq;
+    h.code = code;
+    h.flags = flags;
+    h.target = target;
+    h.data_size = dsize;
+    h.offsets_size = osize;
+    h.sender_pid = 777;
+    h.sender_euid = 1000;
+    struct iovec iov[3];
+    int niov = 0;
+    iov[niov].iov_base = &h;
+    iov[niov].iov_len = sizeof(h);
+    niov++;
+    if (dsize) {
+        iov[niov].iov_base = (void*)data;
+        iov[niov].iov_len = dsize;
+        niov++;
+    }
+    if (osize) {
+        iov[niov].iov_base = (void*)offs;
+        iov[niov].iov_len = osize;
+        niov++;
+    }
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof(cbuf));
+    struct msghdr msg = {0};
+    msg.msg_iov = iov;
+    msg.msg_iovlen = (size_t)niov;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof(int));
+    ssize_t n;
+    do {
+        n = sendmsg(g_peer.fd, &msg, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    return n > 0 ? 0 : -1;
+}
+
 static void* peer_main(void* arg) {
     (void)arg;
     int lfd = g_peer.listen_fd;
@@ -201,6 +249,22 @@ static void* peer_main(void* arg) {
         memcpy(&h, buf, sizeof(h));
         g_peer.requests++;
         if (h.type == F_REQ) {
+            if (h.code == CODE_FD_REPLY) {
+                uint8_t body[32];
+                memset(body, 0, sizeof(body));
+                struct flat_binder_object obj;
+                memset(&obj, 0, sizeof(obj));
+                obj.hdr.type = BINDER_TYPE_FD;
+                memcpy(body + 4, &obj, sizeof(obj));
+                uint64_t off = 4;
+                int pfd = open("/dev/null", O_RDONLY);
+                if (pfd >= 0) {
+                    peer_write_frame_fd(F_RSP, h.seq, 0, 0, h.target, body, sizeof(body), &off,
+                                        sizeof(off), pfd);
+                    close(pfd);
+                }
+                continue;
+            }
             if (h.code == CODE_HANDLE_REPLY) {
                 uint8_t body[32];
                 memset(body, 0, sizeof(body));
@@ -636,6 +700,27 @@ static void guest_request_handle_reply_for(int fd, uint32_t index) {
 
 static void guest_request_handle_reply(int fd) { guest_request_handle_reply_for(fd, 0); }
 
+static void guest_request_fd_reply(int fd) {
+    uint8_t data[8] = {0};
+    struct binder_transaction_data tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.target.handle = 0;
+    tr.code = CODE_FD_REPLY;
+    tr.data_size = sizeof(data);
+    tr.data.ptr.buffer = (binder_uintptr_t)(uintptr_t)data;
+    uint8_t write_buf[4 + sizeof(tr)];
+    uint32_t cmd = BC_TRANSACTION;
+    memcpy(write_buf, &cmd, 4);
+    memcpy(write_buf + 4, &tr, sizeof(tr));
+    struct binder_write_read bwr;
+    memset(&bwr, 0, sizeof(bwr));
+    bwr.write_size = sizeof(write_buf);
+    bwr.write_buffer = (binder_size_t)(uintptr_t)write_buf;
+    ioctl(fd, BINDER_WRITE_READ, &bwr);
+    guest_read(fd);
+    guest_wait_reply(fd);
+}
+
 /// The handle in the newest reply, or UINT32_MAX when there is no reply.
 static uint32_t last_reply_handle(void) {
     uint32_t handle = UINT32_MAX;
@@ -835,6 +920,47 @@ int main(void) {
     }
     free_all_txn_buffers();
     seen_flush(0);
+
+    seen_flush(0);
+    {
+        guest_request_fd_reply(fd);
+        struct seen rep[4];
+        int nrep = seen_copy(BR_REPLY, rep, 4);
+        uint32_t received = UINT32_MAX;
+        uint8_t* reply_buf = NULL;
+        if (nrep > 0 && rep[nrep - 1].buffer != NULL) {
+            reply_buf = rep[nrep - 1].buffer;
+            struct flat_binder_object obj;
+            memcpy(&obj, reply_buf + 4, sizeof(obj));
+            if (obj.hdr.type == BINDER_TYPE_FD) received = obj.handle;
+        }
+        int source = open("/dev/null", O_RDONLY);
+        int reused = -1;
+        int still_valid = 0;
+        if (received != UINT32_MAX && source >= 0) {
+            close((int)received);
+            if (dup2(source, (int)received) >= 0) {
+                reused = (int)received;
+                uint8_t write_buf[16];
+                uint32_t cmd = BC_FREE_BUFFER;
+                uint64_t ptr = (uint64_t)(uintptr_t)reply_buf;
+                memcpy(write_buf, &cmd, 4);
+                memcpy(write_buf + 4, &ptr, 8);
+                struct binder_write_read wbwr;
+                memset(&wbwr, 0, sizeof(wbwr));
+                wbwr.write_size = 12;
+                wbwr.write_buffer = (binder_size_t)(uintptr_t)write_buf;
+                ioctl(fd, BINDER_WRITE_READ, &wbwr);
+                still_valid = fcntl(reused, F_GETFD) != -1;
+            }
+        }
+        if (source >= 0) close(source);
+        snprintf(detail, sizeof(detail), "received=%u reused=%d valid_after_free=%d",
+                 received, reused, still_valid);
+        check(received != UINT32_MAX && reused >= 0 && still_valid,
+              "BC_FREE_BUFFER does not close a descriptor libbinder already closed", detail);
+        seen_flush(0);
+    }
 
     // 2. a host->guest callback arrives
     seen_flush(0);
