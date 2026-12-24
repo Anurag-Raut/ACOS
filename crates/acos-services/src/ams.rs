@@ -4352,13 +4352,10 @@ impl AmsState {
                     return Ok(START_DELIVERED_TO_TOP);
                 }
                 let first_removed = if reuse { position + 1 } else { position };
-                let removed: Vec<u64> = live[first_removed..].to_vec();
-                for token in &removed {
-                    if let Some(a) = self.activities.iter_mut().find(|a| a.token == *token) {
-                        a.finished = true;
-                    }
-                    self.pending_finishes.push(*token);
-                }
+                let mut cleared: Vec<u64> = live[first_removed..].to_vec();
+                cleared.reverse();
+                self.finish_for_start(task_id, &cleared);
+                self.cleared_by_top.extend(cleared);
                 self.bring_task_to_front(task_id);
                 if reuse {
                     self.new_intents.push((target_token, intent.clone()));

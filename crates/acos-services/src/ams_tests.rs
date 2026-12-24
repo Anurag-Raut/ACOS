@@ -4736,3 +4736,81 @@
             (0x99, 5, Some("done"))
         );
     }
+
+    #[test]
+    fn app_task_clear_top_finishes_cleared_activities_and_cancels_their_results() {
+        const PKG: &str = "dev.acos.fixtures.apptask";
+        const MAIN: &str = "dev.acos.fixtures.apptask.MainActivity";
+        const SECOND: &str = "dev.acos.fixtures.apptask.SecondActivity";
+        const THIRD: &str = "dev.acos.fixtures.apptask.ThirdActivity";
+        let mut state = AmsState::new();
+        state.manifests.packages.push(PackageRecord {
+            package: PKG.into(),
+            uid: 10_300,
+            activities: [MAIN, SECOND, THIRD]
+                .into_iter()
+                .map(|class| DeclaredComponent {
+                    package: PKG.into(),
+                    class: class.into(),
+                    exported: true,
+                    permission: None,
+                    launch_mode: 0,
+                    filters: Vec::new(),
+                })
+                .collect(),
+            ..PackageRecord::default()
+        });
+        assert_eq!(
+            state
+                .start_activity(&IntentFacts::explicit(PKG, MAIN), 0, 0, -1)
+                .expect("start main"),
+            START_SUCCESS
+        );
+        let main_token = state.activities[0].token;
+        let task_id = state.tasks[0].id;
+        assert_eq!(
+            state
+                .start_activity(&IntentFacts::explicit(PKG, SECOND), 0, main_token, 5)
+                .expect("start second"),
+            START_SUCCESS
+        );
+        let second_token = state.activities[1].token;
+        assert_eq!(
+            state
+                .start_activity(&IntentFacts::explicit(PKG, THIRD), 0, second_token, 6)
+                .expect("start third"),
+            START_SUCCESS
+        );
+        let third_token = state.activities[2].token;
+        let mut clear = IntentFacts::explicit(PKG, MAIN);
+        clear.flags = CLEAR_TOP | 0x2000_0000;
+        assert_eq!(
+            state
+                .start_activity_in_task(task_id, &clear, None)
+                .expect("app task clear top"),
+            START_DELIVERED_TO_TOP
+        );
+        assert_eq!(
+            state.tasks.iter().find(|task| task.id == task_id).unwrap().activities,
+            vec![main_token],
+            "cleared activities leave the task list"
+        );
+        assert!(state.activities.iter().filter(|a| a.token == second_token).all(|a| a.finished));
+        assert!(state.activities.iter().filter(|a| a.token == third_token).all(|a| a.finished));
+        assert_eq!(
+            state.pending_finishes,
+            vec![third_token, second_token],
+            "cleared activities finish top first"
+        );
+        assert_eq!(
+            state
+                .cancelled_results
+                .iter()
+                .map(|route| (route.result_to, route.request_code))
+                .collect::<Vec<_>>(),
+            vec![(main_token, 5)],
+            "the result to a live caller cancels; the result to a cleared caller does not"
+        );
+        assert!(state.cleared_by_top.contains(&second_token));
+        assert!(state.cleared_by_top.contains(&third_token));
+    }
