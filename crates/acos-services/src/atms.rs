@@ -139,6 +139,8 @@ pub enum ClientTransactionItem {
         /// The saved instance state carried across the relaunch.
         saved_clicks: u32,
     },
+    /// `ActivityResultItem` callback only (no lifecycle resume).
+    ActivityResult,
 }
 
 impl ClientTransactionItem {
@@ -152,6 +154,7 @@ impl ClientTransactionItem {
             Self::StopActivity { .. } => 4,
             Self::DestroyActivity { .. } => 5,
             Self::RelaunchActivity { .. } => 6,
+            Self::ActivityResult => 7,
         }
     }
 
@@ -193,7 +196,9 @@ impl ClientTransactionItem {
             Self::DestroyActivity { finished } => {
                 Some(crate::client_transaction::destroy_item(*finished, 0))
             }
-            Self::LaunchActivity { .. } | Self::RelaunchActivity { .. } => None,
+            Self::LaunchActivity { .. }
+            | Self::RelaunchActivity { .. }
+            | Self::ActivityResult => None,
         }
     }
 
@@ -207,6 +212,7 @@ impl ClientTransactionItem {
             Self::StopActivity { .. } => vec![LifecycleState::Stopped],
             Self::DestroyActivity { .. } => vec![LifecycleState::Destroyed],
             Self::RelaunchActivity { .. } => vec![LifecycleState::Recreated],
+            Self::ActivityResult => Vec::new(),
         }
     }
 }
@@ -1035,6 +1041,8 @@ pub struct AtmsState {
     destroy_after_resume: Vec<u64>,
     /// Cancelled requests whose caller has not resumed yet.
     pending_results: Vec<crate::ams::ResultRoute>,
+    /// Activity results waiting for their target activity to resume.
+    stored_activity_results: Vec<crate::ams::PendingActivityResult>,
     pub expected_guest_activities: std::collections::VecDeque<(String, i32)>,
     /// Host-minted activity tokens (`acos.launch` mint code 4) the guest has
     /// not reported back yet. Only these (and guest-tagged tokens or recorded
@@ -1101,6 +1109,7 @@ impl AtmsState {
             primary_activity: None,
             destroy_after_resume: Vec::new(),
             pending_results: Vec::new(),
+            stored_activity_results: Vec::new(),
             expected_guest_activities: std::collections::VecDeque::new(),
             host_minted_activity_tokens: std::collections::BTreeSet::new(),
             auto_pip_pending: std::collections::BTreeSet::new(),
@@ -1992,6 +2001,7 @@ impl AtmsState {
                 ClientTransactionItem::RelaunchActivity { .. } => {
                     self.transition(token, Transition::Relaunch)?;
                 }
+                ClientTransactionItem::ActivityResult => {}
             }
         }
         self.transactions.push(transaction);
@@ -3100,6 +3110,128 @@ impl AtmsState {
             );
         }
         self.send_pending_results(token);
+        self.deliver_stored_activity_results(token);
+    }
+
+    /// Emit activity results queued for `token` through `Activity.createPendingResult`.
+    fn deliver_stored_activity_results(&mut self, token: u64) {
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stored_activity_results)
+            .into_iter()
+            .partition(|item| item.target == token);
+        self.stored_activity_results = waiting;
+        for item in ready {
+            if self.activity_result_ready(token) {
+                self.emit_activity_result(item);
+            } else if self
+                .activities
+                .iter()
+                .any(|activity| activity.token == token && !activity.finished)
+            {
+                self.stored_activity_results.push(item);
+            } else {
+                self.log_event(
+                    "ActivityManagerResult",
+                    acos_protocol::LogLevel::Warn,
+                    format!("createPendingResult result for token={token:#x} dropped: activity is gone or finished"),
+                );
+            }
+        }
+    }
+
+    fn activity_result_ready(&self, token: u64) -> bool {
+        let Some(record) = self.activities.iter().find(|activity| activity.token == token) else {
+            return false;
+        };
+        if record.finished {
+            return false;
+        }
+        let resumed = record.resumed || record.lifecycle == ActivityLifecycle::Resumed;
+        if !resumed {
+            return false;
+        }
+        let tag = self.activity_tag(token);
+        self.processes
+            .iter()
+            .any(|process| process.tag == tag && process.attached && process.app_thread.is_some())
+    }
+
+    /// Deliver one `createPendingResult` result to its target activity.
+    fn emit_activity_result(&mut self, item: crate::ams::PendingActivityResult) {
+        let data_intent = match item.data.as_ref() {
+            Some(facts) => match crate::client_transaction::intent(facts) {
+                Ok(intent) => Some(intent),
+                Err(error) => {
+                    self.log_event(
+                        "ActivityManagerResult",
+                        acos_protocol::LogLevel::Warn,
+                        format!("result data Intent could not be encoded: {error}"),
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let info = crate::client_transaction::result_info(
+            item.who.as_deref(),
+            item.request_code,
+            item.result_code,
+            data_intent,
+        );
+        let result = crate::client_transaction::activity_result_item(vec![info]);
+        let transaction = crate::client_transaction::client_transaction(
+            Some(acos_parcel::BinderId(item.target)),
+            None,
+            vec![result],
+        );
+        let tag = self.activity_tag(item.target);
+        self.log_event(
+            "ActivityManagerResult",
+            acos_protocol::LogLevel::Debug,
+            format!(
+                "tag={tag} token={:#x} ActivityResultItem(request={}, code={}, who={:?})",
+                item.target, item.request_code, item.result_code, item.who
+            ),
+        );
+        self.pending_lifecycle_calls.push(PendingLifecycleCall {
+            tag,
+            token: item.target,
+            item: ClientTransactionItem::ActivityResult,
+            method: "scheduleTransaction".into(),
+            args: vec![Value::TypedObject(transaction)],
+        });
+    }
+
+    /// Drain activity results the AMS queued from `createPendingResult` senders.
+    pub fn flush_pending_activity_results(&mut self) {
+        let incoming = std::mem::take(&mut self.ams.pending_activity_results);
+        for item in incoming {
+            self.deliver_or_store_activity_result(item);
+        }
+        let stored = std::mem::take(&mut self.stored_activity_results);
+        for item in stored {
+            self.deliver_or_store_activity_result(item);
+        }
+    }
+
+    fn deliver_or_store_activity_result(&mut self, item: crate::ams::PendingActivityResult) {
+        if self.activity_result_ready(item.target) {
+            self.emit_activity_result(item);
+        } else if self
+            .activities
+            .iter()
+            .any(|activity| activity.token == item.target && !activity.finished)
+        {
+            self.stored_activity_results.push(item);
+        } else {
+            self.log_event(
+                "ActivityManagerResult",
+                acos_protocol::LogLevel::Warn,
+                format!(
+                    "createPendingResult result for token={:#x} dropped: activity is gone or finished",
+                    item.target
+                ),
+            );
+        }
     }
 
     fn send_pending_results(&mut self, token: u64) {
@@ -7576,14 +7708,41 @@ impl AtmsService {
                             .collect();
                         (old_token, pending)
                     });
-                let Some(result) = crate::ams::dispatch_with_caller(
-                    &mut state.ams,
-                    interface,
-                    method,
-                    args,
-                    caller_tag,
-                )?
-                else {
+                let invalid_result_sender = if interface == "android.app.IActivityManager"
+                    && matches!(
+                        method.name.as_str(),
+                        "getIntentSender" | "getIntentSenderWithFeature"
+                    )
+                    && args.first().and_then(Value::as_int)
+                        == Some(crate::pending_intent::TYPE_ACTIVITY_RESULT)
+                {
+                    let base = usize::from(method.name == "getIntentSenderWithFeature");
+                    let token = args
+                        .get(2 + base)
+                        .and_then(Value::as_binder)
+                        .map_or(0, |binder| binder.0);
+                    !state
+                        .activities
+                        .iter()
+                        .any(|activity| activity.token == token && !activity.finished)
+                } else {
+                    false
+                };
+                let result = if invalid_result_sender {
+                    Some(CallResult {
+                        reply: vec![Value::Binder(None)],
+                        deliveries: Vec::new(),
+                    })
+                } else {
+                    crate::ams::dispatch_with_caller(
+                        &mut state.ams,
+                        interface,
+                        method,
+                        args,
+                        caller_tag,
+                    )?
+                };
+                let Some(result) = result else {
                     return Err(ServiceError::UnsupportedAndroidApi {
                         interface: interface.to_string(),
                         code: method.code,
@@ -7607,6 +7766,7 @@ impl AtmsService {
                 }
                 state.apply_result_clears();
                 state.enqueue_pending_resumes();
+                state.flush_pending_activity_results();
                 // `broadcastIntent` reaches the app's dynamic receivers: the
                 // host materialises each `IIntentReceiver.performReceive` from
                 // the queued match (ADR-0029 late modules need this for
@@ -7641,6 +7801,7 @@ impl AtmsService {
                             .collect::<Vec<_>>()
                     );
                 }
+                state.flush_pending_activity_results();
                 deliveries.extend(take_receiver_deliveries(state));
                 deliveries.extend(drain_lifecycle_deliveries(state));
                 return Ok(CallResult {

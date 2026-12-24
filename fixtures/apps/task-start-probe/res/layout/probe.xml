@@ -17,133 +17,162 @@
     <Button
         android:id="@+id/second"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="second" />
 
     <Button
         android:id="@+id/second_result"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="second_result" />
 
     <Button
         android:id="@+id/third"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="third" />
 
     <Button
         android:id="@+id/other"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="other" />
 
     <Button
         android:id="@+id/main_clear_top"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="main_clear_top" />
 
     <Button
         android:id="@+id/main_clear_single"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="main_clear_single" />
 
     <Button
         android:id="@+id/main_new_task"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="main_new_task" />
 
     <Button
         android:id="@+id/main_launcher"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="main_launcher" />
 
     <Button
         android:id="@+id/main_data"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="main_data" />
 
     <Button
         android:id="@+id/second_new_task"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="second_new_task" />
 
     <Button
         android:id="@+id/top_new_task"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="top_new_task" />
 
     <Button
         android:id="@+id/single_task"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="single_task" />
 
     <Button
         android:id="@+id/single_instance"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="single_instance" />
 
     <Button
         android:id="@+id/pi_second"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="pi_second" />
 
     <Button
         android:id="@+id/pi_cancelled"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="pi_cancelled" />
 
     <Button
         android:id="@+id/pi_one_shot"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="pi_one_shot" />
 
     <Button
         android:id="@+id/pi_broadcast"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="pi_broadcast" />
 
     <Button
         android:id="@+id/pi_service"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="pi_service" />
 
     <Button
         android:id="@+id/close"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="32dp"
         android:padding="0dp"
         android:text="close" />
+
+    <Button
+        android:id="@+id/pi_many"
+        android:layout_width="match_parent"
+        android:layout_height="32dp"
+        android:padding="0dp"
+        android:text="pi_many" />
+
+    <Button
+        android:id="@+id/pi_result"
+        android:layout_width="match_parent"
+        android:layout_height="32dp"
+        android:padding="0dp"
+        android:text="pi_result" />
+
+    <Button
+        android:id="@+id/pi_result_cancel"
+        android:layout_width="match_parent"
+        android:layout_height="32dp"
+        android:padding="0dp"
+        android:text="pi_result_cancel" />
+
+    <Button
+        android:id="@+id/pi_ordered"
+        android:layout_width="match_parent"
+        android:layout_height="32dp"
+        android:padding="0dp"
+        android:text="pi_ordered" />
+
 </LinearLayout>

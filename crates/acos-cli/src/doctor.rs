@@ -426,6 +426,7 @@ fn check_install(home: &Path) -> Vec<Check> {
             "install_sysroot",
             format!("{}", sysroot.display()),
         ));
+        out.push(check_install_framework_overlay(&sysroot));
     } else {
         out.push(Check::fail(
             "install_sysroot",
@@ -544,6 +545,37 @@ fn check_webview_engine() -> Check {
             "Run `acos doctor --fetch-webview` to download and verify the pinned WebView engine, \
              or let the first `webview: real` launch download it with progress.",
         )
+    }
+}
+
+fn check_install_framework_overlay(sysroot: &Path) -> Check {
+    let jar = sysroot.join("system/framework/framework.jar");
+    match acos_art::framework_overlay_at(&jar) {
+        Ok(acos_art::FrameworkOverlay::V3) => Check::ok(
+            "install_framework_overlay",
+            format!("v3 ({})", jar.display()),
+        ),
+        Ok(acos_art::FrameworkOverlay::Older(version)) => Check::fail(
+            "install_framework_overlay",
+            format!(
+                "framework overlay v{version} at {} (missing framework overlay v3: TextureView in software windows)",
+                jar.display()
+            ),
+            "Rebuild the sysroot with tools/fetch/art-sysroot.sh, or reinstall ACOS from a v3 sysroot.",
+        ),
+        Ok(acos_art::FrameworkOverlay::Missing) => Check::fail(
+            "install_framework_overlay",
+            format!(
+                "stock framework.jar at {} has no ACOS framework overlay (missing framework overlay v3)",
+                jar.display()
+            ),
+            "Rebuild the sysroot with tools/fetch/art-sysroot.sh, or reinstall ACOS from a v3 sysroot.",
+        ),
+        Err(error) => Check::fail(
+            "install_framework_overlay",
+            format!("{}: {error}", jar.display()),
+            "The sysroot is incomplete; reinstall with tools/release/install.sh.",
+        ),
     }
 }
 
@@ -988,6 +1020,40 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.failures(), vec!["c"]);
         assert!(report.to_text().contains("fix: fix it"));
+    }
+
+    #[test]
+    fn install_framework_overlay_check_accepts_v3_only() {
+        let root = std::env::temp_dir().join(format!(
+            "acos-doctor-overlay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let framework = root.join("system/framework");
+        std::fs::create_dir_all(&framework).unwrap();
+        let jar = framework.join("framework.jar");
+        std::fs::write(&jar, b"dex\0acos-framework-overlay/v3\0").unwrap();
+        let good = check_install_framework_overlay(&root);
+        assert_eq!(good.name, "install_framework_overlay");
+        assert_eq!(good.status, "ok");
+        assert!(good.detail.contains("v3"), "{}", good.detail);
+
+        std::fs::write(&jar, b"dex\0acos-framework-overlay/v2\0").unwrap();
+        let old = check_install_framework_overlay(&root);
+        assert_eq!(old.status, "fail");
+        assert!(old.detail.contains("v2"), "{}", old.detail);
+        assert!(old.detail.contains("v3"), "{}", old.detail);
+
+        std::fs::write(&jar, b"dex\0android/app/Activity;\0").unwrap();
+        let stock = check_install_framework_overlay(&root);
+        assert_eq!(stock.status, "fail");
+        assert!(stock.detail.contains("stock framework.jar"), "{}", stock.detail);
+        assert!(stock.detail.contains("v3"), "{}", stock.detail);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

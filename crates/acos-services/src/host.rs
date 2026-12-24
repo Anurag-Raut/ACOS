@@ -407,7 +407,17 @@ impl std::fmt::Debug for NodeRegistrar {
 impl NodeRegistrar {
     /// Allocate a binder and park `object` for installation under it.
     pub fn register(&self, descriptor: &'static str, object: Box<dyn ServiceObject>) -> BinderId {
+        self.register_with(descriptor, move |_| object)
+    }
+
+    /// Allocate a binder, build the object with its own handle, and park it.
+    pub fn register_with(
+        &self,
+        descriptor: &'static str,
+        build: impl FnOnce(BinderId) -> Box<dyn ServiceObject>,
+    ) -> BinderId {
         let binder = self.registry.register_local(descriptor);
+        let object = build(binder);
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1122,10 +1132,10 @@ pub(crate) fn manifest_schedule_receiver_args(
         crate::value::Value::Parcelable(intent.to_parcelable()),
         crate::value::Value::Parcelable(info.clone()),
         crate::value::Value::Parcelable(crate::a11y_bind::default_compat_info()),
-        crate::value::Value::Int(0),
-        crate::value::Value::Str(None),
-        crate::value::Value::Parcelable(crate::value::Parcelable::Null),
-        crate::value::Value::Bool(false),
+        crate::value::Value::Int(receiver.result_code),
+        crate::value::Value::Str(receiver.result_data.clone()),
+        crate::value::Value::Bundle(receiver.result_extras.clone()),
+        crate::value::Value::Bool(receiver.ordered),
         crate::value::Value::Bool(false),
         crate::value::Value::Int(0),
         crate::value::Value::Int(PROCESS_STATE_RECEIVER),
@@ -2970,6 +2980,22 @@ impl ServiceHost {
     /// Retire a guest-released compositor layer handle unless its frame is
     /// still shown.
     pub fn guest_released_node(&mut self, binder: BinderId) -> usize {
+        if self.descriptor_of(binder) == Some(crate::pending_intent::DESCRIPTOR) {
+            let removed = self
+                .atms
+                .as_ref()
+                .map(|atms| {
+                    let mut state = atms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.ams.intent_senders.guest_released(binder.0)
+                })
+                .unwrap_or(false);
+            if removed && self.held_refs(binder) == 0 {
+                return usize::from(self.drop_dynamic_node(binder));
+            }
+            return 0;
+        }
         if self.descriptor_of(binder) != Some(crate::surface_client::LAYER_HANDLE_DESCRIPTOR) {
             return 0;
         }

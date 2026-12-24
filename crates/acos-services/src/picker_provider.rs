@@ -69,7 +69,7 @@ pub const PICKER_CLASS: &str = "com.acos.picker.PickerProvider";
 pub const PICKER_PROCESS: &str = "com.acos.picker";
 
 /// Maximum entries retained per session (oldest evicted when full).
-pub const MAX_PICKER_ENTRIES: usize = 64;
+pub const MAX_PICKER_ENTRIES: usize = 1024;
 
 /// `IContentProvider` transaction codes (AOSP API 34 `IContentProvider.java`).
 mod tx {

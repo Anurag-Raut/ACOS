@@ -36,7 +36,6 @@ const START_FLAG_RETRY: i32 = 0x2;
 
 pub const FOREGROUND_START_TIMEOUT: Duration = Duration::from_millis(30_000);
 
-pub const MAX_PENDING_STARTS: usize = 256;
 const MAX_EVENTS: usize = 64;
 
 #[derive(Debug, Clone)]
@@ -335,15 +334,6 @@ impl HostServices {
             return;
         }
         let record = self.starts.entry(package, class);
-        if record.pending_starts.len() >= MAX_PENDING_STARTS {
-            let component = record.key();
-            self.starts.note(
-                component,
-                "start_refused",
-                format!("more than {MAX_PENDING_STARTS} start requests are waiting for the service's process"),
-            );
-            return;
-        }
         record.start_requested = true;
         record.stop_check = false;
         record.foreground.required = fg_required;

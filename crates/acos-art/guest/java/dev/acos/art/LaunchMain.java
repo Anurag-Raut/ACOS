@@ -6884,6 +6884,7 @@ public final class LaunchMain {
      * capture sequence number (`ams.rs`).
      */
     static final int START_CAPTURED_BASE = 0x40000000;
+    static final int START_CANCELED = -96;
 
     static IBinder extractRequester(java.lang.reflect.Method m, Object[] a) {
         if (m == null || a == null) return null;
@@ -7061,7 +7062,7 @@ public final class LaunchMain {
                                             + "\"detail\":\"ACOS cannot launch a bundled startActivities "
                                             + "request; no Activity was fabricated\"}");
                                     System.out.flush();
-                                    return m.getReturnType() == int.class ? 0 : null;
+                                    return m.getReturnType() == int.class ? START_CANCELED : null;
                                 }
                                 // MPROC1: an implicit intent is decided by the
                                 // **host** package manager, exactly as on a
@@ -7194,7 +7195,7 @@ public final class LaunchMain {
                                             + " type=" + esc(String.valueOf(intent.getType()))
                                             + " data=" + esc(String.valueOf(intent.getDataString())));
                                     System.out.flush();
-                                    return m.getReturnType() == int.class ? 3 : null;
+                                    return m.getReturnType() == int.class ? START_CANCELED : null;
                                 }
                                 try {
                                     if (launchLocalActivity(intent)) return result;
@@ -7205,14 +7206,14 @@ public final class LaunchMain {
                                             + esc(String.valueOf(unwrap(t))) + "\"}");
                                     System.out.flush();
                                     // START_CANCELED, never a fabricated success.
-                                    return m.getReturnType() == int.class ? 2 : null;
+                                    return m.getReturnType() == int.class ? START_CANCELED : null;
                                 }
                                 System.out.println("ACOSUNSUPPORTED {\"code\":\"UNSUPPORTED_ANDROID_API\","
                                         + "\"call\":\"" + esc(call) + "\","
                                         + "\"detail\":\"the Intent names a component this package cannot "
                                         + "launch; no Activity was fabricated\"}");
                                 System.out.flush();
-                                return m.getReturnType() == int.class ? 2 : null;
+                                return m.getReturnType() == int.class ? START_CANCELED : null;
                             }
                             try {
                                 Object res = m.invoke(delegate, a);

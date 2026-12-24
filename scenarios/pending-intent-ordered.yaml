@@ -1,0 +1,45 @@
+# pending-intent-ordered: an ordered broadcast sent through a PendingIntent
+# runs receivers by priority and calls OnFinished with the final result.
+version: 1
+name: pending-intent-ordered
+description: >-
+  Send a broadcast PendingIntent with two ordered receivers and OnFinished,
+  and check priority order, carried result extras and the final callback.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+  - logs
+expectation: pass
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: second}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: pi_ordered}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      timeout_ms: 5000
+      patterns:
+        - '^ordered-high code=5$'
+        - '^ordered-low code=42 data=from-high stage=high$'
+        - '^ordered-finished code=43 data=from-low stage=done$'
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: false
+      timeout_ms: 5000
+      patterns:
+        - '^ordered-sent$'

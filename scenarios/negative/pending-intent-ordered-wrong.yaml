@@ -1,0 +1,37 @@
+# pending-intent-ordered negative twin: the low-priority receiver must not run
+# before the high-priority receiver.
+version: 1
+name: pending-intent-ordered-wrong
+description: >-
+  Send the ordered broadcast PendingIntent and assert that the low-priority
+  receiver ran before the high-priority receiver.
+app: fixtures/build/apps/task-start-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities:
+  - lifecycle
+  - ui.text
+  - input
+  - logs
+expectation: fail
+budgets: {memory_mib: 512, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.taskstart/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: second}
+      timeout_ms: 5000
+  - tap:
+      selector: {id: pi_ordered}
+  - assert_log:
+      tag: AcosTaskStart
+      since_previous_step: false
+      ordered: true
+      timeout_ms: 5000
+      patterns:
+        - '^ordered-low code=5 data=null stage=null$'
+        - '^ordered-high code=5$'

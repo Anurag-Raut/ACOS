@@ -574,11 +574,11 @@
     }
 
     #[test]
-    fn an_ordered_broadcast_is_a_structured_unsupported() {
+    fn an_ordered_broadcast_delivers_first_then_finishes_after_receiver() {
         let mut state = AmsState::new();
         state.manifests = db_with_fixture();
         let intent = IntentFacts::action("dev.acos.fixtures.svcprovider.ECHO");
-        let err = state
+        let matched = state
             .broadcast(
                 &intent,
                 0x99,
@@ -586,13 +586,25 @@
                 Some("done".into()),
                 &BroadcastSender::system(),
             )
-            .expect_err("ordered delivery is not modelled");
-        assert!(matches!(err, ServiceError::UnsupportedAndroidApi { .. }));
+            .expect("ordered delivery is modelled");
+        assert_eq!(matched, 1);
+        let manifest = state.take_pending_manifest_receivers();
+        assert_eq!(manifest.len(), 1);
+        assert!(manifest[0].ordered);
+        assert_eq!(manifest[0].result_code, 7);
+        assert_eq!(manifest[0].result_data.as_deref(), Some("done"));
         assert!(
-            state.take_pending_receivers().is_empty()
-                && state.take_pending_manifest_receivers().is_empty(),
-            "a refused broadcast delivers nothing at all"
+            state.take_pending_receivers().is_empty(),
+            "the final result waits for the receiver to finish"
         );
+        assert!(state.finish_receiver(0, 8, Some("updated".into()), None, false));
+        let finished = state.take_pending_receivers();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(
+            (finished[0].receiver, finished[0].result_code, finished[0].result_data.as_deref()),
+            (0x99, 8, Some("updated"))
+        );
+        assert!(!finished[0].ordered);
     }
 
     #[test]
@@ -1315,6 +1327,7 @@
             sender: BroadcastSender::system(),
             result_code: 0,
             result_data: None,
+            result_extras: None,
             ordered: false,
             initial_sticky: true,
         };
@@ -2513,6 +2526,10 @@
             intent: intent.clone(),
             sender: sender.clone(),
             share_identity: true,
+            result_code: 0,
+            result_data: None,
+            result_extras: None,
+            ordered: false,
         };
         let args = crate::host::manifest_schedule_receiver_args(
             &receiver,
@@ -2900,21 +2917,15 @@
         assert_eq!((delivered[0].receiver, delivered[0].result_code), (0x88, 7));
         assert_eq!(delivered[0].sender.uid, 10_120);
 
-        dispatch_ok(
+        let reply = dispatch_ok(
             &mut state,
             "sendIntentSender",
-            &send_args(binder, 7, None, 0, Some("app.permission.NOT_HELD")),
+            &send_args(binder, 7, None, 0x99, Some("app.permission.NOT_HELD")),
         );
-        assert!(state.take_pending_receivers().is_empty(), "the receiver lacks the permission");
-
-        let refused = dispatch(
-            &mut state,
-            "android.app.IActivityManager",
-            &ams_method("sendIntentSender"),
-            &send_args(binder, 7, None, 0x99, None),
-        );
-        assert!(matches!(refused, Err(ServiceError::UnsupportedAndroidApi { .. })));
-        assert!(state.take_pending_receivers().is_empty(), "a refusal delivers nothing");
+        assert_eq!(reply, vec![Value::Int(START_SUCCESS)]);
+        let finished = state.take_pending_receivers();
+        assert_eq!(finished.len(), 1, "only OnFinished runs when the receiver lacks permission");
+        assert_eq!((finished[0].receiver, finished[0].result_code), (0x99, 7));
 
         let work = IntentFacts::explicit("app.one", "app.one.Work");
         let (mut state, binder) = send_state(TYPE_SERVICE, 0, vec![work]);
@@ -2924,22 +2935,27 @@
     }
 
     #[test]
-    fn send_intent_sender_refuses_by_name_what_it_does_not_serve() {
+    fn send_intent_sender_serves_create_pending_result_and_refuses_unknown_sender() {
         let result = crate::pending_intent::TYPE_ACTIVITY_RESULT;
         let (mut state, binder) = send_state(result, 0, vec![IntentFacts::default()]);
-        for (target, name) in [(binder, "createPendingResult"), (0x1234, "did not create")] {
-            let refused = dispatch(
-                &mut state,
-                "android.app.IActivityManager",
-                &ams_method("sendIntentSender"),
-                &send_args(target, 0, None, 0, None),
-            );
-            match refused {
-                Err(ServiceError::UnsupportedAndroidApi { method, .. }) => {
-                    assert!(method.contains(name), "{method}");
-                }
-                other => panic!("expected a refusal, got {other:?}"),
+        let reply = dispatch_ok(
+            &mut state,
+            "sendIntentSender",
+            &send_args(binder, 0, None, 0, None),
+        );
+        assert_eq!(reply, vec![Value::Int(START_SUCCESS)]);
+        assert_eq!(state.pending_activity_results.len(), 1);
+        let refused = dispatch(
+            &mut state,
+            "android.app.IActivityManager",
+            &ams_method("sendIntentSender"),
+            &send_args(0x1234, 0, None, 0, None),
+        );
+        match refused {
+            Err(ServiceError::UnsupportedAndroidApi { method, .. }) => {
+                assert!(method.contains("did not create"), "{method}");
             }
+            other => panic!("expected a refusal, got {other:?}"),
         }
     }
 
@@ -4300,4 +4316,219 @@
             Err(ShellStartError::Unresolved)
         );
         assert!(state.take_pending_launches().is_empty());
+    }
+
+    fn ordered_receivers_state() -> AmsState {
+        let mut state = AmsState::new();
+        state.manifests.packages.push(PackageRecord {
+            package: "recv.high".into(),
+            uid: 10_150,
+            receivers: vec![DeclaredComponent {
+                package: "recv.high".into(),
+                class: "recv.high.Broadcast".into(),
+                exported: true,
+                permission: None,
+                launch_mode: 0,
+                filters: vec![Filter {
+                    actions: vec!["ord.ACTION".into()],
+                    priority: 5,
+                    ..Filter::default()
+                }],
+            }],
+            ..PackageRecord::default()
+        });
+        state.install_accepted_receiver(
+            0x88,
+            "dyn.one",
+            10_151,
+            None,
+            ReceiverFilter {
+                actions: vec!["ord.ACTION".into()],
+                priority: 9,
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        state.install_accepted_receiver(
+            0x77,
+            "dyn.two",
+            10_152,
+            None,
+            ReceiverFilter {
+                actions: vec!["ord.ACTION".into()],
+                priority: 2,
+                ..ReceiverFilter::default()
+            },
+            0,
+        );
+        state
+    }
+
+    fn extra_bundle(key: &str, value: &str) -> Bundle {
+        let mut bundle = Bundle::new();
+        bundle.put(key, Value::Str(Some(value.into())));
+        bundle
+    }
+
+    #[test]
+    fn ordered_broadcast_runs_receivers_by_priority_with_result_extras_and_on_finished() {
+        let mut state = ordered_receivers_state();
+        let intent = IntentFacts::action("ord.ACTION");
+        let initial = extra_bundle("k", "init");
+        let one = extra_bundle("k", "one");
+        let two = extra_bundle("k", "two");
+        let last = extra_bundle("k", "last");
+        let matched = state
+            .broadcast_with_options(
+                &intent,
+                0x99,
+                5,
+                Some("init".into()),
+                &BroadcastSender::system(),
+                BroadcastOptions {
+                    share_identity: false,
+                    required_permissions: &[],
+                    result_extras: Some(&initial),
+                },
+            )
+            .expect("ordered broadcast");
+        assert_eq!(matched, 3, "two dynamic receivers and one manifest receiver");
+        let first = state.take_pending_receivers();
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            (
+                first[0].receiver,
+                first[0].ordered,
+                first[0].result_code,
+                first[0].result_data.as_deref()
+            ),
+            (0x88, true, 5, Some("init"))
+        );
+        assert_eq!(first[0].result_extras.as_ref(), Some(&initial));
+        assert!(!state.finish_receiver(0xDEAD, 99, None, None, false));
+        assert!(
+            state.take_pending_receivers().is_empty(),
+            "an unknown finishReceiver is ignored"
+        );
+
+        assert!(state.finish_receiver(0x88, 6, Some("one".into()), Some(one.clone()), false));
+        let manifest = state.take_pending_manifest_receivers();
+        assert_eq!(manifest.len(), 1);
+        assert_eq!(
+            (
+                manifest[0].class.as_str(),
+                manifest[0].ordered,
+                manifest[0].result_code,
+                manifest[0].result_data.as_deref()
+            ),
+            ("recv.high.Broadcast", true, 6, Some("one"))
+        );
+        assert_eq!(manifest[0].result_extras.as_ref(), Some(&one));
+        let scheduled = crate::host::manifest_schedule_receiver_args(
+            &manifest[0],
+            &manifest[0].intent,
+            &Parcelable::Null,
+        );
+        assert_eq!(scheduled[3], Value::Int(6));
+        assert_eq!(scheduled[4], Value::Str(Some("one".into())));
+        assert_eq!(scheduled[5], Value::Bundle(Some(one.clone())));
+        assert_eq!(scheduled[6], Value::Bool(true));
+
+        assert!(state.finish_receiver(0, 7, Some("two".into()), Some(two.clone()), false));
+        let second = state.take_pending_receivers();
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            (
+                second[0].receiver,
+                second[0].ordered,
+                second[0].result_code,
+                second[0].result_data.as_deref()
+            ),
+            (0x77, true, 7, Some("two"))
+        );
+        assert_eq!(second[0].result_extras.as_ref(), Some(&two));
+
+        assert!(state.finish_receiver(0x77, 8, Some("final".into()), Some(last.clone()), false));
+        let finished = state.take_pending_receivers();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(
+            (
+                finished[0].receiver,
+                finished[0].ordered,
+                finished[0].result_code,
+                finished[0].result_data.as_deref()
+            ),
+            (0x99, false, 8, Some("final"))
+        );
+        assert_eq!(finished[0].result_extras.as_ref(), Some(&last));
+        assert!(state.ordered_broadcasts.is_empty());
+    }
+
+    #[test]
+    fn ordered_broadcast_abort_stops_delivery_unless_no_abort_is_set() {
+        let mut state = ordered_receivers_state();
+        let intent = IntentFacts::action("ord.ACTION");
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &intent,
+                    0x99,
+                    1,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("ordered"),
+            3
+        );
+        assert_eq!(state.take_pending_receivers()[0].receiver, 0x88);
+        assert!(state.finish_receiver(0x88, 4, Some("aborted".into()), None, true));
+        assert!(state.take_pending_manifest_receivers().is_empty());
+        assert!(state.ordered_broadcasts.is_empty());
+        let finished = state.take_pending_receivers();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(
+            (
+                finished[0].receiver,
+                finished[0].result_code,
+                finished[0].result_data.as_deref()
+            ),
+            (0x99, 4, Some("aborted"))
+        );
+
+        let mut no_abort = IntentFacts::action("ord.ACTION");
+        no_abort.flags = FLAG_RECEIVER_NO_ABORT;
+        assert_eq!(
+            state
+                .broadcast_with_options(
+                    &no_abort,
+                    0x99,
+                    1,
+                    None,
+                    &BroadcastSender::system(),
+                    BroadcastOptions::default(),
+                )
+                .expect("ordered"),
+            3
+        );
+        assert_eq!(state.take_pending_receivers()[0].receiver, 0x88);
+        assert!(state.finish_receiver(0x88, 2, None, None, true));
+        let manifest = state.take_pending_manifest_receivers();
+        assert_eq!(
+            (manifest.len(), manifest[0].class.as_str()),
+            (1, "recv.high.Broadcast"),
+            "FLAG_RECEIVER_NO_ABORT ignores the abort and advances"
+        );
+        assert!(state.finish_receiver(0, 3, None, None, true));
+        assert_eq!(state.take_pending_receivers()[0].receiver, 0x77);
+        assert!(state.finish_receiver(0x77, 5, Some("done".into()), None, true));
+        let finished = state.take_pending_receivers();
+        assert_eq!(
+            (
+                finished[0].receiver,
+                finished[0].result_code,
+                finished[0].result_data.as_deref()
+            ),
+            (0x99, 5, Some("done"))
+        );
     }
